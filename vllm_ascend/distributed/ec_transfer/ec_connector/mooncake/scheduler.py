@@ -4,11 +4,19 @@
 
 from __future__ import annotations
 
+import time
+from collections import OrderedDict
 from enum import Enum, auto
 from typing import Any
 
+from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
+    _RESERVATION_TTL_SECONDS,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.scheduler import (
     ECMooncakeScheduler,
+)
+from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
+    SchedulerTransferState,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
     TensorSpec,
@@ -19,6 +27,7 @@ from vllm.v1.outputs import ECConnectorOutput
 
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import (
+    MAX_POOL_FULL_TRANSFERS,
     AscendECMooncakeConnectorMetadata,
     AscendECMooncakeWorkerMetadata,
 )
@@ -54,6 +63,8 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         self._store_get_to_consume: set[str] = set()
         self._store_get_to_recompute: set[str] = set()
         self._store_get_to_discard: set[str] = set()
+        self._pool_full_transfers: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._pool_full_requests: set[str] = set()
         self._text_prefix_window = 0
         scheduler_config = vllm_config.scheduler_config
         kv_config = vllm_config.kv_transfer_config
@@ -86,6 +97,8 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
     def ensure_cache_available(self, request: Any, num_computed_tokens: int) -> bool:
         """Admit uncached images and gate requests until their GETs resolve."""
         upstream_ready = super().ensure_cache_available(request, num_computed_tokens)
+        if request.request_id in self._pool_full_requests:
+            return False
         if not self._store_get_enabled or not self._is_producer:
             return upstream_ready or self._can_prefill_text_prefix(request, num_computed_tokens)
 
@@ -119,6 +132,29 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
             self._store_get_to_dispatch[identifier] = spec
             store_ready = False
         return upstream_ready and store_ready
+
+    def _note_awaiting_push(self, mm_hash: str, transfer_id: str, request_id: str, now: float) -> None:
+        super()._note_awaiting_push(mm_hash, transfer_id, request_id, now)
+        key = (transfer_id, mm_hash)
+        deadline = self._pool_full_transfers.get(key)
+        if deadline is None:
+            return
+        if deadline <= now:
+            self._pool_full_transfers.pop(key)
+            return
+        record = self._transfers.get(transfer_id)
+        if record is None or record.mm_hash != mm_hash:
+            return
+        if record.state is SchedulerTransferState.WAITING_EVENT:
+            self._transfers.mark_unavailable(transfer_id, now)
+            logger.warning(
+                "EC Mooncake receiver pool rejected transfer_id=%s for mm_hash=%s, failing request_id=%s",
+                transfer_id,
+                mm_hash,
+                request_id,
+            )
+        if record.state is SchedulerTransferState.UNAVAILABLE:
+            self._pool_full_requests.add(request_id)
 
     def _can_prefill_text_prefix(self, request: Any, num_computed_tokens: int) -> bool:
         if not self._text_prefix_window or num_computed_tokens >= request.num_prompt_tokens:
@@ -170,6 +206,13 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         metadata = connector_output.ec_connector_worker_meta
         if not isinstance(metadata, AscendECMooncakeWorkerMetadata):
             return
+        if metadata.pool_full_transfers:
+            deadline = time.monotonic() + _RESERVATION_TTL_SECONDS
+            for key in metadata.pool_full_transfers:
+                self._pool_full_transfers[key] = deadline
+                self._pool_full_transfers.move_to_end(key)
+            while len(self._pool_full_transfers) > MAX_POOL_FULL_TRANSFERS:
+                self._pool_full_transfers.popitem(last=False)
         outcomes = (
             (metadata.store_get_hits, _StoreGetState.HIT),
             (metadata.store_get_misses, _StoreGetState.MISS),
@@ -187,6 +230,7 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
     def request_finished(self, request: Any) -> tuple[bool, dict[str, Any] | None]:
         """Detach a request while retaining ownership of any running GET."""
         result = super().request_finished(request)
+        self._pool_full_requests.discard(request.request_id)
         for feature in request.mm_features:
             identifier = feature.identifier
             state = self._store_get_states.get(identifier)

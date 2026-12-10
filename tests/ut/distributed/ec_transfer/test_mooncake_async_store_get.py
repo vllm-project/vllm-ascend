@@ -1,3 +1,4 @@
+from collections import OrderedDict
 from concurrent.futures import Future
 from functools import reduce
 from types import SimpleNamespace
@@ -47,6 +48,8 @@ def _scheduler(max_bytes: int = 1024) -> AscendECMooncakeScheduler:
     scheduler._store_get_to_consume = set()
     scheduler._store_get_to_recompute = set()
     scheduler._store_get_to_discard = set()
+    scheduler._pool_full_transfers = OrderedDict()
+    scheduler._pool_full_requests = set()
     scheduler._is_producer = True
     scheduler._local_cache = set()
     return scheduler
