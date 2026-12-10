@@ -111,6 +111,7 @@ def _request():
         request_id="req-1",
         client_index=2,
         num_computed_tokens=17,
+        output_token_ids=[7, 8],
     )
 
 

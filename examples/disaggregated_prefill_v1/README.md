@@ -2,14 +2,22 @@
 
 Both example proxies default to four request-handling workers sharing the proxy port. Use `--workers N` to change the worker count, or `--workers 1` for single-worker mode.
 
-The layerwise proxy defaults to port `9000` (the non-layerwise proxy uses `8000`),
-leaving the default P/D ports `8001`/`8002` available. It additionally listens on
+Both proxies default to port `9000`. The layerwise proxy additionally listens on
 one metaserver TCP port per worker:
 `--port + 1` through `--port + --workers`. For `--port 9000 --workers 4`, clients use
 `9000` and D nodes must reach `9001`–`9004` on the proxy host. Reserve the full port
 range without overlapping backend services and open the callback ports in the
 firewall. With `--workers 1`, D callbacks use `--port` instead. The non-layerwise
 proxy does not need these additional callback ports.
+
+If decode is interrupted by recompute, the layerwise proxy cannot resume chat
+requests or requests with non-empty `stop` strings or nonzero frequency or
+presence penalties. It returns HTTP `503` for
+non-streaming requests, or an error event followed by `[DONE]` for streaming
+requests. The error code identifies the restriction: `chat_recompute_unsupported`,
+`stop_recompute_unsupported`, or `recompute_unsupported` for sampling penalties.
+Resend the complete request. Previously streamed content belongs to the
+interrupted response.
 
 The `load_balance_proxy_server_example.py` proxy can keep a multi-turn
 conversation on the same prefill endpoint to reuse its prefix cache. Enable
