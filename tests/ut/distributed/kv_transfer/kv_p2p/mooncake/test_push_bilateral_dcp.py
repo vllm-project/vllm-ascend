@@ -259,7 +259,9 @@ def test_bilateral_topology_copies_each_token_once(
     ],
 )
 @pytest.mark.parametrize("prefix", [0, 5, 16])
-def test_bilateral_interleave_scale_and_prefix(worker, monkeypatch, producers, p_interleave, d_interleave, p_scale, d_scale, prefix):
+def test_bilateral_interleave_scale_and_prefix(
+    worker, monkeypatch, producers, p_interleave, d_interleave, p_scale, d_scale, prefix
+):
     p_dcp, d_dcp, p_tp, d_tp, p_pcp, d_pcp = _SYMMETRIC_TOPOLOGY
     _run_bilateral_chunks_case(
         worker,
@@ -421,7 +423,9 @@ def test_mamba_types_preserve_tp_state_bytes(worker, monkeypatch, producers, mam
     "p_tp,d_tp,p_dcp,d_dcp,p_pcp,d_pcp",
     _MAMBA_TOPOLOGIES,
 )
-def test_mamba_topology_preserves_tp_state_bytes(worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_pcp, d_pcp):
+def test_mamba_topology_preserves_tp_state_bytes(
+    worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_pcp, d_pcp
+):
     _run_mamba_case(worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_pcp, d_pcp, "MAMBA2", False)
 
 

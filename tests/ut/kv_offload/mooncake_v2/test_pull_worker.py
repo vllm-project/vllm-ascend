@@ -2648,7 +2648,15 @@ def test_interleaved_dcp_crosses_local_pages_using_full_block_table(computed, lo
 
 # Original suite cross-multiplied dcp pairs (5) x page/interleave configs (4)
 # x computed (3) into 60 identical-body cases; orthogonal sweeps below.
-_DCP_MAPPING_BASELINE = dict(local_dcp=4, remote_dcp=2, local_page=512, remote_page=768, local_interleave=128, remote_interleave=256, computed=133)
+_DCP_MAPPING_BASELINE = dict(
+    local_dcp=4,
+    remote_dcp=2,
+    local_page=512,
+    remote_page=768,
+    local_interleave=128,
+    remote_interleave=256,
+    computed=133,
+)
 
 
 def _run_dcp_mapping_uses_each_peers_interleave(
@@ -2715,9 +2723,7 @@ def _run_dcp_mapping_uses_each_peers_interleave(
 @pytest.mark.parametrize("computed", [0, 133, 1536])
 @pytest.mark.parametrize(("local_dcp", "remote_dcp"), [(1, 4), (4, 1), (2, 4), (4, 2), (8, 8)])
 def test_dcp_mapping_peer_pairs_and_computed_matrix(local_dcp, remote_dcp, computed) -> None:
-    _run_dcp_mapping_uses_each_peers_interleave(
-        local_dcp, remote_dcp, 512, 768, 128, 256, computed
-    )
+    _run_dcp_mapping_uses_each_peers_interleave(local_dcp, remote_dcp, 512, 768, 128, 256, computed)
 
 
 @pytest.mark.parametrize(
@@ -2729,12 +2735,8 @@ def test_dcp_mapping_peer_pairs_and_computed_matrix(local_dcp, remote_dcp, compu
         (768, 1536, 768, 1536),
     ],
 )
-def test_dcp_mapping_page_interleave_sweep(
-    local_page, remote_page, local_interleave, remote_interleave
-) -> None:
-    _run_dcp_mapping_uses_each_peers_interleave(
-        4, 2, local_page, remote_page, local_interleave, remote_interleave, 133
-    )
+def test_dcp_mapping_page_interleave_sweep(local_page, remote_page, local_interleave, remote_interleave) -> None:
+    _run_dcp_mapping_uses_each_peers_interleave(4, 2, local_page, remote_page, local_interleave, remote_interleave, 133)
 
 
 @pytest.mark.parametrize(
