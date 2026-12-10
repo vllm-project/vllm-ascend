@@ -97,6 +97,7 @@ from vllm_ascend.core.kv_cache_placement import (
     register_kvpp_draft_layers,
 )
 from vllm_ascend.cpu_binding import bind_cpus
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
@@ -623,10 +624,17 @@ class NPUWorker(GPUWorker):
 
         torch.npu.set_device(device)
 
-        # TODO: remove once the step3p7 performance regression caused by the
-        # torch upgrade is fixed. Force the cube implementation for fp32/ND
-        # matmul; KEEP_DTYPE keeps fp32 precision (no hf32 downcast).
-        torch.npu.matmul.cube_math_type = torch.npu.CubeMathType.KEEP_DTYPE
+        # TODO: remove once the Step-3.7-Flash performance regression caused by
+        # the torch/torch_npu upgrade is fixed upstream. It only reproduces on
+        # A5 (12% on 950PR, 20% on 950DT) because that recipe keeps the
+        # non-expert linears in fp32; A2/A3 keep their default dispatch.
+        # Never override an explicit user configuration: apply only when
+        # neither cube_math_type nor allow_hf32 has been set.
+        if is_950() and torch.npu.matmul.cube_math_type is None and not torch.npu.matmul.allow_hf32:
+            # KEEP_DTYPE selects the cube implementation for fp32/ND matmul
+            # while keeping fp32 inputs (no hf32 downcast).
+            torch.npu.matmul.cube_math_type = torch.npu.CubeMathType.KEEP_DTYPE
+            logger.info_once("A5: forcing fp32/ND matmul to the cube path (KEEP_DTYPE).")
 
         if self.parallel_config.enable_fault_tolerance:
             npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds
