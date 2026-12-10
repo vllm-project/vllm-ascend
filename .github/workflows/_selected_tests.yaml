@@ -152,7 +152,26 @@ jobs:
           ref: ${{ inputs.vllm }}
           path: ./vllm-empty
 
+      # With the PyTorch index in UV_EXTRA_INDEX_URL, uv looks up every
+      # package there, one HTTPS request per package. On the 310P pool that
+      # path drops packets, so the vllm source install stalls or fails
+      # (e.g. https://github.com/vllm-project/vllm-ascend/actions/runs/47787067715/job/146600498273).
+      # UV_TORCH_BACKEND is uv's pip-interface setting that restricts the
+      # PyTorch index to PyTorch-ecosystem packages, and it resolves the same
+      # wheels. Only the 310P branch takes it; every other pool keeps the
+      # current setting.
+      - name: Install vllm-project/vllm from source (310P)
+        if: ${{ matrix.group.npu_type == '310p' }}
+        working-directory: ./vllm-empty
+        env:
+          UV_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
+          UV_TORCH_BACKEND: cpu
+        run: |
+          VLLM_TARGET_DEVICE=empty uv pip install .
+          pip uninstall -y triton
+
       - name: Install vllm-project/vllm from source
+        if: ${{ matrix.group.npu_type != '310p' }}
         working-directory: ./vllm-empty
         run: |
           VLLM_TARGET_DEVICE=empty uv pip install .
