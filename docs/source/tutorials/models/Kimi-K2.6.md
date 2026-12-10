@@ -6,13 +6,13 @@
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
     
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 Kimi K2.6 is an open-source, native multimodal agentic model built through continual pretraining on approximately 15 trillion mixed visual and text tokens atop Kimi-K2-Base. It seamlessly integrates vision and language understanding with advanced agentic capabilities, instant and thinking modes, as well as conversational and agentic paradigms.
 
 This document will show the main verification steps of the model, including supported features, feature configuration, environment preparation, single-node and multi-node deployment, accuracy and performance evaluation.
 
-This document is validated and written based on **vLLM-Ascend {{ vllm_ascend_version }}**. Kimi-K2.6 was first supported in vLLM-Ascend v0.22.1rc1.
+This document is validated and written based on **vLLM-Ascend {{ vllm_ascend_version }}**. Kimi-K2.6 was first supported in vLLM Ascend v0.22.1rc1.
 
 ## 2 Supported Features
 
@@ -66,7 +66,7 @@ Select an image based on your machine type and start the Docker image on your no
 
 === "A2 series"
 
-    Start the docker image on each node.
+    Start the Docker image on each node.
 
     ```shell
     export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
@@ -100,7 +100,7 @@ While a single-node setup supports all input/output scenarios, consider deployin
 
 Startup Command:
 
-```bash
+```shell
 #!/bin/sh
 export HCCL_OP_EXPANSION_MODE="AIV"
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -762,11 +762,11 @@ Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_mat
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
 
 - **Q: What transformer version is required for tool_calls feature?**
 
-  A: For vLLM-Ascend versions earlier than v0.21, transformers must be version 4.57.6 or lower to use the tool_calls feature.
+  A: For vLLM Ascend versions earlier than v0.21, transformers must be version 4.57.6 or lower to use the tool_calls feature.
 
 ### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
 

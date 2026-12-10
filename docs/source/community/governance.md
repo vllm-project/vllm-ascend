@@ -8,7 +8,7 @@ As a vital component of vLLM, the vLLM Ascend project is dedicated to providing 
 
 vLLM Ascend follows the vLLM community's code of conduct: [vLLM - CODE OF CONDUCT](https://github.com/vllm-project/vllm/blob/main/.github/CODE_OF_CONDUCT.md)
 
-## Governance - Mechanics
+## Governance: Mechanics
 
 vLLM Ascend is an open-source project under the vLLM community, where the authority to appoint roles is ultimately determined by the vLLM community. It adopts a hierarchical technical governance structure.
 
@@ -27,8 +27,8 @@ vLLM Ascend is an open-source project under the vLLM community, where the author
     **Requirements:** Deep understanding of vLLM and vLLM Ascend code bases, with a commitment to sustained code contributions and competency in design, development, and PR review workflows.
 
     - **Review quality:** Actively participate in community code reviews, ensuring high-quality code integration.
-    - **Quality contribution‌:** Successfully develop and deliver at least one major feature while maintaining consistent high-quality contributions.
-    - **Community involvement‌:** Actively address issues, respond to forum inquiries, participate in discussions, and engage in community-driven tasks.
+    - **Quality contribution:** Successfully develop and deliver at least one major feature while maintaining consistent high-quality contributions.
+    - **Community involvement:** Actively address issues, respond to forum inquiries, participate in discussions, and engage in community-driven tasks.
 
 Appointment of a maintainer requires approval from existing maintainers. The vLLM community has the final decision-making authority.
 Maintainers will be granted write access to the [vllm-project/vllm-ascend](https://github.com/vllm-project/vllm-ascend) GitHub repo. This includes permission to read, clone, and push to the repository, as well as manage issues and pull requests.

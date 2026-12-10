@@ -49,7 +49,7 @@ The review summary explains what the agent checked, what it concluded and which 
 
 When the current PR diff changes either root README (`README.md` or `README.zh.md`), Markdown in `docs/` or `vllm_ascend/ops/triton/docs/`, or Chinese translations in `docs/source/locale/zh_CN/LC_MESSAGES/`, the agent reviews the documentation against internal standards and reports documentation findings alongside code findings in the same round.
 
-If you withdraw a documentation change, include the reason and finding ID in the next review request. The agent can mark that finding `resolved` after verifying the affected content was withdrawn. If you moved the content and the issue persists, the finding stays open.
+If you withdraw a documentation change, include the reason and finding ID in the next review request. The agent can mark that finding `resolved` after verifying the affected content was withdrawn. If you moved the content and the problem persists, the finding stays open.
 
 ### Multi-round interaction and termination
 
