@@ -1081,3 +1081,87 @@ def test_kernel_validates_int64_row_src_group_ids_in_full_width(monkeypatch, com
         else:
             assert torch.all(c32[row_idx] == -1)
             assert torch.all(f32[row_idx] == -1)
+
+
+def test_fallback_ordering_never_clobbers_peer_group_row(monkeypatch):
+    """Per-group 1D fallback must stay correct regardless of 2D/1D execution order."""
+    emul = _install_emulator(monkeypatch)
+    b0 = _make_builder("swa", "g0.swa", block_size=16, max_tokens=16, monkeypatch=monkeypatch)
+    b1 = _make_builder("swa", "g1.swa", block_size=16, max_tokens=16, monkeypatch=monkeypatch)
+    attn_groups = [[_StubGroup(b0.layer_names, b0)], [_StubGroup(b1.layer_names, b1)]]
+    batches = dsa_v41.AscendDSAV41MetadataBuilder.init_packed_slot_batches(attn_groups, "cpu")
+    assert len(batches) == 1
+
+    all_slots = torch.tensor([[3, 5, 7, 11], [13, 17, 19, 23]], dtype=torch.int64)
+    alt_slots = torch.tensor([9, 15, 21, 25], dtype=torch.int64)
+    pos = torch.arange(4, dtype=torch.int64)
+    qsl = torch.tensor([0, 4, 4], dtype=torch.int32)
+
+    def _make_common(slot_mapping: torch.Tensor) -> SimpleNamespace:
+        return SimpleNamespace(
+            query_start_loc=qsl,
+            query_start_loc_cpu=qsl,
+            seq_lens=torch.tensor([4, 0], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([4, 0], dtype=torch.int32),
+            num_reqs=2,
+            num_actual_tokens=4,
+            num_input_tokens=4,
+            max_query_len=4,
+            max_seq_len=4,
+            block_table_tensor=torch.zeros((2, 4), dtype=torch.int32),
+            slot_mapping=slot_mapping,
+            positions=pos,
+        )
+
+    # Order A: Group 0 launches 2D first, then Group 1 fails can_run (non-aliasing slot_mapping)
+    # and falls back to 1D -> overwrites only Group 1's disjoint row; Group 0 stays intact.
+    emul.clear()
+    state_a: dict[object, object] = {}
+    m0_a = b0.build(
+        0,
+        _make_common(all_slots[0]),
+        num_actual_reqs=1,
+        common_v41_metadata={},
+        common_v41_batch_metadata={},
+        all_slot_mappings=all_slots,
+        packed_slot_state=state_a,
+    )
+    m1_a = b1.build(
+        0,
+        _make_common(alt_slots),
+        num_actual_reqs=1,
+        common_v41_metadata={},
+        common_v41_batch_metadata={},
+        all_slot_mappings=all_slots,
+        packed_slot_state=state_a,
+    )
+    assert len(emul.calls_2d) == 1 and len(emul.calls_1d) == 1
+    assert torch.equal(m0_a.flat_slot_mapping, all_slots[0])
+    assert torch.equal(m1_a.flat_slot_mapping, alt_slots)
+
+    # Order B: Group 0 fails can_run FIRST (1D fallback latches _PACKED_SLOT_FALLBACK),
+    # then Group 1 passes can_run -> Group 1 must NOT trigger a full-bucket 2D write
+    # that would clobber Group 0's already-published row back to all_slots[0].
+    emul.clear()
+    state_b: dict[object, object] = {}
+    m0_b = b0.build(
+        0,
+        _make_common(alt_slots),
+        num_actual_reqs=1,
+        common_v41_metadata={},
+        common_v41_batch_metadata={},
+        all_slot_mappings=all_slots,
+        packed_slot_state=state_b,
+    )
+    m1_b = b1.build(
+        0,
+        _make_common(all_slots[1]),
+        num_actual_reqs=1,
+        common_v41_metadata={},
+        common_v41_batch_metadata={},
+        all_slot_mappings=all_slots,
+        packed_slot_state=state_b,
+    )
+    assert len(emul.calls_2d) == 0 and len(emul.calls_1d) == 2
+    assert torch.equal(m0_b.flat_slot_mapping, alt_slots)
+    assert torch.equal(m1_b.flat_slot_mapping, all_slots[1])

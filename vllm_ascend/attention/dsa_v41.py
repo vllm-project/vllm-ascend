@@ -904,6 +904,7 @@ class AscendDSAV41Impl:
 
 _PACKED_SLOT_CACHE_KINDS = frozenset({"swa", "long_kv", "index_k"})
 _PACKED_SLOT_INT32_LIMIT = 1 << 31
+_PACKED_SLOT_FALLBACK = object()
 
 
 def packed_slot_keys(compress_ratio: int, storage_block_size: int) -> tuple[str, str]:
@@ -1477,12 +1478,12 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                         and active_slots.device == self._slot_mapping_2d.device
                     )
                 )
+                batch = getattr(self, "_packed_slot_batch", None)
+                packed_slot_state = kwargs.get("packed_slot_state")
                 if use_packed_ops:
                     assert self._device_backend is not None
                     skip_update = bool(kwargs.get("skip_ring_state_update", False))
                     effective_ratio = req.compress_ratio if compressed else 1
-                    batch = getattr(self, "_packed_slot_batch", None)
-                    packed_slot_state = kwargs.get("packed_slot_state")
                     all_slot_mappings = kwargs.get("all_slot_mappings")
                     group_idx = getattr(self, "_packed_slot_group_idx", -1)
                     if (
@@ -1509,6 +1510,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                             prepared_slots = self._slot_mapping_2d[: req.num_input_tokens]
                             prepared_flat_slots = self._flat_slot_mapping[: req.num_input_tokens]
                     if prepared_slots is None or prepared_flat_slots is None:
+                        # Intentional per-group 1D fallback: each KV cache group owns a
+                        # disjoint pool row, so overwriting this row via the 1D kernel
+                        # gives this group coordinates for its actual ``active_slots``
+                        # without touching peer rows. Latch a fallback sentinel if the
+                        # batch has not launched yet this step so a later peer cannot
+                        # trigger a full-bucket 2D write and clobber this row.
+                        if batch is not None and packed_slot_state is not None:
+                            packed_slot_state.setdefault(batch, _PACKED_SLOT_FALLBACK)
                         prepared_slots, prepared_flat_slots = self._device_backend.build_packed_cache_slot_mapping(
                             active_slots,
                             req.positions,
@@ -1523,6 +1532,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                             flat_output=self._flat_slot_mapping[: req.num_input_tokens],
                         )
                 else:
+                    if batch is not None and packed_slot_state is not None:
+                        packed_slot_state.setdefault(batch, _PACKED_SLOT_FALLBACK)
                     if compressed and req.compress_ratio != 1:
                         active_slots = compressed_slot_mapping(active_slots, req.compress_ratio)
                     # The common slot-mapping producer already marks padding as PAD.
