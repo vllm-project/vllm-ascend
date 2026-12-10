@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
+from vllm import envs
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
@@ -28,10 +29,12 @@ from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, get_moe_comm_type_for_layer
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
 from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method, setup_moe_comm_method
@@ -87,6 +90,21 @@ direct_register_custom_op(
 )
 
 
+def _explicit_muls_add_enabled() -> bool:
+    if (
+        not HAS_TRITON
+        or envs.VLLM_BATCH_INVARIANT
+        or not get_current_hardware_profile().supports(HardwareCapability.GRAPH_MULS_ADD_FUSION)
+    ):
+        return False
+
+    try:
+        compilation_config = get_ascend_config().ascend_compilation_config
+    except RuntimeError:
+        return False
+    return compilation_config.fuse_muls_add
+
+
 def _plain_tail_add_enabled() -> bool:
     """Whether the MoE tail combine may use a plain tensor add.
 
@@ -115,6 +133,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # construct runners via ``__new__`` to exercise single helpers); ``__init__``
     # overrides it with the mode resolved from the compilation config.
     _plain_tail_add: bool = False
+    _explicit_muls_add: bool = False
 
     def __init__(
         self,
@@ -157,6 +176,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         )
         self._gate = gate
         self.hidden_size = moe_config.hidden_dim
+        self._explicit_muls_add = (
+            _explicit_muls_add_enabled() and self.routed_output_transform is None and self.routed_scaling_factor != 1.0
+        )
 
         # Resolved once so the hot path never reads the config. See
         # ``_plain_tail_add_enabled`` for why the graph modes keep foreach.
@@ -316,13 +338,23 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # See note above re: the two all-reduce points.
         shared_output = self._maybe_reduce_shared_expert_output(shared_output, fused_output_is_reduced)
 
-        if self._megamoe_shared_expert_fused:
-            # MegaMoe folded routed_scaling_factor into the topk weights for
-            # the fused shared-expert call (see FusedMC2CommImpl), so its
-            # output already is the final MoE result. Scaling here would
-            # wrongly scale the shared-expert contribution too.
-            pass
-        else:
+        result = self._maybe_fused_muls_add(shared_output, fused_output)
+
+        result = self._maybe_reduce_final_output(result, og_hidden_dim_post_xform, fused_output_is_reduced)
+
+        return self._maybe_add_zero_expert_output(result)
+
+    def _maybe_fused_muls_add(self, shared_output: torch.Tensor | None, fused_output: torch.Tensor) -> torch.Tensor:
+        """Combine expert outputs, using fused scale/add where supported."""
+        if not self._megamoe_shared_expert_fused:
+            # FP16 must use the existing overflow-safe scaling of the shared output.
+            if (
+                self._explicit_muls_add
+                and shared_output is not None
+                and fused_output.dtype in (torch.bfloat16, torch.float32)
+            ):
+                return torch.ops.vllm.muls_add(fused_output, shared_output, self.routed_scaling_factor)
+
             shared_output, fused_output = self._maybe_apply_routed_scale_to_output(shared_output, fused_output)
 
         # A native transform may accumulate the shared output in its epilogue.
@@ -336,9 +368,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 else self._combine_shared_and_routed_output(shared_output, fused_output)
             )
 
-        result = self._maybe_reduce_final_output(result, og_hidden_dim_post_xform, fused_output_is_reduced)
-
-        return self._maybe_add_zero_expert_output(result)
+        return result
 
     def _combine_shared_and_routed_output(
         self,

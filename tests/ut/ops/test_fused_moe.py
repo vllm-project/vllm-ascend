@@ -3365,6 +3365,43 @@ def test_forward_impl_keeps_full_width_input_for_shared_experts(monkeypatch):
     assert result[1] is routed_out
 
 
+def test_maybe_fused_muls_add_dispatch(monkeypatch):
+    expected = torch.empty((2, 4), dtype=torch.bfloat16)
+    fused_op = MagicMock(return_value=expected)
+    monkeypatch.setattr(torch.ops.vllm, "muls_add", fused_op, raising=False)
+    routed = torch.ones((2, 4), dtype=torch.bfloat16)
+    shared = torch.ones_like(routed)
+    runner = SimpleNamespace(
+        _explicit_muls_add=True,
+        _megamoe_shared_expert_fused=False,
+        routed_output_transform=None,
+        routed_scaling_factor=2.5,
+    )
+
+    result = AscendMoERunner._maybe_fused_muls_add(runner, shared, routed)
+    assert result is expected
+    fused_op.assert_called_once_with(routed, shared, 2.5)
+
+
+def test_maybe_fused_muls_add_skips_megamoe(monkeypatch):
+    fused_op = MagicMock()
+    monkeypatch.setattr(torch.ops.vllm, "muls_add", fused_op, raising=False)
+    routed = torch.ones((2, 4), dtype=torch.bfloat16)
+    runner = SimpleNamespace(
+        _explicit_muls_add=True,
+        _megamoe_shared_expert_fused=True,
+        routed_output_transform=None,
+        _maybe_apply_routed_scale_to_output=MagicMock(),
+        apply_routed_output_transform=MagicMock(return_value=routed),
+    )
+
+    result = AscendMoERunner._maybe_fused_muls_add(runner, None, routed)
+
+    assert result is routed
+    fused_op.assert_not_called()
+    runner._maybe_apply_routed_scale_to_output.assert_not_called()
+
+
 def _stub_moe_runner_init(
     monkeypatch,
     *,
