@@ -383,6 +383,7 @@ def test_ple_checkpoint_uses_channel_first_view(monkeypatch: pytest.MonkeyPatch)
         ("align", 9, torch.float32, 64, 128, 128),
         ("align", 9, torch.float16, 64, 128, None),
         ("align", 9, torch.bfloat16, None, 128, None),
+        ("align", 9, torch.bfloat16, 64, None, None),
         ("align", 9, torch.bfloat16, 1, 8, None),
         ("align", 0, torch.bfloat16, 64, 128, None),
         ("all", 9, torch.bfloat16, 64, 128, None),
