@@ -197,8 +197,11 @@ def test_row_shard_uploads_npu_metadata_in_one_non_blocking_copy():
         def __getitem__(self, index):
             return NpuBlockTable(self.tensor[index])
 
+        def is_contiguous(self):
+            return self.tensor.is_contiguous()
+
         def index_select(self, dim, indices):
-            return self.tensor.index_select(dim, indices)
+            raise AssertionError("contiguous active requests should slice block_table without index_select")
 
     def pin_metadata(tensor):
         transfers.append(("pin", tuple(tensor.shape)))
@@ -221,9 +224,10 @@ def test_row_shard_uploads_npu_metadata_in_one_non_blocking_copy():
             actual = builder._build_indexer_row_shard(common, graph_capture=False)
 
     assert expected is not None and actual is not None
-    assert transfers == [("pin", (4, expected.cum_query_lens.numel())), ("upload", {"non_blocking": True})]
-    for field in ("cum_query_lens", "seq_lens", "pool_tail", "block_table"):
+    assert transfers == [("pin", (3, expected.cum_query_lens.numel())), ("upload", {"non_blocking": True})]
+    for field in ("cum_query_lens", "seq_lens", "pool_tail"):
         torch.testing.assert_close(getattr(actual, field), getattr(expected, field))
+    torch.testing.assert_close(actual.block_table.tensor, expected.block_table)
 
 
 def test_exchange_pads_slices_and_restores_global_row_order():
@@ -477,3 +481,88 @@ def test_topk_buffer_padding_survives_exchange_and_mtp_compact():
     _compact(buffer, slot_ids2)
     assert torch.equal(buffer[: slot_ids2.numel(), :logical_width], expected2[slot_ids2])
     assert torch.all(buffer[:, logical_width:] == -1), "padding must survive a second compact reuse"
+
+
+def test_row_shard_block_table_slice_aliases_storage_zero_copy():
+    """Contiguous active request ranges return a contiguous zero-copy view of block_table_tensor."""
+    common = _common_metadata([5000, 1, 6000, 13000], [5000, 4097, 41000, 13002])
+    builder = _builder(tp_size=4)
+    seen_nonzero_offset = False
+    for rank in range(4):
+        with patch(f"{MODULE}.get_tensor_model_parallel_rank", return_value=rank):
+            shard = builder._build_indexer_row_shard(common, graph_capture=False)
+        assert shard is not None
+        assert shard.block_table.is_contiguous()
+        assert shard.block_table.untyped_storage().data_ptr() == (
+            common.block_table_tensor.untyped_storage().data_ptr()
+        )
+        expected_ptr = (
+            common.block_table_tensor.data_ptr() + shard.block_table.storage_offset() * shard.block_table.element_size()
+        )
+        assert shard.block_table.data_ptr() == expected_ptr
+        if shard.block_table.storage_offset() > 0:
+            seen_nonzero_offset = True
+    assert seen_nonzero_offset
+
+
+def test_row_shard_noncontiguous_block_table_falls_back_to_contiguous_copy():
+    """Non-contiguous block_table_tensor falls back to index_select to guarantee contiguous rows."""
+    common = _common_metadata([5000, 1, 6000, 13000], [5000, 4097, 41000, 13002])
+    full_cols = common.block_table_tensor.shape[1]
+    padded = torch.arange(common.block_table_tensor.shape[0] * full_cols * 2, dtype=torch.int32).view(
+        common.block_table_tensor.shape[0], full_cols * 2
+    )
+    noncontiguous_bt = padded[:, ::2]
+    assert not noncontiguous_bt.is_contiguous()
+    builder = _builder(tp_size=4)
+    common.block_table_tensor = noncontiguous_bt.contiguous()
+    with patch(f"{MODULE}.get_tensor_model_parallel_rank", return_value=2):
+        expected = builder._build_indexer_row_shard(common, graph_capture=False)
+    common.block_table_tensor = noncontiguous_bt
+    with patch(f"{MODULE}.get_tensor_model_parallel_rank", return_value=2):
+        shard = builder._build_indexer_row_shard(common, graph_capture=False)
+    assert expected is not None and shard is not None
+    assert shard.block_table.is_contiguous()
+    assert shard.block_table.untyped_storage().data_ptr() != noncontiguous_bt.untyped_storage().data_ptr()
+    assert torch.equal(shard.block_table, expected.block_table)
+
+
+def test_row_shard_avoids_d2h_sync_on_fresh_prefill_with_upper_bound():
+    """Fresh prefills with seq_lens_cpu_upper_bound == query_lens avoid device .cpu() sync and cast copies."""
+    rows = MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK * 4
+    # Two long fresh requests whose cumulative cost clears the sharding floor.
+    common = _common_metadata([rows * 4, rows * 4], [rows * 4, rows * 4])
+    common.seq_lens_cpu = None
+    common._seq_lens_cpu = None
+    seq_lens_ub = torch.tensor([rows * 4, rows * 4], dtype=torch.int32)
+    common.seq_lens_cpu_upper_bound = seq_lens_ub
+    # Fail if .cpu() is called on device seq_lens.
+    common.seq_lens = SimpleNamespace(cpu=lambda: (_ for _ in ()).throw(AssertionError("unexpected D2H .cpu()")))
+    real_to = torch.Tensor.to
+    ub_storage_ptr = seq_lens_ub.untyped_storage().data_ptr()
+
+    def forbid_ub_to(tensor, *args, **kwargs):
+        if tensor.untyped_storage().data_ptr() == ub_storage_ptr:
+            raise AssertionError("seq_lens_cpu_upper_bound should be compared without allocating a .to() copy")
+        return real_to(tensor, *args, **kwargs)
+
+    with (
+        patch(f"{MODULE}.get_tensor_model_parallel_rank", return_value=0),
+        patch.object(torch.Tensor, "to", forbid_ub_to),
+    ):
+        shard = _builder(tp_size=4)._build_indexer_row_shard(common, graph_capture=False)
+    assert shard is not None
+    assert shard.stop > shard.start
+
+
+def test_row_shard_falls_back_when_upper_bound_shorter_than_num_reqs():
+    """A short seq_lens_cpu_upper_bound falls back to device seq_lens.cpu() safely."""
+    rows = MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK * 4
+    common = _common_metadata([rows * 4, rows * 4], [rows * 4, rows * 4])
+    common.seq_lens_cpu = None
+    common._seq_lens_cpu = None
+    common.seq_lens_cpu_upper_bound = torch.tensor([rows * 4], dtype=torch.int32)
+    with patch(f"{MODULE}.get_tensor_model_parallel_rank", return_value=0):
+        shard = _builder(tp_size=4)._build_indexer_row_shard(common, graph_capture=False)
+    assert shard is not None
+    assert shard.stop > shard.start
