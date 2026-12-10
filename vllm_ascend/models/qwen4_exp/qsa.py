@@ -1087,9 +1087,11 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
                 out=metadata.slot_mapping,
             )
             runner_slots = metadata.ascend_draft_slot_mapping  # type: ignore[attr-defined]
+            assert runner_slots.shape[0] >= num_tokens, "QSA draft slot mapping is shorter than the draft token count"
             metadata.slot_mapping.masked_fill_(runner_slots[:num_tokens] < 0, PAD_SLOT_ID)
             work = metadata.k_work_metadata
-            # A single query gets one work item even if it only saves the raw suffix.
+            # Each live one-token query gets one work item. The buffer can hold extra rows,
+            # so clear every inactive row when the live batch changes.
             work_rows = row_indices[: work.shape[0]]
             active = work_rows < live_tokens
             work[:, 0].copy_(torch.where(active, work_rows, -1))
