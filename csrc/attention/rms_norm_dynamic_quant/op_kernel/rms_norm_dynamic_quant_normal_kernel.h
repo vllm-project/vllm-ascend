@@ -306,7 +306,7 @@ private:
             SetFlag<HardEvent::V_S>(eventVS);
             WaitFlag<HardEvent::V_S>(eventVS);
             maxTemp = tmpTensor[rid * this->numLastDimAligned].GetValue(0); // Reduce
-            if (maxTemp > 0.0f) {
+            if (maxTemp != 0.0f) {
                 scaleTemp = this->quantMaxVal / maxTemp;
                 scaleTensor.SetValue(rid, maxTemp / this->quantMaxVal);
             } else {

@@ -93,7 +93,7 @@ public:
             float outScale2 = 0.0f;
             if (this->isOld || (this->outQuant1Flag == 1)) {
                 float maxVal1 = this->localMax1;
-                if (maxVal1 > 0.0f) {
+                if (maxVal1 != 0.0f) {
                     outScale1 = maxVal1 / this->quantMaxVal;
                     this->localMax1 = this->quantMaxVal / maxVal1;
                 } else {
@@ -102,7 +102,7 @@ public:
             }
             if (this->outQuant2Flag == 1 || this->oldDouble) {
                 float maxVal2 = this->localMax2;
-                if (maxVal2 > 0.0f) {
+                if (maxVal2 != 0.0f) {
                     outScale2 = maxVal2 / this->quantMaxVal;
                     this->localMax2 = this->quantMaxVal / maxVal2;
                 } else {

@@ -191,7 +191,7 @@ private:
         WaitFlag<HardEvent::V_S>(eventVS);
         float maxTemp = tmpTensor.GetValue(0);
         float scaleTemp = 0.0f;
-        if (maxTemp > 0.0f) {
+        if (maxTemp != 0.0f) {
             scaleTemp = this->quantMaxVal / maxTemp;
             scaleTensor.SetValue(idx, maxTemp / this->quantMaxVal);
         } else {
