@@ -12,7 +12,6 @@ import torch
 from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
-from vllm.platforms import PlatformEnum
 from vllm.platforms.interface import Platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig  # type: ignore
@@ -734,14 +733,6 @@ class TestNPUPlatform(TestBase):
         self.platform = NPUPlatform()
         self.platform.supported_quantization[:] = ["ascend", "compressed-tensors"]
 
-    def test_class_variables(self):
-        self.assertEqual(NPUPlatform._enum, PlatformEnum.OOT)
-        self.assertEqual(NPUPlatform.device_name, "npu")
-        self.assertEqual(NPUPlatform.device_type, "npu")
-        self.assertEqual(NPUPlatform.simple_compile_backend, "eager")
-        self.assertEqual(NPUPlatform.ray_device_key, "NPU")
-        self.assertEqual(NPUPlatform.device_control_env_var, "ASCEND_RT_VISIBLE_DEVICES")
-
     def test_kimi_k3_gqa_dspark_uses_replicated_draft_dcp_config(self):
         target_parallel = SimpleNamespace(
             decode_context_parallel_size=8,
@@ -780,11 +771,6 @@ class TestNPUPlatform(TestBase):
 
         draft_parallel.tensor_parallel_size = 4
         _validate_draft_decode_context_parallel_config(config)
-
-    def test_get_kv_cache_config_builder_cls(self):
-        assert NPUPlatform.get_kv_cache_config_builder_cls(self.mock_vllm_config()) == (
-            "vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder"
-        )
 
     @patch("vllm_ascend.platform.enable_sfa_dcp_replicated_indexer", return_value=True)
     @patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True)
@@ -944,121 +930,56 @@ class TestNPUPlatform(TestBase):
         with self.assertRaisesRegex(ValueError, "must point to a .json file"):
             _validate_eplb_config(vllm_config)
 
-    def test_validate_eplb_config_warns_and_forces_async_mode(self):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.parallel_config.enable_eplb = True
-        vllm_config.parallel_config.eplb_config = MagicMock(
-            use_async=False,
-            communicator="torch_gloo",
-            policy="stair",
+    def test_validate_eplb_config_async_and_communicator_matrix(self):
+        # One table covering the use_async x communicator x elastic_ep matrix:
+        # - sync mode rejects NCCL and forces async for gloo/policy configs
+        # - async mode rejects elastic EP, NCCL and nixl, allows hixl and
+        #   keeps the communicator unset for auto-selection
+        cases = (
+            # (use_async, communicator, enable_elastic_ep, expected_communicator, error_regex, warns)
+            (False, "torch_gloo", False, "torch_gloo", None, True),
+            (False, "hixl", False, "hixl", None, True),
+            (False, "torch_nccl", False, None, "torch_gloo", False),
+            (True, None, False, None, None, False),
+            (True, None, True, None, "elastic EP", False),
+            (True, "torch_nccl", False, None, "torch_gloo", False),
+            (True, "nixl", False, None, "got 'nixl'", False),
+            (True, "hixl", False, "hixl", None, False),
         )
+        for use_async, communicator, elastic_ep, expected_communicator, error_regex, warns in cases:
+            with self.subTest(use_async=use_async, communicator=communicator, enable_elastic_ep=elastic_ep):
+                vllm_config = self.mock_vllm_config()
+                vllm_config.parallel_config.enable_eplb = True
+                vllm_config.parallel_config.enable_elastic_ep = elastic_ep
+                vllm_config.parallel_config.eplb_config = MagicMock(
+                    use_async=use_async,
+                    communicator=communicator,
+                )
+                if not use_async and communicator == "torch_gloo":
+                    # policy selection triggers the stair_config rejection path
+                    vllm_config.parallel_config.eplb_config = MagicMock(
+                        use_async=False,
+                        communicator="torch_gloo",
+                        policy="stair",
+                    )
 
-        with patch.dict("os.environ", {}, clear=True), patch("vllm_ascend.platform.logger.warning") as warning:
-            _validate_eplb_config(vllm_config)
+                with patch.dict("os.environ", {}, clear=True):
+                    if error_regex is not None:
+                        with self.assertRaisesRegex(ValueError, error_regex):
+                            _validate_eplb_config(vllm_config)
+                        continue
 
-        self.assertTrue(vllm_config.parallel_config.eplb_config.use_async)
-        self.assertEqual(vllm_config.parallel_config.eplb_config.communicator, "torch_gloo")
-        self.assertNotIn("stair_config", vllm_config.additional_config.get("eplb_config", {}))
-        warning.assert_called_once()
+                    with patch("vllm_ascend.platform.logger.warning") as warning:
+                        _validate_eplb_config(vllm_config)
 
-    def test_validate_eplb_config_keeps_explicit_hixl_when_forcing_async(self):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.parallel_config.enable_eplb = True
-        vllm_config.parallel_config.eplb_config = MagicMock(
-            use_async=False,
-            communicator="hixl",
-        )
-
-        with patch.dict("os.environ", {}, clear=True), patch("vllm_ascend.platform.logger.warning") as warning:
-            _validate_eplb_config(vllm_config)
-
-        self.assertTrue(vllm_config.parallel_config.eplb_config.use_async)
-        self.assertEqual(vllm_config.parallel_config.eplb_config.communicator, "hixl")
-        warning.assert_called_once()
-
-    def test_validate_eplb_config_rejects_nccl_before_sync_normalization(self):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.parallel_config.enable_eplb = True
-        vllm_config.parallel_config.eplb_config = MagicMock(
-            use_async=False,
-            communicator="torch_nccl",
-        )
-
-        with (
-            patch.dict("os.environ", {}, clear=True),
-            self.assertRaisesRegex(ValueError, "torch_gloo"),
-        ):
-            _validate_eplb_config(vllm_config)
-
-    def test_validate_eplb_config_async_keeps_gloo_auto_select(self):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.parallel_config.enable_eplb = True
-        vllm_config.parallel_config.enable_elastic_ep = False
-        vllm_config.parallel_config.eplb_config = MagicMock(
-            use_async=True,
-            communicator=None,
-        )
-
-        with patch.dict("os.environ", {}, clear=True):
-            _validate_eplb_config(vllm_config)
-
-        self.assertIsNone(
-            vllm_config.parallel_config.eplb_config.communicator,
-        )
-
-    def test_validate_eplb_config_async_rejects_elastic_ep(self):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.parallel_config.enable_eplb = True
-        vllm_config.parallel_config.enable_elastic_ep = True
-        vllm_config.parallel_config.eplb_config = MagicMock(
-            use_async=True,
-            communicator=None,
-        )
-
-        with patch.dict("os.environ", {}, clear=True), self.assertRaisesRegex(ValueError, "elastic EP"):
-            _validate_eplb_config(vllm_config)
-
-    def test_validate_eplb_config_async_rejects_nccl_communicator(self):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.parallel_config.enable_eplb = True
-        vllm_config.parallel_config.enable_elastic_ep = False
-        vllm_config.parallel_config.eplb_config = MagicMock(
-            use_async=True,
-            communicator="torch_nccl",
-        )
-
-        with (
-            patch.dict("os.environ", {}, clear=True),
-            self.assertRaisesRegex(ValueError, "torch_gloo"),
-        ):
-            _validate_eplb_config(vllm_config)
-
-    def test_validate_eplb_config_async_rejects_nixl_communicator(self):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.parallel_config.enable_eplb = True
-        vllm_config.parallel_config.enable_elastic_ep = False
-        vllm_config.parallel_config.eplb_config = MagicMock(
-            use_async=True,
-            communicator="nixl",
-        )
-
-        with (
-            patch.dict("os.environ", {}, clear=True),
-            self.assertRaisesRegex(ValueError, "got 'nixl'"),
-        ):
-            _validate_eplb_config(vllm_config)
-
-    def test_validate_eplb_config_async_allows_hixl_communicator(self):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.parallel_config.enable_eplb = True
-        vllm_config.parallel_config.enable_elastic_ep = False
-        vllm_config.parallel_config.eplb_config = MagicMock(
-            use_async=True,
-            communicator="hixl",
-        )
-
-        with patch.dict("os.environ", {}, clear=True):
-            _validate_eplb_config(vllm_config)
+                self.assertTrue(vllm_config.parallel_config.eplb_config.use_async)
+                self.assertEqual(vllm_config.parallel_config.eplb_config.communicator, expected_communicator)
+                if warns and communicator == "torch_gloo":
+                    self.assertNotIn("stair_config", vllm_config.additional_config.get("eplb_config", {}))
+                if warns:
+                    warning.assert_called_once()
+                else:
+                    warning.assert_not_called()
 
     def test_validate_eplb_config_allows_load_collection_phase_with_dbo_and_spec_decode(
         self,

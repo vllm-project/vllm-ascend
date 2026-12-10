@@ -97,6 +97,15 @@ HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint
     uint64_t lower = union_rows + 1;
     uint64_t upper = 1;
     while (upper <= union_rows) upper <<= 1;
+    // Grow power-of-2 hash table up to 16384 when UB easily allows it while
+    // keeping >= 36 KiB extra scratch for 512/1024-wide vectorized kernels.
+    // Eliminates 50% load-factor collisions on small-union shapes (e.g. MTP0/draft).
+    constexpr uint64_t kPreferredExtraBytes = 36 * 1024;
+    constexpr uint64_t kMaxAutoPow2Hash = 16384;
+    while (upper < kMaxAutoPow2Hash &&
+           resolver_arch22_scratch_bytes(hot, upper << 1) + kPreferredExtraBytes <= ub_budget) {
+        upper <<= 1;
+    }
     // The caller already validated that lower fits; keep the largest usable hash.
     while (lower < upper) {
         const uint64_t middle = (lower + upper + 1) / 2;

@@ -16,6 +16,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -73,10 +74,12 @@ def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
         retained = []
         for group in groups:
             builder = group.get_metadata_builder(0)
-            # These hooks run inside the common build and need the complete layer map.
-            if callable(getattr(builder, "prepare_step_metadata", None)):
-                return attn_groups, []
-            if isinstance(builder, AscendGDNAttentionMetadataBuilder) and builder.supports_update_block_table:
+            # Hook owners must stay in the build loop so their hooks are collected.
+            if (
+                isinstance(builder, AscendGDNAttentionMetadataBuilder)
+                and builder.supports_update_block_table
+                and not callable(getattr(builder, "prepare_step_metadata", None))
+            ):
                 key = (group.kv_cache_spec, type(builder))
                 if key in leaders:
                     followers.append((group_id, group, builder, leaders[key]))
@@ -600,9 +603,31 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         build_groups, followers = attn_groups, []
         if pcp_context is None and len(attn_groups) > 1:
             build_groups, followers = _partition_gdn_groups(attn_groups)
+
+        pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None
+        if followers:
+
+            def bind_gdn_followers(metadata: dict[str, Any]) -> None:
+                # Complete the layer map and graph state writes before step hooks run.
+                graph_updates: dict[GDNGraphStateUpdater, list] = {}
+                for group_id, group, builder, (first_layer, updater) in followers:
+                    updated = builder.update_block_table(
+                        metadata[first_layer],
+                        group.map_to_kernel_block_table(block_tables[group_id]),
+                        slot_mappings[group_id],
+                        graph_state_updates=graph_updates.setdefault(updater, []),
+                    )
+                    for layer_name in group.layer_names:
+                        metadata[layer_name] = updated
+                for updater, updates in graph_updates.items():
+                    if updates:
+                        updater.apply(updates)
+
+            pre_step_metadata_callback = bind_gdn_followers
+
         xlite_enabled = getattr(self, "_xlite_graph_enabled", False)
         decoder_replay = getattr(self, "decoder_replay", None)
-        metadata = build_attn_metadata(
+        return build_attn_metadata(
             attn_groups=build_groups,
             num_reqs=num_reqs,
             num_actual_reqs=input_batch.num_reqs,
@@ -631,17 +656,5 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             )
             if decoder_replay is not None or xlite_enabled
             else None,
+            pre_step_metadata_callback=pre_step_metadata_callback,
         )
-        graph_writes: dict[GDNGraphStateUpdater, list] = {}
-        for group_id, group, builder, (first_layer, updater) in followers:
-            updated = builder.update_block_table(
-                metadata[first_layer],
-                group.map_to_kernel_block_table(block_tables[group_id]),
-                slot_mappings[group_id],
-                graph_state_updates=graph_writes.setdefault(updater, []),
-            )
-            for layer_name in group.layer_names:
-                metadata[layer_name] = updated
-        for updater, writes in graph_writes.items():
-            updater.apply(writes)
-        return metadata

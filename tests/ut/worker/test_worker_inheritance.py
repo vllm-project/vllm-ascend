@@ -476,6 +476,8 @@ def test_prefill_decode_warmup_before_capture(
 
     worker.model_runner = SimpleNamespace(
         capture_model=startup.capture_model,
+        # Skips the post-capture sampler warmup, covered in test_worker_v1.py.
+        is_pooling_model=True,
         eplb=SimpleNamespace(suppress=suppress_eplb),
         supports_v2_triton_warmup=lambda: runner_supports_warmup,
         kernel_warmup_context=warmup_context,
