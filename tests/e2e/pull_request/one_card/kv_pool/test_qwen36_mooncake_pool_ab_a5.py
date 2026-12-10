@@ -55,9 +55,9 @@ POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
 MIN_POOL_HIT_TOKENS = 8 * POOL_BLOCK_SIZE
 CASE_NAME = "qwen36_27b_w8a8_tp2_mooncake"
 # The workflow job allows 120 minutes. A hung pool or engine start would hold
-# the a5-8 runner that long, so end the case after 30 minutes and keep the
+# the a5-8 runner that long, so end the case after 20 minutes and keep the
 # partial log instead.
-CASE_TIMEOUT_SECONDS = 30 * 60
+CASE_TIMEOUT_SECONDS = 20 * 60
 
 
 def _start_case_timeout(seconds: int) -> None:
