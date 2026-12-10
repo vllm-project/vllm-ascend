@@ -20,6 +20,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
     _RESERVATION_TTL_SECONDS,
     MooncakeECConfig,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakeConnectorMetadata
 from vllm.distributed.ec_transfer.ec_connector.mooncake.producer import (
     ProducerPushManager,
     ProducerPushRecord,
@@ -53,6 +54,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get i
     AscendECMooncakeWorkerMetadata,
     AsyncStoreGetExecutor,
 )
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.load_ack import LoadGeneration, send_load_acks
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import (
     AscendConsumerMemoryPool,
     AscendContiguousAllocator,
@@ -206,6 +208,8 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         # this constructor returns. Reuse control/lifecycle initialization and
         # replace device objects before services, registration or native I/O.
         super().__init__(vllm_config)
+        self._loaded_generations: set[LoadGeneration] = set()
+        self._failed_load_generations: set[LoadGeneration] = set()
         self._output_store: AscendDeferredStoreBackend | None = None
         self._buffer_device = config.buffer_device
         self._transfer = AscendMooncakeTransfer(get_ip(), device_index)
@@ -228,6 +232,36 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         )
         self._use_store_independent_te = False
         self._control_thread = threading.local()
+
+    def start_load_caches(
+        self,
+        metadata: ECMooncakeConnectorMetadata,
+        encoder_cache: dict[str, torch.Tensor],
+        **kwargs: Any,
+    ) -> None:
+        if not isinstance(metadata, AscendECMooncakeConnectorMetadata) or not metadata.load_generations:
+            super().start_load_caches(metadata, encoder_cache, **kwargs)
+            return
+        new_remote_loads = {
+            spec.transfer_id for spec in metadata.loads if not spec.local and spec.mm_hash not in encoder_cache
+        }
+        super().start_load_caches(metadata, encoder_cache, **kwargs)
+        if not self._is_receiving_rank:
+            return
+        early = []
+        for generation in metadata.load_generations.values():
+            mm_hash = generation.mm_hash
+            if mm_hash in self._failed_loads:
+                self._failed_loads.remove(mm_hash)
+                self._failed_load_generations.add(generation)
+            elif mm_hash in self._completed_loads:
+                self._completed_loads.remove(mm_hash)
+                self._loaded_generations.add(generation)
+                pinned = self._consumer_memory.record_load_generation(generation, encoder_cache[mm_hash])
+                if pinned and generation.transfer_id in new_remote_loads:
+                    early.append(generation)
+        if early and metadata.load_ack_address is not None:
+            send_load_acks(metadata.load_ack_address, self._tp_rank, early)
 
     def start_save_caches(
         self,
@@ -845,4 +879,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         metadata = self._async_store_get.extend_worker_metadata(base)
         if self.is_consumer:
             metadata.pool_full_transfers = self._reservations.drain_pool_full_transfers()
+            metadata.loaded_generations, self._loaded_generations = self._loaded_generations, set()
+            metadata.failed_load_generations, self._failed_load_generations = self._failed_load_generations, set()
+            metadata.reclaimed_generations = self._consumer_memory.drain_reclaimed_generations()
         return metadata

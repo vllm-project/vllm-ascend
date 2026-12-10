@@ -14,7 +14,9 @@ import torch
 from vllm.distributed.ec_transfer.ec_connector.mooncake.memory import (
     ConsumerMemoryPool,
     ContiguousAllocator,
+    MemoryAllocation,
     ProducerMemoryPool,
+    ResidentLease,
     StagedSources,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
@@ -22,6 +24,8 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
 )
 from vllm.logger import logger
 from vllm.utils.math_utils import round_up
+
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.load_ack import LoadGeneration
 
 ASCEND_DIRECT_MEMORY_ALIGNMENT = 2 * 1024 * 1024
 
@@ -83,6 +87,67 @@ class AscendConsumerMemoryPool(ConsumerMemoryPool):
         """Use the Ascend allocator with upstream receive-buffer bookkeeping."""
         super().__init__(capacity, transfer)
         self._allocator = allocator
+        self._load_generations: dict[str, LoadGeneration] = {}
+        self._reclaimed_generations: set[LoadGeneration] = set()
+
+    def record_load_generation(self, generation: LoadGeneration, tensor: torch.Tensor) -> bool:
+        """Associate a successful load with the exact pooled tensor it pinned."""
+        with self.lock:
+            allocation = self._residents.get(generation.mm_hash)
+            if allocation is None or allocation.tensor is not tensor:
+                return False
+            self._load_generations[generation.mm_hash] = generation
+            return True
+
+    def publish(
+        self,
+        mm_hash: str,
+        allocation: MemoryAllocation,
+        lease: ResidentLease[MemoryAllocation] | None = None,
+        *,
+        pin: bool = True,
+    ) -> MemoryAllocation:
+        with self.lock:
+            previous = self._residents.get(mm_hash)
+            if (
+                not pin
+                and lease is None
+                and previous is not None
+                and previous is not allocation
+                and previous.tensor.shape == allocation.tensor.shape
+                and previous.tensor.dtype == allocation.tensor.dtype
+            ):
+                # The reservation writer has completed. Its followers can
+                # lease the existing tensor without displacing a pinned view.
+                self._free(allocation)
+                return previous
+            published = super().publish(mm_hash, allocation, lease, pin=pin)
+            if previous is not self._residents.get(mm_hash):
+                generation = self._load_generations.pop(mm_hash, None)
+                if generation is not None:
+                    self._reclaimed_generations.add(generation)
+            return published
+
+    def _reclaim_locked(self, nbytes: int) -> tuple[int, int] | None:
+        if not self._load_generations:
+            return super()._reclaim_locked(nbytes)
+        # Tag only evictions from this call. An older bare reclaim for the
+        # same hash may still be waiting to go out in the next worker result.
+        pending, self._reclaimed = self._reclaimed, set()
+        try:
+            return super()._reclaim_locked(nbytes)
+        finally:
+            for mm_hash in self._reclaimed.intersection(self._load_generations):
+                self._reclaimed.remove(mm_hash)
+                self._reclaimed_generations.add(self._load_generations.pop(mm_hash))
+            pending.update(self._reclaimed)
+            self._reclaimed = pending
+
+    def drain_reclaimed_generations(self) -> set[LoadGeneration]:
+        with self.lock:
+            reclaimed = self._reclaimed_generations
+            self._reclaimed_generations = set()
+            return reclaimed
 
     def _record_release_event(self) -> torch.Event | None:
         """Fence prior NPU stream work before a receive region can be reused."""

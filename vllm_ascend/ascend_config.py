@@ -2053,6 +2053,7 @@ class SchedulerConfig:
     recompute_scheduler_enable: bool = False
     decoder_append_prefill_enable: bool = False
     enable_ec_mooncake_text_prefix_overlap: bool = False
+    enable_ec_mooncake_early_load_ack: bool = False
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)
     batch_job_sched_config: BatchJobSchedConfig = dataclasses.field(default_factory=BatchJobSchedConfig)
     dyntra_lb_config: DyntraLBConfig = dataclasses.field(default_factory=DyntraLBConfig)

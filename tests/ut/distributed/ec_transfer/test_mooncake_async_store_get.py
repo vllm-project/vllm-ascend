@@ -50,6 +50,8 @@ def _scheduler(max_bytes: int = 1024) -> AscendECMooncakeScheduler:
     scheduler._store_get_to_discard = set()
     scheduler._pool_full_transfers = OrderedDict()
     scheduler._pool_full_requests = set()
+    scheduler._load_ack_mailbox = None
+    scheduler._load_ack_transfers = None
     scheduler._is_producer = True
     scheduler._local_cache = set()
     return scheduler
