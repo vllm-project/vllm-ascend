@@ -237,6 +237,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/triton/test_gdn_prepare.py: 40
   tests/e2e/pull_request/two_card/ops/triton/test_glm5next_output_writeback.py: 40
   tests/e2e/pull_request/two_card/ops/triton/test_glm5next_state_gather_npu.py: 30
+  tests/e2e/pull_request/two_card/test_glm5next_dcp_pool_indices.py: 60
   tests/e2e/pull_request/two_card/ops/triton/test_kda_state_copy_triton.py: 40
   tests/e2e/pull_request/two_card/ops/triton/test_l2norm.py: 40
   tests/e2e/pull_request/two_card/ops/triton/test_log_softmax.py: 30
