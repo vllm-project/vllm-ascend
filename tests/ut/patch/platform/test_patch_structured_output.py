@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib.util
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import vllm.v1.structured_output as structured_output
@@ -15,6 +16,23 @@ from vllm_ascend.patch.platform import patch_structured_output
 from vllm_ascend.utils import vllm_version_is
 
 MODEL_CONFIG = SimpleNamespace(is_diffusion=False)
+
+
+@pytest.fixture(autouse=True)
+def stub_lm_format_enforcer(monkeypatch):
+    if not vllm_version_is("0.34.0") or importlib.util.find_spec("lmformatenforcer") is not None:
+        return
+    # vLLM v0.34.0 imports this optional backend while validating sampling
+    # params. Stub the package so the release-lane tests still run their
+    # assertions without requiring the lm-format-enforcer dependency.
+    lmformatenforcer = ModuleType("lmformatenforcer")
+    integrations = ModuleType("lmformatenforcer.integrations")
+    integration_vllm = ModuleType("lmformatenforcer.integrations.vllm")
+    lmformatenforcer.integrations = integrations
+    integrations.vllm = integration_vllm
+    monkeypatch.setitem(sys.modules, "lmformatenforcer", lmformatenforcer)
+    monkeypatch.setitem(sys.modules, "lmformatenforcer.integrations", integrations)
+    monkeypatch.setitem(sys.modules, "lmformatenforcer.integrations.vllm", integration_vllm)
 
 
 def allow_guidance_tokenizer(monkeypatch) -> None:
@@ -85,11 +103,6 @@ def make_request(backend: str):
 
 
 def validate_structured_outputs(params, config):
-    if vllm_version_is("0.34.0") and importlib.util.find_spec("lmformatenforcer") is None:
-        # vLLM 0.34.0 imports lm-format-enforcer unconditionally here; it is a
-        # vLLM test-only dependency that this image does not install, so the
-        # backend selection cannot run. Other structured-output tests still do.
-        pytest.skip("lm-format-enforcer test dependency is not installed")
     params._validate_structured_outputs(MODEL_CONFIG, config, tokenizer=object())
 
 

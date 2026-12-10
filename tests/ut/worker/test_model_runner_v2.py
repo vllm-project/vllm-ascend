@@ -1070,21 +1070,23 @@ def test_pool_closes_dump_cycle_for_pooling_models():
     debugger.step.assert_called_once_with()
 
 
+@pytest.mark.parametrize("allow_skip_drafts", [False, True])
 @pytest.mark.parametrize("is_profile", [False, True])
 @pytest.mark.parametrize("lmhead_tp", [False, True])
-def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp):
+def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp, allow_skip_drafts):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
     runner._debugger_started = True
     runner.max_num_tokens = runner.max_num_reqs = 8
     runner.speculator = None
     outputs = (Mock(), Mock())
+    dummy_kwargs = {} if vllm_version_is("0.34.0") else {"allow_skip_drafts": allow_skip_drafts}
 
     with (
         patch.object(GPUModelRunner, "_dummy_run", return_value=outputs) as parent_dummy_run,
         patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=lmhead_tp),
     ):
-        result = runner._dummy_run(8, is_profile=is_profile, skip_eplb=True)
+        result = runner._dummy_run(8, is_profile=is_profile, skip_eplb=True, **dummy_kwargs)
 
     assert result[0] is outputs[0]
     assert result[1] is outputs[1]
@@ -1105,7 +1107,7 @@ def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp):
             context_len=0,
             skip_eplb=True,
             is_profile=is_profile,
-            allow_skip_drafts=False,
+            allow_skip_drafts=allow_skip_drafts,
         )
     # Capture/profiling forwards must not leak into the first real step.
     debugger.step.assert_called_once_with(dump=False)

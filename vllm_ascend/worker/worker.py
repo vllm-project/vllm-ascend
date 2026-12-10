@@ -1491,12 +1491,15 @@ class NPUWorker(GPUWorker):
             # sent; its experts execute them and the operator counts them.
             # Keeping the record gate alive feeds that load to the
             # rearrangement instead of treating the idle replicas as empty.
+            kwargs = {}
+            if not vllm_version_is("0.34.0"):
+                kwargs["allow_skip_drafts"] = True
             self.model_runner._dummy_run(
                 num_tokens,
                 uniform_decode=True,
                 skip_gdn_state_update=True,
                 keep_eplb_recording=True,
-                allow_skip_drafts=True,
+                **kwargs,
             )
 
     def probe_forward(self) -> str | None:
