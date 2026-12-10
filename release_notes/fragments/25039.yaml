@@ -1,0 +1,6 @@
+pr: 25039
+entries:
+  - category: dependency
+    text: >-
+      Ubuntu and openEuler runtime images for Ascend A2, A3 and A5 include UCM 0.10.0.
+      To enable external KV caching, select UCMConnector with `--kv-transfer-config`.

@@ -74,7 +74,51 @@ UCM currently provides the following capabilities:
 
 ### UCM Installation
 
-**Please refer to the [official UCM installation guide for Ascend NPU](https://ucm.readthedocs.io/en/latest/user-guide/quick_start/#vllm-ascend).**
+The A2, A3 and A5 Dockerfiles preinstall UCM on Ubuntu and openEuler. For example,
+`uc-manager[cann921-a3]` selects the A3 runtime wheel for the local CPU architecture.
+This includes ordinary builds, nightly images, RCs and final releases.
+To enable prefix caching, configure the connector as shown below. For source installations
+or older images built before UCM was included, follow the [UCM installation guide for Ascend NPU](https://ucm.readthedocs.io/en/latest/user-guide/quick_start/#vllm-ascend).
+
+### Persistent prefix cache on one NPU
+
+Create a config and a cache directory on the host. Mount the cache at the same path on
+subsequent runs so another engine using the same model can reuse the prefix.
+
+```bash
+mkdir -p ucm-cache
+cat > ucm.yaml <<'YAML'
+ucm_connectors:
+  - ucm_connector_name: UcmPipelineStore
+    ucm_connector_config:
+      store_pipeline: "Cache|Posix"
+      storage_backends: /cache
+      cache_buffer_capacity_gb: 1
+      posix_io_engine: psync
+use_layerwise: false
+enable_event_sync: true
+YAML
+```
+
+Set `ASCEND_IMAGE` to the runtime image for your chip and OS, and set
+`MODEL_DIR` to the absolute path of a local model such as Qwen2.5-0.5B-Instruct.
+On a host configured with the Ascend container runtime, the following command selects
+device 0. For an A3 host, set `ASCEND_VISIBLE_DEVICES=0-1` in the command to expose
+both dies of the first NPU.
+
+```bash
+docker run --rm --runtime=ascend -e ASCEND_VISIBLE_DEVICES=0 --shm-size=4g \
+  -e ENABLE_UCM_PATCH=1 -e PYTHONHASHSEED=42 -p 8000:8000 \
+  -v "$MODEL_DIR:/model:ro" -v "$PWD/ucm.yaml:/config/ucm.yaml:ro" \
+  -v "$PWD/ucm-cache:/cache" "$ASCEND_IMAGE" \
+  vllm serve /model --host 0.0.0.0 --port 8000 --enable-prefix-caching \
+    --kv-transfer-config '{"kv_connector":"UCMConnector","kv_role":"kv_both","kv_connector_extra_config":{"UCM_CONFIG_FILE":"/config/ucm.yaml"}}'
+```
+
+Send a prompt long enough to fill several cache blocks, wait for the writes, then restart
+the container with the same model, configuration, hash seed and cache directory. Repeat
+the prompt and check the UCM request log for a positive `hit external` count. The
+`ucm:load_bytes_total` counter on `/metrics` records the worker-side load.
 
 ### PD Disaggregation Scenario
 
