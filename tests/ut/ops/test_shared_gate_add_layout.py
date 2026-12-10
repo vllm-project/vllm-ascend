@@ -33,8 +33,7 @@ def test_valid_split_restores_only_original_rows(validate_layout, rows, tp):
             validate_layout(rows, padding, tp, rank, shard_rows, routed_rows)
             # Simulate the kernel's tail mask and the final gather/unpad.
             restored.extend(
-                index if index < routed_rows else None
-                for index in range(rank * shard_rows, (rank + 1) * shard_rows)
+                index if index < routed_rows else None for index in range(rank * shard_rows, (rank + 1) * shard_rows)
             )
         assert restored[:rows] == list(range(rows))
 

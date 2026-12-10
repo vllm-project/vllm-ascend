@@ -36,9 +36,9 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, get_moe_comm_type_for_layer
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
 from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method, setup_moe_comm_method
@@ -840,9 +840,13 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
                 and not self._fused_output_is_reduced
             ):
-                # ALLGATHER returns TP-partial routed values. Move the same
-                # reduction that used to run after shared finalization here;
-                # never mix them into complete replicated shared values.
+                # forward_impl queued routed work on the current stream, so
+                # keep its reduction on that producer stream as well. Shared
+                # Gate-Up is already queued on its own stream; forward records
+                # routed_ready after this reduction and only the gate/add tail
+                # waits for it. Do not move the reduction to the shared stream.
+                # ALLGATHER returns TP-partial routed values, which must be
+                # reduced before adding complete replicated shared values.
                 routed_out = tensor_model_parallel_all_reduce(routed_out)
 
             gate_add_kwargs = {}
