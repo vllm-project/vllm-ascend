@@ -79,6 +79,10 @@ test_cases:
         threshold: 0.97
 
     test_content:
+      # Only the single-node loader defaults test_content to ["completion"]
+      # when absent; an explicit list replaces that default. Keep the
+      # completion smoke (asserts nonempty generated text) explicitly.
+      - completion
       - spec_decode_acceptance
     acceptance_rate:
       baseline: [0.794]
