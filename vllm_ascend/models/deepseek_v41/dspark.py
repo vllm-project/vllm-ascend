@@ -53,6 +53,7 @@ from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41DecoderLayer,
     DeepseekV41LayerRole,
     DeepseekV41SWAAttention,
+    prepare_mega_gate_image_mask,
 )
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.utils import normalize_deepseek_v41_config
@@ -326,7 +327,7 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
         pre_mix[:, 0] = 1.0
         last_layer = None
-        mhc_state = DecoderMHCState()
+        mhc_state = DecoderMHCState(image_token_mask=prepare_mega_gate_image_mask(input_ids, self.config))
         layers = tuple(self.layers.values())
         for idx, layer in enumerate(layers):
             last_layer = layer
@@ -443,6 +444,9 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             self.config.hidden_size,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
+        from vllm_ascend.models.deepseek_v41.deepgemm_lmhead import configure_deepgemm_lmhead
+
+        configure_deepgemm_lmhead(self.lm_head, vllm_config)
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.set_moe_parameters()
         from vllm_ascend.ascend_forward_context import MoECommType

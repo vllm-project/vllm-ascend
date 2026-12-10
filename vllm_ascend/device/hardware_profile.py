@@ -74,6 +74,8 @@ class HardwareCapability(Enum):
     CANN_MEGAMOE = auto()
     # Allow A5 MegaMoe's MXFP-only path and its A5-specific calling conventions.
     CANN_MEGAMOE_MXFP = auto()
+    # Allow the bundled Ascend DeepGEMM MegaMoE kernel for MXFP4 routed experts.
+    DEEPGEMM_MEGA_MOE = auto()
     # Fuse the shared expert into the MegaMoe operator (enable_fused_mc2=3).
     # The capability states that the platform can run the shared expert inside
     # the operator; which weight/scale family that payload uses is a property of
@@ -88,6 +90,9 @@ class HardwareCapability(Enum):
     # Optional flash_attn_npu_3 device-tiling ABI on A2/A3/A5.
     # Model eligibility is checked separately by the attention selector.
     FLASH_ATTN_NPU_3 = auto()
+    # QFA INT8 paged attention (quant_flash_attn, quant_mode=12): the fused
+    # INT8 GQA operator only ships kernels for the A2/A3 arches.
+    QFA_INT8_PAGED_ATTENTION = auto()
     # Build CPU-affinity pools from the cluster-aware CPU topology.
     CLUSTER_CPU_TOPOLOGY = auto()
     # Legacy implementation selector: install the 310P-specific operator overrides.
@@ -454,6 +459,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
                 HardwareCapability.RMS_NORM_CAST,
                 HardwareCapability.NPU_TOP_K_TOP_P,
+                HardwareCapability.QFA_INT8_PAGED_ATTENTION,
                 # Atlas A2 provides the CANN MegaMoe operator for the INT
                 # quant paths (arch22 kernel, e.g.
                 # mega_moe_kernel_a2_bf16_w4a8.hpp). CANN_MEGAMOE_MXFP is
@@ -486,6 +492,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
                 HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
                 HardwareCapability.NPU_TOP_K_TOP_P,
+                HardwareCapability.QFA_INT8_PAGED_ATTENTION,
             },
         ),
         AscendDeviceType._310P: HardwareProfile(
@@ -541,6 +548,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
                     HardwareCapability.CANN_MEGAMOE,
                     HardwareCapability.CANN_MEGAMOE_MXFP,
+                    HardwareCapability.DEEPGEMM_MEGA_MOE,
                     HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                     HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,
                     HardwareCapability.FLASH_ATTN_NPU_3,

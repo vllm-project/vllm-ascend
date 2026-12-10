@@ -16,6 +16,8 @@
 #
 from __future__ import annotations
 
+import weakref
+
 import torch
 import torch.nn.functional as F
 from vllm import envs
@@ -28,7 +30,7 @@ from vllm.distributed import (
 from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
-from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack, get_layer_from_name
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -193,6 +195,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             self.moe_config.ep_group = get_ep_group()
             self.moe_config.mc2_group = get_mc2_group()
 
+        scheme = getattr(getattr(routed_experts, "quant_method", None), "quant_method", None)
+        setup_moe_comm_method(
+            self.moe_config, self.quant_type, packed_weights=getattr(scheme, "deepgemm_packed_weights", None)
+        )
+        if self.moe_config.deepgemm_mega_moe and (
+            shared_expert_gate is not None or routed_input_transform is not None or routed_output_transform is not None
+        ):
+            raise ValueError("DeepGEMM shared and routed experts must use the same input without a gate")
         self.ascend_shared_experts = None
         if shared_experts is not None:
             routed_experts.return_with_event = True
@@ -202,6 +212,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 self.quant_type,
                 self._quant_method,
             )
+            if self.moe_config.deepgemm_mega_moe:
+                routed_experts._deepgemm_mega_moe_shared_experts = weakref.ref(self.ascend_shared_experts)
             # Weight loading runs after construction, so the shared expert
             # hands out a live payload that it fills in once both shared
             # linears are rebuilt. Install it explicitly here: the routed
@@ -214,7 +226,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             ):
                 self._forward_entry = torch.ops.vllm.ascend_moe_forward_shared_sp
 
-        setup_moe_comm_method(self.moe_config)
         # Communication objects are shared across MoE layers. Keep the bound
         # activation with its owning layer when a later layer replaces them.
         self.routed_experts.mega_moe_activation_kwargs = getattr(
@@ -238,12 +249,30 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             tp_size=self.moe_config.tp_group.world_size,
         )
 
+    def mega_mhc_mx_output(self, x: torch.Tensor, image_token_mask: torch.Tensor | None = None):
+        """Resolve the routed scratch only when MoE will consume the same rows."""
+        backend = getattr(self.routed_experts, "_deepgemm_mega_moe", None)
+        if (
+            backend is None
+            # DeepGEMM's all-to-all prepare preserves nonempty local rows at TP1,
+            # even when the shared DP context advertises a larger padded count.
+            or (self.moe_config.tp_group.world_size > 1 and (_EXTRA_CTX.padded_num_tokens or 0) > x.shape[0])
+            or not self._megamoe_shared_expert_fused
+            or not self.is_internal_router
+            or not self.routed_experts.can_use_mega_gate(backend, self.gate, x, image_token_mask)
+        ):
+            return None
+        return backend.mx_activation_output(x)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         shared_experts_input: torch.Tensor | None = None,
+        *,
+        prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
+        image_token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Mirror of upstream ``MoERunner.forward`` (this class is instantiated
         through the OOT PluggableLayer dispatch of ``MoERunner``).
@@ -291,14 +320,31 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             )
             hidden_dim_unpadded = self.moe_config.hidden_dim_unpadded if self._quant_method.has_unpadded_output else 0
 
-        result = self._forward_entry(
-            hidden_states,
-            router_logits,
-            shared_experts_input,
-            input_ids,
-            self._encode_layer_name(),
-            hidden_dim_unpadded,
-        )
+        layer_name = self._encode_layer_name()
+        if prequantized_mx is None:
+            result = self._forward_entry(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                layer_name,
+                hidden_dim_unpadded,
+            )
+        else:
+            # The enclosing mHC+MoE custom op already owns these scratch
+            # views. Keep them within that op instead of exposing them in FX.
+            # Match the ordinary entry point's ordinal advance for mixed paths.
+            if isinstance(layer_name, str) and layer_name == "from_forward_context":
+                if get_layer_from_name(layer_name) is not self:
+                    raise RuntimeError(f"Unexpected MoE layer order for {self.layer_name}")
+            result = self._forward_impl(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                prequantized_mx=prequantized_mx,
+                image_token_mask=image_token_mask,
+            )
 
         #
         # Note: there are two all-reduce points below. They are mutually
@@ -681,6 +727,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         router_logits: torch.Tensor,
         shared_experts_input: torch.Tensor | None,
         input_ids: torch.Tensor | None = None,
+        *,
+        prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
+        image_token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         multistream_overlap = getattr(self.ascend_shared_experts, "multistream_overlap", False)
         with self._sequence_parallel_context(), super_kernel_scope(None, enabled=multistream_overlap):
@@ -696,6 +745,22 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
                 hidden_states, _, _ = self._maybe_pad_hidden_states(shared_experts_input, hidden_states)
 
+            backend = getattr(self.routed_experts, "_deepgemm_mega_moe", None)
+            if (
+                backend is not None
+                and self._megamoe_shared_expert_fused
+                and self.is_internal_router
+                and self.routed_experts.can_use_mega_gate(backend, self.gate, hidden_states, image_token_mask)
+            ):
+                routed_out, _ = self.routed_experts.forward_impl(
+                    hidden_states=hidden_states,
+                    router_logits=hidden_states,
+                    input_ids=input_ids,
+                    mega_gate=self.gate,
+                    prequantized_mx=prequantized_mx,
+                    image_token_mask=image_token_mask,
+                )
+                return None, routed_out
             shared_hidden_states = shared_experts_input if shared_experts_input is not None else hidden_states
             if self.ascend_shared_experts is None:
                 if self.is_internal_router:

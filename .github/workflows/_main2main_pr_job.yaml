@@ -44,8 +44,10 @@ name: Main2Main PR Job
 #              verification branch and the failed targets are routed through
 #              the repo's own select_tests.py (UT -> CPU groups, E2E -> the
 #              hardware each test belongs to).
-#   verify     _selected_tests.yaml over those groups, matrixed only over
-#              the vLLM versions the failures were seen on, rebased onto the
+#   verify     _selected_tests.yaml over those groups, one leg per
+#              (vllm version, runner group) pair the scan associated —
+#              each failed target runs on the version it failed on, not
+#              on every version of a cross product — rebased onto the
 #              upstream main sha the apply job pinned.
 #   write-back On a green (or skipped) verification, push the branch onto the
 #              PR head with a lease against the head the scan saw, write the
@@ -286,6 +288,9 @@ jobs:
       base-sha: ${{ steps.apply.outputs.base_sha }}
       vllm-versions: ${{ steps.apply.outputs.vllm_versions }}
       test-groups: ${{ steps.apply.outputs.test_groups }}
+      # One entry per (vllm version, that version's runner groups); the
+      # two flat outputs above stay for diagnostics and rollback.
+      verify-matrix: ${{ steps.apply.outputs.verify_matrix }}
     steps:
       - name: Checkout the install script
         uses: actions/checkout@v7
@@ -355,6 +360,18 @@ jobs:
             echo "base_sha=$(printf '%s' "$RESULT" | jq -r '.base_sha')"
             echo "vllm_versions=$(printf '%s' "$RESULT" | jq -c '.vllm_versions | fromjson')"
             echo "test_groups=$(printf '%s' "$RESULT" | jq -r '.test_groups')"
+            # verify_matrix is the scoped matrix (one leg per vLLM version,
+            # carrying only that version's runner groups).  An older
+            # main2main_flow that does not emit it still gets the exact
+            # legacy cross product synthesized here, so this yaml can never
+            # skip the verification an empty matrix would silently drop.
+            echo "verify_matrix=$(printf '%s' "$RESULT" | jq -c '
+              . as $r
+              | (.verify_matrix // []) as $m
+              | if ($m | length) > 0 then $m
+                else [($r.vllm_versions | fromjson)[] | {vllm_version: ., test_groups: $r.test_groups}]
+                end
+            ')"
           } >> "$GITHUB_OUTPUT"
 
   verify:
@@ -364,7 +381,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        vllm_version: ${{ fromJSON(needs.fix.outputs.vllm-versions) }}
+        # One leg per (vllm version, that version's runner groups): each
+        # failed target verifies on the version it failed on, not on every
+        # version of a cross product.  test_groups stays a JSON string
+        # inside each include entry, so the interpolation hands
+        # _selected_tests.yaml exactly the text the flat output carried.
+        include: ${{ fromJSON(needs.fix.outputs.verify-matrix) }}
     uses: ./.github/workflows/_selected_tests.yaml
     with:
       # The verification branch lives on the submitter-dev fork (public, so
@@ -374,7 +396,7 @@ jobs:
       ref: ${{ needs.fix.outputs.verify-branch }}
       base_sha: ${{ needs.fix.outputs.base-sha }}
       vllm: ${{ matrix.vllm_version }}
-      test_groups: ${{ needs.fix.outputs.test-groups }}
+      test_groups: ${{ matrix.test_groups }}
     secrets: inherit
 
   writeback:
