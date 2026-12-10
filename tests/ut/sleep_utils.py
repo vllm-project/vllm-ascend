@@ -16,8 +16,6 @@ must stay non-persistent, and must survive a deterministic discard/restore
 round trip.
 """
 
-from typing import Optional
-
 import torch
 from torch import nn
 
@@ -40,6 +38,6 @@ def level2_restore(model: nn.Module, saved: dict[str, torch.Tensor]) -> None:
             buffer.data.copy_(saved[name].data)
 
 
-def buffer_is_visible(model: nn.Module, tensor: Optional[torch.Tensor]) -> bool:
+def buffer_is_visible(model: nn.Module, tensor: torch.Tensor | None) -> bool:
     """Whether the sleep backup path can reach ``tensor`` through the module."""
     return any(buffer is tensor for _, buffer in model.named_buffers())
