@@ -25,7 +25,6 @@ from vllm_ascend.ops.triton.kda import chunked_verify
         (AscendDeviceType.A2, {}, False),
         (AscendDeviceType.A5, {}, False),
         (AscendDeviceType._310P, {}, False),
-        (AscendDeviceType.A3, {"use_recoverssm": False}, False),
         (AscendDeviceType.A3, {"num_spec": 1}, False),
         (AscendDeviceType.A3, {"num_spec": 6}, False),
         (AscendDeviceType.A3, {"pcp_size": 2}, False),
@@ -40,7 +39,7 @@ def test_chunked_verify_workspace_dispatch(monkeypatch, device_type, overrides, 
     manager = Mock()
     manager.get_persistent_resource.return_value = workspace
     monkeypatch.setattr(chunked_verify, "current_workspace_manager", lambda: manager)
-    layer_config = {"use_recoverssm": True, "num_spec": 3, "pcp_size": 1, "local_num_heads": 8, **overrides}
+    layer_config = {"num_spec": 3, "pcp_size": 1, "local_num_heads": 8, **overrides}
     state_dtype = layer_config.pop("state_dtype", torch.bfloat16)
     max_num_seqs = layer_config.pop("max_num_seqs", 16)
     layer = SimpleNamespace(
@@ -252,6 +251,12 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
             )
 
         monkeypatch.setattr(model_kda.RowParallelLinear, "__init__", init_static_row)
+    if not recover:
+
+        def unexpected_workspace(*args, **kwargs):
+            pytest.fail("Chunked Verify workspace initialization requires RecoverSSM")
+
+        monkeypatch.setattr(model_kda.Glm5NextLinearAttention, "_init_chunked_verify_workspace", unexpected_workspace)
     layer = model_kda.Glm5NextLinearAttention(config, vllm_config, prefix="model.layers.0.linear_attn")
     assert layer.use_recoverssm is recover
     assert layer._needs_output_buffer is needs_output_buffer

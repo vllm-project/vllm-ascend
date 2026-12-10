@@ -385,7 +385,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )
 
     def _init_chunked_verify_workspace(self, max_num_seqs: int) -> KDAChunkedVerifyWorkspace | None:
-        if not self.use_recoverssm or self.pcp_size != 1:
+        if self.pcp_size != 1:
             return None
         if not get_current_hardware_profile().supports(HardwareCapability.KDA_CHUNKED_VERIFY):
             return None
@@ -509,13 +509,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.A_log = nn.Parameter(torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32))
         set_weight_attrs(self.A_log, {"weight_loader": self._a_log_weight_loader})
         self.recoverssm_records: AscendKDARecords | None = None
-        max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-        chunked_workspace = self._init_chunked_verify_workspace(max_num_seqs)
         if self.use_recoverssm:
             # Importing Kimi's package can load FLA and initialize an NPU.
             # Defer it until the worker has selected its device.
             from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords as KDARecords
 
+            max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+            chunked_workspace = self._init_chunked_verify_workspace(max_num_seqs)
             self.recoverssm_records = KDARecords.allocate(
                 max_num_seqs,
                 self.local_num_heads,
