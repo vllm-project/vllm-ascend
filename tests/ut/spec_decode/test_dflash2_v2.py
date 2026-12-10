@@ -292,19 +292,34 @@ def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeyp
         torch.testing.assert_close(metadata.block_tables[:num_reqs, 0], torch.tensor(order, dtype=torch.int32))
 
 
-def test_dflash2_uses_ascend_decode_metadata_update(monkeypatch):
+@pytest.mark.parametrize("backend_supports_update", [True, False])
+def test_dflash2_reuses_shared_decode_metadata_update(monkeypatch, backend_supports_update):
+    builder = SimpleNamespace(
+        supports_draft_decode_metadata_update=backend_supports_update,
+        update_draft_decode_metadata=lambda metadata: setattr(metadata, "decode_plan", "updated"),
+    )
+    group = AttentionGroup(
+        backend=SimpleNamespace(get_name=lambda: "CUSTOM"),
+        layer_names=["draft"],
+        kv_cache_spec=MagicMock(),
+        kv_cache_group_id=0,
+        metadata_builders=[builder],
+    )
+
+    def set_attn(self, *_args, **_kwargs):
+        self.attn_groups = [[group]]
+        self._configure_decode_metadata_update()
+
     speculator = AscendDFlash2Speculator.__new__(AscendDFlash2Speculator)
-    speculator.num_query_per_req = 3
-    speculator.attn_backends = {}
-    speculator.supports_decode_metadata_update = False
-    monkeypatch.setattr(AscendDFlashSpeculator, "set_attn", lambda *_args, **_kwargs: None)
+    speculator.block_tables = SimpleNamespace(cp_size=1)
+    monkeypatch.setattr(AscendDFlashSpeculator, "set_attn", set_attn)
 
     speculator.set_attn(None, None, None, None, None)
-    assert speculator.supports_decode_metadata_update
+    assert speculator.supports_decode_metadata_update is backend_supports_update
 
-    metadata = {"draft": SimpleNamespace(actual_seq_lengths_q=[])}
+    metadata = {"draft": SimpleNamespace(decode_plan=None)}
     speculator._update_draft_decode_metadata(metadata, 2)
-    assert metadata["draft"].actual_seq_lengths_q == [3, 6]
+    assert metadata["draft"].decode_plan == "updated"
 
 
 def test_patch_swaps_upstream_selector_walk_kernel():
