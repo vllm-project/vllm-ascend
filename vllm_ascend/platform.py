@@ -32,6 +32,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
+import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import (
     KVPPConfig,
     StairConfig,
@@ -941,8 +942,9 @@ class NPUPlatform(Platform):
         _validate_initial_dcp_kv_interleave(vllm_config)
         _validate_sequence_parallelism(vllm_config)
 
-        # 10.Set pytorch NPU allocator env (vllm_config)
+        # 10.Set pytorch NPU allocator env and CANN host ACLNN OpExecCache limit (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
+        _set_aclnn_cache_limit_env(vllm_config)
 
     @classmethod
     def set_additional_forward_context(
@@ -2158,6 +2160,70 @@ def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
             npu_alloc_configs += ",expandable_segments:True"
         os.environ["PYTORCH_NPU_ALLOC_CONF"] = npu_alloc_configs
         logger.info("Set PYTORCH_NPU_ALLOC_CONF=%s", npu_alloc_configs)
+
+
+# CANN libnnopbase.so OpExecCacheManager defaults ACLNN_CACHE_LIMIT to 10,000
+# (clamped internally to 10,000,000) and rejects new entries without eviction
+# once its primary Map-1 OpExecCache hash map reaches the limit. Startup
+# ACLGraph capture across many layers and token buckets can saturate 10,000
+# entries before serving begins, forcing permanent host-side GetWorkspaceSize
+# + Tiling cache misses on all subsequent uncaptured eager shapes. OpExecCache
+# lives in host CPU RAM (0 bytes of NPU HBM); InitCache() allocates only the
+# hash bucket pointer array upfront (next_prime(2 * limit) * 8 bytes, ~3.3 MB
+# at 205,632 and ~8.0 MB at the 500,000 cap) and entries allocate lazily.
+# Capping auto-sizing at 500,000 bounds worst-case long-running host RAM while
+# covering deep MoE/speculative models and future piecewise capture grids.
+_CANN_ACLNN_CACHE_DEFAULT = 10_000
+_CANN_ACLNN_CACHE_AUTO_MAX = 500_000
+_ACLNN_ENTRIES_PER_LAYER_PER_SHAPE = 16
+_ACLNN_EAGER_SHAPE_HEADROOM = 256
+
+
+def _compute_aclnn_cache_limit(vllm_config: VllmConfig) -> int:
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_text_config = (
+        getattr(model_config, "hf_text_config", None) or getattr(model_config, "hf_config", None)
+        if model_config is not None
+        else None
+    )
+    num_layers = 32
+    if hf_text_config is not None:
+        num_layers = int(getattr(hf_text_config, "num_hidden_layers", 32) or 32)
+
+    spec_config = getattr(vllm_config, "speculative_config", None)
+    draft_mc = getattr(spec_config, "draft_model_config", None) if spec_config is not None else None
+    if draft_mc is not None:
+        draft_hf = getattr(draft_mc, "hf_text_config", None) or getattr(draft_mc, "hf_config", None)
+        if draft_hf is not None:
+            num_layers += int(getattr(draft_hf, "num_hidden_layers", 2) or 2)
+        else:
+            num_layers += 2
+
+    comp_config = getattr(vllm_config, "compilation_config", None)
+    capture_sizes = getattr(comp_config, "cudagraph_capture_sizes", None) if comp_config is not None else None
+    num_capture_shapes = len(capture_sizes) if capture_sizes else 0
+    if draft_mc is not None and num_capture_shapes > 0:
+        # Draft models capture an additional bucket set alongside the target backbone.
+        num_capture_shapes *= 2
+
+    sched_config = getattr(vllm_config, "scheduler_config", None)
+    max_batched = 0
+    if sched_config is not None:
+        max_batched = int(getattr(sched_config, "max_num_batched_tokens", 0) or 0)
+    eager_headroom = min(max_batched, _ACLNN_EAGER_SHAPE_HEADROOM) if max_batched > 0 else _ACLNN_EAGER_SHAPE_HEADROOM
+
+    estimated = (num_capture_shapes + eager_headroom) * num_layers * _ACLNN_ENTRIES_PER_LAYER_PER_SHAPE
+    return max(_CANN_ACLNN_CACHE_DEFAULT, min(estimated, _CANN_ACLNN_CACHE_AUTO_MAX))
+
+
+def _set_aclnn_cache_limit_env(vllm_config: VllmConfig) -> None:
+    existing = envs_ascend.ACLNN_CACHE_LIMIT
+    if existing is not None and existing.strip() != "":
+        return
+    limit = _compute_aclnn_cache_limit(vllm_config)
+    if limit > _CANN_ACLNN_CACHE_DEFAULT:
+        os.environ["ACLNN_CACHE_LIMIT"] = str(limit)
+        logger.info("Set ACLNN_CACHE_LIMIT=%d", limit)
 
 
 def _disable_expandable_segments() -> None:
