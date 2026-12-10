@@ -32,7 +32,7 @@ from vllm_ascend.ops.triton.quantize_indexer_query import (
     quantize_indexer_query,
 )
 from vllm_ascend.ops.triton.quantize_mxfp4_indexer import quantize_mxfp4_indexer
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
     wait_for_device_metadata,
@@ -148,8 +148,12 @@ class DeepseekV41Indexer(nn.Module):
         # The MXFP8 linear method puts K first. QW needs output channels first
         # for both tensors, including when finalization runs again after a reload.
         if scale.shape[0] != self.n_heads * self.width:
-            weight.data = torch_npu.npu_format_cast(weight.data.T, ACL_FORMAT_FRACTAL_NZ)
-            scale.data = scale.data.transpose(0, 1)
+            # wq_b.weight is already [K, N] FRACTAL_NZ; transposing that view
+            # leaves a non-compact stride the fused prologue rejects.
+            weight_nd = torch_npu.npu_format_cast(weight.data, ACL_FORMAT_FRACTAL_ND)
+            weight.data = torch_npu.npu_format_cast(weight_nd.T.contiguous(), ACL_FORMAT_FRACTAL_NZ)
+            # MXFP8 scale buffer is (K/64, N, 2); the prologue wants compact [N, K/32].
+            scale.data = scale.data.transpose(0, 1).reshape(self.n_heads * self.width, -1).contiguous()
         head_weight = self.weights_proj.weight
         head_weight.data = torch_npu.npu_format_cast(head_weight.data, ACL_FORMAT_FRACTAL_NZ)
 
