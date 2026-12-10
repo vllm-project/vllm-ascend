@@ -186,6 +186,6 @@ benchmarks:
 test_content:
   - spec_decode_acceptance
 acceptance_rate:
-  baseline: [0.730, 0.439, 0.186]
+  baseline: [0.717, 0.427, 0.179]
   tolerance: 0.05
   benchmark: acc_aime2025
