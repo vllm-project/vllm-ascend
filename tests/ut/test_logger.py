@@ -407,7 +407,8 @@ class TestLoggerModule(TestBase):
 
             handler = RotatingAscendFileHandler(tmpdir, max_bytes=10**9, max_files=0, max_total_bytes=40)
             try:
-                self.assertFalse(os.path.exists(old))
+                # Another process's file is not deleted, even when it is stale.
+                self.assertTrue(os.path.isfile(old))
                 self.assertTrue(os.path.isfile(handler.baseFilename))
             finally:
                 handler.close()
@@ -437,7 +438,8 @@ class TestLoggerModule(TestBase):
             with patch("vllm_ascend.logger._pid_alive", side_effect=alive):
                 handler = RotatingAscendFileHandler(tmpdir, max_bytes=10**9, max_files=0, max_total_bytes=40)
             try:
-                self.assertFalse(os.path.exists(closed))
+                # Older segments of another live process stay on disk too.
+                self.assertTrue(os.path.isfile(closed))
                 self.assertTrue(os.path.isfile(active))
                 self.assertTrue(os.path.isfile(handler.baseFilename))
             finally:

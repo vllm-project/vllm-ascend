@@ -98,7 +98,7 @@ before any file is created with `{"file":{"enabled":false}}`.
 | `enable_prune` | bool | `false` | Apply rotation retention. When false, rotated segments are kept, and `max_files`/`max_total_bytes` are ignored.                                                                                                                                  |
 | `max_files` | int | `4` | Maximum number of log segments for this process. `0` means unlimited. Applied only when `enable_prune` is true.                                                                                                                                  |
 | `max_bytes` | int | `20971520` (20 MiB) | Size threshold for rotating the current file. A value of `0` makes every write eligible for rotation.                                                                                                                                            |
-| `max_total_bytes` | int | `268435456` (256 MiB) | Directory budget for all `vllm_ascend_*.log` files, including files left by earlier processes. `0` means unlimited. Applied only when `enable_prune` is true. The current file and the newest segment of another live process are never deleted. |
+| `max_total_bytes` | int | `268435456` (256 MiB) | Directory budget. `0` means unlimited. Applied only when `enable_prune` is true. Only this process's own closed segments are deleted; files left by other processes, and the file currently being written, are kept. |
 
 For a complete example and interaction with other output paths, see
 [Unified output directory](unified_output_directory.md#unified-output-directory).

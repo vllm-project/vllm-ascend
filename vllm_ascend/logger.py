@@ -485,14 +485,12 @@ class RotatingAscendFileHandler(logging.FileHandler):
         vllm_ascend_{timestamp}_{pid}_002.log       <- second file
         vllm_ascend_{timestamp}_{pid}_003.log       <- third file
 
-    ``max_files`` counts only this process's series, so tensor-parallel ranks
-    that share the directory do not delete each other. ``max_total_bytes`` is
-    the directory budget for every ``vllm_ascend_*.log``, including files left
-    by previous processes. Both default to 0, which keeps every segment. The
-    file this process is writing is never removed, and neither is the newest
-    segment of another process whose pid is still running. Closed segments,
-    including older segments of a live process, may be removed when a limit is
-    set. Zero or a negative limit disables that dimension.
+    ``max_files`` counts only this process's series. ``max_total_bytes`` is the
+    directory budget, but deletion is limited to this process's own closed
+    segments: another process's files, including a dead process's leftovers and
+    a symlink, are left in place. The file this process is writing is never
+    removed. Both limits default to 0, which keeps every segment. Zero or a
+    negative limit disables that dimension.
     """
 
     def __init__(
@@ -572,7 +570,8 @@ class RotatingAscendFileHandler(logging.FileHandler):
                 continue
             path = os.path.join(self._log_dir, name)
             try:
-                st = os.stat(path)
+                # lstat does not follow a symlink named like a log file.
+                st = os.lstat(path)
             except OSError:
                 continue
             if not stat.S_ISREG(st.st_mode):
@@ -627,14 +626,32 @@ class RotatingAscendFileHandler(logging.FileHandler):
         return protected
 
     def _unlink_closed(self, path: str) -> bool:
-        abspath = os.path.abspath(path)
-        if abspath == os.path.abspath(self.baseFilename):
+        """Unlink one of this process's own closed segments.
+
+        Other processes' files stay on disk. ``os.remove`` is not used: it
+        follows a symlink, so a log-shaped link could delete a file outside
+        this directory. The directory entry is unlinked only after ``lstat``
+        shows a regular file whose name belongs to this process and still
+        sits in the log directory.
+        """
+        name = os.path.basename(path)
+        if _extract_pid(name) != os.getpid():
+            return False
+        directory = os.path.abspath(self._log_dir)
+        candidate = os.path.join(directory, name)
+        if os.path.abspath(candidate) == os.path.abspath(self.baseFilename):
+            return False
+        if os.path.dirname(os.path.abspath(candidate)) != directory:
             return False
         try:
-            os.remove(path)
-            print(f"[vllm-ascend][{os.getpid()}][debug]Removed log file success: {path}")
+            st = os.lstat(candidate)
         except OSError:
-            print(f"[vllm-ascend][{os.getpid()}][error]Removed log file failed: {path}")
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        try:
+            os.unlink(candidate)
+        except OSError:
             return False
         return True
 
