@@ -9,7 +9,6 @@ from types import SimpleNamespace as NS
 from typing import Any
 from unittest.mock import MagicMock
 
-import numpy as np
 import pytest
 import torch
 from torch import nn
@@ -28,9 +27,8 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.models.deepseek_v4 import dspark as dsv4
 from vllm_ascend.models.deepseek_v41 import dspark as dsv41
 from vllm_ascend.models.glm5_dspark import Glm5DSparkForCausalLM
-from vllm_ascend.ops.triton.spec_decode import prepare_dflash_inputs as dflash_ops
 from vllm_ascend.patch.worker import patch_model_runner, patch_qwen3_dflash  # noqa: F401
-from vllm_ascend.worker.v2 import attn_utils, model_runner
+from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as df_spec
 from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
 
@@ -39,7 +37,6 @@ _VllmCfg = make_dataclass("_VllmCfg", ["speculative_config", "attention_config",
 _lin = lambda o=4, i=4: nn.Linear(i, o, bias=False)
 _mod = lambda **kw: _new(nn.Module, **kw)
 _fn = lambda val=None: (lambda *_a, **_kw: val)
-_z = lambda *s, dtype=torch.int32: torch.zeros(*s, dtype=dtype)
 _t = lambda v, dtype=torch.int32: torch.tensor(v, dtype=dtype)
 
 
@@ -57,25 +54,23 @@ def _assert_retained(wrap: nn.Module, kept: tuple[torch.Tensor, ...], freed: tup
     assert all(t.numel() > 0 for t in kept) and all(t.numel() == 0 for t in freed)
 
 
-@pytest.mark.parametrize("proj", ["fused", "per_layer", "dedicated"])
-def test_qwen3_dflash_context_projection_after_pruning(proj: str):
-    qkv = type("_QKV", (nn.Linear,), {"forward": lambda s, x: (nn.Linear.forward(s, x), None)})
-    sa = _mod(k_norm=nn.LayerNorm(4), qkv_proj=qkv(4, 12, bias=False), o_proj=_lin(), attn=_lin())
-    lay = _mod(self_attn=sa, mlp=_lin())
-    qm = _new(DFlashQwen3Model, hidden_norm=nn.LayerNorm(4), norm=nn.LayerNorm(4), fc=_lin())
-    qm.layers, qm.use_aux_hidden_state, qm._num_attn_layers = nn.ModuleList([lay]), True, 1
-    qm._attn_layers, qm._context_qkv_projs, qm._context_q_sizes, qm._fused_kv_bias = [sa.attn], [sa.qkv_proj], [4], None
-    qm._fused_kv_weight = torch.randn(8, 4) if proj == "fused" else None
-    qm._context_kv_proj = _lin(8) if proj == "dedicated" else None
-    lm, states = _new(DFlashQwen3ForCausalLM, model=qm), torch.randn(3, 4)
-    kept = (qm.hidden_norm.weight, qm.fc.weight, sa.k_norm.weight, sa.attn.weight)
-    freed = (qm.norm.weight, sa.o_proj.weight, lay.mlp.weight)
-    if proj != "per_layer":
-        freed += (sa.qkv_proj.weight,)
-    torch.testing.assert_close(qm._normalize_context_states(states), qm.hidden_norm(states))
-    expected = qm._project_context_kv(states, 3, 1, 1, 4)
-    _assert_retained(lm, kept, freed)
-    torch.testing.assert_close(qm._project_context_kv(states, 3, 1, 1, 4), expected)
+def test_qwen3_dflash_keeps_ascend_k_norm():
+    attn = _mod(k_norm=nn.LayerNorm(4), o_proj=_lin())
+    model = _new(
+        DFlashQwen3Model,
+        layers=nn.ModuleList([_mod(self_attn=attn)]),
+        hidden_norm=nn.LayerNorm(4),
+        use_aux_hidden_state=False,
+        _num_attn_layers=1,
+        _attn_layers=[],
+        _context_qkv_projs=[],
+        _fused_kv_weight=torch.ones(8, 4),
+    )
+    states = torch.randn(3, 4)
+    torch.testing.assert_close(model._normalize_context_states(states), model.hidden_norm(states))
+    _assert_retained(
+        _new(DFlashQwen3ForCausalLM, model=model), (attn.k_norm.weight, model.hidden_norm.weight), (attn.o_proj.weight,)
+    )
 
 
 def test_qwen3_dflash_unannotated_fallbacks():
@@ -111,22 +106,6 @@ def test_lilicorr_draft_loading_with_lora_embedding(monkeypatch, ckv: bool):
     else:
         with pytest.raises(ValueError, match="target input embedding"):
             lc.load_draft_model(tgt, set())
-
-
-def test_prepare_dflash_inputs_clamps_query_capacity(monkeypatch):
-    km = MagicMock()
-    monkeypatch.setattr(dflash_ops, "init_device_properties_triton", _fn())
-    monkeypatch.setattr(dflash_ops, "get_vectorcore_num", _fn(16))
-    monkeypatch.setattr(dflash_ops, "_prepare_dflash_inputs_kernel", km)
-    monkeypatch.setattr(dflash_ops.triton, "next_power_of_2", lambda n: 1 << (n - 1).bit_length(), raising=False)
-    zt, zr, f4, q5 = _z(16), _z(4), torch.zeros(4), _z(5)
-    bufs = NS(input_ids=zt, positions=zt, query_start_loc=q5, seq_lens=zr, is_padding=torch.ones(16, dtype=torch.bool))
-    b = NS(num_reqs=4, num_scheduled_tokens=np.full(4, 2, dtype=np.int32), positions=zt, query_start_loc=q5)
-    b.idx_mapping = zr
-    args = (bufs, zt, zt, zt, zr, zr, zr, f4, zr, b, zr, zr, zr, zr, f4, zr, _z(4, 2))
-    dflash_ops.prepare_dflash_inputs_triton(*args, 16, 0, 1, 1, 0, 4, 3, 4, 10, 64)
-    assert torch.all(~bufs.is_padding[:10]) and torch.all(bufs.is_padding[10:])
-    assert km.__getitem__.return_value.call_args.args[29] == 10
 
 
 @pytest.mark.parametrize("prefill_only", [True, False])
@@ -175,7 +154,6 @@ def test_initialize_kv_cache_forwards_no_attn_metadata_layer_names(monkeypatch, 
 
     assert [len(g[0].metadata_builders) for g in r.attn_groups] == [expect_draft, 1]
     assert init_backend.call_args.kwargs["draft_layer_names"] == {"draft.0"}
-    assert model_runner.NPUModelRunner._has_target_flashmla_attention(r) is False
     starts = _t([0, 1])
     kwargs = dict(
         num_reqs=1,

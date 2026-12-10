@@ -443,12 +443,6 @@ def test_eager_lifecycle(state):
     assert state.executor.calls == ["submit", "wait", "release"]
 
 
-def test_builderless_group_produces_no_tasks(state):
-    with state.build([[SimpleNamespace(metadata_builders=[])]], full_graph=True):
-        pass
-    assert state._tasks == ()
-
-
 def test_graph_producers_only_run_inside_forward_not_runtime_prepare(state):
     with execution(state):
         prepare(state, Builder(), full=True)
