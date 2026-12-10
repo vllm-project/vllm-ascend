@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 import torch
+from typing_extensions import override
 from vllm.config import ModelConfig, VllmConfig
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
@@ -61,29 +62,47 @@ def _contiguous_page_ranges(
     return local[low], remote[low], (stops - starts).astype(np.uint64)
 
 
+def _strided_indexer_page_ids(block_ids: list[int], pages: int, stride: int) -> list[int]:
+    return [(block_id // pages) * stride + block_id % pages for block_id in block_ids]
+
+
 class _HiSparsePullThread(MooncakePullRecvingThread):
+    @override
     def _append_spec_transfer_addresses(
         self,
-        spec_index,
-        remote_pcp_rank,
-        remote_tp_rank,
-        remote_pcp_size,
-        remote_tp_size,
-        remote_dcp_size,
-        transfer_entries_by_layer,
-        remote_metadata,
-        src_list,
-        dst_list,
-        length_list,
+        spec_index: int,
+        remote_pcp_rank: int,
+        remote_tp_rank: int,
+        remote_pcp_size: int,
+        remote_tp_size: int,
+        remote_dcp_size: int,
+        transfer_entries_by_layer: dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
+        remote_metadata: MooncakePPTransferMetadata,
+        src_list: list[npt.NDArray[np.uint64]],
+        dst_list: list[npt.NDArray[np.uint64]],
+        length_list: list[npt.NDArray[np.uint64]],
     ) -> Callable[[], None] | None:
-        if self.pcp_size != 1 or remote_dcp_size != 1:
-            raise ValueError("HiSparse Pull requires D PCP=1 and P DCP=1")
+        if self.pcp_size != 1:
+            raise ValueError("HiSparse Pull requires D PCP=1")
+        if remote_dcp_size > 1 and self.dcp_size != 1:
+            raise ValueError("HiSparse Pull from a DCP producer requires D DCP=1")
         host_layers = {
             pair: entries
             for pair, entries in transfer_entries_by_layer.items()
             if self.kv_cache_config.kv_cache_groups[self.group_indices[pair[0]]].host_resident
         }
         ordinary = {pair: entries for pair, entries in transfer_entries_by_layer.items() if pair not in host_layers}
+        if ordinary and isinstance(self.kv_cache_specs[spec_index], AscendSFAIndexerCacheSpec):
+            context = self.vllm_config.compilation_config.static_forward_context
+            for pair, entries in ordinary.items():
+                layer = context.get(self.layer_names[pair[0]])
+                pages = getattr(layer, "hisparse_pages_per_block", 1)
+                stride = getattr(layer, "hisparse_block_stride", 1)
+                if pages > 1 and stride != pages:
+                    ordinary[pair] = [
+                        (request_id, _strided_indexer_page_ids(local_ids, pages, stride), remote_ids)
+                        for request_id, local_ids, remote_ids in entries
+                    ]
         if ordinary:
             super()._append_spec_transfer_addresses(
                 spec_index,
@@ -105,6 +124,15 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         spec = self.kv_cache_specs[spec_index]
         peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         for (local_index, remote_index), entries in host_layers.items():
+            # The parent maps sequence stripes to kernel block IDs. Each Host
+            # destination must be a full page so that its bucket can reorder
+            # NoPE/RoPE in place as soon as the READ completes.
+            if remote_dcp_size > 1 and (
+                self.block_size_scales[local_index][0] != 1
+                or remote_metadata.layer_block_sizes[remote_index]
+                != spec.block_size * remote_metadata.block_size_scales[remote_index][0]
+            ):
+                raise ValueError("HiSparse DCP Pull requires one kernel block per Host Source page")
             self._append_host_layer_reads(
                 spec,
                 local_index,
@@ -125,7 +153,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         local_index,
         remote_index,
         remote_bases,
-        remote_metadata,
+        remote_metadata: "MooncakePPTransferMetadata",
         entries,
         *,
         local_chunks,
@@ -213,7 +241,9 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 tokens, row_bytes - first_component_bytes
             )
 
-    def _host_pull_components(self, spec, local_index, remote_index, bases, remote_metadata):
+    def _host_pull_components(
+        self, spec, local_index, remote_index, bases, remote_metadata: "MooncakePPTransferMetadata"
+    ):
         """Describe P's MLA components and their offsets within a D Host row."""
         if len(self.kv_caches_base_addr[local_index]) != 1 or len(bases) not in (1, 2):
             raise ValueError("HiSparse Pull requires one Host Source and one or two P components")
@@ -299,6 +329,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             for name in group.layer_names
         }
         caches = {name: cache for name, cache in kv_caches.items() if name not in excluded_layers}
+        self._indexer_pages: dict[str, int] = {}
         if self.kv_transfer_config.is_kv_consumer:
             self._prepare_destination_caches(caches, transfer_group_ids)
 
@@ -311,6 +342,10 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
                 continue
             logical_blocks = config.num_blocks_of(tensor)
             for name in layers:
+                if name in self._indexer_pages:
+                    # The bound indexer views include holes between manager blocks.
+                    # _prepare_destination_caches already validated their extent.
+                    continue
                 for cache in as_kv_cache_tensors(caches.get(name)):
                     if cache.shape[0] % logical_blocks:
                         raise ValueError(
@@ -347,7 +382,16 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             if group.role == "hisparse_indexer":
                 for name in group.layer_names:
                     stride = getattr(context[name], "hisparse_block_stride", 1)
-                    if stride > 1:
+                    pages = getattr(context[name], "hisparse_pages_per_block", 1)
+                    if pages > 1:
+                        if not isinstance(self, _HiSparsePDWorker):
+                            raise ValueError("Multi-page HiSparse indexer transfer requires Mooncake Pull")
+                        parts = as_kv_cache_tensors(caches[name])
+                        physical_pages = (config.num_blocks - 1) * stride + pages
+                        if stride < pages or any(cache.shape[0] != physical_pages for cache in parts):
+                            raise ValueError(f"Invalid HiSparse multi-page indexer layout for {name}")
+                        self._indexer_pages[name] = pages
+                    elif stride > 1:
                         caches[name] = [cache[::stride] for cache in as_kv_cache_tensors(caches[name])]
 
     def _set_host_handshake_layout(self) -> None:
@@ -362,6 +406,9 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             if group_id in host_groups:
                 parts = as_kv_cache_tensors(self.kv_caches[name])
                 scales[index] = [cache.shape[0] // host_blocks for cache in parts[: len(scales[index])]]
+            elif name in self._indexer_pages:
+                # Advertise scheduler subpages, excluding the holes in the alias.
+                scales[index] = [self._indexer_pages[name]] * len(scales[index])
         host_layers = tuple(sorted(name for i in host_groups for name in config.kv_cache_groups[i].layer_names))
         self.xfer_handshake_metadata = replace(
             metadata,

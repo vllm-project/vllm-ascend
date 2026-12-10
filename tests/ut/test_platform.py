@@ -30,6 +30,7 @@ from vllm_ascend.platform import (
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
     _setup_compile_backend,
+    _supports_single_sequence_hisparse_pd,
     _validate_deepseek_v4_tp_config,
     _validate_deepseek_v41_adaptive_config,
     _validate_draft_decode_context_parallel_config,
@@ -45,6 +46,43 @@ from vllm_ascend.utils import (
     dsv4_skips_indexer_topk,
     vllm_version_is,
 )
+
+
+@pytest.mark.parametrize(
+    ("max_num_seqs", "reserve_full_isl", "transport", "layerwise", "device_type", "expected"),
+    [
+        (1, True, "memfabric", False, AscendDeviceType.A3, True),
+        (2, True, "memfabric", False, AscendDeviceType.A3, False),
+        (1, False, "memfabric", False, AscendDeviceType.A3, False),
+        (1, True, "mooncake", False, AscendDeviceType.A3, False),
+        (1, True, "memfabric", True, AscendDeviceType.A3, False),
+        (1, True, "memfabric", False, AscendDeviceType.A5, False),
+    ],
+)
+def test_single_sequence_hisparse_pd_offload_exemption(
+    max_num_seqs, reserve_full_isl, transport, layerwise, device_type, expected
+):
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="MultiConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "HiSparseConnector"},
+                    {
+                        "kv_connector": "MooncakeConnectorV2",
+                        "kv_connector_extra_config": {"transfer_backend": transport, "use_layerwise": layerwise},
+                    },
+                ]
+            },
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs, scheduler_reserve_full_isl=reserve_full_isl),
+        attention_config=AttentionConfig(hisparse_config=HiSparseConfig()),
+        cache_config=SimpleNamespace(cache_dtype="int8"),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k31")),
+    )
+    with patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device_type)):
+        assert _supports_single_sequence_hisparse_pd(config) is expected
 
 
 def _dcp_kv_transfer_config(connector, *, block_size=None, interleave=None, legacy_interleave=1, dcp_size=8):

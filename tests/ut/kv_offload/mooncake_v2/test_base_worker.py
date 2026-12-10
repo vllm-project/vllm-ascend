@@ -472,20 +472,43 @@ def test_shared_storage_is_not_enough_to_identify_a_packed_page() -> None:
 
 
 @pytest.mark.parametrize("replication_size", [1, 2])
+@pytest.mark.parametrize("layout", ["unquantized", "split_c8", "packed_c8"])
 def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
     monkeypatch,
     replication_size: int,
+    layout: str,
 ) -> None:
     spec = make_sfa_indexer_spec(block_size=16, replication_size=replication_size)
-    cache = torch.empty((2 * replication_size, 16, 1, 8), dtype=torch.float16)
+    num_pages = 2 * replication_size
+    key_bytes = 16 * 8
+    scale_bytes = 16 * torch.float16.itemsize
+    if layout == "unquantized":
+        caches = [torch.empty((num_pages, 16, 1, 8), dtype=torch.float16)]
+    else:
+        spec = replace(spec, dtype=torch.int8, scale_dim=1, scale_dtype=torch.float16, cache_sparse_li_c8=True)
+        if layout == "packed_c8":
+            stride = key_bytes + scale_bytes
+            backing = torch.empty(num_pages * stride, dtype=torch.int8)
+            caches = [
+                backing.as_strided((num_pages, 16, 1, 8), (stride, 8, 8, 1)),
+                backing.view(torch.float16).as_strided(
+                    (num_pages, 16, 1, 1), (stride // 2, 1, 1, 1), storage_offset=key_bytes // 2
+                ),
+            ]
+        else:
+            caches = [
+                torch.empty((num_pages, 16, 1, 8), dtype=torch.int8),
+                torch.empty((num_pages, 16, 1, 1), dtype=torch.float16),
+            ]
+    payload_size = sum(cache.nbytes for cache in caches)
     config = KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[
             make_kv_cache_tensor(
-                size=cache.nbytes,
+                size=payload_size,
                 layers=["layer.0.indexer"],
-                layer_stride=cache.nbytes,
-                block_stride=cache.stride(0) * cache.element_size(),
+                layer_stride=payload_size,
+                block_stride=payload_size // num_pages,
             )
         ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0.indexer"], kv_cache_spec=spec)],
@@ -512,14 +535,17 @@ def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
         MagicMock(),
     )
 
-    worker.register_kv_caches({"layer.0.indexer": cache})
+    worker.register_kv_caches({"layer.0.indexer": caches})
 
     metadata = worker.xfer_handshake_metadata
     assert metadata is not None
     assert metadata.indexer_replication_sizes == [replication_size]
     assert metadata.layer_block_sizes == [16 * replication_size]
-    assert metadata.block_size_scales == [[replication_size]]
+    assert metadata.block_size_scales == [[replication_size] * len(caches)]
     assert metadata.layer_block_sizes[0] // metadata.block_size_scales[0][0] == spec.block_size
+    assert metadata.kv_caches_base_addr == [[cache.data_ptr() for cache in caches]]
+    assert metadata.block_strides == [[cache.stride(0) * cache.element_size() for cache in caches]]
+    assert metadata.block_lens == [[cache[0].nbytes for cache in caches]]
 
 
 @pytest.fixture(params=[False, True], ids=["single-tensor", "kv-pair"])
