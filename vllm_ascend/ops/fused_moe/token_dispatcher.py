@@ -39,6 +39,7 @@ from vllm_ascend.lora.fused_moe import (
     has_lora,
     postprocess_lora_indices,
     preprocess_lora_indices,
+    sync_ep_has_lora,
 )
 from vllm_ascend.lora.quant_moe import validate_quant_moe_lora_activation_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
@@ -551,7 +552,11 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
     ):
         use_mxfp_quant = token_dispatch_input.quant.is_mxfp
         with_quant = token_dispatch_input.quant.dispatch_with_quant
-        if has_lora(self.lora_context) and token_dispatch_input.quant.is_quant:
+        if (
+            self.lora_context is not None
+            and token_dispatch_input.quant.is_quant
+            and sync_ep_has_lora(self.lora_context, get_ep_group())
+        ):
             validate_quant_moe_lora_activation_input(
                 quant_type=token_dispatch_input.quant.quant_type,
                 hidden_states=token_dispatch_input.hidden_states,

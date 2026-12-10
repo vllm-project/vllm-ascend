@@ -53,8 +53,55 @@ _MOE_LORA_INDEX_FIELDS = (
 
 
 def has_lora(lora_context) -> bool:
-    """Return whether the current batch contains at least one LoRA token."""
-    return lora_context is not None and not lora_context.punica_wrapper.no_lora
+    """Return whether the current batch (or an EP peer rank) has active LoRA."""
+    if lora_context is None:
+        return False
+    punica_wrapper = lora_context.punica_wrapper
+    return (not punica_wrapper.no_lora) or bool(getattr(punica_wrapper, "_ep_has_lora", False))
+
+
+def reset_ep_lora_state(lora_manager) -> None:
+    """Clear cached per-step EP LoRA agreement on the punica wrapper."""
+    adapter_manager = getattr(lora_manager, "_adapter_manager", None)
+    punica_wrapper = getattr(adapter_manager, "punica_wrapper", None)
+    if punica_wrapper is not None:
+        punica_wrapper._ep_has_lora = None
+
+
+def sync_ep_has_lora(lora_context, ep_group) -> bool:
+    """Agree across the EP group whether any rank has active LoRA this step.
+
+    The agreed flag is cached on ``lora_context.punica_wrapper._ep_has_lora``
+    so later MoE layers in the same forward step reuse it without repeating
+    the collective.
+    """
+    if lora_context is None:
+        return False
+    punica_wrapper = lora_context.punica_wrapper
+    cached = getattr(punica_wrapper, "_ep_has_lora", None)
+    if cached is not None:
+        return bool(cached)
+
+    local_has_lora = not punica_wrapper.no_lora
+    ep_has_lora = local_has_lora
+    raw_world_size = getattr(ep_group, "world_size", 1) if ep_group is not None else 1
+    world_size = raw_world_size if isinstance(raw_world_size, int) else 1
+    if world_size > 1:
+        cpu_group = getattr(ep_group, "cpu_group", None)
+        if cpu_group is not None:
+            flag = torch.tensor([int(local_has_lora)], dtype=torch.int32, device="cpu")
+            torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX, group=cpu_group)
+            ep_has_lora = bool(flag.item())
+        else:
+            device_group = getattr(ep_group, "device_group", None)
+            if device_group is not None:
+                device = getattr(punica_wrapper, "device", "cpu")
+                flag = torch.tensor([int(local_has_lora)], dtype=torch.int32, device=device)
+                torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX, group=device_group)
+                ep_has_lora = bool(flag.item())
+
+    punica_wrapper._ep_has_lora = ep_has_lora
+    return ep_has_lora
 
 
 def reset_lora_indices(lora_context) -> None:

@@ -376,3 +376,105 @@ def test_mc2_comm_type_is_unsupported() -> None:
         extra_ctx.moe_comm_type = MoECommType.MC2
         with pytest.raises(NotImplementedError, match="AllGather TP"):
             quant_apply_mlp_with_moe_lora(mlp_compute_input=_make_input())
+
+
+@pytest.mark.parametrize("peer_has_lora", [True, False])
+def test_w8a8_all2all_idle_dp_peer_protocol_agreement_and_resident_lora(peer_has_lora: bool) -> None:
+    from vllm_ascend.lora.fused_moe import has_lora, sync_ep_has_lora
+    from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput
+    from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoETokenDispatchInput
+    from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp
+    from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithAll2AllV
+
+    punica = SimpleNamespace(no_lora=True, device=torch.device("cpu"))
+    lora_context = SimpleNamespace(
+        use_ep=True,
+        punica_wrapper=punica,
+        exchanged_lora_indices=torch.tensor([0, -1], dtype=torch.long),
+    )
+    ep_group = SimpleNamespace(world_size=2, cpu_group=object(), device_group=object())
+    dispatcher = object.__new__(TokenDispatcherWithAll2AllV)
+    dispatcher.lora_context = lora_context
+
+    hidden = torch.randn(2, 4, dtype=torch.bfloat16)
+    topk_weights = torch.ones(2, 1, dtype=torch.float32)
+    topk_ids = torch.zeros(2, 1, dtype=torch.int32)
+    dispatch_input = MoETokenDispatchInput(
+        hidden_states=hidden,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        routing=MoeRouterInput(
+            expert_map=None,
+            global_redundant_expert_num=0,
+            mc2_mask=None,
+            apply_router_weight_on_input=False,
+            pertoken_scale=None,
+        ),
+        quant=MoEQuantParams(quant_type=QuantType.W8A8),
+    )
+
+    preprocess_out = (
+        hidden.clone(),
+        torch.arange(2, dtype=torch.int32),
+        torch.tensor([2], dtype=torch.int64),
+        [2],
+        [2],
+        None,
+        hidden.shape,
+        hidden.shape,
+    )
+    fake_handle = Mock()
+
+    def _fake_all_reduce(tensor: torch.Tensor, op=None, group=None) -> None:
+        assert group is ep_group.cpu_group
+        assert tensor.device.type == "cpu"
+        tensor.fill_(1 if peer_has_lora else 0)
+
+    def _fake_all_to_all(tensor: torch.Tensor, output_splits, input_splits, group):
+        return None, tensor.clone(), fake_handle
+
+    with (
+        patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_ep_group", return_value=ep_group),
+        patch("torch.distributed.all_reduce", side_effect=_fake_all_reduce) as mock_all_reduce,
+        patch.object(dispatcher, "_dispatch_preprocess", return_value=preprocess_out),
+        patch.object(
+            DeviceOperator,
+            "npu_dynamic_quant",
+            return_value=(torch.ones(2, 4, dtype=torch.int8), torch.ones(2, dtype=torch.float32)),
+        ) as mock_dyn_quant,
+        patch("vllm_ascend.ops.fused_moe.token_dispatcher.async_all_to_all", side_effect=_fake_all_to_all) as mock_a2a,
+        patch("vllm_ascend.ops.fused_moe.token_dispatcher.all2all_lora_indices") as mock_a2a_lora,
+        patch.object(
+            dispatcher,
+            "_dispatch_postprocess",
+            return_value=(hidden, None, torch.arange(2, dtype=torch.int32)),
+        ) as mock_postprocess,
+    ):
+        dispatcher.token_dispatch(dispatch_input)
+        # Subsequent MoE layers in the same forward step reuse the cached agreement.
+        assert sync_ep_has_lora(lora_context, ep_group) is peer_has_lora
+
+    mock_all_reduce.assert_called_once()
+    mock_a2a_lora.assert_called_once()
+    assert punica.no_lora is True
+    assert punica._ep_has_lora is peer_has_lora
+    assert has_lora(lora_context) is peer_has_lora
+
+    if peer_has_lora:
+        # Busy peer has LoRA: idle rank must disable dispatch-side quantization
+        # (no FP32 scale all_to_all) and execute quantized MoE LoRA path.
+        mock_dyn_quant.assert_not_called()
+        assert mock_a2a.call_count == 1
+        assert mock_postprocess.call_args.args[3] is False
+
+        mlp_input = _make_input(expanded_row_idx=None, topk_ids=None, lora_context=lora_context)
+        sentinel = (torch.zeros(2, 4, dtype=torch.bfloat16), None)
+        with patch("vllm_ascend.lora.quant_moe.quant_apply_mlp_with_moe_lora", return_value=sentinel) as mock_quant:
+            out = apply_moe_mlp(mlp_input, quant_method=Mock())
+        assert out is sentinel
+        mock_quant.assert_called_once()
+    else:
+        # All EP ranks are base/idle: keep quantized dispatch (scale + int8 all_to_all).
+        mock_dyn_quant.assert_called_once()
+        assert mock_a2a.call_count == 2
+        assert mock_postprocess.call_args.args[3] is True

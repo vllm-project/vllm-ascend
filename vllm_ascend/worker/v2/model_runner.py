@@ -29,12 +29,13 @@ import numpy as np
 import torch
 from vllm.compilation import breakable_cudagraph
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
-from vllm.config import VllmConfig
+from vllm.config import LoRAConfig, VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
+from vllm.lora.layers import LoRAMapping, LoRAMappingType
 from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
@@ -109,6 +110,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
+from vllm_ascend.lora.fused_moe import reset_ep_lora_state
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
@@ -952,6 +954,7 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                reset_ep_lora_state(getattr(self, "lora_manager", None))
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
@@ -1403,6 +1406,15 @@ class NPUModelRunner(GPUModelRunner):
             input_batch,
             valid_state_slots=valid_state_slots,
         )
+        if getattr(self, "lora_config", None) is not None and getattr(
+            self, "_preserve_active_loras_in_dummy_run", False
+        ):
+            # DP sync / ACLGraph / DBO may pad the dummy batch beyond this rank's
+            # local decode_query_len. Refresh the all-zero mapping to cover the
+            # padded token count so punica indices stay in bounds and stale slots
+            # from the previous step are cleared.
+            padded_num_tokens = max(input_batch.num_tokens, input_batch.num_tokens_after_padding)
+            self._set_zero_lora_mapping(padded_num_tokens, max(1, input_batch.num_reqs))
         prepare_v41_dummy_ring_state(self, input_batch.num_reqs)
         slot_mappings = self._maybe_extend_slot_mappings(input_batch, slot_mappings)
         return block_tables, slot_mappings
@@ -1496,6 +1508,76 @@ class NPUModelRunner(GPUModelRunner):
         finally:
             self.input_buffers.dummy_num_tokens = previous_dummy_tokens
 
+    @contextmanager
+    def _preserve_dummy_active_loras(self, enabled: bool):
+        previous = getattr(self, "_preserve_active_loras_in_dummy_run", False)
+        self._preserve_active_loras_in_dummy_run = enabled
+        try:
+            yield
+        finally:
+            self._preserve_active_loras_in_dummy_run = previous
+
+    def _set_active_loras(
+        self,
+        prompt_lora_mapping: tuple[int, ...],
+        token_lora_mapping: tuple[int, ...],
+        lora_requests,
+        mapping_type: LoRAMappingType = LoRAMappingType.LANGUAGE,
+    ) -> None:
+        reset_ep_lora_state(getattr(self, "lora_manager", None))
+        super()._set_active_loras(prompt_lora_mapping, token_lora_mapping, lora_requests, mapping_type)
+
+    def _set_zero_lora_mapping(
+        self,
+        num_tokens: int,
+        num_reqs: int,
+        mapping_type: LoRAMappingType = LoRAMappingType.LANGUAGE,
+    ) -> None:
+        assert self.lora_manager is not None, "LoRA is not enabled"
+        reset_ep_lora_state(self.lora_manager)
+        prompt_lora_mapping = (0,) * max(1, num_reqs)
+        token_lora_mapping = (0,) * max(1, num_tokens)
+        lora_mapping = LoRAMapping(
+            token_lora_mapping,
+            prompt_lora_mapping,
+            is_prefill=True,
+            type=mapping_type,
+        )
+        self.lora_manager._adapter_manager.set_adapter_mapping(lora_mapping)
+
+    @contextmanager
+    def maybe_dummy_run_with_lora(
+        self,
+        lora_config: LoRAConfig | None,
+        num_scheduled_tokens: np.ndarray,
+        num_sampled_tokens: np.ndarray | None,
+        remove_lora: bool = True,
+        num_active_loras: int = 0,
+        mapping_type: LoRAMappingType = LoRAMappingType.LANGUAGE,
+    ):
+        if lora_config is not None and getattr(self, "_preserve_active_loras_in_dummy_run", False):
+            # DP idle step: keep active real LoRA weights/slots intact so remote
+            # EP AlltoAll tokens from active DP ranks hit real weights, while
+            # marking this rank's own dummy tokens as no-LoRA (id=0 -> slot=-1).
+            if num_sampled_tokens is None:
+                num_sampled_tokens = np.ones_like(num_scheduled_tokens, dtype=np.int32)
+            self._set_zero_lora_mapping(
+                int(np.sum(num_scheduled_tokens)),
+                int(np.sum(num_sampled_tokens)),
+                mapping_type=mapping_type,
+            )
+            yield
+            return
+        with super().maybe_dummy_run_with_lora(
+            lora_config,
+            num_scheduled_tokens,
+            num_sampled_tokens,
+            remove_lora=remove_lora,
+            num_active_loras=num_active_loras,
+            mapping_type=mapping_type,
+        ):
+            yield
+
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
         self,
@@ -1512,6 +1594,7 @@ class NPUModelRunner(GPUModelRunner):
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
         skip_ring = bool(kwargs.pop("skip_gdn_state_update", False))
+        preserve_active_loras = bool(kwargs.pop("preserve_active_loras", False))
         # An idle DP lockstep forward must keep recording: its experts
         # execute the tokens the other ranks dispatched, and gate-clearing
         # the forward would drop exactly that load from the rearrangement.
@@ -1531,6 +1614,7 @@ class NPUModelRunner(GPUModelRunner):
         with (
             # Preserve scheduled query tokens before PIECEWISE graph padding.
             self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
+            self._preserve_dummy_active_loras(preserve_active_loras),
             skip_ring_state_update(skip_ring),
             load_balance_ctx,
             recording_ctx,
