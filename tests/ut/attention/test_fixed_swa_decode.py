@@ -213,6 +213,7 @@ def test_sliding_layers_packed_with_full_layers_get_private_kv(monkeypatch, enab
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(attn_utils, "is_c8_mxfp_kv_quant", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(attn_utils, "is_qfa_int8_kv_quant", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(attn_utils, "requires_contiguous_pa_kv_cache", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(
         attn_utils,
