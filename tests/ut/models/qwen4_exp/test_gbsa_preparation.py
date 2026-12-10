@@ -2,6 +2,7 @@
 """CPU execution of the preparation kernel body; NPU compilation is tested separately."""
 
 import ast
+import runpy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -110,6 +111,7 @@ def load_cpu_preparation():
         if isinstance(node, ast.FunctionDef):
             node.decorator_list = []
     namespace = {
+        **runpy.run_path(str(source.with_name("qsa_layout.py"))),
         "torch": torch,
         "tl": language,
         "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
