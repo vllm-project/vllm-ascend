@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+import torch_npu
 from vllm.config.compilation import CUDAGraphMode
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.utils import CpuGpuBuffer
@@ -35,6 +36,7 @@ class SparseKVOffloadMetadata:
     ) -> None:
         self.req_ids_buffers: list[CpuGpuBuffer] = []
         self.token_to_req_buffers: list[CpuGpuBuffer] = []
+        self._metadata_upload_done: list[torch_npu.npu.Event | None] = [None] * num_steps
         if enabled:
             pin_memory = is_pin_memory_available()
             for _ in range(num_steps):
@@ -61,6 +63,11 @@ class SparseKVOffloadMetadata:
         num_tokens_padded = batch_desc.num_tokens if batch_desc.cg_mode == CUDAGraphMode.FULL else num_tokens
         req_ids_buffer = self.req_ids_buffers[step]
         token_to_req_buffer = self.token_to_req_buffers[step]
+        upload_done = self._metadata_upload_done[step]
+        if upload_done is not None:
+            # The previous proposal may still be uploading this pinned storage.
+            # Wait for the upload only, rather than the draft forward.
+            upload_done.synchronize()
         req_ids = input_batch.req_ids[:num_reqs]
         assert model_state._offload_request_identity is not None
         update_sparse_kv_offload_metadata(
@@ -75,6 +82,7 @@ class SparseKVOffloadMetadata:
             request_identity=model_state._offload_request_identity,
             is_dummy=getattr(input_batch, "is_dummy", False),
         )
+        self._metadata_upload_done[step] = torch_npu.npu.current_stream().record_event()
         pool_slots = model_state._offload_pool_slots
         pool_active = model_state._offload_pool_active
         stable_prefixes = getattr(model_state, "_offload_stable_prefixes", None)
