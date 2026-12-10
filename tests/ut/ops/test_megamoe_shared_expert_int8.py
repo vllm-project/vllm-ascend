@@ -151,6 +151,21 @@ def test_collect_rejects_mxfp_shared_on_a3_int8() -> None:
     assert runner._megamoe_shared_parts == {}
 
 
+def test_collect_rejects_unresolved_payload_family() -> None:
+    """An unset payload family must not be guessed from the shared weight dtype.
+
+    The gate that assigns the family wraps these linears, so this cannot happen
+    on the normal path; the guard keeps a future reordering from silently
+    treating an INT8 shared weight as MXFP (``None != "INT8"`` was true).
+    """
+    runner = _make_runner(QuantType.W8A8)
+    runner._megamoe_shared_payload_family = None
+    runner._collect_megamoe_shared_weight("w1", _shared_linear(torch.int8, QuantType.W8A8))
+
+    assert runner._megamoe_shared_fusion_disabled is True
+    assert runner._megamoe_shared_parts == {}
+
+
 def test_collect_int8_payload_matches_routed_scale_dtype() -> None:
     """The A3 INT8 payload must carry the same int64 scale container as routed."""
     runner = _make_runner(QuantType.W8A8)

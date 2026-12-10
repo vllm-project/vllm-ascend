@@ -431,6 +431,15 @@ class AscendSharedExperts:
         """
         if self._megamoe_shared_fusion_disabled:
             return
+        # The family is assigned by the gate that wraps these linears, so it is
+        # set whenever collection can run. Assert that invariant instead of
+        # letting a None fall through to one of the two layout branches.
+        payload_family = self._megamoe_shared_payload_family
+        if payload_family is None:
+            self._disable_megamoe_shared_fusion(
+                "the MegaMoe payload family was not resolved before the shared weight was collected"
+            )
+            return
         weight = linear.weight.data
         weight_dtype = weight.dtype
         is_int8 = weight_dtype == torch.int8
@@ -440,7 +449,9 @@ class AscendSharedExperts:
         # A checkpoint that quantizes the shared expert into the other family
         # cannot be expressed by the operator, and publishing it would also
         # skip the standalone forward, so fall back before rebuilding anything.
-        is_mxfp_payload = self._megamoe_shared_payload_family != "INT8"
+        # Compare against "MXFP" rather than "INT8": an unrecognized family must
+        # fall into the INT8 branch and be rejected there, not be treated as MXFP.
+        is_mxfp_payload = payload_family == "MXFP"
         if weight_dtype in (torch.uint8, torch.float8_e4m3fn) and not is_mxfp_payload:
             self._disable_megamoe_shared_fusion(
                 f"shared-expert weight dtype {weight_dtype} is an MXFP payload, but the "
@@ -681,7 +692,7 @@ class AscendSharedExperts:
                 "enable_fused_mc2=3, shared quant type %s, shared weight dtype %s).",
                 self._megamoe_shared_payload_family,
                 self._megamoe_shared_quant_type,
-                getattr(self, "_megamoe_shared_weight_dtype", "unknown"),
+                self._megamoe_shared_weight_dtype,
             )
         self._release_megamoe_redundant_shared_linear_weights()
 
