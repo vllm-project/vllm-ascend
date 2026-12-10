@@ -6,19 +6,16 @@
 
 import base64
 import json
-import os
 import subprocess
-import sys
 import urllib.error
 from pathlib import Path
 
 import pytest
+import refresh_ci_gate as rerun  # noqa: E402  (path set in conftest.py)
 import regex as re
 import yaml
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-import refresh_ci_gate as rerun  # noqa: E402
+import refresh_ci_gate as rerun  # noqa: E402  (path set in conftest.py)
 
 # Any label outside pr_test.yaml's run-enabling allowlist
 # (ci-run, ready-precise, main2main, ready-a5, skip_ci) yields an
@@ -170,7 +167,8 @@ def run(conclusion="failure", run_id=100, status="completed"):
 
 
 def workflow_jq(filename, step_id, variable):
-    workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / filename).read_text())
+    # The workflow files live next to scripts/, one level above this test dir.
+    workflow = yaml.safe_load((Path(__file__).resolve().parents[2] / filename).read_text())
     script = next(
         step["run"] for job in workflow["jobs"].values() for step in job.get("steps", []) if step.get("id") == step_id
     )
