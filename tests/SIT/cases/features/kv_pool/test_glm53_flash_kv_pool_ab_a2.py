@@ -287,31 +287,31 @@ def _loop_capacity_bytes(device: str) -> int:
 _BLOCK_SECTOR_BYTES = 512
 
 
-def _block_device_rw_bytes(device: str) -> tuple[int, int]:
-    """Bytes written to and read from a block device since boot, (0, 0) if unknown.
+def _block_device_written_bytes(device: str) -> int:
+    """Bytes written to a block device since boot, 0 when unknown.
 
     This is the storage tier's ground truth. The memcache service keeps its own
-    counters (evict / flush / SSD hits) in a log that the nightly artifact does
-    not collect, so a tier-3 verdict cannot show from the counters alone that
-    anything reached the disk: a run whose working set stays under the eviction
+    counters (evict / flush bytes) in a log that the nightly artifact does not
+    collect, so a tier-3 verdict cannot show from the counters alone that the
+    DRAM tier ever overflowed: a run whose working set stays under the eviction
     watermark is served from DRAM end to end and still reports the exact hit
     count. The kernel's ``/sys/block/<name>/stat`` is readable from the test
     container (the loop-device probe above already relies on that directory)
-    and counts every sector the device actually moved.
+    and counts every sector the device actually took.
     """
     name = device.rsplit("/", 1)[-1]
     try:
         with open(f"/sys/block/{name}/stat", encoding="ascii") as fh:
             fields = fh.read().split()
     except (OSError, ValueError):
-        return (0, 0)
+        return 0
     if len(fields) < 7:
-        return (0, 0)
+        return 0
     # The fields are, 1-based: 1 read I/Os, 2 read merges, 3 read sectors,
-    # 4 read ticks, 5 write I/Os, 6 write merges, 7 write sectors, 8 write
-    # ticks, ... (Documentation/admin-guide/iostats.rst), so 0-based read
-    # sectors is index 2 and write sectors is index 6.
-    return (int(fields[6]) * _BLOCK_SECTOR_BYTES, int(fields[2]) * _BLOCK_SECTOR_BYTES)
+    # 4 read ticks, 5 write I/Os, 6 write merges, 7 write sectors, ...
+    # (Documentation/admin-guide/iostats.rst), so 0-based write sectors is
+    # index 6.
+    return int(fields[6]) * _BLOCK_SECTOR_BYTES
 
 
 # The UBS IO DRAM headroom plus one pressure-prefix worth of evicted writes:
@@ -1140,7 +1140,7 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str, reset_local:
             "adds payload; use one distinct source sentence per prompt"
         )
         before_pressure = snapshot_metrics(runner)
-        writes_before, _ = _block_device_rw_bytes(MEMCACHE_UBSIO_DISK)
+        writes_before = _block_device_written_bytes(MEMCACHE_UBSIO_DISK)
         for ids in pressure_ids:
             _round(ids, 1)
         after_pressure = snapshot_metrics(runner)
@@ -1157,25 +1157,24 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str, reset_local:
             "working set, otherwise the tier-3 verdict does not cover the storage tier"
         )
         time.sleep(SSD_SETTLE_SECONDS)
-        writes_after, _ = _block_device_rw_bytes(MEMCACHE_UBSIO_DISK)
-        spilled_bytes = writes_after - writes_before
+        spilled_bytes = _block_device_written_bytes(MEMCACHE_UBSIO_DISK) - writes_before
         print(
-            f"[kv_pool_a2] {tag} storage tier: {MEMCACHE_UBSIO_DISK} wrote "
+            f"[kv_pool_a2] {tag} storage tier: DRAM tier overflowed, {MEMCACHE_UBSIO_DISK} took "
             f"{spilled_bytes / 1024**2:.1f}MiB during the pressure rounds and settle window "
             f"(watermark {MEMCACHE_EVICT_THRESHOLD_HIGH}/{MEMCACHE_EVICT_THRESHOLD_LOW}, "
             f"working set {_WORKING_SET_MB}MB on a {_SSD_TIER_MB}MB tier)",
             flush=True,
         )
-        # The exact hit count alone cannot tell a spilled-and-rewarmed prefix
-        # from one that never left DRAM: a run whose working set stays under the
+        # The exact hit count alone cannot tell an overflowed DRAM tier from one
+        # that never overflowed: a run whose working set stays under the eviction
         # watermark is served from DRAM end to end and still hits exactly. The
         # block device is the ground truth, so require that the pressure rounds
-        # actually reached it. Zero here means the tier-3 verdict covered the
-        # DRAM tier only, which is the false green this guards against.
+        # made the DRAM tier spill. Zero here means the tier-3 verdict covered
+        # the DRAM tier only, which is the false green this guards against.
         assert spilled_bytes > 0, (
-            f"[{tag}] nothing was written to {MEMCACHE_UBSIO_DISK} during the pressure rounds "
-            f"({spilled_bytes} bytes), so the working set never crossed the eviction watermark "
-            f"and the R2/R3 hits were served from DRAM. Recalibrate "
+            f"[{tag}] the DRAM tier did not overflow: nothing was written to {MEMCACHE_UBSIO_DISK} "
+            f"during the pressure rounds ({spilled_bytes} bytes), so the working set never crossed "
+            f"the eviction watermark and the R2/R3 hits were served from DRAM. Recalibrate "
             "KV_POOL_GLM53_PROMPT_MB_PER_RANK from this model's pool dram_used: the planned "
             f"{PROMPT_POOL_MB_PER_RANK}MB per prompt is too small for a "
             f"{_SSD_TIER_MB}MB tier at {MEMCACHE_EVICT_THRESHOLD_HIGH}%."
@@ -1215,30 +1214,11 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str, reset_local:
     state["r2_answer"] = _assert_semantic_answer(runner, hit1, f"{tag} R2")
 
     began = time.perf_counter()
-    reads_before_hit = 0
-    if state["ssd"]:
-        _, reads_before_hit = _block_device_rw_bytes(MEMCACHE_UBSIO_DISK)
     hit2 = _round(prompt_a)
     after = snapshot_metrics(runner)
     r3_seconds = time.perf_counter() - began
-    reads_after_hit = reads_before_hit
-    if state["ssd"]:
-        _, reads_after_hit = _block_device_rw_bytes(MEMCACHE_UBSIO_DISK)
     _assert_hit_exact(mid, after, expected, expected_alt, tag=f"{tag} R3")
     state["r3_answer"] = _assert_semantic_answer(runner, hit2, f"{tag} R3")
-    if state["ssd"]:
-        # Reported, not asserted: the settle window may already have rewarmed the
-        # spilled pages into DRAM, in which case R3 is legitimately served without
-        # touching the device. The spill itself is asserted above; this shows
-        # which of the two happened.
-        rewarm_bytes = reads_after_hit - reads_before_hit
-        state["ssd_read_bytes"] = rewarm_bytes
-        print(
-            f"[kv_pool_a2] {tag} storage tier: {MEMCACHE_UBSIO_DISK} read "
-            f"{rewarm_bytes / 1024**2:.1f}MiB during R3 "
-            f"({'served from the storage tier' if rewarm_bytes > 0 else 'already rewarmed into DRAM'})",
-            flush=True,
-        )
 
     _round(prompt_b)
     final = snapshot_metrics(runner)
@@ -1249,10 +1229,7 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str, reset_local:
     state["expected_hits"] = expected
     storage = ""
     if state["ssd"]:
-        storage = (
-            f" ssd_written={state['ssd_spilled_bytes'] / 1024**2:.1f}MiB"
-            f" ssd_read_during_r3={state['ssd_read_bytes'] / 1024**2:.1f}MiB"
-        )
+        storage = f" dram_overflowed_to_ssd={state['ssd_spilled_bytes'] / 1024**2:.1f}MiB"
     print(
         f"[kv_pool_a2] {tag} hit: expected_tokens={expected} (alt {expected_alt}) "
         f"r2_delta={mid.hits - before.hits:.0f} r3_delta={after.hits - mid.hits:.0f} "
@@ -1351,10 +1328,9 @@ def _leg_stats(p50: float, p95: float, throughput: float, state: dict[str, Any])
         "throughput": throughput,
     }
     if state.get("ssd"):
-        # Storage-tier evidence, so the artifact records whether the tier-3 leg
-        # reached the device without needing the memcache service log.
-        stats["ssd_written_bytes"] = int(state["ssd_spilled_bytes"])
-        stats["ssd_read_bytes"] = int(state["ssd_read_bytes"])
+        # Overflow evidence, so the artifact records whether the tier-3 leg made
+        # the DRAM tier spill without needing the memcache service log.
+        stats["ssd_spilled_bytes"] = int(state["ssd_spilled_bytes"])
     return stats
 
 
