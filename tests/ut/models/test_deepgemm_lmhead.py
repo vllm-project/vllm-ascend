@@ -66,7 +66,7 @@ def test_deepgemm_lmhead_projection(monkeypatch, rows, head_dtype, input_dtype, 
     hidden = torch.empty((rows, weight_shape[1]), device="meta", dtype=input_dtype)
     head = SimpleNamespace(weight=torch.empty(weight_shape, device="meta", dtype=weight_dtype))
     get_format = Mock(return_value=2)
-    monkeypatch.setattr(deepgemm_lmhead.torch_npu, "get_npu_format", get_format)
+    monkeypatch.setattr(deepgemm_lmhead.torch_npu, "get_npu_format", get_format, raising=False)
     native = Mock()
     monkeypatch.setattr(deepgemm_lmhead, "local_vocab_bf16", native)
 
@@ -89,9 +89,9 @@ def test_deepgemm_lmhead_weight_layout(monkeypatch, npu_format, strides, expecte
     hidden = torch.empty((64, 5120), device="meta", dtype=torch.bfloat16)
     weight = torch.empty_strided((129280, 5120), strides, device="meta", dtype=torch.bfloat16)
     head = SimpleNamespace(weight=weight)
-    monkeypatch.setattr(deepgemm_lmhead.torch_npu, "get_npu_format", Mock(return_value=npu_format))
+    monkeypatch.setattr(deepgemm_lmhead.torch_npu, "get_npu_format", Mock(return_value=npu_format), raising=False)
     cast = Mock()
-    monkeypatch.setattr(deepgemm_lmhead.torch_npu, "npu_format_cast", cast)
+    monkeypatch.setattr(deepgemm_lmhead.torch_npu, "npu_format_cast", cast, raising=False)
     native = Mock()
     monkeypatch.setattr(deepgemm_lmhead, "local_vocab_bf16", native)
 

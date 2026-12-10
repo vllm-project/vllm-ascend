@@ -56,9 +56,11 @@ def test_optional_head_projection(monkeypatch, has_hook, tp_size, has_bias, acce
         head.projection_hook = hook
     fallback = MagicMock()
     monkeypatch.setattr(LogitsProcessor, "_apply_head", fallback)
-    processor = AscendLogitsProcessor(16)
-
-    result = processor._apply_head(head, hidden, bias)
+    config = MagicMock()
+    config.model_config.head_dtype = None
+    with set_current_vllm_config(config):
+        processor = AscendLogitsProcessor(16)
+        result = processor._apply_head(head, hidden, bias)
 
     if has_hook and tp_size == 1 and not has_bias:
         hook.assert_called_once_with(head, hidden, processor.head_dtype)
