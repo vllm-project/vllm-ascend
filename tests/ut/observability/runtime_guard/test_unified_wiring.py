@@ -144,7 +144,7 @@ def test_runners_call_run_sample_phase():
     """Source contract: v2 sample_tokens must invoke the orchestrator via hooks."""
     from pathlib import Path
 
-    root = Path(__file__).resolve().parents[3] / "vllm_ascend"
+    root = Path(__file__).resolve().parents[4] / "vllm_ascend"
     v2 = (root / "worker" / "v2" / "model_runner.py").read_text(encoding="utf-8")
     hooks = (root / "observability" / "runtime_guard" / "hooks.py").read_text(encoding="utf-8")
     # v2 routes it through the shared decorator; the method body is the
