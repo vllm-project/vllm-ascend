@@ -233,7 +233,7 @@ def _scatter_qfa_kv_kernel(
         block = tl.load(block_ids_ptr + token * block_index_stride).to(tl.int64)
         pos = tl.load(pos_ids_ptr + token * pos_index_stride).to(tl.int64)
         src = work * num_frags * _LANE_BYTES + frag * _LANE_BYTES + lane
-        dst = block * block_stride + head * head_stride + pos * pos_stride + frag * frag_stride + lane
+        dst = block * block_stride + head * head_stride + pos * pos_stride + frag.to(tl.int64) * frag_stride + lane
         descale_dst = block * descale_block_stride + head * descale_head_stride + pos * descale_pos_stride
         tl.store(k_cache_ptr + dst, tl.load(key_ptr + src))
         tl.store(v_cache_ptr + dst, tl.load(value_ptr + src))
