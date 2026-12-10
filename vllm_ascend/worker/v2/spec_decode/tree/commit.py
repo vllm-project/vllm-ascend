@@ -181,9 +181,7 @@ class TreeCommitCoordinator:
     def _query(self):
         if self._query_tables is None:
             manager = self.runner.cudagraph_manager
-            self._query_tables = _build_query_tables(
-                [manager.hidden_states, *manager.aux_hidden_states]
-            )
+            self._query_tables = _build_query_tables([manager.hidden_states, *manager.aux_hidden_states])
         return self._query_tables
 
 
@@ -281,21 +279,13 @@ def _build_kv_tables(runner):
         "bases": _int64([t.data_ptr() for t, _ in layers], device),
         "stride0": _int64([t.stride(0) for t, _ in layers], device),
         "stride1": _int64([t.stride(1) for t, _ in layers], device),
-        "widths": torch.tensor(
-            [math.prod(t.shape[2:]) for t, _ in layers], dtype=torch.int32, device=device
-        ),
-        "capacity": torch.tensor(
-            [t.shape[0] for t, _ in layers], dtype=torch.int32, device=device
-        ),
+        "widths": torch.tensor([math.prod(t.shape[2:]) for t, _ in layers], dtype=torch.int32, device=device),
+        "capacity": torch.tensor([t.shape[0] for t, _ in layers], dtype=torch.int32, device=device),
         "group": torch.tensor([slot for _, slot in layers], dtype=torch.int32, device=device),
         "bt_bases": _int64([bt.data_ptr() for bt, _ in groups], device),
         "bt_strides": _int64([bt.stride(0) for bt, _ in groups], device),
-        "bt_block_size": torch.tensor(
-            [bs for _, bs in groups], dtype=torch.int32, device=device
-        ),
-        "bt_width": torch.tensor(
-            [bt.shape[1] for bt, _ in groups], dtype=torch.int32, device=device
-        ),
+        "bt_block_size": torch.tensor([bs for _, bs in groups], dtype=torch.int32, device=device),
+        "bt_width": torch.tensor([bt.shape[1] for bt, _ in groups], dtype=torch.int32, device=device),
         "layers": len(layers),
         "max_row": width,
         "dtype": dtype,
@@ -314,9 +304,7 @@ def _build_query_tables(tensors):
     return {
         "bases": _int64([t.data_ptr() for t in tensors], device),
         "strides": _int64([t.stride(0) for t in tensors], device),
-        "widths": torch.tensor(
-            [t.shape[1] for t in tensors], dtype=torch.int32, device=device
-        ),
+        "widths": torch.tensor([t.shape[1] for t in tensors], dtype=torch.int32, device=device),
         "max_row": max(t.shape[1] for t in tensors),
     }
 
@@ -347,9 +335,7 @@ def _compact_accepted_query_rows(
     dst_off = torch.arange(spec_len + 1, dtype=torch.long, device=device)
     dst_off = dst_off.unsqueeze(0).expand(num_reqs, -1)
     src_off = torch.cat([root, node.clamp(min=0)], dim=1)
-    valid = torch.cat(
-        [torch.ones((num_reqs, 1), dtype=torch.bool, device=device), node >= 0], dim=1
-    )
+    valid = torch.cat([torch.ones((num_reqs, 1), dtype=torch.bool, device=device), node >= 0], dim=1)
     valid = valid & active.unsqueeze(1)
     src_off = torch.where(valid, src_off, dst_off)
     src_idx = qsl.unsqueeze(1) + src_off
@@ -358,12 +344,7 @@ def _compact_accepted_query_rows(
     end = query_start_loc[1 : num_reqs + 1].to(dtype=torch.long).unsqueeze(1)
     q = qsl.unsqueeze(1)
     in_bound = (
-        (src_idx >= q)
-        & (src_idx < end)
-        & (dst_idx >= q)
-        & (dst_idx < end)
-        & (src_idx <= last)
-        & (dst_idx <= last)
+        (src_idx >= q) & (src_idx < end) & (dst_idx >= q) & (dst_idx < end) & (src_idx <= last) & (dst_idx <= last)
     )
     valid = valid & in_bound
     src_flat = src_idx.clamp(0, last).reshape(-1)
@@ -377,4 +358,3 @@ def _compact_accepted_query_rows(
         tensor[safe_dst[mask]] = moved[mask]
     query_positions[safe_dst[mask]] = positions[mask]
     return True
-

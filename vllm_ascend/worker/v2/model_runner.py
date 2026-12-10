@@ -372,9 +372,7 @@ class NPUModelRunner(GPUModelRunner):
             self.num_speculative_steps if vllm_version_is("0.34.0") else vllm_config.num_spec_tokens_for_verification
         )
         self.decode_query_len = (
-            tree_shape.target_verification_width
-            if tree_shape is not None
-            else verification_width + bonus_tokens
+            tree_shape.target_verification_width if tree_shape is not None else verification_width + bonus_tokens
         )
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
         # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally
@@ -1817,7 +1815,6 @@ class NPUModelRunner(GPUModelRunner):
                 query_start_loc,
                 draft_tokens,  # type: ignore[call-arg]
             )
-
 
     def postprocess_num_computed_tokens(self, input_batch: AscendInputBatch) -> None:
         super().postprocess_num_computed_tokens(input_batch)

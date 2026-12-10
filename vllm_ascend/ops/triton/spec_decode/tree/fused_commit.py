@@ -163,7 +163,5 @@ def _fused_tree_commit_kernel(
         tl.store(prev_sampled_ptr + idx, count)
         cols = tl.arange(0, W)
         col_mask = cols < K
-        values = tl.load(
-            path_ptr + r * path_stride_r + cols * path_stride_c, mask=col_mask, other=0
-        ).to(tl.int32)
+        values = tl.load(path_ptr + r * path_stride_r + cols * path_stride_c, mask=col_mask, other=0).to(tl.int32)
         tl.store(prev_path_ptr + idx * prev_path_stride_r + cols, values, mask=col_mask)

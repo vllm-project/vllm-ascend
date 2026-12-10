@@ -415,9 +415,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         if self._tree_prev_path is not None:
             from vllm_ascend.ops.triton.spec_decode.tree.state_commit import update_tree_acceptance_history_
 
-            update_tree_acceptance_history_(
-                self._tree_prev_path, self._tree_prev_num_sampled, idx_mapping
-            )
+            update_tree_acceptance_history_(self._tree_prev_path, self._tree_prev_num_sampled, idx_mapping)
         super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
 
     def _prepare_shared_gdn_tree(
