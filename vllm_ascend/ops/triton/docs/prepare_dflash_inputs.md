@@ -29,6 +29,12 @@
       `manager_block_id = block_table[req, block_index]`, and
       `slot = manager_block_id * block_stride + local_position % block_size`.
       For contiguous pages, `block_stride = block_size`.
+      With `circular_buffer=True`, each request has one manager block and
+      CP must be 1. Context and query positions use the same modulo mapping.
+      Context positions older than
+      `last_valid_pos + 1 + num_query_per_req - block_size` are assigned
+      `PAD_SLOT_ID`, preventing concurrent writes from an arbitrarily long
+      prefill from colliding with retained context or the next proposal.
       The slot is `PAD_SLOT_ID` when the rank does not own the position or
       `manager_block_id == 0`.
     - Query construction:

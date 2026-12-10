@@ -32,9 +32,12 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
+from vllm_ascend.ascend_config import resolve_draft_ring_cache
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
+from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.core.kv_cache_compat import get_group_layout
+from vllm_ascend.core.kv_cache_interface import AscendDraftRingSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
@@ -275,7 +278,16 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
                 self.attn_groups, inspect_mla_builders=vllm_version_is("0.34.0") or not self.context_kv_only
             )
-            install_ascend_dflash_input_preparation()
+            circular_buffer = resolve_draft_ring_cache(self.vllm_config)
+            if circular_buffer:
+                if set(attn_backends.values()) != {AscendFlashAttentionBackend}:
+                    raise ValueError("Draft rings require the CANN FlashAttn GQA backend.")
+                if not all(
+                    isinstance(get_group_layout(kv_cache_config.kv_cache_groups[group_id]), AscendDraftRingSpec)
+                    for group_id in self.draft_kv_cache_group_ids
+                ):
+                    raise ValueError("Every draft cache group must own a single ring block.")
+            install_ascend_dflash_input_preparation(circular_buffer=circular_buffer)
 
     def _prepare_draft_dcp_metadata_inputs(
         self, num_reqs: int, num_reqs_padded: int, step: int

@@ -608,6 +608,43 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
+class AscendDraftRingSpec(FullAttentionSpec):
+    """One dense K/V ring per request, subdivided into 128-token FA3 pages."""
+
+    window_size: int
+    ring_capacity: int
+    is_draft: bool = field(default=True, compare=False)
+    dcp_sharded: bool = False
+
+    @property
+    def is_circular(self) -> bool:
+        return True
+
+    @property
+    def uses_slot_mapping(self) -> bool:
+        # DSpark builds both context and query mappings itself, modulo block_size.
+        return False
+
+    @property
+    def prefix_cacheable(self) -> bool:
+        return False
+
+    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
+        return self.page_size_bytes
+
+    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
+        return 1
+
+    def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
+        return all(spec == self for spec in kv_cache_specs.values())
+
+    @classmethod
+    def merge(cls, specs: list[Self]) -> Self:
+        assert all(spec == specs[0] for spec in specs), "Draft rings must have identical cache geometry."
+        return specs[0]
+
+
+@dataclass(frozen=True, kw_only=True)
 class AscendCircularBufferSpec(CircularBufferSpec):
     """Circular state whose physical pages participate in Ascend KV zeroing."""
 
@@ -616,8 +653,16 @@ class AscendCircularBufferSpec(CircularBufferSpec):
 
 
 def register_ascend_kv_cache_specs() -> None:
+    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+
     from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
     from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
+
+    KVCacheSpecRegistry.register(
+        kvcache_spec_cls=AscendDraftRingSpec,
+        manager_class=CircularBufferManager,
+        uniform_type_base_spec=AscendDraftRingSpec,
+    )
 
     KVCacheSpecRegistry.register(
         kvcache_spec_cls=AscendCircularBufferSpec,

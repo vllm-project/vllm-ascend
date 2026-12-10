@@ -125,6 +125,7 @@ def _prepare_dflash_inputs_kernel(
     PAD_SLOT_ID: tl.constexpr,
     CP_SIZE: tl.constexpr,
     CP_INTERLEAVE: tl.constexpr,
+    CIRCULAR_BUFFER: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     QUERY_BLOCK_SIZE: tl.constexpr,
     SAMPLE_BLOCK_SIZE: tl.constexpr,
@@ -157,6 +158,13 @@ def _prepare_dflash_inputs_kernel(
     ctx_pos_idx = ctx_start + ctx_local
 
     ctx_pos = tl.load(target_positions_ptr + ctx_pos_idx, mask=ctx_valid_mask, other=0)
+    if CIRCULAR_BUFFER:
+        # A long prefill can span the ring many times. Only the newest suffix
+        # may write: parallel stores to the same modulo slot would otherwise
+        # race, including against the proposal written after context KV.
+        last_ctx_pos = tl.load(target_positions_ptr + tl.maximum(0, valid_ctx_end - 1), mask=num_valid_ctx > 0, other=0)
+        oldest_retained_pos = last_ctx_pos + 1 + num_query_per_req - block_size
+        ctx_valid_mask &= ctx_pos >= oldest_retained_pos
     # Text-only: scalar positions are linear KV indices; multimodal/M-RoPE is unsupported.
     ctx_slot = _dflash_local_slot(
         ctx_pos,
@@ -330,6 +338,7 @@ def prepare_dflash_inputs_triton(
     num_reqs_override: int | None = None,
     *,
     block_stride: int | None = None,
+    circular_buffer: bool = False,
 ) -> None:
     """Prepare DFlash inputs and KV slot mappings for a draft step.
 
@@ -372,6 +381,8 @@ def prepare_dflash_inputs_triton(
         raise ValueError("Manager block size must be positive.")
     if block_stride is None:
         block_stride = block_size
+    if circular_buffer and (cp_size != 1 or block_table.shape[1] != 1 or block_stride != block_size):
+        raise ValueError("Draft ring preparation requires one contiguous manager block and CP=1.")
 
     _prepare_dflash_inputs_kernel[(num_reqs, workers_per_req)](
         input_buffers.input_ids,
@@ -410,6 +421,7 @@ def prepare_dflash_inputs_triton(
         PAD_SLOT_ID=PAD_SLOT_ID,
         CP_SIZE=cp_size,
         CP_INTERLEAVE=cp_interleave,
+        CIRCULAR_BUFFER=circular_buffer,
         BLOCK_SIZE=block_size_kernel,
         QUERY_BLOCK_SIZE=_QUERY_BLOCK_SIZE,
         SAMPLE_BLOCK_SIZE=_SAMPLE_BLOCK_SIZE,

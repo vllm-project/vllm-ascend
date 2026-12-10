@@ -40,7 +40,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
     legacy_group_view,
 )
-from vllm_ascend.core.kv_cache_interface import may_override_num_blocks
+from vllm_ascend.core.kv_cache_interface import AscendDraftRingSpec, may_override_num_blocks
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_cache_reuse_policy,
     get_layerwise_offload_config,
@@ -106,6 +106,8 @@ from vllm_ascend.utils import vllm_version_is
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
     from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
 
     @dataclass
     class _DSparkKVCacheGroup(KVCacheGroup):
@@ -215,7 +217,18 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return super().get_kv_cache_groups(vllm_config, configs)
         return [
             KVCacheGroup.from_layers(
-                {name: replace(configs[name], spec=layout) for name, layout in get_group_layer_layouts(group).items()},
+                {
+                    name: replace(
+                        configs[name],
+                        spec=layout,
+                        **(
+                            {"manager_config": legacy_manager_config(layout)}
+                            if isinstance(layout, AscendDraftRingSpec)
+                            else {}
+                        ),
+                    )
+                    for name, layout in get_group_layer_layouts(group).items()
+                },
                 host_resident=group.host_resident,
                 enable_kv_transfer=group.enable_kv_transfer,
                 role=group.role,

@@ -771,6 +771,7 @@ class AscendConfig:
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
+    enable_draft_ring_cache: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     mix_placement: bool = False
@@ -903,6 +904,7 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        self.enable_draft_ring_cache = resolve_draft_ring_cache(vc)
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
@@ -2304,6 +2306,34 @@ def clear_ascend_config():
     from vllm_ascend.utils import clear_enable_sp
 
     clear_enable_sp()
+
+
+def resolve_draft_ring_cache(vllm_config: VllmConfig) -> bool:
+    """Resolve the opt-in in planner processes before AscendConfig exists."""
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    enabled = validate_additional_config_bool(
+        additional.get("enable_draft_ring_cache", False), "additional_config.enable_draft_ring_cache"
+    )
+    if not enabled:
+        return False
+    spec = vllm_config.speculative_config
+    parallel = vllm_config.parallel_config
+    model_type = getattr(getattr(vllm_config.model_config, "hf_config", None), "model_type", None)
+    if (
+        spec is None
+        or spec.method != "dspark"
+        or model_type != "kimi_k31"
+        or vllm_config.cache_config.enable_prefix_caching
+        or vllm_config.kv_transfer_config is not None
+        or parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+    ):
+        raise ValueError(
+            "enable_draft_ring_cache requires Kimi K3.1 DSpark with prefix caching disabled, "
+            "no KV transfer, and PP=PCP=DCP=1."
+        )
+    return True
 
 
 def get_ascend_config():

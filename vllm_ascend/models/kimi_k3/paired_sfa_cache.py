@@ -9,21 +9,23 @@ DSpark shares full-history block IDs when its sharding matches the target,
 with a separate region in the backing for every draft layer.
 """
 
-from dataclasses import replace
+from dataclasses import fields, replace
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheTensor,
     MambaSpec,
 )
 
+from vllm_ascend.ascend_config import resolve_draft_ring_cache
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_interface import AscendDraftRingSpec, AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.cache_config import make_kimi_cache_groups
 from vllm_ascend.utils import vllm_version_is
 
@@ -70,6 +72,31 @@ def paired_sfa_cache_groups(config, specs, *, layer_configs=None):
     if any(isinstance(spec, AscendMLAAttentionSpec) and spec.uses_packed_sfa_main_cache for spec in draft.values()):
         raise ValueError("Kimi DSpark draft groups require ordinary attention cache specs.")
     ordered = dict(sorted(draft.items(), key=lambda item: extract_layer_index(item[0])))
+    if resolve_draft_ring_cache(config):
+        rings = {}
+        for name, spec in ordered.items():
+            window = getattr(spec, "sliding_window", None)
+            if isinstance(spec, AscendMLAAttentionSpec) or window is None or window <= 0:
+                raise ValueError("Draft rings require windowed GQA draft attention.")
+            # Keep the complete window, the proposal, and a partial leading FA3
+            # page. Capacity is independent of prompt length/prefill chunk size.
+            query_tokens = config.speculative_config.num_speculative_tokens + 1
+            capacity = cdiv(window - 1 + query_tokens + 127, 128) * 128
+            layout = {
+                f.name: getattr(spec, f.name) for f in fields(AscendDraftRingSpec) if f.init and hasattr(spec, f.name)
+            }
+            layout.update(
+                block_size=capacity,
+                ring_capacity=capacity,
+                page_size_padded=None,
+                sliding_window=None,
+                window_size=window,
+                is_draft=True,
+            )
+            rings[name] = AscendDraftRingSpec(**layout)
+        merged = AscendDraftRingSpec.merge(list(rings.values()))
+        groups.append(KVCacheGroupSpec(list(rings), merged, is_eagle_group=True, enable_kv_transfer=False))
+        return groups
 
     # Share logical ownership while retaining separate physical regions.
     # UniformType retains per-layer dtype/layout/non-causal flags; the strict

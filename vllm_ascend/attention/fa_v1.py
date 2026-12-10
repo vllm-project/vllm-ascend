@@ -19,6 +19,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.utils import KVCacheRuntimeShapes
+from vllm_ascend.core.kv_cache_interface import AscendDraftRingSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
 
@@ -26,6 +27,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
 class AscendFlashAttentionMetadata(AscendMetadata):
     flash_attn_mask: torch.Tensor | None = None
     flash_attn_plan: tuple[torch.Tensor, dict] | None = None
+    ring_source_table: torch.Tensor | None = None
 
 
 class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
@@ -47,6 +49,15 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         self.head_size = AscendFlashAttentionBackend.get_padded_head_size(kv_cache_spec.head_size)
         self.sliding_window = impl.sliding_window
         self.layout_kv = "PA_BNBD" if impl.use_bnsd_kv_cache else "PA_BBND"
+        self.ring_pages = 0
+        if isinstance(kv_cache_spec, AscendDraftRingSpec):
+            if self.sliding_window != kv_cache_spec.window_size:
+                raise ValueError("Draft ring window must match the FlashAttn layer window.")
+            self.ring_pages = kv_cache_spec.ring_capacity // 128
+            max_reqs = vllm_config.scheduler_config.max_num_seqs
+            self.ring_table = torch.empty((max_reqs, self.ring_pages), dtype=torch.int32, device=device)
+            self.ring_lengths = torch.empty(max_reqs, dtype=torch.int32, device=device)
+            self.ring_page_offsets = torch.arange(self.ring_pages, dtype=torch.int32, device=device)
         # A merged full KV cache spec may include both full and windowed layers.
         if any(
             cast(AscendFlashAttentionImpl, layer.impl).sliding_window != self.sliding_window
@@ -80,6 +91,20 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         # Dummy requests may have repeated or negative query boundaries.
         boundaries = boundaries.clamp(min=0, max=metadata.num_actual_tokens).cummax(dim=0).values
         lengths = metadata.seq_lens_gpu[:num_reqs].int().clamp(min=1)
+        if self.ring_pages:
+            assert metadata.ring_source_table is not None
+            assert self.sliding_window is not None
+            # The core mapping expands one manager ID into contiguous FA3
+            # pages. Rotate those pages to start at the oldest visible page.
+            # Lengths/positions outside this reader stay absolute (RoPE and
+            # rejection use them); only the kernel sees the compacted span.
+            query_lengths = boundaries[1:] - boundaries[:-1]
+            first_page = ((lengths - query_lengths - (self.sliding_window - 1)).clamp_min(0)) // 128
+            owners = metadata.ring_source_table[:, :1] // self.ring_pages
+            pages = (first_page[:, None] + self.ring_page_offsets) % self.ring_pages
+            metadata.block_tables.copy_(owners * self.ring_pages + pages)
+            self.ring_lengths[:num_reqs].copy_(lengths - first_page * 128)
+            lengths = self.ring_lengths[:num_reqs]
         sliding_window = self.sliding_window
         window = sliding_window - 1 if sliding_window is not None else -1
         # Both CANN operators require the same lengths, mask and layout.
@@ -125,11 +150,13 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         num_reqs = common_attn_metadata.num_reqs
         query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
         seq_lens = common_attn_metadata.seq_lens[:num_reqs]
+        source_table = common_attn_metadata.block_table_tensor[:num_reqs]
         return self.metadata_cls(
             num_actual_tokens=num_tokens,
             num_decode_tokens=num_tokens,
             num_decodes=num_reqs,
-            block_tables=common_attn_metadata.block_table_tensor[:num_reqs],
+            block_tables=self.ring_table[:num_reqs] if self.ring_pages else source_table,
+            ring_source_table=source_table if self.ring_pages else None,
             query_start_loc=query_start_loc,
             query_start_loc_gpu=query_start_loc,
             seq_lens=seq_lens,
