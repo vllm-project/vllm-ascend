@@ -38,6 +38,7 @@ def _config(connector="AscendStoreConnector", *, apc=False, disabled=False, meth
         else SimpleNamespace(kv_connector=connector, kv_role="kv_producer", kv_connector_extra_config=extra),
         speculative_config=None if method is None else SimpleNamespace(method=method),
         num_speculative_tokens=5,
+        num_spec_tokens_for_verification=5,
         use_replayssm_trackers=False,
         attention_config=SimpleNamespace(hisparse_config=None),
         compilation_config=SimpleNamespace(static_forward_context={}),
