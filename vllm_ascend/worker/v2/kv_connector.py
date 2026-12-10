@@ -28,10 +28,11 @@ def needs_mamba_state_copy_after_load(connector: Any) -> bool:
 
 
 def maybe_wrap_c8_v_scale_connector(model_runner: Any, kv_cache_config: "KVCacheConfig", transfer_config: Any) -> None:
-    """Install V-scale restoration for MRv2 Mooncake Pull consumers."""
+    """Install V-scale restoration for MRv2 Mooncake V1 and Pull consumers."""
     from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import MooncakeConnector as MooncakeConnectorV1
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
     if (
@@ -42,7 +43,10 @@ def maybe_wrap_c8_v_scale_connector(model_runner: Any, kv_cache_config: "KVCache
         or not has_kv_transfer_group()
     ):
         return
-    if any(isinstance(connector, MooncakePullConnector) for connector in kv_connector_tree(get_kv_transfer_group())):
+    if any(
+        isinstance(connector, (MooncakeConnectorV1, MooncakePullConnector))
+        for connector in kv_connector_tree(get_kv_transfer_group())
+    ):
         model_runner.kv_connector = C8VScaleKVConnector(
             model_runner.kv_connector, kv_cache_config, model_runner.compilation_config.static_forward_context
         )
@@ -84,9 +88,9 @@ class MambaCopyKVConnector(KVConnector):
 
 
 class C8VScaleKVConnector(KVConnector):
-    """Restore static C8 V scales after Pull admission and Mamba copies.
+    """Restore static C8 V scales after Mooncake admission and Mamba copies.
 
-    Async Pull requests reach this hook only after their receive has completed.
+    Async V1 and Pull requests reach this hook after their receive has completed.
     Wrapping the runner's connector keeps the restore before eager execution
     and FULL graph replay without modifying vLLM's shared connector class.
     """
@@ -122,9 +126,9 @@ class C8VScaleKVConnector(KVConnector):
         self._restore(scheduler_output)
 
     def _restore(self, scheduler_output: "SchedulerOutput") -> None:
-        """Restore untransferred V-scale tails on newly admitted Pull pages."""
+        """Restore untransferred V-scale tails on newly admitted Mooncake pages."""
         # A synchronous load on one request must not suppress restoration
-        # for another request admitted after an asynchronous Pull.
+        # for another request admitted after an asynchronous receive.
         if not self._entries:
             return
         blocks_by_group: dict[int, set[int]] = {}

@@ -49,10 +49,12 @@ def _output(*block_ids, zeroed=(), sync=False):
 
 
 @pytest.mark.parametrize("is_consumer", [False, True])
-def test_worker_wraps_nested_pull_consumer_after_cache_initialization(is_consumer):
+@pytest.mark.parametrize("connector_kind", ["pull", "v1", "other"])
+def test_worker_wraps_nested_mooncake_consumer_after_cache_initialization(is_consumer, connector_kind):
     from vllm_ascend.worker.worker import NPUWorker
 
-    _, _, _, runner, _ = _packet()
+    ratio = 5
+    raw, views, scale, runner, pitch = _packet(ratio)
     delegate = MagicMock()
     runner.kv_connector = delegate
 
@@ -74,21 +76,39 @@ def test_worker_wraps_nested_pull_consumer_after_cache_initialization(is_consume
     class Pull:
         pass
 
-    group = SimpleNamespace(sub_connectors=[Pull()])
+    class V1:
+        pass
+
+    connector_class = {"pull": Pull, "v1": V1, "other": object}[connector_kind]
+    group = SimpleNamespace(sub_connectors=[SimpleNamespace(sub_connectors=[connector_class()])])
     with (
         patch("vllm_ascend.worker.worker.plan_layerwise_cache_reuse", return_value=None),
         patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized"),
         patch("vllm.distributed.kv_transfer.has_kv_transfer_group", return_value=True),
         patch("vllm.distributed.kv_transfer.get_kv_transfer_group", return_value=group),
         patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector.MooncakePullConnector", Pull),
+        patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.MooncakeConnector", V1),
     ):
         worker.initialize_from_config(runner.kv_cache_config)
 
     runner.initialize_kv_cache.assert_called_once()
     assert runner.initialize_kv_cache.call_args.args == (runner.kv_cache_config,)
-    assert isinstance(runner.kv_connector, C8VScaleKVConnector) is is_consumer
-    if is_consumer:
+    should_restore = is_consumer and connector_kind != "other"
+    assert isinstance(runner.kv_connector, C8VScaleKVConnector) is should_restore
+    if should_restore:
         assert runner.kv_connector._connector is delegate
+        # A partial import supplies two of five kernel blocks. Recycled tails
+        # can contain invalid E8M0 scales even when K/V transfer succeeded.
+        views[3][ratio + 2 : 2 * ratio].fill_(255)
+        expected = raw.clone()
+        expected_views = mxfp_paged_cache_views(expected[128:-128], 2 * ratio, 2, 64, 64, 512, page_stride_bytes=pitch)
+        fill_mxfp_v_scale_cache(scale, expected_views[3][ratio : 2 * ratio])
+
+        runner.kv_connector.pre_forward(_output(([1],)))
+
+        delegate.pre_forward.assert_called_once()
+        # Compare the whole allocation, including K/V, K scales and padding.
+        assert torch.equal(raw, expected)
 
 
 @pytest.mark.parametrize("ratio", [3, 5])
