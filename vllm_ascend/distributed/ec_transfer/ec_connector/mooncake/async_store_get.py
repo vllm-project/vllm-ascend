@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     )
 
 _GetPayloadCallback = Callable[[dict[str, torch.Tensor]], list[Future[None]]]
+MAX_POOL_FULL_TRANSFERS = 4096
 
 
 @dataclass
@@ -47,17 +48,18 @@ class AscendECMooncakeConnectorMetadata(ECMooncakeConnectorMetadata):
 
 @dataclass
 class AscendECMooncakeWorkerMetadata(ECMooncakeWorkerMetadata):
-    """Completed asynchronous Store GET outcomes returned to the scheduler."""
+    """Store GET outcomes and rejected receiver reservations."""
 
     store_get_hits: set[str] = field(default_factory=set)
     store_get_misses: set[str] = field(default_factory=set)
     store_get_failures: set[str] = field(default_factory=set)
+    pool_full_transfers: set[tuple[str, str]] = field(default_factory=set)
 
     def aggregate(
         self,
         other: ECMooncakeWorkerMetadata,
     ) -> AscendECMooncakeWorkerMetadata:
-        """Publish an outcome only when every aggregated worker is terminal."""
+        """Intersect Store outcomes and collect rejections from any receiver."""
         assert isinstance(other, AscendECMooncakeWorkerMetadata)
         base = super().aggregate(other)
         completed = (self.store_get_hits | self.store_get_misses | self.store_get_failures) & (
@@ -69,6 +71,7 @@ class AscendECMooncakeWorkerMetadata(ECMooncakeWorkerMetadata):
             store_get_hits=self.store_get_hits & other.store_get_hits & completed,
             store_get_misses=((self.store_get_misses | other.store_get_misses) & completed) - failures,
             store_get_failures=failures,
+            pool_full_transfers=self.pool_full_transfers | other.pool_full_transfers,
         )
 
 

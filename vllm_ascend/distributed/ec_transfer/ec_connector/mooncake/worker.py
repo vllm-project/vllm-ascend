@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
@@ -25,6 +26,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.producer import (
     ProducerPushState,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.reservation import (
+    ConsumerReservation,
     ConsumerReservationManager,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
@@ -46,6 +48,7 @@ from vllm.utils.math_utils import round_up
 from vllm.utils.network_utils import get_ip
 
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import (
+    MAX_POOL_FULL_TRANSFERS,
     AscendECMooncakeConnectorMetadata,
     AscendECMooncakeWorkerMetadata,
     AsyncStoreGetExecutor,
@@ -144,10 +147,49 @@ class AscendProducerPushManager(ProducerPushManager):
             return future
 
 
+class _AscendConsumerReservationManager(ConsumerReservationManager):
+    """Report confirmed pool exhaustion from the control thread."""
+
+    def __init__(self, memory: AscendConsumerMemoryPool) -> None:
+        super().__init__(memory, _RESERVATION_TTL_SECONDS, _MAX_CANCELLED_TRANSFER_IDS)
+        self._rejected: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._rejected_lock = threading.Lock()
+
+    def reserve(
+        self,
+        transfer_id: str,
+        mm_hash: str,
+        nbytes: int,
+        shape: tuple[int, ...],
+        dtype_name: str,
+        dtype: torch.dtype,
+    ) -> tuple[ConsumerReservation | None, bool]:
+        reservation, should_write = super().reserve(transfer_id, mm_hash, nbytes, shape, dtype_name, dtype)
+        key = (transfer_id, mm_hash)
+        with self._rejected_lock:
+            if reservation is None:
+                self._rejected[key] = time.monotonic()
+                self._rejected.move_to_end(key)
+                if len(self._rejected) > MAX_POOL_FULL_TRANSFERS:
+                    self._rejected.popitem(last=False)
+            else:
+                self._rejected.pop(key, None)
+        return reservation, should_write
+
+    def drain_pool_full_transfers(self) -> set[tuple[str, str]]:
+        with self._rejected_lock:
+            if not self._rejected:
+                return set()
+            rejected, self._rejected = self._rejected, OrderedDict()
+        cutoff = time.monotonic() - _RESERVATION_TTL_SECONDS
+        return {key for key, at in rejected.items() if at > cutoff}
+
+
 class AscendECMooncakeWorker(ECMooncakeWorker):
     """Reuse upstream orchestration with Ascend-specific primitives."""
 
     _shutdown: bool
+    _reservations: _AscendConsumerReservationManager
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         """Install Ascend pools, transport, and GET executors around upstream control."""
@@ -172,11 +214,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             self._transfer,
             allocator=AscendContiguousAllocator(config.pool_size),
         )
-        self._reservations = ConsumerReservationManager(
-            self._consumer_memory,
-            _RESERVATION_TTL_SECONDS,
-            _MAX_CANCELLED_TRANSFER_IDS,
-        )
+        self._reservations = _AscendConsumerReservationManager(self._consumer_memory)
         self._producer_memory = AscendProducerMemoryPool(
             config.pool_size,
             self._transfer,
@@ -795,7 +833,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         self._output_store.save_output(mm_hash, tensor)
 
     def build_connector_worker_meta(self) -> AscendECMooncakeWorkerMetadata | None:
-        """Attach asynchronous GET outcomes to upstream worker metadata."""
+        """Attach GET outcomes and receiver rejections to upstream metadata."""
         if self.is_producer:
             self._producer_memory.check_healthy()
         base = super().build_connector_worker_meta()
@@ -804,4 +842,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             self._producer_memory.check_healthy()
         if base is None:
             return None
-        return self._async_store_get.extend_worker_metadata(base)
+        metadata = self._async_store_get.extend_worker_metadata(base)
+        if self.is_consumer:
+            metadata.pool_full_transfers = self._reservations.drain_pool_full_transfers()
+        return metadata

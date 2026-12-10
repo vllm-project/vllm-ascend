@@ -190,6 +190,8 @@ def _mooncake_consumer() -> tuple[AscendECMooncakeConnector, AscendECMooncakeSch
     consumer._store_get_to_consume = set()
     consumer._store_get_to_recompute = set()
     consumer._store_get_to_discard = set()
+    consumer._pool_full_transfers = OrderedDict()
+    consumer._pool_full_requests = set()
     connector = AscendECMooncakeConnector.__new__(AscendECMooncakeConnector)
     connector._scheduler = consumer
     connector._worker = None
@@ -641,3 +643,55 @@ def test_ec_text_prefix_waits_for_all_workers_before_scheduling_image(scheduler_
     resumed = scheduler.schedule()
     assert resumed.num_scheduled_tokens == {request.request_id: chunk_tokens}
     assert request.request_id not in resumed.scheduled_encoder_inputs
+
+
+@pytest.mark.parametrize("failure_before_request", [False, True])
+def test_ec_pool_full_fails_the_waiting_request(failure_before_request):
+    scheduler = _make_scheduler(DyntraLBScheduler)
+    connector, consumer = _mooncake_consumer()
+    del consumer._note_awaiting_push
+    consumer._text_prefix_window = 9
+    scheduler.ec_connector = connector
+    request = _image_request([("image", 2)], text_prefix_tokens=4)
+    request.ec_transfer_params = {"ec_items": [{"mm_hash": "image", "transfer_id": "rejected"}]}
+
+    rejection = AscendECMooncakeWorkerMetadata(pool_full_transfers={("rejected", "image")})
+    output = ECConnectorOutput(ec_connector_worker_meta=AscendECMooncakeWorkerMetadata().aggregate(rejection))
+    if failure_before_request:
+        consumer.update_connector_output(output)
+    scheduler.add_request(request)
+    scheduled = scheduler.schedule()
+    assert not scheduled.num_scheduled_tokens
+
+    if not failure_before_request:
+        runner_output = create_model_runner_output([])
+        runner_output.ec_connector_output = output
+        scheduler.update_from_output(scheduled, runner_output)
+        assert request.status != RequestStatus.FINISHED_ERROR
+        # At the next decision even a safe text-only chunk must not start.
+        consumer._text_prefix_window = 1
+        scheduled = scheduler.schedule()
+        assert not scheduled.num_scheduled_tokens
+
+    scheduler.update_from_output(scheduled, create_model_runner_output([]))
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert not consumer._pool_full_requests
+
+
+def test_ec_pool_full_preserves_an_alternate_transfer_and_matches_image():
+    _, consumer = _mooncake_consumer()
+    del consumer._note_awaiting_push
+    request = _image_request([("image", 2)])
+    request.ec_transfer_params = {"ec_items": [{"transfer_id": "rejected"}]}
+    wrong_image = AscendECMooncakeWorkerMetadata(pool_full_transfers={("rejected", "unrelated-image")})
+    consumer.update_connector_output(ECConnectorOutput(ec_connector_worker_meta=wrong_image))
+    assert not consumer.ensure_cache_available(request, 0)
+    assert consumer._transfers.get("rejected").state is SchedulerTransferState.WAITING_EVENT
+    assert not consumer.take_unavailable_requests()
+
+    _offer_from_encoder(consumer, _image_request([("image", 2)], request_id="alternate"))
+    rejection = AscendECMooncakeWorkerMetadata(pool_full_transfers={("rejected", "image")})
+    consumer.update_connector_output(ECConnectorOutput(ec_connector_worker_meta=rejection))
+    assert not consumer.ensure_cache_available(request, 0)
+    assert consumer._transfers.get("xfer-image").state is SchedulerTransferState.LOADING
+    assert not consumer.take_unavailable_requests()
