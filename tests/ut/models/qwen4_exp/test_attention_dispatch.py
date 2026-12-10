@@ -66,6 +66,7 @@ def run_stub_batch(implementation, phases, query_lengths, kv_lengths):
         torch.arange(total, dtype=torch.int32),
         torch.tensor(kv_lengths),
         torch.zeros(len(phases), 256),
+        candidate_slots=4,
     )
     requests = torch.repeat_interleave(torch.arange(len(phases)), torch.tensor(query_lengths))
     implementation["dispatch_qsa_attention"](
@@ -137,8 +138,9 @@ def test_prepare_union_batches_reuses_views_and_gathers_request_gaps(implementat
     visible = torch.arange(12, dtype=torch.int32)
     seq_lens = torch.tensor([32768, 0, 65536], dtype=torch.int32)
     table = torch.arange(12, dtype=torch.int32).reshape(3, 4)
-    prepared_plan = implementation["prepare_qsa_union_batches"](plan, visible, seq_lens, table)
+    prepared_plan = implementation["prepare_qsa_union_batches"](plan, visible, seq_lens, table, candidate_slots=4)
     prepared = prepared_plan.prepared_union_batches[0]
+    assert prepared.sparse_counts.tolist() == [[5] * 12]
     assert prepared.visible_lengths.data_ptr() == visible.data_ptr()
     assert prepared.cu_q.tolist() == [0, 5, 12]
     assert prepared.seq_lens.tolist() == [32768, 65536]
