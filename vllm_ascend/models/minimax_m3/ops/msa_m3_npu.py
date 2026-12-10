@@ -48,7 +48,7 @@ def _as_ascendc_index_kv_cache(
     that tensor without the tuple. MsaIndexScore expects the BBND shape
     ``[num_blocks, 128, 1, head_dim]`` instead.
     """
-    if isinstance(index_kv_cache, tuple):
+    if isinstance(index_kv_cache, (tuple, list)):
         index_kv_cache = index_kv_cache[0]
     return index_kv_cache.unsqueeze(2)
 
@@ -462,6 +462,12 @@ def _minimax_m3_index_score_topk(
     index_pair = index_kv_cache
     index_kv_cache = _as_ascendc_index_kv_cache(index_kv_cache)
     if index_kv_cache.dtype == torch.int8:
+        if isinstance(index_pair, torch.Tensor):
+            # A bare int8 cache has no scale companion; index_pair[1] would
+            # silently slice block 1 of the cache instead of the scale.
+            raise ValueError(
+                "INT8 index cache requires the (cache, scale) pair, got a bare tensor"
+            )
         # INT8 C8 index cache: score through the A8C8 operator and ride its
         # fused TopK output, mirroring the BF16 route below.
         from cann_ops_transformer.ops import msa_index_score_v2
