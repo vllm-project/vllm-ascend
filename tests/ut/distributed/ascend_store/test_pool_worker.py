@@ -34,6 +34,7 @@ from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved
 
 # isort: split
 import torch
+from vllm.config.model import ModelConfig
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncCalculator
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
@@ -88,6 +89,101 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     StoreLookupResult,
     block_hash_to_str,
 )
+
+
+class TestSharedPoolConnector(unittest.TestCase):
+    def test_pd_connector_callbacks_publish_tail(self):
+        from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolConnector
+        from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDMetadata, PoolPDRequest
+        from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
+
+        from .test_shared_io import MemoryBackend
+        from .test_shared_transfer import step, transfer
+
+        for layerwise in (False, True):
+            with self.subTest(layerwise=layerwise), patch.object(torch.npu, "Event", MagicMock):
+                backend = MemoryBackend()
+                execution, caches = transfer(backend, 2, 0, layerwise, True)
+                connector = LayerwisePoolConnector.__new__(LayerwisePoolConnector)
+                connector._mamba_state = None
+                connector.worker = PoolPDWorker(SimpleNamespace(shared_pool=execution))
+                metadata = PoolPDMetadata(step(), tails=[PoolPDRequest("p", 3, "prompt", [[1]], [])])
+                connector.bind_connector_metadata(metadata)
+                connector.start_load_kv(None)
+                for owner in caches:
+                    connector.wait_for_layer_load(owner)
+                    connector.save_kv_layer(owner, None, None)
+                connector.wait_for_save()
+                assert len(backend.readable) == 2
+                assert not backend.leases
+
+    def test_mla_registration_uses_existing_main_indexer_bundle(self):
+        from dataclasses import replace
+
+        from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
+
+        from .test_shared_io import MemoryBackend
+        from .test_shared_mla import mla
+
+        _, caches = mla(2, 0, True)
+        main = AscendMLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float32)
+        indexer = AscendSFAIndexerCacheSpec(
+            block_size=4, num_kv_heads=1, head_size=7, dtype=torch.int8, scale_dim=1, scale_dtype=torch.float32
+        )
+        groups = [
+            KVCacheGroupSpec(layer_names=["draft.layers.0"], kv_cache_spec=replace(main, is_draft=True)),
+            KVCacheGroupSpec(layer_names=["model.layers.0.attn"], kv_cache_spec=main),
+            KVCacheGroupSpec(layer_names=["model.layers.0.indexer"], kv_cache_spec=indexer),
+        ]
+        worker = SimpleNamespace(
+            vllm_config=SimpleNamespace(
+                model_config=SimpleNamespace(enforce_eager=True),
+                kv_transfer_config=SimpleNamespace(
+                    kv_connector_extra_config={"store_tp_size": 4, "cache_prefix": "epoch", "use_layerwise": True}
+                ),
+            ),
+            kv_cache_config=SimpleNamespace(kv_cache_groups=groups, num_blocks=3),
+            m_store=MemoryBackend(),
+            model_name="model",
+            tp_size=2,
+            tp_rank=0,
+            hash_block_size=2,
+            _as_cache_tuple=tuple,
+        )
+        transfer = SharedPoolTransfer(worker)
+        transfer.register(caches)
+        assert set(transfer.layouts) == {1, 2}
+        assert transfer.layer_bundles == {"model.layers.0.attn": ("model.layers.0.attn", "model.layers.0.indexer")}
+        transfer.close()
+
+    def test_existing_connector_callbacks_drive_shared_objects(self):
+        from .test_shared_io import MemoryBackend
+        from .test_shared_transfer import saved_request, step, transfer
+
+        for layerwise in (False, True):
+            with self.subTest(layerwise=layerwise), patch.object(torch.npu, "Event", MagicMock):
+                backend = MemoryBackend()
+                execution, caches = transfer(backend, 2, 0, layerwise, True)
+                connector = AscendStoreConnector.__new__(AscendStoreConnector)
+                connector.shared_pool_enabled = True
+                connector.use_layerwise = layerwise
+                connector.can_put = True
+                connector._mamba_state = None
+                connector.connector_worker = SimpleNamespace(
+                    shared_pool=execution,
+                    start_load_kv=execution.start_load,
+                )
+                metadata = step(saved_request())
+                connector.bind_connector_metadata(metadata)
+                connector.start_load_kv(None)
+                for owner, tensors in caches.items():
+                    connector.wait_for_layer_load(owner)
+                    connector.save_kv_layer(owner, tensors, None)
+                connector.wait_for_save()
+                self.assertEqual(len(backend.readable), 2)
+                self.assertFalse(backend.leases)
+                execution.close()
 
 
 class TestDSparkPrefixRegistration(unittest.TestCase):
@@ -369,7 +465,7 @@ class TestPCPPoolWorker(unittest.TestCase):
         self.assertTrue(worker.enable_partial_hash_hits)
         self.assertFalse(worker.load_async)
 
-    def test_pp_pcp_layer_range_uses_actual_pp_group(self):
+    def test_pp_pcp_layer_range_uses_model_config(self):
         module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
         start_patch(self, f"{module}.get_tensor_model_parallel_rank", return_value=0)
         start_patch(self, f"{module}.get_tensor_model_parallel_world_size", return_value=1)
@@ -379,25 +475,22 @@ class TestPCPPoolWorker(unittest.TestCase):
         pcp_group.world_size = 16
         model = MagicMock(model="test/model", use_mla=False, hf_text_config=SimpleNamespace())
         model.get_total_num_hidden_layers.return_value = 78
-        parallel = SimpleNamespace(pipeline_parallel_size=2, tensor_parallel_size=1)
+        model.get_layers_start_end_indices.side_effect = ModelConfig.get_layers_start_end_indices.__get__(model)
+        model.get_num_layers.side_effect = ModelConfig.get_num_layers.__get__(model)
+        parallel = SimpleNamespace(pipeline_parallel_size=2, tensor_parallel_size=1, prefill_context_parallel_size=16)
         ranges = [(0, 42), (42, 78)]
-        # Reproduce the PCP-blind v0.33.0 model-config APIs. The worker must
-        # instead use its PP process group and the real partition helper.
-        model.get_layers_start_end_indices.side_effect = lambda config: ranges[config.rank % 2]
-        model.get_num_layers.side_effect = lambda config: (42, 36)[config.rank % 2]
         with patch.dict("os.environ", {"VLLM_PP_LAYER_PARTITION": "42,36"}):
-            for rank in range(32):
+            for rank in range(64):
                 with self.subTest(rank=rank):
                     parallel.rank = rank
-                    pp_group.rank_in_group = rank // 16
+                    pp_group.rank_in_group = (rank // 16) % 2
                     pcp_group.rank_in_group = rank % 16
                     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
                     worker._init_parallelism_info(model, parallel)
-                    start, end = ranges[rank // 16]
-                    self.assertEqual((worker.pp_layer_offset, worker.num_layers), (start, end - start))
+                    start, end = ranges[pp_group.rank_in_group]
+                    self.assertEqual((worker.pp_layer_offset, worker.pp_layer_end), (start, end))
+                    self.assertEqual(worker.num_layers, end - start)
                     self.assertEqual(worker.total_layers, 78)
-        model.get_layers_start_end_indices.assert_not_called()
-        model.get_num_layers.assert_not_called()
 
     def test_nonzero_pcp_rank_keeps_dcp_save_leader(self):
         for dcp_size, tp_rank, expected in ((1, 0, False), (2, 1, True), (2, 3, False)):
@@ -1929,6 +2022,39 @@ class TestKVPoolWorkerInit(unittest.TestCase):
         config.kv_events_config = None
         return config
 
+    def _make_worker_with_parallel_mocks(
+        self,
+        mock_tp_rank,
+        mock_tp_size,
+        mock_pcp_group,
+        mock_dcp_ws,
+        mock_dcp_rank,
+        mock_importlib,
+        *,
+        tp_rank=0,
+        tp_size=1,
+        rank_in_group=None,
+        config=None,
+    ):
+        """Apply the default parallel-layout mocks and build a KVPoolWorker."""
+        mock_tp_rank.return_value = tp_rank
+        mock_tp_size.return_value = tp_size
+        pcp_group = MagicMock()
+        pcp_group.world_size = 1
+        if rank_in_group is not None:
+            pcp_group.rank_in_group = rank_in_group
+        mock_pcp_group.return_value = pcp_group
+        mock_dcp_ws.return_value = 1
+        mock_dcp_rank.return_value = 0
+        mock_importlib.import_module.return_value = MagicMock()
+
+        if config is None:
+            config = self._make_vllm_config()
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+
+        worker = KVPoolWorker(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        return config, worker
+
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib")
     @patch(
         "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank"
@@ -1940,22 +2066,9 @@ class TestKVPoolWorkerInit(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank")
     def test_init_basic(self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib):
-        mock_tp_rank.return_value = 0
-        mock_tp_size.return_value = 1
-        pcp_group = MagicMock()
-        pcp_group.world_size = 1
-        pcp_group.rank_in_group = 0
-        mock_pcp_group.return_value = pcp_group
-        mock_dcp_ws.return_value = 1
-        mock_dcp_rank.return_value = 0
-
-        mock_backend = MagicMock()
-        mock_importlib.import_module.return_value = mock_backend
-
-        config = self._make_vllm_config()
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-
-        worker = KVPoolWorker(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        _, worker = self._make_worker_with_parallel_mocks(
+            mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib, rank_in_group=0
+        )
 
         self.assertEqual(worker.block_size, 16)
         self.assertEqual(worker.num_layers, 32)
@@ -1974,20 +2087,11 @@ class TestKVPoolWorkerInit(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank")
     def test_init_mla(self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib):
-        mock_tp_rank.return_value = 0
-        mock_tp_size.return_value = 1
-        pcp_group = MagicMock()
-        pcp_group.world_size = 1
-        mock_pcp_group.return_value = pcp_group
-        mock_dcp_ws.return_value = 1
-        mock_dcp_rank.return_value = 0
-        mock_importlib.import_module.return_value = MagicMock()
-
         config = self._make_vllm_config()
         config.model_config.use_mla = True
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-
-        worker = KVPoolWorker(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        _, worker = self._make_worker_with_parallel_mocks(
+            mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib, config=config
+        )
         self.assertTrue(worker.use_mla)
         self.assertEqual(worker.num_kv_head, 1)
 
@@ -2004,20 +2108,19 @@ class TestKVPoolWorkerInit(unittest.TestCase):
     def test_init_kv_head_less_than_tp(
         self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib
     ):
-        mock_tp_rank.return_value = 2
-        mock_tp_size.return_value = 8
-        pcp_group = MagicMock()
-        pcp_group.world_size = 1
-        mock_pcp_group.return_value = pcp_group
-        mock_dcp_ws.return_value = 1
-        mock_dcp_rank.return_value = 0
-        mock_importlib.import_module.return_value = MagicMock()
-
         config = self._make_vllm_config()
         config.model_config.get_total_num_kv_heads.return_value = 4  # < tp_size=8
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-
-        worker = KVPoolWorker(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        _, worker = self._make_worker_with_parallel_mocks(
+            mock_tp_rank,
+            mock_tp_size,
+            mock_pcp_group,
+            mock_dcp_ws,
+            mock_dcp_rank,
+            mock_importlib,
+            tp_rank=2,
+            tp_size=8,
+            config=config,
+        )
         self.assertEqual(worker.put_step, 2)  # 8 / 4
         self.assertEqual(worker.head_or_tp_rank, 1)  # 2 // 2
 
@@ -2034,19 +2137,9 @@ class TestKVPoolWorkerInit(unittest.TestCase):
     def test_get_kv_events_empty(
         self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib
     ):
-        mock_tp_rank.return_value = 0
-        mock_tp_size.return_value = 1
-        pcp_group = MagicMock()
-        pcp_group.world_size = 1
-        mock_pcp_group.return_value = pcp_group
-        mock_dcp_ws.return_value = 1
-        mock_dcp_rank.return_value = 0
-        mock_importlib.import_module.return_value = MagicMock()
-
-        config = self._make_vllm_config()
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-
-        worker = KVPoolWorker(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        _, worker = self._make_worker_with_parallel_mocks(
+            mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib
+        )
         events = worker.get_kv_events()
         self.assertEqual(events, [])
 
@@ -2063,21 +2156,12 @@ class TestKVPoolWorkerInit(unittest.TestCase):
     def test_get_kv_events_with_send_thread(
         self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib
     ):
-        mock_tp_rank.return_value = 0
-        mock_tp_size.return_value = 1
-        pcp_group = MagicMock()
-        pcp_group.world_size = 1
-        mock_pcp_group.return_value = pcp_group
-        mock_dcp_ws.return_value = 1
-        mock_dcp_rank.return_value = 0
-        mock_importlib.import_module.return_value = MagicMock()
-
         config = self._make_vllm_config()
         config.kv_events_config = MagicMock()
         config.kv_events_config.enable_kv_cache_events = True
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-
-        worker = KVPoolWorker(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        _, worker = self._make_worker_with_parallel_mocks(
+            mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib, config=config
+        )
         worker.kv_send_thread = MagicMock()
         worker.kv_send_thread.get_kv_events.return_value = [MagicMock()]
         events = worker.get_kv_events()
@@ -2096,15 +2180,6 @@ class TestKVPoolWorkerInit(unittest.TestCase):
     def test_consumer_partition_config(
         self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib
     ):
-        mock_tp_rank.return_value = 0
-        mock_tp_size.return_value = 1
-        pcp_group = MagicMock()
-        pcp_group.world_size = 1
-        mock_pcp_group.return_value = pcp_group
-        mock_dcp_ws.return_value = 1
-        mock_dcp_rank.return_value = 0
-        mock_importlib.import_module.return_value = MagicMock()
-
         config = self._make_vllm_config(
             kv_role="kv_consumer",
             extra_config={
@@ -2115,9 +2190,9 @@ class TestKVPoolWorkerInit(unittest.TestCase):
             },
         )
         config.model_config.hf_text_config.num_hidden_layers = 32
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-
-        worker = KVPoolWorker(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        _, worker = self._make_worker_with_parallel_mocks(
+            mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib, config=config
+        )
         self.assertIsNotNone(worker.token_database.partitions)
         self.assertEqual(worker.token_database.partitions, [16, 16])
 
@@ -3161,30 +3236,34 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
                     save = self._make_gva_request(num_groups=3, can_save=True)
                     worker._data_plane._alloc_gvas_for_save([save])
-                    self.assertEqual(save.save_keys, expected_keys)
+                    self.assertEqual(save.transfer.save_keys, expected_keys)
                     self.assertEqual(
                         [key for call in worker.m_store.batch_alloc.call_args_list for key in call.args[0]],
                         expected_keys,
                     )
-                    self.assertEqual([blocks.tolist() for blocks in save.block_ids_by_group_np], [[7], [8], [9]])
                     self.assertEqual(
-                        [gvas.tolist() for gvas in save.block_gvas_by_group_np],
+                        [blocks.tolist() for blocks in save.transfer.block_ids_by_group_np], [[7], [8], [9]]
+                    )
+                    self.assertEqual(
+                        [gvas.tolist() for gvas in save.transfer.block_gvas_by_group_np],
                         [[101], [0] if paired else [101], [101]],
                     )
 
                     load = self._make_gva_request(num_groups=3, load_spec=LoadSpec(0, 16, True))
                     worker._data_plane._prepare_load_gvas([load])
-                    self.assertEqual(load.load_keys, expected_keys)
+                    self.assertEqual(load.transfer.load_keys, expected_keys)
                     self.assertEqual(
                         [key for call in worker.m_store.batch_add_lease.call_args_list for key in call.args[0]],
                         expected_keys,
                     )
-                    self.assertEqual([blocks.tolist() for blocks in load.block_ids_by_group_np], [[7], [8], [9]])
                     self.assertEqual(
-                        [gvas.tolist() for gvas in load.load_block_gvas_by_group_np],
+                        [blocks.tolist() for blocks in load.transfer.block_ids_by_group_np], [[7], [8], [9]]
+                    )
+                    self.assertEqual(
+                        [gvas.tolist() for gvas in load.transfer.load_block_gvas_by_group_np],
                         [[201], [] if paired else [201], [201]],
                     )
-                    self.assertEqual(load.partial_load_gva_per_group, [0, 0, 0])
+                    self.assertEqual(load.transfer.partial_load_gva_per_group, [0, 0, 0])
 
     def test_set_external_slot_release_waiter_gated_on_layerwise_transfer(self):
         waiter = MagicMock()
@@ -3467,7 +3546,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             save_start_token=0,
             save_end_token=48,
         )
-        req.store_masks = ([True, False, True],)
+        req.transfer.store_masks = ([True, False, True],)
 
         worker._process_save_for_layer_batch([req], 0)
         worker._process_save_for_layer_batch([req], 1)
@@ -3539,7 +3618,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                     block_ids_np=np.asarray([10, 11]),
                     load_block_gvas_np=np.asarray([100, 200]),
                 )
-                request.partial_load_gva_per_group = [300, 400]
+                request.transfer.partial_load_gva_per_group = [300, 400]
                 other_request = ReqMeta(
                     req_id="r2",
                     token_len_chunk=32,
@@ -3729,7 +3808,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                         ranges = worker.layer_save_tasks[0][0].block_ranges
                         self.assertEqual([(r.start_block, r.end_block) for r in ranges], [(1, 8)])
                         self.assertTrue(all(r.partial_block_index is None for r in ranges))
-                        self.assertEqual(request.block_gvas_by_group_np[0].shape, (8,))
+                        self.assertEqual(request.transfer.block_gvas_by_group_np[0].shape, (8,))
                         database = SimpleNamespace(
                             group_block_len={0: [64]},
                             group_kv_caches_base_addr={0: [1024]},
@@ -3739,10 +3818,10 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                         builder = LayerBatchBuilder(database, page_size_bytes=64, num_layers=1)
                         task = worker.layer_save_tasks[0][0]
                         actual_ids, _ = builder._require_request_arrays(task.block_ranges[0], is_save=True)
-                        self.assertIs(actual_ids, request.block_ids_by_group_np[0])
+                        self.assertIs(actual_ids, request.transfer.block_ids_by_group_np[0])
                         shared = builder.build_shared(task, is_save=True)
                         self.assertEqual(shared.block_ids_arr.tolist(), list(range(2, 9)))
-                    self.assertEqual(request.partial_save_gva_per_group, [0])
+                    self.assertEqual(request.transfer.partial_save_gva_per_group, [0])
 
     def test_oversized_load_plan_fails_only_affected_request(self):
         worker = self._make_gva_worker()
@@ -3782,7 +3861,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker.m_store.batch_add_lease.return_value = [0]
         worker._data_plane._prepare_load_gvas([good])
         self.assertTrue(good.load_spec.can_load)
-        self.assertEqual(good.load_block_gvas_by_group_np[0].tolist(), [201])
+        self.assertEqual(good.transfer.load_block_gvas_by_group_np[0].tolist(), [201])
         self.assertNotIn(777, worker.get_block_ids_with_load_errors())
 
     def test_layerwise_load_uses_resident_gva_queried_under_lease(self):
@@ -3803,8 +3882,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker._data_plane._prepare_load_gvas([request])
 
         worker.m_store.batch_get_key_info.assert_called_once()
-        self.assertIn(301, request.load_block_gvas_by_group_np[0])
-        self.assertNotIn(201, request.load_block_gvas_by_group_np[0])
+        self.assertIn(301, request.transfer.load_block_gvas_by_group_np[0])
+        self.assertNotIn(201, request.transfer.load_block_gvas_by_group_np[0])
         self.assertEqual(worker.get_block_ids_with_load_errors(), set())
 
     def test_layerwise_load_batches_groups_and_preserves_partial_destinations(self):
@@ -3837,10 +3916,10 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         self.assertEqual(len(public_keys), 3)
         self.assertEqual(len(partial_keys), 2)
         keys = [*public_keys[:2], partial_keys[0], public_keys[2], partial_keys[1]]
-        self.assertEqual(request.load_block_gvas_by_group_np[0].tolist(), [301, 302, 0])
-        self.assertEqual(request.load_block_gvas_by_group_np[1].tolist(), [304, 0])
-        self.assertEqual(request.partial_load_gva_per_group, [303, 305])
-        self.assertEqual(request.load_keys, keys)
+        self.assertEqual(request.transfer.load_block_gvas_by_group_np[0].tolist(), [301, 302, 0])
+        self.assertEqual(request.transfer.load_block_gvas_by_group_np[1].tolist(), [304, 0])
+        self.assertEqual(request.transfer.partial_load_gva_per_group, [303, 305])
+        self.assertEqual(request.transfer.load_keys, keys)
         self.assertEqual(worker._step_load_keys, set(keys))
 
     def test_ssd_load_rewarms_without_a_lease_and_queries_the_new_pinned_address(self):
@@ -3870,6 +3949,20 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                 self.assertEqual(store.mock_calls, operations)
                 self.assertEqual(worker._step_load_keys, {"resident", "ssd"} if leased_ssd else {"resident"})
 
+    def test_batched_load_unmatched_partial_fails_fast(self):
+        worker = self._make_gva_worker(2)
+        keys = ["group0-full", "group0-partial", "group1-full", "group1-partial"]
+        worker.m_store.batch_get_key_info.return_value = [
+            SimpleNamespace(size=lambda: 64, gva_list=lambda value=value: [value]) for value in (301, 0, 303, 0)
+        ]
+        worker.m_store.batch_add_lease.return_value = [0, -3101, 0, -3101]
+
+        self.assertEqual(worker._data_plane._lease_load_gvas(keys), [301, 0, 303, 0])
+
+        self.assertEqual(worker.m_store.batch_add_lease.call_count, 1)
+        self.assertEqual(worker.m_store.batch_add_lease.call_args.args[0], keys)
+        self.assertEqual(worker._step_load_keys, {"group0-full", "group1-full"})
+
     @staticmethod
     def _make_multi_block_gva_request(block_hashes):
         block_ids = list(range(7, 7 + len(block_hashes)))
@@ -3894,10 +3987,10 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
         worker._data_plane._prepare_load_gvas([request])
 
-        self.assertEqual(request.load_block_gvas_by_group_np[0].tolist(), [301, 302, 301])
+        self.assertEqual(request.transfer.load_block_gvas_by_group_np[0].tolist(), [301, 302, 301])
         queried = worker.m_store.batch_get_key_info.call_args_list[0].args[0]
         self.assertEqual(queried, [worker._make_layerwise_full_key(0, name) for name in ("h0", "h1")])
-        self.assertEqual(request.load_keys, [*queried, queried[0]])
+        self.assertEqual(request.transfer.load_keys, [*queried, queried[0]])
         self.assertEqual(worker._step_load_keys, set(queried))
 
     def test_layerwise_step_shares_public_lease_and_isolates_a_missing_request(self):
@@ -3905,7 +3998,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         first = self._make_multi_block_gva_request(["h0"])
         second = self._make_multi_block_gva_request(["h0"])
         second.req_id = "second"
-        second.block_ids_by_group_np[0] = np.asarray([20])
+        second.transfer.block_ids_by_group_np[0] = np.asarray([20])
         missing = self._make_multi_block_gva_request(["missing"])
         missing.req_id = "missing"
         pinned = SimpleNamespace(size=lambda: 64, gva_list=lambda: [301])
@@ -3918,10 +4011,10 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
         worker.m_store.batch_get_key_info.assert_called_once_with([shared_key, missing_key])
         worker.m_store.batch_add_lease.assert_called_once_with([shared_key, missing_key], LAYERWISE_READ_LEASE_TTL_MS)
-        self.assertEqual(first.load_block_gvas_np.tolist(), [301])
-        self.assertEqual(second.load_block_gvas_np.tolist(), [301])
+        self.assertEqual(first.transfer.load_block_gvas_np.tolist(), [301])
+        self.assertEqual(second.transfer.load_block_gvas_np.tolist(), [301])
         self.assertFalse(missing.load_spec.can_load)
-        self.assertIsNone(missing.load_block_gvas_by_group_np)
+        self.assertIsNone(missing.transfer.load_block_gvas_by_group_np)
         self.assertEqual(worker._step_load_keys, {shared_key})
 
     def test_layerwise_lease_refresh_has_linear_key_lookup_work(self):
@@ -3948,9 +4041,9 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker._data_plane._prepare_load_gvas([request])
         lookup_work = sum(operations.values())
 
-        self.assertEqual(request.load_block_gvas_by_group_np[0].tolist(), list(range(2000, 2000 + count)))
-        self.assertEqual(request.load_keys, [f"full@0@h{index}" for index in range(count)])
-        self.assertEqual(worker._step_load_keys, set(request.load_keys))
+        self.assertEqual(request.transfer.load_block_gvas_by_group_np[0].tolist(), list(range(2000, 2000 + count)))
+        self.assertEqual(request.transfer.load_keys, [f"full@0@h{index}" for index in range(count)])
+        self.assertEqual(worker._step_load_keys, set(request.transfer.load_keys))
         worker.m_store.batch_get_key_info.assert_called_once()
         worker.m_store.batch_add_lease.assert_called_once()
         # Bound key operations rather than elapsed time or implementation details;
@@ -3970,7 +4063,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         queried = worker.m_store.batch_get_key_info.call_args_list[0].args[0]
         worker.m_store.batch_get_key_info.assert_called_once()
         self.assertEqual(worker._step_load_keys, {queried[0], queried[2]})
-        self.assertIsNone(request.load_block_gvas_by_group_np)
+        self.assertIsNone(request.transfer.load_block_gvas_by_group_np)
 
     def test_layerwise_lease_refresh_rejects_malformed_metadata(self):
         for malformed in (None, [], [SimpleNamespace(size=lambda: 64, gva_list=lambda: [301])]):
@@ -3983,7 +4076,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                 worker._data_plane._prepare_load_gvas([request])
 
                 self.assertFalse(request.load_spec.can_load)
-                self.assertIsNone(request.load_block_gvas_by_group_np)
+                self.assertIsNone(request.transfer.load_block_gvas_by_group_np)
                 queried = worker.m_store.batch_get_key_info.call_args.args[0]
                 self.assertEqual(worker._step_load_keys, set(queried))
 
@@ -4002,8 +4095,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker._data_plane._prepare_load_gvas([request])
 
         public_keys, partial_keys = [call.args[0] for call in worker.m_store.batch_add_lease.call_args_list]
-        self.assertEqual(request.load_block_gvas_by_group_np[0].tolist(), [301, 302, 0])
-        self.assertEqual(request.partial_load_gva_per_group, [303])
+        self.assertEqual(request.transfer.load_block_gvas_by_group_np[0].tolist(), [301, 302, 0])
+        self.assertEqual(request.transfer.partial_load_gva_per_group, [303])
         self.assertEqual(worker._step_load_keys, set(public_keys + partial_keys))
 
     def test_full_pool_hit_uses_verified_extent(self):
@@ -4074,11 +4167,11 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker._data_plane._alloc_gvas_for_save([save_request])
         worker._process_save_for_layer_batch([save_request], 1)
 
-        self.assertIsNotNone(save_request.save_keys)
-        assert save_request.save_keys is not None
-        partial_key = save_request.save_keys[0]
+        self.assertIsNotNone(save_request.transfer.save_keys)
+        assert save_request.transfer.save_keys is not None
+        partial_key = save_request.transfer.save_keys[0]
         self.assertIn("@partial@r1@0@1@20@", partial_key)
-        self.assertEqual(save_request.partial_save_gva_per_group, [101])
+        self.assertEqual(save_request.transfer.partial_save_gva_per_group, [101])
         save_range = worker.layer_save_tasks[1][0].block_ranges[0]
         self.assertEqual(save_range.partial_block_index, 1)
 
@@ -4113,7 +4206,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
         queried_keys = worker.m_store.batch_get_key_info.call_args.args[0]
         self.assertIn(partial_key, queried_keys)
-        self.assertEqual(load_request.partial_load_gva_per_group, [202])
+        self.assertEqual(load_request.transfer.partial_load_gva_per_group, [202])
         self.assertEqual(worker.layer_load_tasks[0], [])
         block_range = worker.layer_load_tasks[1][0].block_ranges[0]
         self.assertEqual(
@@ -4143,7 +4236,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker._data_plane._prepare_load_gvas([request])
 
         self.assertFalse(request.load_spec.can_load)
-        self.assertEqual(request.load_keys, [])
+        self.assertEqual(request.transfer.load_keys, [])
         self.assertEqual(worker.get_block_ids_with_load_errors(), {7})
 
     def test_partial_lease_failure_reports_request_without_retry(self):
@@ -4190,7 +4283,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             [call([full_key], LAYERWISE_READ_LEASE_TTL_MS), call([partial_key], LAYERWISE_READ_LEASE_TTL_MS)],
         )
         self.assertFalse(request.load_spec.can_load)
-        self.assertFalse(request.load_keys)
+        self.assertFalse(request.transfer.load_keys)
         self.assertEqual(worker._step_load_keys, {full_key})
 
     def test_multi_group_load_failure_reports_request_and_releases_leases(self):
@@ -4271,8 +4364,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                 ) as convert:
                     worker._data_plane._alloc_gvas_for_save([request])
                 self.assertEqual(convert.call_count, count)
-                self.assertEqual(request.save_keys, [f"llama-7b@{value.hex()}@0" for value in hashes])
-                self.assertEqual(request.block_gvas_np.tolist(), list(range(101, 101 + count)))
+                self.assertEqual(request.transfer.save_keys, [f"llama-7b@{value.hex()}@0" for value in hashes])
+                self.assertEqual(request.transfer.block_gvas_np.tolist(), list(range(101, 101 + count)))
                 if not count:
                     worker.m_store.batch_alloc.assert_not_called()
 
@@ -4294,7 +4387,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
                     worker._data_plane._alloc_gvas_for_save([request])
 
-                    self.assertEqual(request.save_keys, expected)
+                    self.assertEqual(request.transfer.save_keys, expected)
                     self.assertTrue(all(key.endswith(f"@dcp_size:2@dcp_rank:{dcp_rank}") for key in expected))
 
     def test_save_hash_conversion_shared_across_group_block_sizes(self):
@@ -4302,7 +4395,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker.grouped_block_size = [16, 16, 32]
         hashes = [index.to_bytes(32, "big") for index in range(4)]
         request = self._make_hash_save_request(hashes, num_groups=3)
-        request.block_ids_by_group_np[2] = np.asarray([20, 21], dtype=np.int64)
+        request.transfer.block_ids_by_group_np[2] = np.asarray([20, 21], dtype=np.int64)
         worker.m_store.batch_alloc.side_effect = lambda keys, *_: list(range(101, 101 + len(keys)))
         with patch(
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva.block_hash_to_str",
@@ -4315,9 +4408,10 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             for group, values in enumerate((hashes, hashes, hashes[1::2]))
         ]
         self.assertEqual([call.args[0] for call in worker.m_store.batch_alloc.call_args_list], expected)
-        self.assertEqual(request.save_keys, [key for keys in expected for key in keys])
+        self.assertEqual(request.transfer.save_keys, [key for keys in expected for key in keys])
         self.assertEqual(
-            [gvas.tolist() for gvas in request.block_gvas_by_group_np], [[101, 102, 103, 104]] * 2 + [[101, 102]]
+            [gvas.tolist() for gvas in request.transfer.block_gvas_by_group_np],
+            [[101, 102, 103, 104]] * 2 + [[101, 102]],
         )
 
     def test_save_hash_conversion_does_not_hash_skipped_prefix(self):
@@ -4330,8 +4424,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         request.save_start_token = 4096 * 16
         worker.m_store.batch_alloc.return_value = [101]
         worker._data_plane._alloc_gvas_for_save([request])
-        self.assertEqual(request.save_keys, [worker._make_layerwise_full_key(0, b"suffix".hex())])
-        self.assertEqual(request.block_gvas_by_group_np[0].tolist(), [0] * 4096 + [101])
+        self.assertEqual(request.transfer.save_keys, [worker._make_layerwise_full_key(0, b"suffix".hex())])
+        self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [0] * 4096 + [101])
 
     def test_save_hash_conversion_retains_backend_rank_and_layout_coordinates(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
@@ -4351,7 +4445,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         expected = [worker._make_layerwise_full_key(group, b"hash".hex()) for group in range(2)]
         worker.m_store.batch_alloc.return_value = [101]
         worker._data_plane._alloc_gvas_for_save([request])
-        self.assertEqual(request.save_keys, expected)
+        self.assertEqual(request.transfer.save_keys, expected)
         self.assertEqual(expected, ["layout@0@pp1@68617368@3", "layout@1@pp1@68617368@7@pcp_size:4@pcp_rank:2"])
 
     def test_save_hash_conversion_shared_prefix_and_call_lifetime(self):
@@ -4369,10 +4463,10 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                 worker._data_plane._alloc_gvas_for_save(requests)
                 self.assertEqual(convert.call_count, 3 * (step + 1))
                 self.assertEqual(
-                    requests[0].save_keys, [f"llama-7b@{value.hex()}@0" for value in (b"prefix", b"first")]
+                    requests[0].transfer.save_keys, [f"llama-7b@{value.hex()}@0" for value in (b"prefix", b"first")]
                 )
-                self.assertEqual(requests[1].save_keys, ["llama-7b@second@0"])
-                self.assertEqual(requests[1].block_gvas_np.tolist(), [0, 101])
+                self.assertEqual(requests[1].transfer.save_keys, ["llama-7b@second@0"])
+                self.assertEqual(requests[1].transfer.block_gvas_np.tolist(), [0, 101])
         # Each step rechecks both requests and allocates their missing keys.
         self.assertEqual(worker.m_store.batch_is_exist.call_count, 4)
         self.assertEqual(worker.m_store.batch_alloc.call_count, 4)
@@ -4380,7 +4474,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
     def test_save_hash_conversion_preserves_masks_and_committed_prefix(self):
         worker = self._make_gva_worker()
         request = self._make_hash_save_request([b"h0", b"h1", b"h2", b"h3"])
-        request.store_masks = ([True, True, False, True],)
+        request.transfer.store_masks = ([True, True, False, True],)
         request.load_spec = LoadSpec(0, 16, True)
         worker.m_store.batch_is_exist.side_effect = lambda keys: [1, 0]
         worker.m_store.batch_alloc.return_value = [103]
@@ -4392,8 +4486,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         self.assertEqual([call.args[0] for call in convert.call_args_list], [b"h1", b"h3"])
         self.assertEqual(worker.m_store.batch_is_exist.call_args.args[0], ["llama-7b@6831@0", "llama-7b@6833@0"])
         self.assertEqual(worker.m_store.batch_alloc.call_args.args[0], ["llama-7b@6833@0"])
-        self.assertEqual(request.save_keys, ["llama-7b@6833@0"])
-        self.assertEqual(request.block_gvas_np.tolist(), [0, 0, 0, 103])
+        self.assertEqual(request.transfer.save_keys, ["llama-7b@6833@0"])
+        self.assertEqual(request.transfer.block_gvas_np.tolist(), [0, 0, 0, 103])
 
     def test_save_hash_conversion_keeps_duplicate_key_allocation_order(self):
         worker = self._make_gva_worker()
@@ -4408,8 +4502,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         self.assertEqual(convert.call_count, 3)
         expected = ["llama-7b@6830@0", "llama-7b@6831@0", "llama-7b@6830@0", "llama-7b@@0"]
         self.assertEqual(worker.m_store.batch_alloc.call_args.args[0], expected)
-        self.assertEqual(request.save_keys, expected)
-        self.assertEqual(request.block_gvas_np.tolist(), [101, 102, 101, 103])
+        self.assertEqual(request.transfer.save_keys, expected)
+        self.assertEqual(request.transfer.block_gvas_np.tolist(), [101, 102, 101, 103])
 
     def test_save_hash_conversion_rechecks_shared_prefix_commit_state(self):
         worker = self._make_gva_worker()
@@ -4426,9 +4520,9 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             worker._data_plane._alloc_gvas_for_save(requests)
         self.assertEqual(convert.call_count, 3)
         self.assertEqual(worker.m_store.batch_is_exist.call_count, 2)
-        self.assertEqual(requests[0].block_gvas_np.tolist(), [101, 102])
-        self.assertEqual(requests[1].block_gvas_np.tolist(), [0, 103])
-        self.assertEqual(requests[1].save_keys, ["llama-7b@7365636f6e64@0"])
+        self.assertEqual(requests[0].transfer.block_gvas_np.tolist(), [101, 102])
+        self.assertEqual(requests[1].transfer.block_gvas_np.tolist(), [0, 103])
+        self.assertEqual(requests[1].transfer.save_keys, ["llama-7b@7365636f6e64@0"])
 
     def test_save_hash_conversion_allocation_failure_stops_remaining_requests(self):
         for allocation in (None, [], [0, 102]):
@@ -4446,7 +4540,9 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                     worker._data_plane._alloc_gvas_for_save(requests)
                 self.assertEqual(convert.call_count, 2)
                 self.assertTrue(worker._save_disabled.is_set())
-                self.assertTrue(all(request.can_save is False and request.save_keys == [] for request in requests))
+                self.assertTrue(
+                    all(request.can_save is False and request.transfer.save_keys == [] for request in requests)
+                )
                 worker.m_store.batch_alloc.assert_called_once()
                 worker.m_store.batch_delete.assert_not_called()
 
@@ -4480,9 +4576,9 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         # The committed block is skipped regardless of medium; only the
         # missing block is allocated fresh within this step and transferred.
         worker.m_store.batch_alloc.assert_called_once_with([fresh_key], [64], LAYERWISE_READ_LEASE_TTL_MS)
-        self.assertEqual(request.save_keys, [fresh_key])
-        self.assertNotIn(committed_key, request.save_keys)
-        self.assertEqual(request.block_gvas_by_group_np[0].tolist(), [202, 0])
+        self.assertEqual(request.transfer.save_keys, [fresh_key])
+        self.assertNotIn(committed_key, request.transfer.save_keys)
+        self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [202, 0])
 
     def test_consumer_gva_decode_save_only_allocates_missing_ancestors_and_decode(self):
         worker = self._make_gva_worker()
@@ -4510,7 +4606,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker._data_plane._alloc_gvas_for_save([request])
 
         self.assertEqual(worker.m_store.batch_alloc.call_args.args[0], missing_keys)
-        self.assertEqual(request.block_gvas_by_group_np[0].tolist(), [0, 202, 203])
+        self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [0, 202, 203])
 
     def test_exists_check_failure_fails_open_and_transfers_all(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import (
@@ -4541,7 +4637,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
         # Fail open: an unreadable pool costs bandwidth, never the blocks.
         worker.m_store.batch_alloc.assert_called_once_with([key0, key1], [64, 64], LAYERWISE_READ_LEASE_TTL_MS)
-        self.assertEqual(request.block_gvas_by_group_np[0].tolist(), [202, 203])
+        self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [202, 203])
 
     def test_allocation_sentinels_are_filtered_before_int64_conversion(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import MEMCACHE_SSD_HIT_GVA
@@ -4583,12 +4679,12 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                     self.assertFalse(request.can_save)
                     self.assertEqual(worker.get_block_ids_with_load_errors(), {7, 8})
                     continue
-                self.assertEqual(request.block_gvas_by_group_np[0].dtype, np.dtype(np.int64))
-                self.assertEqual(request.block_gvas_by_group_np[0].tolist(), expected)
+                self.assertEqual(request.transfer.block_gvas_by_group_np[0].dtype, np.dtype(np.int64))
+                self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), expected)
                 expected_keys = [
                     worker._make_layerwise_full_key(0, f"h{index}") for index, gva in enumerate(expected) if gva
                 ]
-                self.assertEqual(request.save_keys, expected_keys)
+                self.assertEqual(request.transfer.save_keys, expected_keys)
                 self.assertEqual(logger.error.called, has_failure)
 
     def test_partial_allocation_sentinels_are_filtered(self):
@@ -4621,9 +4717,9 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                 if gva <= 0:
                     self.assertFalse(request.can_save)
                     self.assertEqual(worker.get_block_ids_with_load_errors(), {1})
-                self.assertEqual(request.partial_save_gva_per_group, [0])
+                self.assertEqual(request.transfer.partial_save_gva_per_group, [0])
                 self.assertEqual(logger.error.called, gva <= 0)
-                self.assertEqual(request.save_keys, [])
+                self.assertEqual(request.transfer.save_keys, [])
 
     def test_partial_prefill_tail_is_selected_for_reused_layer(self):
         worker = self._make_worker()
@@ -5156,9 +5252,9 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         params.update(overrides)
         request = ReqMeta(**params)
         if store_masks is not None:
-            request.store_masks = store_masks
+            request.transfer.store_masks = store_masks
         if load_masks is not None:
-            request.load_masks = load_masks
+            request.transfer.load_masks = load_masks
         return request
 
     def test_window_save_limits_checkpoint_to_save_range(self):
@@ -5260,7 +5356,7 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
                     num_prompt_tokens=prompt,
                 )
                 np.testing.assert_array_equal(worker._compute_reachable_store_masks(request)[0], expected)
-                request.block_ids_by_group_np = None
+                request.transfer.block_ids_by_group_np = None
                 self.assertEqual(worker._compute_reachable_store_masks(request), (expected,))
 
     def test_alloc_gvas_for_save_respects_store_mask(self):
@@ -5272,8 +5368,8 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
 
         keys = worker.m_store.batch_alloc.call_args.args[0]
         self.assertEqual(keys, ["llama-7b@h1@0", "llama-7b@h3@0"])
-        self.assertEqual(request.save_keys, ["llama-7b@h1@0", "llama-7b@h3@0"])
-        self.assertEqual(request.block_gvas_by_group_np[0].tolist(), [0, 101, 0, 103])
+        self.assertEqual(request.transfer.save_keys, ["llama-7b@h1@0", "llama-7b@h3@0"])
+        self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [0, 101, 0, 103])
 
     def test_alloc_gvas_for_save_without_mask_allocates_all(self):
         worker = self._make_worker()
@@ -5284,7 +5380,7 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
 
         keys = worker.m_store.batch_alloc.call_args.args[0]
         self.assertEqual(len(keys), 4)
-        self.assertEqual(request.block_gvas_by_group_np[0].tolist(), [101, 102, 103, 104])
+        self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [101, 102, 103, 104])
 
     def test_alloc_gvas_shares_public_keys_but_keeps_private_snapshots(self):
         worker = self._make_worker()
@@ -5299,11 +5395,11 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         first, second = requests
         public, first_snapshot, second_snapshot = [call.args[0] for call in worker.m_store.batch_alloc.call_args_list]
         self.assertEqual(public, [f"llama-7b@h{index}@0" for index in range(4)])
-        self.assertEqual(first.save_keys, public + first_snapshot)
-        self.assertEqual(second.save_keys, second_snapshot)
+        self.assertEqual(first.transfer.save_keys, public + first_snapshot)
+        self.assertEqual(second.transfer.save_keys, second_snapshot)
         self.assertNotEqual(first_snapshot, second_snapshot)
-        self.assertEqual(first.partial_save_gva_per_group, [105])
-        self.assertEqual(second.partial_save_gva_per_group, [106])
+        self.assertEqual(first.transfer.partial_save_gva_per_group, [105])
+        self.assertEqual(second.transfer.partial_save_gva_per_group, [106])
 
     def test_process_save_for_layer_batch_splits_masked_runs(self):
         worker = self._make_worker()
@@ -5364,8 +5460,8 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
 
         queried_keys = worker.m_store.batch_get_key_info.call_args.args[0]
         self.assertEqual(queried_keys, ["llama-7b@h1@0", "llama-7b@h3@0"])
-        self.assertEqual(request.load_masks, ([False, True, False, True],))
-        self.assertEqual(request.load_block_gvas_by_group_np[0].tolist(), [0, 201, 0, 201])
+        self.assertEqual(request.transfer.load_masks, ([False, True, False, True],))
+        self.assertEqual(request.transfer.load_block_gvas_by_group_np[0].tolist(), [0, 201, 0, 201])
 
     def test_restore_rotating_recurrent_state_from_previous_prefill_chunk(self):
         for cached_tokens, lookup_keys in (
@@ -5406,12 +5502,12 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
 
                 self.assertTrue(request.load_spec.can_load)
                 self.assertEqual(queries, [[key] for key in lookup_keys])
-                self.assertEqual(request.load_keys, [selected_key])
-                self.assertEqual(request.load_block_gvas_by_group_np[0].tolist(), [])
+                self.assertEqual(request.transfer.load_keys, [selected_key])
+                self.assertEqual(request.transfer.load_block_gvas_by_group_np[0].tolist(), [])
                 self.assertEqual(
-                    request.load_block_gvas_by_group_np[1].tolist(), [0, 201 if cached_tokens == 32 else 0]
+                    request.transfer.load_block_gvas_by_group_np[1].tolist(), [0, 201 if cached_tokens == 32 else 0]
                 )
-                self.assertEqual(request.partial_load_gva_per_group, [0, 201 if cached_tokens == 31 else 0])
+                self.assertEqual(request.transfer.partial_load_gva_per_group, [0, 201 if cached_tokens == 31 else 0])
 
     def test_process_load_for_layer_batch_respects_load_mask(self):
         worker = self._make_worker()

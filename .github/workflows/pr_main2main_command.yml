@@ -75,6 +75,13 @@ on:
   repository_dispatch:
     types: [main2main-command, main2main-patrol]
 
+# Container jobs default to sh, whose lack of `pipefail` breaks the inline
+# `set -euo pipefail` scripts; run every step under bash like
+# _main2main_pr_job.yaml does.
+defaults:
+  run:
+    shell: bash
+
 permissions:
   contents: read
   # Ceiling for _main2main_pr_job.yaml and, through it, _selected_tests.yaml

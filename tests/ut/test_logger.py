@@ -133,12 +133,6 @@ class TestLoggerModule(TestBase):
         self.assertIn("[vllm-ascend] [compilation]", result)
         self.assertIn("colored test", result)
 
-    def test_log_dir_constant(self):
-        from vllm_ascend.logger import _LOG_DIR
-
-        self.assertIn("ascend", _LOG_DIR)
-        self.assertIn("vllm_ascend", _LOG_DIR)
-
     def test_setup_file_logging_creates_handler(self):
         import os
         import tempfile

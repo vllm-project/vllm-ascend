@@ -359,9 +359,9 @@ def test_swa_is_final_chunk_only_and_pcp_replicated(worker, trimmed):
     spec.is_circular = False
     worker.kv_cache_specs = [spec]
     worker.pcp_size = 2
-    assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(), (0, 0, 0)) == (0, 0, 2)
+    assert worker._compute_transfer_partition("model.layers.0.attn", remote_metadata(), (0, 0, 0)) == (0, 0, 2)
     worker.pcp_rank = 1
-    assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(), (0, 0, 0)) is None
+    assert worker._compute_transfer_partition("model.layers.0.attn", remote_metadata(), (0, 0, 0)) is None
     worker.pcp_rank = 0
     first = source_meta()
     final = source_meta(4, 4)
@@ -387,19 +387,19 @@ def test_tp_head_slices_and_replicas(worker, monkeypatch):
     monkeypatch.setattr(worker, "_compute_transfer_partition", compute)
     remote = remote_metadata(tp_size=2, heads=1)
     for _ in range(2):
-        assert worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, 1)) == (1, 0, 1)
+        assert worker._get_transfer_partitions(remote, (0, 0, 1)).get("model.layers.0.attn") == (1, 0, 1)
     assert compute.call_count == 1
-    assert worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, 0)) == (0, 0, 1)
+    assert worker._get_transfer_partitions(remote, (0, 0, 0))["model.layers.0.attn"] == (0, 0, 1)
     assert compute.call_count == 2
     worker.tp_size = 4
     worker.transfer_metadata.block_shapes[0][0] = (1, 4, 2)
     worker.tp_rank = 2
     remote = remote_metadata(tp_size=2, heads=1)
     for _ in range(2):
-        assert worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, 1)) is None
+        assert worker._get_transfer_partitions(remote, (0, 0, 1)).get("model.layers.0.attn") is None
     assert compute.call_count == 3
     worker.tp_rank = 3
-    assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2, heads=1), (0, 0, 1)) == (
+    assert worker._get_transfer_partitions(remote_metadata(tp_size=2, heads=1), (0, 0, 1))["model.layers.0.attn"] == (
         0,
         0,
         1,
@@ -407,12 +407,49 @@ def test_tp_head_slices_and_replicas(worker, monkeypatch):
     assert compute.call_count == 4
 
 
+def test_engine_caches_retain_more_than_128_decode_replicas(worker):
+    assert worker._remote_metadata.maxsize == worker._transfer_partition_cache.maxsize == 16000
+    template = remote_metadata()
+    remotes = [replace(template, engine_id=f"decode_dp{rank}") for rank in range(1024)]
+    first = worker._get_transfer_partitions(remotes[0], (0, 0, 0))
+    for remote in remotes:
+        future: Future[MooncakeTransferMetadataGroups] = Future()
+        future.set_result(remote)
+        worker._remote_metadata[remote.engine_id, "tcp://peer"] = future
+        worker._get_transfer_partitions(remote, (0, 0, 0))
+    assert worker._remote_metadata[remotes[0].engine_id, "tcp://peer"].result() is remotes[0]
+    assert worker._get_transfer_partitions(remotes[0], (0, 0, 0)) is first
+
+
+def test_partition_lru_evicts_whole_engines_and_replaces_snapshots(worker):
+    worker._transfer_partition_cache = push_worker.LRUCache(maxsize=2)
+    first = remote_metadata(tp_size=2, heads=1)
+    second = replace(first, engine_id="second")
+    third = replace(first, engine_id="third")
+    rank0, rank1 = (0, 0, 0), (0, 0, 1)
+    get = worker._get_transfer_partitions
+    old_rank0 = get(first, rank0)
+    old_rank1 = get(first, rank1)
+    cold_rank0 = get(second, rank0)
+    cold_rank1 = get(second, rank1)
+    assert get(first, rank0) is old_rank0
+    get(third, rank0)
+    assert get(first, rank1) is old_rank1
+    assert get(second, rank0) is not cold_rank0
+    assert get(second, rank1) is not cold_rank1
+
+    refreshed = remote_metadata()
+    assert get(refreshed, rank0)["model.layers.0.attn"] == (0, 0, 2)
+    assert old_rank0["model.layers.0.attn"] == (0, 0, 1)
+    assert old_rank1["model.layers.0.attn"] == (1, 0, 1)
+
+
 def test_mamba_flattens_pcp_tp(worker):
     worker.kv_cache_specs = [Mock(spec=push_worker.MambaSpec, tp_replicated=False)]
     worker.pcp_size = 2
     worker.pcp_rank = 1
-    assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2), (0, 0, 1)) is not None
-    assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2), (0, 0, 0)) is None
+    assert worker._compute_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2), (0, 0, 1)) is not None
+    assert worker._compute_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2), (0, 0, 0)) is None
 
 
 def test_non_owner_sends_done_without_write(worker):
@@ -489,7 +526,8 @@ def test_abort_before_dispatch_notifies_every_d_rank(worker, monkeypatch):
     worker.start_load_kv(meta)
     worker.wait_for_save()
     wait_for_completions(worker)
-    assert worker._send_done.call_count == 2
+    # Concurrent Mock.call_count increments can be lost; count recorded calls.
+    assert len(worker._send_done.call_args_list) == 2
     assert {
         (tuple(call.args[0]["consumer_rank"]), call.args[0]["completion_address"])
         for call in worker._send_done.call_args_list
@@ -673,13 +711,13 @@ def test_done_batch_does_not_wait_for_unrelated_writes(worker, write_error):
         requests = []
         for name in names:
             params = dict(destination_message(), request_id=name)
-            dest = push_worker.RemoteReqInfo(params, None, required_layers={"layer"})
+            dest = push_worker.RemoteReqInfo(params, None, required_layers={"layer": (0, 0, 1)})
             state = push_worker.SendReqInfo(name, destinations={(0, 0, 0): dest})
             if name == "a":
                 state.error = "request aborted"
             worker._reqs_send_state[name] = state
             requests.append(push_worker.LayerTransferRequest(name, ids, ids, 0, 8))
-        batch = push_worker.LayerTransferBatch("layer", (0, 0, 0), remote_metadata(), tuple(requests), None)
+        batch = push_worker.LayerTransferBatch("layer", (0, 0, 0), remote_metadata(), tuple(requests), None, (0, 0, 1))
         worker._pending_sends.append((batch, future))
     try:
         worker._send_completions()
@@ -738,6 +776,14 @@ def test_discovery_failure_reports_failure_and_next_request_retries(worker, monk
 
 
 def test_head_split_copies_correct_bytes(worker, monkeypatch):
+    runner = threading.current_thread()
+    get_partitions = worker._get_transfer_partitions
+
+    def runner_partitions(remote, rank):
+        assert threading.current_thread() is runner
+        return get_partitions(remote, rank)
+
+    monkeypatch.setattr(worker, "_get_transfer_partitions", runner_partitions)
     source = ctypes.create_string_buffer(bytes(range(96)))
     destination = ctypes.create_string_buffer(b"\xff" * 64)
     worker.transfer_metadata.kv_caches_base_addr[0][0] = ctypes.addressof(source)
@@ -864,7 +910,7 @@ def test_kvpp_push_writes_every_decode_replica_and_deduplicates_mtp(monkeypatch)
                     p.save_kv_layer(name)
                 p.wait_for_save()
                 wait_for_completions(p)
-                assert p._send_done.call_count == len(d_caches)
+                assert len(p._send_done.call_args_list) == len(d_caches)
                 assert all(call.args[1] is None for call in p._send_done.call_args_list)
             finally:
                 p.shutdown()
@@ -1017,7 +1063,7 @@ def test_failed_layer_waits_for_other_submitted_writes_before_done(worker, monke
     worker._send_done.assert_called_once()
     assert worker._send_done.call_args.args[1] == "first layer failed"
     assert not worker._pending_sends
-    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
 
 
 @pytest.mark.parametrize("worker", ["multi_cache", "longcat"], indirect=True)
@@ -1048,11 +1094,11 @@ def test_layer_hook_sends_all_caches_across_groups(worker, monkeypatch):
     }
     # Another hook for the same physical layer must not send the caches twice.
     worker.save_kv_layer(indexer)
-    assert worker.engine.batch_transfer_sync_write.call_count == 2
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 2
     worker.save_kv_layer(next_layer)
     worker.wait_for_save()
     wait_for_completions(worker)
-    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
     assert build_request.call_count == 3
 
 
@@ -1089,7 +1135,7 @@ def test_draft_namespace_does_not_share_target_readiness(worker, monkeypatch, dr
     worker.wait_for_save()
     wait_for_completions(worker)
     assert set(destination.sent_tokens) == {attention, indexer, draft}
-    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
     worker._send_done.assert_called_once()
     assert worker._send_done.call_args.args[1] is None
 
@@ -1120,7 +1166,7 @@ def test_shared_layer_event_preserves_final_chunk_only_state(worker, monkeypatch
         worker,
         lambda: all(state.destinations[(0, 0, 0)].sent_tokens.get(layer) == 8 for layer in (attention, circular)),
     )
-    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
     assert any(
         call.args[1:] == ([2096], [20640], [32]) for call in worker.engine.batch_transfer_sync_write.call_args_list
     )
@@ -1226,7 +1272,7 @@ def test_ack_wait_does_not_block_next_step(worker, monkeypatch, request_count, a
             worker.start_load_kv(next_meta)
             executor.submit(worker.wait_for_save).result(timeout=1)
             wait_for_writes(worker)
-            assert worker.engine.batch_transfer_sync_write.call_count == 4
+            assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 4
             assert not pending.done()
             assert not worker.get_transfer_results().finished_sending
         finally:
@@ -1234,6 +1280,105 @@ def test_ack_wait_does_not_block_next_step(worker, monkeypatch, request_count, a
     wait_for_completions(worker)
     assert worker.get_transfer_results().finished_sending == set(meta.push_send_requests)
     assert set(worker._reqs_send_state) == {"next-d"}
+
+
+def test_blocked_done_does_not_block_another_decoder(worker, monkeypatch):
+    monkeypatch.setattr(push_worker, "_DONE_MAX_WORKERS", 1)
+    entered, release = threading.Event(), threading.Event()
+
+    def done(params, error):
+        if params["request_id"] == "d-request":
+            entered.set()
+            assert release.wait(5)
+        return True
+
+    monkeypatch.setattr(worker, "_send_done", done)
+    with ThreadPoolExecutor(max_workers=1) as step:
+        try:
+            worker.start_load_kv(source_meta(0, 8))
+            step.submit(worker.wait_for_save).result(timeout=2)
+            assert entered.wait(2)
+
+            queued = dict(destination_message(), request_id="queued-d")
+            meta = source_meta(0, 8, target=queued)
+            healthy = dict(
+                target_params(),
+                remote_engine_id="healthy",
+                remote_request_id="healthy-d",
+                remote_worker_addresses=[[0, 0, 0, "tcp://127.0.0.1:9003"]],
+            )
+            meta.add_new_push_send_req("healthy-p", ([5, 6],), 8, 0, 8, healthy)
+            worker.start_load_kv(meta)
+            step.submit(worker.wait_for_save).result(timeout=2)
+
+            states = worker._reqs_send_state
+            assert states["healthy-d"].destinations[(0, 0, 0)].completion.result(timeout=2)
+            assert not states["queued-d"].destinations[(0, 0, 0)].completion.done()
+            # The healthy decoder's DONE does not wait for the queued decoder's WRITE.
+            wait_for_writes(worker)
+            assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
+        finally:
+            release.set()
+    wait_for_completions(worker)
+
+
+def test_done_executor_retires_idle_addresses(worker, monkeypatch):
+    monkeypatch.setattr(push_worker, "_DONE_MAX_WORKERS", 1)
+    idle_timeout = 10.0
+    monkeypatch.setattr(push_worker, "_DONE_EXECUTOR_IDLE_TIMEOUT", idle_timeout, raising=False)
+    now = time.monotonic()
+    monkeypatch.setattr(push_worker, "time", SimpleNamespace(monotonic=lambda: now))
+    entered, release = threading.Event(), threading.Event()
+
+    def done(params, error):
+        if params["request_id"] == "blocked":
+            entered.set()
+            assert release.wait(5)
+        return True
+
+    def submit_done(request_id, address):
+        target = dict(destination_message(), request_id=request_id, completion_address=address)
+        metadata = MooncakeConnectorMetadata()
+        metadata.push_aborted_requests[request_id] = target_params(target)
+        worker.start_load_kv(metadata)
+        worker.wait_for_save()
+        return worker._reqs_send_state[request_id].destinations[(0, 0, 0)].completion
+
+    monkeypatch.setattr(worker, "_send_done", done)
+    busy_address = "tcp://127.0.0.1:9001"
+    try:
+        blocked = submit_done("blocked", busy_address)
+        assert entered.wait(2)
+        queued = submit_done("queued", busy_address)
+        busy_pool = worker._done_executors[busy_address]
+        for port in (9002, 9003, 9004):
+            address = f"tcp://127.0.0.1:{port}"
+            assert submit_done("complete", address).result(timeout=2)
+            assert worker.get_transfer_results().finished_sending == {"complete"}
+            pool = worker._done_executors[address]
+            now += idle_timeout / 2
+            assert submit_done("reused", address).result(timeout=2)
+            assert worker._done_executors[address] is pool
+            assert worker.get_transfer_results().finished_sending == {"reused"}
+            now += idle_timeout / 2
+            worker.get_transfer_results()
+            assert worker._done_executors[address] is pool
+            now += idle_timeout / 2
+            assert not worker.get_transfer_results().finished_sending
+            assert worker._done_executors == {busy_address: busy_pool}
+            with pytest.raises(RuntimeError, match="after shutdown"):
+                pool.executor.submit(lambda: None)
+            assert not blocked.done()
+            assert not queued.done()
+    finally:
+        release.set()
+
+    assert blocked.result(timeout=2)
+    assert queued.result(timeout=2)
+    assert worker.get_transfer_results().finished_sending == {"blocked", "queued"}
+    now += idle_timeout
+    worker.get_transfer_results()
+    assert not worker._done_executors
 
 
 @pytest.mark.parametrize("worker", ["multi_cache"], indirect=True)
@@ -1265,10 +1410,10 @@ def test_last_layer_flushes_backlog_after_metadata_arrives(worker, monkeypatch):
     for batch, future in worker._pending_sends:
         future.result(timeout=3)
     state.destinations[(0, 0, 0)].completion.result(timeout=3)
-    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
     worker._send_done.assert_called_once()
     worker.wait_for_save()
-    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
     assert set(state.destinations[(0, 0, 0)].sent_tokens) == {attention, indexer, next_layer}
     worker._send_done.assert_called_once()
 
@@ -1393,7 +1538,7 @@ def test_busy_engine_defers_middle_layer_but_last_layer_submits(worker, monkeypa
     worker.save_kv_layer(last)
     worker.wait_for_save()
     worker.wait_for_save()
-    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
     assert not worker._sending_futures
     worker._send_done.assert_called_once()
 
@@ -1439,7 +1584,7 @@ def test_busy_engine_does_not_block_another_engine(worker, monkeypatch):
         release.set()
     worker.wait_for_save()
     wait_for_completions(worker)
-    assert worker._send_done.call_count == 2
+    assert len(worker._send_done.call_args_list) == 2
 
 
 @pytest.mark.parametrize("mode", ["heads", "whole", "empty", "mismatch"])
@@ -1465,7 +1610,6 @@ def test_layer_transfer_vector_addresses(mode):
     pp.block_shapes[:] = [[(2, 4, 2), (2, 4, 4)]]
     pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0].kv_caches_base_addr[:] = [[2**63 + 3000, 2**63 + 4000]]
     offsets = (0, 0, 1) if mode == "whole" else (1, 1, 1)
-    worker._get_transfer_partition = Mock(return_value=offsets)
     event = Mock()
     write = Mock(side_effect=lambda *args: event.synchronize.assert_called_once_with() or 0)
     worker.engine = SimpleNamespace(batch_transfer_sync_write=write)
@@ -1483,7 +1627,7 @@ def test_layer_transfer_vector_addresses(mode):
             replace(requests[0], remote_block_ids=np.array([7], dtype=np.uint64)),
             replace(requests[1], remote_block_ids=np.array([4, 2], dtype=np.uint64)),
         )
-    batch = push_worker.LayerTransferBatch(name, (0, 0, 0), remote, requests, event)
+    batch = push_worker.LayerTransferBatch(name, (0, 0, 0), remote, requests, event, offsets)
     error = worker._execute_layer_transfer(batch)
     if mode == "mismatch":
         assert error is not None
@@ -1632,6 +1776,7 @@ def test_build_attention_transfer_arrays_rejects_slice_length_mismatch(worker):
         remote,
         (push_worker.LayerTransferRequest("d-2", (1,), (10,), 0, 4),),
         Event(),
+        (0, 0, 2),
     )
     with pytest.raises(ValueError, match="P/D cache slice lengths differ"):
         worker._build_attention_transfer_arrays(bad_len, 0, 0, pp, tp_worker, worker.kv_cache_specs[0])
@@ -1677,6 +1822,7 @@ def test_mamba_layer_transfer_uses_write_arrays(worker, monkeypatch):
             ),
         ),
         event,
+        (0, 0, 1),
     )
     assert worker._execute_layer_transfer(batch) is None
     write_list.assert_not_called()
@@ -1784,7 +1930,7 @@ def test_push_byte_ranges_preserve_padding(
                 remote_block_ids=request.remote_block_ids + 30,
             ),
         )
-    batch = push_worker.LayerTransferBatch("model.layers.0.attn", (0, 0, 0), remote, requests, event)
+    batch = push_worker.LayerTransferBatch("model.layers.0.attn", (0, 0, 0), remote, requests, event, (0, 0, 2))
     assert worker._execute_layer_transfer(batch) is None
     src, dst, lengths = write.call_args.args[1:]
     indices = [0, 3] if len(expected) == 2 else [0, 1, 2, 3]
@@ -2001,8 +2147,9 @@ def test_swa_suffix_alignment_matches_full_tables(
 
     if isinstance(spec, push_worker.SlidingWindowMLASpec):
         # MLA transfers the complete latent page, independent of TP head slicing.
-        assert worker._get_transfer_partition(layer, remote, (0, 0, 0)) == (0, 0, 1)
-        batch = push_worker.LayerTransferBatch(layer, (0, 0, 0), remote, (request,), event)
+        partition = worker._get_transfer_partitions(remote, (0, 0, 0))[layer]
+        assert partition == (0, 0, 1)
+        batch = push_worker.LayerTransferBatch(layer, (0, 0, 0), remote, (request,), event, partition)
         assert worker._execute_layer_transfer(batch) is None
         worker.engine.batch_transfer_sync_write.assert_called_once_with(
             "127.0.0.1:2",

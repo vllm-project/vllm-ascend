@@ -116,7 +116,7 @@ Execute the following commands on each node in sequence. The results must all be
 
 ### 2.3 950PR&950DT Products Communication Configuration {: #950pr950dt-products-communication-configuration}
 
-On 950PR&950DT Products, PD disaggregation uses the UB super plane (UBC) by default. The parameter plane supports UBG, UBoE, and Host RoCE on appropriately configured hardware.
+On 950PR&950DT Products, PD disaggregation uses the UB super plane by default. The parameter plane supports UBG, UBoE, and Host RoCE on appropriately configured hardware.
 
 UBG and UBoE support both automatic and manual endpoint configuration. Host RoCE requires manual configuration. Also use it when HIXL cannot discover the topology of your A5 system, as can happen with custom hardware.
 
@@ -201,7 +201,7 @@ Mount the endpoint directory (here `/etc/hixlep`) inside each container. Merge t
     # export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":"roce:host"}'
     ```
 
-Set `net_instance_id` according to the SuperPod that the host belongs to. Use the same value within a SuperPod and different values across SuperPods. The example below uses `superpod_0` for SuperPod 0. See the [HIXL A5 LocalCommRes guide][hixl-localcommres].
+Set `net_instance_id` according to the SuperPoD that the host belongs to. Use the same value within a SuperPoD and different values across SuperPoDs. The example below uses `superpod_0` for SuperPoD 0. See the [HIXL A5 LocalCommRes guide][hixl-localcommres].
 
 To find the host RoCE IP for each physical NPU:
 
@@ -305,14 +305,14 @@ For an optional source build, first obtain the Mooncake project:
 git clone -b v0.3.9 --depth 1 https://github.com/kvcache-ai/Mooncake.git
 ```
 
-(Optional) Replace go install url if the network is poor
+(Optional) Replace go install URL if the network is poor:
 
 ```shell
 cd Mooncake
 sed -i 's|https://go.dev/dl/|https://golang.google.cn/dl/|g' dependencies.sh
 ```
 
-Install MPI
+Install MPI:
 
 ```shell
 apt-get install mpich libmpich-dev -y
@@ -324,7 +324,7 @@ Install the relevant dependencies. The installation of Go is not required.
 bash dependencies.sh -y
 ```
 
-Compile and install
+Compile and install:
 
 ```shell
 mkdir build
@@ -334,7 +334,7 @@ make -j
 make install
 ```
 
-Set environment variables
+Set environment variables:
 
 **Note:**
 
@@ -353,7 +353,7 @@ Read this section before starting any service. It collects the topology, port, c
 
 Please note that each P/D node will occupy ports ranging from `kv_port` to `kv_port + num_chips` to initialize socket listeners. To avoid any issues, port conflicts should be prevented.
 
-#### Choosing `kv_port`
+#### Choosing kv_port
 
 On Ascend NPU, Mooncake uses AscendDirectTransport for RDMA data transfer, which randomly allocates ports within range `[20000, 20000 + npu_per_node × 1000)`. If `kv_port` overlaps with this range, intermittent port conflicts may occur. To avoid this, configure `kv_port` according to the table below:
 
@@ -528,7 +528,7 @@ settings. Restart the serving processes after changing P/D QoS.
 
 #### launch_online_dp.py
 
-Use `launch_online_dp.py` to launch external dp vLLM servers.
+Use `launch_online_dp.py` to launch external DP vLLM servers.
 [launch_online_dp.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py)
 
 #### run_dp_template.sh
@@ -536,7 +536,7 @@ Use `launch_online_dp.py` to launch external dp vLLM servers.
 Modify `run_dp_template.sh` on each node.
 [run_dp_template.sh](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/run_dp_template.sh)
 
-`launch_online_dp.py` starts `dp-size-local` vLLM instances and passes seven positional arguments to `run_dp_template.sh`. The examples below correspond to [Start the service](#start-the-service).
+`launch_online_dp.py` starts `dp-size-local` vLLM instances and passes nine positional arguments to `run_dp_template.sh`. The examples below correspond to [Start the service](#start-the-service).
 
 | Launcher option | Template value | Meaning | Example value | Constraints |
 | --- | --- | --- | --- | --- |
@@ -1003,7 +1003,7 @@ We can run the following scripts to launch a server on the prefiller/decoder nod
       }'
     ```
 
-#### 6.1.3 Start the service
+#### 6.1.3 Start the service {: #start-the-service}
 
 ```bash
 # on 192.0.0.1
@@ -1293,9 +1293,9 @@ Run a proxy server on the same node where your prefiller service instance is dep
 
 We provide two different proxy implementations with distinct request routing behaviors:
 
-- **`load_balance_proxy_layerwise_server_example.py`**: Requests are first routed to the D nodes, which then forward to the P nodes as needed. This proxy is designed for use with the MooncakeLayerwiseConnector.[load\_balance\_proxy\_layerwise\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py)
+- **`load_balance_proxy_layerwise_server_example.py`**: Requests are first routed to the D nodes, which then forward to the P nodes as needed. This proxy is designed for use with the MooncakeLayerwiseConnector. [load\_balance\_proxy\_layerwise\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py)
 
-- **`load_balance_proxy_server_example.py`**: Requests are first routed to the P nodes, which then forward to the D nodes for subsequent processing. This proxy is designed for use with the MooncakeConnector.[load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
+- **`load_balance_proxy_server_example.py`**: Requests are first routed to the P nodes, which then forward to the D nodes for subsequent processing. This proxy is designed for use with the MooncakeConnector. [load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
 
 !!! warning "Proxy API compatibility"
 
@@ -1433,7 +1433,7 @@ You can get the proxy program in the repository's examples, [load\_balance\_prox
 
 ## 8. Performance Testing
 
-We recommend use aisbench tool to assess performance. [aisbench](https://github.com/AISBench/benchmark) Execute the following commands to install aisbench.
+We recommend using the [aisbench](https://github.com/AISBench/benchmark) tool to assess performance. Execute the following commands to install aisbench.
 
 ```shell
 git clone https://github.com/AISBench/benchmark.git
@@ -1441,7 +1441,7 @@ cd benchmark/
 pip3 install -e ./
 ```
 
-You need to cancel the http proxy before assessing performance, as following:
+You need to cancel the HTTP proxy before assessing performance, as following:
 
 ```shell
 # unset proxy
@@ -1449,8 +1449,8 @@ unset http_proxy
 unset https_proxy
 ```
 
-- You can place your datasets in the dir: `benchmark/ais_bench/datasets`
-- You can change the configuration in the dir:`benchmark/ais_bench/benchmark/configs/models/vllm_api`. Take the `vllm_api_stream_chat.py` for example
+- You can place your datasets in the dir: `benchmark/ais_bench/datasets`.
+- You can change the configuration in the dir: `benchmark/ais_bench/benchmark/configs/models/vllm_api`. Take the `vllm_api_stream_chat.py` for example
 
 ```python
 models = [
@@ -1482,7 +1482,7 @@ models = [
 ais_bench --models vllm_api_stream_chat --datasets gsm8k_gen_0_shot_cot_str_perf  --debug  --mode perf
 ```
 
-- For more details for commands and parameters for aisbench, refer to [aisbench](https://github.com/AISBench/benchmark).
+- For more details for commands and parameters for AISBench, refer to [aisbench](https://github.com/AISBench/benchmark).
 
 ## 9. Verify the Deployment
 
@@ -1509,7 +1509,7 @@ Since the computation of some NPU operators requires several rounds of warm-up t
 
 ### 10.2. Network interface selection for multi-node deployments {: #2-gloo}
 
-Depending on the hardware and cluster network configuration, a node may have both a management interface for administration (for example, 1 Gb/s) and a high-speed interface for traffic between nodes (for example, 100 Gb/s). In the launch examples, some components use `nic_name` to select an interface for cross-node TCP connections. If bandwidth limits these connections, try setting `nic_name` to a higher-bandwidth interface and compare performance under the same workload.
+Depending on the hardware and cluster network configuration, a node may have both a management interface for administration (for example, 1 Gbit/s) and a high-speed interface for traffic between nodes (for example, 100 Gbit/s). In the launch examples, some components use `nic_name` to select an interface for cross-node TCP connections. If bandwidth limits these connections, try setting `nic_name` to a higher-bandwidth interface and compare performance under the same workload.
 
 Run the following command inside the service container to list the interfaces it can see and their IP addresses.
 
@@ -1521,6 +1521,8 @@ Set `nic_name` to the name of a listed interface that can reach the other nodes 
 
 To check the link speed, run the following command on the host. Replace `<physical-interface>` with the name of the physical interface.
 
-    ethtool <physical-interface>
+```bash
+ethtool <physical-interface>
+```
 
-Check `Speed` in the output. For example, `100000Mb/s` means 100 Gb/s.
+Check `Speed` in the output. For example, `100000Mb/s` means 100 Gbit/s.

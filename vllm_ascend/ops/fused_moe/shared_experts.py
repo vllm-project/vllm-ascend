@@ -47,6 +47,7 @@ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
 )
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
 from vllm_ascend.ops.linear_op import SharedExpertColumnParallelOp, SharedExpertRowParallelOp
+from vllm_ascend.ops.triton.pad_rows import pad_rows
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -899,12 +900,14 @@ class AscendSharedExperts:
         original_num_tokens = shared_out.shape[0]
         pad_size = (tp_size - original_num_tokens % tp_size) % tp_size
         if pad_size > 0:
-            shared_out = F.pad(shared_out, (0, 0, 0, pad_size))
+            shared_out = pad_rows(shared_out, pad_size)
         return tensor_model_parallel_reduce_scatter(shared_out, dim=0)
 
     def prepare_input_async(
         self,
         hidden_states: torch.Tensor,
+        *,
+        input_ready: torch.npu.Event | None = None,
     ) -> PreparedSharedExpertInput:
         """Start the SP-only input all-gather on the shared-expert stream.
 
@@ -919,7 +922,8 @@ class AscendSharedExperts:
         ):
             return PreparedSharedExpertInput(hidden_states=hidden_states)
 
-        input_ready = torch.npu.current_stream().record_event()
+        if input_ready is None:
+            input_ready = torch.npu.current_stream().record_event()
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
             torch.npu.current_stream().wait_event(input_ready)
             # Keep TP padding across the custom-op boundary; the shared MLP
@@ -1223,7 +1227,9 @@ class AscendSharedExperts:
             "shared_activation_overlap_start",
         )
         if self.situ_activation is not None:
-            quantized_x, swiglu_out_scale = torch.ops._C_ascend.situ_mx_quant(
+            from cann_ops_nn import situ_mx_quant
+
+            quantized_x, swiglu_out_scale = situ_mx_quant(
                 x=submitted_gate_up.gate_up,
                 beta=self.situ_activation.beta,
                 linear_beta=self.situ_activation.linear_beta or 0.0,
@@ -1409,6 +1415,7 @@ class AscendSharedExperts:
         milestones: RoutedMoEMilestones,
         defer_output_wait: bool = False,
         submitted_gate_up: SubmittedSharedExpertGateUp | None = None,
+        early_reduce_scatter: bool = False,
     ) -> torch.Tensor:
         if self._megamoe_shared_weights_disposed:
             raise RuntimeError(
@@ -1442,10 +1449,11 @@ class AscendSharedExperts:
                 SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
                 SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
             ):
-                self._wait_for_milestone(
-                    milestones.routed_finalize_done,
-                    "routed_finalize_done",
-                )
+                if not early_reduce_scatter:
+                    self._wait_for_milestone(
+                        milestones.routed_finalize_done,
+                        "routed_finalize_done",
+                    )
                 shared_out = self._pad_and_reduce_scatter(shared_out)
 
         if self.multistream_overlap and (
