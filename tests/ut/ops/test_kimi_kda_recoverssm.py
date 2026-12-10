@@ -133,14 +133,14 @@ def test_verify_accepts_raw_beta_and_request_records(monkeypatch):
 @pytest.mark.parametrize(
     "device_type,batch,heads,tokens_per_request,registered,allow_native,expected_native",
     [
-        pytest.param(AscendDeviceType.A3, 10, 6, 4, True, True, True, id="eligible-min-batch"),
+        pytest.param(AscendDeviceType.A3, 1, 6, 4, True, True, True, id="eligible-min-batch"),
         pytest.param(AscendDeviceType.A3, 32, 6, 4, True, True, True, id="eligible-max-batch"),
         pytest.param(AscendDeviceType.A2, 10, 6, 4, True, True, False, id="unsupported-hardware"),
         pytest.param(AscendDeviceType.A3, 10, 6, 4, False, True, False, id="operator-unavailable"),
-        pytest.param(AscendDeviceType.A3, 9, 6, 4, True, True, False, id="small-batch"),
+        pytest.param(AscendDeviceType.A3, 9, 6, 4, True, True, True, id="eligible-small-batch"),
         pytest.param(AscendDeviceType.A3, 33, 6, 4, True, True, False, id="large-batch"),
         pytest.param(AscendDeviceType.A3, 10, 8, 4, True, True, False, id="unsupported-heads"),
-        pytest.param(AscendDeviceType.A3, 10, 6, 3, True, True, False, id="partial-window"),
+        pytest.param(AscendDeviceType.A3, 1, 6, 3, True, True, False, id="partial-window"),
         pytest.param(AscendDeviceType.A3, 10, 6, 4, True, False, False, id="triton-only-caller"),
     ],
 )

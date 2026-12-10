@@ -31,7 +31,6 @@ RECOVERSSM_COMMIT_UB_HEADROOM_ROWS = 2
 RECOVERSSM_VALUE_TILE = 64
 RECOVERSSM_VALUE_TILE_LARGE = 128
 RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
-A3_VERIFY_MIN_FUSED_BATCH = 10
 
 
 @triton.jit
@@ -774,7 +773,7 @@ def kda_recoverssm_verify(
         and spec_query_len == 4
         and key_dim == value_dim == 128
         and num_heads == 6
-        and A3_VERIFY_MIN_FUSED_BATCH <= batch <= 32
+        and 1 <= batch <= 32
         and total_tokens == batch * spec_query_len
         and uses_raw_gate_records
         and lower_bound is not None
