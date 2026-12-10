@@ -60,6 +60,7 @@ from vllm_ascend.utils import (
     bootstrap_custom_op_env,
     check_kv_extra_config,
     enable_sfa_dcp,
+    is_c8_mxfp_kv_quant,
     is_moe_model,
     model_supports_dcp,
     model_uses_kpool_indexer,
@@ -732,10 +733,31 @@ class NPUPlatform(Platform):
 
         return AscendMLAPrefillBackend
 
+    @staticmethod
+    def _validate_explicit_mxfp_block_size(vllm_config: VllmConfig) -> None:
+        """MXFP8 layers can bind backends outside the attention selector. Validate
+        explicit sizes here before upstream skips selection or aligns hybrid pages.
+        """
+        from vllm.config.vllm import get_layers_from_vllm_config, set_current_vllm_config
+        from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+
+        block_size = vllm_config.cache_config.block_size
+        with set_current_vllm_config(vllm_config):
+            layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+            for backend in dict.fromkeys(layer.get_attn_backend() for layer in layers.values()):
+                if not backend.is_ssm() and not backend.supports_block_size(block_size):
+                    raise ValueError(
+                        f"{backend.__name__} does not support --block-size {block_size}. "
+                        f"Supported kernel block sizes: {backend.get_supported_kernel_block_sizes()}."
+                    )
+
     @classmethod
     def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
         cache_config = vllm_config.cache_config
         model_config = vllm_config.model_config
+        if model_config is None:
+            return
+
         # DeepSeek V4 keys its page-padding tables on the physical block size, which
         # check_and_update_config has already settled, and nothing this hook would do
         # applies to it. The parent's Phase 1 would replace that size with one derived from
@@ -743,7 +765,7 @@ class NPUPlatform(Platform):
         # in logical units -- AscendDSAC128Backend reports 4096 for the same physical page.
         # Phase 2 is for hybrid models, Phase 3 for mixed KV dtypes, and the mamba handling
         # below is gated on mamba_cache_mode; none of those is a DeepSeek V4 configuration.
-        if model_config is not None and model_config.hf_config.model_type == "deepseek_v4":
+        if model_config.hf_config.model_type == "deepseek_v4":
             return
 
         # DeepSeek V4.1 keys its page geometry on the physical block size as well, and
@@ -758,8 +780,11 @@ class NPUPlatform(Platform):
         # Phase 2 is for hybrid models, Phase 3 for mixed KV dtypes, and the mamba
         # handling below is gated on mamba_cache_mode; none of those is a DeepSeek V4.1
         # configuration either. Keep the settled size, exactly as for DeepSeek V4.
-        if model_config is not None and _get_deepseek_v4_variant(model_config) == "V4.1":
+        if _get_deepseek_v4_variant(model_config) == "V4.1":
             return
+
+        if getattr(cache_config, "user_specified_block_size", False) and is_c8_mxfp_kv_quant(vllm_config):
+            cls._validate_explicit_mxfp_block_size(vllm_config)
 
         super().update_block_size_for_backend(vllm_config)
 
