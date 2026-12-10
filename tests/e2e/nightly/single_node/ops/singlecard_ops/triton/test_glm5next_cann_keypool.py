@@ -23,6 +23,8 @@ GUARD_BYTES = 256
 GUARD_VALUE = 0x55
 TAIL_PAGE_ROWS = 80
 TAIL_CAPACITY = 7
+# Change every tested ring remainder while retaining a long-position replay.
+REPLAY_POSITION_DELTA = 8193
 
 
 @pytest.mark.parametrize("capacity", [4, 8, 32])
@@ -47,7 +49,7 @@ def test_tail_slot_mapping_long_positions_padding_and_graph(capacity, use_graph)
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph):
             run()
-    for offset in (0, 8192):
+    for offset in (0, REPLAY_POSITION_DELTA):
         positions[:7].add_(offset)
         output.fill_(42)
         run() if graph is None else graph.replay()
@@ -104,11 +106,14 @@ def test_tail_slot_mapping_boundaries_and_buffer_reuse(
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph):
             run()
-    for step in (0, 1):
+    # Update positions and block IDs independently so either stale input fails.
+    for position_step, block_step in ((0, 0), (1, 0), (1, 1)):
         positions = host_positions.clone()
-        positions[:actual] = torch.where(positions[:actual] >= 0, positions[:actual] + step * 8192, -1)
+        positions[:actual] = torch.where(
+            positions[:actual] >= 0, positions[:actual] + position_step * REPLAY_POSITION_DELTA, -1
+        )
         blocks = host_blocks.clone()
-        blocks[:, 0] += (blocks[:, 0] != 0).int() * step
+        blocks[:, 0] += (blocks[:, 0] != 0).int() * block_step
         common.positions.copy_(positions)
         common.block_table_tensor.copy_(blocks)
         storage.fill_(42)

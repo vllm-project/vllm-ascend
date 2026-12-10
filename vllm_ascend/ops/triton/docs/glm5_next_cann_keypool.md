@@ -36,7 +36,7 @@ For this wrapper, `T` is the minimum of available positions, the logical input l
 
 The grid is always `R+1`, including an empty padding program when `A==T`. With zero requests, that one program still fills the padding range with -1. Each request's boundaries are normalized (negative means `A`) and clamped to `A`, keeping dummy requests from writing the padding range. Normalized boundaries must be nondecreasing, begin at zero and cover the actual prefix. Block IDs must be nonnegative; the extra `position >= 0` predicate maps a negative position to -1 and preserves the vector selection used in the measured Ascend implementation.
 
-The 256-token tile is a fixed power of two for `tl.arange` and bounds the per-program vector size; long requests iterate over multiple tiles. It is not a tunable per-request split count. Request-core capping and padding tile grids have workload-dependent regressions in the operator comparison, so this implementation retains one program per request and a separate serial padding program. This is a measured default, not a claim of optimality for every workload.
+The 256-token tile is a fixed power of two for `tl.arange` and bounds the per-program vector size; long requests iterate over multiple tiles. It is not a tunable per-request split count.
 
 ### build_keypool_metadata
 
@@ -118,17 +118,16 @@ The 256-token tile is a fixed power of two for `tl.arange` and bounds the per-pr
 - **Differences**: Replaces separate boundary conversions, compact-slot construction, tail/cache scatter and output padding operations with fused adapters. The metadata kernel runs in two modes per metadata build. BF16 and FP8 use a trailing sentinel request; INT8 calls CANN directly. Key pooling and TopK scoring remain CANN operations. Tail state remains FP32; completed keys can be BF16, FP8 with FP32 descales, or INT8 with FP16 descales.
 - **Circular mapping differences**: Ascend keeps a position nonnegativity predicate and normalizes/clamps each query boundary for graph dummy requests. It fills padding with -1 using a single program. The compared upstream kernel instead forces the last request end to the actual count and copies input padding in independent 256-token programs. The padding results agree when upstream input padding is -1; Ascend does not preserve arbitrary input padding values. The Ascend wrapper uses a caller-owned output buffer and reconstructs actual-token circular slots without relying on generic actual-token slot values.
 
-## JIT specialization and warmup
+## Warmup
 
-For `_tail_slot_mapping_kernel`, `BLOCK_SIZE` is fixed at 256. `CAPACITY` remains compile-time because it defines ring modulo arithmetic and is fixed by cache configuration; `BLOCK_TABLE_STRIDE` remains compile-time for block-table addressing. Changing either creates a required variant. Pointer dtype/alignment, scalar inferred types, target and compiler options can also affect specialization.
-
-The batch-varying `num_actual_tokens`, `num_tokens` and `num_reqs` remain runtime values and use `do_not_specialize` to avoid value/divisibility variants. Positions, block IDs and query-boundary contents are runtime data, not specialization keys. Changing the launch grid alone is not a new key.
-
-No dedicated warmup registration is added for this wrapper. The builder's graph-capture entry point reuses the same public wrapper and launch configuration; this is not a claim that all serving variants are warmed or that the mapping is included in the model graph. Model-workload compilation counts must distinguish startup from serving and are separate evidence from synthetic operator checks.
+No dedicated warmup registration is added for `build_tail_slot_mapping`. The
+builder's graph-capture entry point reuses the public wrapper and its launch
+configuration. This does not guarantee that every serving specialization is
+warmed or that the mapping is included in the model graph.
 
 ## Test Cases
 
-Integer/index results require exact equality (`rtol=0`, `atol=0`) against a CPU integer reference. The NPU tests cover ring wraparound, capacities 4/8/32, long int64 positions, null blocks, padding, and stable-buffer graph replay. Boundary cases also cover empty input, padding-only output, zero-length requests, a 256-token crossing, Ascend dummy requests, negative query boundaries, negative versus zero positions, strided block-table rows and output guards. The output is reset to non-padding sentinel values before calls and graph replays, verifying that padding is overwritten with -1 while output guards and inputs remain unchanged. Generic slot-mapping values are not used.
+Integer/index results require exact equality (`rtol=0`, `atol=0`) against a CPU integer reference. The NPU tests cover ring wraparound, capacities 4/8/32, long int64 positions, null blocks, padding, and stable-buffer graph replay. Boundary cases also cover empty input, padding-only output, zero-length requests, a 256-token crossing, Ascend dummy requests, negative query boundaries, negative versus zero positions, strided block-table rows and output guards. Replay updates positions and block IDs independently in their existing buffers. The position offset changes the ring remainder at every tested capacity, detecting stale captured positions. The output is reset to non-padding sentinel values before calls and graph replays, verifying that padding is overwritten with -1 while output guards and inputs remain unchanged. Generic slot-mapping values are not used.
 
 Run on an applicable Ascend device with the matching vLLM/Ascend environment:
 
@@ -149,8 +148,6 @@ The INT8 NPU tests compare complete managed pages byte-for-byte after valid, inv
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_glm5next_int8_kpool_cache.py
 ```
-
-Operator microbenchmarks must separate eager calls from captured-kernel graph replay, retain identical inputs/launch options for paired candidates, and report request counts, query lengths, padding, capacities, dtypes, versions, warmup, repetitions and aggregation. Synthetic shape averages are not production workload weights. Model accuracy/performance and startup-versus-serving compilation counts must be reported with their actual model configurations; operator tests alone do not satisfy those checks.
 
 ## Example
 
