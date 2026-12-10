@@ -41,7 +41,6 @@ def test_fuses_dense_w8a8_decode_chain(pass_module):
     config.model_config.dtype = torch.bfloat16
     pattern = pass_module.QuantMatmulDequantSwigluQuantPattern(config)
     matcher = pm.PatternMatcherPass()
-    pattern.register(matcher)
 
     def forward(quantized_x, weight, weight_scale, activation_scale):
         gate_up = torch.ops.npu.npu_quant_matmul(
@@ -63,6 +62,11 @@ def test_fuses_dense_w8a8_decode_chain(pass_module):
             torch.empty((512,), dtype=torch.float32),
             torch.empty((2,), dtype=torch.float32),
         ]
+        with (
+            patch.object(pattern, "get_inputs", return_value=inputs),
+            patch("vllm_ascend.compilation.passes.base_pattern.nge.register_replacement"),
+        ):
+            pattern.register(matcher)
         graph = pm.fwd_only(forward, inputs)
         assert matcher.apply(graph.graph) == 1
 
