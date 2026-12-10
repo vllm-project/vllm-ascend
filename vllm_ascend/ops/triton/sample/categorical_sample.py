@@ -395,12 +395,15 @@ def _fused_sample_kernel(
             offsets = base + chunk_ids
             mask = offsets < vocab_size
             logits = next_logits
-            next_offsets = offsets + COARSE_BLOCK_SIZE
-            next_logits = tl.load(
-                logits_ptr + token_idx * logits_stride + next_offsets,
-                mask=next_offsets < vocab_size,
-                other=float("-inf"),
-            ).to(tl.float32)
+            if b + 1 < num_blocks_i64:
+                # Prefetch block b+1 only while it exists; the last iteration
+                # would issue a fully-masked (all-out-of-range) load.
+                next_offsets = offsets + COARSE_BLOCK_SIZE
+                next_logits = tl.load(
+                    logits_ptr + token_idx * logits_stride + next_offsets,
+                    mask=next_offsets < vocab_size,
+                    other=float("-inf"),
+                ).to(tl.float32)
 
             if logits_cache_ptr is not None:
                 tl.store(
@@ -578,9 +581,10 @@ def _categorical_sample(
     # grid covers one token per program (M <= vector cores). Past that,
     # grid-stride serializes tokens per program and the two-kernel pair's
     # token x block parallelism wins (measured crossover: M=64).
-    if padded_f <= _FUSED_MAX_NUM_BLOCKS and num_tokens <= _get_vectorcore_num():
+    vectorcore_num = _get_vectorcore_num()
+    if padded_f <= _FUSED_MAX_NUM_BLOCKS and num_tokens <= vectorcore_num:
         sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
-        grid = (min(_get_vectorcore_num(), num_tokens),)
+        grid = (min(vectorcore_num, num_tokens),)
         # Mirror the two-kernel dispatch: the draft step is bound only when
         # the logits cache is present, so sampling is invariant to batch
         # size and path selection for cache-absent calls.
