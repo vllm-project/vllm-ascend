@@ -343,9 +343,6 @@ KIMI_K3_CASE = WeightUpdateModelCase(
 )
 
 
-KIMI_CASES = (KIMI_K3_CASE,)
-
-
 # Bound KV allocation to leave room for the sparse-attention graph workspace.
 MINIMAX_M3_KV_CACHE_BYTES = 128 * 2**20
 
@@ -430,7 +427,7 @@ MODEL_CASES = (
     *DEEPSEEK_CASES,
     *DEEPSEEK_V41_CASES,
     *GLM_CASES,
-    *KIMI_CASES,
+    KIMI_K3_CASE,
     MINIMAX_M3_CASE,
     MINIMAX_M31_FLASH_CASE,
 )

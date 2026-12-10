@@ -267,31 +267,21 @@ class FixedRandomWeightSource(WeightSource):
         _apply_hf_overrides(config, case.hf_overrides)
         self._case = case
         meta_config = getattr(config, case.meta_config_attribute) if case.meta_config_attribute else config
+        self._buffer_values: dict[str, torch.Tensor] = {}
         if case.checkpoint_shape_builder is not None:
             named_shapes = case.checkpoint_shape_builder(meta_config)
-            self._buffer_values: dict[str, torch.Tensor] = {}
-            buffers = []
+            named_buffers = ()
+            persistent_state_names = set()
         else:
             with torch.device("meta"):
                 meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
-            named_shapes = ((name, tuple(parameter.shape)) for name, parameter in meta_model.named_parameters())
+            named_shapes = ((name, tuple(param.shape)) for name, param in meta_model.named_parameters())
+            named_buffers = meta_model.named_buffers()
             persistent_state_names = set(meta_model.state_dict())
             self._buffer_values = {
                 self._apply_name_map(self._checkpoint_name(name, case), case): tensor
                 for name, tensor in self._fixed_buffer_values(meta_model).items()
             }
-            # Include persistent checkpoint state in BF16, while integer tables
-            # retain their dtype even when HF marks them non-persistent.
-            buffers = [
-                (
-                    self._apply_name_map(self._checkpoint_name(name, case), case),
-                    tuple(buffer.shape),
-                    torch.bfloat16 if buffer.dtype.is_floating_point else buffer.dtype,
-                )
-                for name, buffer in meta_model.named_buffers()
-                if name in persistent_state_names
-                or (not buffer.dtype.is_floating_point and not buffer.dtype.is_complex)
-            ]
 
         # Two distinct steps: ``_checkpoint_name`` applies the namespace prefix
         # to the raw meta-model name (once), then the checkpoint rename map runs
@@ -309,7 +299,17 @@ class FixedRandomWeightSource(WeightSource):
                 self._checkpoint_name(name, case), shape
             )
         ]
-        parameters.extend(buffers)
+        # Include persistent checkpoint state in BF16, while integer tables
+        # retain their dtype even when HF marks them non-persistent.
+        parameters += [
+            (
+                self._apply_name_map(self._checkpoint_name(name, case), case),
+                tuple(buffer.shape),
+                torch.bfloat16 if buffer.dtype.is_floating_point else buffer.dtype,
+            )
+            for name, buffer in named_buffers
+            if name in persistent_state_names or (not buffer.dtype.is_floating_point and not buffer.dtype.is_complex)
+        ]
         if case.extra_param_builder is not None:
             assert case.checkpoint_model_prefix is None, "Extra parameter names must already use checkpoint namespaces"
             parameters += case.extra_param_builder(meta_config)
