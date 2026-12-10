@@ -174,7 +174,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         # Populated in initialize_kv_cache; also set here so UT can call
         # ``_allocate_kv_cache_tensors`` without going through that path.
         self._attn_kv_copy_params: list[tuple[torch.Tensor, torch.Tensor, int]] = []
-        self._attn_kv_storage_ptrs: set[int] = set()
+        self._attn_kv_view_keys: set[tuple[Any, Any]] = set()
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         super().load_model(load_dummy_weights, *args, **kwargs)
@@ -738,35 +738,84 @@ class NPUModelRunner310V2(NPUModelRunner):
             deduped.append(copy)
         return deduped
 
+    @staticmethod
+    def _kv_tensor_view_key(tensor: torch.Tensor) -> tuple[int, tuple[int, ...], tuple[int, ...], int]:
+        """Uniquely identify a tensor view while preserving storage_offset in shared slabs."""
+        return (
+            tensor.data_ptr(),
+            tuple(tensor.shape),
+            tuple(tensor.stride()),
+            tensor.element_size(),
+        )
+
     def _copy_kv_cache_blocks_310p(self, kv_cache_block_copies: Sequence[KVCacheBlockCopy]) -> None:
         """Copy-on-write for hybrid prefix cache on 310P NZ attention + ND Mamba."""
         if not kv_cache_block_copies:
             return
 
-        indices_np = np.array(
-            [[copy.src_block_id, copy.dst_block_id] for copy in kv_cache_block_copies],
-            dtype=np.int64,
-        )
-        seen_attn_storage: set[int] = set()
-        for k_cache, v_cache, blocks_per_kv_block in self._attn_kv_copy_params:
-            storage_ptr = k_cache.untyped_storage().data_ptr()
-            if storage_ptr in seen_attn_storage:
-                continue
-            seen_attn_storage.add(storage_ptr)
-            for src_block_id, dst_block_id in indices_np:
-                src_start = int(src_block_id) * blocks_per_kv_block
-                src_end = src_start + blocks_per_kv_block
-                dst_start = int(dst_block_id) * blocks_per_kv_block
-                dst_end = dst_start + blocks_per_kv_block
-                k_cache[dst_start:dst_end].copy_(k_cache[src_start:src_end])
-                v_cache[dst_start:dst_end].copy_(v_cache[src_start:src_end])
+        pairs = [
+            (int(copy.src_block_id), int(copy.dst_block_id))
+            for copy in kv_cache_block_copies
+            if copy.src_block_id != copy.dst_block_id
+        ]
+        if pairs:
+            src_ids = {src_id for src_id, _ in pairs}
+            dst_ids = {dst_id for _, dst_id in pairs}
+            overlap_src_ids = src_ids & dst_ids
+
+            seen_attn_views: set[tuple[Any, Any]] = set()
+            for k_cache, v_cache, blocks_per_kv_block in self._attn_kv_copy_params:
+                view_key = (self._kv_tensor_view_key(k_cache), self._kv_tensor_view_key(v_cache))
+                if view_key in seen_attn_views:
+                    continue
+                seen_attn_views.add(view_key)
+                if overlap_src_ids:
+                    # Snapshot source slices that are also destinations before mutating
+                    # so cyclic (A->B, B->A) or chained (A->B, B->C) CoW copies stay atomic.
+                    k_snapshots = {
+                        src_id: k_cache[src_id * blocks_per_kv_block : (src_id + 1) * blocks_per_kv_block].clone()
+                        for src_id in overlap_src_ids
+                    }
+                    v_snapshots = {
+                        src_id: v_cache[src_id * blocks_per_kv_block : (src_id + 1) * blocks_per_kv_block].clone()
+                        for src_id in overlap_src_ids
+                    }
+                    for src_id, dst_id in pairs:
+                        dst_start = dst_id * blocks_per_kv_block
+                        dst_end = dst_start + blocks_per_kv_block
+                        k_src = (
+                            k_snapshots[src_id]
+                            if src_id in k_snapshots
+                            else k_cache[src_id * blocks_per_kv_block : (src_id + 1) * blocks_per_kv_block]
+                        )
+                        v_src = (
+                            v_snapshots[src_id]
+                            if src_id in v_snapshots
+                            else v_cache[src_id * blocks_per_kv_block : (src_id + 1) * blocks_per_kv_block]
+                        )
+                        k_cache[dst_start:dst_end].copy_(k_src)
+                        v_cache[dst_start:dst_end].copy_(v_src)
+                else:
+                    for src_id, dst_id in pairs:
+                        src_start = src_id * blocks_per_kv_block
+                        src_end = src_start + blocks_per_kv_block
+                        dst_start = dst_id * blocks_per_kv_block
+                        dst_end = dst_start + blocks_per_kv_block
+                        k_cache[dst_start:dst_end].copy_(k_cache[src_start:src_end])
+                        v_cache[dst_start:dst_end].copy_(v_cache[src_start:src_end])
 
         # Mamba layers store a list[Tensor] per layer (conv/ssm views). Upstream
         # copy_kv_cache_blocks_inplace expects Iterable[Tensor], not nested lists.
         mamba_tensors: list[torch.Tensor] = []
+        seen_mamba_views: set[tuple[int, tuple[int, ...], tuple[int, ...], int]] = set()
         for entry in self.kv_caches:
             if isinstance(entry, list):
-                mamba_tensors.extend(t for t in entry if isinstance(t, torch.Tensor))
+                for t in entry:
+                    if isinstance(t, torch.Tensor):
+                        mamba_view_key = self._kv_tensor_view_key(t)
+                        if mamba_view_key not in seen_mamba_views:
+                            seen_mamba_views.add(mamba_view_key)
+                            mamba_tensors.append(t)
         if mamba_tensors:
             copy_kv_cache_blocks_inplace(
                 mamba_tensors,
@@ -893,7 +942,7 @@ class NPUModelRunner310V2(NPUModelRunner):
 
         shared_layers = get_shared_kv_cache_layers(self.vllm_config)
         self._attn_kv_copy_params = []
-        self._attn_kv_storage_ptrs = set()
+        self._attn_kv_view_keys = set()
         allocation_context = kv_cache_allocation_context or nullcontext()
         with allocation_context:
             kv_caches_dict = self._allocate_kv_cache_tensors(kv_cache_config, shared_layers)
@@ -966,8 +1015,8 @@ class NPUModelRunner310V2(NPUModelRunner):
         # UT fixtures may construct via ``object.__new__`` without ``__init__``.
         if not hasattr(self, "_attn_kv_copy_params"):
             self._attn_kv_copy_params = []
-        if not hasattr(self, "_attn_kv_storage_ptrs"):
-            self._attn_kv_storage_ptrs = set()
+        if not hasattr(self, "_attn_kv_view_keys"):
+            self._attn_kv_view_keys = set()
         layer_specs: dict[str, KVCacheSpec] = {}
         layer_group_ids: dict[str, int] = {}
         for group_id, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
@@ -1052,9 +1101,9 @@ class NPUModelRunner310V2(NPUModelRunner):
                             acl_format=ACL_FORMAT_FRACTAL_NZ,
                         )
                         kv_caches[name] = (k_cache, v_cache)
-                        storage_ptr = k_cache.untyped_storage().data_ptr()
-                        if storage_ptr not in self._attn_kv_storage_ptrs:
-                            self._attn_kv_storage_ptrs.add(storage_ptr)
+                        view_key = (self._kv_tensor_view_key(k_cache), self._kv_tensor_view_key(v_cache))
+                        if view_key not in self._attn_kv_view_keys:
+                            self._attn_kv_view_keys.add(view_key)
                             self._attn_kv_copy_params.append((k_cache, v_cache, blocks_per_kv_block))
                 elif isinstance(kv_cache_spec, MambaSpec):
                     # Hybrid recurrent state stays ND (int8 raw plus views).
