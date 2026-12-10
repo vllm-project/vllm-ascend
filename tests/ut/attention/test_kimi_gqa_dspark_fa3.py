@@ -17,7 +17,7 @@ from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
     "overrides,expected",
     [
         ({}, True),
-        ({"head_size": 128, "dtype": torch.float16, "kv_cache_dtype": "float16"}, True),
+        ({"head_size": 128, "dtype": torch.float16, "kv_cache_dtype": "float16", "wheel_version": "0.6.0.post2"}, True),
         ({"device": AscendDeviceType.A2}, False),
         ({"wheel_version": "0.5.1.post1"}, False),
         ({"wheel_version": "custom-build"}, False),
@@ -27,6 +27,7 @@ from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
         ({"kv_cache_dtype": "int8"}, False),
         ({"dtype": torch.float16, "kv_cache_dtype": "auto"}, False),
         ({"head_size": 320}, False),
+        ({"pcp": 2}, False),
         ({"dcp": 2}, False),
     ],
 )
@@ -40,6 +41,7 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
         "dtype": torch.bfloat16,
         "kv_cache_dtype": "bfloat16",
         "use_mla": False,
+        "pcp": 1,
         "dcp": 1,
     } | overrides
 
@@ -58,7 +60,9 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
             draft_model_config=SimpleNamespace(architectures=["OtherGQADraftModel"]),
         ),
         parallel_config=SimpleNamespace(
-            pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=options["dcp"]
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=options["pcp"],
+            decode_context_parallel_size=options["dcp"],
         ),
         cache_config=SimpleNamespace(cache_dtype="int8"),
         quant_config=SimpleNamespace(enable_c8_quant=True),
