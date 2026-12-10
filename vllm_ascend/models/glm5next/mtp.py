@@ -395,7 +395,9 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
             # Handle it before filtering out weights outside the MTP layers.
             if name == "rot.weight":
                 if self.is_rot_weight_used:
-                    default_weight_loader(self.rot.weight, loaded_weight)
+                    param = self.rot.weight
+                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                    weight_loader(param, loaded_weight)
                     loaded_params.add(name)
                 continue
             # Multimodal (Glm5NextForConditionalGeneration) checkpoints prefix
