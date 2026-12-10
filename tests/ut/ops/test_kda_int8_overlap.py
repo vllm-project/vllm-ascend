@@ -5,6 +5,8 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.kimi_kda import AscendKimiK3DeltaAttention
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
@@ -20,6 +22,10 @@ def test_quantize_once_and_reuse_scales(dtype, wrapped):
     x = torch.randn(4, 16, dtype=dtype)
     q, scale, result = torch.zeros_like(x, dtype=torch.int8), torch.ones(4), object()
     with (
+        patch(
+            "vllm_ascend.ops.kimi_kda.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ),
         patch("torch_npu.npu_dynamic_quant", return_value=(q, scale)) as quant,
         patch("torch_npu.npu_quant_matmul", return_value=result) as matmul,
     ):
@@ -35,17 +41,24 @@ def test_quantize_once_and_reuse_scales(dtype, wrapped):
 
 
 @pytest.mark.parametrize(
-    "dtype,shape",
+    "enabled,dtype,shape",
     [
-        (torch.float32, (4, 16)),
-        (torch.bfloat16, (1, 4, 16)),
+        (False, torch.bfloat16, (4, 16)),  # A5/A2 keep their original late INT8 quantization.
+        (True, torch.float32, (4, 16)),
+        (True, torch.bfloat16, (1, 4, 16)),
     ],
 )
-def test_unsupported_inputs_keep_original_path(dtype, shape):
+def test_unsupported_inputs_keep_original_path(enabled, dtype, shape):
     scheme = AscendW8A8DynamicLinearMethod()
     attention = SimpleNamespace(in_proj_qkvgfab=SimpleNamespace(quant_method=scheme))
     x = torch.randn(shape, dtype=dtype)
-    with patch("torch_npu.npu_dynamic_quant") as quant:
+    with (
+        patch(
+            "vllm_ascend.ops.kimi_kda.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3 if enabled else AscendDeviceType.A5),
+        ),
+        patch("torch_npu.npu_dynamic_quant") as quant,
+    ):
         assert AscendKimiK3DeltaAttention._quantize_fused_qkv(attention, x) is x
     quant.assert_not_called()
 
@@ -54,5 +67,11 @@ def test_prepare_decline_falls_back():
     scheme = AscendW8A8DynamicLinearMethod()
     attention = SimpleNamespace(in_proj_qkvgfab=SimpleNamespace(quant_method=scheme))
     x = torch.randn(4, 16, dtype=torch.bfloat16)
-    with patch.object(scheme, "prepare_input_for_overlap", return_value=None):
+    with (
+        patch(
+            "vllm_ascend.ops.kimi_kda.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ),
+        patch.object(scheme, "prepare_input_for_overlap", return_value=None),
+    ):
         assert AscendKimiK3DeltaAttention._quantize_fused_qkv(attention, x) is x
