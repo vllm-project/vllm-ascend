@@ -94,6 +94,10 @@ class _PatternFixture(unittest.TestCase):
         self.config._invalidate_hot_path_gates()
         self.config._version += 1
 
+    def apply_config(self, **values):
+        self.configure(**values)
+        self.det.refresh_from_config()
+
     def snapshot(self, keys, rows, *, wave_by_req=None) -> AfterSampleCpuSnapshot:
         _, snap = self.manager.after_sample_hot_path(rows, keys, wave_by_req=wave_by_req)
         assert snap is not None
@@ -222,23 +226,9 @@ class ProductionPatternTests(_PatternFixture):
                     (expected, expected, expected),
                 )
 
-    def test_idle_reap_and_reap_first_queue_capacity(self):
-        processor = self.processor()
-        processor._reap_finished_requests()
-        processor.action_executor.action_queue.submit.assert_not_called()
-        order = []
-        with self.paused_queue(processor) as (queue, release):
-            self.assertTrue(queue.submit(lambda: order.append("reap"), reserve_reap_slot=True))
-            self.assertTrue(queue.submit(lambda: order.append("detect"), heavy=True))
-            self.assertFalse(queue.submit(lambda: None, heavy=True))
-            release.set()
-            queue._queue.join()
-            self.assertEqual(order, ["reap", "detect"])
-
     def test_old_warmup_failure_during_config_change(self):
         with self._while_building_backend(self.det.refresh_from_config, fail=True):
-            self.configure(think_end=7)
-            self.det.refresh_from_config()
+            self.apply_config(think_end=7)
         self.assertFalse(self.det.warmup_failed)
         self.assertEqual(len(self.sampled(["live"], [[9]])), 1)
 
@@ -285,11 +275,9 @@ class ProductionPatternTests(_PatternFixture):
         self.assertEqual(owner.cpu_jobs, 1)
 
     def test_start_retry_preserves_monitored_suffix(self):
-        self.configure(enabled=False)
-        self.det.refresh_from_config()
+        self.apply_config(enabled=False)
         RequestIoSnapshotManager.get().append_batch(["live"], [[4, 5]])
-        self.configure(enabled=True)
-        self.det.refresh_from_config()
+        self.apply_config(enabled=True)
         with patch.object(self.backend, "start", side_effect=MemoryError):
             self.assertEqual(self.sampled(["live"], [[7]]), [])
         alerts = self.sampled(["live"], [[9]])
@@ -307,8 +295,7 @@ class ProductionPatternTests(_PatternFixture):
         state = RequestGuardStore.get().get_state("a")
         assert state is not None
         state.output_token_ids.clear()
-        self.configure(enabled=True)
-        self.det.refresh_from_config()
+        self.apply_config(enabled=True)
         self.assertEqual(self.manager.run_after_sample_cpu(old), [])
         self.assertFalse(self.backend.calls)
         self.sampled(["a"], [[9]])
@@ -360,36 +347,43 @@ class ProductionPatternTests(_PatternFixture):
     def test_reap_terminal_flush_runs_on_cpu_queue_not_engine_thread(self):
         processor = self.processor()
         store = RequestGuardStore.get()
-        threads = []
+        processor._reap_finished_requests()
+        processor.action_executor.action_queue.submit.assert_not_called()
+        order, finish_threads = [], []
         finish = self.manager.finish_requests
 
         def record_finish(*args, **kwargs):
-            threads.append(get_ident())
+            order.append("reap")
+            finish_threads.append(get_ident())
             return finish(*args, **kwargs)
 
         self.replace_method(self.manager, "finish_requests", side_effect=record_finish)
-        self.sampled(["a"], [[1, 2, 3]])
-        store.mark_finished(["a"], wave=0)
-        with self.paused_queue(processor) as (queue, release):
-            self.assertTrue(queue.submit(lambda: None, heavy=True))
-            self.assertFalse(queue.submit(lambda: None, heavy=True))
-            with patch.object(queue, "submit", wraps=queue.submit) as submit:
-                processor._reap_finished_requests()
-                processor._reap_finished_requests()
-                submit.assert_called_once()
-            self.assertIsNotNone(store.get_state("a"))
-            self.assertEqual(threads, [])
-            release.set()
-            queue._queue.join()
-        (worker,) = threads
-        self.assertNotEqual(worker, get_ident())
-        self.assertIsNone(store.get_state("a"))
-        self.assertFalse(self.det._states)
+        for expected in (["reap", "ordinary"], ["ordinary", "reap"]):
+            with self.subTest(order=expected), self.paused_queue(processor) as (queue, release):
+                order.clear()
+                self.sampled(["a"], [[1, 2, 3]])
+                store.mark_finished(["a"], wave=0)
+                for kind in expected:
+                    if kind == "ordinary":
+                        self.assertTrue(queue.submit(lambda: order.append("ordinary"), heavy=True))
+                        self.assertFalse(queue.submit(lambda: None, heavy=True))
+                    else:
+                        with patch.object(queue, "submit", wraps=queue.submit) as submitted:
+                            processor._reap_finished_requests()
+                            processor._reap_finished_requests()
+                            submitted.assert_called_once()
+                self.assertEqual(order, [])
+                self.assertIsNotNone(store.get_state("a"))
+                release.set()
+                queue._queue.join()
+                self.assertEqual(order, expected)
+                self.assertIsNone(store.get_state("a"))
+                self.assertFalse(self.det._states)
+        self.assertNotIn(get_ident(), finish_threads)
 
     @contextmanager
     def _while_building_backend(self, operation, *, fail=False):
-        self.configure(enabled=False)
-        self.det.refresh_from_config()
+        self.apply_config(enabled=False)
         self.configure(enabled=True)
         entered, resume = Event(), Event()
 
@@ -487,19 +481,15 @@ class ProductionPatternTests(_PatternFixture):
                     elif change == "stop":
                         store.mark_detection_stopped(change)
                     elif change == "disable":
-                        self.configure(enabled=False)
-                        self.det.refresh_from_config()
+                        self.apply_config(enabled=False)
                     return alerts
 
-                with (
-                    patch.object(self.manager, "run_after_sample_cpu", side_effect=change_after_detection),
-                    patch.object(processor, "_handle_alert") as handle,
-                    patch.object(processor, "_reap_finished_requests"),
-                ):
+                with patch.object(self.manager, "run_after_sample_cpu", side_effect=change_after_detection) as run_cpu:
                     processor._enqueue_after_sample_cpu(snap)
-                    job = processor.action_executor.action_queue.submit.call_args.args[0]
-                    job()
-                    self.assertEqual(handle.call_count, int(change == "healthy"))
+                    with self.assertNoLogs("vllm_ascend.observability.runtime_guard.processor", "ERROR"):
+                        processor.action_executor.action_queue.submit.call_args.args[0]()
+                run_cpu.assert_called_once_with(snap)
+                self.assertEqual(processor._handle_alert.call_count, int(change == "healthy"))
 
     def test_delivery_lock_serializes_rebind_and_config_cascade(self):
         processor = self.processor()
@@ -543,9 +533,11 @@ class ProductionPatternTests(_PatternFixture):
         self.manager.clear_finished("a", expected_state=old)
         self.assertIs(self.det._states["a"], native)
 
-    def test_finish_exception_keeps_earlier_tail_alerts(self):
-        self.sampled(["a", "b"], [[1], [1, 2]])
-        RequestIoSnapshotManager.get().append_batch(["a"], [[2, 3]])
+    def test_terminal_drain_preserves_healthy_alert_when_other_requests_fail(self):
+        ids = ["bad_feed", "healthy", "bad_finish"]
+        self.sampled(["healthy"], [[1]])
+        RequestIoSnapshotManager.get().append_batch(ids, [[0], [2, 3], [1, 2]])
+        self.backend.bad_token = 0
         finish = self.backend.finish
 
         def finish_one(state):
@@ -554,14 +546,11 @@ class ProductionPatternTests(_PatternFixture):
             return finish(state)
 
         with patch.object(self.backend, "finish", side_effect=finish_one):
-            # First failure arms the bounded retry; the retried finish fails
-            # again and quarantines only "b" ("a"'s tail alert survives).
-            alerts = self.manager.finish_requests(["a", "b"])
-        (alert,) = alerts
-        self.assertEqual((alert.req_id, alert.detail), ("a", dict(fired_at=3, reason="tail", rule="tail.rule")))
-        self.assertEqual(self.det._consumed_len["a"], 3)
-        self.assertEqual(self.manager.finish_requests(["a"]), [])
-        self.assertIn("b", self.det._failed)
+            (hit,) = self.manager.finish_requests(ids)
+        self.assertEqual((hit.req_id, hit.detail), ("healthy", dict(fired_at=3, reason="tail", rule="tail.rule")))
+        self.assertEqual(self.det._failed, {"bad_feed", "bad_finish"})
+        self.assertEqual(self.det._consumed_len["healthy"], 3)
+        self.assertEqual(self.manager.finish_requests(ids), [])
 
     def test_skipped_request_without_native_state_is_fully_cleaned(self):
         store = RequestGuardStore.get()
@@ -577,11 +566,9 @@ class ProductionPatternTests(_PatternFixture):
 
     def test_reenable_does_not_replay_output_retained_for_other_detectors(self):
         self.sampled(["a"], [[1, 2]])
-        self.configure(enabled=False)
-        self.det.refresh_from_config()
+        self.apply_config(enabled=False)
         RequestIoSnapshotManager.get().append_batch(["a"], [[3]])
-        self.configure(enabled=True)
-        self.det.refresh_from_config()
+        self.apply_config(enabled=True)
         self.backend.fail = True
         (hit,) = self.sampled(["a", "b"], [[9], [2]])
         self.assertEqual((hit.req_id, hit.detail["fired_at"]), ("a", 4))
@@ -644,16 +631,6 @@ class ProductionPatternTests(_PatternFixture):
         self.assertEqual(self.backend.calls[-1], [[9], [2, 9], [3, 9]])
         self.assertEqual([(a.req_id, a.detail["fired_at"]) for a in alerts], [("a", 2), ("bad", 2), ("c", 2)])
 
-    def test_finish_drains_healthy_slots_after_batch_failure(self):
-        # Persistent per-request failure: two strikes inside the terminal
-        # drain, healthy slot still drains (the retry pass must not be
-        # mistaken for a stalled drain).
-        RequestIoSnapshotManager.get().append_batch(["bad", "good"], [[1], [2, 3]])
-        self.backend.bad_token = 1
-        alerts = self.manager.finish_requests(["bad", "good"])
-        self.assertEqual([(a.req_id, a.detail["fired_at"]) for a in alerts], [("good", 2)])
-        self.assertEqual(self.det._failed, {"bad"})
-
     def test_invalid_then_valid_config_change_preserves_the_monitored_suffix(self):
         self.sampled(["a"], [[1, 2]])
         state, epoch = self.det._states["a"], self.det.epoch
@@ -663,8 +640,7 @@ class ProductionPatternTests(_PatternFixture):
         self.assertTrue(self.det.enabled)
         self.assertEqual(self.det.epoch, epoch)
         self.assertIs(self.det._states["a"], state)
-        self.configure(enabled=True, think_end=17)
-        self.det.refresh_from_config()
+        self.apply_config(enabled=True, think_end=17)
         (hit,) = self.sampled(["a"], [[9]])
         self.assertEqual(self.backend.calls[-1], [[9]])
         self.assertEqual(hit.detail["fired_at"], 3)
@@ -700,12 +676,10 @@ class ProductionPatternTests(_PatternFixture):
         self.det.refresh_from_config()
         self.assertEqual(self.load_backend.call_count, 3)
         # Disable then re-enable clears latch and retries.
-        self.configure(enabled=False)
-        self.det.refresh_from_config()
+        self.apply_config(enabled=False)
         self.assertFalse(self.det.warmup_failed)
         self.load_backend.side_effect = None
-        self.configure(enabled=True)
-        self.det.refresh_from_config()
+        self.apply_config(enabled=True)
         self.assertFalse(self.det.warmup_failed)
         self.assertIs(self.det._backend, self.backend)
         self.assertTrue(self.manager.token_repeat_enabled())
