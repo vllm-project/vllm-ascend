@@ -19,7 +19,6 @@ import numpy as np
 import torch
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import (
     MLA_FLASH_SUPPORTED_Q_HEADS,
     apply_prefill_as_decode_mask,
@@ -622,9 +621,6 @@ class FlashMLAMetadataBuilder:
             grouped_op = getattr(torch.ops._C_ascend, "dcp_grouped_fast_flash_mla_meta", None)
             if grouped_op is not None:
                 self.current_adapter = replace(adapter, fast_metadata_op=grouped_op)
-                # Grouped history requires the QuantFlashMla partial-output fix (CANN !18548).
-                if get_ascend_config().qmla_grouped_dcp_history:
-                    adapter = self.current_adapter
         self.adapters = {True: adapter}
         self._split_window_queries = (
             isinstance(adapter, A3MLAAdapter) and adapter.config.mask_mode == FLASHMLA_BAND_MASK_MODE
