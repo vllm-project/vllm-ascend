@@ -118,6 +118,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
             HardwareCapability.DSV4_COMPRESSED_CACHE,
             HardwareCapability.DSV41_PACKED_CACHE,
+            HardwareCapability.CROSS_DP_HBM_ENGRAM,
             HardwareCapability.ENGRAM_UNROTATED_GATE,
             HardwareCapability.ENGRAM_MXFP8,
             HardwareCapability.DEEPGEMM_MEGA_MHC,
