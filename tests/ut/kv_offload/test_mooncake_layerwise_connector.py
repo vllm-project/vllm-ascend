@@ -1504,15 +1504,17 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
         DEFERS_FINALIZE,
         "the connector API has no deferred finalize hook on this vLLM version",
     )
-    def test_deferred_load_prepares_first_forward_and_preserves_mtp_across_steps(self):
-        self._run_producer_steps(has_sync_kv_loads=False)
-
-    @unittest.skipUnless(
-        DEFERS_FINALIZE,
-        "the connector API has no deferred finalize hook on this vLLM version",
-    )
-    def test_pre_forward_load_does_not_prepare_twice(self):
-        self._run_producer_steps(has_sync_kv_loads=True)
+    def test_producer_step_lifecycle_deferred_and_pre_forward_loads(self):
+        # has_sync_kv_loads=False: deferred load prepares the first forward
+        # and preserves MTP across steps.
+        # has_sync_kv_loads=True: pre-forward load does not prepare twice.
+        for has_sync_kv_loads in (False, True):
+            with self.subTest(has_sync_kv_loads=has_sync_kv_loads):
+                # Each case needs a fresh worker/connector: the step counters
+                # asserted in _run_producer_steps are per-case absolutes, and
+                # the fixture built in setUp would carry calls over.
+                self.setUp()
+                self._run_producer_steps(has_sync_kv_loads=has_sync_kv_loads)
 
     def test_empty_producer_step_resets_state_without_sending(self):
         self.worker.current_layer = 2

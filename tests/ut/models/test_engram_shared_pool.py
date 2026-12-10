@@ -529,6 +529,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     )
     context: dict[str, object] = {}
     vc = types.SimpleNamespace(
+        additional_config={},
         load_config=types.SimpleNamespace(load_format="real"),
         quant_config=object(),
         scheduler_config=types.SimpleNamespace(max_num_batched_tokens=64),
@@ -568,7 +569,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
         EngramSharedInitError=type("EngramSharedInitError", (RuntimeError,), {}),
         get_rotation_path=lambda _: "rotation",
         load_engram_rotation_block=lambda *args: rotation,
-        create_engram_hash_state=lambda *args: "hash",
+        create_engram_hash_state=lambda *args, **kwargs: "hash",
         make_decoder_replay=lambda *args: replay,
         prefix="model",
         rollback_shared_engram=lambda fn: fn(),

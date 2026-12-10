@@ -1134,7 +1134,7 @@ def test_draft_namespace_does_not_share_target_readiness(worker, monkeypatch, dr
     worker.wait_for_save()
     wait_for_completions(worker)
     assert set(destination.sent_tokens) == {attention, indexer, draft}
-    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert len(worker.engine.batch_transfer_sync_write.call_args_list) == 3
     worker._send_done.assert_called_once()
     assert worker._send_done.call_args.args[1] is None
 
