@@ -113,12 +113,12 @@ class Qwen4KVCacheLayout:
         *,
         layerwise_reuse: bool,
         kv_cache_layout: Any = None,
-    ) -> tuple[torch.Tensor, ...] | list[torch.Tensor] | None:
+    ) -> tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor | None:
         """Bind model-owned views. Hidden states use the standard worker layout."""
         owner = self.owner(layer_name)
         kv_cache_spec = owner.spec
         if not isinstance(raw_slab, torch.Tensor):
-            raise ValueError("Qwen4 hybrid cache for {layer_name} must use one raw tensor.")
+            raise ValueError(f"Qwen4 hybrid cache for {layer_name} must use one raw tensor.")
         if owner.role == QSA_MAIN:
             return self.bind_qsa_views(
                 raw_slab,
@@ -185,7 +185,7 @@ class Qwen4KVCacheLayout:
                 make_slab_view(
                     raw_slab,
                     dtype=kv_cache_spec.dtypes[0],
-                    num_blocks=num_view_blocks,
+                    num_blocks=self.num_blocks,
                     item_shape=tuple(kv_cache_spec.shapes[0]),
                     storage_offset=0,
                 )
@@ -195,14 +195,14 @@ class Qwen4KVCacheLayout:
             region_names = ("r1", "r2")
             if len(region_names) != len(kv_cache_spec.shapes):
                 raise RuntimeError(
-                    f"Invalid {owner.role} Qwen4 hybrid Mamba role/shape for {layer_name}: "
+                    f"Invalid Qwen4 hybrid Mamba role/shape for {layer_name}: "
                     f"role={owner.role}, shapes={kv_cache_spec.shapes}."
                 )
             return [
                 make_slab_view(
                     raw_slab,
                     dtype=dtype,
-                    num_blocks=num_view_blocks,
+                    num_blocks=self.num_blocks,
                     item_shape=tuple(shape),
                     storage_offset=slot_offset + self.region(region_name).offset,
                     block_stride=self.region(region_name).block_stride,
@@ -276,7 +276,7 @@ class Qwen4KVCacheLayout:
         ]
 
     def owner_region(self, owner: CacheOwner) -> tuple[int, SlabRegion]:
-        """Base of the owner's slot and its anchor region relative to that base."""
+        """Base of the owner's slot and its anchor region relative to this owner."""
         if owner.layer_name in self.private_qsa_regions:
             return 0, self.private_qsa_regions[owner.layer_name]
         name = {QSA_MAIN: "r0", QSA_RAW: "r4", QSA_COMPRESSED: "r5", GDN: "r1"}[owner.role]
@@ -336,7 +336,7 @@ def _layer_sort_key(layer_name: str) -> tuple[int, str]:
 
 def _owner_sort_key(layer_name: str) -> tuple[int, str]:
     matches = re.findall(r"(?:^|\.)layers\.(\d+)(?:\.|$)", layer_name)
-    return (int(matches[-1]) if matches else 1 << 30), layer_name
+    return (int(matches[-1]) if matches else 1 << 30, layer_name)
 
 
 def _state_bytes(spec: MambaSpec, index: int) -> int:
@@ -424,7 +424,7 @@ def build_qwen4_kv_cache_layout(
     max_ssm_bytes = max(_state_bytes(spec, 1) for spec in gdn_specs)
     conv_bytes = max(_state_bytes(spec, 0) for spec in gdn_specs)
     for layer_name, spec in role_members[QSA_MAIN]:
-        assert isinstance(layer_name, str) and isinstance(spec, FullAttentionSpec)
+        assert isinstance(spec, FullAttentionSpec)
         kv_token_bytes = spec.num_kv_heads * (spec.head_size + spec.head_size_v) * get_dtype_size(spec.dtype)
         minimum_block_size = round_up((max_ssm_bytes + kv_token_bytes - 1) // kv_token_bytes, 128)
         if spec.block_size < minimum_block_size or spec.block_size % 128:
@@ -558,6 +558,7 @@ def build_qwen4_kv_cache_layout(
         base, region = layout.owner_region(owner)
         assert base + region.end <= layout.backing_size
         dtypes = owner.spec.dtypes if isinstance(owner.spec, MambaSpec) else (owner.spec.dtype,)
+        assert all(region.offset % get_dtype_size(dtype) == 0 for dtype in dtypes)
         if owner.role == QSA_MAIN:
             assert isinstance(owner.spec, FullAttentionSpec)
             assert sum(_qsa_main_page_bytes(owner.spec)) <= region.page_size_bytes
@@ -571,7 +572,7 @@ def make_slab_view(
     num_blocks: int,
     item_shape: tuple[int, ...],
     storage_offset: int,
-    block_stride: int,
+    block_stride: int | None = None,
 ) -> torch.Tensor:
     """Create dense block contents with an explicit physical byte stride."""
 
@@ -601,6 +602,8 @@ def use_hnd_kv_cache_layout(
     hnd_layouts = ("LBHNC", "HND", "BLHNC")
     if kv_cache_layout is not None:
         return getattr(kv_cache_layout, "name", kv_cache_layout) in hnd_layouts
+    if config is None:
+        config = get_current_vllm_config_or_none()
     if config is not None and getattr(config.cache_config, "kv_cache_layout", None) is not None:
         return config.cache_config.get_resolved_kv_cache_layout().name in hnd_layouts
     return envs_vllm.VLLM_KV_CACHE_LAYOUT in hnd_layouts
@@ -656,6 +659,7 @@ def make_qsa_mxfp_scale_views(
     qwen4_cache_layout: Qwen4KVCacheLayout,
     slot_offset: int,
     num_blocks: int,
+    kernel_block_size: int,
     *,
     is_hnd: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -665,7 +669,7 @@ def make_qsa_mxfp_scale_views(
     for name, shape in (
         (
             "qsa_k_scale",
-            (kernel_block_size, kv_cache_spec.head_size, kv_cache_spec.head_size // 32),
+            (kernel_block_size, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size // 32),
         ),
         ("qsa_v_scale", (2, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size * 2)),
     ):
@@ -679,7 +683,7 @@ def make_qsa_mxfp_scale_views(
                 storage_offset=slot_offset + scale_region.offset,
             )
         )
-    return scale_views[0], scale_views[1]
+    return (scale_views[0], scale_views[1])
 
 
 def make_qsa_indexer_views(
@@ -755,7 +759,7 @@ def _prepare_qsa_composite_groups(
     main = {source: all_main[source] for source in raw}
     compressed = {source: all_compressed[source] for source in raw}
     if not any(isinstance(spec, MambaSpec) and len(spec.shapes) == 2 for spec in kv_cache_spec.values()):
-        raise ValueError("QSA QSA hybrid cache layout requires GDN state specs")
+        raise ValueError("Qwen4 QSA cache layout requires GDN state specs")
 
     main_names: set[str] = set()
     compressed_names: set[str] = set()
@@ -770,12 +774,12 @@ def _prepare_qsa_composite_groups(
         ratio = get_kv_cache_compression_ratio(compressed_spec)
         if main_spec.block_size != compressed_spec.block_size:
             raise ValueError(
-                f"QSA {source} main/compressed block sizes differ: "
-                f"main={main_spec.block_size}, compressed={compressed_spec.block_size}"
+                f"{main_name} block_size={main_spec.block_size} does not match "
+                f"{compressed_name} block_size={compressed_spec.block_size}"
             )
         if main_spec.block_size % 128 or main_spec.block_size % ratio:
             raise ValueError(
-                f"{source} block_size={main_spec.block_size} violates kernel/compression alignment (ratio={ratio})"
+                f"QSA block_size={main_spec.block_size} violates kernel/compression alignment (ratio={ratio})"
             )
         if raw_spec.block_size % ratio:
             raise ValueError(
