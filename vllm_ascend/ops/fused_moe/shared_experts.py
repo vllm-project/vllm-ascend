@@ -103,6 +103,25 @@ def shared_expert_gate_add_can_shard(mode: SharedExpertParallelMode, routed_is_r
     return mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY and routed_is_reduced
 
 
+def validate_shared_gate_add_shard_layout(
+    original_rows: int, pad_rows: int, tp_size: int, rank: int, shared_rows: int, routed_rows: int
+) -> None:
+    """Validate the same contiguous split used by _prepare_local_dp_input.
+
+    Routed output may retain the global TP padding or have it removed.
+    Only the final shard may extend beyond the unpadded routed tensor; those
+    padding rows are masked by the kernel and discarded after all-gather.
+    """
+    if tp_size <= 0 or not 0 <= rank < tp_size or original_rows < 0:
+        raise ValueError("Invalid shared-expert TP shard metadata")
+    expected_padding = (-original_rows) % tp_size
+    expected_shard_rows = (original_rows + expected_padding) // tp_size
+    if pad_rows != expected_padding or shared_rows != expected_shard_rows:
+        raise ValueError("Shared-expert rows do not match the prepared TP split")
+    if routed_rows not in (original_rows, original_rows + expected_padding):
+        raise ValueError("Routed rows do not match the shared-expert global token layout")
+
+
 class SharedExpertMLPPath(Enum):
     """Shared MLP implementation selected for a quantization scenario."""
 
@@ -1523,6 +1542,18 @@ class AscendSharedExperts:
                 or shared_expert_gate_add_can_shard(mode, routed_output_is_reduced)
             ):
                 raise ValueError("Gate/add fusion requires complete token-local shared experts")
+            if mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
+                if submitted_gate_up.local_dp_metadata is None:
+                    raise ValueError("Gate/add shard fusion requires prepared TP split metadata")
+                original_rows, pad_rows = submitted_gate_up.local_dp_metadata
+                validate_shared_gate_add_shard_layout(
+                    original_rows,
+                    pad_rows,
+                    self.moe_config.tp_group.world_size,
+                    self.moe_config.tp_group.rank_in_group,
+                    submitted_gate_up.hidden_states.shape[0],
+                    routed_output.shape[0],
+                )
             submitted_gate_up = replace(submitted_gate_up, routed_output=(routed_output, routed_ready))
         local_dp_metadata = submitted_gate_up.local_dp_metadata
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
