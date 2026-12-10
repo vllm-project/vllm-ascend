@@ -21,6 +21,7 @@ from typing import Any
 import torch
 import torch_npu
 from vllm.logger import logger
+from vllm.model_executor.utils import replace_parameter
 
 from ..base import AscendLinearScheme, PreparedLinearInput
 from ..registry import register_scheme
@@ -204,7 +205,6 @@ class AscendW4A4FlatQuantDynamicLinearMethod(AscendLinearScheme):
         del layer.weight
         layer.weight_scale.data = layer.weight_scale.data.to(torch.float32)
         layer.weight_offset.data = layer.weight_offset.data.to(torch.float32)
-        layer.left_trans = torch.nn.Parameter(layer.left_trans.data.t().contiguous())
-        layer.right_trans = torch.nn.Parameter(layer.right_trans.data)
-        layer.clip_ratio = torch.nn.Parameter(layer.clip_ratio.data.to(torch.float32))
+        replace_parameter(layer, "left_trans", layer.left_trans.data.t().contiguous())
+        replace_parameter(layer, "clip_ratio", layer.clip_ratio.data.to(torch.float32))
         layer.aclnn_clip_ratio = layer.clip_ratio.item()

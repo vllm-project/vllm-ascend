@@ -88,6 +88,9 @@ env:
   AWS_REGION: ap-southeast-1
   RUNS_ON_RUNNER_NAME: ""
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: build-${{ fromJSON(inputs.target).id }}-cache
@@ -258,4 +261,4 @@ jobs:
             vllm_ascend/lib
             vllm_ascend/include
             ${{ startsWith(fromJSON(inputs.target).soc_version, 'ascend950') && 'vllm_ascend/third_party/deep_select' || '' }}
-          key: vllm-ascend-build-v2-${{ fromJSON(inputs.target).cache_arch }}-${{ fromJSON(inputs.target).image_tag }}-${{ inputs.csrc_hash }}
+          key: ${{ fromJSON(inputs.target).cache_key }}

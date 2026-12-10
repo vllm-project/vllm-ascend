@@ -6,6 +6,7 @@ meta:
     ascend_950dt: supported
 variants:
   ascend_w8a8_quarot_a3:
+    hub: modelscope
     model_id: Eco-Tech/Qwen3-VL-235B-A22B-Instruct-w8a8-QuaRot
     precision: int8
     label: W8A8 (Ascend)
@@ -43,7 +44,6 @@ variants:
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,24,32]}'
     extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_OP_EXPANSION_MODE: AIV
       HCCL_BUFFSIZE: '1536'

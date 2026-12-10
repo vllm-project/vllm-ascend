@@ -1,0 +1,10 @@
+pr: 24116
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Runtime Guard `dump_kv` skip UX and quota accounting: pre-arm
+      rejections (quota / cooldown) no longer create empty `chatcmpl-*` dump
+      directories, dump arms that produce no KV snapshots refund the
+      `dump.auto_max_times` unit instead of consuming it, and reports expose
+      `dump_skip_reason`. Manual dumps now write `request_info.json` alongside
+      the shards.

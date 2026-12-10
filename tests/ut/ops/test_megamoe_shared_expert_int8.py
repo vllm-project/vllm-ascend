@@ -35,6 +35,7 @@ def _make_runner(quant_type: QuantType) -> AscendSharedExperts:
     # Mirror the remaining __init__ fields so this helper cannot drift again.
     runner._megamoe_shared_weight_dtype = None
     runner._megamoe_shared_fusion_platform = "A3/INT8"
+    runner._megamoe_shared_weights_disposed = False
     return runner
 
 

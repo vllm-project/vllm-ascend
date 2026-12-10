@@ -256,7 +256,6 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
         while len(history) > self._window:
             history.popleft()
 
-        output_token_count = output_token_count_for_request(self._runner, req_id, req_idx)
         prompt_token_count = len(prompt_ids) if prompt_ids is not None else 0
         accepted_sum = sum(accepted for accepted, _, _, _ in history)
         draft_sum = sum(draft for _, draft, _, _ in history)
@@ -279,7 +278,7 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
                 "[runtime_guard: spec short] req_id=%s draft_len=%d "
                 "accepted_count=%d accepted_draft_count=%d "
                 "accept_rate=%.4f accept_len=%.4f window=%d/%d accepted=%d drafted=%d "
-                "prompt_tokens=%d output_tokens=%d "
+                "prompt_tokens=%d "
                 "low=(%.2f,%.2f) high=(%.2f,%.2f) alert=%s"
             )
             short_args = (
@@ -294,7 +293,6 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
                 accepted_sum,
                 draft_sum,
                 prompt_token_count,
-                output_token_count,
                 self._low_threshold,
                 self._len_low_threshold,
                 self._high_threshold,
@@ -364,7 +362,7 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
                 "sampled_ids": sampled_norm,
                 "accepted_token_num": accepted_token_num,
                 "prompt_token_count": prompt_token_count,
-                "output_token_count": output_token_count,
+                "output_token_count": output_token_count_for_request(self._runner, req_id, req_idx),
                 "window_sampled_steps": len(history),
                 "window_accepted_steps": len(history),
             },

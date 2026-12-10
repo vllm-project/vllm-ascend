@@ -13,16 +13,16 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec, SlidingWindowSpec
+from vllm.config.model import ModelConfig
+from vllm.v1.kv_cache_interface import MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec, SlidingWindowSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 
 
 class TestBoundLayerwiseKeys(unittest.TestCase):
-    # PCP > 1 resolves PP partitions with get_pp_indices; match make_config.
-    @patch.dict("os.environ", {"VLLM_PP_LAYER_PARTITION": "3,4"})
     def test_attention_keys_share_pcp_replicas(self):
         for pp_size in (1, 2):
             for num_groups, backend_class in product((1, 2), (MooncakeBackend, MemcacheBackend)):
@@ -63,7 +63,7 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         config = self.make_config()
         config.parallel_config.tensor_parallel_size = 1
         cache = self.make_cache_config(2)
-        cache.kv_cache_groups[1].kv_cache_spec = MambaSpec(
+        cache.kv_cache_groups[1].kv_cache_spec = LegacyMambaSpec(
             block_size=32,
             shapes=((4,),),
             dtypes=(torch.float32,),
@@ -155,7 +155,7 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
             kv_cache_groups=[
                 KVCacheGroupSpec(
                     ["model.layers.0.state"],
-                    MambaSpec(
+                    LegacyMambaSpec(
                         block_size=16,
                         shapes=((4,),),
                         dtypes=("uint8",),
@@ -374,24 +374,18 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
             ]
         )
 
-    def test_pp_pcp_namespace_does_not_depend_on_vllm_pp_rank_formula(self):
-        # vLLM 0.33.0 derives the PP stage as rank // TP; vLLM main (#65539)
-        # uses rank // (TP x PCP). Both must yield the same stage partitions.
-        def blind(p):
-            return ((0, 3), (3, 7))[(p.rank // p.tensor_parallel_size) % p.pipeline_parallel_size]
-
-        def aware(p):
-            stride = p.tensor_parallel_size * p.prefill_context_parallel_size
-            return ((0, 3), (3, 7))[(p.rank // stride) % p.pipeline_parallel_size]
-
+    def test_pp_pcp_namespace_uses_upstream_stage_ranks(self):
         reference = mooncake_layerwise.layerwise_topology_namespace(self.make_config(pp_size=2))
         with patch.dict("os.environ", {"VLLM_PP_LAYER_PARTITION": "3,4"}):
-            for pcp_size, formula in product((2, 4), (blind, aware)):
-                with self.subTest(pcp_size=pcp_size, formula=formula.__name__):
+            for pcp_size, rank in product((2, 4), (0, 5, 17)):
+                with self.subTest(pcp_size=pcp_size, rank=rank):
                     config = self.make_config(pp_size=2)
                     config.parallel_config.prefill_context_parallel_size = pcp_size
-                    config.model_config.get_layers_start_end_indices = formula
+                    config.parallel_config.rank = rank
+                    model = config.model_config
+                    model.get_layers_start_end_indices = ModelConfig.get_layers_start_end_indices.__get__(model)
                     self.assertEqual(mooncake_layerwise.layerwise_topology_namespace(config), reference)
+                    self.assertEqual(config.parallel_config.rank, rank)
 
     def test_wire_compatibility_and_all_stage_writer_keys(self):
         for backend_class in (MooncakeBackend, MemcacheBackend):
