@@ -24,6 +24,7 @@ from pathlib import Path
 from unittest.mock import patch as mock_patch
 
 import pytest
+
 from vllm_ascend.observability.runtime_config.config import RuntimeConfig
 
 
