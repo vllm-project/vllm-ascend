@@ -661,9 +661,7 @@ class TreeFIAParamProvider:
             "actual_seq_lengths_kv": lengths,
         }
         if metadata.attn_mask is not None:
-            params["atten_mask"] = AscendAttentionBackendImpl._bsnd_tree_attn_mask(
-                self.num_decodes, self.query_len
-            )
+            params["atten_mask"] = AscendAttentionBackendImpl._bsnd_tree_attn_mask(self.num_decodes, self.query_len)
         if metadata.block_tables is not None:
             tables = metadata.block_tables
             if tables.shape[0] < self.num_decodes:
@@ -1404,8 +1402,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
                         query=query,
                         key=key,
                         value=value,
-                        atten_mask=None if is_decode else self._tnd_sparse34_mask(attn_metadata.attn_mask, query.device)
-                        if has_tree_mask else attn_metadata.attn_mask,
+                        atten_mask=None
+                        if is_decode
+                        else self._tnd_sparse34_mask(attn_metadata.attn_mask, query.device)
+                        if has_tree_mask
+                        else attn_metadata.attn_mask,
                         block_table=block_table,
                         input_layout="TND",
                         block_size=block_size,

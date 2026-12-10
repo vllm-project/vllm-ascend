@@ -1708,7 +1708,6 @@ class NPUModelRunner(GPUModelRunner):
                 draft_tokens,  # type: ignore[call-arg]
             )
 
-
     def postprocess_num_computed_tokens(self, input_batch: AscendInputBatch) -> None:
         super().postprocess_num_computed_tokens(input_batch)
         # Unsampled prefill chunks must also refresh the next step's snapshot.

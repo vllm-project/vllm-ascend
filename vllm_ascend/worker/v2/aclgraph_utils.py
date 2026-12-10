@@ -154,6 +154,15 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             self._capture_descs[CUDAGraphMode.FULL] = list(remap.values())
         for key, candidates in self._candidates.items():
             self._candidates[key] = [remap[desc] for desc in candidates if desc in remap]
+        # Newer vLLM also dispatches uniform decode through a request-indexed
+        # table. Keep entire tables so request indices retain their meaning.
+        decode_descs = getattr(self, "_decode_descs", None)
+        if decode_descs is not None:
+            for key, candidates in tuple(decode_descs.items()):
+                if all(desc in remap for desc in candidates):
+                    decode_descs[key] = [remap[desc] for desc in candidates]
+                else:
+                    del decode_descs[key]
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
