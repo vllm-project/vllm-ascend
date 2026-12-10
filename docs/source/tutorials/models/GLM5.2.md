@@ -2602,7 +2602,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                         "kv_connector_extra_config": {
                           "backend": "memcache",
                           "lookup_rpc_port": "520",
-                          "use_layerwise": true
+                          "use_layerwise": true,
+                          "layerwise_prefetch_layers": 4
                         }
                       }
                     ]
@@ -2742,7 +2743,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                         "kv_connector_extra_config": {
                           "backend": "memcache",
                           "lookup_rpc_port": "520",
-                          "use_layerwise": true
+                          "use_layerwise": true,
+                          "layerwise_prefetch_layers": 4
                         }
                       }
                     ]
@@ -2976,6 +2978,12 @@ Select the tab that matches the deployment hardware and its Prefill topology.
       transfer with `AscendStoreConnector`. Base KV ports are `29100` on
       Prefill and `29200` on Decode. AscendStore uses layerwise operation
       on Prefill only.
+    - Both Prefill scripts set `"layerwise_prefetch_layers": 4` in
+      `AscendStoreConnector` to overlap DRAM reads for upcoming layers with computation.
+    - To enable [scheduler-side KV cache lookup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#use-scheduler-lookup),
+      set `"use_scheduler_lookup": true` in `AscendStoreConnector.kv_connector_extra_config`
+      on both Prefill nodes. This reduces the host-side preparation workers do
+      before each forward pass.
     - Decode also uses `PreemptOffloadConnector` with 4 GiB of CPU memory
       per rank (32 GiB per eight-rank node). MemCache lookup ports are
       `520` on Prefill and `600 + DP rank` on Decode.
@@ -2985,8 +2993,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
       Decode enables MLAPO, LM-head TP8, recomputation and shared-expert overlap.
     - `HCCL_BUFFSIZE` is `1200` on Prefill and `1800` on Decode.
       `MMC_LOCAL_CONFIG_PATH` selects each node's MemCache configuration.
-
-    For long prompts with many cached prefixes, see [GLM-5.3 DRAM prefill tuning](#glm53-dram-prefill-tuning).
 
 === "A3 series"
 
@@ -5031,33 +5037,6 @@ request; reserve output tokens within the 1,048,576-token context limit.
 | Complete PD, 1M context | A3 | Approximately 1M / 1k | 0% | [Section 5.2](#52-1m-context-configuration) |
 | Pooling | A3 | 128k / 1k | 90%, 32 distinct prefixes | [Section 5.1.4](#514-memcache-kv-cache-pool-deployment) |
 | Pooling | A3 | 40k-80k / 2.5k | Repeated prefixes | [Section 5.1.4](#514-memcache-kv-cache-pool-deployment) |
-
-#### GLM-5.3 DRAM prefill tuning {: #glm53-dram-prefill-tuning }
-
-For the [two-host 950DT Prefill deployment](#glm52-53-5-1-4-950dt), use
-`--distributed-executor-backend mp` on both Prefill hosts. In each host's
-`--kv-transfer-config`, find the layerwise MemCache `AscendStoreConnector`
-and add these fields to its `kv_connector_extra_config`.
-
-```json
-{
-  "layerwise_prefetch_layers": 4,
-  "use_scheduler_lookup": true
-}
-```
-
-Four-layer prefetch submits KV reads ahead of the layer that needs them so
-copies can overlap computation. Scheduler lookup resolves public KV addresses
-and acquires read leases once per step. Use a compatible MemCache SDK,
-synchronize the host clocks, and allow queueing and KV copies to finish
-within the five-minute lease. See [Scheduler-side lookup for MemCache](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scheduler-side-lookup-for-memcache).
-
-In a GLM-5.3 prefill-only AISBench run on 16 NPUs (PP2/PCP8/TP1, concurrency 24,
-RR=0, 131,072 input tokens and one output token), both DRAM configurations used
-four-layer prefetch and hit all 24 warmed prefixes. Switching from worker to scheduler
-lookup increased input throughput from 20,176 to 21,156 tokens/s/NPU (+4.86%)
-and reduced mean TTFT from 8.646 s to 8.237 s. The single-prefix HBM baseline
-reached 21,922 tokens/s/NPU, a 3.49% throughput gap.
 
 ### 9.3 TurboQuant KV Cache for GLM-5.2 and GLM-5.3
 
