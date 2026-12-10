@@ -1,0 +1,7 @@
+pr: 24648
+entries:
+  - category: performance
+    text: >-
+      Kimi KDA can use CANN matmul and reduce-scatter for the output projection
+      automatically during eligible eager pure prefill on Ascend 950 with TP1
+      and PCP8. Batches with replicated tokens still use AllReduce.
