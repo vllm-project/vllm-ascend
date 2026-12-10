@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -57,9 +57,11 @@ from vllm_ascend.ops.rope_dsv4 import (
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
 from vllm_ascend.utils import (
+    get_config_value,
     get_potential_max_tokens,
     npu_stream_switch,
     oproj_tp_enable,
+    use_deepselect_indexer,
 )
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
@@ -140,13 +142,6 @@ direct_register_custom_op(
     fake_impl=dsa_v41_write_kv_fake,
     dispatch_key="PrivateUse1",
 )
-
-
-def _config_value(config: Any, name: str, default: Any = None) -> Any:
-    """Read one field from either an HF config object or a raw config dict."""
-    if isinstance(config, dict):
-        return config.get(name, default)
-    return getattr(config, name, default)
 
 
 def build_replay_swa_visible_lens(
@@ -238,6 +233,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     is_prefilling: torch.Tensor | None = None
     causal: bool | torch.Tensor = True
     ori_sparse_indices: torch.Tensor | None = None
+    flashmla_mqa_plans: dict | None = None
     ori_topk_length: torch.Tensor | None = None
     ori_mask_mode: int = 4
     ori_win_left: int = 0
@@ -300,6 +296,7 @@ class DeepseekV41PreparedIndexer:
     quantized_query: torch.Tensor | None = None
     query_scale: torch.Tensor | None = None
     quantize_done: Any = None
+    dense_mqa_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 def compressed_slot_mapping(slot_mapping: torch.Tensor, ratio: int) -> torch.Tensor:
@@ -374,7 +371,9 @@ class AscendDSAV41Impl:
     """
 
     def __init__(self, prefix, role, topology, long_kv_source_prefix, index_k_source_prefix):
-        self.multistream_dsv4_dsa_overlap = get_ascend_config().multistream_dsv4_dsa_overlap
+        config = get_ascend_config()
+        self.multistream_dsv4_dsa_overlap = config.multistream_dsv4_dsa_overlap
+        self.use_deepselect_indexer = use_deepselect_indexer(get_current_vllm_config_or_none())
         self.prefix = prefix
         self.layer_name = f"{prefix}.attn"
         self.role = role
@@ -686,9 +685,19 @@ class AscendDSAV41Impl:
                 source_cos = fallback_cos[attn.rotary_emb.layername]
                 source_sin = fallback_sin[attn.rotary_emb.layername]
 
-        self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
+        dense_indexer = None
+        if (
+            prepared_indexer is not None
+            and self._can_use_mqa(prepared_indexer, local_metadata)
+            and prepared_indexer.quantize_done is None
+            and not self.role.uses_candidate_filter
+        ):
+            # Fused QW produced both activations on the current stream. The
+            # auxiliary quantizer's output would need a new stream wait here.
+            dense_indexer = prepared_indexer
+        self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata, dense_indexer)
 
-    def _write_compressed_caches(self, attn, latent, source_cos, source_sin, metadata):
+    def _write_compressed_caches(self, attn, latent, source_cos, source_sin, metadata, dense_indexer=None):
         compressor_metadata = metadata.compressor
         indexer_metadata = metadata.indexer
         num_tokens = latent.shape[0]
@@ -697,12 +706,16 @@ class AscendDSAV41Impl:
         source_sin = source_sin[:num_tokens]
         index_slots = indexer_metadata.cache.slot_mapping[:num_tokens]
         long_slots = compressor_metadata.cache.slot_mapping[:num_tokens]
-        attn.indexer.update_keys(
-            latent,
-            index_slots,
-            source_cos,
-            source_sin,
-        )
+        if dense_indexer is None:
+            attn.indexer.update_keys(latent, index_slots, source_cos, source_sin)
+        else:
+            dense_indexer.dense_mqa_inputs = attn.indexer.update_keys(
+                latent,
+                index_slots,
+                source_cos,
+                source_sin,
+                dense_query=(dense_indexer.query_scale, dense_indexer.weights),
+            )
         latent = latent.view(-1, 1, attn.head_dim)
         AscendDSAV41Impl._apply_rotary(attn, latent, source_cos, source_sin)
         backend = getattr(attn, "packed_cache_ops", None)
@@ -719,6 +732,25 @@ class AscendDSAV41Impl:
                 long_slots,
                 latent.squeeze(1),
             )
+
+    @staticmethod
+    def _mqa_decode_batch(swa):
+        return (
+            swa.num_actual_reqs > 0
+            and swa.num_prefills == 0
+            and (
+                get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+                or swa.num_decodes >= swa.num_actual_reqs
+            )
+        )
+
+    def _can_use_mqa(self, prepared_indexer, metadata):
+        return (
+            self.use_deepselect_indexer
+            and prepared_indexer.quantized_query is not None
+            and metadata.indexer.cache.max_cache_seq_len > 0
+            and self._mqa_decode_batch(metadata.swa)
+        )
 
     def _select_sparse_indices(self, attn, positions, metadata, *, prepared_indexer):
         num_tokens = positions.shape[0]
@@ -738,6 +770,58 @@ class AscendDSAV41Impl:
         assert prepared_indexer is not None
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
+        if self._can_use_mqa(prepared_indexer, metadata):
+            slots = metadata.swa.flat_slot_mapping
+            plans = metadata.swa.flashmla_mqa_plans
+            plan = plans.get(self.index_k_source_prefix) if plans else None
+            if plan is not None:
+                wait_for_device_metadata(DeviceMetadataStage.INDEXER, plan.group_id)
+            query, sf, weights = (
+                prepared_indexer.quantized_query,
+                prepared_indexer.query_scale,
+                prepared_indexer.weights,
+            )
+            if prepared_indexer.dense_mqa_inputs is not None:
+                sf, weights = prepared_indexer.dense_mqa_inputs
+            if self.role.compress_ratio == 1:
+                from vllm_ascend.models.deepseek_v41.indexer import select_c1_mqa
+
+                selected = select_c1_mqa(
+                    source_cache,
+                    self.index_k_source_prefix,
+                    self.role.layer_idx,
+                    self.role.is_candidate_source,
+                    self.topology.candidate_block_size,
+                    query,
+                    sf,
+                    weights,
+                    positions,
+                    slots,
+                    metadata.indexer.cache,
+                    attn.indexer.mqa_context,
+                    shared,
+                    plan=plan,
+                )
+            else:
+                from vllm_ascend.models.deepseek_v41.indexer import page_view, select_c2_mqa
+
+                selected = select_c2_mqa(
+                    page_view(source_cache, metadata.indexer.cache.storage_block_size),
+                    query,
+                    sf,
+                    weights,
+                    positions,
+                    slots,
+                    metadata.indexer.cache,
+                    attn.indexer.mqa_context // 2,
+                    shared.topk_indices[:num_tokens],
+                    None if shared.topk_lengths is None else shared.topk_lengths[:num_tokens],
+                    plan=plan,
+                )
+            if selected is None:
+                raise RuntimeError(f"MQA input contract failed for layer {self.role.layer_idx}")
+            return selected
+
         selected, candidates = attn.indexer.select_projected(
             prepared_indexer.query,
             prepared_indexer.weights,
@@ -955,7 +1039,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
         self._uses_a5_packed_cache = self._device_backend is not None
         text_config = vllm_config.model_config.hf_text_config
-        window_size = int(_config_value(text_config, "sliding_window", 0))
+        window_size = int(get_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
         spec = getattr(vllm_config, "speculative_config", None)
         self._dspark_num_query_per_req = get_dspark_num_query_per_req(spec) if spec is not None else None
@@ -996,10 +1080,10 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._c2_complete_mask = torch.zeros(compressor_tokens, dtype=torch.bool, device=device)
         self._c2_source_positions = torch.zeros(compressor_tokens, dtype=torch.int64, device=device)
         rope_dim = int(
-            _config_value(
+            get_config_value(
                 text_config,
                 "qk_rope_head_dim",
-                _config_value(text_config, "head_dim"),
+                get_config_value(text_config, "head_dim"),
             )
         )
         c2_rope_rows = compressor_tokens if self._supports_device_ops and self._cache_kind == "compressor_state" else 0
@@ -1597,12 +1681,12 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
         n_local_heads = int(
             kwargs.get(
                 "num_query_heads",
-                int(_config_value(text_config, "num_attention_heads"))
+                int(get_config_value(text_config, "num_attention_heads"))
                 // self.vllm_config.parallel_config.tensor_parallel_size,
             )
         )
-        head_dim = int(_config_value(text_config, "head_dim"))
-        index_topk = int(_config_value(text_config, "index_topk"))
+        head_dim = int(get_config_value(text_config, "head_dim"))
+        index_topk = int(get_config_value(text_config, "index_topk"))
         operator_ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
         metadata_tokens = req.num_input_tokens if self._device_metadata_in_graph else req.num_actual_tokens
         if (
@@ -1617,14 +1701,14 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             # for dense causal TopK (or a candidate pool with enough coverage).
             ratios = kwargs.get("smla_plan_ratios")
             if ratios is None:
-                ratios = tuple(dict.fromkeys((0, *(_config_value(text_config, "compress_ratios", ()) or ()))))
+                ratios = tuple(dict.fromkeys((0, *(get_config_value(text_config, "compress_ratios", ()) or ()))))
             noncausal = not bool(getattr(common, "causal", True))
             if noncausal:
                 ratios = (0,)  # DSpark uses noncausal SWA, no compressed KV.
             if any(r not in (0, 1, 2) for r in ratios):
                 raise ValueError("A5 shared MLA plans support compression ratios 0/1/2")
-            candidate_blocks = int(_config_value(text_config, "candidate_topk_blocks", 0))
-            candidate_width = int(_config_value(text_config, "candidate_block_size", 0))
+            candidate_blocks = int(get_config_value(text_config, "candidate_topk_blocks", 0))
+            candidate_width = int(get_config_value(text_config, "candidate_block_size", 0))
             if candidate_blocks and candidate_blocks * candidate_width - (candidate_width - 1) < index_topk:
                 raise ValueError("A5 shared MLA planning requires candidate coverage >= index_topk")
             req.a5_smla_plans = {}
@@ -1792,6 +1876,27 @@ class AscendDSAV41SWAMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
 class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
     """Indexer: QLI queries and compressed index-cache writes, without SMLA."""
 
+    def prepare_step_metadata(self, attn_metadata, layer_names, rows, prepared_metadata_ids):
+        # Target MRV2 captures this producer and its event in the same graph as
+        # the consumer. Other runners keep their existing per-layer ABI.
+        if not self._device_metadata_in_graph or not use_deepselect_indexer(self.vllm_config):
+            return
+        if id(attn_metadata) in prepared_metadata_ids:
+            return
+        prepared_metadata_ids.add(id(attn_metadata))
+        from vllm_ascend.models.deepseek_v41.indexer import prepare_mqa_sources
+
+        config = self.vllm_config.model_config.hf_text_config
+        group = id(self)
+        prepare = prepare_mqa_sources(
+            attn_metadata,
+            group,
+            int(get_config_value(config, "index_n_heads")),
+            int(get_config_value(config, "index_topk")),
+        )
+        if prepare is not None:
+            self._device_metadata_tasks += (DeviceMetadataTask(DeviceMetadataStage.INDEXER, prepare, group),)
+
     def build_req_metadata(
         self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
     ) -> AscendDSAV41Metadata:
@@ -1805,25 +1910,38 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
 
     def _build_indexer_query(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         self._prepare_query_inputs(common, req, **kwargs)
+        # A nonempty full-graph decode with index rows quantizes Q before
+        # selecting via paged MQA. No CANN QLI consumer runs in that graph.
+        if (
+            kwargs.get("full_graph_mode", False)
+            and req.num_prefills == 0
+            and req.num_actual_reqs > 0
+            and req.num_input_tokens > 0
+            and self._device_metadata_in_graph
+            and use_deepselect_indexer(self.vllm_config)
+        ):
+            return
         self._build_qli_metadata(common, req, **kwargs)
 
     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         text_config = self.vllm_config.model_config.hf_text_config
-        index_topk = int(_config_value(text_config, "index_topk"))
+        index_topk = int(get_config_value(text_config, "index_topk"))
         if self._supports_device_ops and req.cache_kind == "index_k":
             residual = req.cmp_residual
 
             if self._uses_a5_packed_cache:
-                candidate_source = int(_config_value(text_config, "candidate_source_layer_id", -1))
-                ratios = _config_value(text_config, "compress_ratios")
+                candidate_source = int(get_config_value(text_config, "candidate_source_layer_id", -1))
+                ratios = get_config_value(text_config, "compress_ratios")
                 emits_candidates = (
                     ratios is not None
                     and 0 <= candidate_source < len(ratios)
                     and int(ratios[candidate_source]) == req.compress_ratio
                 )
-                candidate_blocks = int(_config_value(text_config, "candidate_topk_blocks")) if emits_candidates else -1
+                candidate_blocks = (
+                    int(get_config_value(text_config, "candidate_topk_blocks")) if emits_candidates else -1
+                )
                 candidate_block_size = (
-                    int(_config_value(text_config, "candidate_block_size")) if emits_candidates else -1
+                    int(get_config_value(text_config, "candidate_block_size")) if emits_candidates else -1
                 )
                 # Deferred tasks run after the build context restores the builder's mode.
                 metadata_in_graph = self._device_metadata_in_graph
@@ -1840,9 +1958,9 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         batch_size=req.num_reqs,
                         max_seqlen_q=-1,
                         max_seqlen_k=-1,
-                        num_heads_q=int(_config_value(text_config, "index_n_heads")),
+                        num_heads_q=int(get_config_value(text_config, "index_n_heads")),
                         num_heads_k=1,
-                        head_dim=int(_config_value(text_config, "index_head_dim")),
+                        head_dim=int(get_config_value(text_config, "index_head_dim")),
                         topk=index_topk,
                         mask_mode=3,
                         cmp_ratio=req.compress_ratio,
@@ -1856,9 +1974,9 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
 
                 def build_qli_metadata() -> None:
                     value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
-                        int(_config_value(text_config, "index_n_heads")),
+                        int(get_config_value(text_config, "index_n_heads")),
                         1,
-                        int(_config_value(text_config, "index_head_dim")),
+                        int(get_config_value(text_config, "index_head_dim")),
                         index_topk,
                         2,
                         cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int(),

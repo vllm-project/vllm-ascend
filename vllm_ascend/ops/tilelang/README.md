@@ -33,4 +33,4 @@ and documentation examples and links together.
 
 | Module | Production callers | Documentation |
 | --- | --- | --- |
-| *(Add production TileLang operators here as they land.)* | | |
+| [candidate_blocks.py](candidate_blocks.py), [_candidate_blocks.py](_candidate_blocks.py) | DeepSeek V4.1 C1 indexer | [Candidate block selection](docs/candidate_blocks.md) |

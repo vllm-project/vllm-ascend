@@ -52,6 +52,41 @@ The physical byte strides in cache writers and folding use 64-bit arithmetic.
 Compression ratio and page size are compile-time layout parameters; token counts
 and request lengths may change between steps.
 
+## Paged MQA row preparation
+
+`build_mqa_rows` in [prepare_indexer_indices.py](../prepare_indexer_indices.py) takes physical SWA slots and logical
+positions [T], request query boundaries [R+1], used cache lengths [R], and
+an INT32 request page table [R,P]. It is used by the C1 dense producer and
+C2 dense MQA. Each live row receives its request owner and the visible bound
+min(used, (position + 1) // ratio). Padding or negative SWA slots get a zero
+bound and unique owner R + row. The output page table [T,P] replicates the
+owner's used page prefix for live rows; unused entries are undefined.
+Optional INT32 TopK lengths [T] receive min(visible, topk).
+
+The Triton launch specializes T, R, page-table geometry, ratio, page rows,
+TopK and the presence of the optional length output. Shapes are stable
+within an ACL Graph. The row kernel requires R > 0.
+
+## Fused cache writer and MQA query layout
+
+The fused MXFP4 writer accepts an optional folded uint8 destination and
+writes the same slot to the raw and folded cache planes. The folded plane
+stores eight 64-byte keys followed by their eight 4-byte scales per group.
+Negative slots mask K and K-scale stores in both layouts.
+
+An optional dense_query supplies contiguous UINT8 scales [T,H,4] or
+[T,H,2,2] with a four-byte-aligned storage offset and contiguous FP32 query
+weights [T,H], with H=32 for the fused formatting path. The writer returns an INT16 tensor [T*H,2] with stride
+(1,T*H), where column 0 packs bytes 0/1 in little-endian order and column 1
+packs bytes 2/3. Weights are converted to BF16 [T,H]. Dense query outputs
+are written even for rows whose K slots are masked.
+
+The single-card entry is
+tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_v41_folded_index_writer.py.
+It compares graph replay against a two-pass folded-cache reference,
+independently checks the packed scales and BF16 weights, and compares
+the paged row metadata to a host reference for compression ratios 1 and 2.
+
 ## Compressor ring address regression
 
 `compressor/compressor_triton.py` reads and updates ring pages with 64-bit
