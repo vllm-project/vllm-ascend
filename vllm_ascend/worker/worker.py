@@ -122,11 +122,13 @@ from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
     enable_sp,
+    is_qfa_int8_kv_quant,
     register_ascend_customop,
     register_ascend_fla_customop,
     register_device_print,
     setup_ascend_local_comm_res,
     shared_expert_tp_enable,
+    uses_ascend_store_memcache,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
@@ -185,6 +187,70 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
             yield
         finally:
             gpu_worker.HAS_TRITON = has_triton
+
+
+def _predeploy_qfa_metadata_if_needed(vllm_config, device=None) -> bool | None:
+    """Deploy the QFA INT8 metadata package before an AscendStore pool store.
+
+    NPUWorker.initialize_from_config builds the AscendStore pool store later in
+    the method. When that pool runs on the memcache backend, the store is
+    created with init_bm=True and leaves the process unable to complete the
+    first custom AICPU kernel deployment that follows: it parks on a runtime
+    eventfd, so the first QFA metadata call issued from graph capture hangs the
+    worker ("No available shared memory broadcast block found in 60 seconds").
+    The mooncake and yuanrong backends never initialize that store, so they are
+    not gated in; the layerwise pool on memcache is the configuration this was
+    reproduced on.
+
+    uses_ascend_store_memcache() is the predicate for "the pool store will be
+    created here": it walks MultiConnector children as well as the top level,
+    so an AscendStore child on memcache is found wherever the config nests it.
+    It matches the AscendStoreConnector name only; MooncakeConnectorStoreV1 is
+    not matched because that path has not been validated on hardware.
+
+    Gated on is_qfa_int8_kv_quant() rather than on the cache dtype: other int8
+    KV cache paths do not own this package, and deploying it for them would put
+    their first custom AICPU load in the broken state instead.
+
+    Returns True when the package was deployed, False when the deployment was
+    attempted and failed, and None when this configuration does not need one.
+    A failure is not recoverable later, so initialize_from_config refuses to
+    continue through _require_qfa_metadata_predeployed().
+    """
+    # Cheap first look at the dtype, read through getattr: callers hand in
+    # hand-written stand-ins and trimmed configs whose cache_config carries no
+    # cache_dtype, and such a config is simply not an int8 KV run. Same first
+    # condition as is_qfa_int8_kv_quant(), so it cannot disagree with the gate.
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if getattr(cache_config, "cache_dtype", None) != "int8":
+        return None
+    if not is_qfa_int8_kv_quant(vllm_config):
+        return None
+    transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer_config is None or not uses_ascend_store_memcache(transfer_config):
+        return None
+    # Local import: the QFA attention module pulls torch_npu/flashinfer and is
+    # not loaded on other KV cache paths.
+    from vllm_ascend.attention.attention_int8_gqa import deploy_qfa_int8_metadata_package
+
+    return deploy_qfa_int8_metadata_package(vllm_config, device)
+
+
+def _require_qfa_metadata_predeployed(vllm_config, device=None) -> None:
+    """Run the pre-deploy and refuse to continue if it failed.
+
+    The package is needed by every attention step, and the single-token warm-up
+    is the cheapest legal invocation of that operator, so a failure there is not
+    something the pool store can recover from: continuing walks into the graph
+    capture that parks on the same broken runtime state (#15896) and only shows
+    up as "No available shared memory broadcast block found in 60 seconds".
+    Raise while the device and the failing configuration are still known.
+    """
+    if _predeploy_qfa_metadata_if_needed(vllm_config, device) is False:
+        raise RuntimeError(
+            f"QFA INT8 metadata AICPU package deployment failed on device {device}; "
+            "the AscendStore KV pool would hang at graph capture (#15896)"
+        )
 
 
 class NPUWorker(GPUWorker):
@@ -1291,6 +1357,13 @@ class NPUWorker(GPUWorker):
         # final values before building worker attention metadata.
         self.cache_config.hash_block_size = kv_cache_config.hash_block_size
         self.cache_config.cache_hit_alignment_tokens = kv_cache_config.cache_hit_alignment_tokens
+
+        # Ordering guard, see _require_qfa_metadata_predeployed(): the pool store
+        # built by ensure_kv_transfer_initialized() below must not be the first
+        # custom AICPU package deployed on this device.
+        # getattr: engines call init_device() before this method, but unit tests
+        # build NPUWorker without a device and must not fail here.
+        _require_qfa_metadata_predeployed(self.vllm_config, getattr(self, "device", None))
 
         speculator = getattr(self.model_runner, "speculator", None)
         if speculator is not None and allows_dcp_kv_interleave_auto_resolution(self.vllm_config):
