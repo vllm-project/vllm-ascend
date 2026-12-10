@@ -157,14 +157,14 @@ def test_maybe_fused_rms_norm_quant(monkeypatch, reason):
     elif reason == "group_size":
         linear.quant_method.quant_method.group_size = 64
     fallback = torch.zeros_like(hidden)
-    fq._norm_mx_quant_enabled.cache_clear()
+    fq._fused_norm_quant_producers.cache_clear()
     with (
         patch.object(fq.torch, "ops") as ops,
         patch.object(fq.torch_npu, "npu_rms_norm", return_value=(fallback,)) as norm,
     ):
         fused = ops.npu.npu_rms_norm_dynamic_mx_quant
         result = fq.maybe_fused_rms_norm_quant(hidden, weight, 1e-6, linear)
-    fq._norm_mx_quant_enabled.cache_clear()
+    fq._fused_norm_quant_producers.cache_clear()
     assert result is fallback
     fused.assert_not_called()
     norm.assert_called_once_with(hidden, weight, epsilon=1e-6)

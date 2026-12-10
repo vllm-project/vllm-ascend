@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from functools import lru_cache
 from types import MappingProxyType
+from typing import cast
 
 import torch
 import torch_npu
@@ -162,30 +163,14 @@ def get_ascend_input_quant_key(
     return key() if callable(key) else key
 
 
-@lru_cache(maxsize=1)
-def _norm_mx_quant_enabled() -> bool:
-    profile = get_current_hardware_profile()
-    return (
-        profile.supports(HardwareCapability.GRAPH_NORM_QUANT_FUSION)
-        and profile.supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
-        and get_ascend_config().ascend_compilation_config.fuse_norm_quant
-        and not envs.VLLM_BATCH_INVARIANT
-    )
-
-
-def maybe_fused_rms_norm_quant(
+def _rms_norm_dynamic_mx_quant(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
     epsilon: float,
-    linear: LinearBase | None,
+    linear: LinearBase,
 ) -> QuantizedActivation | torch.Tensor:
-    if (
-        get_ascend_input_quant_key(linear) == kMxfp8Dynamic
-        and epsilon in (1e-5, 1e-6)
-        and getattr(linear, "custom_op", None) is None
-        and _norm_mx_quant_enabled()
-        and getattr((scheme := linear.quant_method.quant_method), "group_size", None) == 32
-    ):
+    scheme = linear.quant_method.quant_method
+    if getattr(scheme, "group_size", None) == 32:
         quantized, scale, _ = torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
             hidden_states,
             weight,
@@ -200,4 +185,32 @@ def maybe_fused_rms_norm_quant(
             orig_shape=hidden_states.shape,
             quant_key=kMxfp8Dynamic,
         )
+    return torch_npu.npu_rms_norm(hidden_states, weight, epsilon=epsilon)[0]
+
+
+@lru_cache(maxsize=1)
+def _fused_norm_quant_producers():
+    profile = get_current_hardware_profile()
+    producers: dict[QuantKey, Callable] = {}
+    if (
+        profile.supports(HardwareCapability.GRAPH_NORM_QUANT_FUSION)
+        and profile.supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+        and get_ascend_config().ascend_compilation_config.fuse_norm_quant
+        and not envs.VLLM_BATCH_INVARIANT
+    ):
+        producers[kMxfp8Dynamic] = _rms_norm_dynamic_mx_quant
+    return MappingProxyType(producers)
+
+
+def maybe_fused_rms_norm_quant(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    linear: LinearBase | None,
+) -> QuantizedActivation | torch.Tensor:
+    key = get_ascend_input_quant_key(linear)
+    if key is not None and epsilon in (1e-5, 1e-6) and getattr(linear, "custom_op", None) is None:
+        producer = _fused_norm_quant_producers().get(key)
+        if producer is not None:
+            return producer(hidden_states, weight, epsilon, cast(LinearBase, linear))
     return torch_npu.npu_rms_norm(hidden_states, weight, epsilon=epsilon)[0]
