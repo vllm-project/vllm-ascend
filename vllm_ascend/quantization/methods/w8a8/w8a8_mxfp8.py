@@ -856,20 +856,28 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         vllm_config = get_current_vllm_config()
         quant_config = getattr(vllm_config, "quant_config", None)
         self.quant_method = quant_config.get_name() if quant_config is not None else None
+        self.weight_block_size = weight_block_size
+        if weight_block_size is not None:
+            if len(weight_block_size) != 2 or weight_block_size[0] != weight_block_size[1]:
+                raise ValueError("DeepSeek FP8 weights require square quantization blocks.")
+            # ModelSlim group_size describes the checkpoint block, while the
+            # dynamic MXFP8 kernel always consumes one exponent per 32 values.
+            self.group_size = 32
         self.block_size = self.group_size if weight_block_size is None else weight_block_size[0]
         self.o_lora_rank = vllm_config.model_config.hf_config.o_lora_rank
 
     def get_pergroup_param(
         self, input_size: int, output_size: int, params_dtype: torch.dtype, layer_type: str | None = None
     ) -> dict[str, Any]:
-        if self.quant_method == ASCEND_QUANTIZATION_METHOD:
+        if self.weight_block_size is None:
             return super().get_pergroup_param(input_size, output_size, params_dtype, layer_type)
         params_dict = {}
         params_dict["weight_scale"] = torch.empty(
-            output_size // self.block_size, input_size // self.block_size, dtype=torch.float32
+            cdiv(output_size, self.block_size),
+            cdiv(input_size, self.block_size),
+            dtype=torch.float8_e8m0fnu if self.quant_method == ASCEND_QUANTIZATION_METHOD else torch.float32,
         )
-        params_dict["_packed_dim"] = 0
-        params_dict["_packed_factor"] = self.block_size
+        params_dict["_block_quant_scale"] = self.weight_block_size
         return params_dict
 
     def process_weights_after_loading(self, layer):
@@ -879,7 +887,7 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
                 f"runtime group size, got block_size={self.block_size}, "
                 f"group_size={self.group_size}"
             )
-        if self.quant_method != ASCEND_QUANTIZATION_METHOD:
+        if self.weight_block_size is not None:
             if layer.weight_scale.data.dtype == torch.float8_e8m0fnu:
                 layer.weight_scale.data = layer.weight_scale.data.view(torch.uint8)
             else:
@@ -889,6 +897,9 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
             input_repeat = self.block_size // self.group_size
             layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(input_repeat, dim=1)
             layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(self.block_size, dim=0)
+            layer.weight_scale.data = layer.weight_scale.data[
+                : layer.weight.shape[0], : cdiv(layer.weight.shape[1], self.group_size)
+            ]
 
         n_dim, k_dim = layer.weight_scale.data.shape
         layer.weight_scale.data = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)

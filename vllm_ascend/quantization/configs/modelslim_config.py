@@ -46,12 +46,13 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     C8_MXFP_KV_CACHE_DTYPE,
+    FP8_METHOD,
     calc_split_factor,
     is_hif8_c8_kv_quant,
 )
 
 from ..methods import get_scheme_class
-from ..utils import is_fused_moe_layer
+from ..utils import is_fused_moe_layer, is_w2a8_quant
 
 _MOE_WEIGHT_LOADER_NAME_MAP = {
     "w13_scale_bias": "w13_scale",
@@ -595,10 +596,20 @@ class AscendModelSlimConfig(QuantizationConfig):
 
         if self.quant_description:
             optional_metadata = self.quant_description.get("optional")
+            w2a8_metadata = {}
+            if is_w2a8_quant(self):
+                w2a8_metadata = {
+                    name: value
+                    for name, value in self.quant_description.items()
+                    if ".ffn.experts." in name or name in ("model_quant_type", "group_size", "version", "metadata")
+                }
             layer_descriptions = {
-                name: description for name, description in self.quant_description.items() if name != "optional"
+                name: description
+                for name, description in self.quant_description.items()
+                if name != "optional" and name not in w2a8_metadata
             }
             self.quant_description = hf_to_vllm_mapper.apply_dict(layer_descriptions)
+            self.quant_description.update(w2a8_metadata)
             if optional_metadata is not None:
                 self.quant_description["optional"] = optional_metadata
             self._add_kvcache_quant_metadata()
@@ -848,6 +859,25 @@ class AscendModelSlimConfig(QuantizationConfig):
         vllm_config = get_current_vllm_config()
         model_type = vllm_config.model_config.hf_config.model_type
 
+        if is_w2a8_quant(self) and is_fused_moe_layer(layer):
+            # Routed experts keep their native ModelSlim names. Resolve their
+            # mixed precisions before the homogeneous packed-layer lookup.
+            from ..methods.w2a8.w2a8 import build_w2a8_layer_spec, w2a8_runtime_options
+
+            match = re.search(r"(?:^|\.)layers\.(\d+)\.mlp\.experts(?:\.routed_experts)?$", prefix)
+            if match is None or model_type not in ("deepseek_v4", "deepseek_v41"):
+                raise ValueError(f"W2A8 requires a DeepSeek routed-expert layer, got {prefix!r}.")
+            scheme_cls = get_scheme_class("W2A8", "moe")
+            if scheme_cls is None:
+                raise NotImplementedError("No registered W2A8 MoE scheme.")
+            scheme = scheme_cls(
+                build_w2a8_layer_spec(self.quant_description, int(match[1]), vllm_config.model_config.hf_config),
+                expert_map=layer.expert_map_manager.expert_map,
+                moe_config=layer.moe_config,
+                **w2a8_runtime_options(vllm_config),
+            )
+            return AscendFusedMoEMethod(scheme, layer.moe_config)
+
         if model_type in ["minimax", "minimax_m2"]:
             # Adapt to Minimax architecture: update layer names to MoE convention
             prefix = prefix.replace("mlp", "block_sparse_moe")
@@ -914,6 +944,14 @@ class AscendModelSlimConfig(QuantizationConfig):
 
                 logger.debug("Select AscendUnquantizedLinearMethod for %s (layer=%s)", prefix, "LinearBase")
                 return AscendUnquantizedLinearMethod()
+            if model_type in ("deepseek_v4", "deepseek_v41") and quant_type == "W8A8_FP8":
+                group_size = self.quant_description.get("group_size", 128)
+                if type(group_size) is not int or group_size != 128:
+                    raise ValueError("DeepSeek W8A8_FP8 requires group_size=128.")
+                scheme_cls = get_scheme_class(FP8_METHOD, "ds_linear")
+                if scheme_cls is None:
+                    raise NotImplementedError("No registered DeepSeek FP8 block Linear scheme.")
+                return AscendLinearMethod(scheme_cls([group_size, group_size]))
             layer_type = (
                 "ds_linear"
                 if model_type in ("deepseek_v4", "deepseek_v41") and quant_type == "W8A8_MXFP8"
@@ -1198,7 +1236,33 @@ class AscendModelSlimConfig(QuantizationConfig):
         This handles known key transformations such as shared_head and
         weight_packed mappings.
         """
-        if "hc_head_fn" in self.quant_description:
+        if "hc_head_fn" in self.quant_description and is_w2a8_quant(self):
+            # Only roots require aliases. Copying the full routed-expert map
+            # at every name-rewrite stage multiplies startup memory needlessly.
+            aliases = {}
+            for name, value in self.quant_description.items():
+                if ".ffn.experts." in name or name.startswith("mtp."):
+                    continue
+                if name in ("group_size", "model_quant_type", "version", "metadata", "optional"):
+                    continue
+                mapped = name if name.startswith("model.") else f"model.{name}"
+                for source, target in (
+                    (".attn.", ".self_attn."),
+                    (".ffn.", ".mlp."),
+                    (".w1.", ".gate_proj."),
+                    (".w2.", ".down_proj."),
+                    (".w3.", ".up_proj."),
+                    (".attn_norm.", ".input_layernorm."),
+                    (".ffn_norm.", ".post_attention_layernorm."),
+                ):
+                    mapped = mapped.replace(source, target)
+                if mapped.startswith("model.head."):
+                    mapped = mapped.replace("model.head.", "lm_head.", 1)
+                elif mapped.startswith("model.embed."):
+                    mapped = mapped.replace("model.embed.", "model.embed_tokens.", 1)
+                aliases[mapped] = value
+            self.quant_description.update(aliases)
+        elif "hc_head_fn" in self.quant_description:
             extra_quant_dict = {}
             for name in self.quant_description:
                 new_name = name

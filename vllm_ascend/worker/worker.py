@@ -21,6 +21,7 @@ import copy
 import gc
 import logging
 import subprocess
+import time
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
@@ -120,6 +121,7 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, allows_dcp_kv_interleave_auto_resolution
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+from vllm_ascend.quantization.utils import is_w2a8_quant
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -829,14 +831,18 @@ class NPUWorker(GPUWorker):
         # Override torch_peak_increase with the pre-graph-capture value to
         # avoid double-counting graph pool memory as activation memory.
         profile_result.torch_peak_increase = profile_torch_peak - profile_result.before_profile.torch_peak
-        if self.vllm_config.attention_config.hisparse_config is None:
+        uses_w2a8 = is_w2a8_quant(self.vllm_config.quant_config)
+        if self.vllm_config.attention_config.hisparse_config is None and not uses_w2a8:
             profile_result.non_kv_cache_memory = (
                 profile_result.non_torch_increase + profile_result.torch_peak_increase + profile_result.weights_memory
             )
-        else:
+        elif self.vllm_config.attention_config.hisparse_config is not None:
             # Reuse Core's measured total, including owners retained from an
             # earlier profile. Preserve this authority for startup suggestions.
             self._hisparse_profiled_non_kv_memory = profile_result.non_kv_cache_memory
+        # W2A8 retains persistent runner buffers outside the weight-loading
+        # interval. Preserve Core's total accounting for these allocations.
+        self.profiled_non_kv_memory = profile_result.non_kv_cache_memory
 
         # Save per-category memory for use in compile_or_warm_up_model() (step 5).
         self.peak_activation_memory = profile_result.torch_peak_increase
@@ -852,7 +858,20 @@ class NPUWorker(GPUWorker):
             "To fix this, ensure consistent GPU memory allocation or "
             "isolate vLLM in its own container."
         )
-        self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
+        graph_memory = 0
+        graph_profiler = getattr(type(self.model_runner), "profile_graph_memory_for_kv_cache", None)
+        if graph_profiler is not None:
+            graph_memory = graph_profiler(self.model_runner)
+        if graph_memory:
+            self.graph_memory_estimate = graph_memory
+            logger.info(
+                "Automatic KV budget: %.2f GiB requested, %.2f GiB profiled non-KV, "
+                "%.2f GiB additional graph/metadata reserve.",
+                GiB(self.requested_memory),
+                GiB(self.profiled_non_kv_memory),
+                GiB(graph_memory),
+            )
+        self.available_kv_cache_memory_bytes = self.requested_memory - self.profiled_non_kv_memory - graph_memory
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
             self.available_kv_cache_memory_bytes,
         )
@@ -1097,8 +1116,23 @@ class NPUWorker(GPUWorker):
         if not self.model_config.enforce_eager:
             cg_capture_sizes: list[int] = []
             if self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
-                cg_sizes = self.vllm_config.compilation_config.cudagraph_capture_sizes
-                cg_capture_sizes = [] if cg_sizes is None else cg_sizes
+                managers = (
+                    self.model_runner.cudagraph_manager,
+                    getattr(self.model_runner.speculator, "cudagraph_manager", None),
+                )
+                # Main accepts request-count capture buckets. The initialized
+                # target/draft managers own their resolved token counts; using
+                # the request list here would under-warm DSpark or multiply an
+                # already-expanded target bucket a second time.
+                cg_capture_sizes = sorted(
+                    {
+                        desc.num_tokens
+                        for manager in managers
+                        if manager is not None
+                        for descs in manager._capture_descs.values()
+                        for desc in descs
+                    }
+                )
                 warmup_sizes = [x for x in warmup_sizes if x not in cg_capture_sizes]
 
             compile_ranges = self.vllm_config.compilation_config.get_compile_ranges()
@@ -1114,6 +1148,25 @@ class NPUWorker(GPUWorker):
         for size in sorted(warmup_sizes, reverse=True):
             logger.info("Compile and warming up model for size %d", size)
             self.model_runner._dummy_run(size)
+
+        if (
+            is_w2a8_quant(self.vllm_config.quant_config)
+            and self.model_config.hf_text_config.model_type == "deepseek_v4"
+        ):
+            num_tokens = min(self.scheduler_config.max_num_batched_tokens, self.model_config.max_model_len)
+            # This executes a full forward with borrowed KV/PCP state; the JIT
+            # registry below only compiles kernels and may be disabled or empty.
+            # Every EP rank must execute this forward, including empty expert ranks.
+            with self.model_runner._w2a8_prefill_warmup(num_tokens) as num_tokens:
+                logger.info("Warming up W2A8 fresh prefill with %d tokens before graph capture.", num_tokens)
+                # Startup-only synchronization measures the actual eager prefill.
+                # Main MRV2 no longer exposes the old worker latency helper.
+                torch.npu.synchronize()
+                start = time.perf_counter()
+                self.model_runner._dummy_run(num_tokens, uniform_decode=False, skip_attn=False)
+                torch.npu.synchronize()
+                latency_ms = (time.perf_counter() - start) * 1000
+            logger.info("W2A8 fresh prefill warmup finished in %.3fs.", latency_ms / 1000)
 
         from vllm_ascend.model_executor.warmup.kernel_warmup import kernel_warmup
 
@@ -1132,11 +1185,11 @@ class NPUWorker(GPUWorker):
         # allocations (ACL context, HCCL buffers, driver layer, etc.).
         if self.cache_config.kv_cache_memory_bytes is None and hasattr(self, "peak_activation_memory"):
             redundancy_buffer = 150 * (1 << 20)  # 150 MiB safety margin
-            non_kv_memory = (
-                self.model_runner.model_memory_usage
-                + self.peak_activation_memory
-                + self.non_torch_memory
-                + npugraph_memory_bytes
+            legacy_non_kv_memory = (
+                self.model_runner.model_memory_usage + self.peak_activation_memory + self.non_torch_memory
+            )
+            non_kv_memory = getattr(self, "profiled_non_kv_memory", legacy_non_kv_memory) + max(
+                npugraph_memory_bytes, getattr(self, "graph_memory_estimate", 0)
             )
             if self.vllm_config.attention_config.hisparse_config is not None:
                 profiled_non_kv = getattr(self, "_hisparse_profiled_non_kv_memory", None)
@@ -1156,6 +1209,8 @@ class NPUWorker(GPUWorker):
                 f"for weights, {format_gib(self.peak_activation_memory)} GiB for peak "
                 f"activation, {format_gib(self.non_torch_memory)} GiB for non-torch "
                 f"memory, {format_gib(npugraph_memory_bytes)} GiB for NPU graph memory. "
+                f"Total non-KV budget including persistent buffers and graph reserve: "
+                f"{format_gib(non_kv_memory)} GiB. "
                 f"Replace gpu_memory_utilization with "
                 f"`--kv-cache-memory={suggested_to_requested}` "
                 f"({format_gib(suggested_to_requested)} GiB) to fit into requested "

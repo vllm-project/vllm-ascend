@@ -448,6 +448,7 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
             scheme = object.__new__(AscendW8A8MXFP8DSDynamicLinearMethod)
             scheme.quant_method = None
             scheme.block_size = block_size
+            scheme.weight_block_size = [block_size, block_size]
             scheme.group_size = 32
             layer = nn.Module()
             layer.weight = nn.Parameter(
@@ -845,6 +846,7 @@ class TestDSMXFP8OProjLayout(TestBase):
             scheme = AscendW8A8MXFP8DSDynamicLinearMethod.__new__(AscendW8A8MXFP8DSDynamicLinearMethod)
             scheme.quant_method = None
             scheme.block_size = 128
+            scheme.weight_block_size = [128, 128]
             scheme.group_size = 32
             scheme.n_local_groups = 8  # Ordinary TP differs from OTP.
             scheme.o_lora_rank = 128

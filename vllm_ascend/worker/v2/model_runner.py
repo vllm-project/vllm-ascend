@@ -74,10 +74,11 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
     fill_mxfp_v_scale_cache,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -118,6 +119,7 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.platform import QWEN_FA3_TARGETS
+from vllm_ascend.quantization.utils import is_w2a8_quant
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
@@ -427,6 +429,13 @@ class NPUModelRunner(GPUModelRunner):
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
 
+        if (
+            is_w2a8_quant(self.vllm_config.quant_config)
+            and self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+            and breakable_cudagraph.is_breakable_cudagraph_enabled(self.compilation_config)
+        ):
+            raise ValueError("W2A8 full decode graphs require VLLM_USE_BREAKABLE_CUDAGRAPH=0.")
+
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
         if (
@@ -447,9 +456,11 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        output = super().sample_tokens(grammar_output)
-        d2h_record_source_ready(self)
-        self._lmhead_pad_size = None
+        try:
+            output = super().sample_tokens(grammar_output)
+            d2h_record_source_ready(self)
+        finally:
+            self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
         # path (v1 parity: v1 finalizes at the end of sample_tokens).
         self._finalize_dump_data()
@@ -526,6 +537,8 @@ class NPUModelRunner(GPUModelRunner):
         self,
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None,
+        *,
+        is_profiling: bool = False,
     ) -> None:
         # Upstream initialize_kv_cache builds the attention metadata builders
         # via init_attn_backend; the DSA builder registers its fused Q-RMS
@@ -539,6 +552,7 @@ class NPUModelRunner(GPUModelRunner):
         with window:
             super().initialize_kv_cache(
                 kv_cache_config,
+                is_profiling=is_profiling,
                 kv_cache_allocation_context=kv_cache_allocation_context,
             )
 
@@ -557,6 +571,8 @@ class NPUModelRunner(GPUModelRunner):
         self,
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None = None,
+        *,
+        is_profiling: bool = False,
     ) -> None:
         # Match V1's physical buffer plan without mutating the scheduler's
         # logical cache configuration. Allocation must honor zero-stride aliases.
@@ -595,7 +611,9 @@ class NPUModelRunner(GPUModelRunner):
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
         with graph_manager_wrapper(self):
-            self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
+            self._initialize_kv_cache_upstream(
+                allocation_config, kv_cache_allocation_context, is_profiling=is_profiling
+            )
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
             max_metadata_reqs = (
@@ -828,6 +846,103 @@ class NPUModelRunner(GPUModelRunner):
             layer = self.compilation_config.static_forward_context[layer_name]
             layer.impl.bind_copy_sfa_kv_cache(manager, layer_name)
 
+    @contextmanager
+    def _w2a8_prefill_warmup(self, num_tokens: int):
+        """Borrow non-null KV pages for the shared worker's startup prefill."""
+        if self.req_states.req_id_to_index or self.execute_model_state is not None:
+            raise RuntimeError("W2A8 startup prefill warmup requires an idle runner.")
+        if not 0 < num_tokens <= min(self.max_num_tokens, self.max_model_len):
+            raise ValueError("W2A8 startup prefill warmup exceeds the configured token capacity.")
+        groups = self.kv_cache_config.kv_cache_groups
+        block_sizes = [get_group_layout(group).block_size for group in groups]
+        tables = self.block_tables.input_block_tables
+        for size, table in zip(block_sizes, tables, strict=True):
+            num_tokens = min(num_tokens, table.shape[1] * size)
+        available_blocks = max(self.kv_cache_config.num_blocks - 1, 0)
+        lower, upper = 0, num_tokens
+        while lower < upper:
+            candidate = (lower + upper + 1) // 2
+            if sum((candidate + size - 1) // size for size in block_sizes) <= available_blocks:
+                lower = candidate
+            else:
+                upper = candidate - 1
+        num_tokens = lower
+        if not block_sizes or num_tokens < 1:
+            raise ValueError("W2A8 startup prefill warmup requires available KV pages in every group.")
+
+        borrowed = []
+        first = 1
+        for table, size in zip(tables, block_sizes, strict=True):
+            count = (num_tokens + size - 1) // size
+            end = first + count
+            borrowed.append((table[0], first, end, size))
+            first = end
+
+        if hasattr(self.kv_cache_config, "num_blocks_of"):
+            capacities = {
+                name: self.kv_cache_config.num_blocks_of(descriptor)
+                for descriptor in self.kv_cache_config.kv_cache_tensors
+                for name in descriptor.layers
+            }
+            for group, (_, _, end, _) in zip(groups, borrowed, strict=True):
+                if any(end > capacities[name] for name in group.layer_names):
+                    raise ValueError("Invalid startup warmup KV block range for the layer's cache pool.")
+
+        buffers = [
+            self.input_buffers.input_ids[:num_tokens],
+            self.input_buffers.positions[:num_tokens],
+            self.input_buffers.seq_lens,
+            self.input_buffers.seq_lens_cpu,
+            self.input_buffers.query_start_loc,
+            self.input_buffers.is_padding[:num_tokens],
+            self.block_tables.slot_mappings[:, :num_tokens],
+            *(table for table, *_ in borrowed),
+        ]
+        torch.npu.synchronize()
+        # No requests own these non-null KV pages during startup. Their prior
+        # contents are irrelevant; only persistent inputs and tables are restored.
+        snapshots = [(buffer, buffer.clone()) for buffer in buffers]
+        old_metadata = {
+            name: getattr(self.model_state, name, None)
+            for name in ("attn_metadata", "pcp_context", "block_tables", "slot_mappings")
+        }
+        try:
+            for gid, (table, first, end, size) in enumerate(borrowed):
+                table.zero_()
+                # Public MRV2 tables contain manager IDs. AttentionGroup maps
+                # them to kernel pages when building each backend's metadata.
+                table[: end - first].copy_(torch.arange(first, end, dtype=table.dtype, device=self.device))
+                slots = self.block_tables.slot_mappings[gid, :num_tokens]
+                slots.copy_(torch.arange(num_tokens, dtype=slots.dtype, device=self.device) + first * size)
+            pcp_warmup = (
+                self.pcp_manager.startup_prefill_warmup(
+                    block_tables=tuple(table[:1] for table in tables),
+                    slot_mappings=self.block_tables.slot_mappings[:, :num_tokens],
+                    prepare_batch=self._prepare_w2a8_prefill_batch,
+                )
+                if self.pcp_manager is not None
+                else nullcontext()
+            )
+            with pcp_warmup:
+                self._w2a8_prefill_warmup_active = True
+                try:
+                    yield num_tokens
+                finally:
+                    # The PCP scope owns temporary inputs and layout buffers.
+                    # Drain the forward before it restores their original owners.
+                    torch.npu.synchronize()
+        finally:
+            try:
+                torch.npu.synchronize()
+            finally:
+                for buffer, snapshot in snapshots:
+                    buffer.copy_(snapshot)
+                for name, metadata in old_metadata.items():
+                    setattr(self.model_state, name, metadata)
+                self.execute_model_state = None
+                self._w2a8_prefill_warmup_active = False
+                torch.npu.synchronize()
+
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         """Capture decoder and multimodal encoder graphs on Ascend."""
@@ -865,9 +980,29 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.begin_execution(not dummy_run and not is_profile)
 
+        startup_prefill = getattr(self, "_w2a8_prefill_warmup_active", False)
+        if startup_prefill:
+            cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+            if (
+                not dummy_run
+                or getattr(scheduler_output, "scheduled_new_reqs", ())
+                or getattr(cached, "req_ids", ())
+                or getattr(scheduler_output, "finished_req_ids", ())
+                or getattr(scheduler_output, "preempted_req_ids", ())
+            ):
+                raise RuntimeError("W2A8 startup prefill requires a dummy scheduler step without live requests.")
+            # Main's dummy builder distributes tokens over max_num_reqs. This
+            # startup scope borrows one table row and must exercise one fresh
+            # long prompt. Keep its capacity and the caller's scheduler intact.
+            scheduler_output = replace(
+                scheduler_output,
+                num_scheduled_tokens={"_dummy_req_0": scheduler_output.total_num_scheduled_tokens},
+            )
+        is_profile = is_profile or startup_prefill  # Force eager startup prefill.
+
         # Preemption stores must complete before the parent updates states and
         # reuses or zeroes the preempted requests' physical KV cache blocks.
-        if has_kv_transfer_group():
+        if has_kv_transfer_group() and not dummy_run and not is_profile:
             kv_connector_metadata = scheduler_output.kv_connector_metadata
             assert kv_connector_metadata is not None
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
@@ -999,6 +1134,13 @@ class NPUModelRunner(GPUModelRunner):
                 super().profile_run(**profile_kwargs)
             finally:
                 self.max_num_tokens = global_tokens
+
+    def profile_graph_memory_for_kv_cache(self) -> int:
+        # Imported only during automatic KV sizing; ordinary model execution and the
+        # reverted generic pre-KV graph profiling path remain unchanged.
+        from vllm_ascend.worker.v2.graph_memory import profile_w2a8_graph_memory
+
+        return profile_w2a8_graph_memory(self)
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
@@ -1334,9 +1476,39 @@ class NPUModelRunner(GPUModelRunner):
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
+    def _prepare_w2a8_prefill_batch(self, input_batch: AscendInputBatch) -> None:
+        """Initialize the global startup prompt before any PCP partitioning."""
+        if input_batch.num_reqs != 1 or input_batch.num_tokens != input_batch.num_tokens_after_padding:
+            raise RuntimeError("W2A8 startup prefill requires one unpadded request.")
+        input_batch.attn_state = AscendAttentionState.PrefillNoCache
+        input_batch.is_prefilling_np[:] = True
+        input_batch.has_prefill = True
+        input_batch.decode_graph_eligible = False
+        input_batch.prefill_len_np[:] = input_batch.num_tokens
+        input_batch.num_computed_tokens_np[:] = 0
+        input_batch.num_computed_prefill_tokens_np[:] = 0
+        input_batch.positions.copy_(
+            torch.arange(input_batch.num_tokens, dtype=input_batch.positions.dtype, device=self.device)
+        )
+        input_batch.is_padding.zero_()
+        update_cos_sin(input_batch.positions)
+        input_batch.input_ids.copy_(
+            torch.arange(input_batch.num_tokens, device=self.device) % self.model_config.get_vocab_size()
+        )
+
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        if getattr(self, "_w2a8_prefill_warmup_active", False):
+            if self.pcp_manager is not None:
+                # The manager initialized and partitioned the global prompt in
+                # prepare_inputs_for_capture_or_profile. Keep its local positions.
+                return self.pcp_manager.prepare_startup_prefill_attn(input_batch)
+            self._prepare_w2a8_prefill_batch(input_batch)
+            return (
+                tuple(table[:1] for table in self.block_tables.input_block_tables),
+                self.block_tables.slot_mappings[:, : input_batch.num_tokens],
+            )
         block_tables, slot_mappings = super().prepare_dummy_attn(
             input_batch,
             valid_state_slots=valid_state_slots,
@@ -1347,6 +1519,10 @@ class NPUModelRunner(GPUModelRunner):
 
     def _maybe_extend_slot_mappings(self, input_batch: AscendInputBatch, slot_mappings: torch.Tensor) -> torch.Tensor:
         if input_batch.num_tokens_after_padding > input_batch.num_tokens:
+            if self.pcp_manager is not None:
+                # PCP mappings contain every rank's padded rows. Taking the
+                # runner's ordinary buffer would discard that rank-major layout.
+                return self.pcp_manager.get_dummy_slot_mappings(input_batch.num_tokens_after_padding)
             # The parent already filled the entire persistent slot buffer.
             slot_mappings = self.block_tables.slot_mappings[:, : input_batch.num_tokens_after_padding]
         return slot_mappings
@@ -1365,9 +1541,7 @@ class NPUModelRunner(GPUModelRunner):
         return pad_size
 
     def sample(self, hidden_states, input_batch, grammar_output):
-        """Override GPUModelRunner.sample for lmhead TP: every rank must feed
-        compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
-        and trim back; prompt_logprobs stays unsupported (same as V1)."""
+        """Pad LM-head TP logits and let the upstream sampler handle ordinary batches."""
         if not lmhead_tp_enable():
             return super().sample(hidden_states, input_batch, grammar_output)
 

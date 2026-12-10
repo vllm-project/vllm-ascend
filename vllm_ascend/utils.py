@@ -538,11 +538,19 @@ def _prepend_env_path(env_name: str, path: str) -> None:
 
 def bootstrap_custom_op_env(*, include_vendor_lib: bool = False) -> None:
     vendor_path = os.path.join(_CUSTOM_OP_BASE_DIR, "_cann_ops_custom", "vendors", _CUSTOM_OP_VENDOR_DIR)
-    if not os.path.exists(vendor_path):
-        return
-    _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", vendor_path)
+    if os.path.exists(vendor_path):
+        _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", vendor_path)
+    # CANN 9.x truncates ASCEND_CUSTOM_OPP_PATH scanning at the first dotted path
+    # (e.g. .../python3.12.13/.../fla_npu_transformer). Keep dot-free vendor paths
+    # ahead of dotted ones so external flashinfer OPP packages remain discoverable.
+    current_opp = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "")
+    if current_opp:
+        entries = list(dict.fromkeys(entry for entry in current_opp.split(":") if entry))
+        dot_free = [entry for entry in entries if "." not in entry]
+        dotted = [entry for entry in entries if "." in entry]
+        os.environ["ASCEND_CUSTOM_OPP_PATH"] = ":".join(dot_free + dotted)
 
-    if include_vendor_lib:
+    if include_vendor_lib and os.path.exists(vendor_path):
         vendor_lib_path = os.path.join(vendor_path, "op_api", "lib")
         if os.path.exists(vendor_lib_path):
             _prepend_env_path("LD_LIBRARY_PATH", vendor_lib_path)

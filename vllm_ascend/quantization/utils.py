@@ -15,9 +15,10 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from collections.abc import Mapping
 from enum import IntEnum
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch_npu  # noqa: F401
@@ -38,6 +39,12 @@ if TYPE_CHECKING:
 # filterations when operators allow to pass data with these three dtypes directly.
 QUANT_DTYPES = (torch_npu.float4_e2m1fn_x2, torch_npu.hifloat8)
 SCALE_DTYPES = (torch_npu.float8_e8m0fnu,)
+
+
+def is_w2a8_quant(quant_config: Any) -> bool:
+    """Return True when the active ModelSlim config selects W2A8."""
+    quant_desc = getattr(quant_config, "quant_description", None)
+    return isinstance(quant_desc, Mapping) and quant_desc.get("model_quant_type") == "W2A8"
 
 
 def is_fused_moe_layer(layer: torch.nn.Module) -> bool:

@@ -153,6 +153,8 @@
 
 # quantization
 /vllm_ascend/quantization @kunpengW-code @menogrey @Tflowers-0129 @lcfenglinwan @earthmanylf
+# ModelSlim W2A8 replaces the former standalone checkpoint scheme.
+/vllm_ascend/quantization/methods/w2a8/ @kunpengW-code @menogrey @Tflowers-0129 @lcfenglinwan @earthmanylf
 
 /vllm_ascend/worker/v2/sample @realliujiaxu @zouzy5137 @zhenwenqi2024
 

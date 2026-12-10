@@ -20,13 +20,14 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
+from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, is_w2a8_ep_enabled, w2a8_mc2_enabled
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -69,13 +70,22 @@ def get_moe_comm_method(
 
 
 def setup_moe_comm_method(moe_config):
-    if moe_config.ep_size > 1:
+    allgather = AllGatherCommImpl(moe_config)
+    _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = allgather
+
+    vllm_config = get_current_vllm_config() if moe_config.ep_size > 1 else None
+    if vllm_config is not None and is_w2a8_ep_enabled(vllm_config):
+        if w2a8_mc2_enabled(vllm_config):
+            _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = MC2CommImpl(moe_config)
+        elif getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) > 1:
+            logger.info_once(
+                "W2A8 MoE uses AllGather with EP%d; MC2 communicator initialization is disabled.",
+                moe_config.ep_size,
+            )
+    elif moe_config.ep_size > 1:
         _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)
-        _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = MC2CommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.FUSED_MC2, moe_config)] = FusedMC2CommImpl(moe_config)
-    else:
-        _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
 
 
 @dataclass
@@ -155,6 +165,11 @@ class MoECommMethod(ABC):
             fused_experts_input=fused_experts_input,
         )
         token_dispatch_output = self.token_dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
+        # Whole-FFN schemes fuse W2 dequant + SwiGLU + quant into one AIV-heavy
+        # kernel with no GMM2 boundary. Reusing before_dispatch_evt lets shared
+        # expert SwigluGroupQuant start right after gate_up_proj instead of
+        # colliding with the whole-FFN kernel on AIV cores.
+        shared_activation_before_mlp = getattr(quant_method, "shared_activation_overlap_before_mlp", False)
 
         mlp_compute_input = build_mlp_compute_input(
             fused_experts_input=fused_experts_input,
@@ -179,9 +194,11 @@ class MoECommMethod(ABC):
             before_dispatch_evt=before_dispatch_evt,
             before_gmm2_evt=before_gmm2_evt,
             before_combine_evt=before_combine_evt,
-            # Shared activation/quantization must follow all routed GMM1
-            # Vector work, including fused kernels, on every staged backend.
-            shared_activation_overlap_start_evt=before_gmm2_evt,
+            # Staged schemes retain the GMM2 boundary after routed GMM1 Vector
+            # work; whole-FFN schemes overlap shared activation with dispatch.
+            shared_activation_overlap_start_evt=(
+                before_dispatch_evt if shared_activation_before_mlp else before_gmm2_evt
+            ),
             group_list_type=token_dispatch_output.group_list_type,
             expert_tokens=token_dispatch_output.group_list,
         )

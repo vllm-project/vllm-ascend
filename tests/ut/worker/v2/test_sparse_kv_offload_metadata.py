@@ -16,6 +16,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     update_sparse_kv_offload_metadata,
 )
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+from vllm_ascend.worker.v2.model_states import default as model_state_module
 from vllm_ascend.worker.v2.model_states.default import AscendModelState, DefaultModelState
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import sparse_kv_offload
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.sparse_kv_offload import SparseKVOffloadMetadata
@@ -328,3 +329,123 @@ def test_d2h_retire_drains_before_resetting_preempted_rows():
     runner.input_batch.is_dummy = True
     assert d2h_retire(runner, {"req-a"}) == 2
     assert release_count() == 1
+
+
+def _lifecycle_buffer(values, dtype):
+    cpu = torch.tensor(values, dtype=dtype)
+    gpu = cpu.clone()
+    return SimpleNamespace(cpu=cpu, np=cpu.numpy(), gpu=gpu, copy_to_gpu=lambda count: gpu[:count].copy_(cpu[:count]))
+
+
+@pytest.mark.parametrize("outer_dummy,batch_dummy", [(True, False), (False, True), (True, True), (False, False)])
+def test_valid_kv_warmup_keeps_offload_request_lifecycle_dummy(monkeypatch, outer_dummy, batch_dummy):
+    """Real attention slots must not turn an outer warmup into a live request."""
+    state = AscendModelState.__new__(AscendModelState)
+    state.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=4),
+        cache_config=SimpleNamespace(block_size=32),
+    )
+    state.kvpp_is_dummy_run = outer_dummy
+    state.kvpp_runtime = None
+    state.device_metadata = None
+    state.decoder_replay = None
+    state.max_model_len = 64
+    state._check_finegrained_tp_idle_graph_step = MagicMock()
+    state._prepare_decoder_replay = MagicMock()
+    state.runner_plan_launch_d2h = MagicMock()
+    state._offload_request_identity = object()
+    state._offload_req_ids = _lifecycle_buffer([0, 0], torch.int64)
+    state._offload_token_to_req = _lifecycle_buffer([0, 0, 0, 0], torch.int32)
+    state._offload_pool_slots = _lifecycle_buffer([1, 0], torch.int32)
+    state._offload_pool_active = _lifecycle_buffer([True, False], torch.bool)
+    state._offload_pool_generations = _lifecycle_buffer([1, 0], torch.int32)
+    state._offload_stable_prefixes = _lifecycle_buffer([99, 0], torch.int32)
+    state._offload_request_states = SimpleNamespace(prepare=MagicMock(return_value=(False, [], None)))
+    state._offload_live_req_ids = {}
+    batch = SimpleNamespace(
+        req_ids=["startup-or-live"],
+        is_dummy=batch_dummy,
+        num_reqs=1,
+        num_reqs_after_padding=1,
+        num_tokens=4,
+        num_tokens_after_padding=4,
+        query_start_loc_np=np.array([0, 4], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+        num_computed_tokens_np=np.array([32], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        prefill_runs_as_decode_np=None,
+        max_query_len=4,
+        seq_lens=torch.tensor([36], dtype=torch.int32),
+        seq_lens_np=np.array([36], dtype=np.int32),
+        positions=torch.arange(32, 36),
+        dcp_local_seq_lens=None,
+        attn_state=object(),
+    )
+    context = SimpleNamespace(global_batch=batch)
+    state.pcp_manager = SimpleNamespace(
+        is_target_attn_groups=lambda groups: True,
+        build_attention_context=lambda *args: context,
+    )
+    offload_manager = SimpleNamespace(
+        d2h_owner_generations_cpu=np.zeros(4, dtype=np.int32),
+        d2h_stable_prefixes_cpu=np.array([32, 64, 96, 0], dtype=np.int32),
+        d2h_host_kv_cache_group_id=0,
+        initialize_d2h_slots=MagicMock(),
+    )
+    connector = SimpleNamespace(prepare_copy_sfa_decode=MagicMock(return_value=(False, [], None)))
+    update = MagicMock()
+    build = MagicMock(return_value={"layer": object()})
+    prebound = MagicMock(return_value={"startup-or-live": 1})
+    monkeypatch.setattr(model_state_module, "update_sparse_kv_offload_metadata", update)
+    monkeypatch.setattr(model_state_module, "build_attn_metadata", build)
+    monkeypatch.setattr(model_state_module, "get_prebound_copy_sfa_slots", prebound)
+    monkeypatch.setattr(model_state_module, "get_sparse_kv_offload_manager", lambda: offload_manager)
+    monkeypatch.setattr(model_state_module, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(model_state_module, "get_kv_transfer_group", lambda: connector)
+    monkeypatch.setattr(
+        model_state_module,
+        "get_ascend_config",
+        lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(topk_buffer_size=64)),
+    )
+    tables = (torch.tensor([[1, 2]], dtype=torch.int32),)
+    slots = torch.arange(32, 36, dtype=torch.int32).reshape(1, 4)
+
+    result = state.prepare_attn(batch, CUDAGraphMode.NONE, tables, slots, [], object())
+
+    lifecycle_dummy = outer_dummy or batch_dummy
+    assert result is build.return_value
+    assert update.call_args.kwargs["is_dummy"] is lifecycle_dummy
+    assert state._offload_request_states.prepare.call_args.kwargs["dummy"] is lifecycle_dummy
+    assert build.call_args.kwargs["offload_dummy"] is lifecycle_dummy
+    assert build.call_args.kwargs["pcp_context"] is context
+    assert build.call_args.kwargs["slot_mappings"] is slots
+    assert batch.is_dummy is batch_dummy
+    torch.testing.assert_close(slots, torch.arange(32, 36, dtype=torch.int32).reshape(1, 4))
+    if lifecycle_dummy:
+        assert state._offload_request_states.prepare.call_args.kwargs["computed_tokens"] is None
+        assert state._offload_stable_prefixes.gpu[0] == 0
+        prebound.assert_not_called()
+        connector.prepare_copy_sfa_decode.assert_not_called()
+        offload_manager.initialize_d2h_slots.assert_not_called()
+        state.runner_plan_launch_d2h.assert_not_called()
+    else:
+        assert state._offload_request_states.prepare.call_args.kwargs["computed_tokens"] is batch.num_computed_tokens_np
+        assert state._offload_stable_prefixes.gpu[0] == 64
+        prebound.assert_called_once()
+        connector.prepare_copy_sfa_decode.assert_called_once()
+        offload_manager.initialize_d2h_slots.assert_called_once()
+        state.runner_plan_launch_d2h.assert_called_once()
+
+
+@pytest.mark.parametrize("outer_dummy,batch_dummy", [(True, False), (False, True)])
+def test_decoder_replay_skips_valid_kv_outer_warmup(outer_dummy, batch_dummy):
+    state = AscendModelState.__new__(AscendModelState)
+    state.kvpp_is_dummy_run = outer_dummy
+    state.decoder_replay = SimpleNamespace(rows=object(), context_factory=object())
+    state._decoder_replay_builders = [object()]
+    state.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1))
+
+    state._prepare_decoder_replay(SimpleNamespace(is_dummy=batch_dummy), CUDAGraphMode.NONE, [], None)
+
+    assert state.decoder_replay.rows is None
+    assert state.decoder_replay.context_factory is None
