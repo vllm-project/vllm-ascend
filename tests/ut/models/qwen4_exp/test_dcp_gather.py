@@ -21,17 +21,16 @@ from vllm_ascend.models.qwen4_exp import qsa, qsa_dcp
 from vllm_ascend.worker.worker import NPUWorker
 
 
-@pytest.mark.parametrize("second_prefill", [False, True])
 @pytest.mark.parametrize(
-    ("index_ends", "main_ends", "local_reqs", "expected"),
+    ("index_ends", "main_ends", "local_reqs", "second_prefill", "expected"),
     [
-        ((1, 2), (1, 2), 2, "start topk wait attn start topk wait attn"),
-        ((1, 2), (2,), 2, "topk start topk wait attn attn"),
-        ((2,), (1, 2), 2, "start topk topk wait attn attn"),
-        ((1, 2), (1, 2), 1, "start topk wait attn start wait"),
+        ((1, 2), (1, 2), 2, False, "start topk wait attn start topk wait attn"),
+        ((1, 2), (2,), 2, True, "topk start topk wait attn attn"),
+        ((2,), (1, 2), 2, True, "start topk topk wait attn attn"),
+        ((1, 2), (1, 2), 1, False, "start topk wait attn start wait"),
     ],
 )
-def test_topk_overlaps_main_gathers(monkeypatch, second_prefill, index_ends, main_ends, local_reqs, expected):
+def test_topk_overlaps_main_gathers(monkeypatch, index_ends, main_ends, local_reqs, second_prefill, expected):
     page = qsa.GBSA_PAGE_SIZE
     workspace = WorkspaceManager(torch.device("cpu"))
     monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: workspace)
@@ -48,7 +47,8 @@ def test_topk_overlaps_main_gathers(monkeypatch, second_prefill, index_ends, mai
         output.copy_(send.repeat(2, 1, 1, 1))
         return output, None
 
-    def select(query, keys, view, topk, ratio, out):
+    def select(query, keys, view, topk, ratio, out, *, out_prefilled):
+        assert out_prefilled
         events.append("topk")
         out.copy_(keys[view.block_table.item(), 0, 0, 0])
 
@@ -83,7 +83,7 @@ def test_topk_overlaps_main_gathers(monkeypatch, second_prefill, index_ends, mai
         compressed_key_cache=SimpleNamespace(kv_cache=cache), token_topk=4, compress_ratio=4, skip_topk=False
     )
     query = torch.zeros(local_reqs, 1, 1)
-    out = torch.empty(local_reqs, 4, dtype=torch.int32)
+    out = torch.full((2, 4), 99, dtype=torch.int32)
     topk = qsa.AscendQSAIndexer._prepare_dcp_topk(indexer, query, batches(index_ends), out)
     layer = SimpleNamespace(indexer=indexer, topk_indices_buffer=out)
     metadata = SimpleNamespace(qsa_dcp_batches=batches(main_ends), num_actual_tokens=local_reqs, max_query_len=1)
@@ -92,7 +92,8 @@ def test_topk_overlaps_main_gathers(monkeypatch, second_prefill, index_ends, mai
         None, layer, query, (cache + 10, cache + 20), metadata, query.clone(), *args, dcp_topk=topk
     )
     assert events == expected.split()
-    assert out[:, 0].tolist() == [0, page][:local_reqs]
+    assert out[:local_reqs, 0].tolist() == [0, page][:local_reqs]
+    assert (out[local_reqs:] == -1).all()
 
 
 def _check_gather(rank, interleave, ratio, factor, *, decode=False, hnd=False, heads=1):
