@@ -20,6 +20,7 @@ def test_ple_offsets_buffer_registration():
     cfg = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
         compilation_config=SimpleNamespace(static_forward_context={}),
+        attention_config=SimpleNamespace(hisparse_config=None),
     )
 
     def fake_init(enabled):
