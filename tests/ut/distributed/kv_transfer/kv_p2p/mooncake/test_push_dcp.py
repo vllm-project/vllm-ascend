@@ -117,7 +117,8 @@ def test_chunked_write_matches_token_oracle(
         if end < 29:
             worker._send_done.assert_not_called()
         previous = end
-    assert worker._send_done.call_count == tp
+    # DONE workers record calls concurrently. Mock.call_count can lose increments.
+    assert len(worker._send_done.call_args_list) == tp
     assert all(call.args[1] is None for call in worker._send_done.call_args_list)
     assert len(copies) == len(set(copies)), "A later chunk must not resend a completed block"
 
@@ -183,7 +184,7 @@ def test_empty_final_stripe_completes_without_write(worker, monkeypatch):
     worker.wait_for_save()
     test_push_sending.wait_for_completions(worker)
     assert worker.engine.batch_transfer_sync_write.call_count == 1
-    assert worker._send_done.call_count == 4
+    assert len(worker._send_done.call_args_list) == 4
     assert all(call.args[1] is None for call in worker._send_done.call_args_list)
 
 
@@ -209,7 +210,7 @@ def test_invalid_interleave_fails_request(worker, monkeypatch, interleave):
     worker.wait_for_save()
     test_push_sending.wait_for_completions(worker)
     worker.engine.batch_transfer_sync_write.assert_not_called()
-    assert worker._send_done.call_count == 2
+    assert len(worker._send_done.call_args_list) == 2
     assert all("interleave" in call.args[1] for call in worker._send_done.call_args_list)
 
 
@@ -232,7 +233,7 @@ def test_mamba_dcp_rejects_noninteger_tp_ratio_before_write(worker, monkeypatch,
     worker.wait_for_save()
     test_push_sending.wait_for_completions(worker)
     worker.engine.batch_transfer_sync_write.assert_not_called()
-    assert worker._send_done.call_count == d_tp
+    assert len(worker._send_done.call_args_list) == d_tp
     assert all("integer ratio" in call.args[1] for call in worker._send_done.call_args_list)
 
 
@@ -362,7 +363,7 @@ def test_dcp_draft_waits_for_its_own_hook(worker, monkeypatch, p_dcp):
     worker.save_kv_layer(draft)
     worker.wait_for_save()
     test_push_sending.wait_for_completions(worker)
-    assert worker._send_done.call_count == 2
+    assert len(worker._send_done.call_args_list) == 2
     assert all(call.args[1] is None for call in worker._send_done.call_args_list)
 
 
