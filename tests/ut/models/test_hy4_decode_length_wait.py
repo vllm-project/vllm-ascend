@@ -3,6 +3,7 @@
 """CPU dependency tests; no model, torch, NPU, or server imports."""
 
 import ast
+import importlib.util
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -31,17 +32,17 @@ class Base:
         return batch
 
 
-def load_class(path, name, methods, env):
+def load_class(path, name, methods, env, parent=Base, decorators=()):
     tree = ast.parse(path.read_text(encoding="utf-8"))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == name)
     cls.bases = [ast.Name(id="Base", ctx=ast.Load())]
     cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods]
     for node in cls.body:
-        node.decorator_list = []
+        node.decorator_list = [d for d in node.decorator_list if isinstance(d, ast.Name) and d.id in decorators]
     module = ast.Module(
         body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), cls], type_ignores=[]
     )
-    env.update(Base=Base)
+    env.update(Base=parent)
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), env)
     return env[name]
 
@@ -240,3 +241,67 @@ def test_missing_request_state_uses_metadata_fallback():
     batch = NS()
     assert state.prepare_attn(batch, "NONE") == "metadata"
     assert calls == [(batch, "NONE")]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("updates", ["none", "tasks", "providers", "unknown"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_hy4_graph_hooks_preserve_replay_and_scope(enabled, updates, fail):
+    spec = importlib.util.spec_from_file_location("graph_mask_scope", ROOT / "vllm_ascend/target_prep_masks.py")
+    masks = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(masks)
+    calls = []
+
+    class Upstream:
+        def run_fullgraph(self, desc):
+            calls.append(("replay", masks._enabled()))
+            if fail:
+                raise RuntimeError("replay failed")
+            return self.graphs[desc]
+
+    class Common(Upstream):
+        def run_fullgraph(self, desc):
+            return self._updatable_graph_replay(desc, None)
+
+        def _updatable_graph_replay(self, desc, metadata):
+            assert isinstance(self.graphs[desc], Graph)
+            calls.append(("update", masks._enabled()))
+            return super().run_fullgraph(desc)
+
+    env = dict(ENV, ModelCudaGraphManager=Upstream, mask_write_host_scope=masks.mask_write_host_scope)
+    cls = load_class(
+        ROOT / STATE,
+        "FlashAclGraphManager",
+        {"run_fullgraph", "_updatable_graph_replay"},
+        env,
+        parent=Common,
+        decorators=("mask_write_host_scope",),
+    )
+    manager = cls()
+    graph = Graph(
+        tasks=[object()] if updates == "tasks" else (), providers={"lengths": 1} if updates == "providers" else {}
+    )
+
+    class Desc:
+        num_reqs = 8
+        num_tokens = 48
+
+    desc = Desc()
+    manager.graphs = {desc: object() if updates == "unknown" else graph}
+    manager.model_runner = NS(model_state=NS(_decode_optimizations=enabled))
+    assert not masks._enabled()
+    if updates == "unknown":
+        with pytest.raises(AssertionError):
+            manager.run_fullgraph(desc)
+        assert calls == []
+    elif fail:
+        with pytest.raises(RuntimeError, match="replay failed"):
+            manager.run_fullgraph(desc)
+    else:
+        assert manager.run_fullgraph(desc) is graph
+    if updates != "unknown":
+        expected = [("replay", enabled)]
+        if updates != "none":
+            expected.insert(0, ("update", enabled))
+        assert calls == expected
+    assert not masks._enabled()

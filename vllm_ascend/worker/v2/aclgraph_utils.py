@@ -49,9 +49,6 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.target_prep_masks import (
-    mask_write_host_scope,
-)
 from vllm_ascend.utils import use_updatable_graph, vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -138,7 +135,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 if metadata is not None:
                     metadata.finish()
 
-    @mask_write_host_scope
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         num_tokens = desc.num_tokens
@@ -217,9 +213,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     def _updatable_graph_replay(self, desc, attn_metadata):
         graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
-        if not graph.tasks and not graph.provider_sizes:
-            # Reuse normal replay hooks when no host updates are registered.
-            return super().run_fullgraph(desc)
         resolved_tasks = graph.resolve_tasks(ContextSource(attn_metadata))
         self.update_stream.wait_stream(torch.npu.current_stream())
         ret = super().run_fullgraph(desc)
