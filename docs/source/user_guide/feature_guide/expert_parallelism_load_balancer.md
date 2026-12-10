@@ -253,6 +253,85 @@ asynchronous movement. It rejects:
 Validate the target model, topology, graph mode, and traffic independently
 before production use.
 
+### Configuring Fused MC2 with EPLB
+
+Fused MC2 combines MoE token dispatch, expert computation and result combination in one operator call. When serving with EPLB, set the integer `enable_fused_mc2` at the top level of `--additional-config`. Dynamic EPLB (online rearrangement) and static EPLB (loading a placement snapshot) use the same setting. The legacy `VLLM_ASCEND_ENABLE_FUSED_MC2` environment variable is no longer supported.
+
+| Value | Behavior |
+| --- | --- |
+| `0` (default) | Use regular MoE communication. Omit this field to enable EPLB alone. The usual EPLB requirements still apply. |
+| `1` | Use `dispatch_ffn_combine` to fuse dispatch, expert computation and combination. |
+| `2` | Use MegaMoE for routed experts. Compute shared experts separately if present. |
+| `3` | Request that MegaMoE compute both routed and shared experts. |
+
+#### Incompatible settings
+
+The table lists combinations that fail or do not select the requested operator. Check the weight format of the **routed experts**, the experts selected for each token. For ModelSlim checkpoints, check `mlp.experts` in `quant_model_description.json`. EP denotes the expert parallel group size. The additional restrictions below also apply.
+
+| Routed expert weights or configuration | Unavailable values | Reason |
+| --- | --- | --- |
+| Block-wise FP8, W4A16 or W4A16 MXFP | `0`, `1`, `2`, `3` | These quantization methods do not declare EPLB support. Starting with `--enable-eplb` fails with `EPLB is not supported ...`, regardless of the fused MC2 setting. |
+| Any format on Atlas A2 | `1` | The default A2 build omits `dispatch_ffn_combine`, `dispatch_ffn_combine_w4_a8` and `dispatch_ffn_combine_bf16`. If the fused path is selected, execution fails because the operator is missing. |
+| Any format on 310P | `3` | Startup raises `NotImplementedError` because the platform lacks shared-expert fusion. Atlas A2 declares this capability and passes this check. Actual fusion on A2 depends on the installed operator. |
+| FP16 on Atlas A2 | `2` | The unquantized MegaMoE operator requires BF16 input. |
+| W4A4 MXFP with online expert rearrangement | `2`, `3` | MegaMoE releases the batched weights during post-processing. Dynamic EPLB then calls `transpose(1, 2)` on an empty tensor when registering weights for migration, causing a dimension error. To use MegaMoE, import a matching static placement snapshot. |
+| Integer W8A8 or per-channel W4A8 on Atlas A3, with one physical expert per EP rank | `1` | For a list containing only one expert weight, the operator's tiling code interprets the tensor's first dimension as the expert count. For example, `Qwen3-30B-A3B-W8A8` with EP 16 and 16 redundant experts has nine physical experts per rank and avoids this case. |
+| Unquantized BF16/FP16 or integer W8A8/W4A8 on 950PR/950DT | `1`, `2`, `3` | MegaMoE on 950 supports W8A8 MXFP, W4A8 MXFP and W4A4 MXFP routed weights. Mode `1` does not select a fused operator on 950. It uses regular MC2, AllGather or AllToAll. |
+| Latent MoE with `routed_expert_hidden_size`, such as Kimi K3 | `3` | The shared expert cannot be fused with this layout. Startup raises `NotImplementedError`. |
+| W8A8 Dynamic or W4A8 routed experts with W8A8 shared experts on Atlas A3, when the installed CANN operator does not accept shared weights | `3` | The framework skips the separate shared-expert computation after enabling fusion. If the operator drops the shared weights, the output is missing their contribution. Look for `CANN MegaMoe op does not accept shared-expert knobs`. Use `2` until you confirm that your operator computes the shared experts (CANN 9.3.0 or later is recommended). |
+
+#### Restrictions independent of quantization
+
+Use the symptom below to identify which restriction applies.
+
+<details markdown="1">
+<summary><b>Modes <code>1</code>, <code>2</code> or <code>3</code> use regular MoE communication without an error</b></summary>
+
+A startup check may reset the mode to `0`, or the communication selector may choose a regular operator for a particular step. Check the startup warnings and informational messages.
+
+- **Per-layer SwiGLU limits.** If any entry in the target or draft model's `expert_swiglu_limit_list` is nonzero, modes `1`, `2` and `3` fall back to `0` at startup. For example, the last seven layers of Ling-3.0-flash use a limit of `4`.
+- **Model dimensions.** MegaMoE requires a hidden size of 1024–8192 divisible by 512, an expert intermediate size of 256–4096 divisible by 128, a routed expert count divisible by EP, and a top-k of 1–16. Modes `2` and `3` fall back to `0` if these checks fail.
+- **Missing MegaMoE package.** Without `cann_ops_transformer`, modes `2` and `3` fall back to the mode `1` selection logic. On A3 the mode `1` operator is available for EP sizes from 2 to 32. The default A2 build lacks that operator, and 950 uses regular communication.
+- **EP group size.** Mode `1` selects fusion only for EP sizes from 2 to 32. Larger groups use regular communication. MegaMoE (modes `2` and `3`) requires at most 64 ranks. The matching CANN operator checks for group sizes of 2, 4, 8, 16, 32, 48 or 64.
+- **Shared-expert eligibility in mode `3`.** The shared expert is computed separately if it has an output gate or bias, its activation or activation parameters differ from the routed experts, or its quantization format is unsupported on the platform. This also applies when tensor parallelism shards the shared weights across ranks. To replicate them for fusion when TP is greater than one, set `"enable_shared_expert_dp":true` in the same JSON object.
+
+</details>
+
+<details markdown="1">
+<summary><b>Startup fails, an operator raises an error, or the output is incorrect</b></summary>
+
+Check the following configurations before selecting a fused mode. Most of these cases require mode `0`.
+
+- **SwiGLU-OAI.** For MiniMax M3, mode `1` raises `AssertionError`. Use `0` or `2`. Other W8A8 Dynamic models that use `swigluoai_uninterleave` can pass this startup check, but the mode `1` fused inputs omit the scale bias and fail at runtime. Use `0` or `2` for these models as well.
+- **Hierarchical communication.** Setting `mc2_comm_alg="hierarchy"` with a nonzero fused mode raises `ValueError` at startup. Use `0`.
+- **SiTU activation.** With mode `2`, models such as Kimi K3.1 Pro require a MegaMoE wrapper that accepts both `activation` and `activation_params`. If initialization raises `RuntimeError` because these parameters are unavailable, use `0` to continue using EPLB.
+- **Linear bias in unquantized routed experts.** The fused path passes empty placeholders for the bias (or `None` for MegaMoE). The missing bias produces incorrect results. Use `0`.
+- **LoRA on routed expert layers.** Initialization rejects MoE LoRA with `--enable-eplb` regardless of the fused mode. To use routed-expert LoRA, disable EPLB and set `enable_fused_mc2` to `0`.
+- **Fault-tolerant scale-down (`scale_down`).** Scale-down is unsupported on 950PR/950DT. On platforms that support scale-down, enable EPLB, configure at least one redundant expert, and ensure every reachable batch selects the required communication method. Modes `2` and `3` can use MegaMoE if warmup has initialized its buffers. For regular MC2, including fallback from mode `1` or from `2`/`3` without the operator package, set `0` or the scale-down request is rejected.
+
+</details>
+
+#### Configuration examples
+
+Add `enable_fused_mc2` at the top level of the existing EPLB command's `--additional-config` JSON. This example serves BF16 Qwen3-30B-A3B on Atlas A3.
+
+```bash
+vllm serve Qwen/Qwen3-30B-A3B \
+  --tensor-parallel-size 16 \
+  --enable-expert-parallel \
+  --enable-eplb \
+  --eplb-config.num_redundant_experts 16 \
+  --additional-config '{"enable_fused_mc2":1}'
+```
+
+For static deployment, put `enable_fused_mc2` and `eplb_config` in the same JSON object.
+
+```bash
+--additional-config '{"eplb_config":{"mode":"static","expert_placement_path":"/data/eplb/placement.json"},"enable_fused_mc2":2}'
+```
+
+<!-- ascend_config.py, ascend_forward_context.py, ops/fused_moe/moe_comm_method.py, shared_experts.py, fused_moe.py, lora/fused_moe.py, quantization/methods/w4a4/w4a4_mxfp4.py, worker/sentinel/npu_worker_sentinel.py, csrc/build_aclnn.sh, csrc/mc2/dispatch_ffn_combine/op_host/dispatch_ffn_combine_tiling.cpp -->
+
 ## Performance Ceiling Analysis (enable_force_eplb)
 
 `enable_force_eplb` is an analysis-only switch that forces a deterministic
