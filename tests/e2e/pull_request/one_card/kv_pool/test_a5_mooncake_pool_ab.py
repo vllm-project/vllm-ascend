@@ -28,6 +28,7 @@ from tests.e2e.common.kv_pool.config import MooncakeKVPoolConfig
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMooncakeManager
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import run_pool_ab, run_pool_hit_sequence
+from vllm_ascend.utils import vllm_version_is
 
 MODEL = os.environ.get(
     "GLM_5_3_FLASH_MODEL_PATH",
@@ -36,7 +37,10 @@ MODEL = os.environ.get(
 
 TENSOR_PARALLEL_SIZE = 8
 POOL_PROMPT_TOKENS = 2048
-POOL_BLOCK_SIZE = 128
+# The AscendStore worker asserts that every cacheable group's block size is a
+# multiple of vLLM's hash_block_size; 128 fails that check on this hybrid
+# checkpoint, 512 matches the engine block size the Qwen3.6 pool cases use.
+POOL_BLOCK_SIZE = 512
 POOL_MAX_MODEL_LEN = POOL_PROMPT_TOKENS + 128
 MIN_POOL_HIT_TOKENS = POOL_BLOCK_SIZE
 CASE_NAME = "glm53_flash_tp8_mooncake"
@@ -114,6 +118,10 @@ def _leg(use_pool: bool, case_name: str):
             enable_prefix_caching=not use_pool,
             disable_log_stats=False,
         )
+        if vllm_version_is("0.34.0"):
+            # Align the mamba state blocks with the attention blocks so the
+            # pool's per-group block size stays hash-aligned.
+            kwargs["mamba_cache_mode"] = "align"
         if use_pool:
             pool = stack.enter_context(SingleNodeMooncakeManager(_build_pool_config(), case_name))
             stack.enter_context(patch.dict(os.environ, pool.server_envs))
