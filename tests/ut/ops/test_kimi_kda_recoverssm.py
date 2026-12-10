@@ -143,3 +143,105 @@ def test_commit_launches_for_request_records(monkeypatch):
     plan.assert_called_once()
     compact.assert_called_once()
     assert len(commit.calls) == 1
+
+
+def test_verify_caches_and_raw_gate_skip_on_non_a5(monkeypatch):
+    layer = make_layer()
+    records = layer.recoverssm_records
+    decay_cache, normalized_key_cache = recoverssm.allocate_kda_verify_caches(records.key_gate)
+    assert decay_cache is not None and normalized_key_cache is not None
+    assert decay_cache.dtype == normalized_key_cache.dtype == torch.bfloat16
+    assert decay_cache.shape == normalized_key_cache.shape == records.correction.shape
+
+    q = torch.randn(1, 5, 2, 4, dtype=torch.bfloat16)
+    beta = torch.randn(1, 5, 2, dtype=q.dtype)
+    offsets = torch.tensor([0, 3, 5], dtype=torch.int32)
+    indices = torch.tensor([7, 3], dtype=torch.int32)
+    kernel = RecordingKernel()
+    monkeypatch.setattr(recoverssm, "_kda_recoverssm_verify_kernel", kernel)
+    recoverssm.kda_recoverssm_verify(
+        q,
+        q,
+        q,
+        q,
+        beta,
+        layer.A_log,
+        layer.dt_bias,
+        -5.0,
+        layer.kv_cache[1],
+        records.correction,
+        records.key_gate,
+        offsets,
+        indices,
+        4,
+        decay_cache=decay_cache,
+        normalized_key_cache=normalized_key_cache,
+        store_raw_gate=False,
+    )
+    assert len(kernel.calls) == 1
+    assert kernel.calls[0][2]["STORE_RAW_GATE"] is False
+
+
+def test_commit_uses_persistent_grid_on_non_a5(monkeypatch):
+    monkeypatch.setattr(recoverssm, "get_vectorcore_num", lambda: 40)
+    layers = [make_layer(pages=16, rows=64, heads=8, dim=4, capacity=4) for _ in range(2)]
+    context = recoverssm.KDARecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=64)
+    plan, compact = Mock(), Mock()
+    commit = RecordingKernel()
+    monkeypatch.setattr(recoverssm, "prepare_commit_plan", plan)
+    monkeypatch.setattr(recoverssm, "compact_conv_state", compact)
+    monkeypatch.setattr(recoverssm, "_commit_kda_state_kernel", commit)
+    context.commit(
+        torch.ones(64, dtype=torch.int32),
+        torch.arange(64, dtype=torch.int32),
+        torch.arange(0, 65 * 4, 4, dtype=torch.int32),
+        block_table=torch.zeros((64, 2), dtype=torch.int32),
+        num_computed_tokens=torch.full((64,), 4, dtype=torch.int32),
+        mamba_block_size=4,
+    )
+    assert len(commit.calls) == 2
+    assert commit.calls[0][0] == (40,)
+    assert commit.calls[1][0] == (40,)
+    assert commit.calls[0][2]["num_stages"] == 1
+    assert commit.calls[1][2]["num_stages"] == 1
+
+
+def test_commit_preserves_a5_boundary_num_stages_and_handles_uninit_cores(monkeypatch):
+    monkeypatch.setattr(recoverssm, "is_950", lambda: True)
+    monkeypatch.setattr(recoverssm, "get_vectorcore_num", lambda: 40)
+    layers = [make_layer(pages=16, rows=8, heads=2, dim=4, capacity=4)]
+    context = recoverssm.KDARecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=8)
+    plan, compact = Mock(), Mock()
+    commit = RecordingKernel()
+    monkeypatch.setattr(recoverssm, "prepare_commit_plan", plan)
+    monkeypatch.setattr(recoverssm, "compact_conv_state", compact)
+    monkeypatch.setattr(recoverssm, "_commit_kda_state_kernel", commit)
+    context.commit(
+        torch.ones(8, dtype=torch.int32),
+        torch.arange(8, dtype=torch.int32),
+        torch.arange(0, 9 * 4, 4, dtype=torch.int32),
+        block_table=torch.zeros((8, 2), dtype=torch.int32),
+        num_computed_tokens=torch.full((8,), 4, dtype=torch.int32),
+        mamba_block_size=4,
+    )
+    assert len(commit.calls) == 2
+    assert commit.calls[0][0] == (40,)
+    assert commit.calls[1][0] == (40,)
+    assert commit.calls[0][2]["num_stages"] == 1
+    assert commit.calls[1][2]["num_stages"] == 2
+
+    # Uninitialized device properties on A5 must fall back safely instead of raising.
+    def _raise_uninit():
+        raise AssertionError("not initialized")
+
+    monkeypatch.setattr(recoverssm, "get_vectorcore_num", _raise_uninit)
+    commit.calls.clear()
+    context.commit(
+        torch.ones(4, dtype=torch.int32),
+        torch.arange(4, dtype=torch.int32),
+        torch.arange(0, 5 * 4, 4, dtype=torch.int32),
+    )
+    assert len(commit.calls) == 1
+    assert commit.calls[0][0] == (8,)
+    assert commit.calls[0][2]["num_stages"] == 2
+    assert "batch" not in commit.calls[0][2]

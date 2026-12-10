@@ -651,10 +651,20 @@ def _commit_kda_state_kernel(
             tl.store(final_ptrs, state, mask=mask_state)
 
 
+def _get_commit_vectorcore_num() -> int:
+    try:
+        return int(get_vectorcore_num())
+    except AssertionError:
+        try:
+            init_device_properties_triton()
+            return int(get_vectorcore_num())
+        except (AssertionError, KeyError, RuntimeError):
+            return 0
+    except (KeyError, RuntimeError):
+        return 0
+
+
 def allocate_kda_decay_cache(key_gate: torch.Tensor) -> torch.Tensor | None:
-    # TODO: This would be deleted once we support other devices apart from A5.
-    if not is_950():
-        return None
     return torch.empty((*key_gate.shape[:-1], key_gate.size(-1) // 2), device=key_gate.device, dtype=torch.bfloat16)
 
 
@@ -811,7 +821,7 @@ def kda_recoverssm_verify(
         BV=block_v,
         USE_LOWER_BOUND=lower_bound is not None,
         SPEC_QUERY_LEN=spec_query_len,
-        STORE_RAW_GATE=store_raw_gate or decay_cache is None or not is_a5,
+        STORE_RAW_GATE=store_raw_gate or decay_cache is None,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,
         num_warps=4,
@@ -1120,15 +1130,26 @@ class KDARecoverSSMCommitContext:
         matrix_element_size = correction_ref.element_size()
         is_a5 = is_950()
         align_mode = block_table is not None
+        num_cores = _get_commit_vectorcore_num()
+        use_persistent = num_cores > 0
         # Most aligned decode steps do not cross a cache-block boundary. Recover
         # them without boundary matrices; only crossing requests use the full path.
         # Both kernels select requests on-device, without synchronizing graph replay.
+        # On A2/A3 (192 KB UB), persistent looping across tasks holds multi-buffered
+        # accumulators in UB; sizing against RECOVERSSM_BOUNDARY_COMMIT_UB_MATRICES
+        # keeps BV=32 UB-safe while avoiding >65535 coreDim crashes at large batches.
         value_tile = RECOVERSSM_VALUE_TILE * 2 if is_a5 else RECOVERSSM_VALUE_TILE
-        bytes_per_row = RECOVERSSM_COMMIT_UB_MATRICES * block_k * matrix_element_size
+        ub_matrices = (
+            RECOVERSSM_COMMIT_UB_MATRICES
+            if is_a5 or not use_persistent
+            else RECOVERSSM_BOUNDARY_COMMIT_UB_MATRICES
+        )
+        bytes_per_row = ub_matrices * block_k * matrix_element_size
         max_rows = max(1, get_ub_size_bytes() // bytes_per_row - RECOVERSSM_COMMIT_UB_HEADROOM_ROWS)
         value_tile = min(value_tile, 1 << (max_rows.bit_length() - 1))
         block_v = min(triton.next_power_of_2(value_dim), value_tile)
-        grid = (triton.cdiv(value_dim, block_v) * num_layers * num_heads * batch,)
+        total_tasks = triton.cdiv(value_dim, block_v) * num_layers * num_heads * batch
+        grid = (total_tasks,)
         commit_prefix_args = (
             state_ref,
             self.state_base_addrs,
@@ -1181,8 +1202,8 @@ class KDARecoverSSMCommitContext:
         )
         ordinary_options = {}
         ordinary_meta = commit_meta
-        if is_a5:
-            grid = (get_vectorcore_num(),)
+        if use_persistent:
+            grid = (num_cores if is_a5 else min(num_cores, total_tasks),)
             ordinary_options = {"batch": batch}
             ordinary_meta = {**commit_meta, "num_stages": 1}
         _commit_kda_state_kernel[grid](
@@ -1199,10 +1220,17 @@ class KDARecoverSSMCommitContext:
             max_rows = max(1, get_ub_size_bytes() // bytes_per_row - RECOVERSSM_COMMIT_UB_HEADROOM_ROWS)
             boundary_tile = min(RECOVERSSM_VALUE_TILE, 1 << (max_rows.bit_length() - 1))
             boundary_block_v = min(triton.next_power_of_2(value_dim), boundary_tile)
-            boundary_meta = {**commit_meta, "BV": boundary_block_v}
-            boundary_grid = (
-                grid if is_a5 else (triton.cdiv(value_dim, boundary_block_v) * num_layers * num_heads * batch,)
-            )
+            boundary_meta = {
+                **(ordinary_meta if (use_persistent and not is_a5) else commit_meta),
+                "BV": boundary_block_v,
+            }
+            boundary_total_tasks = triton.cdiv(value_dim, boundary_block_v) * num_layers * num_heads * batch
+            if is_a5:
+                boundary_grid = grid
+            elif use_persistent:
+                boundary_grid = (min(num_cores, boundary_total_tasks),)
+            else:
+                boundary_grid = (boundary_total_tasks,)
             _commit_kda_state_kernel[boundary_grid](
                 *commit_prefix_args,
                 self.boundary_commit_lens,
