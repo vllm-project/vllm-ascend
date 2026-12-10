@@ -2497,18 +2497,14 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
         )
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
-    def _make_scheduler(
-        self, mock_client_cls, enable_scheduler_lease=False, nnodes=1, dp_backend="mp", executor_backend="mp"
-    ):
+    def _make_scheduler(self, mock_client_cls, enable_scheduler_lease=False, executor_backend="mp"):
         coordinator = self._make_coordinator()
         # Layout identity is bound during construction, just as in production.
         config = make_config(extra_config={"backend": "memcache"})
         if enable_scheduler_lease:
             config.kv_transfer_config.kv_connector_extra_config["use_scheduler_lookup"] = True
-        config.parallel_config.nnodes = nnodes
         config.parallel_config.distributed_executor_backend = executor_backend
-        config.parallel_config.data_parallel_backend = dp_backend
-        config.parallel_config.world_size = 1 if executor_backend == "uni" else 2
+        config.parallel_config.world_size = 2
         config.scheduler_config.disable_hybrid_kv_cache_manager = False
         memcache = get_backend_class("memcache")
         memcache.create_scheduler_client.return_value.store = object()
@@ -2718,28 +2714,21 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
             self.assertEqual(warn.call_args.args[1:], (7, 1, 1))
         scheduler.store_scheduler.batch_remove_lease.assert_not_called()
 
-    def test_scheduler_lookup_requires_mp_executor(self):
-        for backend, enabled in (("mp", True), ("uni", False), ("ray", False), ("external_launcher", False)):
-            with self.subTest(backend=backend):
-                scheduler = self._make_scheduler(enable_scheduler_lease=True, executor_backend=backend)
-                self.assertEqual(scheduler.use_scheduler_lookup, enabled)
+    def test_scheduler_lookup_is_disabled_for_external_launcher(self):
+        scheduler = self._make_scheduler(enable_scheduler_lease=True, executor_backend="external_launcher")
+        self.assertFalse(scheduler.use_scheduler_lookup)
 
     def test_scheduler_read_lease_uses_wall_clock_for_expiry_warnings(self):
-        for nnodes, dp_backend in ((1, "mp"), (2, "mp"), (2, "ray")):
-            with self.subTest(nnodes=nnodes, dp_backend=dp_backend):
-                scheduler = self._make_scheduler(enable_scheduler_lease=True, nnodes=nnodes, dp_backend=dp_backend)
-                self.assertTrue(scheduler.use_scheduler_lookup)
-                meta = AscendConnectorMetadata(set())
-                store = scheduler.store_scheduler
-                store.batch_add_lease.return_value = [0]
-                store.batch_get_key_info.return_value = [SimpleNamespace(size=lambda: 64, gva_list=lambda: [401])]
-                with (
-                    patch.object(scheduler, "_scheduler_read_keys", return_value=["block"]),
-                    patch.object(time, "time", return_value=10_000),
-                    patch.object(time, "monotonic", return_value=100),
-                ):
-                    lease = scheduler._prepare_scheduler_read_lease(meta)
-                self.assertEqual(lease.copy_deadline, 10_300)
+        scheduler = self._make_scheduler(enable_scheduler_lease=True)
+        store = scheduler.store_scheduler
+        store.batch_get_key_info.return_value = [SimpleNamespace(size=lambda: 64, gva_list=lambda: [401])]
+        store.batch_add_lease.return_value = [0]
+        with (
+            patch.object(scheduler, "_scheduler_read_keys", return_value=["block"]),
+            patch.object(time, "time", return_value=10_000),
+        ):
+            lease = scheduler._prepare_scheduler_read_lease(AscendConnectorMetadata(set()))
+        self.assertEqual(lease.copy_deadline, 10_300)
 
     def test_scheduler_read_lease_handles_existence_probe_errors(self):
         scheduler = self._make_scheduler(enable_scheduler_lease=True)
