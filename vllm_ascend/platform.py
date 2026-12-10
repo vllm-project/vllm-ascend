@@ -1710,6 +1710,24 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
             enforce_eager,
         )
 
+    # DeepSeek V4.1 submits device-side metadata producers from the model
+    # forward and captures both producers and consumers in one graph.
+    # Piecewise capture never runs that producer, so every piecewise prefill
+    # graph that consumes metadata fails with "No device metadata submission
+    # is in flight". Keep full decode graphs and run prefill/mixed batches
+    # without a graph.
+    if model_config is not None and _get_deepseek_v4_variant(model_config) == "V4.1":
+        if compilation_config.cudagraph_mode in (
+            CUDAGraphMode.PIECEWISE,
+            CUDAGraphMode.FULL,
+            CUDAGraphMode.FULL_AND_PIECEWISE,
+        ):
+            logger.warning_once(
+                "DeepSeek V4.1 cannot capture piecewise graphs; using FULL_DECODE_ONLY instead of %s.",
+                compilation_config.cudagraph_mode.name,
+            )
+            compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+
     if enforce_eager:
         logger.info("Compilation disabled, using eager mode by default")
         compilation_config.mode = CompilationMode.NONE

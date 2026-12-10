@@ -964,7 +964,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                 return AscendUnquantizedLinearMethod()
             layer_type = (
                 "ds_linear"
-                if model_type in ("deepseek_v4", "deepseek_v41") and quant_type == "W8A8_MXFP8"
+                if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text") and quant_type == "W8A8_MXFP8"
                 else "linear"
             )
             scheme = create_scheme_for_layer(quant_type, prefix, layer_type)
