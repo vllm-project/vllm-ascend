@@ -2818,35 +2818,57 @@ def test_pp_exact_counts_override_device_length_exemption(model_type):
     assert runner._can_skip_spec_cpu_length_sync() is False
 
 
-def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend):
-    from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-    from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend, dcp_size=1):
+    from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
+    from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
+    from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
     from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState
-    from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend
+    from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend, KimiKDAHostMetadataBuilder
     from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
 
-    runner, _, _ = _device_length_runner("kimi_linear")
+    runner, output, batch = _device_length_runner("kimi_linear")
+    runner.num_computed_tokens_stream = Mock()
     runner.model_config.architecture = "KimiK31ForConditionalGeneration"
     runner.parallel_config = SimpleNamespace(
-        pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
+        pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=dcp_size
     )
     runner.speculative_config.enable_adaptive_verification = False
     runner.model_state = AscendKimiModelState.__new__(AscendKimiModelState)
     runner.speculator = AscendDFlash2Speculator.__new__(AscendDFlash2Speculator)
     runner.speculator.attn_backends = {"draft": draft_backend}
-    runner.speculator.attn_groups = [[SimpleNamespace(backend=draft_backend, layer_names=["draft"])]]
+    runner.speculator.attn_groups = [
+        [SimpleNamespace(backend=draft_backend, layer_names=["draft"], metadata_builders=[])]
+    ]
+    sfa_builder = AscendSFADCPMetadataBuilder if dcp_size > 1 else AscendSFAMetadataBuilder
     runner.attn_groups = [
-        [SimpleNamespace(backend=KimiKDAHostMetadataBackend, layer_names=["kda"])],
-        [SimpleNamespace(backend=AscendSFABackend, layer_names=["sfa"])],
-        [SimpleNamespace(backend=AscendSFAIndexerBackend, layer_names=["indexer"])],
+        [
+            SimpleNamespace(
+                backend=KimiKDAHostMetadataBackend,
+                layer_names=["kda"],
+                metadata_builders=[object.__new__(KimiKDAHostMetadataBuilder)],
+            )
+        ],
+        [
+            SimpleNamespace(
+                backend=AscendSFABackend, layer_names=["sfa"], metadata_builders=[object.__new__(sfa_builder)]
+            )
+        ],
+        [
+            SimpleNamespace(
+                backend=AscendSFAIndexerBackend,
+                layer_names=["indexer"],
+                metadata_builders=[object.__new__(AscendSFAIndexerMetadataBuilder)],
+            )
+        ],
         *runner.speculator.attn_groups,
     ]
-    return runner
+    return runner, output, batch
 
 
 @pytest.mark.parametrize("draft_backend", [AscendMLABackend, AscendFlashAttentionBackend])
-def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend):
-    runner = _kimi_dflash_device_length_runner(draft_backend)
+@pytest.mark.parametrize("dcp_size", [1, 2])
+def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend, dcp_size):
+    runner, _, _ = _kimi_dflash_device_length_runner(draft_backend, dcp_size)
     assert runner._can_skip_spec_cpu_length_sync() is False
     runner.initialize_spec_cpu_length_sync()
     assert runner._can_skip_spec_cpu_length_sync() is True
@@ -2864,31 +2886,70 @@ def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend):
         "draft_backend",
         "pipeline_parallel_size",
         "prefill_context_parallel_size",
-        "decode_context_parallel_size",
+        "dcp_target_builder",
+        "non_dcp_target_builder",
         "kv_transfer",
         "sparse_offload",
         "adaptive",
     ],
 )
 def test_kimi_dflash2_device_length_policy_falls_back(unsupported):
-    runner = _kimi_dflash_device_length_runner()
+    runner, _, _ = _kimi_dflash_device_length_runner()
     if unsupported == "target_arch":
         runner.model_config.architecture = "OtherModel"
     elif unsupported == "drafter_type":
         runner.speculator = SimpleNamespace(attn_groups=runner.speculator.attn_groups)
     elif unsupported == "target_backend":
-        runner.attn_groups.append([SimpleNamespace(backend=AscendMLABackend, layer_names=["other_target"])])
+        runner.attn_groups.append(
+            [SimpleNamespace(backend=AscendMLABackend, layer_names=["other_target"], metadata_builders=[object()])]
+        )
     elif unsupported == "draft_backend":
         runner.speculator.attn_backends["draft"] = AscendAttentionBackend
         runner.speculator.attn_groups[0][0].backend = AscendAttentionBackend
     elif unsupported.endswith("parallel_size"):
         setattr(runner.parallel_config, unsupported, 2)
+    elif unsupported == "dcp_target_builder":
+        runner.parallel_config.decode_context_parallel_size = 2
+    elif unsupported == "non_dcp_target_builder":
+        from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
+
+        runner.attn_groups[1][0].metadata_builders = [object.__new__(AscendSFADCPMetadataBuilder)]
     elif unsupported == "kv_transfer":
         runner.vllm_config.kv_transfer_config = object()
     elif unsupported == "sparse_offload":
         runner.ascend_config.sparse_kv_offload_config.enabled = True
     elif unsupported == "adaptive":
         runner.speculative_config.enable_adaptive_verification = True
+    runner.initialize_spec_cpu_length_sync()
+    assert runner._can_skip_spec_cpu_length_sync() is False
+
+
+@pytest.mark.parametrize("mooncake_consumer", [False, True])
+def test_kimi_dflash2_device_lengths_skip_cpu_sync_for_supported_pd(mooncake_consumer):
+    runner, output, batch = _kimi_dflash_device_length_runner(dcp_size=2)
+    if mooncake_consumer:
+        runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2", is_kv_consumer=True)
+    runner.initialize_spec_cpu_length_sync()
+
+    runner._copy_num_computed_tokens_to_cpu()
+    runner._update_seq_lens_cpu(output, batch)
+
+    assert runner._can_skip_spec_cpu_length_sync() is True
+    runner.num_computed_tokens_event.record.assert_not_called()
+    runner.num_computed_tokens_event.synchronize.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "transfer",
+    [
+        SimpleNamespace(kv_connector="MooncakeConnectorV2", is_kv_consumer=False),
+        SimpleNamespace(kv_connector="MultiConnector", is_kv_consumer=True),
+        SimpleNamespace(kv_connector="OtherConnector", is_kv_consumer=True),
+    ],
+)
+def test_kimi_dflash2_device_lengths_keep_cpu_sync_for_other_pd(transfer):
+    runner, _, _ = _kimi_dflash_device_length_runner(dcp_size=2)
+    runner.vllm_config.kv_transfer_config = transfer
     runner.initialize_spec_cpu_length_sync()
     assert runner._can_skip_spec_cpu_length_sync() is False
 
