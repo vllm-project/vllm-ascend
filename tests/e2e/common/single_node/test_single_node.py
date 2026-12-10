@@ -521,7 +521,7 @@ def _extract_dtype(config: SingleNodeConfig) -> str:
 
 
 def _extract_features(server_cmd: list[str] | str) -> list[str]:
-    """Extract enabled feature names from server_cmd and environment variables."""
+    """Extract enabled feature names from the server command flags."""
     if isinstance(server_cmd, str):
         try:
             cmd_list = shlex.split(server_cmd)

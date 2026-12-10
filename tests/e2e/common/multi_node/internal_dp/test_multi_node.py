@@ -76,7 +76,7 @@ def _spec_metrics_servers(config: MultiNodeConfig) -> list:
 
 
 def _extract_features(server_cmd: list[str] | str) -> list[str]:
-    """Extract enabled feature names from server_cmd and environment variables."""
+    """Extract enabled feature names from the server command flags."""
     cmd_list = split_server_cmd(server_cmd)
     features: list[str] = []
 
