@@ -87,6 +87,62 @@ class AddRMSNormQuantPattern(BasePattern):
         return replacement
 
 
+class AddRMSNormQuantPatternNative(BasePattern):
+    """Fuse native ``torch.ops.npu.npu_add_rms_norm`` + ``torch.ops.vllm.quantize``.
+
+    ``AscendGemmaRMSNorm.forward_oot`` emits ``torch.ops.npu.npu_add_rms_norm``
+    directly rather than ``_C_ascend.npu_add_rms_norm_bias``, so static INT8
+    quantization requires a native-op counterpart to ``AddRMSNormQuantPattern``.
+    """
+
+    def __init__(self, vllm_config: VllmConfig, eps: float = 1e-6):
+        super().__init__(vllm_config, eps)
+
+    def get_inputs(self):
+        rms_norm_input = torch.randn(2, 4, device="npu", dtype=self.dtype)
+        residual = torch.randn(2, 4, device="npu", dtype=self.dtype)
+        rms_norm_weight = torch.randn(4, device="npu", dtype=self.dtype)
+        scale = torch.ones(4, device="npu", dtype=self.dtype)
+        scale_reciprocal = torch.ones(4, device="npu", dtype=self.dtype)
+        offset = torch.zeros(4, device="npu", dtype=self.dtype)
+        return [rms_norm_input, residual, rms_norm_weight, scale, scale_reciprocal, offset]
+
+    def get_pattern(self):
+        def pattern(
+            rms_norm_input: torch.Tensor,
+            residual: torch.Tensor,
+            rms_norm_weight: torch.Tensor,
+            scale: torch.Tensor,
+            scale_reciprocal: torch.Tensor,
+            offset: torch.Tensor,
+        ):
+            output = torch.ops.npu.npu_add_rms_norm(rms_norm_input, residual, rms_norm_weight, self.eps)
+            out0 = output[0]
+            out1 = output[2]
+            quantized_output = torch.ops.vllm.quantize(out0, scale, scale_reciprocal, offset)
+            return quantized_output, out1
+
+        return pattern
+
+    def get_replacement(self):
+        def replacement(
+            rms_norm_input: torch.Tensor,
+            residual: torch.Tensor,
+            rms_norm_weight: torch.Tensor,
+            scale: torch.Tensor,
+            scale_reciprocal: torch.Tensor,
+            offset: torch.Tensor,
+        ):
+            output = torch.ops.npu.npu_add_rms_norm_quant(
+                rms_norm_input, residual, rms_norm_weight, scale, offset, epsilon=self.eps
+            )
+            quantized_output = output[0]
+            out1 = output[2]
+            return quantized_output, out1
+
+        return replacement
+
+
 class AddRMSNormQuantPatternWithBias(BasePattern):
     def __init__(self, vllm_config: VllmConfig, eps: float = 1e-6):
         super().__init__(vllm_config, eps)
@@ -451,6 +507,13 @@ class AddRMSNormQuantFusionPass(VllmInductorPass):
             return
 
         common_epsilons = [1e-5, 1e-6]
+        hf_text_config = getattr(vllm_config.model_config, "hf_text_config", None) or getattr(
+            vllm_config.model_config, "hf_config", None
+        )
+        model_eps = getattr(hf_text_config, "rms_norm_eps", None)
+        if isinstance(model_eps, float) and model_eps not in common_epsilons:
+            common_epsilons.append(model_eps)
+
         profile = get_current_hardware_profile()
 
         for eps in common_epsilons:
@@ -460,6 +523,7 @@ class AddRMSNormQuantFusionPass(VllmInductorPass):
                 RMSNormDynamicMXQuantPattern(vllm_config, eps=eps).register(self.pattern_match_passes)
             if enable_custom_op():
                 AddRMSNormQuantPattern(vllm_config, eps=eps).register(self.pattern_match_passes)
+                AddRMSNormQuantPatternNative(vllm_config, eps=eps).register(self.pattern_match_passes)
                 AddRMSNormQuantPatternWithBias(vllm_config, eps=eps).register(self.pattern_match_passes)
                 AddRMSNormDynamicQuantPatternWithBias(vllm_config, eps=eps).register(self.pattern_match_passes)
                 AddRMSNormDynamicQuantPatternNoBias(vllm_config, eps=eps).register(self.pattern_match_passes)

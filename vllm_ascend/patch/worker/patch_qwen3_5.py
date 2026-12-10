@@ -47,6 +47,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
+from vllm_ascend.ops.layernorm import AscendGemmaRMSNorm
 from vllm_ascend.utils import vllm_version_is
 
 _GDN_PATCH_TARGET = _GDNBaseCls
@@ -148,10 +149,20 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
             if cos_sin.dtype != qkv.dtype:
                 cos_sin = cos_sin.to(qkv.dtype)
 
+            q_weight = (
+                self.q_norm.effective_weight
+                if isinstance(self.q_norm, AscendGemmaRMSNorm)
+                else (1.0 + self.q_norm.weight)
+            )
+            k_weight = (
+                self.k_norm.effective_weight
+                if isinstance(self.k_norm, AscendGemmaRMSNorm)
+                else (1.0 + self.k_norm.weight)
+            )
             q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
                 qkv=qkv,
-                q_weight=1.0 + self.q_norm.weight,
-                k_weight=1.0 + self.k_norm.weight,
+                q_weight=q_weight,
+                k_weight=k_weight,
                 cos_sin=cos_sin,
                 num_q_heads=self.num_heads,
                 num_kv_heads=self.num_kv_heads,

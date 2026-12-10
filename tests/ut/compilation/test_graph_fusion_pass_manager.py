@@ -70,3 +70,33 @@ class TestGraphFusionPassManagerConfig(TestBase):
             manager.configure(vllm_config)
 
         self.assertEqual(len(manager.passes), 1)
+
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_norm_quant_fusion_pass_registers_native_pattern_and_model_eps(self, mock_platform):
+        from vllm_ascend.compilation.passes import norm_quant_fusion_pass as nqf
+
+        vllm_config = VllmConfig()
+        vllm_config.model_config = MagicMock(
+            dtype=torch.bfloat16,
+            hf_text_config=MagicMock(rms_norm_eps=1e-7),
+        )
+        vllm_config.quant_config = None
+        registered: list[tuple[str, float]] = []
+
+        def record_register(pattern_self, _pm_pass):
+            registered.append((type(pattern_self).__name__, pattern_self.eps))
+
+        profile = MagicMock()
+        profile.supports.return_value = False
+        with (
+            patch.object(nqf, "get_current_hardware_profile", return_value=profile),
+            patch.object(nqf, "enable_custom_op", return_value=True),
+            patch.object(nqf.BasePattern, "register", autospec=True, side_effect=record_register),
+        ):
+            nqf.AddRMSNormQuantFusionPass(vllm_config)
+
+        epsilons = {eps for _, eps in registered}
+        self.assertEqual(epsilons, {1e-5, 1e-6, 1e-7})
+        for eps in (1e-5, 1e-6, 1e-7):
+            self.assertIn(("AddRMSNormQuantPatternNative", eps), registered)
+            self.assertIn(("AddRMSNormQuantPattern", eps), registered)
