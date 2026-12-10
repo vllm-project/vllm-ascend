@@ -15,6 +15,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import as_byte_view
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import resolve_qsa_kv_layout
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -67,18 +68,24 @@ def _page_budget(config, page: int, ratio: int) -> int:
     return cdiv(tokens, parallel.decode_context_parallel_size * alignment * ratio) * (alignment // page)
 
 
-def _workspace(count, world, unit, page, components, heads, width, dtype, page_budget):
+def _workspace(count, world, whole_pages, components, page_shape, dtype, page_budget):
     send = components * count
     receive = world * send
-    scratch = send if unit % page == 0 else receive
+    scratch = send if whole_pages else receive
     manager = current_workspace_manager()
     if components == 1:
         # TopK reads compressed keys while the main gather reuses scratch.
-        shape = (world * page_budget, page, heads, width)
-        keys = manager.get_persistent(("qsa_dcp_keys", shape, dtype), shape, dtype)[:receive]
-        (temp,) = manager.get_simultaneous(((scratch, page, heads, width), dtype))
-        return (keys, temp) if unit % page == 0 else (temp, keys)
-    (buffer,) = manager.get_simultaneous(((receive + scratch, page, heads, width), dtype))
+        # A smaller post-profile max_model_len still fits the reserved buffer.
+        buffers: dict[tuple, torch.Tensor] = manager.get_persistent_resource("qsa_dcp_key_buffers", dict)
+        layout = (*page_shape, dtype)
+        keys = buffers.get(layout)
+        if keys is None or keys.size(0) < receive:
+            shape = (world * page_budget, *page_shape)
+            keys = buffers[layout] = manager.get_persistent(("qsa_dcp_keys", shape, dtype), shape, dtype)
+        keys = keys[:receive]
+        (temp,) = manager.get_simultaneous(((scratch, *page_shape), dtype))
+        return (keys, temp) if whole_pages else (temp, keys)
+    (buffer,) = manager.get_simultaneous(((receive + scratch, *page_shape), dtype))
     return buffer.split((receive, scratch))
 
 
@@ -104,11 +111,9 @@ def reserve_qsa_gather_workspace(layer) -> None:
         _workspace(
             budget,
             parallel.decode_context_parallel_size,
-            _compressed_interleave(parallel, ratio),
-            page,
+            _compressed_interleave(parallel, ratio) % page == 0,
             components,
-            heads,
-            width,
+            (page, heads, width),
             dtype,
             budget,
         )
@@ -127,28 +132,38 @@ class QSAGatherBatch:
 
     def gather(self, *caches: torch.Tensor, topk: Callable[[], None] | None = None) -> tuple[torch.Tensor, ...]:
         group = get_dcp_group()
-        page, heads, width = caches[0].shape[1:]
+        key = caches[0]
+        page_shape = key.shape[1:]
+        hnd = len(caches) == 2 and resolve_qsa_kv_layout(key)[1] == "PA_BNBD"
+        page, heads, width = page_shape
+        if hnd:
+            page, heads = heads, page
+        whole_pages = self.interleave % page == 0
         count = self.blocks.numel()
         received, scratch = _workspace(
-            count, group.world_size, self.interleave, page, len(caches), heads, width, caches[0].dtype, self.page_budget
+            count, group.world_size, whole_pages, len(caches), page_shape, key.dtype, self.page_budget
         )
         send = scratch[: count * len(caches)]
+        # Normalize only selected multi-head HND pages that need token-stripe reordering.
+        transpose_send = hnd and heads > 1 and not whole_pages
+        packed = received[: send.size(0)] if transpose_send else send
         # make_qsa_kernel_page_cache stores K0,V0,K1,V1,... in a single slab.
         # Selecting from either strided plane repacks the whole layer on NPU.
-        key = caches[0]
         size = page * heads * width
         if (
             self.kv_blocks is not None
             and len(caches) == 2
-            and key.stride() == caches[1].stride() == (2 * size, heads * width, width, 1)
+            and key.stride() == caches[1].stride() == (2 * size, page_shape[1] * width, width, 1)
             and key.untyped_storage().data_ptr() == caches[1].untyped_storage().data_ptr()
             and caches[1].storage_offset() == key.storage_offset() + size
         ):
-            pages = key.as_strided((2 * key.size(0), page, heads, width), (size, heads * width, width, 1))
-            torch.index_select(as_byte_view(pages), 0, self.kv_blocks, out=as_byte_view(send))
+            pages = key.as_strided((2 * key.size(0), *page_shape), (size, *key.stride()[1:]))
+            torch.index_select(as_byte_view(pages), 0, self.kv_blocks, out=as_byte_view(packed))
         else:
-            for cache, dst in zip(caches, send.split(count), strict=True):
+            for cache, dst in zip(caches, packed.split(count), strict=True):
                 torch.index_select(as_byte_view(cache), 0, self.blocks, out=as_byte_view(dst))
+        if transpose_send:
+            send.view(-1, page, heads, width).copy_(packed.transpose(1, 2))
         _, work = all_gather_async(as_byte_view(send), group, output=as_byte_view(received), async_op=topk is not None)
         if topk is not None:
             try:
@@ -156,7 +171,7 @@ class QSAGatherBatch:
             finally:
                 # Join before reading received pages or reusing either buffer.
                 work.wait()
-        if self.interleave % page == 0:
+        if whole_pages:
             # Each view starts at its component, and the read table skips other
             # components between ranks. No copy after AllGather.
             extent = received.shape[0] - (len(caches) - 1) * count
