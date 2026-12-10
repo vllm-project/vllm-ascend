@@ -49,7 +49,7 @@ The Ascend 950 single-card test compares visible lengths, owners, defined
 page prefixes and optional TopK lengths with a host reference for both ratios.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_v41_folded_index_writer.py::test_paged_mqa_rows_match_reference
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_paged_mqa_rows.py::test_paged_mqa_rows_match_reference
 ```
 
 ## Example

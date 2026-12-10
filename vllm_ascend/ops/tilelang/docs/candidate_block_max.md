@@ -45,7 +45,7 @@ PyTorch reference for both block sizes, including empty rows and full or
 partial final blocks.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_candidate_blocks.py::test_candidate_blocks_graph_replay
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_candidate_block_max.py::test_candidate_block_max_graph_replay
 ```
 
 ## Example

@@ -48,7 +48,7 @@ negative indices, out-of-range slots, padded candidates and changed block
 IDs on replay.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_candidate_blocks.py::test_candidate_blocks_graph_replay
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_restore_candidate_indices.py::test_restore_candidate_indices_graph_replay
 ```
 
 ## Example

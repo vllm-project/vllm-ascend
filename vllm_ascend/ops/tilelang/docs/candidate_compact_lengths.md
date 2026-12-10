@@ -42,7 +42,7 @@ PyTorch sum for both block sizes. It changes the visible lengths and candidate
 IDs between replays and includes partial blocks and `-1` padding.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_candidate_blocks.py::test_candidate_blocks_graph_replay
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_candidate_compact_lengths.py::test_candidate_compact_lengths_graph_replay
 ```
 
 ## Example

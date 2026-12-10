@@ -44,7 +44,7 @@ also checks the packed scale words, strides and BF16 weights with an
 independent reference, including masked K rows.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_v41_folded_index_writer.py::test_folded_writer_matches_two_pass_graph_replay
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_quantize_mxfp4_indexer.py::test_folded_writer_matches_two_pass_graph_replay
 ```
 
 ## Example
