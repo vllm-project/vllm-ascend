@@ -1531,7 +1531,8 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
     indices = torch.arange(24 * 6 * 4, dtype=torch.int32).view(24, 6, 4)
     gather = MagicMock(return_value=indices)
     builders = [SimpleNamespace(mamba_aligned_state_indices=None) for _ in range(24)]
-    groups = [[SimpleNamespace(get_metadata_builder=lambda _, b=b: b)] for b in builders]
+    groups = [[SimpleNamespace(metadata_builders=[b], get_metadata_builder=lambda _, b=b: b)] for b in builders]
+    groups[0] = [SimpleNamespace(metadata_builders=[])]
     state = _MetadataState(
         vllm_config=SimpleNamespace(num_speculative_tokens=3, num_scheduled_spec_tokens=3, parallel_config=None),
         num_accepted_tokens_gpu=torch.tensor([1, 4, 2, 3], dtype=torch.int32),
@@ -1569,7 +1570,8 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
         state, batch, CUDAGraphMode.FULL, tables, torch.empty(0), groups, MagicMock(), for_capture=for_capture
     )
     gather.assert_called_once_with(batch.seq_lens, 6)
-    for group_idx, builder in enumerate(builders):
+    assert builders[0].mamba_aligned_state_indices is None
+    for group_idx, builder in enumerate(builders[1:], start=1):
         torch.testing.assert_close(builder.mamba_aligned_state_indices, indices[group_idx])
     model_metadata = build.call_args.kwargs["model_specific_attn_metadata"]
     assert model_metadata.is_prefilling.tolist() == [False, True, False, False, False, False]
@@ -1588,15 +1590,21 @@ def test_gdn_group_reuse_respects_builder_spec_and_step_hooks():
         builder = object.__new__(cls)
         builder.supports_update_block_table = True
         builder.graph_state_updater = object()
-        return SimpleNamespace(layer_names=[name], kv_cache_spec=cache_spec, get_metadata_builder=lambda _: builder)
+        return SimpleNamespace(
+            layer_names=[name],
+            kv_cache_spec=cache_spec,
+            metadata_builders=[builder],
+            get_metadata_builder=lambda _: builder,
+        )
 
     owner = group("owner", AscendGDNAttentionMetadataBuilder, spec)
     follower = group("follower", AscendGDNAttentionMetadataBuilder, spec)
     other_spec = group("other_spec", AscendGDNAttentionMetadataBuilder, replace(spec, block_size=spec.block_size * 2))
     host = group("host", AscendGDNHostMetadataBuilder, spec)
-    groups = [[owner], [other_spec, follower], [host]]
+    empty = SimpleNamespace(metadata_builders=[])
+    groups = [[owner], [other_spec, empty, follower], [host]]
     built, followers = mamba_hybrid_module._partition_gdn_groups(groups)
-    assert built == [[owner], [other_spec], [host]]
+    assert built == [[owner], [other_spec, empty], [host]]
     assert [(gid, g, parent[0]) for gid, g, _, parent in followers] == [(1, follower, "owner")]
 
     # A group with its own hook must still get a full build.

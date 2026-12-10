@@ -44,7 +44,7 @@ from vllm_ascend.utils import vllm_version_is
 if not vllm_version_is("0.34.0"):
     from vllm.v1.worker.mamba_utils import get_mamba_group_ids, get_mamba_group_params
 
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
@@ -73,7 +73,7 @@ def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
     for group_id, groups in enumerate(attn_groups):
         retained = []
         for group in groups:
-            if not getattr(group, "metadata_builders", True):
+            if not group.metadata_builders:
                 retained.append(group)
                 continue
             builder = group.get_metadata_builder(0)
@@ -579,9 +579,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             aligned_builders = [
                 (group_idx, builder)
                 for group_idx, group_id in enumerate(mamba_group_ids)
-                for group in attn_groups[group_id]
-                if getattr(group, "metadata_builders", True)
-                and hasattr(builder := group.get_metadata_builder(0), "mamba_aligned_state_indices")
+                for group in groups_with_metadata_builders(attn_groups[group_id])
+                if hasattr(builder := group.get_metadata_builder(0), "mamba_aligned_state_indices")
             ]
             if aligned_builders:
                 ctx = self._ensure_align_ctx(kv_cache_config, mamba_group_ids, block_tables)

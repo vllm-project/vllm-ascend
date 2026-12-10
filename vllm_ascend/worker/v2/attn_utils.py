@@ -56,7 +56,12 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
-from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
+from vllm.v1.worker.utils import (
+    AttentionGroup,
+    customize_attention_spec,
+    groups_with_metadata_builders,
+    select_common_block_size,
+)
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
@@ -130,14 +135,9 @@ if TYPE_CHECKING:
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
-    from vllm.v1.worker.utils import customize_layer_config, groups_with_metadata_builders
+    from vllm.v1.worker.utils import customize_layer_config
 
     from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
-else:
-
-    def groups_with_metadata_builders(groups: Iterable[AttentionGroup]) -> list[AttentionGroup]:
-        return [group for group in groups if getattr(group, "metadata_builders", True)]
-
 
 QSAMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
 
