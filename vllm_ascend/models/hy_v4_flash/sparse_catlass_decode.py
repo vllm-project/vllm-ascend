@@ -38,7 +38,7 @@ def attend(query, cache, table, block_size, selected, seq_lens, sink, scale):
         and sink.dtype == torch.float32
         and seq_lens.shape == (batch,)
         and seq_lens.dtype in (torch.int32, torch.int64)
-        and selected.dtype == torch.int32
+        and selected.dtype in (torch.int32, torch.int64)
         and all(t.device == query.device for t in (cache, table, selected, seq_lens, sink))
     ):
         return None

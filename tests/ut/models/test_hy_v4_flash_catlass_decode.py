@@ -30,13 +30,14 @@ class DeviceView:
 
 
 @pytest.mark.parametrize("block_size", [64, 128])
-def test_multiple_requests_keep_causal_lengths_and_padding(monkeypatch, block_size):
+@pytest.mark.parametrize("selected_dtype", [torch.int32, torch.int64])
+def test_multiple_requests_keep_causal_lengths_and_padding(monkeypatch, block_size, selected_dtype):
     monkeypatch.setattr(decode, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_decode_catlass=True))
     monkeypatch.setattr(decode, "is_950", lambda: True)
     query = DeviceView(torch.zeros(12, 32, 576, dtype=torch.bfloat16))
     cache = DeviceView(torch.zeros(4 * block_size, 688, dtype=torch.uint8))
     table = DeviceView(torch.tensor([[3, 1], [2, 0]], dtype=torch.int32))
-    selected = DeviceView(torch.full((2, 6, 2048), -1, dtype=torch.int32))
+    selected = DeviceView(torch.full((2, 6, 2048), -1, dtype=selected_dtype))
     lengths = DeviceView(torch.tensor([130, 0], dtype=torch.int64))
     sink = DeviceView(torch.zeros(32, dtype=torch.float32))
     calls = []
@@ -47,6 +48,7 @@ def test_multiple_requests_keep_causal_lengths_and_padding(monkeypatch, block_si
         expected = torch.tensor([[6, 7, 2, 3], [4, 5, 0, 1]]) if block_size == 128 else table.tensor
         torch.testing.assert_close(pages, expected.to(torch.int32))
         assert queries_per_request == 6
+        assert indices.dtype == torch.int32
         torch.testing.assert_close(used_kv, torch.tensor([130, 0], dtype=torch.int32))
         assert (indices == -1).all()
         assert kwargs == {"causal": True, "full_history": False}

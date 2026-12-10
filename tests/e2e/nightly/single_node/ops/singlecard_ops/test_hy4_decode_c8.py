@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """C8 Decode and paged IndexPool checks on Ascend 950 with CANN 9.3."""
 
+from types import SimpleNamespace
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -74,13 +76,15 @@ def test_c8_graph_replay_matches_fp32_attention(rows, heads, width):
         assert torch.count_nonzero(actual[lengths == 0]) == 0
 
 
-@pytest.mark.parametrize("batch,queries,causal", [(2, 6, True), (8, 6, True), (24, 6, True), (1, 2048, False)])
-def test_catlass_paged_attention_matches_fp32(batch, queries, causal):
+@pytest.mark.parametrize(
+    "batch,queries,causal,length",
+    [(2, 6, True, 2112), (8, 6, True, 2112), (24, 6, True, 2112), (8, 6, True, 133120), (1, 2048, False, 2112)],
+)
+def test_catlass_paged_attention_matches_fp32(monkeypatch, batch, queries, causal, length):
     pytest.importorskip("catlass")
     from vllm_ascend.models.hy_v4_flash.sparse_catlass_kernel import paged_sparse_attention
 
     rows = batch * queries
-    length = 2112
     pages = length // 64
     table = torch.stack([torch.randperm(pages) for _ in range(batch)]).int()
     latent = (torch.randn(length, 512) * 0.25).to(torch.float8_e4m3fn)
@@ -99,18 +103,38 @@ def test_catlass_paged_attention_matches_fp32(batch, queries, causal):
         ids[:, -1] = length - 1
     sinks = torch.linspace(-1, 2, 32)
     scale = 576**-0.5
-    result = paged_sparse_attention(
-        q.npu(),
-        cache.npu(),
-        ids.npu(),
-        table.npu(),
-        lens.npu(),
-        sinks.npu(),
-        scale,
-        queries,
-        causal=causal,
-        full_history=not causal,
-    ).cpu()
+    if causal:
+        from vllm_ascend.models.hy_v4_flash import sparse_catlass_decode
+
+        monkeypatch.setattr(
+            sparse_catlass_decode, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_decode_catlass=True)
+        )
+        # Decode IndexPool emits INT64 token positions, including -1 padding.
+        result = sparse_catlass_decode.attend(
+            q.npu(),
+            cache.view(-1, cache.shape[-1]).npu(),
+            table.npu(),
+            64,
+            ids.long().view(batch, queries, 2048).npu(),
+            lens.npu(),
+            sinks.npu(),
+            scale,
+        )
+        assert result is not None
+        result = result.cpu()
+    else:
+        result = paged_sparse_attention(
+            q.npu(),
+            cache.npu(),
+            ids.npu(),
+            table.npu(),
+            lens.npu(),
+            sinks.npu(),
+            scale,
+            queries,
+            causal=causal,
+            full_history=not causal,
+        ).cpu()
     latent = (latent.float() * scales.repeat_interleave(128, -1)).bfloat16().float()
     key = torch.cat((latent, rope.float()), -1)
     for row in {0, queries - 1, rows // 2, rows - 1}:
