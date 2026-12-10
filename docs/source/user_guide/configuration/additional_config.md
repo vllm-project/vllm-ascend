@@ -291,7 +291,7 @@ Both warmups run on a background thread during weight loading. The worker waits 
 
 **eplb_config**
 
-Accepts `load_collection_phase`, `mode`, `expert_placement_path`, and `stair_config`.
+Accepts `load_collection_phase`, `mode`, `expert_placement_path`, `stair_config`, and the LPLB routing keys.
 Configure upstream EPLB through `--enable-eplb` and `--eplb-config`. Ascend uses the STAIR policy by
 default and moves expert weights asynchronously over HIXL when it is available
 on every EPLB rank, falling back to Gloo CPU staging otherwise. Select
@@ -306,6 +306,17 @@ for the advanced STAIR fields and their defaults.
 | `mode` | str | `"dynamic"` | Select `"dynamic"` or `"static"`. `"dynamic"` runs runtime load collection and asynchronous expert rearrangement; `"static"` loads expert weights directly according to a `version: 1` placement snapshot from `expert_placement_path` without expert rearrangement, skipping runtime load recording unless `log_balancedness=true` (requires `--enable-eplb` and `expert_placement_path`). |
 | `expert_placement_path` | str | `None` | JSON file path on global rank 0's host for expert placement snapshots. When `mode="dynamic"`, committed placements are atomically exported whenever a rearranged layout achieves a new lowest observed whole-model peak-to-mean rank-load ratio before the next rearrangement (requires one EP group per PP stage covering all worker ranks). When `mode="static"`, required input snapshot path. Requires `--enable-eplb` and elastic EP disabled. |
 | `stair_config` | dict | `{}` | Advanced STAIR policy tuning. See the [EPLB tuning suggestions table](../feature_guide/expert_parallelism_load_balancer.md#tuning-suggestions) for all fields, defaults, and ranges. |
+| `enable_lplb` | bool | `False` | Enable LPLB (Layer-Parameter Load Balancer) routing-time load balancing: duplicated experts split their token flow between replicas each MoE layer according to a per-step LP solve, orthogonal to placement-level EPLB. Requires a redundant placement (`mode="dynamic"` or `expert_placement_path`); rejected at startup with `data_parallel_size > 1` (DP attention) because the per-layer count all-reduce would hang across divergent per-rank gates. |
+| `lplb_min_tokens` | int | `2048` | Batches with fewer tokens than this threshold fall back to static replica binding (the routing solve does not pay off on tiny batches). |
+| `lplb_dikin_iters` | int | `5` | Dikin affine-scaling iterations for the routing LP solve. Positive integer. |
+| `lplb_debug` | bool | `False` | Per-call planner logging, including per-layer call spans. Adds device synchronization points; for functional and latency verification only. |
+| `lplb_use_npu_solve` | bool | `False` | Route the LP solve through the optional out-of-tree `lplb_npu` kernel extension (logical-permutation adapter). Falls back to the torch solver when the extension is missing or a layer cannot be mapped. |
+| `lplb_use_npu_count_map` | bool | `False` | Also route the count/map stage through the kernel extension (virtual deployment view). Depends on `lplb_use_npu_solve`; falls back to torch when no view exists. |
+| `lplb_refine_from` | int | `1` | First kernel refinement step of the NPU solve, in `[1, 5]`. `1` refines every iteration; `5` refines only the last one and saves about 40% of the solve time. |
+| `lplb_use_fused_solve` | bool | `False` | Replace the wk build + solve + o_weight fill chain (~7 small ops) with a single fused operator. Only effective on the non-debug kernel path; defaults to `False` when the extension lacks the fused op. |
+| `lplb_use_relief_solve` | bool | `False` | Replace the LP core with the Relief integer half-move solver (arXiv 2611.11402), which works directly on the edge table without a kernel topology view and takes precedence over `lplb_use_npu_solve` when enabled. |
+| `lplb_relief_passes` | int | `3` | Relief full-edge sweep passes; 3 already saturates the attainable balance on replayed placements. Positive integer. |
+| `lplb_fail_fast` | bool | `False` | Debugging aid: raise on kernel-path runtime errors and refuse startup when kernel ops are missing, instead of silently falling back to the torch solvers. Keep `False` in production to preserve fallback resilience. |
 
 <span id="scheduler_config"></span>**scheduler_config**
 

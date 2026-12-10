@@ -323,6 +323,38 @@ def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.exp
 class EplbConfig:
     """Ascend extensions to the upstream EPLB configuration."""
 
+    # LPLB: batch-level dynamic load balancing via routing-time splitting of
+    # duplicated experts (orthogonal to placement-level EPLB). Requires a
+    # redundant placement (mode="dynamic" or expert_placement_path).
+    enable_lplb: bool = False
+    lplb_min_tokens: int = 2048  # batches below this many tokens fall back to static binding
+    lplb_dikin_iters: int = 5  # Dikin affine-scaling iterations for the LP solve
+    lplb_debug: bool = False  # per-call logging; adds NPU sync points, debugging only
+    # Route the LP solve through the lplb_npu kernel extension (logical
+    # permutation adapter); falls back to the torch solver when the extension
+    # is missing or a layer cannot be mapped.
+    lplb_use_npu_solve: bool = False
+    # Route count/map through the kernel too (virtual deployment view);
+    # depends on lplb_use_npu_solve, falls back to torch when no view exists.
+    lplb_use_npu_count_map: bool = False
+    # First NPU solve-kernel refinement step (1 = refine every step; 5 = last
+    # step only, ~40% cheaper); extensions without the parameter use 1.
+    lplb_refine_from: int = 1
+    # Fused solve: one operator replacing wk build + solve + o_weight fill
+    # (~7 small ops); only effective on the non-debug kernel path, defaults to
+    # False when the extension lacks the fused op.
+    lplb_use_fused_solve: bool = False
+    # Relief integer half-move solver (arXiv 2611.11402) replacing the LP
+    # core; works directly on the edge table without a kernel topology view
+    # and takes precedence over lplb_use_npu_solve when enabled.
+    lplb_use_relief_solve: bool = False
+    # Relief full-edge sweep passes (3 saturates attainment >=99.7% on
+    # replayed placements).
+    lplb_relief_passes: int = 3
+    # Debugging aid: raise on kernel-path runtime errors and refuse startup
+    # when kernel ops are missing instead of silently falling back.
+    lplb_fail_fast: bool = False
+
     # Restricts which batch phase contributes to the upstream EPLB expert-load
     # window; any prefill request marks the batch as prefill.
     load_collection_phase: str = "all"
@@ -332,6 +364,19 @@ class EplbConfig:
 
     @model_validator(mode="after")
     def _validate_config(self):
+        if self.enable_lplb:
+            if not (self.mode == "dynamic" or self.expert_placement_path is not None):
+                raise ValueError(
+                    'enable_lplb requires redundant placement: set eplb_config.mode="dynamic" or expert_placement_path'
+                )
+            if self.lplb_min_tokens < 0 or not isinstance(self.lplb_min_tokens, int):
+                raise ValueError(f"lplb_min_tokens must be a non-negative integer; got {self.lplb_min_tokens}")
+            if self.lplb_dikin_iters < 1 or not isinstance(self.lplb_dikin_iters, int):
+                raise ValueError(f"lplb_dikin_iters must be a positive integer; got {self.lplb_dikin_iters}")
+            if self.lplb_refine_from < 1 or self.lplb_refine_from > 5:
+                raise ValueError(f"lplb_refine_from must be in [1, 5]; got {self.lplb_refine_from}")
+            if self.lplb_relief_passes < 1 or not isinstance(self.lplb_relief_passes, int):
+                raise ValueError(f"lplb_relief_passes must be a positive integer; got {self.lplb_relief_passes}")
         if self.load_collection_phase not in ["all", "prefill", "decode"]:
             raise ValueError('load_collection_phase must be one of ["all", "prefill", "decode"]')
         if self.expert_placement_path is not None:
@@ -962,6 +1007,23 @@ class AscendConfig:
                 "results and accuracy are therefore invalid. This is an analysis-only "
                 "switch for measuring the EPLB performance ceiling and must not be "
                 "used in production."
+            )
+        if (
+            self.enable_force_eplb
+            and self.eplb_config.mode == "dynamic"
+            and vc.model_config is not None
+            and vc.model_config.is_moe
+        ):
+            raise ValueError("enable_force_eplb cannot be mixed with dynamic EPLB mode.")
+        if self.eplb_config.enable_lplb and vc.parallel_config.data_parallel_size > 1:
+            raise ValueError(
+                "enable_lplb cannot be combined with data_parallel_size > 1 (DP attention). "
+                "The LPLB count all-reduce is a per-MoE-layer collective every rank must enter "
+                "in the same step, but under DP attention per-rank gate decisions (min_tokens "
+                "on the local batch) and empty-batch early-exits in model forwards (no "
+                "vllm-ascend model family has been audited for the empty-token path yet) "
+                "diverge across ranks, hanging the whole group inside the collective with no "
+                "traceback. Run LPLB with pure TP/EP (data_parallel_size=1)."
             )
         self._check_mooncake_c8_kv_cache_quant(vc)
 
