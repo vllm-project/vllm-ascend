@@ -1,0 +1,13 @@
+pr: 19153
+entries:
+  - category: bugfix
+    text: Fixed Mamba state copies during ReplaySSM speculative decoding on hybrid
+      models (GLM KDA, Qwen GDN). The temporal token bias was applied to pure SSM
+      layers when copying states for replay, so those layers could read the wrong
+      state slot and corrupt replay results. The bias is now reset for pure SSM
+      layers during replay, matching upstream vLLM.
+  - category: breaking
+    text: Renamed the second parameter of the rejection_sample operator from
+      draft_logits to draft_logits_cache, matching upstream vLLM. Positional calls
+      keep working; calls passing draft_logits= by keyword must pass
+      draft_logits_cache= instead or they now raise TypeError.

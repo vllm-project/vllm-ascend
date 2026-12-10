@@ -1,0 +1,786 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E2E Test Coverage Report</title>
+<style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+           background: #f5f7fa; color: #1a1a2e; line-height: 1.6; }
+    .container { max-width: 1600px; margin: 0 auto; padding: 20px; }
+    h1 { font-size: 1.8rem; margin-bottom: 8px; color: #0f0f23; }
+    h2 { font-size: 1.25rem; margin: 24px 0 12px; color: #0f0f23;
+         border-bottom: 2px solid #e2e8f0; padding-bottom: 6px; }
+    .subtitle { color: #666; margin-bottom: 24px; }
+
+    /* Summary cards */
+    .summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+                    gap: 12px; margin-bottom: 24px; }
+    .summary-card { background: #fff; border-radius: 10px; padding: 16px 20px;
+                    box-shadow: 0 1px 4px rgba(0,0,0,.08); text-align: center; }
+    .summary-card .num { font-size: 2rem; font-weight: 700; color: #2563eb; }
+    .summary-card .label { font-size: .8rem; color: #666; margin-top: 4px; }
+    /* Progress card spans two columns */
+    .summary-card.progress-card { grid-column: span 2; text-align: left; }
+    .summary-card.progress-card .num { font-size: 1.6rem; }
+    .summary-card.progress-card .label { margin-top: 2px; }
+    .summary-card.progress-card .num span { font-size: 1rem; color: #888; }
+    .progress-track { height: 14px; background: #e5e7eb; border-radius: 7px;
+                      overflow: hidden; margin: 10px 0 4px; }
+    .progress-fill { height: 100%; border-radius: 7px; background: #2563eb;
+                     transition: width .4s; }
+    .progress-fill.low { background: #ef4444; }
+    .progress-fill.medium { background: #f59e0b; }
+    .progress-sub { font-size: .78rem; color: #888; }
+
+    /* N-dimensional cross-coverage explorer */
+    .explorer-section { background: #fff; border-radius: 10px; padding: 16px 20px;
+                        margin-bottom: 16px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+    .explorer-section h3 { font-size: 1rem; margin-bottom: 4px; color: #333; }
+    .explorer-section .section-hint { font-size: .8rem; color: #888; margin-bottom: 12px; }
+    .dim-checkboxes { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 12px; }
+    .dim-checkboxes label { font-size: .85rem; display: flex; align-items: center;
+                            gap: 4px; cursor: pointer; padding: 4px 10px;
+                            border: 1px solid #d1d5db; border-radius: 6px; background: #fff; }
+    .dim-checkboxes label:hover { background: #f1f5f9; }
+    .dim-checkboxes input { margin: 0; }
+    .dim-checkboxes label.checked { background: #dbeafe; border-color: #2563eb; color: #1e40af; font-weight: 600; }
+    .explorer-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+    .explorer-controls button { padding: 5px 12px; border: 1px solid #2563eb; background: #2563eb;
+            color: #fff; border-radius: 6px; cursor: pointer; font-size: .82rem; }
+    .explorer-controls button:hover { background: #1d4ed8; }
+    .explorer-controls button.ghost { background: #fff; color: #2563eb; }
+    .explorer-controls button.ghost:hover { background: #eff6ff; }
+    .explorer-controls label.zero-cov-toggle {
+        font-size: .82rem; display: flex; align-items: center; gap: 4px;
+        cursor: pointer; border: 1px solid #d1d5db; border-radius: 6px;
+        padding: 4px 10px; background: #fff;
+    }
+    .explorer-summary { font-size: .82rem; color: #666; margin-left: auto; }
+    .combo-table { width: 100%; border-collapse: collapse; font-size: .82rem; }
+    .combo-table th { background: #f1f5f9; text-align: left; padding: 6px 10px;
+                      font-weight: 600; white-space: nowrap; border-bottom: 1px solid #e2e8f0; }
+    .combo-table td { padding: 4px 10px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }
+    .combo-table tr.zero td { color: #cbd5e1; background: #fafbfc; }
+    .combo-table tr.zero td .combo-val { color: #cbd5e1; }
+    .combo-table tr.zero td .combo-count { background: #fee2e2; color: #991b1b; }
+    .combo-table tr:hover td { background: #f8fafc; }
+    .combo-table tr.zero:hover td { background: #f5f5f5; }
+    .combo-count { display: inline-block; min-width: 24px; text-align: center;
+                   padding: 1px 7px; border-radius: 10px; font-weight: 600;
+                   font-size: .78rem; background: #dbeafe; color: #1e40af; cursor: pointer; }
+    .combo-val { font-family: 'SF Mono', Menlo, Consolas, monospace; font-size: .8rem; }
+    .combo-tests { font-size: .72rem; color: #888; margin-top: 2px; }
+    .combo-table-wrapper { max-height: 520px; overflow: auto; border: 1px solid #e5e7eb;
+                           border-radius: 6px; }
+    #explorer-pager { padding: 8px 10px; }
+    #explorer-pager button { padding: 5px 12px; border: 1px solid #2563eb;
+            background: #2563eb; color: #fff; border-radius: 6px; cursor: pointer; font-size: .82rem; }
+    #explorer-pager button:hover { background: #1d4ed8; }
+
+    /* Toolbar */
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; align-items: center; }
+    .toolbar select, .toolbar input { padding: 6px 10px; border: 1px solid #d1d5db;
+            border-radius: 6px; font-size: .85rem; background: #fff; }
+    .toolbar input[type="text"] { flex: 1; min-width: 200px; }
+    .toolbar button { padding: 6px 14px; border: 1px solid #2563eb; background: #2563eb;
+            color: #fff; border-radius: 6px; cursor: pointer; font-size: .85rem; }
+    .toolbar button:hover { background: #1d4ed8; }
+
+    /* Table */
+    .card-group { margin-bottom: 20px; }
+    .card-group summary { font-size: 1.1rem; font-weight: 600; cursor: pointer;
+            padding: 8px 12px; background: #e8ecf1; border-radius: 8px; }
+    .card-group summary:hover { background: #dde2e9; }
+    .table-wrapper { overflow-x: auto; margin-top: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: .82rem; }
+    th { background: #f1f5f9; text-align: left; padding: 8px 10px; font-weight: 600;
+         white-space: nowrap; cursor: pointer; user-select: none; position: sticky; top: 0; }
+    th:hover { background: #e2e8f0; }
+    td { padding: 6px 10px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }
+    tr:hover td { background: #f8fafc; }
+    tr.unmarked-row td { color: #9ca3af; font-style: italic; }
+    tr.unmarked-row:hover td { background: #f9fafb; }
+    .tag { display: inline-block; padding: 1px 6px; margin: 1px 2px; border-radius: 4px;
+           font-size: .75rem; font-weight: 500; }
+    .tag-arch { background: #dbeafe; color: #1e40af; }
+    .tag-feature { background: #fce7f3; color: #9d174d; }
+    .tag-parallel { background: #d1fae5; color: #065f46; }
+    .tag-deploy { background: #fef3c7; color: #92400e; }
+    .tag-hardware { background: #ede9fe; color: #5b21b6; }
+    .tag-quant { background: #fee2e2; color: #991b1b; }
+    .tag-graph { background: #e0f2fe; color: #075985; }
+    .tag-model { background: #f0fdf4; color: #166534; }
+    .badge-card { display: inline-block; padding: 2px 8px; border-radius: 12px;
+                  font-size: .7rem; font-weight: 700; }
+    .badge-1 { background: #dbeafe; color: #1e40af; }
+    .badge-2 { background: #fef3c7; color: #92400e; }
+    .badge-4 { background: #fce7f3; color: #9d174d; }
+
+    .hidden { display: none; }
+    .no-results { text-align: center; padding: 40px; color: #999; }
+    .count-info { font-size: .85rem; color: #666; padding: 8px 0; }
+    .missing-warn { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b;
+                    border-radius: 8px; padding: 12px 16px; margin-bottom: 16px; font-size: .85rem; }
+    .missing-warn summary { cursor: pointer; font-weight: 600; background: none; padding: 0; }
+    .missing-warn ul { margin: 8px 0 0 20px; }
+    </style>
+</head>
+<body>
+<div class="container">
+
+<h1>🔬 E2E Test Coverage Report</h1>
+<p class="subtitle">Generated from <code>tests/e2e/pull_request/</code> —
+495 test functions across 1-card, 2-card, and 4-card configurations.</p>
+
+<div class="summary-grid">
+    <div class="summary-card"><div class="num">495</div><div class="label">Total Tests</div></div>
+    <div class="summary-card progress-card">
+        <div class="num">42 <span>/ 495</span></div>
+        <div class="label">Marked Tests (8%)</div>
+        <div class="progress-track"><div class="progress-fill low" style="width:8%"></div></div>
+        <div class="progress-sub">453 tests still unmarked · target 100%</div>
+    </div>
+    <div class="summary-card"><div class="num">209</div>
+    <div class="label">1-Card Tests</div></div>
+    <div class="summary-card"><div class="num">227</div>
+    <div class="label">2-Card Tests</div></div>
+    <div class="summary-card"><div class="num">59</div>
+    <div class="label">4-Card Tests</div></div>
+</div>
+
+
+
+<h2>🧩 Cross-Coverage Explorer</h2>
+<div class="explorer-section">
+        <h3>🧩 Cross-Coverage Explorer</h3>
+        <p class="section-hint">Pick any N dimensions to enumerate the full cross product and
+        see which combinations are covered. Click a count to filter the test matrix.
+        Multi-value dimensions (feature, parallel) count a test once per distinct
+        value-set it declares. Toggle <b>Show zero-coverage</b> to page through the
+        not-covered combinations (semantically invalid combos, declared in
+        <code>coverage_taxonomy.py</code>, are excluded from both views).</p>
+        <div class="dim-checkboxes"><label><input type="checkbox" value="arch">Architecture</label><label><input type="checkbox" value="feature">Feature</label><label><input type="checkbox" value="parallel">Parallel</label><label><input type="checkbox" value="deploy">Deploy</label><label><input type="checkbox" value="hardware">Hardware</label><label><input type="checkbox" value="quantization">Quantization</label><label><input type="checkbox" value="graph_mode">Graph Mode</label></div>
+        <div class="explorer-controls">
+            <button class="ghost" onclick="selectExplorerPreset('arch_quant_graph')">arch × quant × graph</button><button class="ghost" onclick="selectExplorerPreset('arch_feature_hw')">arch × feature × hw</button><button class="ghost" onclick="selectExplorerPreset('feature_par_graph')">feature × parallel × graph</button><button class="ghost" onclick="selectExplorerPreset('all')">All dimensions</button>
+            <label class="zero-cov-toggle">
+                <input type="checkbox" id="show-zero-coverage" onchange="toggleZeroCoverage()"> Show zero-coverage
+            </label>
+            <span class="explorer-summary" id="explorer-summary"></span>
+        </div>
+        <div class="combo-table-wrapper"><div id="explorer-table"></div></div>
+    </div>
+
+<h2>Test Matrix</h2>
+
+<div class="toolbar">
+    <input type="text" id="search-box" placeholder="🔍 Search test name, model, or any tag...">
+    <select id="filter-card">
+        <option value="">All Cards</option>
+        <option value="1">1-Card</option>
+        <option value="2">2-Card</option>
+        <option value="4">4-Card</option>
+    </select>
+    <select id="filter-type">
+        <option value="">All Architectures</option>
+        <option value="classification">classification</option><option value="dense">dense</option><option value="embedding">embedding</option><option value="mamba_ssm">mamba_ssm</option><option value="moe">moe</option><option value="multimodal">multimodal</option><option value="reranker">reranker</option>
+    </select>
+    <select id="filter-graph">
+        <option value="">All Graph Modes</option>
+        <option value="aclgraph">aclgraph</option><option value="eager">eager</option><option value="full_and_piecewise">full_and_piecewise</option><option value="full_decode_only">full_decode_only</option><option value="full_graph">full_graph</option><option value="piecewise">piecewise</option><option value="xlite_decode_only">xlite_decode_only</option><option value="xlite_full">xlite_full</option>
+    </select>
+    <label style="font-size:.85rem;display:flex;align-items:center;gap:4px;cursor:pointer">
+        <input type="checkbox" id="show-unmarked"> Show unmarked
+    </label>
+    <button onclick="exportCSV()">📥 Export CSV</button>
+</div>
+
+<div id="count-info" class="count-info"></div>
+<div id="table-container"></div>
+
+</div>
+<script>
+    let DATA = [{"filepath": "four_card/_310p/test_dense_model_310p.py", "test_name": "test_qwen3_dense_tp4_w8a8", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/_310p/test_moe_model_310p.py", "test_name": "test_qwen3_5_moe_tp4_fp16", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/context_parallel/pool/test_deepseek_v4_pool.py", "test_name": "test_deepseek_v4_dsa_pcp_mtp_pool_watch", "card_count": 4, "models": [], "coverage": {"arch": ["moe"], "feature": ["dsa_pcp", "mtp", "prefix_caching"], "parallel": ["TP", "EP", "PCP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W4A8"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/context_parallel/test_accuracy_v2.py", "test_name": "test_dcp_q_replication", "card_count": 4, "models": [], "coverage": {"arch": ["moe"], "feature": ["chunked_prefill", "prefix_caching"], "parallel": ["TP", "DCP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["eager", "full_decode_only"]}}, {"filepath": "four_card/context_parallel/test_accuracy_v2.py", "test_name": "test_dsv3_2_sfa_pcp_dcp_model_runner_v2_graph_accuracy", "card_count": 4, "models": [], "coverage": {"arch": ["moe"], "feature": ["sfa_pcp", "mtp"], "parallel": ["TP", "EP", "PCP", "DCP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W8A8"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/context_parallel/test_accuracy_v2.py", "test_name": "test_dsv3_2_sfa_pcp_dp_model_runner_v2_graph", "card_count": 4, "models": [], "coverage": {"arch": ["moe"], "feature": ["sfa_pcp", "chunked_prefill", "prefix_caching"], "parallel": ["DP", "EP", "PCP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W8A8"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/context_parallel/test_accuracy_v2.py", "test_name": "test_dsv3_2_sfa_pcp_model_runner_v2_graph", "card_count": 4, "models": [], "coverage": {"arch": ["moe"], "feature": ["sfa_pcp"], "parallel": ["TP", "EP", "PCP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W8A8"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/context_parallel/test_accuracy_v2.py", "test_name": "test_dsv3_2_sfa_pcp_pp_mtp_model_runner_v2_graph", "card_count": 4, "models": [], "coverage": {"arch": ["moe"], "feature": ["sfa_pcp", "mtp"], "parallel": ["EP", "PCP", "PP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W8A8"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/context_parallel/test_accuracy_v2.py", "test_name": "test_eagle3_gqa_spec_decode_with_pcp", "card_count": 4, "models": [], "coverage": {"arch": ["dense"], "feature": ["eagle3", "chunked_prefill"], "parallel": ["TP", "PCP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/context_parallel/test_accuracy_v2.py", "test_name": "test_gqa_pcp_pd_model_runner_v2_graph", "card_count": 4, "models": [], "coverage": {"arch": ["dense"], "feature": ["aclgraph"], "parallel": ["PCP"], "deploy": ["pd_disaggregation"], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/context_parallel/test_accuracy_v2.py", "test_name": "test_mtp_mla_spec_decode_with_pcp", "card_count": 4, "models": [], "coverage": {"arch": ["moe"], "feature": ["mtp", "chunked_prefill"], "parallel": ["TP", "PCP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/context_parallel/test_deepseek_v4.py", "test_name": "test_deepseek_v4_dsa_pcp_dspark", "card_count": 4, "models": [], "coverage": {"arch": ["moe"], "feature": ["dsa_pcp", "dspark"], "parallel": ["TP", "EP", "PCP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W4A8"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/context_parallel/test_deepseek_v4.py", "test_name": "test_deepseek_v4_dsa_pcp_mtp_full_decode_only", "card_count": 4, "models": [], "coverage": {"arch": ["moe"], "feature": ["dsa_pcp", "mtp"], "parallel": ["TP", "EP", "PCP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W4A8"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/model_runner_v2/test_deepseek_v4.py", "test_name": "test_deepseek_v4_mtp_full_decode_only", "card_count": 4, "models": [], "coverage": {"arch": ["moe"], "feature": ["mtp"], "parallel": ["TP", "EP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W4A8"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/model_runner_v2/test_deepseek_v4.py", "test_name": "test_dspark_spec_decoding", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/model_runner_v2/test_kimi_k3.py", "test_name": "test_k3_gqa_w4a8_dp2_tp2", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/model_runner_v2/test_kimi_k3.py", "test_name": "test_k3_mla_block5_tp4", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/model_runner_v2/test_kimi_k3.py", "test_name": "test_k3_mla_pd_tp2", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/model_runner_v2/test_kimi_k3.py", "test_name": "test_k3_mrv2_basic_generate_tp4", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/model_runner_v2/test_kimi_k3.py", "test_name": "test_k3_mtp_image_tp4", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/model_runner_v2/test_kimi_k3.py", "test_name": "test_kimi_recoverssm_tp4", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/model_runner_v2/test_kvpp_pp.py", "test_name": "test_kvpp_pipeline_parallel", "card_count": 4, "models": [], "coverage": {"arch": ["moe"], "feature": ["kvpp", "chunked_prefill", "prefix_caching"], "parallel": ["TP", "PP", "EP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W8A8"], "graph_mode": ["eager"]}}, {"filepath": "four_card/model_runner_v2/test_qwen35_pp_mtp.py", "test_name": "test_qwen35_pp_mtp_full_decode_only", "card_count": 4, "models": ["Qwen/Qwen3.5-27B"], "coverage": {"arch": ["dense"], "feature": ["mtp", "aclgraph", "chunked_prefill", "long_sequence"], "parallel": ["PP", "TP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/model_runner_v2/test_qwen38_pp_mtp_prefix_cache.py", "test_name": "test_qwen38_pp_mtp_prefix_cache", "card_count": 4, "models": ["Qwen/Qwen3.8-27B"], "coverage": {"arch": ["dense"], "feature": ["mtp", "aclgraph", "prefix_caching", "chunked_prefill", "mixed_lengths"], "parallel": ["PP", "TP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/model_runner_v2/test_spec_decode_data_parallel.py", "test_name": "test_deepseek_v4_dspark_spec_decoding_dp4_full_graph", "card_count": 4, "models": [], "coverage": {"arch": ["moe"], "feature": ["dspark"], "parallel": ["DP", "EP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W4A8"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/model_runner_v2/test_spec_pp_accuracy.py", "test_name": "test_deepseek_v4_dspark_pp_accuracy", "card_count": 4, "models": [], "coverage": {"arch": ["moe"], "feature": ["spec_decode"], "parallel": ["PP", "TP", "EP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W4A8"], "graph_mode": ["eager"]}}, {"filepath": "four_card/rlhf/consistency/batch_invariant/test_qwen.py", "test_name": "test_qwen35_moe_logprobs_bitwise_batch_invariance_bs1_vs_bsN", "card_count": 4, "models": ["Qwen/Qwen3.5-35B-A3B"], "coverage": {"arch": ["moe"], "feature": ["batch_invariant", "logprobs"], "parallel": ["TP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["full_and_piecewise"]}}, {"filepath": "four_card/rlhf/consistency/batch_invariant/test_qwen.py", "test_name": "test_qwen3_moe_logprobs_bitwise_batch_invariance_bs1_vs_bsN", "card_count": 4, "models": ["Qwen/Qwen3-30B-A3B"], "coverage": {"arch": ["moe"], "feature": ["batch_invariant", "logprobs"], "parallel": ["TP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["full_and_piecewise"]}}, {"filepath": "four_card/spec_decode/test_dspark_deepseekv4.py", "test_name": "test_deepseek_v4_dspark_acceptance_tp4", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/spec_decode/test_mtp_qwen3_next.py", "test_name": "test_qwen3_next_mtp_acceptance_tp4", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/spec_decode/test_mtp_step3p5.py", "test_name": "test_step3p5_mtp_acceptance_tp8", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_data_parallel_tp2.py", "test_name": "test_a5_dp2_tp2_allgather_eplb", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_data_parallel_tp2.py", "test_name": "test_qwen3_inference_dp2_tp2", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_deepseek_v3_2_w8a8_pruning.py", "test_name": "test_moe_w8a8_tp_pp_ep_full_decode_only", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_deepseek_v3_2_w8a8_pruning.py", "test_name": "test_pd_disaggregation_w8a8_sfa_dsa_full_decode_only", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_deepseek_v3_2_w8a8_pruning.py", "test_name": "test_pd_disaggregation_w8a8_sfa_pcp_full_decode_only", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_deepseek_v4.py", "test_name": "test_deepseek_v4_w4a8_tp4_basic_greedy", "card_count": 4, "models": ["gdydems/DeepSeek-V4-Flash-w4a8-mtp"], "coverage": {"arch": ["moe"], "feature": ["mtp"], "parallel": ["TP", "EP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W4A8"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/test_deepseek_v4.py", "test_name": "test_deepseek_v4_w4a8_tp4_index_cache_freq4", "card_count": 4, "models": ["gdydems/DeepSeek-V4-Flash-w4a8-mtp"], "coverage": {"arch": ["moe"], "feature": [], "parallel": ["TP", "EP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W4A8"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/test_ec_mooncake_cross_encoder_store.py", "test_name": "test_cross_encoder_store_put_then_remote_hit", "card_count": 4, "models": [], "coverage": {"arch": ["multimodal"], "feature": [], "parallel": [], "deploy": ["epd"], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["eager"]}}, {"filepath": "four_card/test_glm5_3_flash.py", "test_name": "test_glm53flash_tp4", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_graph_mode.py", "test_name": "test_aclgraph", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_kimi_k3.py", "test_name": "test_k3_gqa_tp2_dcp_replicated_draft_kv", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_kimi_k3.py", "test_name": "test_k3_gqa_w4a8_dp2_tp2", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_kimi_k3.py", "test_name": "test_k3_mla_block5_tp4", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_kimi_k3.py", "test_name": "test_k3_mla_pd_tp2", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_kimi_k3.py", "test_name": "test_k3_mtp_image_tp4", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_kvpp_pd.py", "test_name": "test_kvpp_pd_disaggregation", "card_count": 4, "models": [], "coverage": {"arch": ["moe"], "feature": ["kvpp", "chunked_prefill", "prefix_caching"], "parallel": ["TP", "EP"], "deploy": ["pd_disaggregation"], "hardware": ["A3"], "quantization": ["W8A8"], "graph_mode": ["eager"]}}, {"filepath": "four_card/test_minimax_m3.py", "test_name": "test_minimax_m3_tp4_dummy_logprobs", "card_count": 4, "models": [], "coverage": {"arch": ["multimodal"], "feature": ["aclgraph", "logprobs"], "parallel": ["TP", "EP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W8A8"], "graph_mode": ["full_decode_only"]}}, {"filepath": "four_card/test_pipeline_parallel.py", "test_name": "test_models_pp2_dp2", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_qwen3_5.py", "test_name": "test_qwen3_5_27b_distributed_mp_tp4", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_qwen3_5.py", "test_name": "test_qwen3_5_35b_dp2_tp2_ep_sp_full_decode_only_mtp3", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_qwen3_mrv2_eplb.py", "test_name": "test_qwen3_moe_w8a8_dp2_tp2_async_eplb_accuracy", "card_count": 4, "models": [], "coverage": {"arch": ["moe"], "feature": ["eplb"], "parallel": ["DP", "TP", "EP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W8A8"], "graph_mode": ["full_and_piecewise"]}}, {"filepath": "four_card/test_qwen3_next.py", "test_name": "test_qwen3_next_distributed_mp_graph_mode_tp4", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_qwen3_next_w8a8.py", "test_name": "test_qwen3_next_w8a8dynamic_distributed_mp_tp4", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_qwen_gdn_recoverssm.py", "test_name": "test_qwen36_recoverssm_matches_mtp_baseline_and_graph", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_sequence_parallel_linear.py", "test_name": "test_sequence_parallel_moe_dp2_tp2_functional", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_sequence_parallel_linear.py", "test_name": "test_sequence_parallel_moe_dp2_tp2_precision", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_sequence_parallel_linear.py", "test_name": "test_sequence_parallel_moe_shared_expert_dp2_tp2_precision", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "four_card/test_sparse_hccl_checkpoint.py", "test_name": "test_sparse_checkpoint_matches_native_dense", "card_count": 4, "models": [], "coverage": {}}, {"filepath": "one_card/_310p/test_classification_310p.py", "test_name": "test_qwen_pooling_classify_correctness", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/_310p/test_dense_model_310p.py", "test_name": "test_qwen3_dense_tp1_w8a8_aclgraph", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/_310p/test_embedding_310p.py", "test_name": "test_bge_m3_correctness", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/_310p/test_embedding_310p.py", "test_name": "test_embed_models_correctness", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/_310p/test_embedding_310p.py", "test_name": "test_qwen3_vl_embedding_pooling", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/_310p/test_lora_310p.py", "test_name": "test_qwen35_lora_with_aclgraph_tp1_fp16", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/_310p/test_qwen35_dense_model_310p.py", "test_name": "test_qwen3_5_dense_prefix_mamba_cache_tp1_fp16", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/_310p/test_qwen35_dense_model_310p.py", "test_name": "test_qwen3_5_dense_tp1_fp16_aclgraph", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/_310p/test_sampling_temp_310p.py", "test_name": "test_qwen3_310p_topk", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/_310p/test_scoring_310p.py", "test_name": "test_cross_encoder_score_1_to_1", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/_310p/test_scoring_310p.py", "test_name": "test_cross_encoder_score_1_to_N", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/_310p/test_scoring_310p.py", "test_name": "test_cross_encoder_score_N_to_N", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/_310p/test_spec_decode_mtp_310p.py", "test_name": "test_qwen3_5_mtp_tp1_eager", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/_310p/test_vl_model_310p.py", "test_name": "test_qwen3_vl_8b_tp1_fp16", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/aclgraph/test_device_metadata.py", "test_name": "test_metadata_order_and_buffer_reuse", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/aclgraph/test_device_metadata.py", "test_name": "test_qli_metadata_rebuild_matches_inline_selection", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/compile/test_graphex_norm_quant_fusion.py", "test_name": "test_rmsnorm_quant_fusion", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/compile/test_graphex_qknorm_rope_fusion.py", "test_name": "test_rmsnorm_quant_fusion", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/compile/test_graphex_qkvnorm_rope_fusion.py", "test_name": "test_qkvnorm_rope_fusion", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/compile/test_graphex_qkvnorm_rope_fusion.py", "test_name": "test_qkvnorm_rope_fusion_real_modules", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/compile/test_norm_quant_fusion.py", "test_name": "test_rmsnorm_quant_fusion", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/lora/test_ilama_lora.py", "test_name": "test_ilama_lora", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/lora/test_llama32_lora.py", "test_name": "test_llama_lora", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/lora/test_lora_with_spec_decode.py", "test_name": "test_batch_inference_correctness", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/lora/test_olmoe_lora.py", "test_name": "test_olmoe_lora", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/lora/test_qwen35_densemodel_lora.py", "test_name": "test_qwen35_text_lora", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/lora/test_qwen3_multi_loras.py", "test_name": "test_multi_loras_with_tp_sync", "card_count": 1, "models": ["Qwen/Qwen3-0.6B"], "coverage": {"arch": ["dense"], "feature": ["lora", "multi_lora", "runtime_lora"], "parallel": ["TP"], "deploy": ["pd_mix"], "hardware": ["A2"], "quantization": ["BF16"], "graph_mode": ["eager"]}}, {"filepath": "one_card/lora/test_qwen3_reranker_lora.py", "test_name": "test_reranker_models_lora", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/lora/test_qwenvl_lora.py", "test_name": "test_qwen2vl_lora", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/lora/test_qwenvl_lora.py", "test_name": "test_qwen3vl_vision_lora", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/model_runner_v2/test_deepseek_mtp.py", "test_name": "test_mtp_spec_decoding", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/model_runner_v2/test_deepseek_v2_lite_w8a8_basic.py", "test_name": "test_deepseek_v2_lite_graph_mode", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/model_runner_v2/test_llama3_1_8b_eagle.py", "test_name": "test_eagle_spec_decoding", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/model_runner_v2/test_qwen3_0_6B_basic.py", "test_name": "test_qwen3_dense_eager_mode", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/model_runner_v2/test_qwen3_0_6B_basic.py", "test_name": "test_qwen3_dense_graph_mode", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/model_runner_v2/test_qwen3_8B.py", "test_name": "test_qwen3_eagle3_dsd", "card_count": 1, "models": [], "coverage": {"arch": ["dense"], "feature": ["eagle3"], "parallel": ["TP"], "deploy": ["pd_mix"], "quantization": [], "hardware": ["A2"], "graph_mode": ["eager"]}}, {"filepath": "one_card/model_runner_v2/test_qwen3_8b_dflash.py", "test_name": "test_dflash_spec_decoding", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/model_runner_v2/test_qwen3_8b_draft_model.py", "test_name": "test_qwen3_plain_draft_model_spec_decoding", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/model_runner_v2/test_qwen3_8b_dspark.py", "test_name": "test_dspark_probabilistic_spec_decoding", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/model_runner_v2/test_qwen3_8b_dspark.py", "test_name": "test_dspark_spec_decoding", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/model_runner_v2/test_uva.py", "test_name": "test_qwen3_dense_eager_mode", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/model_runner_v2/test_uva_prefix.py", "test_name": "test_uva_multidimensional_prefix_and_contiguous_range", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/model_runner_v2/test_uva_prefix.py", "test_name": "test_uva_prefix_and_sparse_npu", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/model_runner_v2/test_uva_prefix.py", "test_name": "test_uva_prefix_pool_reuse", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/pooling/test_classification.py", "test_name": "test_qwen_pooling_classify_correctness", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/pooling/test_d3.py", "test_name": "test_d3_pooling_matches_checkpoint_runtime", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/pooling/test_d3.py", "test_name": "test_d3_systemone_endpoint", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/pooling/test_embedding.py", "test_name": "test_bge_m3_correctness", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/pooling/test_embedding.py", "test_name": "test_causal_embed_models_using_prefix_caching_correctness", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/pooling/test_embedding.py", "test_name": "test_embed_models_correctness", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/pooling/test_scoring.py", "test_name": "test_cross_encoder_score_1_to_1", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/pooling/test_scoring.py", "test_name": "test_cross_encoder_score_1_to_N", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/pooling/test_scoring.py", "test_name": "test_cross_encoder_score_N_to_N", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/pooling/test_scoring.py", "test_name": "test_embedding_score_1_to_1", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/pooling/test_scoring.py", "test_name": "test_embedding_score_1_to_N", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/pooling/test_scoring.py", "test_name": "test_embedding_score_N_to_N", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/rlhf/consistency/test_attention_fa3.py", "test_name": "test_fa3_mixed_speculative_decoding", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/rlhf/consistency/test_attention_fa3.py", "test_name": "test_fa3_vs_fia_logprobs", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/rlhf/consistency/test_attention_fa3.py", "test_name": "test_fa3_vs_fia_mixed_lengths", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/rlhf/consistency/test_attention_fa3.py", "test_name": "test_fa3_vs_fia_single_prompt", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/rlhf/consistency/test_attention_fa3.py", "test_name": "test_fa3_vs_fia_with_chunkprefill", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/rlhf/consistency/test_fa3_mixed_batches.py", "test_name": "test_fa3_mixed_paged_attention", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/rlhf/consistency/test_fa3_mixed_batches.py", "test_name": "test_fa3_pure_prefill_reuses_query_offsets", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/rlhf/state_transitions/test_npu_device_synchronize.py", "test_name": "test_synchronize_device_drains_inflight_npu_work", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/rlhf/state_transitions/test_npu_device_synchronize.py", "test_name": "test_wake_up_does_not_return_before_npu_work_is_done", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/rlhf/state_transitions/test_pause_resume.py", "test_name": "test_pause_mode_keep_resumes_frozen_request", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/rlhf/state_transitions/test_pause_resume.py", "test_name": "test_pause_mode_wait_drains_inflight_request", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/rlhf/state_transitions/test_sleep_wake.py", "test_name": "test_sleep_level1_frees_npu_memory", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/rlhf/state_transitions/test_sleep_wake.py", "test_name": "test_sleep_level2_frees_all_discards_all", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/rlhf/state_transitions/test_sleep_wake.py", "test_name": "test_staged_wake_restores_output", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/rlhf/test_trace_replay.py", "test_name": "test_trace_replay_outputs_requested_tokens_and_scores", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/spec_decode/test_dflash.py", "test_name": "test_dflash_acceptance", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/spec_decode/test_eagle.py", "test_name": "test_qwen_eagle3_acceptance", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/spec_decode/test_extract_hidden_states.py", "test_name": "test_extract_hidden_states", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/spec_decode/test_mtp_eagle_correctness.py", "test_name": "test_deepseek_mtp", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/spec_decode/test_ngram_npu.py", "test_name": "test_mrv2_ngram_greedy_accuracy", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/spec_decode/test_ngram_npu.py", "test_name": "test_mrv2_ngram_kernel_matches_reference", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_all2allv_dispatch_host_sync.py", "test_name": "test_all2allv_split_staging_reuses_pinned_buffers_across_zero_receive_dispatch", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_attention_v1_precision.py", "test_name": "test_causal_backend_correctness", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_attention_v1_precision.py", "test_name": "test_encoder_only_backend_correctness", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_batch_job_aware_scheduler_e2e.py", "test_name": "test_batch_job_aware_scheduler_basic", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_batch_job_aware_scheduler_e2e.py", "test_name": "test_batch_job_aware_scheduler_with_async_scheduling", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_batch_job_aware_scheduler_e2e.py", "test_name": "test_batch_job_aware_scheduler_with_chunked_prefill", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_batch_job_aware_scheduler_e2e.py", "test_name": "test_batch_job_aware_scheduler_with_custom_config", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_completion_with_prompt_embeds.py", "test_name": "test_mixed_prompt_embeds_and_text", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_cpu_offloading.py", "test_name": "test_cpu_offloading", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_cpu_weight_offload.py", "test_name": "test_prefetch_offload_nd_accuracy", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_cpu_weight_offload.py", "test_name": "test_prefetch_offload_nz_graph_accuracy", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_dsv41_adaptive_graph.py", "test_name": "test_v41_runner_full_graph_replays_variable_budgets", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_ec_cpu_offload.py", "test_name": "test_ec_cpu_offloading", "card_count": 1, "models": ["Qwen/Qwen2.5-VL-7B-Instruct"], "coverage": {"arch": ["multimodal"], "feature": ["cpu_offloading"], "parallel": ["TP"], "deploy": ["pd_mix"], "hardware": ["A2"], "quantization": ["BF16"], "graph_mode": ["eager"]}}, {"filepath": "one_card/test_eplb_map_to_physical_npu.py", "test_name": "test_async_mapping_refresh_on_npu_does_not_compare_device_maps", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_eplb_map_to_physical_npu.py", "test_name": "test_map_and_operator_counts_run_on_npu_without_host_gating", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_expert_offload_a5.py", "test_name": "test_acl_graph_replay_updates_nz_slots", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_expert_offload_a5.py", "test_name": "test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_fla_lazy_imports.py", "test_name": "test_fla_imports_wait_for_worker_device_selection", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_flash_attn_precision.py", "test_name": "test_strided_paged_flash_attn_matches_golden", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gdn_block_packed_states.py", "test_name": "test_adaptive_recurrent_reads_full_state_row_after_nine_drafts", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gdn_block_packed_states.py", "test_name": "test_adaptive_single_token_capture_replays_multi_token_queries", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gdn_block_packed_states.py", "test_name": "test_adaptive_speculation_matches_independent_requests", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gdn_block_packed_states.py", "test_name": "test_conv_prefill_decode_and_speculative_updates", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gdn_block_packed_states.py", "test_name": "test_recurrent_decode_speculation_and_indexed_state_io", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gdn_checkpoint_states.py", "test_name": "test_checkpoint_prefill_matches_dense_inputs_and_restored_tail", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gdn_checkpoint_states.py", "test_name": "test_internal_state_matches_cache_roundtrip", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gdn_checkpoint_states.py", "test_name": "test_shared_exporter_preserves_ascend_conv_layout_and_mtp_slots", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gdn_layerwise_kv.py", "test_name": "test_npu_connector_observes_updated_gdn_state_after_compile", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gdn_stable_argsort.py", "test_name": "test_boolean_token_partition", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gdn_stable_argsort.py", "test_name": "test_boolean_token_partition_avoids_aicpu_fallback", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_glm5next_pooled_cache_write.py", "test_name": "test_business_shape_index_packing_in_place", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_glm5next_pooled_cache_write.py", "test_name": "test_cache_writes_with_changing_row_width_and_stride", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_glm5next_pooled_cache_write.py", "test_name": "test_cann_facing_metadata_and_tail_indices", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_glm5next_pooled_cache_write.py", "test_name": "test_padded_cache_writes_and_business_shape_index_packing", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_guided_decoding.py", "test_name": "test_guided_auto_rejects_mixed_structured_output_backends", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_guided_decoding.py", "test_name": "test_guided_json_completion_xgrammar", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_apply_temperature", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_apply_temperature_skip_zero_and_one", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_cached_draft_rejection_temperature", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_dspark_uses_ascend_gumbel", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_apply_temperature_false_nonzero", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_apply_temperature_true_nonzero", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_deterministic", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_draft_noise", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_expanded_idx_mapping", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_extreme_temperatures", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_greedy", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_greedy_apply_temp_flag_irrelevant", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_large_vocab", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_logits_cache_col", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_logits_cache_mixed_temp", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_logits_cache_req_state_idx", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_mixed_temperature", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_rejects_narrow_cache", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_shared_seed_same_request", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_single_token", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_strided_logits_cache", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_temperature_affects_distribution", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_gumbel_sampling.py", "test_name": "test_gumbel_sample_valid_token_ids", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_attention.py", "test_name": "test_c8_attention_uses_existing_native_operator", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_attention.py", "test_name": "test_c8_prolog_keeps_parent_outputs_and_hisparse_destination", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_attention.py", "test_name": "test_preprocess_writes_hisparse_mapping_once", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_attention.py", "test_name": "test_sparse_attention_reference", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_int8.py", "test_name": "test_int8_indexer_strided_store_and_selection", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_int8.py", "test_name": "test_int8_resolver_refill_attention", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_int8_prolog.py", "test_name": "test_int8_prolog_writes_match_sfa", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_integration.py", "test_name": "test_direct_target_mirror_survives_legal_draft_writes", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_integration.py", "test_name": "test_native_resolver_validates_ub_before_allocating_workspace", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_integration.py", "test_name": "test_private_host_pool_retains_pinned_storage_for_dma_writeback", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_integration.py", "test_name": "test_random_request_unions", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_integration.py", "test_name": "test_resolver_strides_padding_graph", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_integration.py", "test_name": "test_topk_2048_speculative_union_graph", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_prefill_staging.py", "test_name": "test_prefill_singleton_column_mapping_tracks_current_residency", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_prefill_staging.py", "test_name": "test_profiled_workspace_rebind_preserves_prior_length_graphs", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_hisparse_prefill_staging.py", "test_name": "test_resident_prefill_plan_shared_layers", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_kv_pool_accuracy.py", "test_name": "test_memcache_kv_pool_matches_uncached_output", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_linear_quantization.py", "test_name": "test_apply_with_npu", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_linear_quantization.py", "test_name": "test_apply_with_npu", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_linear_quantization.py", "test_name": "test_apply_with_npu", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_linear_quantization.py", "test_name": "test_apply_with_npu", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_linear_quantization.py", "test_name": "test_apply_with_npu", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_mc2_local_padding.py", "test_name": "test_local_padding_graph_replay", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_minicpm.py", "test_name": "test_minicpm", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_minimax_qknorm_rope_cache.py", "test_name": "test_cache_graph_replay_updates_slots_and_preserves_strides", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_minimax_qknorm_rope_cache.py", "test_name": "test_dspark_prepare_matches_unfused_a5_chain", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_minimax_qknorm_rope_cache.py", "test_name": "test_dynamic_cache_capacity_and_strided_positions", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_minimax_qknorm_rope_cache.py", "test_name": "test_empty_minimax_qknorm_rope_cache", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_minimax_qknorm_rope_cache.py", "test_name": "test_layout_variants_compile_once_then_reuse", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_minimax_qknorm_rope_cache.py", "test_name": "test_minimax_qknorm_rope_cache", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_minimax_qknorm_rope_cache.py", "test_name": "test_minimax_qknorm_rope_cache_core_boundaries", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_minimax_qknorm_rope_cache.py", "test_name": "test_minimax_qknorm_rope_cache_prefill", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_minimax_qknorm_rope_cache.py", "test_name": "test_request_sizes_reuse_one_compiled_variant", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_mla_fp8_decode_layout_a5.py", "test_name": "test_mla_decode_graph_replay_changed_inputs_a5", "card_count": 1, "models": [], "coverage": {"arch": [], "feature": ["fia_comparison"], "parallel": [], "deploy": [], "hardware": ["A5"], "quantization": [], "graph_mode": ["full_graph"]}}, {"filepath": "one_card/test_mla_fp8_decode_layout_a5.py", "test_name": "test_mla_decode_output_to_v_projection_a5", "card_count": 1, "models": [], "coverage": {"arch": [], "feature": ["fia_comparison"], "parallel": [], "deploy": [], "hardware": ["A5"], "quantization": [], "graph_mode": ["eager"]}}, {"filepath": "one_card/test_mla_fp8_decode_layout_a5.py", "test_name": "test_mla_fp8_v_projection_fusion_a5", "card_count": 1, "models": [], "coverage": {"arch": [], "feature": ["fia_comparison"], "parallel": [], "deploy": [], "hardware": ["A5"], "quantization": [], "graph_mode": ["eager"]}}, {"filepath": "one_card/test_mla_fp8_decode_layout_a5.py", "test_name": "test_quant_flashmla_prefill_reads_fp8_history_across_pages", "card_count": 1, "models": [], "coverage": {"arch": [], "feature": ["chunked_prefill"], "parallel": [], "deploy": [], "hardware": ["A5"], "quantization": [], "graph_mode": ["eager"]}}, {"filepath": "one_card/test_mla_precision.py", "test_name": "test_mla_backend_correctness", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_mla_prolog_head_padding.py", "test_name": "test_native_padded_q_projection_matches_unfused", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_multi_instance.py", "test_name": "test_two_instances_on_single_card", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_multistream_overlap_shared_expert.py", "test_name": "test_models_with_multistream_overlap_shared_expert", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_p2p_offloading_cache_reset.py", "test_name": "test_p2p_cache_reset_with_absent_decoder", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_packed_clone_order.py", "test_name": "test_retained_layer_clone_is_ready_and_alive", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_qwen3_5_0_8b.py", "test_name": "test_hybrid_prefix_match_unit_cached_output_consistency", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_qwen3_5_0_8b.py", "test_name": "test_mamba_ssm_multimodal_reasoning_mtp_full_decode_only", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_qwen3_8b_w8a8.py", "test_name": "test_dense_w8a8_eagle3_full_graph", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_routing_ids_graph_refresh.py", "test_name": "test_routing_ids_refresh_across_separate_graphs", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_sampler.py", "test_name": "test_qwen3_prompt_logprobs", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_sampler.py", "test_name": "test_qwen3_topk", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_sfa_v1_precision.py", "test_name": "test_sfa_sparse_flash_attention_precision", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_sparse_kv_offload_lifecycle.py", "test_name": "test_sparse_kv_offload_runner_request_lifecycle", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_swiglu_mx_quant.py", "test_name": "test_clipped_swiglu_mx_quant_graph_replay", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_swiglu_mx_quant.py", "test_name": "test_clipped_swiglu_mx_quant_numerics", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_thinking_budget.py", "test_name": "test_v2_thinking_budget_allows_tokens_before_budget", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_thinking_budget.py", "test_name": "test_v2_thinking_budget_clamps_oversized_budget", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_thinking_budget.py", "test_name": "test_v2_thinking_budget_continues_end_prefix_from_prompt", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_thinking_budget.py", "test_name": "test_v2_thinking_budget_continues_multi_token_end_marker", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_thinking_budget.py", "test_name": "test_v2_thinking_budget_forces_end_after_budget_reached", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_thinking_budget.py", "test_name": "test_v2_thinking_budget_ignores_plain_request", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_thinking_budget.py", "test_name": "test_v2_thinking_budget_incrementally_scans_long_generation", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_thinking_budget.py", "test_name": "test_v2_thinking_budget_latest_prefill_end_disables_forcing", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_thinking_budget.py", "test_name": "test_v2_thinking_budget_restores_masked_end_token", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_thinking_budget.py", "test_name": "test_v2_thinking_budget_stops_after_natural_end_marker", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_thinking_budget.py", "test_name": "test_v2_thinking_budget_uses_distinct_forced_end_marker", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_thinking_budget.py", "test_name": "test_v2_thinking_budget_uses_latest_prefill_start_boundary", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_turboquant_finalize.py", "test_name": "test_finalize_random_codes_match_scale_reference", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_turboquant_finalize.py", "test_name": "test_finalize_reuses_kernel_for_new_row_counts", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_turboquant_finalize.py", "test_name": "test_fused_scale_and_packing", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_vlm.py", "test_name": "test_multimodal_audio", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_vlm.py", "test_name": "test_multimodal_vl", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_vlm.py", "test_name": "test_whisper", "card_count": 1, "models": [], "coverage": {}}, {"filepath": "one_card/test_xlite.py", "test_name": "test_models_with_xlite_decode_only", "card_count": 1, "models": [], "coverage": {"arch": ["dense"], "feature": ["xlite"], "parallel": ["TP"], "deploy": ["pd_mix"], "hardware": ["A2"], "quantization": ["BF16"], "graph_mode": ["xlite_decode_only"]}}, {"filepath": "two_card/_310p/test_dense_model_310p.py", "test_name": "test_qwen3_dense_tp2_fp16", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/_310p/test_moe_model_310p.py", "test_name": "test_qwen3_moe_tp2_w8a8", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/_310p/test_vl_model_310p.py", "test_name": "test_qwen3_vl_8b_tp2_fp16", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/aclgraph/test_aclgraph_capture_replay.py", "test_name": "test_models_aclgraph_capture_replay_metrics_dp2", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/lora/test_ilama_lora_tp2.py", "test_name": "test_ilama_lora_tp2", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/lora/test_llama32_lora_tp2.py", "test_name": "test_llama_lora_tp2", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/lora/test_qwen35_4b_multi_lora_mtp_aclgraph.py", "test_name": "test_qwen35_4b_named_multi_lora_mtp_aclgraph", "card_count": 2, "models": ["Qwen/Qwen3.5-4B"], "coverage": {"arch": ["dense"], "feature": ["lora", "multi_lora", "fully_sharded_lora", "mtp", "aclgraph"], "parallel": ["TP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["aclgraph"]}}, {"filepath": "two_card/lora/test_qwen35_densemodel_lora_tp.py", "test_name": "test_qwen35_text_lora", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/lora/test_qwen3moe_lora.py", "test_name": "test_qwen3moe_lora_ep", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/lora/test_qwen3moe_lora.py", "test_name": "test_qwen3moe_lora_multi_id_ep", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/lora/test_qwen3moe_lora.py", "test_name": "test_qwen3moe_lora_tp", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/model_runner_v2/test_data_parallel.py", "test_name": "test_dsv2_w8a8_dp_eager_mode", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/model_runner_v2/test_data_parallel.py", "test_name": "test_dsv2_w8a8_dp_graph_mode", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/model_runner_v2/test_mamba_hybrid.py", "test_name": "test_qwen35_27b_acl_graph", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/model_runner_v2/test_mamba_hybrid.py", "test_name": "test_qwen35_27b_eager_mode", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/model_runner_v2/test_qwen3_5_eagle3.py", "test_name": "test_qwen35_9b_eagle3_acceptance_tp2", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/model_runner_v2/test_qwen3_6_dflash.py", "test_name": "test_qwen36_35b_dflash_acceptance_tp2", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/model_runner_v2/test_qwen3_6_dspark.py", "test_name": "test_qwen36_27b_dspark_acceptance_tp2", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/model_runner_v2/test_qwen3_6_dspark.py", "test_name": "test_qwen36_dspark_adaptive_gdn_full_to_zero_graph_replay", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/model_runner_v2/test_qwen3_6_mtp.py", "test_name": "test_qwen3_6_mtp_acceptance_tp2", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/model_runner_v2/test_qwen3_8_lilicorr.py", "test_name": "test_qwen38_lilicorr_tp2", "card_count": 2, "models": ["Qwen/Qwen3.8-27B"], "coverage": {"arch": ["dense"], "feature": ["spec_decode"], "parallel": ["TP"], "deploy": [], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["eager"]}}, {"filepath": "two_card/model_runner_v2/test_qwen3_8b_dspark_batch_sharded.py", "test_name": "test_qwen3_8b_dspark_adaptive_verification_batch_sharded", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/model_runner_v2/test_spec_decode_data_parallel.py", "test_name": "test_mtp_spec_decoding_dp", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_attn_res_fwd.py", "test_name": "test_attn_res_fwd_precision", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_bgmv_expand.py", "test_name": "test_bgmv_expand", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_bgmv_shrink.py", "test_name": "test_bgmv_shrink", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_chunk_gated_delta_rule_fwd_h_vllm.py", "test_name": "test_chunk_gated_delta_rule_fwd_h_kda_is_bitwise_deterministic", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_chunk_gated_delta_rule_fwd_h_vllm.py", "test_name": "test_chunk_gated_delta_rule_fwd_h_matches_reference", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_copy_and_expand_eagle_inputs.py", "test_name": "test_copy_and_expand_eagle_inputs", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_copy_and_expand_eagle_inputs.py", "test_name": "test_large_tokens_per_request", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_copy_and_expand_eagle_inputs.py", "test_name": "test_large_tokens_shift_true", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_copy_and_expand_eagle_inputs.py", "test_name": "test_minimal_case", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_copy_and_expand_eagle_inputs.py", "test_name": "test_no_rejected_tokens", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_dequant_swiglu_quant.py", "test_name": "test_npu_dequant_swiglu_quant_with_limit", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_inplace_partial_rotary_mul.py", "test_name": "test_inplace_partial_rotary_mul", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_kda_gate_cumsum_vllm.py", "test_name": "test_kda_gate_cumsum_vllm_matches_reference", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_kda_gate_cumsum_vllm.py", "test_name": "test_kda_gate_cumsum_vllm_output_metadata", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_kda_layout_swap12.py", "test_name": "test_kda_layout_swap12_matches_reference", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_kda_layout_swap12.py", "test_name": "test_kda_layout_swap12_output_metadata", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/test_moe_gating_top_k_hash.py", "test_name": "test_v41_vision_bias_and_image_sentinel", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_bad_words.py", "test_name": "test_apply_bad_words_different_shapes", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_bad_words.py", "test_name": "test_apply_bad_words_edge_cases", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_bad_words.py", "test_name": "test_apply_bad_words_no_bad_words", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_bad_words.py", "test_name": "test_apply_bad_words_token_limit", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_batch_memcpy.py", "test_name": "test_batch_memcpy", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_bincount.py", "test_name": "test_bincount", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_bincount.py", "test_name": "test_bincount_all_flag_byte_patterns", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_bincount.py", "test_name": "test_bincount_cross_program_same_word", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_bincount.py", "test_name": "test_bincount_duplicate_mapping", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_bincount.py", "test_name": "test_bincount_empty_history", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_bincount.py", "test_name": "test_bincount_issue_19958", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_bincount.py", "test_name": "test_bincount_ragged_strides", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_bincount.py", "test_name": "test_bincount_reuses_request_rows", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_bincount.py", "test_name": "test_bincount_short_request_admission", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_bincount.py", "test_name": "test_bincount_then_apply_penalties", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_bincount.py", "test_name": "test_bincount_vector_tile_boundaries", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_chunk_gated_delta_rule.py", "test_name": "test_chunk_gated_delta_rule_310_state_layout_matches_vllm", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_chunk_gated_delta_rule.py", "test_name": "test_triton_fusion_ops", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_clear_ssm_states.py", "test_name": "test_clear_ssm_states_ref_parity", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_compressor_triton.py", "test_name": "test_compressor_matches_torch", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_compressor_triton.py", "test_name": "test_empty_projected_and_ring_writes", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_compressor_triton.py", "test_name": "test_pcp_chunks_share_ring_page", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_compressor_triton.py", "test_name": "test_projected_chunks_and_replay", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_compressor_triton.py", "test_name": "test_ring_writes_match_cpu", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_compute_slot_mapping.py", "test_name": "test_ascend_block_tables_compute_slot_mappings_out", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_compute_slot_mapping.py", "test_name": "test_compute_slot_mapping_npu_kernel_cp", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_compute_token_logprobs.py", "test_name": "test_prompt_scoring_token_id_row_stride", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_compute_token_logprobs.py", "test_name": "test_topk_log_softmax_deterministic", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_compute_token_logprobs.py", "test_name": "test_topk_log_softmax_dtypes", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_compute_token_logprobs.py", "test_name": "test_topk_log_softmax_edge_cases", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_compute_token_logprobs.py", "test_name": "test_topk_log_softmax_kernel", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_compute_topk_logprobs.py", "test_name": "test_compute_topk_logprobs", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_compute_topk_logprobs.py", "test_name": "test_selected_token_rank_is_one_based", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_dflash_candidate_sampler.py", "test_name": "test_candidate_walk_preserves_conditional_scores_and_clears_old_cache", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_dflash_candidate_sampler.py", "test_name": "test_context_cache_contains_rotated_keys", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_dflash_candidate_sampler.py", "test_name": "test_probabilistic_candidate_walk_caches_realized_conditional_distribution", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_dflash_candidate_sampler.py", "test_name": "test_probabilistic_candidate_walk_matches_proposal_distribution", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_dflash_candidate_sampler.py", "test_name": "test_stable_gumbel_matches_fp64_reference", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_fused_gdn_gating.py", "test_name": "test_fused_gdn_gating_310p_parity_precision", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_gdn_prepare.py", "test_name": "test_adaptive_device_boundaries_match_generic_metadata", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_gdn_prepare.py", "test_name": "test_fused_decode_matches_generic_metadata", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_gdn_prepare.py", "test_name": "test_fused_metadata_reuses_kernel_across_batch_counts", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_glm5next_output_writeback.py", "test_name": "test_recurrent_writeback_dp_padding_graph_replay", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_glm5next_output_writeback.py", "test_name": "test_recurrent_writeback_matches_reference", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_glm5next_state_gather_npu.py", "test_name": "test_gather_fresh_and_existing_states_with_poison_npu", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_glm5next_state_gather_npu.py", "test_name": "test_gather_graph_replay_observes_changed_history_mask_and_poison", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_kda_state_copy_triton.py", "test_name": "test_kda_state_copy_address_beyond_four_gib", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_kda_state_copy_triton.py", "test_name": "test_kda_state_copy_empty_selection_and_inner_stride_rejection", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_kda_state_copy_triton.py", "test_name": "test_kda_state_copy_graph_replay_changed_indices_and_flags", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_kda_state_copy_triton.py", "test_name": "test_kda_state_copy_noncontiguous_indices_and_flags", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_kda_state_copy_triton.py", "test_name": "test_kda_state_copy_preserves_gaps_offsets_and_invalid_rows", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_kda_state_copy_triton.py", "test_name": "test_selected_count_rebinds_a_prepared_grid", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_l2norm.py", "test_name": "test_l2norm", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_log_softmax.py", "test_name": "test_topk_log_softmax_kernel", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_lora_linear.py", "test_name": "test_lora_linear_triton_accuracy", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_mamba_state_index.py", "test_name": "test_gather_and_scatter_ssm_states", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_mamba_state_index.py", "test_name": "test_rejects_empty_state_cache", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_mamba_state_index.py", "test_name": "test_rejects_overlapping_state_rows", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_min_p.py", "test_name": "test_apply_min_p_kernel", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_mrope_vit_setup.py", "test_name": "test_vit_mrope_setup", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_muls_add.py", "test_name": "test_muls_add_triton_correctness", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_mxfp_k_scale_scatter.py", "test_name": "test_empty_scatter_preserves_cache", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_mxfp_k_scale_scatter.py", "test_name": "test_graph_scatter_preserves_concurrent_transfer_to_unselected_page", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_mxfp_k_scale_scatter.py", "test_name": "test_mismatched_source_size_is_rejected_before_launch", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_mxfp_k_scale_scatter.py", "test_name": "test_padded_decode_batch_differs_only_in_the_null_slot", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_mxfp_k_scale_scatter.py", "test_name": "test_prefill_shaped_batch_is_bit_identical_to_the_read_modify_write", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_mxfp_k_scale_scatter.py", "test_name": "test_scatter_all_padding_rows_touch_only_the_null_slot", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_mxfp_k_scale_scatter.py", "test_name": "test_scatter_matches_reference_and_graph_replay", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_mxfp_k_scale_scatter.py", "test_name": "test_scatter_padding_and_real_at_nonzero_slot_coexist", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_mxfp_k_scale_scatter.py", "test_name": "test_scatter_preserves_unselected_dense_view_elements", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_mxfp_k_scale_scatter.py", "test_name": "test_scatter_valid_and_padded_slots", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_mxfp_k_scale_scatter.py", "test_name": "test_token_counts_reuse_compilation", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_penality.py", "test_name": "test_apply_penalties", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_penality.py", "test_name": "test_apply_penalties_capable_with_large_shape", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_penality.py", "test_name": "test_apply_penalties_multi_vocab_block", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_penality.py", "test_name": "test_apply_penalties_penalty_configs", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_penality.py", "test_name": "test_apply_penalties_worker_invariance", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_qsa_rmsnorm_mrope.py", "test_name": "test_qsa_rmsnorm_mrope", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_qwen4_exp_qsa.py", "test_name": "test_qsa_fia_workspace_wide_to_narrow_reuse", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_qwen4_exp_qsa.py", "test_name": "test_qsa_gbsa_preparation_ragged_noncontiguous_table", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_qwen4_exp_qsa.py", "test_name": "test_qsa_pack_supports_non_power_of_two_output_width", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_rejection_sample_v2.py", "test_name": "test_block_verification_extends_accepted_prefix", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_rejection_sample_v2.py", "test_name": "test_block_verification_keeps_greedy_results", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_rejection_sample_v2.py", "test_name": "test_block_verification_preserves_target_distribution", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_rejection_sample_v2.py", "test_name": "test_block_verification_ragged_requests_and_mapping", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_rejection_sample_v2.py", "test_name": "test_block_verification_single_bonus_only_request", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_rejection_sample_v2.py", "test_name": "test_draft_vocab_narrower_than_target_vocab", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_rejection_sample_v2.py", "test_name": "test_entropy_parameters_and_per_position_thresholds", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_rejection_sample_v2.py", "test_name": "test_entropy_verify_ragged_requests", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_rejection_sample_v2.py", "test_name": "test_entropy_verify_reduces_all_vocab_blocks", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_rejection_sample_v2.py", "test_name": "test_placeholder_draft_tokens_are_rejected", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_rejection_sample_v2.py", "test_name": "test_placeholder_recovers_from_target", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_rejection_sample_v2.py", "test_name": "test_synthetic_rejection_sample", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_block_residual_scales_target_by_accepted_prefix", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_business_vocab_shape_single_support", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_draft_vocab_dimension_must_be_contiguous", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_empty_batch_is_noop", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_entropy_verify_uses_unscaled_recovery", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_explicit_full_draft_requires_draft_logits", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_full_draft_moderate_near_cancellation_keeps_positive_residual", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_full_draft_residual_accepts_logits_dtypes", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_full_draft_residual_distribution_matches_positive_p_minus_q", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_full_draft_residual_uses_request_state_mapping", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_greedy_bonus_handles_block_tail", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_greedy_non_bonus_preserves_verification_result", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_mixed_greedy_bonus_random_bonus_and_residual_in_one_launch", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_one_hot_none_and_dummy_tensor_are_semantically_identical", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_one_hot_residual_distribution_excludes_rejected_token_and_renormalizes", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_partial_negative_inf_has_zero_probability_mass", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_ragged_requests_and_shuffled_mapping_select_correct_rows", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_random_bonus_distribution_matches_softmax", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_random_bonus_single_support_accepts_logits_dtypes", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_rejection_sample_greedy_end_to_end", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_rejection_sample_residual_is_independent_of_acceptance_draw", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_same_seed_and_position_are_deterministic", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_target_vocab_dimension_must_be_contiguous", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_resample.py", "test_name": "test_zero_vocab_is_rejected", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_rms_norm.py", "test_name": "test_triton_q_rms_correctness", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_rms_norm.py", "test_name": "test_triton_q_rms_rejects_unsupported_dim", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/ops/triton/test_temperature.py", "test_name": "test_temperature_kernel", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/pooling/test_qwen3_embedding_mrv2.py", "test_name": "test_qwen3_embedding_mrv2_pooling_a3", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/consistency/test_moe_routing_replay.py", "test_name": "test_moe_routing_replay", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/state_transitions/test_pause_device_idle.py", "test_name": "test_dp_pause_completion_implies_npu_idle", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/state_transitions/test_weight_checker.py", "test_name": "test_checksum_and_reset_cover_every_rank", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/state_transitions/test_weight_checker.py", "test_name": "test_checksum_is_stable_and_compare_reports_differences", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/state_transitions/test_weight_checker.py", "test_name": "test_checksum_keys_cover_single_rank_with_parameter_names", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/state_transitions/test_weight_checker.py", "test_name": "test_hccl_transfer_restores_reset_weights", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/state_transitions/test_weight_checker.py", "test_name": "test_invalid_request_returns_400", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/state_transitions/test_weight_checker.py", "test_name": "test_npu_ipc_transfer_restores_reset_weights", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/state_transitions/test_weight_checker.py", "test_name": "test_reset_and_reload_restores", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/weight_transfer/hccl/test_qwen_hccl.py", "test_name": "test_hccl_weight_transfer_transaction", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/weight_transfer/ipc/test_deepseek_ipc.py", "test_name": "test_npu_ipc_weight_transfer_transaction", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/weight_transfer/ipc/test_deepseek_vision_ipc.py", "test_name": "test_npu_ipc_weight_transfer_transaction", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/weight_transfer/ipc/test_glm_ipc.py", "test_name": "test_npu_ipc_weight_transfer_transaction", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/weight_transfer/ipc/test_minimax_ipc.py", "test_name": "test_minimax_m31_flash_ipc_unpacked", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/weight_transfer/ipc/test_minimax_ipc.py", "test_name": "test_minimax_m3_ipc_unpacked", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/rlhf/weight_transfer/ipc/test_qwen_ipc.py", "test_name": "test_npu_ipc_weight_transfer_transaction", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/spec_decode/test_spec_decode.py", "test_name": "test_dflash2_v2_acceptance", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/spec_decode/test_spec_decode.py", "test_name": "test_eagle3_sp_acceptance", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/spec_decode/test_spec_decode_heavy.py", "test_name": "test_hang", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/spec_decode/test_spec_decode_heavy.py", "test_name": "test_qwen36_35b_dspark_spec_decoding", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/spec_decode/test_spec_decode_heavy.py", "test_name": "test_qwen3_vwn_eagle3_tp2", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_activation.py", "test_name": "test_ascend_quick_gelu_matches_cpu_reference_on_npu", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_activation.py", "test_name": "test_ascend_silu_and_mul_matches_cpu_reference_on_npu", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_activation.py", "test_name": "test_ascend_swiglu_oai_matches_cpu_reference_on_npu", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_activation.py", "test_name": "test_swiglu_oai_forward_clamps_gate_and_up_values", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_activation.py", "test_name": "test_swiglu_oai_forward_large_input", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_activation.py", "test_name": "test_swiglu_oai_forward_matches_reference_formula", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_activation.py", "test_name": "test_swiglu_oai_forward_uses_interleaved_gate_and_up_layout", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_activation.py", "test_name": "test_swiglu_oai_forward_with_custom_alpha_and_limit_matches_reference", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_activation.py", "test_name": "test_swiglustep_and_mul_clamps_gate_and_up_values", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_activation.py", "test_name": "test_swiglustep_and_mul_large_input", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_activation.py", "test_name": "test_swiglustep_and_mul_matches_cpu_reference_on_npu", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_activation.py", "test_name": "test_swiglustep_and_mul_matches_reference_formula", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_activation.py", "test_name": "test_swiglustep_and_mul_uses_contiguous_gate_up_layout", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_activation.py", "test_name": "test_swiglustep_and_mul_validates_limit", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_activation.py", "test_name": "test_swiglustep_and_mul_with_custom_limit_matches_reference", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_cpu_offloading.py", "test_name": "test_mla_tiering_uses_one_copy_and_preserves_greedy_tokens", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_data_parallel.py", "test_name": "test_qwen3_inference_dp2", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_deepseek_multistream_moe.py", "test_name": "test_deepseek_multistream_moe_tp2", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_disaggregated_encoder.py", "test_name": "test_models", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_ec_mooncake_encoder_output.py", "test_name": "test_mooncake_staging_matches_single_server", "card_count": 2, "models": [], "coverage": {"arch": ["multimodal"], "feature": [], "parallel": [], "deploy": ["epd"], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["eager"]}}, {"filepath": "two_card/test_gemma4.py", "test_name": "test_gemma4_26b_a4b_moe_full_decode_graph", "card_count": 2, "models": ["google/gemma-4-26B-A4B-it"], "coverage": {"arch": ["moe"], "feature": [], "parallel": ["TP", "EP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["full_decode_only"]}}, {"filepath": "two_card/test_gemma4.py", "test_name": "test_gemma4_mtp_spec_decode_model_runner_v2", "card_count": 2, "models": [], "coverage": {"arch": ["dense"], "feature": ["mtp"], "parallel": ["TP"], "deploy": ["pd_mix"], "hardware": ["A5"], "quantization": ["BF16"], "graph_mode": ["full_decode_only"]}}, {"filepath": "two_card/test_gpt_oss_distributed.py", "test_name": "test_gpt_oss_distributed_tp2", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_hixl_eplb_registration.py", "test_name": "test_async_read_waits_for_previous_layer_buffer_consumption", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_hixl_eplb_registration.py", "test_name": "test_eplb_imports_in_fresh_process", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_hixl_eplb_registration.py", "test_name": "test_expandable_registration_growth_reclaim_and_rebuild", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_hixl_eplb_registration.py", "test_name": "test_failed_deregistration_terminates_workers", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_hixl_eplb_registration.py", "test_name": "test_failed_initialization_rollback_terminates_workers_through_rpc", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_hixl_eplb_registration.py", "test_name": "test_main_and_draft_share_aligned_registration_after_empty_cache", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_kvpp.py", "test_name": "test_kvpp_combined_features", "card_count": 2, "models": [], "coverage": {"arch": ["moe"], "feature": ["kvpp", "chunked_prefill", "prefix_caching", "mtp"], "parallel": ["TP", "EP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["W8A8"], "graph_mode": ["eager"]}}, {"filepath": "two_card/test_pipeline_parallel.py", "test_name": "test_models_pp2_tp2", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_prefix_caching.py", "test_name": "test_models_prefix_cache_tp2", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_qwen3_30b_a3b.py", "test_name": "test_moe_tp_ep_eplb_full_decode_only", "card_count": 2, "models": ["Qwen/Qwen3-30B-A3B"], "coverage": {"arch": ["moe"], "feature": ["eplb"], "parallel": ["TP", "EP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["full_decode_only"]}}, {"filepath": "two_card/test_qwen3_5_35b_a3b_w8a8.py", "test_name": "test_qwen3_5_35b_a3b_w8a8_tp2_without_ep", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_qwen3_6_27b_fia.py", "test_name": "test_qwen3_6_27b_multimodel_encoder_acl_graph_mrv2", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_qwen3_6_27b_fia.py", "test_name": "test_qwen3_6_27b_multimodel_fia_eager", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_qwen3_8_27b_dense_sp.py", "test_name": "test_qwen3_8_27b_dense_sequence_parallel_tp2_eager", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_qwen3_8_27b_dense_sp.py", "test_name": "test_qwen3_8_27b_dense_sequence_parallel_tp2_graph", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_qwen3_moe_eplb.py", "test_name": "test_qwen3_moe_w8a8_distributed_tp2_ep_eplb", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_qwen3_performance.py", "test_name": "test_models", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_qwen3_vl_30b_a3b_instruct.py", "test_name": "test_multimodal_reasoning_pp_full_decode_only", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_shared_expert_dp.py", "test_name": "test_deepseek_v2_lite_enable_shared_expert_dp_tp2_eager", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_shared_expert_dp_graph.py", "test_name": "test_deepseek_v2_lite_enable_shared_expert_dp_tp2_graph", "card_count": 2, "models": [], "coverage": {}}, {"filepath": "two_card/test_xlite.py", "test_name": "test_models_with_xlite_decode_only", "card_count": 2, "models": [], "coverage": {"arch": ["moe"], "feature": ["xlite"], "parallel": ["TP", "EP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["xlite_decode_only"]}}, {"filepath": "two_card/test_xlite.py", "test_name": "test_models_with_xlite_full_mode", "card_count": 2, "models": [], "coverage": {"arch": ["moe"], "feature": ["xlite"], "parallel": ["TP", "EP"], "deploy": ["pd_mix"], "hardware": ["A3"], "quantization": ["BF16"], "graph_mode": ["xlite_full"]}}];
+    const CARD_MAP = {1: '1-Card', 2: '2-Card', 4: '4-Card'};
+    const TAG_CLASS = {
+        arch: 'tag-arch', feature: 'tag-feature', parallel: 'tag-parallel',
+        deploy: 'tag-deploy', hardware: 'tag-hardware',
+        quantization: 'tag-quant', graph_mode: 'tag-graph'
+    };
+    const DIM_ORDER = ["arch", "feature", "parallel", "deploy", "hardware", "quantization", "graph_mode"];
+
+    let currentSort = {col: null, asc: true};
+
+    function buildTags(vals, cls) {
+        if (!vals || !vals.length) return '';
+        return vals.map(v => `<span class="tag ${cls}">${v}</span>`).join('');
+    }
+
+    function cardBadge(n) {
+        return `<span class="badge-card badge-${n}">${CARD_MAP[n]}</span>`;
+    }
+
+    function renderTable(records) {
+        const groups = {1: [], 2: [], 4: []};
+        for (const r of records) {
+            const c = r.card_count || 1;
+            (groups[c] = groups[c] || []).push(r);
+        }
+
+        const container = document.getElementById('table-container');
+        const countInfo = document.getElementById('count-info');
+        countInfo.textContent = `Showing ${records.length} of ${DATA.length} tests`;
+
+        if (records.length === 0) {
+            container.innerHTML = '<div class="no-results">No matching tests</div>';
+            return;
+        }
+
+        let html = '';
+        for (const card of [1, 2, 4]) {
+            const items = groups[card];
+            if (!items || !items.length) continue;
+            html += `<div class="card-group">
+                <details open>
+                    <summary>${CARD_MAP[card]} Tests (${items.length})</summary>
+                    <div class="table-wrapper">
+                        <table>
+                            <thead><tr>
+                                <th onclick="sortTable('filepath')">File</th>
+                                <th onclick="sortTable('test_name')" style="min-width:220px">Test</th>
+                                <th>Models</th>
+                                <th>Arch</th>
+                                <th>Features</th>
+                                <th>Parallel</th>
+                                <th>Deploy</th>
+                                <th>HW</th>
+                                <th>Quant</th>
+                                <th>Graph</th>
+                            </tr></thead>
+                            <tbody>`;
+            for (const r of items) {
+                const cov = r.coverage || {};
+                const isMarked = Object.values(cov).some(arr => arr && arr.length > 0);
+                const rowCls = isMarked ? '' : ' class="unmarked-row"';
+                html += `<tr${rowCls}>
+                    <td style="white-space:nowrap;font-size:.78rem">${r.filepath}</td>
+                    <td style="font-size:.8rem">${r.test_name}</td>
+                    <td>${buildTags(r.models, 'tag-model')}</td>
+                    <td>${buildTags(cov.arch, 'tag-arch')}</td>
+                    <td>${buildTags(cov.feature, 'tag-feature')}</td>
+                    <td>${buildTags(cov.parallel, 'tag-parallel')}</td>
+                    <td>${buildTags(cov.deploy, 'tag-deploy')}</td>
+                    <td>${buildTags(cov.hardware, 'tag-hardware')}</td>
+                    <td>${buildTags(cov.quantization, 'tag-quant')}</td>
+                    <td>${buildTags(cov.graph_mode, 'tag-graph')}</td>
+                </tr>`;
+            }
+            html += '</tbody></table></div></details></div>';
+        }
+        container.innerHTML = html;
+    }
+
+    function filter() {
+        const search = (document.getElementById('search-box').value || '').toLowerCase();
+        const filterCard = document.getElementById('filter-card').value;
+        const filterType = document.getElementById('filter-type').value;
+        const filterGraph = document.getElementById('filter-graph').value;
+        const showUnmarked = document.getElementById('show-unmarked').checked;
+
+        let filtered = DATA;
+        if (search) {
+            filtered = filtered.filter(r =>
+                r.filepath.toLowerCase().includes(search) ||
+                r.test_name.toLowerCase().includes(search) ||
+                (r.models || []).some(m => m.toLowerCase().includes(search)) ||
+                Object.values(r.coverage || {}).flat().some(v => v.toLowerCase().includes(search))
+            );
+        }
+        if (filterCard) {
+            const c = parseInt(filterCard);
+            filtered = filtered.filter(r => r.card_count === c);
+        }
+        if (filterType) {
+            filtered = filtered.filter(r =>
+                (r.coverage || {}).arch && r.coverage.arch.includes(filterType)
+            );
+        }
+        if (filterGraph) {
+            filtered = filtered.filter(r =>
+                (r.coverage || {}).graph_mode && r.coverage.graph_mode.includes(filterGraph)
+            );
+        }
+        if (!showUnmarked) {
+            filtered = filtered.filter(r => {
+                const cov = r.coverage || {};
+                return Object.values(cov).some(arr => arr && arr.length > 0);
+            });
+        }
+        // Combination filter (set by clicking an explorer combo count)
+        if (window._hmFilter) {
+            filtered = filtered.filter(r => {
+                const cov = r.coverage || {};
+                for (const [dim, val] of Object.entries(window._hmFilter)) {
+                    const arr = cov[dim];
+                    if (!arr || !arr.includes(val)) return false;
+                }
+                return true;
+            });
+        }
+        renderTable(filtered);
+        // Show the active combination filter with a clear link, or fall back
+        // to the explorer's coverage summary.
+        const statusEl = document.getElementById('explorer-summary');
+        if (window._hmFilter) {
+            const parts = Object.entries(window._hmFilter).map(([d,v]) => `${d}=${v}`);
+            statusEl.innerHTML = `Filtering: ${parts.join(' AND ')} ` +
+                `<a href="#" onclick="window._hmFilter=null;filter();return false;" style="color:#2563eb">✕ clear</a>`;
+        } else {
+            renderExplorerSummary();
+        }
+    }
+
+    function sortTable(col) {
+        if (currentSort.col === col) {
+            currentSort.asc = !currentSort.asc;
+        } else {
+            currentSort.col = col;
+            currentSort.asc = true;
+        }
+        const dir = currentSort.asc ? 1 : -1;
+        DATA = [...DATA].sort((a, b) => {
+            const va = a[col] || '';
+            const vb = b[col] || '';
+            return va.localeCompare(vb) * dir;
+        });
+        filter();
+    }
+
+    function exportCSV() {
+        let csv = 'File,Test,Card,Models,Arch,Feature,Parallel,Deploy,Hardware,Quantization,GraphMode\n';
+        for (const r of DATA) {
+            const cov = r.coverage || {};
+            csv += [
+                r.filepath, r.test_name, r.card_count,
+                (r.models || []).join(';'),
+                (cov.arch || []).join(';'),
+                (cov.feature || []).join(';'),
+                (cov.parallel || []).join(';'),
+                (cov.deploy || []).join(';'),
+                (cov.hardware || []).join(';'),
+                (cov.quantization || []).join(';'),
+                (cov.graph_mode || []).join(';'),
+            ].join(',') + '\n';
+        }
+        const blob = new Blob([csv], {type: 'text/csv'});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'e2e_coverage.csv';
+        a.click();
+        URL.revokeObjectURL(url);
+    }
+
+    // Shared taxonomy (injected by _render_javascript) + coverage-set helper
+    // used by the N-dim explorer.
+    const ALLOWED = {"arch": ["classification", "dense", "embedding", "mamba_ssm", "moe", "multimodal", "reranker"], "feature": ["aclgraph", "batch_invariant", "chunked_prefill", "classification_api", "compile_fusion", "cpu_offloading", "cpu_weight_offload", "dsa_pcp", "dspark", "eagle3", "eplb", "fa3", "fia_comparison", "fully_sharded_lora", "guided_decoding", "kvpp", "logprobs", "long_sequence", "lora", "mixed_lengths", "mo_routing_replay", "mtp", "multi_instance", "multi_lora", "multistream_moe", "pooling", "prefix_caching", "profiling", "prompt_embeds", "runtime_lora", "score_api", "sfa_dsa", "sfa_pcp", "sleep_wake", "spec_decode", "weight_transfer", "xlite"], "parallel": ["DCP", "DP", "EP", "PCP", "PP", "SP", "TP"], "deploy": ["epd", "pd_disaggregation", "pd_mix"], "hardware": ["310P", "A2", "A3", "A5"], "quantization": ["BF16", "FP16", "W4A8", "W8A8", "W8A8_dynamic"], "graph_mode": ["aclgraph", "eager", "full_and_piecewise", "full_decode_only", "full_graph", "piecewise", "xlite_decode_only", "xlite_full"]};
+    const DIM_LABELS_JS = {"arch": "Architecture", "feature": "Feature", "parallel": "Parallel", "deploy": "Deploy", "hardware": "Hardware", "quantization": "Quantization", "graph_mode": "Graph Mode"};
+    const INVALID = [];
+
+    function getCoverageSet(r, dim) {
+        const cov = r.coverage || {};
+        const vals = cov[dim];
+        return (vals && vals.length) ? new Set(vals) : new Set();
+    }
+
+    // Pagination state for the cross-coverage table. Covered combos can be
+    // numerous for wide selections, so rows are rendered a page at a time.
+    let explorerPage = 0;
+    const EXPLORER_PAGE_SIZE = 50;
+    // When true the explorer enumerates NOT-covered (zero-coverage) combos
+    // instead of covered ones. Zero-coverage combos are produced on demand by
+    // scanning the taxonomy Cartesian product (mixed-radix) and skipping
+    // covered + invalid combos — never materialized in full.
+    let explorerShowZero = false;
+    const ZERO_SCAN_CAP = 200000;
+
+    // Build the full value list for a dim. Every dimension enumerates from
+    // the taxonomy (ALLOWED) — multi-value dims like feature are enumerated
+    // by their single constituent values (lora, mtp, ...), and a test that
+    // declares feature="lora,mtp" matches BOTH the "lora" and "mtp" cells.
+    // This keeps the explorer consistent with the per-dimension bars and the
+    // 2-D heatmap, which all split multi-value markers into single tokens.
+    function explorerValuesFor(dim) {
+        return ALLOWED[dim] || [];
+    }
+
+    function selectedExplorerDims() {
+        return [...document.querySelectorAll('.dim-checkboxes input:checked')]
+            .map(cb => cb.value);
+    }
+
+    // Cartesian product helper
+    function cartesian(arrs) {
+        let out = [[]];
+        for (const arr of arrs) {
+            const next = [];
+            for (const combo of out) {
+                for (const v of arr) next.push([...combo, v]);
+            }
+            out = next;
+        }
+        return out;
+    }
+
+    // True iff the combo (array aligned with dims) is excluded by an
+    // INVALID_COMBOS rule. A rule is only evaluated when every dim it names is
+    // currently in dims — otherwise the rule is skipped (it can't be decided
+    // for a partial view and would over-prune).
+    function isInvalidCombo(combo, dims) {
+        const map = {};
+        for (let j = 0; j < dims.length; j++) map[dims[j]] = combo[j];
+        return INVALID.some(rule => {
+            for (const d in rule) if (!(d in map)) return false;
+            for (const d in rule) if (map[d] !== rule[d]) return false;
+            return true;
+        });
+    }
+
+    // Mixed-radix decode: index i -> combo. dims[0] is the least-significant
+    // digit. Lets the zero-coverage scan jump to any offset without
+    // materializing prior combos.
+    function decodeCombo(idx, dims) {
+        const combo = [];
+        let rem = idx;
+        for (let j = 0; j < dims.length; j++) {
+            const list = ALLOWED[dims[j]] || [];
+            combo[j] = list[rem % list.length];
+            rem = Math.floor(rem / list.length);
+        }
+        return combo;
+    }
+
+    function totalCombos(dims) {
+        let t = 1;
+        for (const d of dims) t *= (ALLOWED[d] || []).length;
+        return t;
+    }
+
+    // Scan the Cartesian product starting at startScanIdx, collecting combos
+    // that are neither covered nor invalid, up to pageSize rows. Returns the
+    // rows, the next scan offset, and exhaustion/scan-cap flags. Bounded by
+    // ZERO_SCAN_CAP so a page never scans unboundedly even when invalid rules
+    // prune most of the space.
+    function collectZeroPage(dims, coveredSet, startScanIdx, pageSize) {
+        const total = totalCombos(dims);
+        const rows = [];
+        let i = startScanIdx, scanned = 0;
+        while (i < total && rows.length < pageSize && scanned < ZERO_SCAN_CAP) {
+            const combo = decodeCombo(i, dims);
+            const key = combo.join(String.fromCharCode(1));
+            if (!coveredSet.has(key) && !isInvalidCombo(combo, dims)) rows.push(combo);
+            i++; scanned++;
+        }
+        return {
+            rows, nextScanIdx: i, exhausted: i >= total,
+            scanCapped: scanned >= ZERO_SCAN_CAP && rows.length < pageSize,
+        };
+    }
+
+    // Compute only the combinations that are actually covered by at least
+    // one test. This iterates DATA once and, per test, takes the Cartesian
+    // product of THAT test's declared value-sets (intersected with the
+    // taxonomy) — bounded by the tests' small per-dim value counts, never by
+    // the taxonomy's full product (which is 846,720 for all 7 dims). Invalid
+    // combos are skipped so a test that only covers an invalid combo does not
+    // inflate coveredCount. Zero-coverage combos are not materialized here.
+    function computeCoveredCombos(dims) {
+        const map = new Map();   // key -> { combo, count, tests }
+        const coveredSet = new Set();
+        let totalCount = 1;
+        for (const d of dims) totalCount *= (ALLOWED[d] || []).length;
+        for (const r of DATA) {
+            const sets = dims.map(d => {
+                const vals = (r.coverage || {})[d];
+                const allowed = ALLOWED[d] || [];
+                return (vals && vals.length) ? vals.filter(v => allowed.includes(v)) : [];
+            });
+            if (sets.some(s => s.length === 0)) continue;
+            let combos = [[]];
+            for (const s of sets) {
+                const next = [];
+                for (const c of combos) for (const v of s) next.push([...c, v]);
+                combos = next;
+            }
+            for (const combo of combos) {
+                if (isInvalidCombo(combo, dims)) continue;
+                // U+0001 delimiter — taxonomy tokens never contain it, so no
+                // collision between e.g. ("a|b","c") and ("a","b|c").
+                const key = combo.join(String.fromCharCode(1));
+                let entry = map.get(key);
+                if (!entry) { entry = { combo, count: 0, tests: [] }; map.set(key, entry); }
+                entry.count++;
+                entry.tests.push(r);
+                coveredSet.add(key);
+            }
+        }
+        const covered = [...map.values()];
+        const coveredCount = covered.length;
+        return { covered, coveredCount, coveredSet, totalCount };
+    }
+
+    function renderExplorerSummary() {
+        // Show the covered-combo count for the currently selected dims.
+        // Deliberately does NOT report a total/zero-coverage count: computing
+        // the valid total requires enumerating the taxonomy Cartesian product
+        // (846,720 for all 7 dims) minus invalid combos — too expensive. The
+        // concrete zero-coverage list is produced on demand via the
+        // "Show zero-coverage" toggle, which paginates that scan.
+        const dims = selectedExplorerDims();
+        const summary = document.getElementById('explorer-summary');
+        if (dims.length < 2) { summary.textContent = ''; return; }
+        const { coveredCount } = computeCoveredCombos(dims);
+        summary.innerHTML = `<b>${coveredCount}</b> covered combinations` +
+            (coveredCount === 0 ? ' — none for this selection' : '');
+    }
+
+    function renderExplorer() {
+        const dims = selectedExplorerDims();
+        const container = document.getElementById('explorer-table');
+        const summary = document.getElementById('explorer-summary');
+
+        // Reset pagination on every re-render (toggle / preset / clear /
+        // zero-coverage switch).
+        explorerPage = 0;
+
+        if (dims.length < 2) {
+            container.innerHTML = '<div style="color:#999;padding:12px">'
+                + 'Select at least 2 dimensions to compute cross-coverage.</div>';
+            summary.textContent = '';
+            return;
+        }
+
+        const { covered, coveredCount, coveredSet, totalCount } = computeCoveredCombos(dims);
+
+        // Only overwrite the summary line when no combination filter is active
+        // — otherwise filter() owns it to show the "✕ clear" link.
+        if (!window._hmFilter) {
+            summary.innerHTML = `<b>${coveredCount}</b> covered combinations` +
+                (coveredCount === 0 ? ' — none for this selection' : '');
+        }
+
+        // Sort covered combos: count desc, then by combo values (asc). Only
+        // covered combos are sorted/rows — zero-coverage is enumerated on demand.
+        covered.sort((a, b) => {
+            if (b.count !== a.count) return b.count - a.count;
+            return a.combo.join('|').localeCompare(b.combo.join('|'));
+        });
+
+        // Shared state for the pagination renderers. zeroScanIdx is the
+        // cursor for the zero-coverage scan (Load more resumes from it).
+        window._explorerState = { covered, coveredSet, dims, totalCount, coveredCount, zeroScanIdx: 0 };
+        container.innerHTML = '';
+        renderExplorerPage();
+    }
+
+    // Render one page of the cross-coverage table. On page 0 it builds the
+    // table skeleton (a single '#' column — see bug fix below); subsequent
+    // pages just append rows via renderExplorerRows. In zero-coverage mode it
+    // scans the taxonomy product on demand for not-covered combos.
+    function renderExplorerPage() {
+        const state = window._explorerState;
+        if (!state) return;
+        const { dims } = state;
+        const container = document.getElementById('explorer-table');
+
+        if (explorerPage === 0) {
+            // Header: ONE '#' column total (previously one per dim, all
+            // showing the identical per-combo count — pure redundancy).
+            let html = '<table class="combo-table"><thead><tr>';
+            for (const d of dims) html += `<th>${DIM_LABELS_JS[d]}</th>`;
+            html += '<th>#</th>';
+            html += '<th style="min-width:200px">Tests</th></tr></thead><tbody></tbody></table>';
+            html += '<div id="explorer-pager"></div>';
+            container.innerHTML = html;
+        }
+
+        if (explorerShowZero) {
+            const { coveredSet, dims: d2 } = state;
+            const scanFrom = explorerPage === 0 ? 0 : state.zeroScanIdx;
+            const { rows, nextScanIdx, exhausted, scanCapped } =
+                collectZeroPage(d2, coveredSet, scanFrom, EXPLORER_PAGE_SIZE);
+            state.zeroScanIdx = nextScanIdx;
+            renderZeroRows(rows, d2);
+            renderZeroPager(rows.length, exhausted, scanCapped, nextScanIdx, state.totalCount);
+        } else {
+            const start = explorerPage * EXPLORER_PAGE_SIZE;
+            const end = Math.min(start + EXPLORER_PAGE_SIZE, state.covered.length);
+            renderExplorerRows(start, end);
+            renderExplorerPager(end);
+        }
+    }
+
+    // Append rows [start, end) of the covered-combos table.
+    function renderExplorerRows(start, end) {
+        const state = window._explorerState;
+        if (!state) return;
+        const { covered, dims } = state;
+        const tbody = document.querySelector('#explorer-table tbody');
+        if (!tbody) return;
+        let html = '';
+        for (let i = start; i < end; i++) {
+            const { combo, count, tests } = covered[i];
+            const comboJson = JSON.stringify(combo).replace(/'/g, "&#39;");
+            const dimsJson = JSON.stringify(dims);
+            html += `<tr data-combo='${comboJson}' data-dims='${dimsJson}'>`;
+            for (let j = 0; j < dims.length; j++) {
+                const val = combo[j] || '<span style="color:#cbd5e1">(empty)</span>';
+                html += `<td><span class="combo-val">${val}</span></td>`;
+            }
+            // ONE count cell per row (after all dim columns).
+            html += `<td><span class="combo-count">${count}</span></td>`;
+            const testStr = tests.slice(0, 5).map(t => t.test_name).join(', ') +
+                (tests.length > 5 ? ` … (+${tests.length - 5})` : '');
+            html += `<td><div class="combo-tests">${testStr || '—'}</div></td></tr>`;
+        }
+        if (start === 0) tbody.innerHTML = html;
+        else tbody.insertAdjacentHTML('beforeend', html);
+    }
+
+    // Append zero-coverage rows. These are display-only (no data-combo, so the
+    // delegated click handler ignores them) and rendered greyed via tr.zero.
+    function renderZeroRows(rows, dims) {
+        const tbody = document.querySelector('#explorer-table tbody');
+        if (!tbody) return;
+        let html = '';
+        for (const combo of rows) {
+            html += `<tr class="zero">`;
+            for (let j = 0; j < dims.length; j++) {
+                const val = combo[j] || '<span style="color:#cbd5e1">(empty)</span>';
+                html += `<td><span class="combo-val">${val}</span></td>`;
+            }
+            html += `<td><span class="combo-count">0</span></td>`;
+            html += `<td><div class="combo-tests">—</div></td></tr>`;
+        }
+        if (window._explorerState && explorerPage === 0) tbody.innerHTML = html;
+        else tbody.insertAdjacentHTML('beforeend', html);
+    }
+
+    // Render/refresh the "Load more" pager below the table (covered mode).
+    function renderExplorerPager(renderedCount) {
+        const state = window._explorerState;
+        if (!state) return;
+        const total = state.covered.length;
+        const pager = document.getElementById('explorer-pager');
+        if (!pager) return;
+        if (renderedCount >= total) {
+            pager.innerHTML = `<span style="color:#999;font-size:.78rem;padding:6px 10px">` +
+                `Showing all ${total} covered combinations</span>`;
+            return;
+        }
+        pager.innerHTML = `<button class="ghost" id="explorer-load-more" style="margin:8px 0">` +
+            `Load more (showing ${renderedCount} of ${total})</button>`;
+        document.getElementById('explorer-load-more').addEventListener('click', () => {
+            explorerPage++;
+            const start = explorerPage * EXPLORER_PAGE_SIZE;
+            const end = Math.min(start + EXPLORER_PAGE_SIZE, state.covered.length);
+            renderExplorerRows(start, end);
+            renderExplorerPager(end);
+        });
+    }
+
+    // Pager for zero-coverage mode. Shows progress across the taxonomy
+    // product (scanned / total) and a Load-more that resumes the scan.
+    function renderZeroPager(rowsLen, exhausted, scanCapped, scannedIdx, totalCombos) {
+        const pager = document.getElementById('explorer-pager');
+        if (!pager) return;
+        if (exhausted) {
+            pager.innerHTML = `<span style="color:#999;font-size:.78rem;padding:6px 10px">` +
+                `End of zero-coverage combinations (scanned all ${totalCombos})</span>`;
+            return;
+        }
+        if (scanCapped) {
+            pager.innerHTML = `<span style="color:#b45309;font-size:.78rem;padding:6px 10px">` +
+                `Scan limit (${ZERO_SCAN_CAP}) reached this page — narrow the selection ` +
+                `or add INVALID_COMBOS rules to prune more.</span>`;
+            return;
+        }
+        pager.innerHTML = `<button class="ghost" id="explorer-load-more" style="margin:8px 0">` +
+            `Load more zero-coverage (scanned ${scannedIdx} / ${totalCombos})</button>`;
+        document.getElementById('explorer-load-more').addEventListener('click', () => {
+            explorerPage++;
+            renderExplorerPage();
+        });
+    }
+
+    function toggleExplorerDim(cb) {
+        cb.closest('label').classList.toggle('checked', cb.checked);
+        renderExplorer();
+    }
+
+    function selectExplorerPreset(name) {
+        const presets = {
+            arch_quant_graph: ['arch', 'quantization', 'graph_mode'],
+            arch_feature_hw: ['arch', 'feature', 'hardware'],
+            feature_par_graph: ['feature', 'parallel', 'graph_mode'],
+            all: DIM_ORDER,
+        };
+        const target = presets[name] || [];
+        document.querySelectorAll('.dim-checkboxes input').forEach(cb => {
+            cb.checked = target.includes(cb.value);
+            cb.closest('label').classList.toggle('checked', cb.checked);
+        });
+        renderExplorer();
+    }
+
+    // Toggle between covered and zero-coverage enumeration. renderExplorer
+    // resets the page/scan cursor, so flipping is always a clean restart.
+    function toggleZeroCoverage() {
+        explorerShowZero = document.getElementById('show-zero-coverage').checked;
+        renderExplorer();
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+        filter();
+        document.getElementById('search-box').addEventListener('input', () => {
+            window._hmFilter = null;
+            filter();
+        });
+        document.getElementById('filter-card').addEventListener('change', filter);
+        document.getElementById('filter-type').addEventListener('change', filter);
+        document.getElementById('filter-graph').addEventListener('change', filter);
+        document.getElementById('show-unmarked').addEventListener('change', filter);
+        // N-dim explorer: default to arch x quantization x graph_mode
+        ['arch', 'quantization', 'graph_mode'].forEach(d => {
+            const cb = document.querySelector(`.dim-checkboxes input[value="${d}"]`);
+            if (cb) { cb.checked = true; cb.closest('label').classList.add('checked'); }
+        });
+        renderExplorer();
+        document.querySelectorAll('.dim-checkboxes input').forEach(cb =>
+            cb.addEventListener('change', () => toggleExplorerDim(cb)));
+        // Delegated click on any covered combo's count -> filter the test
+        // matrix to that exact combo. Registered once here (not per render)
+        // so it survives pagination row replacement. Zero-coverage rows carry
+        // no data-combo (display-only) and are skipped.
+        document.getElementById('explorer-table').addEventListener('click', (e) => {
+            const el = e.target.closest('.combo-count');
+            if (!el) return;
+            const tr = el.closest('tr');
+            if (!tr || !tr.dataset.combo) return;
+            const combo = JSON.parse(tr.dataset.combo);
+            const dimsList = JSON.parse(tr.dataset.dims);
+            document.getElementById('search-box').value = '';
+            window._hmFilter = {};
+            for (let k = 0; k < dimsList.length; k++) {
+                const v = combo[k];
+                if (v) window._hmFilter[dimsList[k]] = v;
+            }
+            document.getElementById('show-unmarked').checked = false;
+            filter();
+            document.getElementById('table-container').scrollIntoView({behavior: 'smooth', block: 'start'});
+        });
+    });
+</script>
+</body>
+</html>
