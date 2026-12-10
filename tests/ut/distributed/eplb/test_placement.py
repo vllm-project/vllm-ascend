@@ -50,7 +50,6 @@ def test_snapshot_write_target_and_optional_draft(tmp_path: Path):
         (lambda s: s.update(extra=1), "must contain"),
         (lambda s: s["target"].update(model="unexpected"), "must contain exactly"),
         (lambda s: s["target"].update(physical_to_logical_map=[[0, 1, 2, 0, 1, 2]]), "cover every"),
-        (lambda s: s["target"].update(physical_to_logical_map=[[0, 0, 1, 2, 3, 1]]), "duplicate logical experts"),
         (lambda s: s["target"].update(physical_to_logical_map=[[False, 1, 2, 0, 1, 3]]), "invalid logical expert"),
         (lambda s: s["target"].update(physical_to_logical_map=[[0, 1, 2, 3]]), "slot count"),
     ],
@@ -60,6 +59,17 @@ def test_validate_placement_snapshot_rejects_invalid_data(mutator, pattern: str)
     mutator(data)
     with pytest.raises(ValueError, match=pattern):
         validate_placement_snapshot(data)
+
+
+def test_validate_placement_snapshot_tolerates_intra_rank_duplicates(caplog):
+    # a dynamic rearrangement may place both slots of one logical expert
+    # on the same rank: warn and accept (coverage and ID-range stay hard
+    # checks), so the export chain keeps working for such targets
+    data = _snapshot()
+    data["target"].update(physical_to_logical_map=[[0, 0, 1, 2, 3, 1]])
+    with caplog.at_level("WARNING", logger="vllm"):
+        validate_placement_snapshot(data)
+    assert "duplicate logical experts" in caplog.text
 
 
 def test_atomic_write_preserves_previous_snapshot_on_failure(tmp_path: Path):
