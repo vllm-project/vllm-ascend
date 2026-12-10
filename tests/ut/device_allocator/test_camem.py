@@ -240,6 +240,19 @@ class TestCaMem(PytestBase):
 
         mock_unmap.assert_called_once_with(data.handle)
 
+    def test_trim_real_pool_release_after_idle_allocation(self, _npu_camem_allocator):
+        allocator = _npu_camem_allocator
+        with allocator.use_memory_pool("trim_real"):
+            tensor = torch.empty(4096, dtype=torch.uint8, device="npu")
+            ptr = tensor.data_ptr()
+            del tensor
+            gc.collect()
+
+        # Exiting the context trims the now-idle segment. Dropping the pool
+        # must not invoke a second my_free callback for the trimmed handle.
+        assert ptr not in allocator.pointer_to_data
+        allocator.release_pools()
+
     @patch("vllm_ascend.device_allocator.camem.torch.cuda.synchronize")
     @patch("vllm_ascend.device_allocator.camem.torch.npu.synchronize")
     def test_python_malloc_and_free_callback(self, mock_npu_sync, mock_cuda_sync):
