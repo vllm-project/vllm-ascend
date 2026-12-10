@@ -181,10 +181,10 @@ class TestStandardConnectorHooks(unittest.TestCase):
             name = f"model.layers.{layer}.v41_attn" if layer < 12 else f"model.mtp.layers.{layer - 12}.v41_attn"
             conn.wait_for_layer_load(name)
             conn.save_kv_layer(name, [], None)
-        self.assertTrue(store.published)  # the final layer hook completed the save
         conn.finish_forward()
         conn.wait_for_save()
         conn.get_finished(set())
+        conn.handle_preemptions(meta)
         self.assertTrue(store.published)
         self.assertFalse(store.leases)
 

@@ -43,7 +43,10 @@ from vllm_ascend.utils import get_kv_cache_tensor_layers
 WriteAddresses = tuple[list[int], list[int], list[int]]
 
 
-def _contiguous_page_ranges(local_ids: Sequence[int], remote_ids: Sequence[int]):
+def _contiguous_page_ranges(
+    local_ids: Sequence[int] | npt.NDArray[np.uint64],
+    remote_ids: Sequence[int] | npt.NDArray[np.uint64],
+):
     """Return the lowest page IDs and page count for each run of matching full pages."""
     local = np.asarray(local_ids, dtype=np.uint64)
     remote = np.asarray(remote_ids, dtype=np.uint64)
@@ -502,13 +505,18 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
 def _push_pages(req: LayerTransferRequest, tokens: int) -> Iterator[tuple[int, int, int, int]]:
     page_start = req.start_token // tokens * tokens
     for local_id, remote_id in zip(req.local_block_ids, req.remote_block_ids, strict=True):
-        yield local_id, remote_id, max(0, req.start_token - page_start), min(tokens, req.end_token - page_start)
+        yield (
+            int(local_id),
+            int(remote_id),
+            max(0, req.start_token - page_start),
+            min(tokens, req.end_token - page_start),
+        )
         page_start += tokens
 
 
 def _full_push_ranges(
-    local_ids: Sequence[int],
-    remote_ids: Sequence[int],
+    local_ids: npt.NDArray[np.uint64],
+    remote_ids: npt.NDArray[np.uint64],
     source: tuple[int, int],
     destination: tuple[int, int],
     page_bytes: int,
@@ -520,8 +528,7 @@ def _full_push_ranges(
         local, remote, counts = _contiguous_page_ranges(local_ids, remote_ids)
         sizes = counts * page_bytes
     else:
-        local = np.fromiter(local_ids, dtype=np.uint64)
-        remote = np.fromiter(remote_ids, dtype=np.uint64)
+        local, remote = local_ids, remote_ids
         sizes = np.full(len(local), page_bytes, dtype=np.int64)
     sources = np.uint64(src_base) + local * np.uint64(src_stride)
     destinations = np.uint64(dst_base) + remote * np.uint64(dst_stride)
@@ -552,8 +559,8 @@ def _append_page_writes(
             lengths.append(size)
 
     def append_page(index: int, start: int, stop: int) -> None:
-        src = source[0] + req.local_block_ids[index] * source[1]
-        dst = destination[0] + req.remote_block_ids[index] * destination[1]
+        src = source[0] + int(req.local_block_ids[index]) * source[1]
+        dst = destination[0] + int(req.remote_block_ids[index]) * destination[1]
         # One packed Indexer slot is [all keys][all scales]. Clip each plane
         # separately on a partial page and send the whole slot on a full page.
         for width in (sum(widths),) if (start, stop) == (0, tokens) else widths:

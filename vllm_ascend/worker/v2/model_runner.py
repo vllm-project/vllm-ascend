@@ -140,7 +140,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     skip_ring_state_update,
 )
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
-from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, align_mamba_prefill_checkpoints
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -1204,6 +1204,9 @@ class NPUModelRunner(GPUModelRunner):
             self.input_buffers.input_ids[num_tokens:num_tokens_after_padding].zero_()
             self.input_buffers.positions[num_tokens:num_tokens_after_padding].zero_()
         input_batch = AscendInputBatch(
+            mamba_prefill_checkpoints=align_mamba_prefill_checkpoints(
+                getattr(scheduler_output, "mamba_prefill_checkpoints", None), req_ids
+            ),
             req_ids=req_ids,
             num_reqs=num_reqs,
             num_reqs_after_padding=num_reqs_padded,
@@ -1381,6 +1384,11 @@ class NPUModelRunner(GPUModelRunner):
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
         skip_ring = bool(kwargs.pop("skip_gdn_state_update", False))
+        # An idle DP lockstep forward must keep recording: its experts
+        # execute the tokens the other ranks dispatched, and gate-clearing
+        # the forward would drop exactly that load from the rearrangement.
+        keep_eplb_recording = bool(kwargs.pop("keep_eplb_recording", False))
+        recording_ctx = self.eplb.idle_dummy_recording() if keep_eplb_recording else nullcontext()
         # Adaptive verification profiles eager tail sizes after graph capture.
         # Use balanced dummy routing, as the initial memory profile does, so a
         # synthetic router hotspot cannot exhaust one EP rank during startup.
@@ -1397,6 +1405,7 @@ class NPUModelRunner(GPUModelRunner):
             self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
             skip_ring_state_update(skip_ring),
             load_balance_ctx,
+            recording_ctx,
         ):
             output = super()._dummy_run(
                 num_tokens,

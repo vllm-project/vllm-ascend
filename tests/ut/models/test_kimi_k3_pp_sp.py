@@ -195,6 +195,10 @@ class BaseDecoder(nn.Module):
         return self.mlp(hidden_states), residual
 
 
+class KDAAttention(nn.Module):
+    pass
+
+
 class Collectives:
     """Blocking TP collectives with distinct rank data, also for empty shards."""
 
@@ -240,6 +244,7 @@ def runtime(monkeypatch):
         "BaseModel": BaseModel,
         "BaseDecoder": BaseDecoder,
         "BaseMLP": BaseMLP,
+        "AscendKimiK3DeltaAttention": KDAAttention,
         "bisect_left": bisect_left,
         "model_parallel_is_initialized": lambda: True,
         "IntermediateTensors": IntermediateTensors,
@@ -364,6 +369,43 @@ def make_model(namespace, context, start, end, block_size, sp, materialized):
     model.output_attn_res_proj = SimpleNamespace(weight=torch.ones(1, 3) * 0.1)
     model.output_attn_res_norm = SimpleNamespace(weight=torch.ones(3), variance_epsilon=1e-5)
     return model
+
+
+@pytest.mark.parametrize("num_tokens,num_pad_rows", [(32, 0), (40, 8)])
+def test_kda_pads_projection_before_reduce_scatter(runtime, num_tokens, num_pad_rows):
+    namespace, context = runtime
+    context.tp = 16
+    shard_size = (num_tokens + num_pad_rows) // context.tp
+    projection = torch.arange(num_tokens * 3, dtype=torch.float32).view(num_tokens, 3)
+    expected = torch.nn.functional.pad(projection, (0, 0, 0, num_pad_rows))
+    calls = []
+
+    class Attention(KDAAttention):
+        def forward(self, *, hidden_states, positions):
+            assert hidden_states.shape[0] == positions.shape[0] == num_tokens
+            return projection
+
+    def pad_rows(tensor, padding):
+        calls.append("pad")
+        assert padding == num_pad_rows
+        return torch.nn.functional.pad(tensor, (0, 0, 0, padding))
+
+    def reduce_scatter(tensor):
+        calls.append("reduce_scatter")
+        torch.testing.assert_close(tensor, expected, rtol=0, atol=0)
+        return tensor[:shard_size]
+
+    namespace["pad_rows"] = pad_rows
+    namespace["sp_all_gather"] = lambda tensor: tensor.repeat(context.tp, 1)
+    namespace["sp_reduce_scatter"] = reduce_scatter
+    layer = make_model(namespace, context, 0, 1, 2, True, False).layers[0]
+    layer.self_attn = Attention()
+    layer.mlp = nn.Identity()
+    hidden_states = torch.ones(shard_size, 3)
+    block_residual = torch.zeros(shard_size, 1, 3)
+    layer.forward_attn_residual(torch.arange(num_tokens), hidden_states, block_residual, None)
+
+    assert calls == (["pad", "reduce_scatter"] if num_pad_rows else ["reduce_scatter"])
 
 
 @pytest.fixture

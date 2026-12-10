@@ -23,19 +23,22 @@ per-head static V descale). One QFA call per step covers decode and
 prefill alike.
 """
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
+from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
 
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
-from vllm_ascend.device.device_config import get_ascend_device_type
-from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.utils import logger
+from vllm_ascend.attention.utils import notify_kv_cache_written
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
+from vllm_ascend.worker.utils import make_page_strided_cache_view
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import FullAttentionSpec
@@ -77,9 +80,22 @@ def qfa_int8_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
     Mirrors mxfp_cache_spec: keep the real D and the scheduler block size,
     raise ``state_content_bytes`` so the packet's extra FP32 section is
     accounted for in page_size_bytes.
-    """
-    from dataclasses import replace
 
+    The packet geometry is validated here, at planning time, so unsupported
+    shapes fail at startup instead of at the first cache write: the head
+    size must be a multiple of the 32-byte lane width (the packet layout),
+    and the KV head count and fragment count (head_size // 32) must be
+    powers of two -- the latter comes from the scatter kernels' ``tl.arange``
+    ranges, not from the attention operator itself.
+    """
+    num_frags = spec.head_size // 32
+    if spec.head_size % 32 or not (_is_pow2(spec.num_kv_heads) and _is_pow2(num_frags)):
+        raise ValueError(
+            "QFA INT8 requires a multiple-of-32 head size (the packet's 32-byte "
+            "lanes) and power-of-two KV head and fragment counts (head_size // 32, "
+            "from the scatter kernels' tl.arange ranges, not the attention operator): "
+            f"got heads={spec.num_kv_heads}, head_size={spec.head_size}."
+        )
     packet_bytes = qfa_int8_page_size_bytes(spec.num_kv_heads, spec.block_size, spec.head_size)
     content_bytes = packet_bytes // (spec.block_size * spec.num_kv_heads)
     return replace(spec, dtype=torch.int8, state_content_bytes=content_bytes)
@@ -122,26 +138,6 @@ def qfa_int8_paged_cache_views(
     if base_offset % 4:
         raise ValueError("QFA INT8 raw cache base offset must be 4-byte aligned for the FP32 descale view.")
 
-    def _strided_view(shape, offset_bytes, elem_dtype, elem_size):
-        # Per-axis strides in elements: dims 1.. contiguous, dim0 = packet pitch.
-        tail = []
-        inner = 1
-        for dim in reversed(shape[1:]):
-            tail.append(inner)
-            inner *= dim
-        tail.reverse()
-        strides = (pitch // elem_size, *tail)
-        # ``as_strided`` takes an absolute offset in ``elem_dtype`` units,
-        # while the base and section offsets are both in bytes: combine in
-        # bytes, then convert once.
-        storage_offset = (base_offset + offset_bytes) // elem_size
-        return torch.as_strided(
-            raw_tensor.view(torch.uint8).view(elem_dtype),
-            shape,
-            strides,
-            storage_offset=storage_offset,
-        )
-
     nz_shape = (
         num_kernel_blocks,
         num_kv_heads,
@@ -151,9 +147,9 @@ def qfa_int8_paged_cache_views(
     )
     kd_shape = (num_kernel_blocks, num_kv_heads, block_size, 1)
     return (
-        _strided_view(nz_shape, 0, torch.int8, 1),  # K payload
-        _strided_view(kd_shape, k_elems, torch.float32, 4),  # K descale
-        _strided_view(nz_shape, k_elems + 4 * kd_elems, torch.int8, 1),  # V payload
+        make_page_strided_cache_view(raw_tensor, nz_shape, torch.int8, pitch, 0),
+        make_page_strided_cache_view(raw_tensor, kd_shape, torch.float32, pitch, k_elems),
+        make_page_strided_cache_view(raw_tensor, nz_shape, torch.int8, pitch, k_elems + 4 * kd_elems),
     )
 
 
@@ -178,19 +174,15 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     silently detour to a different numerics path).
     """
 
-    _logged = False
-
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._validate_supported_config()
-        if not AscendQFA3Int8Impl._logged:
-            logger.info(
-                "A3 QFA INT8 KV cache attention enabled (--kv-cache-dtype "
-                "int8 with the QK_INT8_DYNAMIC_V_INT8 quant_type); one QFA "
-                "call per step for decode and prefill alike. KV written via "
-                "the triton scatter kernels over the packet views."
-            )
-            AscendQFA3Int8Impl._logged = True
+        logger.info_once(
+            "A3 QFA INT8 KV cache attention enabled (--kv-cache-dtype "
+            "int8 with the QK_INT8_DYNAMIC_V_INT8 quant_type); one QFA "
+            "call per step for decode and prefill alike. KV written via "
+            "the triton scatter kernels over the packet views."
+        )
         # Capture-safe constant: created lazily on first use (the eager
         # warmup run always precedes graph capture) and then reused at a
         # stable address -- replaying a graph must never repeat a
@@ -217,7 +209,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
                 "planning, backend selection, and scale loading all follow the "
                 "global scheme, so a skipped layer would still be rewritten as INT8."
             )
-        if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+        if not get_current_hardware_profile().supports(HardwareCapability.QFA_INT8_PAGED_ATTENTION):
             raise NotImplementedError(
                 "A3 QFA INT8 requires A2/A3 hardware: the quant_flash_attn INT8 "
                 "paged operator (quant_mode=12) has no kernel for this device."
@@ -369,13 +361,16 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # Per-token-head dynamic K quantization: payload + FP32 descale [T, N].
         k_int8, k_descale_tok = torch_npu.npu_dynamic_quant(key[:num_actual_tokens], dst_type=torch.int8)
         # V static per-head scale: the calibrated fa_v.scale channel
-        # (layer.v_cache_scale, ones fallback for uncalibrated weights).
-        v_scale = self._layer_v_scale(attn_metadata)
-        v_int8 = torch.clamp(
-            torch.round(value[:num_actual_tokens].float() / v_scale.view(1, -1, 1)),
-            -QFA_INT8_SCALE_LEVEL,
-            QFA_INT8_SCALE_LEVEL,
-        ).to(torch.int8)
+        # (layer.v_cache_scale, ones fallback for uncalibrated weights). The
+        # fused npu_quantize replaces the manual round/clamp/cast chain
+        # (probe-verified bit-exact on in-range values; out-of-range tokens
+        # saturate to the int8 domain edge instead of the +/-127 clamp).
+        # forward resolves the scale once and passes it here; a bare caller
+        # without one falls back to the per-layer resolution.
+        v_scale = kwargs.get("v_scale")
+        if v_scale is None:
+            v_scale = self._layer_v_scale(None)
+        v_int8 = torch_npu.npu_quantize(value[:num_actual_tokens], v_scale, None, torch.int8, axis=1, div_mode=True)
 
         slot_mapping = attn_metadata.slot_mapping[:num_actual_tokens]
         pages, pos = self._step_slot_index(attn_metadata, slot_mapping, k_nz.shape[3])
@@ -391,19 +386,16 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         scatter_kv_payload(v_int8, v_nz, (pages, pos))
         scatter_k_descale(k_descale_tok, k_descale, (pages, pos))
 
-        from vllm_ascend.attention.attention_v1 import notify_kv_cache_written
-
         notify_kv_cache_written()
         return query, key, value, output
 
-    def _layer_v_scale(self, attn_metadata: AscendMetadata) -> torch.Tensor:
-        """Static per-head V scale for the current layer.
+    def _layer_v_scale(self, layer) -> torch.Tensor:
+        """Static per-head V scale for the given attention layer.
 
         Reads layer.v_cache_scale (the fa_v.scale calibration channel) and
         falls back to a capture-safe cached ones tensor when the checkpoint
         carries no calibrated keys.
         """
-        layer = getattr(attn_metadata, "qfa_int8_current_layer", None)
         scale = getattr(layer, "v_cache_scale", None) if layer is not None else None
         if scale is not None and scale.numel() == self.num_kv_heads:
             return scale.data.to(torch.float32)
@@ -441,9 +433,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
                 f"A3 QFA INT8 requires a (k, k_descale, v) packet cache tuple, got length {len(kv_cache)}."
             )
 
-        # Expose the layer for the write path's V scale resolution.
-        attn_metadata.qfa_int8_current_layer = layer
-
         num_tokens = attn_metadata.num_actual_tokens
         if num_tokens <= 0:
             return output
@@ -453,10 +442,14 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # singleton exists only for Mooncake's per-block shape dispatch.
         k_descale = k_descale_4d.squeeze(-1)
 
+        # One resolution per step: the write path and the attention call
+        # consume the same per-layer V scale.
+        v_scale = self._layer_v_scale(layer)
+
         # KV-sharing consumer layers reuse another layer's cache; writing
         # their (dummy) K/V would corrupt the shared slots.
         if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
-            self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output)
+            self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output, v_scale=v_scale)
 
         # Attention on the quantized cache.
         import flashinfer
@@ -464,7 +457,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         q_int8, q_descale = torch_npu.npu_dynamic_quant(query[:num_tokens], dst_type=torch.int8)
         q_descale_nt = q_descale.t().contiguous()  # NT: (Q_N, Q_T)
 
-        v_scale = self._layer_v_scale(attn_metadata)
         p_scale = self._capture_safe_constants(query.device)
 
         cu_seqlens_q, seqused_kv = self._step_lengths(attn_metadata, num_tokens)

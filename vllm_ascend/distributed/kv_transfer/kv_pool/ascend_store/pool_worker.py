@@ -229,6 +229,7 @@ class BaseKVPoolWorker(ABC):
         speculative_config = getattr(vllm_config, "speculative_config", None)
         use_eagle_fn = getattr(speculative_config, "use_eagle", None)
         self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
+        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
         self.grouped_block_size = infer_group_block_sizes(
@@ -253,7 +254,6 @@ class BaseKVPoolWorker(ABC):
         self.cache_transfer_granularity = infer_cache_transfer_granularity(
             self.grouped_block_size, self.lcm_block_size, self.cacheable_group_ids
         )
-        self.h2d_stagger_us = int(extra_config.get("h2d_stagger_us", 0))
 
         logger.info(
             "use_hybrid: %s, use_mamba: %s, num_kv_cache_groups: %s, hash_block_size: %s, lcm_block_size: %s",
@@ -482,6 +482,7 @@ class BaseKVPoolWorker(ABC):
             use_eagle=self.use_eagle,
             retention_interval=retention_interval,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
+            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
         )
 
     def _infer_group_uses_align_state(self) -> list[bool]:
@@ -905,6 +906,7 @@ class BaseKVPoolWorker(ABC):
             else [BufferDescriptor(address=start, size_bytes=end - start) for start, end in registered_regions.values()]
         )
         self.m_store.register_buffer(buffers)
+        self._registered_buffers = buffers
         self._start_kv_transfer_threads()
 
     def _record_kv_connector_operation(self, operation: str, duration_seconds: float, num_keys: int) -> None:
@@ -1525,7 +1527,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.token_database,
                 self.grouped_block_size,
                 self.tp_rank,
-                self.tp_size,
                 # KVPP owners hold different layers, not PCP replicas.
                 0 if self.use_kvpp else self.pcp_rank,
                 1 if self.use_kvpp else self.pcp_size,
@@ -1534,6 +1535,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.kv_role,
                 group_uses_align_state=self.group_uses_align_state,
                 enable_kv_event=self.enable_kv_events,
+                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
                 worker=self if self.tp_mismatch else None,
                 sharded_mamba_group_ids=self.sharded_mamba_group_ids,
                 host_memory_group_ids=host_memory_group_ids,
@@ -1544,7 +1546,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.token_database,
                 self.grouped_block_size,
                 self.kvpp_rank if has_hisparse_cache_layout(self.kv_cache_config) else self.tp_rank,
-                self.tp_size,
                 self.dcp_size,
                 invalid_block_ids=self._invalid_block_ids,
                 invalid_block_ids_lock=self._invalid_block_ids_lock,

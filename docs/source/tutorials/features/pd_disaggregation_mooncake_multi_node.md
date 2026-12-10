@@ -1273,6 +1273,22 @@ this example. Keep these unauthenticated example endpoints on a trusted network.
 
 ## 7. Example Proxy for Deployment
 
+The layerwise proxy runs independently of vLLM. Copy
+`load_balance_proxy_layerwise_server_example.py` and install `fastapi`, `httpx`,
+`regex`, and `uvicorn` on the proxy host.
+
+With the Mooncake layerwise push connector, send one prompt per HTTP request;
+multi-prompt requests can hang waiting for KV transfer. Concurrent requests are
+supported with any worker count.
+
+In layerwise multi-worker mode, clients use `--port`, while D nodes send callbacks
+directly to the owning worker on ports `--port + 1` through `--port + --workers`.
+For example, `--port 1999 --workers 4` requires port `1999` for clients and ports
+`2000`–`2003` reachable from D nodes. All five ports must be free on the proxy
+host, including when P/D services run on the same host. The highest callback port
+must not exceed `65535`. With `--workers 1`, callbacks use `--port` and no additional
+ports are needed. The proxy supplies the callback URL to D automatically.
+
 Run a proxy server on the same node where your prefiller service instance is deployed. You can find the proxy implementation in the repository's examples directory.
 
 We provide two different proxy implementations with distinct request routing behaviors:
@@ -1280,6 +1296,20 @@ We provide two different proxy implementations with distinct request routing beh
 - **`load_balance_proxy_layerwise_server_example.py`**: Requests are first routed to the D nodes, which then forward to the P nodes as needed. This proxy is designed for use with the MooncakeLayerwiseConnector.[load\_balance\_proxy\_layerwise\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py)
 
 - **`load_balance_proxy_server_example.py`**: Requests are first routed to the P nodes, which then forward to the D nodes for subsequent processing. This proxy is designed for use with the MooncakeConnector.[load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
+
+!!! warning "Proxy API compatibility"
+
+    Both example proxies expose generation routes for `POST /v1/completions` and
+    `POST /v1/chat/completions` only. Neither supports the OpenAI Responses API
+    (`POST /v1/responses`) nor the Anthropic Messages API (`POST /v1/messages`).
+    These unsupported routes return HTTP 404; the proxies do not forward them
+    to the backend or translate their request and response formats.
+
+    Backend vLLM support for these APIs does not make them available through the
+    proxies. Configure clients to use Completions or Chat Completions; changing
+    only the base URL of a Responses or Messages client is insufficient.
+    The `messages` field in a Chat Completions request is distinct from the
+    unsupported `/v1/messages` endpoint.
 
 === "Layerwise"
 
@@ -1387,8 +1417,9 @@ Both proxies share the following backend options.
 
 | Parameter | Applies to | Default | Example value | Meaning and constraints |
 | --- | --- | --- | --- | --- |
-| `--port` | Both | `8000` | `1999` | Proxy listen port. Must be free, reachable, and between `1` and `65535`. |
+| `--port` | Both | Layerwise: `9000`, non-layerwise: `8000` | `1999` | Proxy listen port. Must be free, reachable, and between `1` and `65535`. Layerwise defaults reserve `9000`–`9004`, avoiding the default P/D ports `8001`/`8002`. |
 | `--host` | Both | `localhost` | `192.0.0.1` | Proxy listen address. Layerwise mode requires a non-wildcard address reachable by D nodes. |
+| `--workers` | Both | `4` | `4` | Number of request-handling worker processes. Set to `1` for single-worker mode. |
 | `--prefiller-hosts` | Both | `localhost` | `192.0.0.1 192.0.0.1 192.0.0.2 192.0.0.2` | P-instance hosts. Count must equal the number of `--prefiller-ports`. |
 | `--prefiller-ports` | Both | `8001` | `7100 7101 7100 7101` | P-instance ports. Each host-port pair must be unique and reachable. |
 | `--decoder-hosts` | Both | `localhost` | Sixteen `192.0.0.3`, then sixteen `192.0.0.4` | D-instance hosts. Count must equal the number of `--decoder-ports`. |

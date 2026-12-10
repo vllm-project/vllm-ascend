@@ -100,6 +100,60 @@ def _make_runner(*args, **kwargs):
 
 
 @pytest.mark.parametrize(
+    ("piecewise_available", "expected_mode", "expected_dispatch"),
+    [
+        (True, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.PIECEWISE),
+        (False, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE),
+    ],
+)
+def test_gdn_partial_prefix_checkpoint_graph_dispatch(
+    piecewise_available, expected_mode, expected_dispatch, monkeypatch
+):
+    from vllm.config import CompilationConfig
+    from vllm.v1.worker.gpu import cudagraph_utils
+
+    from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
+
+    runner = _make_runner()
+    runner.decode_query_len = 1
+    runner.req_states = SimpleNamespace(
+        req_id_to_index={"req": 0},
+        prefill_len=SimpleNamespace(np=np.array([2048])),
+        num_computed_prefill_tokens=np.array([1792]),
+    )
+    output = SimpleNamespace(
+        num_scheduled_tokens={"req": 256},
+        total_num_scheduled_tokens=256,
+        scheduled_spec_decode_tokens={},
+        mamba_prefill_checkpoints={0: {"req": (128, 7)}},
+    )
+    state, uniform = runner.gather_batch_req_state(output, False)
+    assert state.has_prefill and not state.decode_graph_eligible
+    assert uniform is None
+
+    config = CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL, max_cudagraph_capture_size=256)
+    config.splitting_ops = list(config._attention_ops)
+    config.prefill_cudagraph_capture_token_sizes = [256]
+    config.decode_cudagraph_capture_request_sizes = [256]
+    runner.vllm_config.compilation_config = config
+    runner.vllm_config.scheduler_config = SimpleNamespace(max_num_seqs=256)
+    runner.vllm_config.parallel_config.tensor_parallel_size = 1
+    runner.vllm_config.cache_config = SimpleNamespace(use_kda_recoverssm=False)
+    runner.vllm_config.uniform_decode_query_len = 1
+    support = AscendGDNAttentionMetadataBuilder.get_cudagraph_support(runner.vllm_config, None)
+    mode = config.resolve_cudagraph_mode_and_sizes(support, "GDN", piecewise_capture_available=piecewise_available)
+    assert mode == expected_mode
+
+    # Exercise the capture-size lookup on CPU without recording a device graph.
+    monkeypatch.setattr(cudagraph_utils, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+    monkeypatch.setattr(cudagraph_utils.current_platform, "get_global_graph_pool", lambda: None)
+    graphs = cudagraph_utils.CudaGraphManager(runner.vllm_config, torch.device("cpu"), mode, {1: 256})
+    graphs._graphs_captured = True
+    assert graphs.dispatch(1, state.num_tokens, uniform, 0, max_query_len=256).cg_mode == expected_dispatch
+    assert graphs.dispatch(256, 256, 1, 0, max_query_len=1).cg_mode == CUDAGraphMode.FULL
+
+
+@pytest.mark.parametrize(
     ("dummy", "profile", "fail"),
     [
         (False, False, False),
@@ -2240,15 +2294,64 @@ def test_zero_block_ids_restores_reassigned_page_v_scales(ratio, k_dim, v_dim):
     delegate = MagicMock()
     delegate.zero_block_ids.side_effect = lambda ids: events.append("zero")
 
-    def fill(scale, cache):
-        events.append("restore")
-        fill_mxfp_v_scale_cache(scale, cache)
-
+    fill = MagicMock()
     runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
     runner.kv_block_zeroer.zero_block_ids([1])
 
-    assert events == ["zero", "restore"]
+    assert events == ["zero"]
+    # The refill is one indexed copy per entry; the per-block fill callback
+    # is no longer invoked.
+    fill.assert_not_called()
     assert torch.equal(raw, expected)
+
+
+@pytest.mark.parametrize("ratio", [1, 2, 4])
+@pytest.mark.parametrize("block_ids", [[0], [1], [0, 1], [1, 0]])
+def test_zero_block_ids_refills_whole_blocks_vectorized(ratio, block_ids):
+    # Every page of every reassigned block must be refilled (a block spans
+    # `kernel_blocks_per_page` kernel pages), and only reassigned blocks.
+    raw, _, layer, runner, pitch = _c8_packet(ratio, k_dim=64, v_dim=64)
+    # Corrupt every page, as a Mamba group would while owning the blocks.
+    raw[128:-128].fill_(73)
+    expected = raw.clone()
+    expected_views = mxfp_paged_cache_views(expected[128:-128], 2 * ratio, 2, 64, 64, 512, page_stride_bytes=pitch)
+    for block_id in block_ids:
+        fill_mxfp_v_scale_cache(layer.v_cache_scale, expected_views[3][block_id * ratio : (block_id + 1) * ratio])
+
+    delegate = MagicMock()
+    fill = MagicMock()
+    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
+    runner.kv_block_zeroer.zero_block_ids(block_ids)
+
+    delegate.zero_block_ids.assert_called_once_with(block_ids)
+    assert torch.equal(raw, expected)
+
+
+def test_zero_block_ids_refills_all_entries_with_shared_indices():
+    # Multiple C8 layers share one H2D index transfer; each entry must be
+    # refilled from its own scale source onto its own cache.
+    raw1, _, layer1, runner1, pitch1 = _c8_packet(ratio=2, k_dim=64, v_dim=64)
+    raw2, _, layer2, runner2, pitch2 = _c8_packet(ratio=2, k_dim=64, v_dim=128)
+    raws, pitches = [raw1, raw2], [pitch1, pitch2]
+    for raw, pitch in zip(raws, pitches):
+        raw[128:-128].fill_(73)
+    entries = runner1._c8_mxfp_v_scale_caches + runner2._c8_mxfp_v_scale_caches
+    expecteds = []
+    for layer, raw, pitch in zip([layer1, layer2], raws, pitches):
+        expected = raw.clone()
+        expected_views = mxfp_paged_cache_views(
+            expected[128:-128], 4, 2, 64, layer.v_cache_scale.numel() // 2, 512, page_stride_bytes=pitch
+        )
+        fill_mxfp_v_scale_cache(layer.v_cache_scale, expected_views[3])
+        expecteds.append(expected)
+
+    delegate = MagicMock()
+    fill = MagicMock()
+    zeroer = C8KVBlockZeroer(delegate, entries, fill)
+    zeroer.zero_block_ids([0, 1])
+
+    for raw, expected in zip(raws, expecteds):
+        assert torch.equal(raw, expected)
 
 
 def test_zero_block_ids_with_empty_ids_is_noop():
@@ -2263,15 +2366,17 @@ def test_zero_block_ids_with_empty_ids_is_noop():
     fill.assert_not_called()
 
 
-@pytest.mark.parametrize("block_ids", [[-1], [2], [0, 2]])
-def test_zero_block_ids_validates_ids_before_writes(block_ids):
+@pytest.mark.parametrize(("block_ids", "bad_id"), [([-1], -1), ([2], 2), ([0, 2], 2)])
+def test_zero_block_ids_validates_ids_before_writes(block_ids, bad_id):
     raw, _, _, runner, _ = _c8_packet(ratio=1)
     before = raw.clone()
     delegate = MagicMock()
     fill = MagicMock()
     runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
 
-    with pytest.raises(IndexError):
+    _, value_scale_cache, ratio = runner._c8_mxfp_v_scale_caches[0]
+    num_blocks = value_scale_cache.shape[0] // ratio
+    with pytest.raises(IndexError, match=f"out of range: {bad_id} \(num_blocks={num_blocks}\)"):
         runner.kv_block_zeroer.zero_block_ids(block_ids)
 
     delegate.zero_block_ids.assert_not_called()

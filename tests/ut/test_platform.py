@@ -873,6 +873,38 @@ class TestNPUPlatform(TestBase):
 
         self.assertIsNone(vllm_config.parallel_config.eplb_config.communicator)
 
+    def test_validate_eplb_config_forces_phase_all_with_data_parallel(self):
+        vllm_config = self.mock_vllm_config()
+        vllm_config.parallel_config.enable_eplb = True
+        vllm_config.parallel_config.data_parallel_size = 4
+        vllm_config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
+
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch("vllm_ascend.platform.logger.warning_once") as warning,
+        ):
+            _validate_eplb_config(vllm_config)
+
+        self.assertEqual(vllm_config.additional_config["eplb_config"]["load_collection_phase"], "all")
+        warning.assert_called_once()
+        rendered_warning = warning.call_args.args[0] % warning.call_args.args[1:]
+        self.assertIn("load_collection_phase", rendered_warning)
+        self.assertIn("data_parallel_size", rendered_warning)
+
+    def test_validate_eplb_config_keeps_phase_with_single_data_parallel_rank(self):
+        vllm_config = self.mock_vllm_config()
+        vllm_config.parallel_config.enable_eplb = True
+        vllm_config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
+
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch("vllm_ascend.platform.logger.warning_once") as warning,
+        ):
+            _validate_eplb_config(vllm_config)
+
+        self.assertEqual(vllm_config.additional_config["eplb_config"]["load_collection_phase"], "prefill")
+        warning.assert_not_called()
+
     def test_validate_eplb_config_allows_v2_stair_config(self):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True
@@ -1514,6 +1546,7 @@ class TestNPUPlatform(TestBase):
         cases = [
             (True, CUDAGraphMode.FULL_AND_PIECEWISE, CompilationMode.NONE, True),
             (True, CUDAGraphMode.NONE, CompilationMode.NONE, False),
+            (False, CUDAGraphMode.FULL_DECODE_ONLY, CompilationMode.NONE, True),
             (False, CUDAGraphMode.FULL_DECODE_ONLY, CompilationMode.VLLM_COMPILE, True),
         ]
         for breakable, graph_mode, mode, expected_static in cases:
@@ -1534,6 +1567,7 @@ class TestNPUPlatform(TestBase):
                 with (
                     patch("vllm.envs.VLLM_USE_BREAKABLE_CUDAGRAPH", breakable),
                     patch("vllm_ascend.platform.enable_sp", return_value=False),
+                    patch("vllm_ascend.platform.logger.warning_once") as mock_warning_once,
                 ):
                     _setup_compile_backend(config, compile_backend="test_backend")
 
@@ -1541,6 +1575,14 @@ class TestNPUPlatform(TestBase):
                 self.assertEqual(config.compilation_config.mode, mode)
                 self.assertEqual(resolved["enable_static_kernel"], expected_static)
                 self.assertEqual(resolved["enable_super_kernel"], expected_static)
+                if mode == CompilationMode.VLLM_COMPILE:
+                    mock_warning_once.assert_called_once_with(
+                        "The torch.compile model compilation path and all compiler fusion passes in vLLM Ascend "
+                        "are deprecated and planned for removal in the next vLLM Ascend release. "
+                        "See RFC #21081 for the removal plan at https://github.com/vllm-project/vllm-ascend/issues/21081"
+                    )
+                else:
+                    mock_warning_once.assert_not_called()
 
     def test_get_device_capability(self):
         self.assertIsNone(self.platform.get_device_capability(device_id=0))

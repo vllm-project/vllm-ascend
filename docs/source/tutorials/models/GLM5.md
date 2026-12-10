@@ -47,6 +47,8 @@ If multi-node deployment is required, please follow the [Verify Multi-node Commu
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 You can use our official Docker image to run GLM-5.1 directly.
 
 === "950DT Products"
@@ -1506,3 +1508,7 @@ For environment variable descriptions and constraints, refer to [envs.py](https:
   --reasoning-parser glm45 \
   --enable-auto-tool-choice \
   ```
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
