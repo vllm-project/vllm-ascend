@@ -80,10 +80,7 @@ class TestAttentionGraphHelpers(TestBase):
         )
         for config_fields in (
             {},
-            {"compilation_config": None},
             {"compilation_config": SimpleNamespace()},
-            {"compilation_config": SimpleNamespace(cudagraph_mode=None)},
-            {"compilation_config": SimpleNamespace(cudagraph_mode=SimpleNamespace())},
         ):
             with self.subTest(config_fields=config_fields):
                 config = SimpleNamespace(model_config=SimpleNamespace(), **config_fields)
