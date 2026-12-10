@@ -1,0 +1,7 @@
+pr: 25117
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a source of first-token delays in disaggregated serving on Ascend.
+      Idle data-parallel ranks now limit how many dummy batches can queue ahead
+      of a decode request while waiting for remote KV cache transfers.
