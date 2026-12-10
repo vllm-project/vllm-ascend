@@ -697,8 +697,14 @@ class BaseDeviceAdaptor:
                 if q_pe is not None:
                     q_pe = F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
             backend = cls.dsa_backend
-            use_backend = (backend is not None and not pad_query_groups and not nope
-                           and not sfa_impl.enable_mlapo and not sfa_impl.enable_sparse_sfa_c8)
+            # Use BI only when the caller explicitly disables both specialized paths.
+            use_backend = (
+                backend is not None
+                and not pad_query_groups
+                and not nope
+                and getattr(sfa_impl, "enable_mlapo", None) is False
+                and getattr(sfa_impl, "enable_sparse_sfa_c8", None) is False
+            )
             attention_op = (backend.npu_sparse_flash_attention if use_backend
                             else torch.ops._C_ascend.npu_sparse_flash_attention)
             result = attention_op(
