@@ -36,6 +36,7 @@ from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
+from vllm_ascend.ops.triton.dsv41_pcp_cache_publish import publish_gathered_rows
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
 
@@ -776,9 +777,12 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
                 prepared_indexer=prepared_indexer,
             )
         self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+        local_cache_compute = getattr(attn, "packed_cache_ops", None) is None
         if self.role.compress_ratio == 2:
             latent = self._compress_local_c2(attn, hidden_states, local_metadata, global_metadata)
-            source_state_metadata = global_metadata.compressor.state
+            source_state_metadata = (
+                local_metadata.compressor.state if local_cache_compute else global_metadata.compressor.state
+            )
             source_cos, source_sin = source_state_metadata.c2_source_cos, source_state_metadata.c2_source_sin
             if source_cos is None or source_sin is None:
                 source_cos, source_sin = get_cos_and_sin_dsa(source_state_metadata.c2_source_positions)
@@ -786,11 +790,50 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
                 source_sin = source_sin[attn.rotary_emb.layername]
         else:
             latent = attn.compressor(hidden_states)
-            source_cos, source_sin = global_metadata.rope(
-                attn.rotary_emb.layername, global_metadata.swa.num_input_tokens
-            )
+            if local_cache_compute:
+                source_cos, source_sin = cos, sin
+            else:
+                source_cos, source_sin = global_metadata.rope(
+                    attn.rotary_emb.layername, global_metadata.swa.num_input_tokens
+                )
+        if local_cache_compute:
+            self._write_local_compressed_caches(attn, latent, source_cos, source_sin, local_metadata, global_metadata)
+            return
         latent = self._gather_cache_rows(latent, local_metadata.swa)
         self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
+
+    def _write_local_compressed_caches(self, attn, latent, cos, sin, local_metadata, global_metadata):
+        """Compute native cache rows once per local token, then replicate them."""
+        num_local_tokens = latent.shape[0]
+        if num_local_tokens:
+            cos, sin = cos[:num_local_tokens], sin[:num_local_tokens]
+        # Index K consumes unrotated latent. Both reads and the subsequent
+        # in-place Long KV RoPE run on the current stream.
+        key = attn.indexer.project_keys(latent, cos, sin)
+        key, scale = attn.indexer.quantize_keys(key)
+        if num_local_tokens:
+            self._apply_rotary(attn, latent.view(-1, 1, attn.head_dim), cos, sin)
+        gathered = self._gather_compressed_cache_rows(latent, key, scale, local_metadata.swa)
+        restore = local_metadata.swa.hidden_restore_idx
+        num_tokens = restore.numel()
+        k_cache, scale_cache = attn.indexer.k_cache.kv_cache
+        publish_gathered_rows(
+            gathered,
+            restore,
+            global_metadata.compressor.cache.slot_mapping[:num_tokens],
+            global_metadata.indexer.cache.slot_mapping[:num_tokens],
+            (attn.long_kv_cache.kv_cache, k_cache, scale_cache),
+        )
+
+    @staticmethod
+    def _gather_compressed_cache_rows(latent, key, scale, metadata):
+        """Gather rank-major cache packets; restore directly into paged caches."""
+        components = (latent, key, scale)
+        byte_rows = [value.contiguous().view(torch.uint8) for value in components]
+        packed = torch.cat(byte_rows, dim=-1)
+        padded = packed.new_zeros((metadata.local_num_tokens_after_padding, packed.shape[1]))
+        padded[: packed.shape[0]].copy_(packed)
+        return get_pcp_group().all_gather(padded, dim=0)
 
     def forward(self, attn, positions, hidden_states, output=None):
         # Every layer has SWA metadata carrying the batch's PCP and prefill state.

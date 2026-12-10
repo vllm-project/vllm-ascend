@@ -146,26 +146,41 @@ class DeepseekV41Indexer(nn.Module):
         output = linear(value)
         return output[0] if isinstance(output, tuple) else output
 
+    def project_keys(self, latent, cos, sin):
+        """Build source-owned K from unrotated latent, without publishing it."""
+        if latent.shape[0] == 0:
+            return latent.new_empty((0, self.width))
+        key = self.k_norm(self.wk(latent)).view(-1, 1, self.width)
+        DeviceOperator.apply_partial_rotary_inplace(key, cos, sin, start=self.width - self.rope_width, end=self.width)
+        return key.squeeze(1)
+
+    @staticmethod
+    def quantize_keys(key):
+        """Return INT8 rows and the FP16 scales stored by the native cache."""
+        if key.shape[0] == 0:
+            return key.to(torch.int8), key.new_empty((0, 1), dtype=torch.float16)
+        quantized, scale = torch_npu.npu_dynamic_quant(key, dst_type=torch.int8)
+        return quantized, scale.unsqueeze(-1).to(torch.float16)
+
+    def write_quantized_keys(self, slots, quantized, scale):
+        """Publish prepared native K rows, including rows received over PCP."""
+        k_cache, scale_cache = self.k_cache.kv_cache
+        scatter_cache_sk(k_cache, slots, quantized)
+        scatter_cache_sk(scale_cache, slots, scale)
+
     def update_keys(self, latent, slots, cos, sin):
         """Publish source-owned index K before latent is RoPE'd as long KV."""
         if not self.owns_k or latent.shape[0] == 0:
             return
-        key = self.k_norm(self.wk(latent)).view(-1, 1, self.width)
-        DeviceOperator.apply_partial_rotary_inplace(key, cos, sin, start=self.width - self.rope_width, end=self.width)
-        key = key.squeeze(1)
+        key = self.project_keys(latent, cos, sin)
         k_cache, scale_cache = self.k_cache.kv_cache
         if self.packed_cache_ops is not None:
             self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
             if self.k_cache_folded is not None:
                 fold_indexer_cache_rows((k_cache, scale_cache), self.k_cache_folded.kv_cache, slots)
             return
-        quantized, scale = torch_npu.npu_dynamic_quant(key, dst_type=torch.int8)
-        scatter_cache_sk(k_cache, slots, quantized)
-        scatter_cache_sk(
-            scale_cache,
-            slots,
-            scale.unsqueeze(-1).to(torch.float16),
-        )
+        quantized, scale = self.quantize_keys(key)
+        self.write_quantized_keys(slots, quantized, scale)
 
     def select(
         self,
