@@ -21,7 +21,6 @@ import vllm_ascend.ops.kimi_kda as projection_module
 from vllm_ascend.ascend_forward_context import override_mrv2_in_profile_run
 from vllm_ascend.models.glm5next import kda_input_projection_tp as common_projection
 from vllm_ascend.ops.kimi_kda import (
-    _PACKED_CONV_WEIGHT_NAME,
     AscendKimiK3DeltaAttention,
     KimiKDAHostMetadataBackend,
     KimiKDARecoverSSMMetadataBackend,
@@ -124,13 +123,10 @@ def kda_attention():
         nn.Module.__init__(attention)
         attention.recoverssm_records = None
         attention.o_norm = SimpleNamespace(eps=1e-5)
-        attention.conv_size = 4
-        attention.local_projection_size = 2
         attention.model_config = SimpleNamespace(dtype=torch.bfloat16)
         attention.conv1d = nn.Module()
         attention.A_log = nn.Parameter(torch.zeros(2))
         attention.conv1d.weight = nn.Parameter(torch.arange(24, dtype=torch.float32).reshape(6, 1, 4))
-        attention.conv1d.quant_method = SimpleNamespace(process_weights_after_loading=lambda: None)
 
     config = SimpleNamespace(rms_norm_eps=1e-6)
     vllm_config = SimpleNamespace(
@@ -566,15 +562,13 @@ def test_kda_conv_weight_is_repacked_on_layerwise_reload(kda_attention, defer_pr
     # Only source weights exist in the checkpoint. The packed kernel tensor is derived.
     loader = DefaultModelLoader.__new__(DefaultModelLoader)
     loader.track_weights_loading(model, {"kda.A_log", "kda.conv1d.weight"})
-    assert "kda." + _PACKED_CONV_WEIGHT_NAME not in model.state_dict()
     record_metadata_for_reloading(model)
     source = kda_attention.conv1d.weight.detach().clone()
-    packed = kda_attention.get_buffer(_PACKED_CONV_WEIGHT_NAME)
+    kda_attention.process_weights_after_loading()
+    packed = kda_attention.ascend_conv1d_weight
     pointer = packed.data_ptr()
-    # Exercise the no-argument hook as well as the vLLM reload path.
-    with torch.inference_mode():
-        kda_attention.process_weights_after_loading()
-    assert kda_attention.get_buffer(_PACKED_CONV_WEIGHT_NAME).data_ptr() == pointer
+    assert "ascend_conv1d_weight" not in dict(kda_attention.named_parameters())
+    assert "ascend_conv1d_weight" not in dict(kda_attention.named_buffers())
     assert packed.is_contiguous()
     torch.testing.assert_close(packed, source[:, 0, :].T.to(config.dtype), rtol=0, atol=0)
 
@@ -587,7 +581,7 @@ def test_kda_conv_weight_is_repacked_on_layerwise_reload(kda_attention, defer_pr
             value = source + offset if name.endswith("conv1d.weight") else torch.full(param.shape, offset)
             param.weight_loader(param, value)
         finalize_layerwise_reload(model, config)
-        assert kda_attention.get_buffer(_PACKED_CONV_WEIGHT_NAME).data_ptr() == pointer
+        assert kda_attention.ascend_conv1d_weight.data_ptr() == pointer
         torch.testing.assert_close(packed, (source[:, 0, :] + offset).T.to(config.dtype), rtol=0, atol=0)
 
 
@@ -654,7 +648,7 @@ def test_kda_forward_preserves_live_rows_with_nan_padding(mode, source_layout):
         num_spec=3,
         use_recoverssm=False,
         kv_cache=(torch.zeros(1), state),
-        get_buffer=lambda name: torch.empty(1),
+        ascend_conv1d_weight=torch.empty(1),
         _run_causal_conv1d=lambda x, *args, **kwargs: x,
         _run_recurrent=recurrent,
         o_norm=SimpleNamespace(forward_oot=norm_into),
@@ -743,7 +737,7 @@ def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed):
         dt_bias=torch.zeros(dim),
         gate_lower_bound=-5.0,
         kv_cache=(torch.empty(1), torch.empty(1)),
-        get_buffer=lambda _name: torch.empty(1),
+        ascend_conv1d_weight=torch.empty(1),
         _run_causal_conv1d=lambda x, *_args, **_kwargs: x,
         _run_recurrent=native,
         o_norm=SimpleNamespace(forward_oot=norm_into),
@@ -808,7 +802,7 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
         use_recoverssm=recover,
         head_dim=dim,
         kv_cache=(torch.empty(1), torch.empty(1)),
-        get_buffer=lambda name: torch.empty(1),
+        ascend_conv1d_weight=torch.empty(1),
         _run_causal_conv1d=lambda x, *args, **kwargs: x,
         _run_prefill=MagicMock(return_value=core),
         o_norm=SimpleNamespace(forward_oot=norm),
@@ -993,7 +987,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         recoverssm_records=SimpleNamespace(
             correction=None, key_gate=None, decay_cache=torch.empty(1), normalized_key_cache=torch.empty(1)
         ),
-        get_buffer=lambda name: torch.empty(1),
+        ascend_conv1d_weight=torch.empty(1),
         _run_causal_conv1d=conv,
         _run_recurrent=recurrent,
         f_a_proj=linear("F_a", 2),

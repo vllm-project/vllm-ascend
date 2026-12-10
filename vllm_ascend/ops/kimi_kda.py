@@ -18,6 +18,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecisionConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.utils import refill_derived
 from vllm.models.kimi_k3.nvidia.kda import (
     KimiK3DeltaAttention,
     _KimiGDNMergedColumnParallelLinear,
@@ -58,7 +59,6 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import npu_stream_switch
 
-_PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _F_PROJ_SHARD_ID = 1
 _KDA_BFG_STREAM: torch.npu.Stream | None = None
 
@@ -377,19 +377,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         # the production checkpoint). Preserve the checkpoint contract used
         # by the validated v0.26 implementation.
         self.o_norm.eps = config.rms_norm_eps
-        # vLLM keeps the checkpoint-compatible FP32 [3C, 1, W] weight, while
-        # fla_npu causal_conv1d consumes an activation-dtype [W, 3C]
-        # tensor. Reserve stable kernel storage without adding a checkpoint key.
-        self.register_buffer(
-            _PACKED_CONV_WEIGHT_NAME,
-            torch.empty(
-                self.conv_size,
-                3 * self.local_projection_size,
-                dtype=self.model_config.dtype,
-                device=self.conv1d.weight.device,
-            ),
-            persistent=False,
-        )
+        self.ascend_conv1d_weight: torch.Tensor | None = None
 
     def _init_pcp_projections(self, vllm_config, prefix: str) -> None:
         """Bind every KDA head parameter and cache to the same TP x PCP shard."""
@@ -453,10 +441,16 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         loaded_weight = loaded_weight.reshape(-1)
         default_weight_loader(param, loaded_weight.narrow(0, self.tp_rank * param.numel(), param.numel()))
 
+    @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
-        # Rebuild the derived conv weight after reload since checkpoints omit it.
-        # Some vLLM versions call this hook without a dtype.
-        self._pack_conv_weights()
+        weight = self.conv1d.weight
+        if weight.is_meta:
+            return
+        # Pack [3C, 1, W] into the kernel's [W, 3C] layout and preserve the captured address on reload.
+        packed = weight.squeeze(1).T.to(
+            dtype=act_dtype or self.model_config.dtype, memory_format=torch.contiguous_format, copy=True
+        )
+        refill_derived(self, "ascend_conv1d_weight", packed)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         if self.use_recoverssm:
@@ -746,13 +740,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             out=output,
         )
 
-    @torch.inference_mode()
-    def _pack_conv_weights(self) -> None:
-        if self.conv1d.weight.is_meta:
-            return
-        # copy_ casts into the contiguous kernel layout at the captured address.
-        self.get_buffer(_PACKED_CONV_WEIGHT_NAME).copy_(self.conv1d.weight.squeeze(1).transpose(0, 1))
-
     def _run_recurrent(
         self,
         q: torch.Tensor,
@@ -886,7 +873,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )
 
         conv_state, recurrent_state = self.kv_cache
-        conv_weights_t = self.get_buffer(_PACKED_CONV_WEIGHT_NAME)
+        conv_weights_t = self.ascend_conv1d_weight
         spec_masks = attn_metadata.spec_sequence_masks
         spec_token_indices = attn_metadata.spec_token_indx
         non_spec_token_indices = attn_metadata.non_spec_token_indx
