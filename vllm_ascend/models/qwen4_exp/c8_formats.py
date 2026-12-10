@@ -91,8 +91,6 @@ def layer_kv_format(layer: Any, fallback_dtype: str = "auto") -> QSAKVCacheForma
         return fmt
     if getattr(layer, "kv_cache_dtype", fallback_dtype) == "mxfp8":
         return QSAKVCacheFormat.MXFP8_C8
-    if getattr(layer, "c8_enabled", False):
-        return QSAKVCacheFormat.INT8_C8
     return QSAKVCacheFormat.BF16
 
 

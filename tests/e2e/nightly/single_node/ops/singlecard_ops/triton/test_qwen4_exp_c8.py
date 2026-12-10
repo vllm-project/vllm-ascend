@@ -2,6 +2,7 @@
 """Single-card A2/A3 INT8 C8 operator tests for Qwen4Exp QSA."""
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -20,8 +21,8 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
     quantize_qsa_rows,
     quantize_qsa_values,
 )
-from vllm_ascend.models.qwen4_exp.int8_c8_backend import qsa_int8_c8_attention  # noqa: E402
-from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_quantized  # noqa: E402
+from vllm_ascend.models.qwen4_exp.gbsa import qsa_int8_c8_attention  # noqa: E402
+from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.c8 import (  # noqa: E402
     prepare_qli_query,
     qli_padded_query_heads,
@@ -47,7 +48,7 @@ def test_c8_store_rounding_strides_and_invalid_slots():
     torch.manual_seed(1)
     backing = torch.full((4, 2, 128, 1, 256), 19, dtype=torch.int8, device="npu")
     k_cache, v_cache = backing[:, 0], backing[:, 1]
-    k_scales = torch.full((4, 1, 128), 0.25, dtype=torch.float32, device="npu")
+    k_scales = torch.full((4, 1, 128, 1), 0.25, dtype=torch.float32, device="npu")
     v_scale = torch.rand(1, 256, device="npu") * 0.1 + 0.01
     k_rows = torch.randn(6, 1, 256, dtype=torch.bfloat16, device="npu")
     v_rows = torch.randn(6, 1, 256, dtype=torch.bfloat16, device="npu") * 100
@@ -59,7 +60,7 @@ def test_c8_store_rounding_strides_and_invalid_slots():
         page, off = divmod(slot, 128)
         torch.testing.assert_close(k_cache[page, off].cpu(), ref_k_codes[row].cpu(), rtol=0, atol=0)
         torch.testing.assert_close(v_cache[page, off].cpu(), ref_v_codes[row].cpu(), rtol=0, atol=0)
-        torch.testing.assert_close(k_scales[page, :, off].cpu(), ref_k_scales[row].cpu())
+        torch.testing.assert_close(k_scales[page, :, off, 0].cpu(), ref_k_scales[row].cpu())
     assert (k_cache[2].cpu() == 19).all() and (v_cache[2].cpu() == 19).all()
 
     idx_raw = torch.full((4, 2, 32, 1, 132), 19, dtype=torch.int8, device="npu")
@@ -79,7 +80,7 @@ def _dense_reference(query, key_cache, value_cache, key_scales, table, lengths, 
     codes_q, scales_q = quantize_qsa_rows(query.cpu())
     q = codes_q.float() * scales_q.unsqueeze(-1)
     kc, vc = key_cache.cpu(), value_cache.cpu()
-    ks = key_scales.cpu().transpose(1, 2)
+    ks = (key_scales.squeeze(-1) if key_scales.ndim == 4 else key_scales).cpu().transpose(1, 2)
     expected = torch.zeros_like(q)
     repeats = query.shape[1] // kc.shape[2]
     for row, length in enumerate(lengths):
@@ -100,7 +101,7 @@ def test_c8_attention_eager_and_graph_replay():
     query = torch.randn(row_count, query_heads, dim, dtype=torch.bfloat16, device="npu")
     backing = torch.zeros(4, 2, 128, kv_heads, dim, dtype=torch.int8, device="npu")
     key_cache, value_cache = backing[:, 0], backing[:, 1]
-    key_scales = torch.empty(4, kv_heads, 128, dtype=torch.float32, device="npu")
+    key_scales = torch.empty(4, kv_heads, 128, 1, dtype=torch.float32, device="npu")
     v_scale = torch.rand(kv_heads, dim, device="npu") * 0.01 + 0.01
     p_scale = torch.tensor([127.0], device="npu")
     store_qsa_c8_kv_rows(
@@ -179,14 +180,22 @@ def test_c8_qli_query_and_selection():
         torch.randn(128, 1, 128, dtype=torch.bfloat16, device="npu"),
         indexer=True,
     )
-    selected = qsa_select_paged_tokens_quantized(
+    attn_metadata = SimpleNamespace(
+        num_actual_tokens=2,
+        num_prefills=0,
+        decode_query_len=1,
+        max_query_len=1,
+        block_table=torch.tensor([[3, 1], [2, 0]], dtype=torch.int32, device="npu"),
+        slot_mapping=torch.arange(2, dtype=torch.int64, device="npu"),
+        token_to_req=torch.tensor([0, 1], dtype=torch.int32, device="npu"),
+        logical_positions=torch.tensor([130, 136], dtype=torch.int32, device="npu"),
+        seq_lens=torch.tensor([131, 137], dtype=torch.int32, device="npu"),
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32, device="npu"),
+    )
+    selected = qsa_select_paged_tokens_lightning_v2(
         query,
         cache,
-        torch.tensor([[3, 1], [2, 0]], dtype=torch.int32, device="npu"),
-        torch.tensor([0, 1], dtype=torch.int32, device="npu"),
-        torch.tensor([130, 136], dtype=torch.int32, device="npu"),
-        torch.tensor([131, 137], dtype=torch.int32, device="npu"),
-        torch.tensor([0, 1, 2], dtype=torch.int32, device="npu"),
+        attn_metadata,
         2048,
         4,
     ).cpu()

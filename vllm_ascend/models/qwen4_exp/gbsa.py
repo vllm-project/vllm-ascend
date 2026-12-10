@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Adapt the generic CANN GBSA operator to Qwen4Exp QSA semantics (BF16 / MXFP8 / INT8)."""
 
+from typing import Any
+
 import torch
 
 from vllm_ascend.ops.gbsa import (
@@ -228,6 +230,90 @@ def qsa_gbsa_attention(
     return output
 
 
+def qsa_int8_c8_attention(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    compact_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    logical_positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    output: torch.Tensor,
+    v_scale: torch.Tensor,
+    p_scale: torch.Tensor,
+    *,
+    key_scales: torch.Tensor,
+    prefill_kv_length: int | None = None,
+    layer: Any = None,
+    attn_metadata: Any = None,
+) -> torch.Tensor:
+    """Resolve prepared/draft query boundaries and execute A2/A3 INT8 GBSA (`quant_mode=7`)."""
+    if attn_metadata is not None and getattr(attn_metadata, "qsa_idle_eager", False):
+        return output
+    num_tokens = query.shape[0]
+    reuse_selection = bool(layer is not None and getattr(getattr(layer, "indexer", None), "skip_topk", False))
+    saved_row_lengths = (
+        reuse_selection
+        and attn_metadata is not None
+        and getattr(attn_metadata, "max_query_len", 0) == 1
+        and num_tokens == block_table.shape[0]
+    )
+    prepared = (
+        getattr(attn_metadata, "qsa_c8_gbsa_metadata", None)
+        if attn_metadata is not None
+        and not reuse_selection
+        and getattr(attn_metadata, "qsa_c8_gbsa_rows", num_tokens) == num_tokens
+        else None
+    )
+    used_q: torch.Tensor | None = None
+    has_vis: torch.Tensor | None = None
+    if saved_row_lengths:
+        cu_q: torch.Tensor | None = torch.arange(num_tokens + 1, device=query.device, dtype=torch.int64)
+        max_q = 1
+    elif prepared is not None:
+        cu_q = getattr(attn_metadata, "qsa_request_cu_q", None)
+        max_q = max(int(getattr(attn_metadata, "max_query_len", 1) or 1), 1) if cu_q is not None else 1
+        used_q = getattr(attn_metadata, "qsa_c8_used_q", None) if cu_q is not None else None
+        has_vis = getattr(attn_metadata, "qsa_c8_has_visible", None)
+        if has_vis is not None:
+            has_vis = has_vis[:num_tokens]
+    elif (
+        not reuse_selection
+        and attn_metadata is not None
+        and getattr(attn_metadata, "qsa_request_cu_q", None) is not None
+    ):
+        cu_q = attn_metadata.qsa_request_cu_q
+        max_q = max(int(getattr(attn_metadata, "max_query_len", 1) or 1), 1)
+    elif prefill_kv_length is not None and num_tokens > 0 and seq_lens.shape[0] == 1:
+        cu_q = torch.tensor([0, num_tokens], device=query.device, dtype=torch.int64)
+        max_q = num_tokens
+    else:
+        cu_q = None
+        max_q = 1
+
+    return qsa_gbsa_attention(
+        query,
+        key_cache,
+        value_cache,
+        compact_indices,
+        block_table,
+        token_to_req,
+        logical_positions,
+        seq_lens,
+        output,
+        prepared,
+        query_start_loc=cu_q,
+        max_query_len=max_q,
+        saved_row_lengths=saved_row_lengths,
+        k_scale=key_scales,
+        v_scale=v_scale,
+        p_scale=p_scale,
+        used_q=used_q,
+        has_visible=has_vis,
+    )
+
+
 __all__ = [
     "C8_PROBABILITY_QUANT_SCALE",
     "GBSA_COMPRESS_RATIO",
@@ -235,5 +321,6 @@ __all__ = [
     "GBSA_RESIDUAL_TOKENS",
     "MXFP8_HEAD_DIM",
     "qsa_gbsa_attention",
+    "qsa_int8_c8_attention",
     "resolve_qsa_kv_layout",
 ]
