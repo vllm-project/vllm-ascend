@@ -74,6 +74,16 @@ def test_qwen_config_must_match_loaded_implementation(case):
 
 
 @pytest.mark.parametrize(
+    "attn_metadata",
+    [{}, {"attn_groups": []}, {"attn_groups": None}],
+    ids=["missing", "empty", "unset"],
+)
+def test_uninitialized_attention_groups_keep_graphs_resident(case, attn_metadata):
+    runner = SimpleNamespace(model=case.runner.model, **attn_metadata)
+    assert reuse_unsupported_reason(case.config, runner) == "attention_backend_not_validated"
+
+
+@pytest.mark.parametrize(
     "feature,reason",
     [
         ("eplb", "dynamic_eplb_or_super_kernel_not_validated"),

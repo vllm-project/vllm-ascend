@@ -80,7 +80,9 @@ def reuse_unsupported_reason(config: VllmConfig, runner: Any) -> str | None:
     ascend = get_ascend_config()
     if parallel.enable_eplb or ascend.ascend_compilation_config.enable_super_kernel:
         return "dynamic_eplb_or_super_kernel_not_validated"
-    backends = {group.backend.__module__ for groups in runner.attn_groups for group in groups}
+    # Keep graphs resident until the attention backend is known.
+    attn_groups = getattr(runner, "attn_groups", None) or ()
+    backends = {group.backend.__module__ for groups in attn_groups for group in groups}
     if backends != {"vllm_ascend.attention.attention_v1"}:
         return "attention_backend_not_validated"
     return None
