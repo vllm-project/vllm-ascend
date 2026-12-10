@@ -16,7 +16,7 @@ _COMPACT_TILE_CANDIDATES = (2560, 1024, 512, 256, 128)
 _NORM_MODE_MAP = {None: 0, "silu": 1, "swish": 1, "sigmoid": 2}
 
 _WS_LOCK = Lock()
-_WS_CACHE: dict[tuple[int | None, int], tuple[Lock, int, tuple[torch.Tensor, ...] | None]] = {}
+_WS_CACHE: dict[tuple[int | None, int, int, int], tuple[Lock, int, tuple[torch.Tensor, ...] | None]] = {}
 
 
 def has_ascendc_recoverssm_ops() -> bool:
@@ -72,23 +72,23 @@ def gdn_recoverssm_compact(
     )
 
 
-def _alloc_bf16_workspace(device: torch.device, rows: int) -> tuple[torch.Tensor, ...]:
-    jobs = max(rows, 1) * 8
+def _alloc_bf16_workspace(device: torch.device, rows: int, num_k_heads: int, gqa_ratio: int) -> tuple[torch.Tensor, ...]:
+    jobs = max(rows, 1) * num_k_heads
     return (
         torch.empty((jobs, 8, 128), dtype=torch.bfloat16, device=device),
         torch.empty((jobs, 48), dtype=torch.float32, device=device),
-        torch.empty((48, 16, 384), dtype=torch.float32, device=device),
+        torch.empty((48, 16, gqa_ratio * 128), dtype=torch.float32, device=device),
         torch.empty((48, 16, 16), dtype=torch.float32, device=device),
         torch.empty(((rows + 1) * 4,), dtype=torch.int32, device=device),
     )
 
 
 @contextmanager
-def _bf16_workspace(device: torch.device, stream: int, rows: int, capturing: bool):
+def _bf16_workspace(device: torch.device, stream: int, rows: int, num_k_heads: int, gqa_ratio: int, capturing: bool):
     if capturing:
-        yield _alloc_bf16_workspace(device, rows)
+        yield _alloc_bf16_workspace(device, rows, num_k_heads, gqa_ratio)
         return
-    key = (device.index, stream)
+    key = (device.index, stream, num_k_heads, gqa_ratio)
     with _WS_LOCK:
         entry = _WS_CACHE.get(key)
         if entry is None:
@@ -98,15 +98,15 @@ def _bf16_workspace(device: torch.device, stream: int, rows: int, capturing: boo
     with lock:
         _, cap_rows, bufs = _WS_CACHE[key]
         if cap_rows < rows or bufs is None:
-            bufs = _alloc_bf16_workspace(device, rows)
+            bufs = _alloc_bf16_workspace(device, rows, num_k_heads, gqa_ratio)
             _WS_CACHE[key] = (lock, rows, bufs)
         yield bufs
 
 
 def prepare_verify_exp_a_log(a_log: torch.Tensor) -> torch.Tensor:
     """Prepare the layer-owned exp(A_log) constant."""
-    if a_log.shape != (24,) or a_log.dtype not in (torch.float32, torch.bfloat16):
-        raise ValueError("Expected 24 log decay constants")
+    if a_log.ndim != 1 or not (1 <= a_log.shape[0] <= 32) or a_log.dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError(f"Expected 1D log decay constants with 1..32 heads, got shape={tuple(a_log.shape)}")
     return torch.exp(a_log.detach().float()).contiguous()
 
 
@@ -166,13 +166,27 @@ def gdn_recoverssm_verify_bf16(
     if softplus_beta != 1.0 or softplus_threshold != 20.0:
         raise ValueError("BF16 Verify requires default softplus parameters")
     rows, tokens = state_indices.numel(), q.shape[1]
+    num_k_heads, num_v_heads = q.shape[2], v.shape[2]
+    if (
+        num_k_heads < 1
+        or num_v_heads % num_k_heads != 0
+        or num_v_heads > 32
+        or (num_v_heads // num_k_heads) not in (2, 3)
+        or q.shape[-1] != HEAD_DIM
+        or v.shape[-1] != HEAD_DIM
+    ):
+        raise ValueError(
+            f"Unsupported BF16 Verify head geometry: hk={num_k_heads}, hv={num_v_heads}, "
+            f"dk={q.shape[-1]}, dv={v.shape[-1]}"
+        )
+    gqa_ratio = num_v_heads // num_k_heads
     if out is None:
         out = torch.empty(v.shape, dtype=v.dtype, device=v.device)
     if tokens == 0 or rows == 0:
         return out
 
     pages = checkpoint_state.shape[0]
-    a_2d, b_2d = a.view(tokens, 24), b.view(tokens, 24)
+    a_2d, b_2d = a.view(tokens, num_v_heads), b.view(tokens, num_v_heads)
     if z is None:
         norm_mode, norm_z, norm_w, eps_val = 0, v, v, 1e-6
     else:
@@ -182,7 +196,9 @@ def gdn_recoverssm_verify_bf16(
 
     stream = torch.npu.current_stream(q.device).npu_stream
     capturing = torch.npu.is_current_stream_capturing()
-    with _bf16_workspace(q.device, stream, rows, capturing) as (packed, gates, projection, gram, owned_meta):
+    with _bf16_workspace(q.device, stream, rows, num_k_heads, gqa_ratio, capturing) as (
+        packed, gates, projection, gram, owned_meta
+    ):
         if step_meta is None:
             torch.ops._C_ascend.gdn_recoverssm_step_meta(
                 query_start_loc, state_indices, owned_meta, tokens, rows,
@@ -194,12 +210,13 @@ def gdn_recoverssm_verify_bf16(
         alog_tensor = exp_a_log if exp_a_log is not None else A_log
         torch.ops._C_ascend.gdn_recoverssm_pack_verify(
             q, k, a_2d, b_2d, alog_tensor, dt_bias, meta_tensor, packed, gates,
-            q.stride(1), k.stride(1), a_2d.stride(0), b_2d.stride(0), exp_a_log is not None,
+            q.stride(1), k.stride(1), a_2d.stride(0), b_2d.stride(0),
+            num_k_heads, gqa_ratio, exp_a_log is not None,
         )
         torch.ops._C_ascend.gdn_recoverssm_verify_bf16_cube(
             checkpoint_state, meta_tensor[: (rows + 1) * 4], packed, gates, projection, gram, v,
             replay_cache, out, norm_z, norm_w, pages, replay_cache.stride(0), v.stride(1),
-            eps_val, rows > 8, norm_mode,
+            eps_val, num_k_heads, gqa_ratio, rows * num_k_heads > 64, norm_mode,
         )
     return out
 
@@ -219,13 +236,19 @@ def gdn_recoverssm_commit_bf16(
 ) -> None:
     """Pure AscendC BF16 backward Commit."""
     rows, layers = indices.numel(), table.shape[2]
-    if state.dtype != torch.bfloat16 or spec_query_len != 4 or state.shape[1:] != (24, 128, 128):
-        raise ValueError("Unexpected BF16 Commit ABI")
+    num_v_heads = state.shape[1]
+    if (
+        state.dtype != torch.bfloat16
+        or spec_query_len != 4
+        or not (1 <= num_v_heads <= 32)
+        or state.shape[2:] != (128, 128)
+    ):
+        raise ValueError(f"Unexpected BF16 Commit ABI: dtype={state.dtype}, shape={tuple(state.shape)}")
     if rows == 0 or layers == 0:
         return
     torch.ops._C_ascend.gdn_recoverssm_commit_bf16(
         state, replay, table, indices, lens, final, boundary, recovery,
-        rows, layers, indices.stride(0), bool(align_mode),
+        rows, layers, indices.stride(0), num_v_heads, bool(align_mode),
     )
 
 

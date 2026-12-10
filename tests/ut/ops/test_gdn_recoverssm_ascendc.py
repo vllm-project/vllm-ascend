@@ -100,7 +100,8 @@ def test_compact_dispatch_and_validation(monkeypatch):
             )
 
 
-def test_verify_and_commit_bf16_dispatch(monkeypatch):
+@pytest.mark.parametrize(("hk", "hv"), [(8, 24), (8, 16), (16, 32)])
+def test_verify_and_commit_bf16_dispatch(monkeypatch, hk, hv):
     fake = _make_fake_c_ascend()
     monkeypatch.setattr(torch.ops, "_C_ascend", fake, raising=False)
 
@@ -111,14 +112,14 @@ def test_verify_and_commit_bf16_dispatch(monkeypatch):
     monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
 
     tokens, rows = 8, 2
-    a_log = torch.zeros((24,), dtype=torch.float32)
+    a_log = torch.zeros((hv,), dtype=torch.float32)
     exp_a_log = ops_mod.prepare_verify_exp_a_log(a_log)
-    assert exp_a_log.shape == (24,) and exp_a_log.dtype == torch.float32
+    assert exp_a_log.shape == (hv,) and exp_a_log.dtype == torch.float32
 
     qsl = torch.tensor([0, 4, 8], dtype=torch.int32)
     idx = torch.tensor([1, 2], dtype=torch.int32)
-    state = torch.zeros((4, 24, 128, 128), dtype=torch.bfloat16)
-    replay = torch.zeros((4, 24, 4, 257), dtype=torch.float32)
+    state = torch.zeros((4, hv, 128, 128), dtype=torch.bfloat16)
+    replay = torch.zeros((4, hv, 4, 257), dtype=torch.float32)
 
     meta = ops_mod.prepare_verify_step_meta(
         qsl, idx, pages=4, state_stride=state.stride(0), tokens=tokens
@@ -126,13 +127,13 @@ def test_verify_and_commit_bf16_dispatch(monkeypatch):
     assert meta.shape == (2 * rows + 1, 4)
     fake.gdn_recoverssm_step_meta.assert_called_once()
 
-    a = torch.zeros((tokens, 24), dtype=torch.bfloat16)
-    b = torch.zeros((tokens, 24), dtype=torch.bfloat16)
-    dt_bias = torch.zeros((24,), dtype=torch.float32)
-    q = torch.zeros((1, tokens, 8, 128), dtype=torch.bfloat16)
-    k = torch.zeros((1, tokens, 8, 128), dtype=torch.bfloat16)
-    v = torch.zeros((1, tokens, 24, 128), dtype=torch.bfloat16)
-    z = torch.zeros((1, tokens, 24, 128), dtype=torch.bfloat16)
+    a = torch.zeros((tokens, hv), dtype=torch.bfloat16)
+    b = torch.zeros((tokens, hv), dtype=torch.bfloat16)
+    dt_bias = torch.zeros((hv,), dtype=torch.float32)
+    q = torch.zeros((1, tokens, hk, 128), dtype=torch.bfloat16)
+    k = torch.zeros((1, tokens, hk, 128), dtype=torch.bfloat16)
+    v = torch.zeros((1, tokens, hv, 128), dtype=torch.bfloat16)
+    z = torch.zeros((1, tokens, hv, 128), dtype=torch.bfloat16)
     nw = torch.ones((128,), dtype=torch.bfloat16)
 
     out = ops_mod.gdn_recoverssm_verify_bf16(
@@ -158,8 +159,11 @@ def test_verify_and_commit_bf16_dispatch(monkeypatch):
     assert out.shape == v.shape
     fake.gdn_recoverssm_pack_verify.assert_called_once()
     fake.gdn_recoverssm_verify_bf16_cube.assert_called_once()
-    # norm_mode == 2 for sigmoid
-    assert fake.gdn_recoverssm_verify_bf16_cube.call_args.args[-1] == 2
+    # norm_mode == 2 for sigmoid, preceded by (num_k_heads, gqa_ratio, prefetch_state)
+    cube_args = fake.gdn_recoverssm_verify_bf16_cube.call_args.args
+    assert cube_args[-4] == hk
+    assert cube_args[-3] == hv // hk
+    assert cube_args[-1] == 2
 
     table = torch.zeros((2, 2, 4), dtype=torch.int64)
     lens = torch.tensor([4, 3], dtype=torch.int32)
@@ -170,3 +174,4 @@ def test_verify_and_commit_bf16_dispatch(monkeypatch):
         state, replay, table, idx, lens, finals, bounds, recov, spec_query_len=4, align_mode=True
     )
     fake.gdn_recoverssm_commit_bf16.assert_called_once()
+    assert fake.gdn_recoverssm_commit_bf16.call_args.args[-2] == hv

@@ -25,8 +25,14 @@ constexpr int32_t kCubeDepth = 2;
 constexpr float kCubeInvSqrt128 = 0x1.6a09e6p-4f;
 
 // norm_mode: 0 = no fused norm, 1 = silu/swish, 2 = sigmoid.
+template <int32_t kGqaRatio>
 class GdnRecoverSSMVerifyBf16CubeKernel {
 public:
+    static constexpr int32_t kStateN = kGqaRatio * 128;
+    static constexpr int32_t kStateNBlocks = kStateN / 16;
+    static constexpr uint32_t kStateElems = static_cast<uint32_t>(kStateN) * 128u;
+    static constexpr int64_t kProjWsElems = 16LL * kStateN;
+
     __aicore__ inline GdnRecoverSSMVerifyBf16CubeKernel() = default;
 
     __aicore__ inline void Init(
@@ -34,12 +40,15 @@ public:
         GM_ADDR yws_gm, GM_ADDR gws_gm, GM_ADDR v_gm, GM_ADDR replay_gm,
         GM_ADDR output_gm, GM_ADDR norm_z_gm, GM_ADDR norm_w_gm,
         int32_t pages, int64_t replay_stride, int32_t value_stride, float norm_eps,
-        int32_t prefetch_state, int32_t norm_mode, int32_t norm_weight_fp32)
+        int32_t num_k_heads, int32_t prefetch_state, int32_t norm_mode, int32_t norm_weight_fp32)
     {
         pages_ = pages;
         replay_stride_ = replay_stride;
         value_stride_ = value_stride;
         norm_eps_ = norm_eps;
+        num_k_heads_ = num_k_heads;
+        num_v_heads_ = num_k_heads * kGqaRatio;
+        out_row_stride_ = num_v_heads_ * 128;
         prefetch_state_ = (prefetch_state != 0);
         norm_mode_ = norm_mode;
         norm_weight_fp32_ = (norm_weight_fp32 != 0);
@@ -57,12 +66,12 @@ public:
         norm_w_raw_ = norm_w_gm;
 
         if ASCEND_IS_AIC {
-            constexpr uint32_t kStateL1Bytes = 2u * 384u * 128u * sizeof(bfloat16_t);
+            constexpr uint32_t kStateL1Bytes = 2u * kStateElems * sizeof(bfloat16_t);
             constexpr uint32_t kQkL1Bytes = 16u * 128u * sizeof(bfloat16_t);
             pipe_.InitBuffer(l1_buf_, kStateL1Bytes + kQkL1Bytes);
             pipe_.InitBuffer(l0a_buf_, 16u * 128u * sizeof(bfloat16_t));
-            pipe_.InitBuffer(l0b_buf_, 32u * 384u * sizeof(bfloat16_t));
-            pipe_.InitBuffer(l0c_buf_, (16u * 384u + 16u * 16u) * sizeof(float));
+            pipe_.InitBuffer(l0b_buf_, 32u * static_cast<uint32_t>(kStateN) * sizeof(bfloat16_t));
+            pipe_.InitBuffer(l0c_buf_, (16u * static_cast<uint32_t>(kStateN) + 16u * 16u) * sizeof(float));
         }
         if ASCEND_IS_AIV {
             pipe_.InitBuffer(ub_, 160u * 1024u);
@@ -84,11 +93,11 @@ private:
     {
         AscendC::Nd2NzParams params;
         params.ndNum = 1;
-        params.nValue = 384;
+        params.nValue = kStateN;
         params.dValue = 128;
         params.srcNdMatrixStride = 0;
         params.srcDValue = 128;
-        params.dstNzC0Stride = 384;
+        params.dstNzC0Stride = kStateN;
         params.dstNzNStride = 1;
         params.dstNzMatrixStride = 0;
         AscendC::DataCopy(dst, state_[start_row * 128], params);
@@ -113,16 +122,15 @@ private:
         using namespace AscendC;
 
         constexpr int32_t kStateBuffers = 2;
-        constexpr uint32_t kStateElems = 384u * 128u;
         auto state_l1 = l1_buf_.GetWithOffset<bfloat16_t>(kStateBuffers * kStateElems, 0);
         auto qk_l1 = l1_buf_.GetWithOffset<bfloat16_t>(16 * 128, kStateBuffers * kStateElems * sizeof(bfloat16_t));
         auto l0a = l0a_buf_.GetWithOffset<bfloat16_t>(16 * 128, 0);
-        auto l0b = l0b_buf_.GetWithOffset<bfloat16_t>(32 * 384, 0);
-        auto proj_l0c = l0c_buf_.GetWithOffset<float>(16 * 384, 0);
-        auto gram_l0c = l0c_buf_.GetWithOffset<float>(16 * 16, 16 * 384 * sizeof(float));
+        auto l0b = l0b_buf_.GetWithOffset<bfloat16_t>(32 * kStateN, 0);
+        auto proj_l0c = l0c_buf_.GetWithOffset<float>(16 * kStateN, 0);
+        auto gram_l0c = l0c_buf_.GetWithOffset<float>(16 * 16, 16 * kStateN * sizeof(float));
 
         const int32_t core = GetBlockIdx();
-        const int32_t active_jobs = slots_.GetValue(0) * 8;
+        const int32_t active_jobs = slots_.GetValue(0) * num_k_heads_;
         const int32_t active_waves = (active_jobs + 23) / 24;
 
         if (active_jobs > 0) {
@@ -130,9 +138,9 @@ private:
             PipeBarrier<PIPE_MTE2>();
         }
 
-        const int32_t core_row = core / 8;
-        const int32_t core_head = core % 8;
-        const int32_t head_start = core_head * 384;
+        const int32_t core_row = core / num_k_heads_;
+        const int32_t core_head = core % num_k_heads_;
+        const int32_t head_start = core_head * kStateN;
         if (prefetch_state_ && core < active_jobs) {
             const int32_t raw = slots_.GetValue((1 + core_row) * 4);
             const int32_t base = slots_.GetValue((1 + core_row) * 4 + 1);
@@ -147,7 +155,7 @@ private:
             if (job >= active_jobs) {
                 continue;
             }
-            const int32_t row = job / 8;
+            const int32_t row = job / num_k_heads_;
             const int32_t raw = slots_.GetValue((1 + row) * 4);
             const bool active = (raw > 0 && raw < pages_);
             const int32_t cur_slot = prefetch_state_ ? (wave & 1) : 0;
@@ -156,7 +164,7 @@ private:
                 if (!prefetch_state_) {
                     const int32_t base = slots_.GetValue((1 + row) * 4 + 1);
                     auto dst = state_l1[0];
-                    LoadStateToL1(dst, static_cast<int64_t>(base) + (job % 8) * 384);
+                    LoadStateToL1(dst, static_cast<int64_t>(base) + (job % num_k_heads_) * kStateN);
                 }
                 LoadQkToL1(qk_l1, job);
             }
@@ -164,29 +172,31 @@ private:
             WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID5);
 
             if (prefetch_state_ && job + 24 < active_jobs) {
-                const int32_t next_row = row + 3;
+                const int32_t next_job = job + 24;
+                const int32_t next_row = next_job / num_k_heads_;
+                const int32_t next_head = next_job % num_k_heads_;
                 const int32_t next_raw = slots_.GetValue((1 + next_row) * 4);
                 const int32_t next_base = slots_.GetValue((1 + next_row) * 4 + 1);
                 if (next_raw > 0 && next_raw < pages_) {
                     auto next_dst = state_l1[((wave + 1) & 1) * kStateElems];
-                    LoadStateToL1(next_dst, static_cast<int64_t>(next_base) + (job % 8) * 384);
+                    LoadStateToL1(next_dst, static_cast<int64_t>(next_base) + next_head * kStateN);
                 }
             }
 
             if (active) {
-                // GEMM 1: proj_l0c [16, 384] = qk_l1 [16, 128] @ state_l1 [384, 128]^T, kStep = 32.
+                // GEMM 1: proj_l0c [16, kStateN] = qk_l1 [16, 128] @ state_l1 [kStateN, 128]^T, kStep = 32.
                 const auto ld_a2 = gdn_recoverssm::MakeLoad2D(2);
-                const auto ld_b24 = gdn_recoverssm::MakeLoad2D(24);
+                const auto ld_b = gdn_recoverssm::MakeLoad2D(kStateNBlocks);
                 for (int32_t kb = 0; kb < 8; kb += 2) {
                     LoadData(l0a[0], qk_l1[kb * 256], ld_a2);
-                    LoadData(l0b[0], state_l1[cur_slot * kStateElems + kb * 384 * 16], ld_b24);
+                    LoadData(l0b[0], state_l1[cur_slot * kStateElems + kb * kStateN * 16], ld_b);
                     PipeBarrier<PIPE_MTE1>();
-                    LoadData(l0b[24 * 256], state_l1[cur_slot * kStateElems + (kb + 1) * 384 * 16], ld_b24);
+                    LoadData(l0b[kStateNBlocks * 256], state_l1[cur_slot * kStateElems + (kb + 1) * kStateN * 16], ld_b);
                     SetFlag<HardEvent::MTE1_M>(EVENT_ID5);
                     WaitFlag<HardEvent::MTE1_M>(EVENT_ID5);
                     MmadParams mm;
                     mm.m = 16;
-                    mm.n = 384;
+                    mm.n = kStateN;
                     mm.k = 32;
                     mm.cmatrixInitVal = (kb == 0);
                     Mmad(proj_l0c, l0a, l0b, mm);
@@ -218,13 +228,13 @@ private:
             if (active) {
                 const int32_t ws = core * kCubeDepth + (wave % kCubeDepth);
                 FixpipeParamsV220 fp_proj;
-                fp_proj.nSize = 384;
+                fp_proj.nSize = kStateN;
                 fp_proj.mSize = 16;
                 fp_proj.srcStride = 16;
-                fp_proj.dstStride = 384;
+                fp_proj.dstStride = kStateN;
                 fp_proj.ndNum = 1;
                 fp_proj.quantPre = QuantMode_t::NoQuant;
-                Fixpipe(yws_[static_cast<int64_t>(ws) * 6144], proj_l0c, fp_proj);
+                Fixpipe(yws_[static_cast<int64_t>(ws) * kProjWsElems], proj_l0c, fp_proj);
 
                 FixpipeParamsV220 fp_gram;
                 fp_gram.nSize = 16;
@@ -318,15 +328,22 @@ private:
 
         const int32_t group = GetBlockIdx() / 2;
         const int32_t sid = GetSubBlockIdx();
-        const int32_t active_jobs = slots_.GetValue(0) * 8;
+        const int32_t active_jobs = slots_.GetValue(0) * num_k_heads_;
 
         for (int32_t wave = 0, job = group; job < active_jobs; ++wave, job += 24) {
-            const int32_t part = sid ^ (wave & 1);
-            const int32_t first = part * 2;
-            const int32_t owned = 2 - part;
+            int32_t first = 0;
+            int32_t owned = 0;
+            if constexpr (kGqaRatio == 2) {
+                first = sid;
+                owned = 1;
+            } else {
+                const int32_t part = sid ^ (wave & 1);
+                first = part * 2;
+                owned = 2 - part;
+            }
             const int32_t width = owned * 128;
-            const int32_t row = job / 8;
-            const int32_t head = (job % 8) * 3 + first;
+            const int32_t row = job / num_k_heads_;
+            const int32_t head = (job % num_k_heads_) * kGqaRatio + first;
             const int32_t m_off = (1 + row) * 4;
             const int32_t page = slots_.GetValue(m_off);
             const int32_t begin = slots_.GetValue(m_off + 2);
@@ -362,11 +379,11 @@ private:
                 const int32_t ws = group * kCubeDepth + (wave % kCubeDepth);
                 DataCopyPad(
                     proj,
-                    yws_[static_cast<int64_t>(ws) * 6144 + first * 128],
+                    yws_[static_cast<int64_t>(ws) * kProjWsElems + first * 128],
                     DataCopyExtParams{
                         8,
                         static_cast<uint32_t>(width * sizeof(float)),
-                        static_cast<uint32_t>((384 - width) * sizeof(float)),
+                        static_cast<uint32_t>((kStateN - width) * sizeof(float)),
                         0,
                         0},
                     DataCopyPadExtParams<float>{false, 0, 0, 0});
@@ -457,11 +474,11 @@ private:
             if (norm_mode_ != 0) {
                 DataCopyPad(
                     norm_z,
-                    norm_z_gm[static_cast<int64_t>(begin) * 3072 + head * 128],
+                    norm_z_gm[static_cast<int64_t>(begin) * out_row_stride_ + head * 128],
                     DataCopyExtParams{
                         static_cast<uint16_t>(count),
                         static_cast<uint32_t>(width * sizeof(bfloat16_t)),
-                        static_cast<uint32_t>((3072 - width) * sizeof(bfloat16_t)),
+                        static_cast<uint32_t>((out_row_stride_ - width) * sizeof(bfloat16_t)),
                         0,
                         0},
                     DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
@@ -519,13 +536,13 @@ private:
             }
 
             DataCopyPad(
-                output_[static_cast<int64_t>(begin * 24 + head) * 128],
+                output_[static_cast<int64_t>(begin * num_v_heads_ + head) * 128],
                 outputs,
                 DataCopyExtParams{
                     static_cast<uint16_t>(count),
                     static_cast<uint32_t>(width * sizeof(bfloat16_t)),
                     0,
-                    static_cast<uint32_t>((3072 - width) * sizeof(bfloat16_t)),
+                    static_cast<uint32_t>((out_row_stride_ - width) * sizeof(bfloat16_t)),
                     0});
             PipeBarrier<PIPE_ALL>();
         }
@@ -552,6 +569,7 @@ private:
     GM_ADDR norm_w_raw_{nullptr};
 
     int32_t pages_{0}, value_stride_{0}, norm_mode_{0};
+    int32_t num_k_heads_{8}, num_v_heads_{24}, out_row_stride_{3072};
     int64_t replay_stride_{0};
     float norm_eps_{1e-6f};
     bool prefetch_state_{false}, norm_weight_fp32_{false};
@@ -559,19 +577,24 @@ private:
 
 }  // namespace
 
-extern "C" __global__ __aicore__ void gdn_recoverssm_verify_bf16_cube_kernel(
-    GM_ADDR state, GM_ADDR slots, GM_ADDR packed, GM_ADDR gate,
-    GM_ADDR yws, GM_ADDR gws, GM_ADDR v, GM_ADDR replay,
-    GM_ADDR output, GM_ADDR norm_z, GM_ADDR norm_w,
-    int32_t pages, int64_t replay_stride, int32_t value_stride, float norm_eps,
-    int32_t prefetch_state, int32_t norm_mode, int32_t norm_weight_fp32)
-{
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    GdnRecoverSSMVerifyBf16CubeKernel op;
-    op.Init(state, slots, packed, gate, yws, gws, v, replay, output, norm_z, norm_w,
-            pages, replay_stride, value_stride, norm_eps, prefetch_state, norm_mode, norm_weight_fp32);
-    op.Process();
-}
+#define DEFINE_GDN_VERIFY_BF16_CUBE_KERNEL(GQA)                                                              \
+    extern "C" __global__ __aicore__ void gdn_recoverssm_verify_bf16_cube_gqa##GQA##_kernel(                 \
+        GM_ADDR state, GM_ADDR slots, GM_ADDR packed, GM_ADDR gate,                                          \
+        GM_ADDR yws, GM_ADDR gws, GM_ADDR v, GM_ADDR replay,                                                 \
+        GM_ADDR output, GM_ADDR norm_z, GM_ADDR norm_w,                                                      \
+        int32_t pages, int64_t replay_stride, int32_t value_stride, float norm_eps,                          \
+        int32_t num_k_heads, int32_t prefetch_state, int32_t norm_mode, int32_t norm_weight_fp32)            \
+    {                                                                                                        \
+        KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);                                                   \
+        GdnRecoverSSMVerifyBf16CubeKernel<GQA> op;                                                           \
+        op.Init(state, slots, packed, gate, yws, gws, v, replay, output, norm_z, norm_w,                     \
+                pages, replay_stride, value_stride, norm_eps, num_k_heads, prefetch_state, norm_mode,        \
+                norm_weight_fp32);                                                                           \
+        op.Process();                                                                                        \
+    }
+
+DEFINE_GDN_VERIFY_BF16_CUBE_KERNEL(2)
+DEFINE_GDN_VERIFY_BF16_CUBE_KERNEL(3)
 
 #endif  // !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
 
@@ -581,13 +604,21 @@ extern void gdn_recoverssm_verify_bf16_cube_impl(
     void* stream, void* state, void* slots, void* packed, void* gate,
     void* yws, void* gws, void* v, void* replay, void* output, void* norm_z, void* norm_w,
     int32_t pages, int64_t replay_stride, int32_t value_stride, float norm_eps,
+    int32_t num_k_heads, int32_t gqa_ratio,
     bool prefetch_state, int32_t norm_mode, bool norm_weight_fp32)
 {
 #if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
-    gdn_recoverssm_verify_bf16_cube_kernel<<<24u, nullptr, stream>>>(
-        state, slots, packed, gate, yws, gws, v, replay, output, norm_z, norm_w,
-        pages, replay_stride, value_stride, norm_eps,
-        prefetch_state ? 1 : 0, norm_mode, norm_weight_fp32 ? 1 : 0);
+    if (gqa_ratio == 2) {
+        gdn_recoverssm_verify_bf16_cube_gqa2_kernel<<<24u, nullptr, stream>>>(
+            state, slots, packed, gate, yws, gws, v, replay, output, norm_z, norm_w,
+            pages, replay_stride, value_stride, norm_eps, num_k_heads,
+            prefetch_state ? 1 : 0, norm_mode, norm_weight_fp32 ? 1 : 0);
+    } else {
+        gdn_recoverssm_verify_bf16_cube_gqa3_kernel<<<24u, nullptr, stream>>>(
+            state, slots, packed, gate, yws, gws, v, replay, output, norm_z, norm_w,
+            pages, replay_stride, value_stride, norm_eps, num_k_heads,
+            prefetch_state ? 1 : 0, norm_mode, norm_weight_fp32 ? 1 : 0);
+    }
 #endif
 }
 

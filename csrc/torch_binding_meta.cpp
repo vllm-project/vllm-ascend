@@ -72,17 +72,18 @@ void gdn_recoverssm_step_meta_meta(
 void gdn_recoverssm_pack_verify_meta(
     const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
     const at::Tensor &, const at::Tensor &, const at::Tensor &, at::Tensor &, at::Tensor &,
-    int64_t, int64_t, int64_t, int64_t, bool) {}
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool) {}
 
 void gdn_recoverssm_verify_bf16_cube_meta(
     const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
     at::Tensor &, at::Tensor &, const at::Tensor &, at::Tensor &, at::Tensor &,
-    const at::Tensor &, const at::Tensor &, int64_t, int64_t, int64_t, double, bool, int64_t) {}
+    const at::Tensor &, const at::Tensor &, int64_t, int64_t, int64_t, double,
+    int64_t, int64_t, bool, int64_t) {}
 
 void gdn_recoverssm_commit_bf16_meta(
     at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
     const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
-    int64_t, int64_t, int64_t, bool) {}
+    int64_t, int64_t, int64_t, int64_t, bool) {}
 
 std::tuple<at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &> mla_preprocess(
     const at::Tensor &hiddenState,

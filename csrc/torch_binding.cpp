@@ -784,8 +784,12 @@ void gdn_recoverssm_pack_verify(
     const at::Tensor &q, const at::Tensor &k, const at::Tensor &a, const at::Tensor &b,
     const at::Tensor &alog, const at::Tensor &bias, const at::Tensor &meta,
     at::Tensor &packed, at::Tensor &gates,
-    int64_t q_stride, int64_t k_stride, int64_t a_stride, int64_t b_stride, bool precomputed_exp)
+    int64_t q_stride, int64_t k_stride, int64_t a_stride, int64_t b_stride,
+    int64_t num_k_heads, int64_t gqa_ratio, bool precomputed_exp)
 {
+    TORCH_CHECK(gqa_ratio == 2 || gqa_ratio == 3, "gdn_recoverssm_pack_verify: gqa_ratio must be 2 or 3, got ", gqa_ratio);
+    TORCH_CHECK(num_k_heads >= 1 && num_k_heads * gqa_ratio <= 32,
+                "gdn_recoverssm_pack_verify: unsupported head count hk=", num_k_heads, ", gqa=", gqa_ratio);
     bool alog_bf16 = (alog.scalar_type() == torch::kBFloat16);
     bool bias_bf16 = (bias.scalar_type() == torch::kBFloat16);
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
@@ -799,6 +803,7 @@ void gdn_recoverssm_pack_verify(
             stream, p_q, p_k, p_a, p_b, p_al, p_bi, p_mt, p_pk, p_gt,
             static_cast<int32_t>(q_stride), static_cast<int32_t>(k_stride),
             static_cast<int32_t>(a_stride), static_cast<int32_t>(b_stride),
+            static_cast<int32_t>(num_k_heads), static_cast<int32_t>(gqa_ratio),
             precomputed_exp, alog_bf16, bias_bf16, 48u);
         return 0;
     });
@@ -810,8 +815,11 @@ void gdn_recoverssm_verify_bf16_cube(
     at::Tensor &yws, at::Tensor &gws, const at::Tensor &v, at::Tensor &replay, at::Tensor &output,
     const at::Tensor &norm_z, const at::Tensor &norm_w,
     int64_t pages, int64_t replay_stride, int64_t value_stride, double norm_eps,
-    bool prefetch_state, int64_t norm_mode)
+    int64_t num_k_heads, int64_t gqa_ratio, bool prefetch_state, int64_t norm_mode)
 {
+    TORCH_CHECK(gqa_ratio == 2 || gqa_ratio == 3, "gdn_recoverssm_verify_bf16_cube: gqa_ratio must be 2 or 3, got ", gqa_ratio);
+    TORCH_CHECK(num_k_heads >= 1 && num_k_heads * gqa_ratio <= 32,
+                "gdn_recoverssm_verify_bf16_cube: unsupported head count hk=", num_k_heads, ", gqa=", gqa_ratio);
     bool norm_weight_fp32 = (norm_w.scalar_type() == torch::kFloat32);
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     void *p_st = state.data_ptr(), *p_sl = slots.data_ptr(), *p_pk = packed.data_ptr(), *p_gt = gate.data_ptr();
@@ -823,7 +831,8 @@ void gdn_recoverssm_verify_bf16_cube(
         gdn_recoverssm_verify_bf16_cube_impl(
             stream, p_st, p_sl, p_pk, p_gt, p_yw, p_gw, p_v, p_rp, p_o, p_nz, p_nw,
             static_cast<int32_t>(pages), replay_stride, static_cast<int32_t>(value_stride),
-            static_cast<float>(norm_eps), prefetch_state, static_cast<int32_t>(norm_mode), norm_weight_fp32);
+            static_cast<float>(norm_eps), static_cast<int32_t>(num_k_heads), static_cast<int32_t>(gqa_ratio),
+            prefetch_state, static_cast<int32_t>(norm_mode), norm_weight_fp32);
         return 0;
     });
     cmd.Run();
@@ -832,11 +841,13 @@ void gdn_recoverssm_verify_bf16_cube(
 void gdn_recoverssm_commit_bf16(
     at::Tensor &state, const at::Tensor &replay, const at::Tensor &table, const at::Tensor &src,
     const at::Tensor &counts, const at::Tensor &finals, const at::Tensor &bounds, const at::Tensor &prefixes,
-    int64_t rows, int64_t layers, int64_t src_stride, bool align)
+    int64_t rows, int64_t layers, int64_t src_stride, int64_t num_v_heads, bool align)
 {
     (void)state;
     (void)replay;
     TORCH_CHECK(rows <= 256, "gdn_recoverssm_commit_bf16: rows must be <= 256, got ", rows);
+    TORCH_CHECK(num_v_heads >= 1 && num_v_heads <= 32,
+                "gdn_recoverssm_commit_bf16: num_v_heads must be in [1, 32], got ", num_v_heads);
     TORCH_CHECK(src.scalar_type() == torch::kInt32 && counts.scalar_type() == torch::kInt32 &&
                     finals.scalar_type() == torch::kInt32 && bounds.scalar_type() == torch::kInt32 &&
                     prefixes.scalar_type() == torch::kInt32,
@@ -849,7 +860,8 @@ void gdn_recoverssm_commit_bf16(
     cmd.SetCustomHandler([=]() -> int {
         gdn_recoverssm_commit_bf16_impl(
             stream, p_tb, p_src, p_cnt, p_fin, p_bnd, p_pfx,
-            static_cast<int32_t>(rows), static_cast<int32_t>(layers), static_cast<int32_t>(src_stride), align);
+            static_cast<int32_t>(rows), static_cast<int32_t>(layers), static_cast<int32_t>(src_stride),
+            static_cast<int32_t>(num_v_heads), align);
         return 0;
     });
     cmd.Run();
@@ -3186,7 +3198,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def(
         "gdn_recoverssm_pack_verify(Tensor q, Tensor k, Tensor a, Tensor b, Tensor alog, Tensor bias,"
         "                           Tensor meta, Tensor! packed, Tensor! gates, int q_stride,"
-        "                           int k_stride, int a_stride, int b_stride, bool precomputed_exp) -> ()");
+        "                           int k_stride, int a_stride, int b_stride, int num_k_heads,"
+        "                           int gqa_ratio, bool precomputed_exp) -> ()");
     ops.impl("gdn_recoverssm_pack_verify", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_pack_verify);
 
     ops.def(
@@ -3194,13 +3207,15 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                                Tensor! yws, Tensor! gws, Tensor v, Tensor! replay,"
         "                                Tensor! output, Tensor norm_z, Tensor norm_w, int pages,"
         "                                int replay_stride, int value_stride, float norm_eps,"
-        "                                bool prefetch_state, int norm_mode) -> ()");
+        "                                int num_k_heads, int gqa_ratio, bool prefetch_state,"
+        "                                int norm_mode) -> ()");
     ops.impl("gdn_recoverssm_verify_bf16_cube", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_verify_bf16_cube);
 
     ops.def(
         "gdn_recoverssm_commit_bf16(Tensor! state, Tensor replay, Tensor table, Tensor src,"
         "                           Tensor counts, Tensor finals, Tensor bounds, Tensor prefixes,"
-        "                           int rows, int layers, int src_stride, bool align) -> ()");
+        "                           int rows, int layers, int src_stride, int num_v_heads,"
+        "                           bool align) -> ()");
     ops.impl("gdn_recoverssm_commit_bf16", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_commit_bf16);
 
     ops.def(

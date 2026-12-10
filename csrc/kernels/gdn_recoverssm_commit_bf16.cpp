@@ -33,11 +33,13 @@ public:
         GM_ADDR prefixes_gm,
         int32_t rows,
         int32_t layers,
-        int32_t src_stride)
+        int32_t src_stride,
+        int32_t num_v_heads)
     {
         rows_ = rows;
         layers_ = layers;
         src_stride_ = src_stride;
+        num_v_heads_ = num_v_heads;
 
         table_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(table_gm));
         src_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(src_gm));
@@ -69,11 +71,10 @@ public:
             boundary_acc = gdn_recoverssm::AllocUb<float>(ub_, 8192, off);
         }
 
-        // 24 V-heads * 2 value-tiles (64x128 each) = 48 AIV lanes.
+        // num_v_heads * 2 value-tiles (64x128 each) distributed across AIV cores.
         const int32_t lane_id = GetBlockIdx();
-        const int32_t head = lane_id >> 1;
-        const int32_t value = (lane_id & 1) << 6;
-        const int32_t offset = head * 16384 + value * 128;
+        const int32_t block_num = GetBlockNum();
+        const int32_t total_lanes = num_v_heads_ * 2;
 
         GlobalTensor<bfloat16_t> state;
         GlobalTensor<float> replay;
@@ -105,6 +106,10 @@ public:
 
         const int32_t total_waves = num_active * layers_;
         if (total_waves > 0) {
+            for (int32_t lane = lane_id; lane < total_lanes; lane += block_num) {
+                const int32_t head = lane >> 1;
+                const int32_t value = (lane & 1) << 6;
+                const int32_t offset = head * 16384 + value * 128;
                 const int32_t r0 = active_ub.GetValue(0);
                 const int64_t sp0 = src_.GetValue(r0 * src_stride_);
                 const int32_t c0 = counts_.GetValue(r0);
@@ -246,6 +251,8 @@ public:
                 }
             WaitFlag<HardEvent::MTE3_MTE2>(last_buf);
             WaitFlag<HardEvent::V_MTE2>(last_buf);
+            PipeBarrier<PIPE_ALL>();
+            }
         }
         #undef GET_TABLE
         PipeBarrier<PIPE_ALL>();
@@ -263,6 +270,7 @@ private:
     int32_t rows_{0};
     int32_t layers_{0};
     int32_t src_stride_{1};
+    int32_t num_v_heads_{24};
 };
 
 #define DEFINE_GDN_COMMIT_BF16_KERNEL(SUFFIX, ALIGN_VAL)                                                       \
@@ -275,10 +283,11 @@ private:
         GM_ADDR prefixes,                                                                                      \
         int32_t rows,                                                                                          \
         int32_t layers,                                                                                        \
-        int32_t src_stride)                                                                                    \
+        int32_t src_stride,                                                                                    \
+        int32_t num_v_heads)                                                                                   \
     {                                                                                                          \
         GdnRecoverSSMCommitBf16Kernel<ALIGN_VAL> op;                                                           \
-        op.Init(table, src, counts, finals, bounds, prefixes, rows, layers, src_stride);                       \
+        op.Init(table, src, counts, finals, bounds, prefixes, rows, layers, src_stride, num_v_heads);          \
         op.Process();                                                                                          \
     }
 
@@ -300,15 +309,18 @@ extern void gdn_recoverssm_commit_bf16_impl(
     int32_t rows,
     int32_t layers,
     int32_t src_stride,
+    int32_t num_v_heads,
     bool align)
 {
 #if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
+    const uint32_t total_lanes = static_cast<uint32_t>(num_v_heads * 2);
+    const uint32_t block_dim = total_lanes < 48u ? total_lanes : 48u;
     if (align) {
-        gdn_recoverssm_commit_bf16_a1<<<48, nullptr, stream>>>(
-            table, src, counts, finals, bounds, prefixes, rows, layers, src_stride);
+        gdn_recoverssm_commit_bf16_a1<<<block_dim, nullptr, stream>>>(
+            table, src, counts, finals, bounds, prefixes, rows, layers, src_stride, num_v_heads);
     } else {
-        gdn_recoverssm_commit_bf16_a0<<<48, nullptr, stream>>>(
-            table, src, counts, finals, bounds, prefixes, rows, layers, src_stride);
+        gdn_recoverssm_commit_bf16_a0<<<block_dim, nullptr, stream>>>(
+            table, src, counts, finals, bounds, prefixes, rows, layers, src_stride, num_v_heads);
     }
 #endif
 }

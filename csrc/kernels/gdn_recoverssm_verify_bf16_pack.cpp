@@ -106,12 +106,16 @@ public:
         GM_ADDR q_gm, GM_ADDR k_gm, GM_ADDR a_gm, GM_ADDR b_gm,
         GM_ADDR alog_gm, GM_ADDR bias_gm, GM_ADDR meta_gm, GM_ADDR packed_gm, GM_ADDR gates_gm,
         int32_t q_stride, int32_t k_stride, int32_t a_stride, int32_t b_stride,
+        int32_t num_k_heads, int32_t gqa_ratio,
         int32_t precomputed_exp, int32_t alog_bf16, int32_t bias_bf16)
     {
         q_stride_ = q_stride;
         k_stride_ = k_stride;
         a_stride_ = a_stride;
         b_stride_ = b_stride;
+        num_k_heads_ = num_k_heads;
+        gqa_ratio_ = gqa_ratio;
+        num_v_heads_ = num_k_heads * gqa_ratio;
         precomputed_exp_ = (precomputed_exp != 0);
         alog_bf16_ = (alog_bf16 != 0);
         bias_bf16_ = (bias_bf16 != 0);
@@ -153,7 +157,7 @@ public:
 
         const int32_t vid = GetBlockIdx();
         const int32_t block_num = GetBlockNum();
-        const int32_t total_jobs = meta_.GetValue(0) * 8;
+        const int32_t total_jobs = meta_.GetValue(0) * num_k_heads_;
 
         if (vid < total_jobs) {
             Duplicate(alog_ub, 0.0f, 32);
@@ -164,17 +168,21 @@ public:
             WaitFlag<HardEvent::V_MTE2>(0);
 
             if (alog_bf16_) {
-                DataCopyPad(ab_bf[0], alog_bf_[0], DataCopyExtParams{1, 24 * sizeof(bfloat16_t), 0, 0, 0},
+                DataCopyPad(ab_bf[0], alog_bf_[0],
+                            DataCopyExtParams{1, static_cast<uint32_t>(num_v_heads_ * sizeof(bfloat16_t)), 0, 0, 0},
                             DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
             } else {
-                DataCopyPad(alog_ub, alog_f32_[0], DataCopyExtParams{1, 24 * sizeof(float), 0, 0, 0},
+                DataCopyPad(alog_ub, alog_f32_[0],
+                            DataCopyExtParams{1, static_cast<uint32_t>(num_v_heads_ * sizeof(float)), 0, 0, 0},
                             DataCopyPadExtParams<float>{false, 0, 0, 0});
             }
             if (bias_bf16_) {
-                DataCopyPad(ab_bf[32], bias_bf_[0], DataCopyExtParams{1, 24 * sizeof(bfloat16_t), 0, 0, 0},
+                DataCopyPad(ab_bf[32], bias_bf_[0],
+                            DataCopyExtParams{1, static_cast<uint32_t>(num_v_heads_ * sizeof(bfloat16_t)), 0, 0, 0},
                             DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
             } else {
-                DataCopyPad(bias_ub, bias_f32_[0], DataCopyExtParams{1, 24 * sizeof(float), 0, 0, 0},
+                DataCopyPad(bias_ub, bias_f32_[0],
+                            DataCopyExtParams{1, static_cast<uint32_t>(num_v_heads_ * sizeof(float)), 0, 0, 0},
                             DataCopyPadExtParams<float>{false, 0, 0, 0});
             }
             SetFlag<HardEvent::MTE2_V>(0);
@@ -196,8 +204,8 @@ public:
         }
 
         for (int32_t job = vid; job < total_jobs; job += block_num) {
-            const int32_t compact_row = job / 8;
-            const int32_t head = job % 8;
+            const int32_t compact_row = job / num_k_heads_;
+            const int32_t head = job % num_k_heads_;
             const int32_t m_off = (1 + compact_row) * 4;
             const int32_t begin = meta_.GetValue(m_off + 2);
             const int32_t end = meta_.GetValue(m_off + 3);
@@ -232,13 +240,13 @@ public:
             for (int32_t t = 0; t < count; ++t) {
                 DataCopyPad(
                     ab_bf[t * 16],
-                    a_[static_cast<int64_t>(begin + t) * a_stride_ + head * 3],
-                    DataCopyExtParams{1, 3 * sizeof(bfloat16_t), 0, 0, 0},
+                    a_[static_cast<int64_t>(begin + t) * a_stride_ + head * gqa_ratio_],
+                    DataCopyExtParams{1, static_cast<uint32_t>(gqa_ratio_ * sizeof(bfloat16_t)), 0, 0, 0},
                     DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
                 DataCopyPad(
                     ab_bf[64 + t * 16],
-                    b_[static_cast<int64_t>(begin + t) * b_stride_ + head * 3],
-                    DataCopyExtParams{1, 3 * sizeof(bfloat16_t), 0, 0, 0},
+                    b_[static_cast<int64_t>(begin + t) * b_stride_ + head * gqa_ratio_],
+                    DataCopyExtParams{1, static_cast<uint32_t>(gqa_ratio_ * sizeof(bfloat16_t)), 0, 0, 0},
                     DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
             }
             SetFlag<HardEvent::MTE2_MTE3>(0);
@@ -272,11 +280,11 @@ public:
             for (int32_t t = 0; t < 4; ++t) {
                 for (int32_t l = 0; l < 4; ++l) {
                     const int32_t idx = t * 4 + l;
-                    const bool act = (t < count) && (l < 3);
+                    const bool act = (t < count) && (l < gqa_ratio_);
                     a_vec.SetValue(idx, act ? ab_fp.GetValue(t * 16 + l) : 0.0f);
                     b_vec.SetValue(idx, act ? ab_fp.GetValue(64 + t * 16 + l) : 0.0f);
-                    alog_vec.SetValue(idx, (l < 3) ? alog_ub.GetValue(head * 3 + l) : 1.0f);
-                    bias_vec.SetValue(idx, (l < 3) ? bias_ub.GetValue(head * 3 + l) : 0.0f);
+                    alog_vec.SetValue(idx, (l < gqa_ratio_) ? alog_ub.GetValue(head * gqa_ratio_ + l) : 1.0f);
+                    bias_vec.SetValue(idx, (l < gqa_ratio_) ? bias_ub.GetValue(head * gqa_ratio_ + l) : 0.0f);
                 }
             }
             SetFlag<HardEvent::S_V>(0);
@@ -333,6 +341,7 @@ private:
     AscendC::GlobalTensor<float> alog_f32_, bias_f32_, gates_;
     AscendC::GlobalTensor<int32_t> meta_;
     int32_t q_stride_{0}, k_stride_{0}, a_stride_{0}, b_stride_{0};
+    int32_t num_k_heads_{8}, gqa_ratio_{3}, num_v_heads_{24};
     bool precomputed_exp_{false}, alog_bf16_{false}, bias_bf16_{false};
 };
 
@@ -350,11 +359,13 @@ extern "C" __global__ __aicore__ void gdn_recoverssm_pack_verify_kernel(
     GM_ADDR q, GM_ADDR k, GM_ADDR a, GM_ADDR b, GM_ADDR alog, GM_ADDR bias,
     GM_ADDR meta, GM_ADDR packed, GM_ADDR gates,
     int32_t q_stride, int32_t k_stride, int32_t a_stride, int32_t b_stride,
+    int32_t num_k_heads, int32_t gqa_ratio,
     int32_t precomputed_exp, int32_t alog_bf16, int32_t bias_bf16)
 {
     GdnRecoverSSMPackVerifyKernel op;
     op.Init(q, k, a, b, alog, bias, meta, packed, gates,
-            q_stride, k_stride, a_stride, b_stride, precomputed_exp, alog_bf16, bias_bf16);
+            q_stride, k_stride, a_stride, b_stride, num_k_heads, gqa_ratio,
+            precomputed_exp, alog_bf16, bias_bf16);
     op.Process();
 }
 
@@ -377,12 +388,13 @@ extern void gdn_recoverssm_pack_verify_impl(
     void* stream, void* q, void* k, void* a, void* b, void* alog, void* bias,
     void* meta, void* packed, void* gates,
     int32_t q_stride, int32_t k_stride, int32_t a_stride, int32_t b_stride,
+    int32_t num_k_heads, int32_t gqa_ratio,
     bool precomputed_exp, bool alog_bf16, bool bias_bf16, uint32_t block_dim)
 {
 #if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
     gdn_recoverssm_pack_verify_kernel<<<block_dim, nullptr, stream>>>(
         q, k, a, b, alog, bias, meta, packed, gates,
-        q_stride, k_stride, a_stride, b_stride,
+        q_stride, k_stride, a_stride, b_stride, num_k_heads, gqa_ratio,
         precomputed_exp ? 1 : 0, alog_bf16 ? 1 : 0, bias_bf16 ? 1 : 0);
 #endif
 }
