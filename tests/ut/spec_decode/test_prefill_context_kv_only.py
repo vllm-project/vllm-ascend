@@ -20,12 +20,12 @@ from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM, DFla
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.worker.gpu.attn_utils import AttentionCGSupportInfo
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.attention.dsa_v1 import AscendDSAImpl
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.models.deepseek_v4 import dspark as dsv4
 from vllm_ascend.models.deepseek_v41 import dspark as dsv41
@@ -40,7 +40,7 @@ from vllm_ascend.worker.v2.spec_decode.dflash import speculator as df_spec
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ds_spec
 from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
 
-_MR, _CPU = "vllm_ascend.worker.v2.model_runner", torch.device("cpu")
+_CPU = torch.device("cpu")
 _SPEC_CLSES = [df_spec.AscendDFlashSpeculator, ds_spec.AscendDSparkSpeculator, AscendLiLiCorrSpeculator]
 _AttnCfg = make_dataclass("_AttnCfg", [("use_non_causal", bool, False), ("backend", object, None)])
 _VllmCfg = make_dataclass("_VllmCfg", ["speculative_config", "attention_config", "cache_config", "load_config"])
@@ -58,14 +58,6 @@ def _new(cls: Any, **attrs: object):
     for k, v in attrs.items():
         setattr(obj, k, v)
     return obj
-
-
-def _pfn(mp: pytest.MonkeyPatch, target: object, items: list[tuple[str, object]]) -> None:
-    for k, v in items:
-        if isinstance(target, str):
-            mp.setattr(f"{target}.{k}" if target else k, _fn(v))
-        else:
-            mp.setattr(target, k, _fn(v))
 
 
 def _attn_kw(groups: list[list[object]], **extra: object) -> dict[str, object]:
@@ -188,7 +180,8 @@ def test_context_kv_only_draft_loading_and_lm_head(monkeypatch, ckv: bool):
     sc.kv_cache_dtype, sc.apply_draft_eplb_overrides = None, lambda cfg: cfg
     lc = _new(AscendLiLiCorrSpeculator, context_kv_only=ckv, vllm_config=_VllmCfg(sc, _AttnCfg(), NS(), NS()))
     monkeypatch.setattr("vllm.v1.worker.gpu.spec_decode.eagle.utils.get_pp_group", _fn(NS(world_size=1)), raising=False)
-    _pfn(monkeypatch, dflash_utils, [("get_model", dft), ("get_draft_load_config", lc.vllm_config.load_config)])
+    monkeypatch.setattr(dflash_utils, "get_model", _fn(dft))
+    monkeypatch.setattr(dflash_utils, "get_draft_load_config", _fn(lc.vllm_config.load_config))
     monkeypatch.setattr(dflash_utils, "get_pp_safe_draft_load_config", lambda cfg: cfg, raising=False)
     if ckv:
         assert lc.load_draft_model(tgt, set()) is dft and dft.model.embed_tokens is base_e
@@ -245,7 +238,8 @@ def test_empty_builders_and_triton_clamp(monkeypatch):
     assert dm._tasks == () and not eg.get_metadata_builder.called
 
     km = MagicMock()
-    _pfn(monkeypatch, dflash_ops, [("init_device_properties_triton", None), ("get_vectorcore_num", 16)])
+    monkeypatch.setattr(dflash_ops, "init_device_properties_triton", _fn())
+    monkeypatch.setattr(dflash_ops, "get_vectorcore_num", _fn(16))
     monkeypatch.setattr(dflash_ops, "_prepare_dflash_inputs_kernel", km)
     monkeypatch.setattr(dflash_ops.triton, "next_power_of_2", lambda n: 1 << (n - 1).bit_length(), raising=False)
     zt, zr, f4, q5 = _z(16), _z(4), torch.zeros(4), _z(5)
@@ -358,67 +352,6 @@ def test_mamba_hybrid_and_runner_sync_guards(scheduled: object, fallback: int, e
     assert (mk.call_args.kwargs["model_specific_attn_metadata"].num_accepted_tokens is not None) is expect_spec
 
 
-_PP_CASES = [("attr", 0, 3, False), ("attr", 2, 0, True), ("absent", None, 3, True), ("absent", None, 0, False)]
-_PP_CASES += [("attr", None, 3, True), ("mock", None, 3, True), ("attr", True, 0, False), ("attr", False, 3, True)]
-
-
-@pytest.mark.parametrize(("kind", "sched", "fallback", "expected"), _PP_CASES)
-def test_npu_model_runner_init_sync_spec_pp_cpu_counts(monkeypatch, kind: str, sched, fallback: int, expected: bool):
-    pp = NS(enable_eplb=False, pipeline_parallel_size=2, data_parallel_size=1)
-    vc: object = MagicMock() if kind == "mock" else NS(parallel_config=pp, offload_config=NS(offload_backend="auto"))
-    vc.num_spec_tokens_for_verification = fallback
-    if kind == "attr":
-        vc.num_scheduled_spec_tokens = sched
-    acfg = NS(eplb_config=None, dump_config_path=None, finegrained_tp_config=NS(requires_graph=_fn(False)))
-
-    def _make_pp(g: object) -> NS:
-        if vllm_version_is("0.34.0"):
-            return NS(broadcast_group=g)
-        from vllm.distributed.pp_transport import NcclBroadcast
-
-        s_ch = NcclBroadcast(g, 0, {"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}, _CPU)
-        return NS(broadcasts={"sampled": s_ch, "drafts": NcclBroadcast(g, 0, {"drafts": (torch.int64, 4)}, _CPU)})
-
-    def _pinit(self, cfg, dev):
-        self.vllm_config, self.device, self.use_pp, self.is_last_pp_rank = cfg, dev, True, True
-        self.compilation_config = NS(cudagraph_mode=CUDAGraphMode.NONE, mode=NS())
-        self.model_config = NS(enforce_eager=False, architecture="KimiK3ForCausalLM", hf_config=NS())
-        self.speculative_config, self.parallel_config = NS(method="dspark"), pp
-        self.pp_handler, self.max_num_reqs, self.max_model_len, self.max_num_tokens = _make_pp(object()), 2, 32, 8
-        self.num_speculative_steps, self.vocab_size, self.dtype = fallback, 16, torch.float16
-        self.req_states, self.input_buffers, self.speculator = object(), object(), object()
-
-    with monkeypatch.context() as mp:
-        mr_noops = ["set_potential_max_tokens", "resolve_spec_pp_support", "set_cos_and_sin"]
-        mr_noops += ["set_mc2_tokens_capacity", "set_mc2_mask"]
-        mr_items: list[tuple[str, object]] = [(n, None) for n in mr_noops]
-        mr_items += [("get_ascend_config", acfg), ("torch_cuda_wrapper", nullcontext())]
-        mr_items += [("AscendEPLBController", "eplb"), ("init_speculator", NS(context_kv_only=True))]
-        mr_items += [("AscendRequestState", "req"), ("AscendInputBuffers", "buf")]
-        mr_items += [("breakable_cudagraph.is_breakable_cudagraph_enabled", False)]
-        _pfn(mp, _MR, mr_items)
-        mp.setattr(GPUModelRunner, "__init__", _pinit)
-        ext: list[tuple[str, object]] = [
-            ("torch.distributed.get_backend", "gloo"),
-            ("torch.npu.Event", "event"),
-            ("torch.npu.Stream", "stream"),
-            ("torch.empty", _z(2)),
-            ("vllm_ascend.observability.runtime_guard.processor.RuntimeGuardProcessor.bind", MagicMock()),
-        ]
-        _pfn(mp, "", ext)
-        r = model_runner.NPUModelRunner(vc, _CPU)
-
-    assert r.sync_spec_pp_cpu_counts is expected
-    with patch(f"{_MR}.is_deepseek_v41", return_value=False):
-        assert r._can_skip_spec_cpu_length_sync() is (not expected)
-    with (
-        patch.object(GPUModelRunner, "postprocess_num_computed_tokens"),
-        patch.object(r, "_copy_num_computed_tokens_to_cpu") as mc,
-    ):
-        r.postprocess_num_computed_tokens(NS())
-    assert mc.called is expected
-
-
 _DS_MODELS = [
     (dsv4, "DeepseekV4DSparkModel", "DSparkDeepseekV4ForCausalLM", "DeepseekV4DecoderLayer"),
     (dsv41, "DeepseekV41DSparkModel", "DSparkDeepseekV41ForCausalLM", "DeepseekV41DSparkDecoderLayer"),
@@ -437,7 +370,7 @@ def test_deepseek_v4_and_v41_dspark_context_kv_and_oproj_gating(monkeypatch, mod
     impls: list[MagicMock] = []
 
     def _mk(*_a, **_kw):
-        m_im = MagicMock(spec=mod.AscendDSAImpl)
+        m_im = MagicMock(spec=AscendDSAImpl)
         impls.append(m_im)
         ca = _mod(impl=m_im, k_scale=nn.Parameter(torch.ones(1)))
         sa_d = _mod(kv_norm=nn.LayerNorm(4), wq_a=_lin(), dsa_attn=_mod(swa_cache_layer=_lin(), dsa_attn=ca))

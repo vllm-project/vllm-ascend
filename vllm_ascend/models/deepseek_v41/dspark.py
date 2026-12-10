@@ -32,11 +32,9 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
 from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix, process_eagle_weight
-from vllm.platforms import current_platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
-from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, DeepseekV41CacheLayer, scatter_cache_sk
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.device.device_op import DeviceOperator
@@ -45,7 +43,11 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_padding_mask,
     sp_shard,
 )
-from vllm_ascend.models.deepseek_v4.dspark import _context_kv_layer_modules, _duplicate_context_wkv_weights
+from vllm_ascend.models.deepseek_v4.dspark import (
+    _context_kv_layer_modules,
+    _duplicate_context_wkv_weights,
+    _init_draft_oproj_pool,
+)
 from vllm_ascend.models.deepseek_v41.model import (
     AscendDeepseekV41SWACache,
     DecoderMHCState,
@@ -209,14 +211,7 @@ class DeepseekV41DSparkModel(torch.nn.Module):
                 for idx in range(self.num_dspark_layers)
             }
         )
-        self._oproj_buffer_pool = OProjBufferPool()
-        if getattr(vllm_config.speculative_config, "prefill_context_kv_only", False) is not True:
-            for layer in self.layers.values():
-                impl = layer.self_attn.dsa_attn.dsa_attn.impl
-                if not isinstance(impl, AscendDSAImpl):
-                    continue
-                impl._oproj_buffer_pool = self._oproj_buffer_pool
-                impl.reserve_oproj_buffers(torch.device(current_platform.device_type), vllm_config.model_config.dtype)
+        self._oproj_buffer_pool = _init_draft_oproj_pool(self.layers, vllm_config)
 
         first_layer = self.layers[str(self.mtp_start_layer_idx)]
         self.use_sequence_parallel_moe = vllm_config.parallel_config.use_sequence_parallel_moe

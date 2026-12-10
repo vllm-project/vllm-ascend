@@ -4,9 +4,30 @@
 
 from __future__ import annotations
 
-import numpy as np
+from types import SimpleNamespace
+from unittest.mock import Mock
 
-from vllm_ascend.worker.spec_decode_utils import correct_optimistic_seq_lens_cpu
+import numpy as np
+import pytest
+
+from vllm_ascend.worker.spec_decode_utils import correct_optimistic_seq_lens_cpu, get_num_scheduled_spec_tokens
+
+
+@pytest.mark.parametrize(
+    ("config", "fallback", "expected"),
+    [
+        (SimpleNamespace(num_scheduled_spec_tokens=0), 3, 0),
+        (SimpleNamespace(num_scheduled_spec_tokens=2), 0, 2),
+        (SimpleNamespace(), 3, 3),
+        (SimpleNamespace(), 0, 0),
+        (SimpleNamespace(num_scheduled_spec_tokens=None), 3, 3),
+        (Mock(), 3, 3),
+        (SimpleNamespace(num_scheduled_spec_tokens=True), 0, 0),
+        (SimpleNamespace(num_scheduled_spec_tokens=False), 3, 3),
+    ],
+)
+def test_get_num_scheduled_spec_tokens(config, fallback, expected):
+    assert get_num_scheduled_spec_tokens(config, fallback) == expected
 
 
 def _build_optimistic_seq_lens(

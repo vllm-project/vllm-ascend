@@ -106,6 +106,18 @@ def _duplicate_context_wkv_weights(
         yield f"context_wkv_proj.{match.group(2)}", stacked_weight
 
 
+def _init_draft_oproj_pool(layers: nn.ModuleDict, vllm_config: VllmConfig) -> OProjBufferPool:
+    pool = OProjBufferPool()
+    if getattr(vllm_config.speculative_config, "prefill_context_kv_only", False) is True:
+        return pool
+    for layer in layers.values():
+        impl = layer.self_attn.dsa_attn.dsa_attn.impl
+        if isinstance(impl, AscendDSAImpl):
+            impl._oproj_buffer_pool = pool
+            impl.reserve_oproj_buffers(torch.device(current_platform.device_type), vllm_config.model_config.dtype)
+    return pool
+
+
 def _context_kv_layer_modules(layers: nn.ModuleDict) -> Iterable[nn.Module]:
     for layer in layers.values():
         attn = layer.self_attn
@@ -148,14 +160,7 @@ class DeepseekV4DSparkModel(nn.Module):
                 for idx in range(self.num_dspark_layers)
             }
         )
-        self._oproj_buffer_pool = OProjBufferPool()
-        if getattr(vllm_config.speculative_config, "prefill_context_kv_only", False) is not True:
-            for layer in self.layers.values():
-                impl = layer.self_attn.dsa_attn.dsa_attn.impl
-                if not isinstance(impl, AscendDSAImpl):
-                    continue
-                impl._oproj_buffer_pool = self._oproj_buffer_pool
-                impl.reserve_oproj_buffers(torch.device(current_platform.device_type), vllm_config.model_config.dtype)
+        self._oproj_buffer_pool = _init_draft_oproj_pool(self.layers, vllm_config)
 
         first_layer = self.layers[str(self.mtp_start_layer_idx)]
         self.use_sequence_parallel_moe = first_layer.use_sequence_parallel_moe

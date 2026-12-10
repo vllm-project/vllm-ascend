@@ -1611,9 +1611,12 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         assert runner.pp_handler is None
 
 
-@pytest.mark.parametrize("method", ["mtp", "ngram", "ngram_gpu"])
-def test_init_spec_pp_full_graph_and_speculator(method):
+@pytest.mark.parametrize(
+    ("method", "scheduled_tokens"), [("mtp", 1), ("ngram", 1), ("ngram_gpu", 1), ("dspark", 1), ("dspark", 0)]
+)
+def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
     vllm_config = SimpleNamespace(
+        num_scheduled_spec_tokens=scheduled_tokens,
         parallel_config=SimpleNamespace(enable_eplb=True, pipeline_parallel_size=2),
         offload_config=OffloadConfig(),
     )
@@ -1627,12 +1630,14 @@ def test_init_spec_pp_full_graph_and_speculator(method):
         mlp_tensor_parallel_size=0,
     )
     spec_pp = SimpleNamespace(needs_aux_hidden_states=True)
-    speculator = SimpleNamespace()
+    speculator = SimpleNamespace(context_kv_only=scheduled_tokens == 0)
     broadcast_group = object()
 
     def parent_init(self, cfg, dev):
         _parent_init(self, cfg, dev, full_graph=True, speculative=True, use_pp=True)
         self.speculative_config.method = method
+        if method == "dspark":
+            self.model_config.architecture = "KimiK3ForCausalLM"
         self.pp_handler = _pp_handler_with_group(broadcast_group)
 
     with (
@@ -1675,7 +1680,14 @@ def test_init_spec_pp_full_graph_and_speculator(method):
     speculator_factory.assert_called_once_with(vllm_config, runner.device, runner.req_states)
     assert request_state_cls.call_args.kwargs["use_dense_all_token_ids"] is (method in ("ngram", "ngram_gpu"))
     assert speculator.update_stream is runner.update_stream
-    assert runner.sync_spec_pp_cpu_counts is True
+    assert runner.sync_spec_pp_cpu_counts is (scheduled_tokens > 0)
+    assert runner._can_skip_spec_cpu_length_sync() is (scheduled_tokens == 0)
+    with (
+        patch.object(GPUModelRunner, "postprocess_num_computed_tokens"),
+        patch.object(runner, "_copy_num_computed_tokens_to_cpu") as copy_counts,
+    ):
+        runner.postprocess_num_computed_tokens(SimpleNamespace())
+    assert copy_counts.call_count == int(scheduled_tokens > 0)
     assert all(channel_group is broadcast_group for channel_group in _pp_handler_groups(runner.pp_handler))
     assert runner.update_stream is not None
     assert runner.decode_query_len == 2
