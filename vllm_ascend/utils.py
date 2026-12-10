@@ -1587,8 +1587,11 @@ def is_qfa_int8_kv_quant(vllm_config: VllmConfig | None) -> bool:
     """
     if vllm_config is None:
         return False
+    # Tolerate partially constructed configs (e.g. SimpleNamespace in
+    # upstream tests): a missing cache_config or cache_dtype means the
+    # QFA INT8 scheme is not enabled.
     cache_config = getattr(vllm_config, "cache_config", None)
-    if cache_config is None or cache_config.cache_dtype != "int8":
+    if getattr(cache_config, "cache_dtype", None) != "int8":
         return False
     quant_config = getattr(vllm_config, "quant_config", None)
     return bool(getattr(quant_config, "enable_qfa_int8_quant", False))
