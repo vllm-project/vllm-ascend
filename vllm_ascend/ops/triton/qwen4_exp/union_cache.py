@@ -560,6 +560,8 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
     if len(cache) != 3 or cache[0].dtype != torch.int8 or v_scale is None:
         raise ValueError("INT8 Union page materialization requires (K, V, K_scales) INT8 cache and per-channel v_scale")
     k, v, k_scales = cache
+    if k_scales.ndim == 4 and k_scales.shape[-1] == 1:
+        k_scales = k_scales.squeeze(-1)
     current_k, current_v = current_kv
     _, page_size, heads, dim = k.shape
     num_pages = pages.numel()

@@ -191,8 +191,34 @@ def test_a2_a3_int8_c8_layout_and_mixed_bf16_hnd_draft(monkeypatch) -> None:
         k, v, ks = caches[name]
         assert k.dtype == v.dtype == torch.int8
         assert k.shape[1:3] == (128, 1)
-        assert ks.dtype == torch.float32 and ks.shape == (6, 1, 128)
+        assert ks.dtype == torch.float32 and ks.shape == (6, 1, 128, 1)
         int8_spec.validate_head_major_scale_page(ks)
+    name = groups[0].layer_names[0]
+    _, receiver, _ = _allocate_mrv2_kv_cache(config, monkeypatch)
+    for tag, (src, dst) in enumerate(zip(caches[name], receiver[name], strict=True), start=1):
+        shape = MooncakeBaseConnectorWorker._get_transfer_block_shape(int8_spec, src)
+        assert shape[0] == 1 and len(shape) == 3
+        page_bytes = src[0].numel() * src.element_size()
+        stride = src.stride(0) * src.element_size()
+        local: list[npt.NDArray[np.uint64]] = []
+        remote: list[npt.NDArray[np.uint64]] = []
+        lengths: list[npt.NDArray[np.uint64]] = []
+        MooncakePullRecvingThread._append_block_transfer_addresses(
+            MooncakePullRecvingThread._prepare_block_transfer_ranges([4, 5], [0, 1], coalesce=stride == page_bytes),
+            dst.data_ptr(),
+            src.data_ptr(),
+            dst.stride(0) * dst.element_size(),
+            stride,
+            page_bytes,
+            local,
+            remote,
+            lengths,
+        )
+        src[:2].view(torch.uint8).fill_(tag)
+        for destinations, sources, sizes in zip(local, remote, lengths, strict=True):
+            for dst_addr, src_addr, length in zip(destinations, sources, sizes, strict=True):
+                ctypes.memmove(int(dst_addr), int(src_addr), int(length))
+        assert torch.all(dst[4:6].view(torch.uint8) == tag)
     for name in groups[2].layer_names:
         codes, scales = qsa_int8_c8_indexer_cache_views(caches[name])
         assert codes.shape == (6, 32, 1, 128) and codes.dtype == torch.int8

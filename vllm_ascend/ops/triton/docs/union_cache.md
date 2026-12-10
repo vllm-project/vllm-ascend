@@ -50,7 +50,7 @@ tokens. Let `P` count physical pages, `R` requests, `C` block-table columns,
 
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
-| `cache` | Input | Four MXFP8 tensors or three INT8 tensors | MXFP8: E4M3 K/V `[P, 128, H, D]`, uint8 K scales `[P, 128, H, D/32]` and V scales `[P, 2, H, 2D]`; INT8: INT8 K/V `[P, 128, H, D]` and FP32 K scales `[P, H, 128]` (with `v_scale` `[H, D]` keyword argument) |
+| `cache` | Input | Four MXFP8 tensors or three INT8 tensors | MXFP8: E4M3 K/V `[P, 128, H, D]`, uint8 K scales `[P, 128, H, D/32]` and V scales `[P, 2, H, 2D]`; INT8: INT8 K/V `[P, 128, H, D]` and FP32 K scales `[P, H, 128, 1]` (with `v_scale` `[H, D]` keyword argument) |
 | `current_kv` | Input | Two BF16 tensors `[N, H, D]` | Current K/V before cache quantization. Row and channel strides may differ between tensors. |
 | `pages`, `destinations`, `restore_indices` | Input | Contiguous integer vectors | Mapping from the planner. The bounded single-request path also permits padded entries. |
 | Returned K/V | Output | Two contiguous BF16 tensors `[max(M, 1), 128, H, D]` | Temporary storage owned by this call |

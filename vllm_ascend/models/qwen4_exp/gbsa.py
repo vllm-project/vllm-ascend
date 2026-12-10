@@ -60,6 +60,8 @@ def qsa_gbsa_attention(
     logical_max_seqlen_kv = block_table.shape[1] * GBSA_PAGE_SIZE
     num_kv_heads, layout_kv = resolve_qsa_kv_layout(key_cache)
     if p_scale is not None:
+        if k_scale is not None and k_scale.ndim == 4 and k_scale.shape[-1] == 1:
+            k_scale = k_scale.squeeze(-1)
         if layout_kv != "PA_BBND":
             raise ValueError("QSA INT8 GBSA requires 128-token NHD paged KV cache")
         if query.dtype != torch.bfloat16 or key_cache.dtype != torch.int8:

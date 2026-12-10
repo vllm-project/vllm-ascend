@@ -41,6 +41,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAInt8C8Spec,
     QSAMXFP8Spec,
 )
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
 
 QSA_MAIN: Final = "qsa_main"
 QSA_RAW: Final = "qsa_raw"
@@ -242,6 +243,7 @@ class Qwen4KVCacheLayout:
                 num_blocks=self.num_blocks,
                 storage_offset=storage_offset,
                 block_stride=region.block_stride,
+                kernel_block_size=kernel_block_size,
             )
         views = make_qsa_kernel_page_cache(
             backing,
@@ -438,14 +440,14 @@ def build_qwen4_kv_cache_layout(
         if isinstance(spec, QSAInt8C8Spec):
             # INT8 C8 views explicitly honor the shared pool stride; they need not
             # grow their logical block to fit a GDN state in their useful bytes.
-            minimum_block_size = 128
+            minimum_block_size = GBSA_PAGE_SIZE
         else:
             kv_token_bytes = spec.num_kv_heads * (spec.head_size + spec.head_size_v) * get_dtype_size(spec.dtype)
-            minimum_block_size = round_up((max_ssm_bytes + kv_token_bytes - 1) // kv_token_bytes, 128)
-        if spec.block_size < minimum_block_size or spec.block_size % 128:
+            minimum_block_size = round_up((max_ssm_bytes + kv_token_bytes - 1) // kv_token_bytes, GBSA_PAGE_SIZE)
+        if spec.block_size < minimum_block_size or spec.block_size % GBSA_PAGE_SIZE:
             raise ValueError(
                 f"{layer_name} block_size={spec.block_size} violates packed K/V-SSM alignment: "
-                f"minimum={minimum_block_size}, kernel_multiple=128"
+                f"minimum={minimum_block_size}, kernel_multiple={GBSA_PAGE_SIZE}"
             )
     for source in qsa_sources:
         main_name, main_spec = qsa_by_role[QSA_MAIN][source]
@@ -495,7 +497,7 @@ def build_qwen4_kv_cache_layout(
         # GBSA requires the INT8 stride of each 128-token subpage to
         # be a multiple of the K/V row width, in bytes.
         *(
-            (spec.block_size // 128) * spec.num_kv_heads * spec.head_size
+            (spec.block_size // GBSA_PAGE_SIZE) * spec.num_kv_heads * spec.head_size
             for spec in shared_specs
             if isinstance(spec, QSAInt8C8Spec)
         ),
@@ -687,16 +689,19 @@ def make_qsa_int8_c8_kernel_page_cache(
     num_blocks: int,
     storage_offset: int,
     block_stride: int,
+    kernel_block_size: int = GBSA_PAGE_SIZE,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack INT8 K, INT8 V, and FP32 K scales into each 128-token kernel page (A2/A3)."""
-    kernel_pages = spec.block_size // 128
-    if not kernel_pages or spec.block_size % 128 or block_stride % kernel_pages:
-        raise ValueError("QSA INT8 C8 manager pages must split into whole 128-token pages")
+    """Pack INT8 K, INT8 V, and 4D HND FP32 K scales into each kernel page (A2/A3)."""
+    if kernel_block_size <= 0:
+        raise ValueError("QSA INT8 C8 kernel_block_size must be positive")
+    kernel_pages = spec.block_size // kernel_block_size
+    if not kernel_pages or spec.block_size % kernel_block_size or block_stride % kernel_pages:
+        raise ValueError(f"QSA INT8 C8 manager pages must split into whole {kernel_block_size}-token pages")
     page_stride = block_stride // kernel_pages
     width = spec.head_size
     row_bytes = spec.num_kv_heads * width
-    key_bytes = 128 * row_bytes
-    scale_bytes = 128 * spec.num_kv_heads * INT8_C8_SCALE_BYTES
+    key_bytes = kernel_block_size * row_bytes
+    scale_bytes = kernel_block_size * spec.num_kv_heads * INT8_C8_SCALE_BYTES
     if page_stride < 2 * key_bytes + scale_bytes or page_stride % row_bytes or page_stride % INT8_C8_SCALE_BYTES:
         raise ValueError("QSA INT8 C8 page stride must fit K, V and FP32 K scales and align to K/V row and FP32 widths")
     key, value = (
@@ -704,17 +709,19 @@ def make_qsa_int8_c8_kernel_page_cache(
             backing,
             dtype=torch.int8,
             num_blocks=num_blocks * kernel_pages,
-            item_shape=(128, spec.num_kv_heads, width),
+            item_shape=(kernel_block_size, spec.num_kv_heads, width),
             storage_offset=storage_offset + offset,
             block_stride=page_stride,
         )
         for offset in (0, key_bytes)
     )
+    # Expose head-major FP32 K scales as a 4D HND view [pages, kv_heads, kernel_block_size, 1]
+    # so Mooncake P2P KV transfer handles K scales natively with zero connector special cases.
     key_scales = make_slab_view(
         backing,
         dtype=torch.float32,
         num_blocks=num_blocks * kernel_pages,
-        item_shape=(spec.num_kv_heads, 128),
+        item_shape=(spec.num_kv_heads, kernel_block_size, 1),
         storage_offset=storage_offset + 2 * key_bytes,
         block_stride=page_stride,
     )

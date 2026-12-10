@@ -27,6 +27,7 @@ import torch
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
 
 INT8_C8_SCALE_BYTES: Final = 4
 INT8_C8_QUANT_MAX: Final = 127
@@ -72,8 +73,12 @@ class QSAInt8C8Spec(FullAttentionSpec):
         object.__setattr__(self, "state_content_bytes", self.num_kv_heads * self.storage_head_size)
 
     def validate_head_major_scale_page(self, cache: torch.Tensor) -> None:
-        if cache.dtype != torch.float32 or cache.shape[1:] != (self.num_kv_heads, 128):
-            raise ValueError("QSA INT8 K scales require FP32 pages shaped [kv_heads, 128].")
+        valid_shapes = ((self.num_kv_heads, GBSA_PAGE_SIZE, 1), (self.num_kv_heads, GBSA_PAGE_SIZE))
+        if cache.dtype != torch.float32 or cache.shape[1:] not in valid_shapes:
+            raise ValueError(
+                f"QSA INT8 K scales require FP32 pages shaped [kv_heads, {GBSA_PAGE_SIZE}, 1] "
+                f"(or [kv_heads, {GBSA_PAGE_SIZE}])."
+            )
 
     @property
     def storage_head_size(self) -> int:

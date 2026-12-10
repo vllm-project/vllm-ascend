@@ -4,7 +4,7 @@
 
 On Ascend A2 and A3, Qwen3.8-Flash-Next (`Qwen4Exp`) ModelSlim INT8 C8
 checkpoints store main QSA attention K/V in 128-token NHD INT8 kernel pages
-with dynamic FP32 K scales (`[P, H, 128]`) and calibrated per-channel FP32 V
+with dynamic FP32 K scales (`[P, H, 128, 1]`) and calibrated per-channel FP32 V
 scales (`[H, D]`), while `QuantLightningIndexerV2` (`quant_mode=2`) stores
 compressed 128-channel INT8 keys and FP16 scales in `[P, 32, 1, 132]` pages.
 The kernels in [c8.py](../qwen4_exp/c8.py) quantize GBSA and indexer queries,
@@ -37,7 +37,7 @@ per-token TND QLI fallback.
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
 | `key_cache`, `value_cache` | In-place output | INT8 `[P, 128, H, D]` each | Strided 128-token NHD K/V views |
-| `key_scales` | In-place output | FP32 `[P, H, 128]` | Head-major dynamic K scales |
+| `key_scales` | In-place output | FP32 `[P, H, 128, 1]` (or `[P, H, 128]`) | Head-major dynamic K scales |
 | `slots` | Input | Integer `[S]` | Physical token slots; slots outside `[0, 128 * P)` are skipped |
 | `keys`, `values` | Input | BF16 `[N, H, D]` each | Normalized/rotated K and projected V |
 | `v_scale` | Input | FP32 `[H, D]` | Static per-channel V scale |

@@ -449,6 +449,8 @@ def store_qsa_c8_kv_rows(
     updates = min(slots.shape[0], keys.shape[0])
     if not updates:
         return
+    if key_scales.ndim == 4 and key_scales.shape[-1] == 1:
+        key_scales = key_scales.squeeze(-1)
     scales_view = key_scales.transpose(1, 2)
     if key_cache.device.type != "npu" or not HAS_TRITON:
         k_codes, k_sc = quantize_qsa_rows(keys[:updates])
@@ -499,6 +501,8 @@ def store_qsa_c8_rows(
         codes, scales = qsa_int8_c8_indexer_cache_views(cache)
     elif v_scale is None:
         assert key_scales is not None
+        if key_scales.ndim == 4 and key_scales.shape[-1] == 1:
+            key_scales = key_scales.squeeze(-1)
         codes, scales = cache, key_scales.transpose(1, 2)
     else:
         codes, scales = cache, None
