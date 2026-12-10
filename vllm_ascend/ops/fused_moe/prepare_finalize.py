@@ -642,7 +642,10 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             if replay is not None:
                 # Expand expert contributions only at the existing ReduceScatter.
                 # Each rank gets the same local width as in the AllGather path.
-                shard_rows = max(self.num_tokens_pcp, _EXTRA_CTX.max_tokens_across_pcp)
+                max_tokens_across_pcp = _EXTRA_CTX.max_tokens_across_pcp
+                assert max_tokens_across_pcp is not None
+                shard_rows = max(self.num_tokens_pcp, max_tokens_across_pcp)
+                assert hidden_states.shape[0] <= shard_rows
                 before = replay.owner_rank * shard_rows
                 after = pcp_group.world_size * shard_rows - before - hidden_states.shape[0]
                 hidden_states = nn.functional.pad(hidden_states, (0, 0, before, after))
