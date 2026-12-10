@@ -1,17 +1,12 @@
 # Standard
-import hashlib
-import json
 import os
 import threading
 import time
-from copy import copy
 from enum import Enum
 from typing import Any
 
 import torch
 from vllm.config import ParallelConfig
-from vllm.config.utils import hash_config
-from vllm.distributed.utils import get_pp_indices
 from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
@@ -24,7 +19,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     parse_qos_from_extra_config,
     require_aligned_batch_results,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
+    LayerwiseKeyBuilder,
+    layerwise_cp_layout_digest,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
@@ -40,36 +38,7 @@ _PCP_DCP_KEY_NAMESPACE = "memcache-cp-v2"
 
 
 def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
-    """Bind one identity shared by the scheduler and every projected PP stage."""
-    parallel = vllm_config.parallel_config
-    model = vllm_config.model_config
-    cache = copy(vllm_config.cache_config)
-    # Core can rewrite CacheConfig.block_size after workers are spawned.
-    # Use the resolved group specs, never worker-local layer membership.
-    cache.block_size = min(infer_group_block_sizes(cache.block_size, kv_cache_config.kv_cache_groups))
-    partitions = [
-        get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
-        for stage in range(parallel.pipeline_parallel_size)
-    ]
-    speculative = vllm_config.speculative_config
-    load_config = getattr(vllm_config, "load_config", None)
-    revision = getattr(model, "revision", None)
-    identity = (
-        str(model.model),
-        str(getattr(revision, "resolved", revision)),
-        str(getattr(model, "code_revision", None)),
-        hash_config(model),
-        hash_config(cache),
-        hash_config(speculative) if speculative is not None else None,
-        hash_config(load_config) if load_config is not None else None,
-        parallel.tensor_parallel_size,
-        parallel.prefill_context_parallel_size,
-        parallel.decode_context_parallel_size,
-        parallel.cp_kv_cache_interleave_size,
-        partitions,
-        block_sizes,
-    )
-    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    digest = layerwise_cp_layout_digest(vllm_config, kv_cache_config, block_sizes)
     return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
 
 
