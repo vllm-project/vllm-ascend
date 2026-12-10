@@ -145,8 +145,14 @@ GIBIBYTE = 1024**3
 # The master must advertise offload availability or every worker's disk-segment
 # mount fails with UNABLE_OFFLOAD and store init aborts. offload_on_evict moves
 # evicted DRAM objects to the SSD medium; force_evict stays off (the official
-# three-level recipe).
-MASTER_OFFLOAD_ARGS = ("--enable_offload=true", "--offload_on_evict=true", "--offload_force_evict=false")
+# three-level recipe). client_ttl keeps the slow-compiling 27B engine ranks
+# registered during the multi-minute startup.
+MASTER_OFFLOAD_ARGS = (
+    "--enable_offload=true",
+    "--offload_on_evict=true",
+    "--offload_force_evict=false",
+    "--client_ttl=120",
+)
 
 
 def _ssd_supported() -> tuple[bool, str]:
@@ -190,24 +196,46 @@ def _ssd_offload_env() -> dict[str, str]:
     }
 
 
-def _build_ssd_pool_config(case_name: str) -> tuple[MooncakeKVPoolConfig, str]:
-    ssd_root = SSD_OFFLOAD_ROOT or os.path.join(tempfile.gettempdir(), f"{case_name}_mooncake_ssd")
-    os.makedirs(ssd_root, exist_ok=True)
+def _build_ssd_pool_config(
+    *, contribute: bool, master_port: int, case_name: str
+) -> tuple[MooncakeKVPoolConfig, str | None]:
+    """One master, two configs: the prefiller contributes DRAM + SSD, the decoder
+    is a pure zero-capacity consumer with NO SSD offload.
+
+    The decoder must not enable SSD offload: LOCAL_DISK requires one client per
+    storage_path, and the PD prefiller/decoder TP ranks share the same
+    global_rank numbering, so a decoder SSD client would collide with the
+    prefiller's ``rank_*`` directory and fail with FILE_OPEN_FAIL (measured).
+    Both configs point at the same master so the decoder reads the prefiller's
+    writes.
+    """
+    cfg: dict[str, Any] = {
+        "metadata_server": "P2PHANDSHAKE",
+        "protocol": "ascend",
+        "preferred_segment": False,
+        "prefer_alloc_in_same_node": True,
+    }
+    ssd_root: str | None = None
+    if contribute:
+        ssd_root = SSD_OFFLOAD_ROOT or os.path.join(tempfile.gettempdir(), f"{case_name}_mooncake_ssd")
+        os.makedirs(ssd_root, exist_ok=True)
+        cfg.update(
+            {
+                "global_segment_size": SSD_DRAM_TIER,
+                "local_buffer_size": "1GB",
+                "enable_ssd_offload": True,
+                "ssd_offload_path": ssd_root,
+                "enable_ssd_prefetch": True,
+                "ssd_prefetch_cooldown_sec": 5,
+                "ssd_prefetch_dedup_ttl_sec": 30,
+            }
+        )
+    else:
+        cfg["global_segment_size"] = "0"
+        cfg["local_buffer_size"] = "0"
     config = MooncakeKVPoolConfig(
-        config={
-            "metadata_server": "P2PHANDSHAKE",
-            "protocol": "ascend",
-            "global_segment_size": SSD_DRAM_TIER,
-            "local_buffer_size": "1GB",
-            "preferred_segment": False,
-            "prefer_alloc_in_same_node": True,
-            "enable_ssd_offload": True,
-            "ssd_offload_path": ssd_root,
-            "enable_ssd_prefetch": True,
-            "ssd_prefetch_cooldown_sec": 5,
-            "ssd_prefetch_dedup_ttl_sec": 30,
-        },
-        master_port=get_open_port(),
+        config=cfg,
+        master_port=master_port,
         metrics_port=get_open_port(),
         master_extra_args=MASTER_OFFLOAD_ARGS,
     )
@@ -419,29 +447,38 @@ def _leg_ssd(case_name: str):
         # too. Set the offload environment before either starts so master and
         # workers agree on the bucket / staging-buffer layout.
         stack.enter_context(patch.dict(os.environ, offload_env))
-        config, ssd_root = _build_ssd_pool_config(case_name)
+        # One master, two configs: P contributes DRAM + SSD, D is a zero-capacity
+        # consumer with no SSD offload (a decoder SSD client would collide with
+        # the prefiller's rank_* directory: LOCAL_DISK is one client per path).
+        master_port = get_open_port()
+        p_config, ssd_root = _build_ssd_pool_config(
+            contribute=True, master_port=master_port, case_name=f"{case_name}_p"
+        )
+        d_config, _ = _build_ssd_pool_config(contribute=False, master_port=master_port, case_name=f"{case_name}_d")
         # The tier-3 directory can hold gigabytes of KV; remove it on exit so
         # repeated CI runs do not leak disk space.
-        stack.callback(shutil.rmtree, ssd_root, ignore_errors=True)
-        manager = stack.enter_context(SingleNodeMooncakeManager(config, case_name))
-        env = dict(SERVER_ENV)
-        env.update(manager.server_envs)
-        env.update(offload_env)
+        if ssd_root:
+            stack.callback(shutil.rmtree, ssd_root, ignore_errors=True)
+        pool_p = stack.enter_context(SingleNodeMooncakeManager(p_config, f"{case_name}_p"))
+        pool_d = stack.enter_context(SingleNodeMooncakeManager(d_config, f"{case_name}_d"))
         kv_port = str(get_open_port())
         prefill_port, decode_port = get_open_port(), get_open_port()
+        p_env = {**SERVER_ENV, **pool_p.server_envs, **offload_env}
+        d_env = {**SERVER_ENV, **pool_d.server_envs}
         stack.enter_context(
             RemotePDServer(
                 [
                     _prefill_args(prefill_port, kv_port=kv_port),
                     _decode_args(decode_port, kv_port=kv_port),
                 ],
-                env_dict=env,
+                env_dict={"VLLM_SERVER_DEV_MODE": "1"},
+                env_dicts=[p_env, d_env],
                 max_wait_seconds=READY_TIMEOUT_S,
             )
         )
         proxy_url = stack.enter_context(_layerwise_proxy(prefill_port, decode_port))
         time.sleep(LEG_SETTLE_S)
-        yield _PDRunner(proxy_url, prefill_port, decode_port), ssd_root, manager
+        yield _PDRunner(proxy_url, prefill_port, decode_port), ssd_root, pool_p
 
 
 def _ssd_bytes_on_disk(ssd_root: str) -> int:
