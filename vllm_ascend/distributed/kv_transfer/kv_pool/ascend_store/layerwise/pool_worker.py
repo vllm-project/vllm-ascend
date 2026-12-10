@@ -704,12 +704,24 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.process_layer_data(metadata.requests, store_masks=store_masks)
 
     def _is_layerwise_save_leader(self) -> bool:
-        """Elect one TP replica per KV head and DCP shard."""
-        if self.dcp_size > 1 and self.pcp_size > 1:
-            if self.dcp_size == self.pcp_size:
-                return self.tp_rank % self.put_step == self.dcp_rank % self.put_step
+        """Elect the writer for the backend's KV layout."""
+        if self.use_block_key_layerwise:
+            if self.dcp_size > 1 and self.pcp_size > 1:
+                if self.dcp_size == self.pcp_size:
+                    return self.tp_rank % self.put_step == self.dcp_rank % self.put_step
+                return True
+            return self.tp_rank % self.put_step < self.dcp_size
+
+        if self.dcp_size <= 1:
+            return self.tp_rank % self.put_step == 0
+        # GVA writers share a region per head and keep the existing TP peer election.
+        head = self.tp_rank // self.put_step
+        peers = [
+            t for t in range(head * self.put_step, (head + 1) * self.put_step) if t % self.dcp_size == self.dcp_rank
+        ]
+        if not peers:
             return True
-        return self.tp_rank % self.put_step < self.dcp_size
+        return self.tp_rank == min(peers)
 
     def _is_layerwise_save_owner(self, group_id: int = 0) -> bool:
         if not is_kv_save_role(self.kv_role, self.save_decode_cache):
