@@ -188,7 +188,7 @@ def test_RMSNormGated_forwards_activation(default_vllm_config, activation):
     with patch.object(LayerNormFn, "apply", return_value=expected) as apply:
         assert layer.forward_oot(x, z) is expected
 
-    assert apply.call_args.args[-1] == activation
+    assert apply.call_args.args[-2:] == (activation, None)
 
 
 def test_RMSNormGated_writes_directly_to_output(default_vllm_config):
@@ -201,21 +201,41 @@ def test_RMSNormGated_writes_directly_to_output(default_vllm_config):
     packed = torch.randn(5, 64)
     z = packed[:, 40:].view(5, 3, 8)
     x = torch.randn_like(z)
-    out = torch.empty_like(x)
+    output_buffer = torch.full((6, 3, 8), -1.0)
+    out = output_buffer[:5]
+
+    def write_out(*args, out, **kwargs):
+        out.fill_(1.0)
+        return out, None, None
 
     with patch(
         "vllm_ascend.ops.layernorm.layer_norm_fwd_npu",
-        return_value=(out.view(-1, 8), None, torch.ones(15)),
+        side_effect=write_out,
     ) as npu_kernel:
         actual = layer.forward_oot(x, z, out=out)
 
-    assert actual.data_ptr() == out.data_ptr()
+    assert actual is out
+    assert not actual.requires_grad
+    assert torch.all(out == 1.0) and torch.all(output_buffer[5:] == -1.0)
     assert npu_kernel.call_args.kwargs["out"].data_ptr() == out.data_ptr()
     assert npu_kernel.call_args.kwargs["activation"] == "sigmoid"
     forwarded = npu_kernel.call_args.kwargs["z"]
     assert forwarded.data_ptr() == z.data_ptr()
     assert forwarded.shape == z.shape
     assert forwarded.stride() == z.stride()
+
+
+def test_RMSNormGated_rejects_output_that_requires_a_copy(default_vllm_config):
+    layer = AscendRMSNormGated(hidden_size=8)
+    x = torch.empty(2, 3, 8)
+    out = torch.empty(3, 2, 8).transpose(0, 1)
+
+    with (
+        patch("vllm_ascend.ops.layernorm.layer_norm_fwd_npu") as npu_kernel,
+        pytest.raises(RuntimeError, match="view size is not compatible"),
+    ):
+        layer.forward_oot(x, out=out)
+    npu_kernel.assert_not_called()
 
 
 def test_LayerNormFn_forwards_sigmoid_to_npu_kernel(default_vllm_config):
