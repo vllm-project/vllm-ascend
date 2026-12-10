@@ -131,6 +131,7 @@ class AscendCompilationConfig:
     enable_super_kernel: bool = False
     fuse_norm_quant: bool = True
     fuse_qknorm_rope: bool = True
+    fuse_mtp_qkv_norm_rope: bool = False
     fuse_muls_add: bool = True
 
     @model_validator(mode="before")

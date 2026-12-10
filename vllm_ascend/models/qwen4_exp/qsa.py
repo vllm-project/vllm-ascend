@@ -31,6 +31,7 @@ from vllm.logger import logger
 # this submodule is imported directly, independently of lazy package exports.
 from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
 from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import (
     canonicalize_singleton_dim_strides,
     get_dtype_size,
@@ -39,6 +40,7 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, Atte
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
@@ -962,7 +964,15 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     """Qwen4Exp QSA owner bound to the Ascend implementation."""
 
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
-        if vllm_config.parallel_config.prefill_context_parallel_size == 1:
+        parallel_config = vllm_config.parallel_config
+        self.fuse_mtp_qkv_norm_rope = (
+            kwargs.get("prefix", "").startswith("mtp.")
+            and HAS_TRITON
+            and parallel_config.prefill_context_parallel_size == 1
+            and parallel_config.decode_context_parallel_size == 1
+            and get_ascend_config().ascend_compilation_config.fuse_mtp_qkv_norm_rope
+        )
+        if parallel_config.prefill_context_parallel_size == 1:
             super().__init__(vllm_config=vllm_config, **kwargs)
             # Rebind as each layer is constructed to limit live allocations.
             share_topk_buffer(self)
@@ -1005,12 +1015,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         qkv: torch.Tensor,
         positions: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        # Preserve the MTP fallback until draft FULL-graph replay is validated
-        # separately. Removing the gathered temporary alone does not establish
-        # draft-model state parity.
-        # ForwardContext has no draft-model flag. The layer name is fixed when
-        # the target or MTP model is built and remains stable during graph replay.
-        if self.layer_name.startswith("mtp."):
+        # Keep draft fusion opt-in so its ACLGraph replay can be validated
+        # against the decomposed path with the same model configuration.
+        if self.layer_name.startswith("mtp.") and not self.fuse_mtp_qkv_norm_rope:
             return super()._project_qkv_gate(qkv, positions)
         if not self._main_fused_norm_rope_eligible(qkv, positions):
             # Graph warmup and high-TP execution can use padded or locally
