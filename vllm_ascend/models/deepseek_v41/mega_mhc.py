@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+"""DeepGEMM MegaMHC for the DeepSeek V4.1 shifted-mix contract."""
+
+import torch
+from vllm.utils.math_utils import round_up
+
+from vllm_ascend.third_party.deepgemm import load_deepgemm
+
+
+@torch.library.custom_op("vllm_ascend::dsv41_deepgemm_mhc", mutates_args=())
+def mega_mhc(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    pre: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    projection: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    gamma: torch.Tensor,
+    norm_eps: float,
+    hc_eps: float,
+    iterations: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return mega_mhc_into(x, residual, pre, post, comb, projection, scale, base, gamma, norm_eps, hc_eps, iterations)
+
+
+def mega_mhc_into(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    pre: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    projection: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    gamma: torch.Tensor,
+    norm_eps: float,
+    hc_eps: float,
+    iterations: int,
+    *,
+    out_fp8: torch.Tensor | None = None,
+    out_scale: torch.Tensor | None = None,
+    out_gemm_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Write optional E4M3FN output and packed E8M0 scales into the caller's buffers.
+
+    Provide one int16 scale buffer for FP8 output: contiguous `out_scale`
+    for routing or column-major `out_gemm_scale` for GEMM. The GEMM buffer
+    needs row stride 1 and column stride divisible by 4 and at least the
+    token count. Both layouts pack two E8M0 bytes per 64 input channels.
+    A caller using graph capture must declare both writes in its outer custom op.
+    """
+    if out_scale is not None and out_gemm_scale is not None:
+        raise ValueError("MegaMHC FP8 output accepts only one scale destination")
+    if (out_fp8 is None) != (out_scale is None and out_gemm_scale is None):
+        raise ValueError("MegaMHC FP8 output requires both activation and scale destinations")
+    new_residual, y, new_post, new_comb, new_pre = _new_outputs(residual, x, post, comb, pre)
+    load_deepgemm().mega_mhc(
+        x.contiguous(),
+        residual.contiguous(),
+        pre.contiguous().unsqueeze(-1),
+        post.contiguous().unsqueeze(-1),
+        comb.contiguous(),
+        projection,
+        scale,
+        base,
+        residual.shape[-2],
+        norm_eps,
+        hc_eps,
+        2.0,
+        hc_eps,
+        iterations,
+        gamma,
+        norm_eps,
+        1.0,
+        new_residual,
+        new_pre.unsqueeze(-1),
+        new_post.unsqueeze(-1),
+        new_comb,
+        y_bf16=y,
+        y_fp8=out_fp8,
+        y_routed_sf=out_scale,
+        y_gemm_sf=out_gemm_scale,
+    )
+    return new_residual, y, new_post, new_comb, new_pre
+
+
+@mega_mhc.register_fake
+def _fake_mega_mhc(x, residual, pre, post, comb, projection, scale, base, gamma, norm_eps, hc_eps, iterations):
+    return _new_outputs(residual, x, post, comb, pre)
+
+
+@torch.library.custom_op("vllm_ascend::dsv41_deepgemm_mhc_qkv", mutates_args=())
+def mega_mhc_qkv(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    pre: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    projection: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    gamma: torch.Tensor,
+    norm_eps: float,
+    hc_eps: float,
+    iterations: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    activation, gemm_scale = _new_qkv_inputs(x)
+    outputs = mega_mhc_into(
+        x,
+        residual,
+        pre,
+        post,
+        comb,
+        projection,
+        scale,
+        base,
+        gamma,
+        norm_eps,
+        hc_eps,
+        iterations,
+        out_fp8=activation,
+        out_gemm_scale=gemm_scale,
+    )
+    return (*outputs, activation, gemm_scale)
+
+
+@mega_mhc_qkv.register_fake
+def _fake_mega_mhc_qkv(x, residual, pre, post, comb, projection, scale, base, gamma, norm_eps, hc_eps, iterations):
+    return (*_new_outputs(residual, x, post, comb, pre), *_new_qkv_inputs(x))
+
+
+def _new_qkv_inputs(x):
+    rows, hidden = x.shape
+    activation = torch.empty_like(x, dtype=torch.float8_e4m3fn, memory_format=torch.contiguous_format)
+    # Align the scale column stride while keeping the actual GEMM row count.
+    gemm_scale = torch.empty_strided((rows, hidden // 64), (1, round_up(rows, 32)), dtype=torch.int16, device=x.device)
+    return activation, gemm_scale
+
+
+def _new_outputs(residual, x, post, comb, pre):
+    return (
+        torch.empty_like(residual, memory_format=torch.contiguous_format),
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        torch.empty_like(post, memory_format=torch.contiguous_format),
+        torch.empty_like(comb, memory_format=torch.contiguous_format),
+        torch.empty_like(pre, memory_format=torch.contiguous_format),
+    )

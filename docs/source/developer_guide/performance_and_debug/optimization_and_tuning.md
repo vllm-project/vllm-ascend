@@ -4,25 +4,19 @@ This guide aims to help users improve vLLM Ascend performance at the system leve
 
 ## Preparation
 
-### 1.Run the container
+### 1. Run the container
+
+The container needs [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) on the host; it selects the NPUs with `ASCEND_VISIBLE_DEVICES`.
 
 ```bash
-# Update DEVICE according to your device (/dev/davinci[0-7])
-export DEVICE=/dev/davinci0
+# Update ASCEND_VISIBLE_DEVICES according to the NPU you want (/dev/davinci[0-7])
+export ASCEND_VISIBLE_DEVICES=0
 # Update the cann base image
 export IMAGE=m.daocloud.io/quay.io/ascend/cann:{{ cann_image_tag }}
 docker run --rm \
 --name performance-test \
 --shm-size=1g \
---device $DEVICE \
---device /dev/davinci_manager \
---device /dev/devmm_svm \
---device /dev/hisi_hdc \
--v /usr/local/dcmi:/usr/local/dcmi \
--v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
--v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
--v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
--v /etc/ascend_install.info:/etc/ascend_install.info \
+-e ASCEND_VISIBLE_DEVICES \
 -v /root/.cache:/root/.cache \
 -it $IMAGE bash
 ```
@@ -65,20 +59,7 @@ Please follow the [Installation Guide](https://docs.vllm.ai/projects/ascend/en/l
 
 ### 1. Memory Allocator Optimization
 
-#### 1.1. jemalloc
-
-**jemalloc** is a memory allocator that improves performance for multi-threaded scenarios and can reduce memory fragmentation. jemalloc uses a local thread memory manager to allocate variables, which can avoid lock contention between threads and can hugely optimize performance.
-
-```bash
-# Install jemalloc
-sudo apt update
-sudo apt install libjemalloc2
-
-# Configure jemalloc
-export LD_PRELOAD=/usr/lib/"$(uname -i)"-linux-gnu/libjemalloc.so.2:$LD_PRELOAD
-```
-
-#### 1.2. TCMalloc
+#### 1.1. TCMalloc
 
 **TCMalloc (Thread Caching Malloc)** is a universal memory allocator that improves overall performance while ensuring low latency by introducing a multi-level cache structure, reducing lock contention and optimizing large object processing flow. Find more [details](https://www.hiascend.com/document/detail/zh/Pytorch/700/ptmoddevg/trainingmigrguide/performance_tuning_0068.html).
 
@@ -100,7 +81,7 @@ export LD_PRELOAD="$LD_PRELOAD:<path>"
 ldd `which python`
 ```
 
-### 2. `torch_npu` Optimization
+### 2. torch_npu Optimization
 
 Some performance tuning features in `torch_npu` are controlled by environment variables. Some features and their related environment variables are shown below.
 
@@ -122,6 +103,10 @@ Scheduling optimization:
 
 ```bash
 # Optimize operator delivery queue. This will affect the memory peak value, and may degrade if the memory is tight.
+# Note: TASK_QUEUE_ENABLE=2 cannot be used together with NPU graph capture (ACLGraph). Enabling graph capture
+# with this value makes model startup fail during capture_model with:
+#   RuntimeError: Do not support TASK_QUEUE_ENABLE = 2 during NPU graph capture, please export TASK_QUEUE_ENABLE=1/0.
+# Use TASK_QUEUE_ENABLE=1 (or 0) when NPU graph capture is enabled.
 export TASK_QUEUE_ENABLE=2
 
 # This will greatly improve the CPU bottleneck model and ensure the same performance for the NPU bottleneck model.
@@ -134,7 +119,7 @@ export CPU_AFFINITY_CONF=1
 
 There are some performance tuning features in HCCL, which are controlled by environment variables.
 
-You can configure HCCL to use "AIV" mode to optimize performance by setting the environment variable shown below. In "AIV" mode, the communication is scheduled by AI vector core directly with RoCE, instead of being scheduled by AI CPU.
+You can configure HCCL to use "AIV" mode to optimize performance by setting the environment variable shown below. In "AIV" mode, the communication is scheduled by AI Vector Core directly with RoCE, instead of being scheduled by AI CPU.
 
 ```bash
 export HCCL_OP_EXPANSION_MODE="AIV"
@@ -149,13 +134,13 @@ Plus, there are more features for performance optimization in specific scenarios
 
 ### 4. Kernel Optimization
 
-This section describes operating system–level optimizations applied on the host machine (bare metal or Kubernetes node) to improve performance stability, latency, and throughput for inference workloads.
+This section describes operating system-level optimizations applied on the host machine (bare metal or Kubernetes node) to improve performance stability, latency, and throughput for inference workloads.
 
 !!! note
 
     These settings must be applied on the host OS and with root privileges. Not inside containers.
 
-#### 4.1 Set CPU Frequency Governor to `performance`
+#### 4.1 Set CPU Frequency Governor to performance
 
 ```shell
 echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor

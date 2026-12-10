@@ -1,0 +1,7 @@
+pr: 23100
+entries:
+  - category: bugfix
+    text: >-
+      Fixed MiniMax DSpark drafts on A2/A3 incorrectly falling back from FA3.
+      Graph replay with FA3 now refreshes sequence lengths, preventing reuse
+      of stale attention metadata.

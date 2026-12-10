@@ -44,7 +44,7 @@ if [ "$DOCS_LANG" = "zh" ]; then
     export DOCS_DIR=docs/source/zh
     export DOCS_MACROS_DIR=docs/source/zh
     export DOCS_SITE_NAME="vLLM Ascend (中文)"
-    export DOCS_SITE_URL="https://docs.vllm.ai/projects/ascend/zh/latest/"
+    export DOCS_SITE_URL="https://docs.vllm.ai/projects/ascend/zh-cn/latest/"
     export DOCS_THEME_LANG=zh
     export DOCS_PALETTE_LIGHT_TOGGLE_NAME="切换到深色模式"
     export DOCS_PALETTE_DARK_TOGGLE_NAME="切换到浅色模式"
@@ -53,16 +53,8 @@ if [ "$DOCS_LANG" = "zh" ]; then
     # mkdocs so the generated sources exist when mkdocs scans
     # DOCS_DIR.
     echo "[rtd-build] Generating Chinese sources from .po files..."
-    python tools/generate_zh_docs.py
+    python -m tools.generate_zh_docs
 
-    # Mirror shared static assets into the Chinese DOCS_DIR. mkdocs resolves
-    # `extra_css` and other static paths relative to DOCS_DIR, so anything
-    # we want served on both language builds must physically live under
-    # docs/source/zh/. The English DOCS_DIR is docs/source/, so the source
-    # of truth stays there and we copy at build time.
-    echo "[rtd-build] Mirroring shared static assets into docs/source/zh/..."
-    mkdir -p docs/source/zh/stylesheets
-    cp docs/source/stylesheets/extra.css docs/source/zh/stylesheets/extra.css
 else
     export DOCS_BETTEREM_SMART_ENABLE="${DOCS_BETTEREM_SMART_ENABLE:-all}"
 fi

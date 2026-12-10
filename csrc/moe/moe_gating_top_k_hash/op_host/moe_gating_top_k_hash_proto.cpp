@@ -25,6 +25,9 @@ namespace ge {
    * @par Inputs:
    * @li x: A 2D tensor which moe gating topk is applied, The shape is: (B*S, E), format supports ND, and data type must be float16, float or bfloat16. E(Expert num) can not be greater than 2048. E(Expert num) should be divisible by group_count.
    * @li bias: A 1D tensor which is "bias" in moe gating topk. The shape is: (E), format supports ND, and data type must be the same as that of x.
+   * @li bias_vl: An optional 1D vision-token correction bias. When present, input_ids in
+   *     [image_sentinel_lo, image_sentinel_lo + image_sentinel_count) use this bias;
+   *     all other rows use bias.
    *
    * @par Outputs:
    * @li y: A 2D tensor which is the topk value result of moe gating topk, format supports ND, and data type must be the same as that of x.
@@ -38,8 +41,8 @@ namespace ge {
    * @li k_group: An optional attribute of type int. It can not be less than 1, and can not be greater than group_count, indicating the topk group value. The default value is 1.
    * @li group_count: An optional attribute of type int. It can not be less than 1, indicating the group count. The group_count * align_32(expert_num / group_count) can not be greater than 2048. The default value is 1.
    * @li group_select_mode: An optional attribute of type int. 0 indicating that sort group by max values, 1 indicating that sort group by sum of top-2 values. The default value is 0.
-   * @li renorm: An optional attribute of type int. It can only be 0 now, indicating that norm firstly and then topk. The default value is 0.
-   * @li norm_type: An optional attribute of type int. 0 indicating that the softmax function is used, 1 indicating that the sigmoid function is used. The default value is 0.
+   * @li renorm: An optional attribute of type int. For softmax, 1 additionally normalizes selected TopK scores. Sigmoid and sqrtsoftplus always normalize selected scores regardless of renorm; sqrtsoftplus accepts only 0. The default value is 0.
+   * @li norm_type: An optional attribute of type int. 0 uses softmax, 1 uses sigmoid, and 2 uses sqrtsoftplus. Softmax/sigmoid renorm=1 or fused mapping does not accept hash/vision inputs. The default value is 0.
    * @li out_flag: An optional attribute of type bool. true indicating that has renorm output, false indicating that does not have renorm output. The default value is false.
    * @li routed_scaling_factor: An optional attribute of type float, indicating the routed_scaling_factor coefficient in use. The default value is 1.0.
    * @li eps: An optional attribute of type float, indicating the eps coefficient in use. The default value is 1e-20.
@@ -49,6 +52,8 @@ REG_OP(MoeGatingTopKHash)
     .OPTIONAL_INPUT(bias, TensorType({DT_FLOAT, DT_FLOAT16, DT_BF16}))
     .OPTIONAL_INPUT(input_ids, TensorType({DT_INT64, DT_INT32}))
     .OPTIONAL_INPUT(tid2eid, TensorType({DT_INT64, DT_INT32}))
+    .OPTIONAL_INPUT(bias_vl, TensorType({DT_FLOAT, DT_FLOAT16, DT_BF16}))
+    .OPTIONAL_INPUT(expert_replica_routing_table, TensorType({DT_INT32}))
     .OUTPUT(y, TensorType({DT_FLOAT, DT_FLOAT16, DT_BF16}))
     .OUTPUT(expert_idx, TensorType({DT_INT32}))
     .OUTPUT(out, TensorType({DT_FLOAT}))
@@ -61,6 +66,8 @@ REG_OP(MoeGatingTopKHash)
     .ATTR(out_flag, Bool, false)
     .ATTR(routed_scaling_factor, Float, 1.0)
     .ATTR(eps, Float, 1e-20f)
+    .ATTR(image_sentinel_lo, Int, 129257)
+    .ATTR(image_sentinel_count, Int, 5)
     .OP_END_FACTORY_REG(MoeGatingTopKHash)
 
 } // namespace ge

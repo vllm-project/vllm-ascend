@@ -1,0 +1,293 @@
+# Flash Next basic PD topology from the model guide, section 5.2.
+test_cases:
+  - name: Qwen3.8-Flash-Next-w4a8-A3
+    model: &model Eco-Tech/Qwen3.8-Flash-Next-w4a8
+    service_mode: pd
+    envs:
+      VLLM_USE_MODELSCOPE: "true"
+      VLLM_USE_FASTOKENS: "0"
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      VLLM_SERVER_DEV_MODE: "1"
+      VLLM_ENGINE_READY_TIMEOUT_S: "2400"
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "3000"
+    pd_server_envs:
+      - HCCL_NPU_SOCKET_PORT_RANGE: "61400-61499"
+        HCCL_BUFFSIZE: "8192"
+      - HCCL_NPU_SOCKET_PORT_RANGE: "61500-61599"
+        HCCL_BUFFSIZE: "512"
+    pd_server_cmds:
+      # Prefill
+      - - *model
+        - --host
+        - "0.0.0.0"
+        - --port
+        - $PREFILL_PORT
+        - --served-model-name
+        - *model
+        - --trust-remote-code
+        - --quantization
+        - ascend
+        - --tensor-parallel-size
+        - "2"
+        - --pipeline-parallel-size
+        - "4"
+        - --data-parallel-size
+        - "1"
+        - --max-model-len
+        - "143360"
+        - --max-num-seqs
+        - "32"
+        - --max-num-batched-tokens
+        - "8192"
+        - --gpu-memory-utilization
+        - "0.90"
+        - --enable-prefix-caching
+        - --async-scheduling
+        - --enable-expert-parallel
+        - --mamba-cache-mode
+        - align
+        - --mamba-ssm-cache-dtype
+        - bfloat16
+        - --engram-config
+        - '{"cpu_offload":true,"dp_shared_memory":false}'
+        - --enforce-eager
+        - --additional-config
+        - >-
+          {"enable_shared_expert_dp": true,
+           "enable_flashcomm1": true,
+           "enable_prefill_mc2": true,
+           "enable_fused_mc2": 0,
+           "enable_cpu_binding": true,
+           "multistream_overlap_shared_expert": true,
+           "ascend_compilation_config": {"fuse_norm_quant":false,"enable_static_kernel":false,"enable_super_kernel":false}}
+        - --speculative-config
+        - '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}'
+        - --kv-transfer-config
+        - >-
+          {"kv_connector": "MooncakeConnectorV2",
+           "kv_role": "kv_producer",
+           "kv_port": 32600,
+           "kv_connector_extra_config": {"prefill":{"dp_size":1,"tp_size":2,"pp_size":4},"decode":{"dp_size":4,"tp_size":2}}}
+      # Decode (local prefix caching disabled; reuse happens on P)
+      - - *model
+        - --host
+        - "0.0.0.0"
+        - --port
+        - $DECODE_PORT
+        - --served-model-name
+        - *model
+        - --trust-remote-code
+        - --enable-force-include-usage
+        - --quantization
+        - ascend
+        - --tensor-parallel-size
+        - "2"
+        - --data-parallel-size
+        - "4"
+        - --max-model-len
+        - "143360"
+        - --max-num-seqs
+        - "32"
+        - --max-num-batched-tokens
+        - "8192"
+        - --gpu-memory-utilization
+        - "0.90"
+        - --no-enable-prefix-caching
+        - --async-scheduling
+        - --enable-expert-parallel
+        - --mamba-ssm-cache-dtype
+        - bfloat16
+        - --engram-config
+        - '{"cpu_offload":true,"dp_shared_memory":true}'
+        - --compilation-config
+        - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,12,16,32,40,44,48,64,96,128]}'
+        - --additional-config
+        - >-
+          {"enable_flashcomm1": true,
+           "enable_cpu_binding": true,
+           "enable_shared_expert_dp": true,
+           "multistream_overlap_shared_expert": true,
+           "scheduler_config": {"recompute_scheduler_enable":true},
+           "ascend_compilation_config": {"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}
+        - --speculative-config
+        - '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}'
+        - --kv-transfer-config
+        - >-
+          {"kv_connector": "MooncakeConnectorV2",
+           "kv_role": "kv_consumer",
+           "kv_port": 32700,
+           "kv_connector_extra_config": {"prefill":{"dp_size":1,"tp_size":2,"pp_size":4},"decode":{"dp_size":4,"tp_size":2}}}
+    test_content: []
+    # One PD service lifecycle for P128K, P16K, D128K, D16K and full GPQA.
+    # P caching stays enabled; D local prefix caching stays disabled.
+    # Follow GLM: explicit warmup, reset before P measurement; preserve warmed KV for D.
+    # AISBench's default one-request internal warmup remains enabled for every task.
+    # Thus prefix0 inputs do not imply strictly zero cache hits in formal P requests.
+    # Whole-run calibration: 2026-12-01, CANN 9.3.0 (20261128).
+    # Pure P gates input tokens/s; pure D gates output tokens/s.
+    benchmarks:
+      prepare_decode_prompts:
+        case_type: curl_cmd
+        cmds:
+          - |
+            python - <<'PY'
+            from pathlib import Path
+            from ais_bench.benchmark.datasets.utils.datasets import get_data_path
+            from tools.aisbench import maybe_download_from_modelscope
+
+            for source, name, count in (
+                ("vllm-ascend/GSM8K-in131072-bs100-qwen3", "128k", 512),
+                ("vllm-ascend/GSM8K_prefix0_in16384_bs200_qwen", "16k", 440),
+            ):
+                src = Path(maybe_download_from_modelscope(source, repo_type="dataset"))
+                with (src / "test.jsonl").open("rb") as data:
+                    prompt = next(data).rstrip(b"\r\n") + b"\n"
+                out = Path(get_data_path(".")) / "qwen38_a3_decode" / name
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "train.jsonl").write_bytes(b"")
+                # Warm and measure the same native Qwen prompt (100% shared input).
+                (out / "test.jsonl").write_bytes(prompt * count)
+            PY
+
+      reset_before_p_128k_warmup:
+        case_type: curl_cmd
+        cmds:
+          - >-
+            python -c "from urllib.request import Request, urlopen;
+            response = urlopen(Request('http://127.0.0.1:$SERVER_PORT/reset_prefix_cache', method='POST'), timeout=120);
+            assert response.status == 200, 'prefix cache reset failed'; response.close()"
+
+      warmup_p_128k: &warmup_p_128k
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K-in131072-bs100-qwen3
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 1
+        batch_size: 1
+        max_out_len: 1
+        request_rate: 0
+
+      reset_before_p_128k:
+        case_type: curl_cmd
+        cmds:
+          - >-
+            python -c "from urllib.request import Request, urlopen;
+            response = urlopen(Request('http://127.0.0.1:$SERVER_PORT/reset_prefix_cache', method='POST'), timeout=120);
+            assert response.status == 200, 'prefix cache reset failed'; response.close()"
+
+      pure_p_128k:
+        <<: *warmup_p_128k
+        num_prompts: 40
+        batch_size: 10
+        input_throughput_baseline: 27491.5695
+        input_throughput_threshold: 0.97
+
+      reset_before_p_16k_warmup:
+        case_type: curl_cmd
+        cmds:
+          - >-
+            python -c "from urllib.request import Request, urlopen;
+            response = urlopen(Request('http://127.0.0.1:$SERVER_PORT/reset_prefix_cache', method='POST'), timeout=120);
+            assert response.status == 200, 'prefix cache reset failed'; response.close()"
+
+      warmup_p_16k: &warmup_p_16k
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K_prefix0_in16384_bs200_qwen
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 1
+        batch_size: 1
+        max_out_len: 1
+        request_rate: 0
+
+      reset_before_p_16k:
+        case_type: curl_cmd
+        cmds:
+          - >-
+            python -c "from urllib.request import Request, urlopen;
+            response = urlopen(Request('http://127.0.0.1:$SERVER_PORT/reset_prefix_cache', method='POST'), timeout=120);
+            assert response.status == 200, 'prefix cache reset failed'; response.close()"
+
+      pure_p_16k:
+        <<: *warmup_p_16k
+        num_prompts: 128
+        batch_size: 32
+        input_throughput_baseline: 31833.4451
+        input_throughput_threshold: 0.97
+
+      reset_before_d_128k_warmup:
+        case_type: curl_cmd
+        cmds:
+          - >-
+            python -c "from urllib.request import Request, urlopen;
+            response = urlopen(Request('http://127.0.0.1:$SERVER_PORT/reset_prefix_cache', method='POST'), timeout=120);
+            assert response.status == 200, 'prefix cache reset failed'; response.close()"
+
+      warmup_d_128k: &warmup_d_128k
+        case_type: performance
+        dataset_path_local: qwen38_a3_decode/128k
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 16
+        batch_size: 16
+        max_out_len: 1
+        request_rate: 0
+
+      pure_d_128k:
+        <<: *warmup_d_128k
+        num_prompts: 512
+        batch_size: 128
+        max_out_len: 1024
+        baseline: 1718.8431
+        threshold: 0.97
+
+      reset_before_d_16k_warmup:
+        case_type: curl_cmd
+        cmds:
+          - >-
+            python -c "from urllib.request import Request, urlopen;
+            response = urlopen(Request('http://127.0.0.1:$SERVER_PORT/reset_prefix_cache', method='POST'), timeout=120);
+            assert response.status == 200, 'prefix cache reset failed'; response.close()"
+
+      warmup_d_16k: &warmup_d_16k
+        case_type: performance
+        dataset_path_local: qwen38_a3_decode/16k
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 16
+        batch_size: 16
+        max_out_len: 1
+        request_rate: 0
+
+      pure_d_16k:
+        <<: *warmup_d_16k
+        num_prompts: 440
+        batch_size: 110
+        max_out_len: 1024
+        baseline: 2190.0194
+        threshold: 0.97
+
+      reset_before_gpqa:
+        case_type: curl_cmd
+        cmds:
+          - >-
+            python -c "from urllib.request import Request, urlopen;
+            response = urlopen(Request('http://127.0.0.1:$SERVER_PORT/reset_prefix_cache', method='POST'), timeout=120);
+            assert response.status == 200, 'prefix cache reset failed'; response.close()"
+
+      acc_gpqa:
+        case_type: accuracy
+        dataset_path: vllm-ascend/gpqa
+        request_conf: vllm_api_general_chat
+        dataset_conf: gpqa/gpqa_gen_0_shot_cot_chat_prompt
+        max_out_len: 131072
+        batch_size: 32
+        temperature: 1.0
+        top_p: 0.95
+        top_k: 20
+        presence_penalty: 0.0
+        repetition_penalty: 1.0
+        # Supplied GPQA reference; threshold is an absolute percentage-point tolerance.
+        verify_mode: range
+        baseline: 90.33
+        threshold: 5

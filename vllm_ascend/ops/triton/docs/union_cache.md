@@ -1,0 +1,105 @@
+# Qwen4 Exp Union prefill cache
+
+## Description
+
+On Ascend A5, the Qwen4 Exp prefill-only KV producer can run Union GBSA on
+BF16 pages while retaining MXFP8 history for subsequent chunks and decode.
+Each step builds a compact page table. Each layer restores its own historical
+K/V, then writes the current BF16 rows into that workspace. This preserves
+the current chunk's precision even when its first token shares a page with
+history. The persistent cache stays in the [MXFP8 layout](qsa.md).
+
+## Parameters
+
+All tensor arguments reside on the same device. A kernel page contains 128
+tokens. Let `P` count physical pages, `R` requests, `C` block-table columns,
+`N` query rows and `G` complete-group slots per row (normally 512).
+
+### `prepare_union_pages`
+
+| Parameter | Direction | Shape and dtype | Meaning |
+| --- | --- | --- | --- |
+| `num_pages` | Attribute | Positive integer `P` | Physical pool capacity |
+| `slots` | Input | Integer `[N]` | Physical token slots for current K/V |
+| `indices` | Input | int32 `[N, G+3]` | Complete groups followed by three tail slots. Unit column stride is required for sparse marking. |
+| `positions`, `requests` | Input | Integer `[N]` each | Logical token position and request ID |
+| `lengths`, `history_lengths` | Input | Integer `[R]` each | Live sequence lengths and optional historical prefix lengths |
+| `table` | Input | int32 `[R, C]` | Logical-to-physical page IDs, with explicit row and column strides |
+| `request_page_limit`, `active_table_cols` | Attribute | Integers | Positive values bound the request scan. A positive request limit selects request-level marking. |
+| `superset_page_budget_ok` | Attribute | Boolean | Allows request-level marking for a padded table whose active pages fit the budget |
+| `pages` | Output | int64 `[M]` | Compact index to physical page |
+| `destinations` | Output | int64 `[N]` | Compact token slots, with `-1` for skipped writes |
+| `page_map` | Output | int32 `[P]` | Physical to compact index, with `-1` for absent pages |
+| `restore_indices` | Output | Optional int32 vector | Compact pages that need history. None restores all selected pages. An empty vector skips restoration. |
+
+1. Sparse marking follows each visible complete group `g` to table column
+   `g // 32`. It also marks the incomplete tail page when present. Request-level
+   marking instead scans the active page table. The latter can include extra
+   pages because the attention mask still enforces the exact sparse selection.
+2. A prefix sum over marked physical IDs gives the compact index. Shared
+   prefixes occupy one copy. With historical lengths, a second mask selects
+   every page containing history for **any** request. The launcher reads both
+   counts together to allocate the two lists, then `_compact_pages` writes
+   their IDs. Without historical lengths, `torch.nonzero` produces the page list.
+3. For a valid physical token slot `s` on a selected page, the destination is
+   `128 * page_map[s // 128] + s % 128`. The caller remaps the request tables
+   and shares mappings across eligible layers within the same step.
+
+### `materialize_prepared_pages`
+
+| Parameter | Direction | Shape and dtype | Meaning |
+| --- | --- | --- | --- |
+| `cache` | Input | Four tensors | E4M3 K/V `[P, 128, H, D]`, uint8 K scales `[P, 128, H, D/32]` and V scales `[P, 2, H, 2D]` |
+| `current_kv` | Input | Two BF16 tensors `[N, H, D]` | Current K/V before cache quantization. Row and channel strides may differ between tensors. |
+| `pages`, `destinations`, `restore_indices` | Input | Contiguous integer vectors | Mapping from the planner. The bounded single-request path also permits padded entries. |
+| Returned K/V | Output | Two contiguous BF16 tensors `[max(M, 1), 128, H, D]` | Temporary storage owned by this call |
+
+For channel `d`, restore K by multiplying the E4M3 payload by the E8M0
+scale at `d // 32` for that token. Restore V using the first copy of the
+static scale at channel `d`. Multiplication uses FP32 before conversion to
+BF16. Four programs per KV head restore a page in tiles of 32 tokens. The scatter then
+copies each current row to its nonnegative destination, overwriting any
+restored value there. Only visible rows can be consumed. An empty page list
+returns a single zero page for each output.
+
+## Constraints
+
+- `H` is the local KV head count and `D = 256`. The table shows NHD.
+  HND swaps the two axes after the page axis for all four cache tensors
+  and both restored outputs. Current rows stay token-major. K and V share the
+  same page stride and each page is internally contiguous. Scale regions are
+  contiguous.
+- The planner can use request pages when `N * G >= 16384` and either the
+  table has at most 4,096 entries or the CPU bound covers at most 32,768
+  active logical pages. A dense request plan can also select this path
+  directly. Sparse page marking depends on each layer's selected groups.
+- For a bounded single packed request, the model can directly allocate in
+  logical page order from a CPU length bound. Live lengths mask padding.
+  Negative restore indices skip padded entries, while physical page zero is
+  valid. A page containing both history and current tokens still needs restoration.
+- Multi-request compaction has data-dependent output sizes. Union runs on the
+  prefill path. Decode graph replay uses [standard GBSA](qwen4_exp_qsa_dispatch.md).
+
+## Origin and differences
+
+These Ascend-specific kernels let the existing BF16 Union operator consume
+selected pages from a compressed cache. The model owns layout reuse and
+dispatch. See the [Triton implementation](../qwen4_exp/union_cache.py),
+[page planner](../../../models/qwen4_exp/union_layout.py) and [JIT analysis in PR #24381](https://github.com/vllm-project/vllm-ascend/pull/24381).
+
+## Test cases
+
+Run the planner tests and the A5 single-device tests from the repository root.
+The shared-prefix attention comparison also requires the Ascend custom operators.
+
+```bash
+pytest -q tests/ut/models/qwen4_exp/test_unified_c8_framework.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_union_cache.py
+```
+
+The reference constructs the expected BF16 pages directly and overlays
+current tokens by logical position. The overlay test varies K scales by page,
+token and 32-channel group, and V scales by page and channel. It checks exact page IDs and visible K/V,
+including shared page zero, mixed pages, empty history and padded bounds.
+The shared-prefix case also requires identical BF16 attention results for
+the compact table and an independently constructed table of distinct pages.

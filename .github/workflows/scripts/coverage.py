@@ -1,5 +1,6 @@
 # How to use this script: in vllm-ascend directory
 # python .github/workflows/scripts/coverage.py
+import argparse
 import contextlib
 import sys
 from pathlib import Path
@@ -7,8 +8,28 @@ from pathlib import Path
 import regex as re
 import yaml
 
-with open(".github/workflows/scripts/test_config.yaml") as f:
+_parser = argparse.ArgumentParser()
+_parser.add_argument(
+    "--errors-file",
+    type=Path,
+    help="Also write each failing item, with its fix, to this file (one per line)",
+)
+_args = _parser.parse_args()
+_errors_file = _args.errors_file
+
+TEST_CONFIG = ".github/workflows/scripts/test_config.yaml"
+ESTIMATED_TIMES = ".github/workflows/scripts/estimated_times.yaml"
+# The marker report is warning-only and routinely lists hundreds of tests.
+# Printing them all pushes the errors that actually fail the job out of the
+# short output tail GitHub shows next to a failed step.
+UNMARKED_EXAMPLES = 5
+# GitHub shows at most ten annotations per step; more lines only add noise.
+ANNOTATION_LIMIT = 10
+
+with open(TEST_CONFIG) as f:
     meta = yaml.safe_load(f) or {}
+with open(ESTIMATED_TIMES) as f:
+    _et_meta = yaml.safe_load(f) or {}
 
 
 def pytest_node_file_path(path: str) -> str:
@@ -22,17 +43,8 @@ for tests in (meta.get("curated_tests", {}) or {}).values():
     _configured_paths.update(t.rstrip("/") for t in tests if isinstance(t, str))
 _configured_paths.update(t.rstrip("/") for t in (meta.get("skip_tests", []) or []) if isinstance(t, str))
 
-_pins = dict(meta.get("pinned_routes", {}) or {})
-for pin_config in _pins.values():
-    if not isinstance(pin_config, dict):
-        continue
-    tests = pin_config.get("tests", [])
-    if not isinstance(tests, list):
-        continue
-    for t in tests:
-        if not isinstance(t, str):
-            continue
-        _configured_paths.add(t.rstrip("/"))
+_pins = [t.rstrip("/") for t in (meta.get("accuracy_tests", []) or []) if isinstance(t, str)]
+_configured_paths.update(_pins)
 
 # ============================================================
 # 1. BROKEN PATHS — A non-existent path is referenced in yaml
@@ -42,7 +54,7 @@ broken = sorted(p for p in _configured_paths if not Path(pytest_node_file_path(p
 # ============================================================
 # 2. estimated_times coverage
 # ============================================================
-_et = dict(meta.get("estimated_times", {}) or {})
+_et = dict(_et_meta.get("estimated_times", {}) or {})
 _rm = dict(meta.get("runner_mapping", {}) or {})
 _part = dict(meta.get("partition", {}) or {})
 
@@ -91,7 +103,7 @@ for pattern_str, runner_config in sorted(_rm.items()):
 rm_broken = len(rm_errors) > 0
 
 # ============================================================
-# 4. partition and pinned route validity
+# 4. partition validity
 # ============================================================
 part_errors: list[str] = []
 # Collect actual runner keys used in routing
@@ -102,8 +114,6 @@ for p in all_expanded_files:
             for rk in rc.values():
                 actual_runner_keys.add(rk)
             break
-
-actual_runner_keys.update(str(target_partition) for target_partition in _pins)
 
 for key in sorted(actual_runner_keys - _part.keys()):
     part_errors.append(f"Referenced partition {key!r}: missing configuration")
@@ -199,11 +209,11 @@ else:
 
 print("\n[5] E2E marker coverage (values enforced; unmarked still transitional):")
 if _marker_unmarked:
-    print(f"    ⚠ {len(_marker_unmarked)} test(s) without e2e_coverage marker:")
-    for p in _marker_unmarked[:20]:
+    print(
+        f"    ⚠ {len(_marker_unmarked)} test(s) without e2e_coverage marker (warning only), first {UNMARKED_EXAMPLES}:"
+    )
+    for p in _marker_unmarked[:UNMARKED_EXAMPLES]:
         print(f"      - {p}")
-    if len(_marker_unmarked) > 20:
-        print(f"      ... and {len(_marker_unmarked) - 20} more")
 else:
     print("    ✓ All tests have e2e_coverage markers")
 if _marker_unknown_values:
@@ -217,16 +227,44 @@ else:
 
 print("\n" + "=" * 70)
 
-has_errors = bool(
-    broken
-    or missing_et
-    or cpu_ut_leaked
-    or rm_errors
-    or part_errors
-    # Out-of-taxonomy marker values are a hard CI failure — values must come
-    # from tests/e2e/coverage_taxonomy.py. Unmarked tests remain WARNING-only
-    # during the migration period.
-    or _marker_unknown_values
-)
-if has_errors:
+# Out-of-taxonomy marker values are a hard CI failure — values must come
+# from tests/e2e/coverage_taxonomy.py. Unmarked tests remain WARNING-only
+# during the migration period.
+errors = [
+    *(
+        f"{p}: referenced in {TEST_CONFIG} but the path does not exist. "
+        f"Fix: update or remove the entry in {TEST_CONFIG}."
+        for p in broken
+    ),
+    *(
+        f"{p}: new test file has no estimated time. "
+        f'Fix: add "{p}: <seconds>" under estimated_times in {ESTIMATED_TIMES} '
+        "(any reasonable estimate; the scheduled workflow updates it)."
+        for p in missing_et
+    ),
+    *(
+        f"{p}: CPU UT must not have an estimated time. Fix: remove the entry from {ESTIMATED_TIMES}."
+        for p in cpu_ut_leaked
+    ),
+    *(f"runner_mapping in {TEST_CONFIG}: {err}. Fix: update the pattern in {TEST_CONFIG}." for err in rm_errors),
+    *(f"partition in {TEST_CONFIG}: {err}. Fix: update the partition key in {TEST_CONFIG}." for err in part_errors),
+    *(
+        f"{w}: unknown e2e_coverage marker value. Fix: use a value from tests/e2e/coverage_taxonomy.py."
+        for w in _marker_unknown_values
+    ),
+]
+
+# Printed last so the errors stay inside the output tail GitHub shows on a
+# failed step, after the long warning-only marker section.
+if errors:
+    print(f"\nFAILED with {len(errors)} error(s):")
+    for message in errors[:ANNOTATION_LIMIT]:
+        print(f"::error::{message}")
+    if len(errors) > ANNOTATION_LIMIT:
+        print(f"::error::... and {len(errors) - ANNOTATION_LIMIT} more; see the list above.")
+
+if _errors_file:
+    _errors_file.write_text("".join(f"{message}\n" for message in errors))
+
+if errors:
     sys.exit(1)

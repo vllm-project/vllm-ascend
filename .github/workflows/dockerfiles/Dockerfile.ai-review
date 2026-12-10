@@ -1,0 +1,65 @@
+#
+# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+# Pre-installed image for the ai-review bot job (triggered by the `ai-review`
+# label, see .github/workflows/ai_review.yml). The image carries Node.js and
+# the DeepSeek Harness CLI (`dsh`) so that the agent job starts with zero
+# per-run installation; the model itself runs on the DeepSeek API side.
+#
+# Built and pushed by .github/workflows/_schedule_ai_review_image_build.yaml
+# as quay.io/ascend-ci/vllm-ascend:ai-review.
+
+FROM ubuntu:22.04
+
+ARG TARGETARCH
+
+# curl/jq/git are the same tooling contract the ci-gate bot jobs rely on:
+# every step talks to the GitHub API through the gh-compatible REST surface.
+# bubblewrap/ripgrep support sandboxed review tools; pyyaml/regex/tree-sitter
+# support the ai-review orchestrator and Python symbol indexing.
+RUN apt-get update -y && \
+    apt-get install -y curl git jq ca-certificates xz-utils python3 python3-pip bubblewrap ripgrep && \
+    rm -rf /var/cache/apt/* && \
+    rm -rf /var/lib/apt/lists/* && \
+    python3 -m pip install --no-cache-dir pyyaml regex tree-sitter==0.24.0 tree-sitter-python==0.23.6
+
+# gh CLI: the orchestrator drives every GitHub API call through it.
+RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+      -o /usr/share/keyrings/githubcli-archive-keyring.gpg && \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+      > /etc/apt/sources.list.d/github-cli.list && \
+    apt-get update -y && \
+    apt-get install -y gh && \
+    rm -rf /var/cache/apt/* && \
+    rm -rf /var/lib/apt/lists/*
+
+# dsh requires Node.js >=24.9.0.
+ARG NODE_MAJOR=24
+RUN curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - && \
+    apt-get install -y nodejs && \
+    rm -rf /var/cache/apt/* && \
+    rm -rf /var/lib/apt/lists/*
+
+# Pin the CLI version so rebuilding does not follow npm tag changes.
+ARG DSH_VERSION=0.2.2-rc.5
+RUN npm install -g "@deepseek-ai/dsh@${DSH_VERSION}" && \
+    npm cache clean --force
+
+ARG DIFFT_VERSION=0.72.0
+RUN curl -fsSL "https://github.com/Wilfred/difftastic/releases/download/${DIFFT_VERSION}/difft-${DIFFT_VERSION}-$(uname -m)-unknown-linux-gnu.tar.gz" \
+      | tar -xz -C /usr/local/bin difft
+
+CMD ["/bin/bash"]

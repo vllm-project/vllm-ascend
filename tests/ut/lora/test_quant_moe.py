@@ -130,18 +130,68 @@ def test_dynamic_int8_lora_injects_at_float_boundaries(comm_type, mlp_input) -> 
     )
 
 
+def test_dynamic_int8_lora_reads_weights_from_layer_via_quant_method() -> None:
+    mlp_input = _make_input(layer=SimpleNamespace())
+    quant_method = Mock()
+    quant_method.get_mlp_weights.return_value = MoEWeights(
+        w1=[torch.ones(1, 4, 6, dtype=torch.int8)],
+        w2=[torch.ones(1, 3, 4, dtype=torch.int8)],
+        w1_scale=[torch.ones(1, 6)],
+        w2_scale=[torch.ones(1, 4, dtype=torch.bfloat16)],
+    )
+    quantized_input = torch.ones(2, 4, dtype=torch.int8)
+    input_scale = torch.ones(2)
+    gate_up_out = torch.randn(2, 6, dtype=torch.bfloat16)
+    activated = torch.randn(2, 3, dtype=torch.bfloat16)
+    quantized_activated = torch.ones(2, 3, dtype=torch.int8)
+    activated_scale = torch.ones(2)
+    down_out = torch.randn(2, 4, dtype=torch.bfloat16)
+    routing = (torch.tensor([0, 1]), torch.tensor([0, 1]))
+    event = object()
+    stream = Mock(record_event=Mock(return_value=event))
+
+    with (
+        patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx,
+        patch.object(
+            DeviceOperator,
+            "npu_dynamic_quant",
+            side_effect=[(quantized_input, input_scale), (quantized_activated, activated_scale)],
+        ),
+        patch(f"{QUANT_MOE}.torch_npu.npu_grouped_matmul", return_value=[gate_up_out], create=True),
+        patch(f"{QUANT_MOE}._apply_moe_activation", return_value=activated),
+        patch.object(DeviceOperator, "npu_grouped_matmul_gmm2", return_value=down_out),
+        patch(f"{QUANT_MOE}._recover_moe_lora_routing_allgather", return_value=routing),
+        patch(f"{QUANT_MOE}.moe_lora_apply_w13"),
+        patch(f"{QUANT_MOE}.moe_lora_apply_w2"),
+        patch(f"{QUANT_MOE}.torch.npu.current_stream", return_value=stream),
+    ):
+        extra_ctx.moe_comm_type = MoECommType.ALLGATHER
+        output, output_event = quant_apply_mlp_with_moe_lora(
+            mlp_compute_input=mlp_input,
+            quant_method=quant_method,
+        )
+
+    assert output is down_out
+    assert output_event is event
+    quant_method.get_mlp_weights.assert_called_once_with(mlp_input.layer)
+
+
 @pytest.mark.parametrize(
-    ("comm_type", "mlp_input", "message"),
+    ("comm_type", "enable_eplb", "message"),
     [
-        (MoECommType.FUSED_MC2, _make_input(), "AllGather TP"),
-        (MoECommType.ALLGATHER, _make_input(dynamic_eplb=True), "dynamic EPLB"),
+        (MoECommType.FUSED_MC2, False, "AllGather TP"),
+        (MoECommType.ALLGATHER, True, "EPLB"),
     ],
 )
-def test_dynamic_int8_lora_rejects_unsupported_modes(comm_type, mlp_input, message) -> None:
-    with patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx:
+def test_dynamic_int8_lora_rejects_unsupported_modes(comm_type, enable_eplb, message) -> None:
+    vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(enable_eplb=enable_eplb))
+    with (
+        patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx,
+        patch(f"{QUANT_MOE}.get_current_vllm_config_or_none", return_value=vllm_config),
+    ):
         extra_ctx.moe_comm_type = comm_type
         with pytest.raises(NotImplementedError, match=message):
-            quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
+            quant_apply_mlp_with_moe_lora(mlp_compute_input=_make_input())
 
 
 def test_dynamic_int8_all2all_lora_handles_empty_ep_rank() -> None:
@@ -152,16 +202,20 @@ def test_dynamic_int8_all2all_lora_handles_empty_ep_rank() -> None:
         topk_ids=None,
         lora_context=SimpleNamespace(use_ep=True),
     )
+    event = object()
+    stream = SimpleNamespace(record_event=Mock(return_value=event))
 
     with (
         patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx,
-        patch(f"{QUANT_MOE}.DeviceOperator.npu_dynamic_quant") as dynamic_quant,
+        patch.object(DeviceOperator, "npu_dynamic_quant") as dynamic_quant,
+        patch(f"{QUANT_MOE}.torch.npu.current_stream", return_value=stream),
     ):
         extra_ctx.moe_comm_type = MoECommType.ALLTOALL
         output, output_event = quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
 
     assert output is mlp_input.hidden_states
-    assert output_event is None
+    assert output_event is event
+    stream.record_event.assert_called_once_with()
     dynamic_quant.assert_not_called()
 
 
@@ -267,8 +321,9 @@ def test_dynamic_int8_lora_applies_topk_scales_before_down_proj() -> None:
 
     with (
         patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx,
-        patch(
-            f"{QUANT_MOE}.DeviceOperator.npu_dynamic_quant",
+        patch.object(
+            DeviceOperator,
+            "npu_dynamic_quant",
             side_effect=[
                 (torch.ones(2, 4, dtype=torch.int8), torch.ones(2)),
                 (torch.ones(2, 3, dtype=torch.int8), torch.ones(2)),
@@ -280,7 +335,7 @@ def test_dynamic_int8_lora_applies_topk_scales_before_down_proj() -> None:
         patch(f"{QUANT_MOE}._recover_moe_lora_routing_allgather", return_value=routing),
         patch(f"{QUANT_MOE}.moe_lora_apply_w13"),
         patch(f"{QUANT_MOE}.moe_lora_apply_w2"),
-        patch("torch.npu.current_stream", return_value=stream),
+        patch(f"{QUANT_MOE}.torch.npu.current_stream", return_value=stream),
     ):
         extra_ctx.moe_comm_type = MoECommType.ALLGATHER
         quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
@@ -290,7 +345,7 @@ def test_dynamic_int8_lora_applies_topk_scales_before_down_proj() -> None:
 
 def test_apply_moe_activation_dispatches_known_kernels() -> None:
     gate_up = torch.randn(2, 6)
-    with patch(f"{QUANT_MOE}.AscendSwigluOAIAndMul.swiglu_oai_forward", return_value="oai") as oai:
+    with patch("vllm_ascend.ops.activation.AscendSwigluOAIAndMul.swiglu_oai_forward", return_value="oai") as oai:
         assert _apply_moe_activation(gate_up, MoEActivation.SWIGLUOAI, 0.0, 1.0, 0.0) == "oai"
         oai.assert_called_once_with(gate_up)
     with patch(
@@ -300,7 +355,7 @@ def test_apply_moe_activation_dispatches_known_kernels() -> None:
     ) as clipped:
         assert _apply_moe_activation(gate_up, "swigluoai_uninterleave", 4.0, 1.5, 0.2) == "uninterleave"
         clipped.assert_called_once()
-    with patch(f"{QUANT_MOE}.AscendSwigluStepAndMul.swiglustep_forward", return_value="step") as step:
+    with patch("vllm_ascend.ops.activation.AscendSwigluStepAndMul.swiglustep_forward", return_value="step") as step:
         assert _apply_moe_activation(gate_up, MoEActivation.SWIGLUSTEP, 0.0, 1.0, 0.0) == "step"
         assert step.call_args.kwargs["limit"] == 7.0
 

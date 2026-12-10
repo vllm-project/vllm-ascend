@@ -1,118 +1,64 @@
-import vllm.third_party.flash_linear_attention.ops as fla_ops
-import vllm.third_party.flash_linear_attention.ops.fused_recurrent as fla_fused_recurrent
-import vllm.third_party.flash_linear_attention.ops.layernorm_guard as fla_layernorm_guard
-from vllm.triton_utils import HAS_TRITON, triton
+#
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+# This file is a part of the vllm-ascend project.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+"""Triton swaps that the kernel dispatcher cannot express.
+
+The kernel overrides that used to live in this file are registered with
+the official vLLM Triton kernel dispatcher --
+``vllm_ascend/triton_kernel_overrides.py``. This file keeps only the
+``triton.next_power_of_2`` host-helper shim: upstream kernels
+(fused_gdn_prefill_post_conv, fused_recurrent, packed_qk_rope, ...)
+evaluate it inside their ``@triton.jit`` bodies at kernel-compile time,
+and the dispatcher's ``KernelOverride`` is not a compile-time-recognizable
+callable. The attribute must stay a plain swap, with a value packaged for
+the installed Triton.
+
+Retirement: remove this file once Triton-Ascend ships a
+``triton.next_power_of_2`` that accepts ``tl.constexpr`` arguments and
+passes JIT dependency tracking on every supported release, or vLLM
+registers the host helper centrally in ``vllm/triton_utils``.
+"""
+
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import next_power_of_2
 
-from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
-from vllm_ascend.ops.triton.fla.layernorm_guard import LayerNormFn
 
-triton.next_power_of_2 = next_power_of_2
+# TODO: keep this helper beside the swap it serves, not in a utils
+# module: the swap below changes global Triton state at import time,
+# and the helper has no other caller. Not every supported
+# Triton-Ascend release ships a next_power_of_2 that kernel bodies
+# can call with tl.constexpr arguments (older ones ship a plain
+# function), so this shim must stay until they all do. The shim is
+# all this file holds, so its removal removes the file. Removal
+# checklist: delete this file, drop its import and the naming comment
+# in patch/worker/__init__.py, close its manifest entry in
+# patch/__init__.py, and re-check the 310P placeholder injection in
+# _310p/worker/v2/sample/dispatch.py.
+def _next_power_of_2(n):
+    # vLLM #58651's packed_qk_rope kernel evaluates
+    # triton.next_power_of_2(rotary_dim) with a tl.constexpr argument.
+    # The host helper only understands plain ints, so unwrap first.
+    if HAS_TRITON and isinstance(n, tl.constexpr):
+        n = n.value
+    return next_power_of_2(n)
 
-fla_layernorm_guard.LayerNormFn = LayerNormFn
-fla_ops.chunk_gated_delta_rule = chunk_gated_delta_rule
 
-# On NPU platforms without an active Triton backend (e.g. 310P), replace the
-# Triton-based fused_post_conv_prep with a pure-PyTorch fallback so that
-# qwen_gdn_linear_attn's from-import picks up the replacement before model
-# load.
-if not HAS_TRITON:
-    import torch
-    import torch.nn.functional as _F
-
-    def _fused_post_conv_prep_pytorch(
-        conv_output,
-        a,
-        b,
-        A_log,
-        dt_bias,
-        num_k_heads,
-        head_k_dim,
-        head_v_dim,
-        apply_l2norm=True,
-        output_g_exp=False,
-    ):
-        L = conv_output.shape[0]
-        H, K, V = num_k_heads, head_k_dim, head_v_dim
-        HV = A_log.shape[0]
-
-        q = conv_output[:, : H * K].reshape(L, H, K)
-        k = conv_output[:, H * K : 2 * H * K].reshape(L, H, K)
-        v = conv_output[:, 2 * H * K :].reshape(L, HV, V)
-
-        if apply_l2norm:
-            # x / sqrt(sum(x^2) + eps) — matches Triton kernel, in fp32
-            def _l2norm(t):
-                t_f = t.float()
-                return (t_f / torch.sqrt((t_f * t_f).sum(-1, keepdim=True) + 1e-6)).to(t.dtype)
-
-            q, k = _l2norm(q), _l2norm(k)
-
-        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
-
-        x = (a + dt_bias.unsqueeze(0)).float()
-        g = -torch.exp(A_log.float().unsqueeze(0)) * _F.softplus(x)
-        if output_g_exp:
-            g = torch.exp(g)
-
-        return q, k, v, g, torch.sigmoid(b.float())
-
-    fla_ops.fused_post_conv_prep = _fused_post_conv_prep_pytorch
-
-    def _fused_recurrent_packed_decode_pytorch(
-        mixed_qkv,
-        a,
-        b,
-        A_log,
-        dt_bias,
-        scale,
-        initial_state,
-        out,
-        ssm_state_indices,
-        use_qk_l2norm_in_kernel=False,
-    ):
-        B = mixed_qkv.shape[0]
-        HV, V, K = initial_state.shape[-3:]
-        H = (mixed_qkv.shape[1] - HV * V) // (2 * K)
-        ratio = HV // H
-
-        q = mixed_qkv[:, : H * K].reshape(B, H, K)
-        k = mixed_qkv[:, H * K : 2 * H * K].reshape(B, H, K)
-        v = mixed_qkv[:, 2 * H * K :].reshape(B, HV, V)
-
-        SOFTPLUS_THRESHOLD = 20.0
-        x = (a + dt_bias.unsqueeze(0)).float()
-        softplus_x = torch.where(x <= SOFTPLUS_THRESHOLD, torch.log1p(torch.exp(x)), x)
-        g = -torch.exp(A_log.float().unsqueeze(0)) * softplus_x  # [B, HV]
-        beta = torch.sigmoid(b.float())  # [B, HV]
-
-        for n in range(B):
-            state_idx = int(ssm_state_indices[n].item())
-            if state_idx <= 0:
-                out[n, 0] = 0
-                continue
-
-            h = initial_state[state_idx].float()  # [HV, V, K]
-            q_n = q[n].float().repeat_interleave(ratio, dim=0)  # [HV, K]
-            k_n = k[n].float().repeat_interleave(ratio, dim=0)  # [HV, K]
-            v_n = v[n].float()  # [HV, V]
-
-            if use_qk_l2norm_in_kernel:
-
-                def _l2norm(t):
-                    t_f = t.float()
-                    return t_f / torch.sqrt((t_f * t_f).sum(-1, keepdim=True) + 1e-6)
-
-                q_n, k_n = _l2norm(q_n), _l2norm(k_n)
-            q_n = q_n * scale
-
-            h = h * torch.exp(g[n]).view(HV, 1, 1)
-            v_n = v_n - torch.einsum("hvk,hk->hv", h, k_n)
-            v_n = v_n * beta[n].view(HV, 1)
-            h = h + torch.einsum("hv,hk->hvk", v_n, k_n)
-            out[n, 0] = torch.einsum("hvk,hk->hv", h, q_n).to(out.dtype)
-            initial_state[state_idx] = h.to(initial_state.dtype)
-
-        return out, initial_state
-
-    fla_fused_recurrent.fused_recurrent_gated_delta_rule_packed_decode = _fused_recurrent_packed_decode_pytorch
+# Newer Triton tracks JIT kernel dependencies and rejects plain Python
+# callables. Keep the host helper callable from constexpr code as well.
+if HAS_TRITON and hasattr(triton, "constexpr_function"):
+    triton.next_power_of_2 = triton.constexpr_function(next_power_of_2)
+else:
+    triton.next_power_of_2 = _next_power_of_2

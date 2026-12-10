@@ -157,13 +157,13 @@ FA3 has been tested and verified on the following models:
 - **Qwen3 (Dense)**: `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B`, `Qwen/Qwen3-8B`
 - **Qwen3 (MoE)**: `Qwen/Qwen3-30B-A3B`
 
-Other models have not been tested yet and will be supported in the future if not supported after being tested.
+Other models have not been tested yet. They will be supported in the future if they pass testing.
 
 ## Future Improvements
 
 The FA3 feature is under active development. Planned improvements include:
 
-- Open-source the `flash_attn_npu` package
+- Continued maintenance and updates of the `flash_attn_npu` package
 - Support ACL graph capture (host-side tiling optimization)
 - Support for additional NPUs series
 - Expanded model coverage

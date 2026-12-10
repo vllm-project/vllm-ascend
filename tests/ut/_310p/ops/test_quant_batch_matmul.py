@@ -21,14 +21,38 @@ import torch
 
 from tests.ut.base import TestBase
 from vllm_ascend._310p.ops.quant_batch_matmul import quant_batch_matmul
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.utils import maybe_trans_zn
 
 
 class TestQuantBatchMatmul(TestBase):
+    @patch("vllm_ascend.utils.get_current_hardware_profile")
+    @patch("vllm_ascend.utils.nd_to_zn")
+    def test_cpu_weight_keeps_checkpoint_layout(self, mock_pack, mock_profile):
+        mock_profile.return_value.supports.return_value = True
+        weight = torch.empty((16, 32), dtype=torch.int8, device="cpu")
+        self.assertIs(maybe_trans_zn(weight), weight)
+        mock_pack.assert_not_called()
+
+    @patch("vllm_ascend.utils.get_current_hardware_profile")
+    @patch("vllm_ascend.utils.nd_to_zn")
+    def test_device_weight_uses_zn_on_310p(self, mock_pack, mock_profile):
+        weight = MagicMock(dtype=torch.int8)
+        weight.device.type = "npu"
+        mock_profile.return_value = get_hardware_profile(AscendDeviceType.A2)
+        self.assertIs(maybe_trans_zn(weight), weight)
+        mock_pack.assert_not_called()
+
+        mock_profile.return_value = get_hardware_profile(AscendDeviceType._310P)
+        self.assertIs(maybe_trans_zn(weight), mock_pack.return_value)
+        mock_pack.assert_called_once_with(weight)
+
     @patch("torch.ops._C_ascend.quant_batch_matmul_v3", create=True)
     def test_call_passthrough_and_dtype_cast(self, mock_op):
         x1 = torch.randint(-128, 127, (32, 128), dtype=torch.int8)
         x2 = torch.randint(-128, 127, (128, 256), dtype=torch.int8)
-        scale = torch.randn(256, dtype=torch.int64)
+        scale = torch.ones(256, dtype=torch.int64)
         bias = torch.randint(-128, 127, (256,), dtype=torch.int32)
         pertoken_scale = torch.randn(32, dtype=torch.float16)
 
@@ -66,5 +90,5 @@ class TestQuantBatchMatmul(TestBase):
             quant_batch_matmul(
                 torch.randint(-128, 127, (32, 128), dtype=torch.int8),
                 torch.randint(-128, 127, (128, 256), dtype=torch.int8),
-                torch.randn(256, dtype=torch.int64),
+                torch.ones(256, dtype=torch.int64),
             )

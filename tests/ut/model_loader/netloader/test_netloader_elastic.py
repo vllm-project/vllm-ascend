@@ -34,6 +34,7 @@ from vllm_ascend.model_loader.netloader.executor.elastic_load import (
     _finalize_hccl_recv_buffer,
     _get_recv_transfer_items,
     _get_send_transfer_items,
+    _iter_tensors_in_value,
     _prepare_hccl_recv_buffer,
     cache_processed_layout_transfer_manifest,
     get_cached_processed_layout_transfer_items,
@@ -319,6 +320,55 @@ def test_processed_layout_transfer_items_include_module_attribute_tensors(monkey
     assert "layer.weight" in send_names
     assert "layer.aclnn_input_scale_reciprocal" in send_names
     assert send_names == recv_names
+
+
+def test_iter_tensors_in_value_handles_cyclic_containers():
+    tensor = torch.ones(2)
+    cyclic_values = [tensor]
+    cyclic_values.append(cyclic_values)
+
+    tensors = list(_iter_tensors_in_value("values", cyclic_values, set()))
+
+    assert tensors == [("values.0", tensor)]
+
+
+def test_processed_layout_collection_scans_shared_impl_graph_once(monkeypatch):
+    monkeypatch.setattr(
+        p2p_elastic_load,
+        "_is_transferable_tensor",
+        lambda tensor: not tensor.is_meta and tensor.numel() > 0,
+    )
+
+    class SharedState:
+        def __init__(self):
+            self.tensor = torch.ones(2)
+
+    class Impl:
+        def __init__(self, shared_state):
+            self.shared_state = shared_state
+
+    class Layer(torch.nn.Module):
+        def __init__(self, shared_state):
+            super().__init__()
+            self.impl = Impl(shared_state)
+
+    class Model(torch.nn.Module):
+        def __init__(self, shared_state):
+            super().__init__()
+            self.layer_0 = Layer(shared_state)
+            self.layer_1 = Layer(shared_state)
+
+    shared_state = SharedState()
+    with patch.object(
+        p2p_elastic_load,
+        "_try_collect_transferable_tensor",
+        wraps=p2p_elastic_load._try_collect_transferable_tensor,
+    ) as mock_collect:
+        names = [name for name, _ in _collect_processed_layout_tensors(Model(shared_state))]
+
+    assert names == ["layer_0.impl.shared_state.tensor"]
+    shared_tensor_calls = [call for call in mock_collect.call_args_list if call.args[1] is shared_state.tensor]
+    assert len(shared_tensor_calls) == 1
 
 
 def test_dram_transfer_items_still_use_named_parameters_only():
@@ -642,7 +692,7 @@ def test_client_handler_mismatch(server_config):
         mismatch_data = {
             "label": "JOIN",
             "content": {
-                "device_id": 1,  # 不匹配的ID
+                "device_id": 1,  # mismatched ID
                 "model_path": "/wrong/model",
                 "tp": 2,
                 "pp": 2,
@@ -741,6 +791,44 @@ def test_server_start(server_config):
 
         # Check if the start() method is called.
         handler_thread_instance.start.assert_called_once()
+
+
+# Test pre-HCCL manifest validation: count and order must match the donor's
+# registration exactly, otherwise positional HCCL send/recv pairing would
+# silently corrupt weights when numels happen to line up.
+@pytest.mark.parametrize(
+    "items,manifest,expected",
+    [
+        # matching count, order and numel -> valid
+        (
+            [("a", torch.zeros(2, 2)), ("b", torch.zeros(4))],
+            {"a": (2, 2), "b": (4,)},
+            True,
+        ),
+        # client is missing one tensor the donor registered -> abort
+        (
+            [("a", torch.zeros(2, 2))],
+            {"a": (2, 2), "b": (4,)},
+            False,
+        ),
+        # same tensor set, different order -> abort (positional pairing)
+        (
+            [("b", torch.zeros(4)), ("a", torch.zeros(2, 2))],
+            {"a": (2, 2), "b": (4,)},
+            False,
+        ),
+        # numel mismatch -> abort
+        (
+            [("a", torch.zeros(2, 3))],
+            {"a": (2, 2)},
+            False,
+        ),
+    ],
+)
+def test_validate_transfer_items_numel_against_manifest(items, manifest, expected):
+    from vllm_ascend.model_loader.netloader.executor.elastic_load import validate_transfer_items_numel_against_manifest
+
+    assert validate_transfer_items_numel_against_manifest(items, manifest) is expected
 
 
 if __name__ == "__main__":

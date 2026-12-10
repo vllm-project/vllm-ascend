@@ -5,11 +5,11 @@ from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.layers.fused_moe import FusedMoERouter
 from vllm.model_executor.layers.fused_moe.router.custom_routing_router import CustomRoutingRouter
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     AscendFusedTopKRouter as AscendFusedMoERouter,
 )
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
-from vllm_ascend.utils import is_310p
 
 
 def check_npu_moe_gating_top_k(
@@ -49,7 +49,8 @@ def create_ascend_fused_moe_router(
     eplb_state: EplbLayerState | None = None,
     num_logical_experts: int | None = None,
     hash_indices_table: torch.Tensor | None = None,
-    tid2eid: torch.Tensor | None = None,
+    bias_vl: torch.Tensor | None = None,
+    image_sentinel_lo: int = 129257,
 ) -> FusedMoERouter:
     if custom_routing_function is not None:
         return CustomRoutingRouter(
@@ -59,7 +60,7 @@ def create_ascend_fused_moe_router(
             custom_routing_function=custom_routing_function,
             renormalize=renormalize,
         )
-    if is_310p():
+    if get_current_hardware_profile().supports(HardwareCapability.FUSED_MOE_COMPATIBILITY):
         from vllm_ascend._310p.fused_moe.grouped_topk_router import AscendGroupedTopKRouter310
 
         return AscendGroupedTopKRouter310(
@@ -97,7 +98,9 @@ def create_ascend_fused_moe_router(
             routed_scaling_factor=routed_scaling_factor,
             e_score_correction_bias=e_score_correction_bias,
             num_logical_experts=num_logical_experts,
-            tid2eid=tid2eid,
+            tid2eid=hash_indices_table,
+            bias_vl=bias_vl,
+            image_sentinel_lo=image_sentinel_lo,
         )
     return AscendGroupedTopKRouter(
         top_k=top_k,

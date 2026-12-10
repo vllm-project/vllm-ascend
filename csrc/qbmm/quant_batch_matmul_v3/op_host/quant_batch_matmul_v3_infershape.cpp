@@ -121,7 +121,6 @@ graphStatus InferFormatOld(Operator &op)
 
     // x2: fix metadata for FRACTAL_NZ to prevent Transpose insertion
     TensorDesc x2_desc = op.GetInputDescByName("x2");
-    Format x2_fmt = x2_desc.GetFormat();
 
     // Our operator always expects x2 in blocked ZN format.
     // torchair exports with origin_format=ND, logical shape [K,N], transpose_x2=False.

@@ -49,6 +49,10 @@ def register_meta_if_necessary(ns: str, op_name: str, fn, overload: str = ""):
     meta_impl_list = torch._C._dispatch_get_registrations_for_dispatch_key("Meta")
     if schema_to_find in meta_impl_list:
         return
+    # The op may not be compiled into the extension for the current SoC
+    # (e.g. direct kernels are excluded on ascend950); skip in that case.
+    if not hasattr(getattr(torch.ops, ns), op_name.split(".")[0]):
+        return
     lib.impl(op_name, fn, "Meta")
 
 
@@ -93,6 +97,4 @@ def quant_batch_matmul_v3_meta(
     return torch.empty(list(x1.shape[:-2]) + [m, n], dtype=torch.float16, device=x1.device)
 
 
-if is_310p():
-    # The schema is only registered in the 310P TORCH_LIBRARY block.
-    register_meta_if_necessary("_C_ascend", "quant_batch_matmul_v3", quant_batch_matmul_v3_meta)
+register_meta_if_necessary("_C_ascend", "quant_batch_matmul_v3", quant_batch_matmul_v3_meta)
