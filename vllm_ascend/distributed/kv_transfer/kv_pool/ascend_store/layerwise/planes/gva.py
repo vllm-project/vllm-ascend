@@ -87,6 +87,7 @@ class GvaDataPlane(LayerwiseDataPlane):
         repoints the partial key at a fresh one.
         """
         self._prepare_load_gvas(requests)
+        self._worker._submit_first_layer_load(requests)
         self._alloc_gvas_for_save(requests)
         return {}
 

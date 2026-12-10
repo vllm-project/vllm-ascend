@@ -1026,14 +1026,21 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         if data.transfer_tasks and data.transfer_tasks[0].use_key_major_ranges:
             self._handle_range_layer_task(data)
             return
+        had_error = True
         try:
-            if not self._copy_gva_layers(data):
+            had_error = not self._copy_gva_layers(data)
+            if had_error:
                 self.load_disabled.set()
-                self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
+                if data.early_load_failed is None:
+                    self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
         except Exception as exc:
             self._fatal_error = exc
             raise
         finally:
+            if had_error and data.early_load_failed is not None:
+                # Publish failure on the worker thread after save preparation
+                # stops mutating this step's request metadata.
+                data.early_load_failed.set()
             self.layer_load_finished_events[data.layer_id].set()
             self.request_queue.task_done()
 
@@ -1104,6 +1111,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
         addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
         size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
+        if data.early_load_failed is not None and data.compute_boundary is not None:
+            # The active stream may still be zeroing newly assigned KV pages.
+            data.compute_boundary.synchronize()
         if self.external_slot_release_waiter is not None:
             self.external_slot_release_waiter(layer_id)
         res = self._batch_copy(gvas_array, addr_array, size_array, 1)

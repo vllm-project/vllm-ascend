@@ -1,0 +1,6 @@
+pr: 23772
+entries:
+  - category: performance
+    text: >-
+      Reduced the first KV load wait during eligible MemCache layerwise offload
+      by starting the transfer while the worker prepares the rest of the step.

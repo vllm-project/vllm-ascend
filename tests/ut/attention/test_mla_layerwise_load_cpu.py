@@ -59,7 +59,7 @@ def make_pool(has_load):
         "is_kv_save_role": lambda *_: True,
         "logger": Mock(),
     }
-    for name in ("_get_num_local_layers", "wait_for_layer_load"):
+    for name in ("_get_num_local_layers", "_publish_early_layer_load_result", "wait_for_layer_load"):
         setattr(worker, name, MethodType(load(POOL, name, scope, "LayerwiseKVPoolWorker"), worker))
     return worker, event, tracked_event
 
