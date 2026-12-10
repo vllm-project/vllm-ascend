@@ -27,6 +27,7 @@ from fla_npu.ops.ascendc import (
     recurrent_gated_delta_rule,
 )
 from torch import nn
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
@@ -40,6 +41,7 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
+from vllm_ascend.attention.gdn_output import merge_mixed_gdn_output
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
@@ -1242,14 +1244,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 3. Merge core attention output
         if has_spec_decode and core_attn_out_non_spec is not None:
-            merged_out = torch.empty(
-                (1, num_actual_tokens, *core_attn_out_spec.shape[2:]),
-                dtype=core_attn_out_non_spec.dtype,
-                device=core_attn_out_non_spec.device,
+            # Captured graphs must keep using their replay-updated device indices.
+            spec_first = None
+            if forward_context.cudagraph_runtime_mode is CUDAGraphMode.NONE:
+                spec_first = getattr(attn_metadata, "grouped_spec_first", None)
+            merge_mixed_gdn_output(
+                core_attn_out[:num_actual_tokens],
+                core_attn_out_spec,
+                core_attn_out_non_spec,
+                spec_token_indx,
+                non_spec_token_indx,
+                spec_first,
             )
-            merged_out.index_copy_(1, spec_token_indx, core_attn_out_spec)
-            merged_out.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
-            core_attn_out[:num_actual_tokens] = merged_out.squeeze(0)
         elif has_spec_decode:
             core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
         else:

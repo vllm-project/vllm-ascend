@@ -33,6 +33,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
+from vllm_ascend.attention.gdn_output import grouped_spec_first
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.fla.utils import (
@@ -1086,6 +1087,19 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             num_spec_decode_tokens,
             non_spec_query_start_loc_cpu,
         ) = batch
+        # With fixed drafts, MRV2 copies these host boundaries to the device.
+        # Both builders preserve request order within each token partition.
+        spec_first = None
+        if (
+            runtime_batch
+            and num_prefills
+            and spec_sequence_masks_cpu is not None
+            and not getattr(self.speculative_config, "enable_adaptive_verification", False)
+            and getattr(m, "pcp_context", None) is None
+            and getattr(m, "dcp_local_seq_lens", None) is None
+            and m.query_start_loc_cpu[-1].item() == m.num_actual_tokens
+        ):
+            spec_first = grouped_spec_first(spec_sequence_masks_cpu, num_spec_decodes)
         if runtime_batch and num_actual_reqs > 0 and not (self._ascend_gdn_checkpoints and num_prefills):
             fused = self._build_fused_metadata(
                 m, num_accepted_tokens, spec_sequence_masks_cpu, num_spec_decodes, graph_request_count, batch
@@ -1104,6 +1118,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     )
                 fused.spec_sequence_indices = spec_sequence_indices
                 fused.non_spec_sequence_indices = non_spec_sequence_indices
+                fused.grouped_spec_first = spec_first
                 return fused
 
         query_start_loc = m.query_start_loc
@@ -1360,6 +1375,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         attn_metadata.gdn_seq_lens = m.seq_lens
         attn_metadata.spec_sequence_indices = spec_sequence_indices
         attn_metadata.non_spec_sequence_indices = non_spec_sequence_indices
+        attn_metadata.grouped_spec_first = spec_first
         if (
             layout_key is not None
             and num_spec_decodes == num_actual_reqs
