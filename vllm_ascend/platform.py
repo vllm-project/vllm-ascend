@@ -27,9 +27,10 @@ from uuid import uuid4
 
 import torch
 import vllm.envs as envs_vllm
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 from vllm.logger import logger
 from vllm.platforms import Platform, PlatformEnum
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
@@ -2317,28 +2318,35 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
     )
 
 
-def _supports_paged_gqa_fa3(selector) -> bool:
-    """Check the Ascend 910 FA3 wheel against the draft layer's actual layout."""
-    if not (
-        FlashAttentionNpu3Model.KIMI_GQA_DSPARK in get_current_hardware_profile().flash_attn_npu_3_models
-        and selector.head_size == 64
-        and selector.dtype == torch.bfloat16
-        and selector.kv_cache_dtype in (None, "auto", "bfloat16")
-    ):
+def _validate_paged_gqa_fa3(config, selector) -> bool:
+    """Validate the Ascend 910 paged GQA kernel for the selected layer."""
+    if not _validate_fa3_common_constraints(config, selector):
         return False
 
-    # The optional Ascend 910 build added the paged BF16 GQA window path in 0.6.0.
+    parallel = config.parallel_config
+    if getattr(selector, "use_pcp", False) or (
+        parallel.pipeline_parallel_size,
+        parallel.prefill_context_parallel_size,
+        parallel.decode_context_parallel_size,
+    ) != (1, 1, 1):
+        return False
+
+    # The Ascend 910 v3 GQA kernel accepts head sizes up to 256 and uses
+    # the same dtype for Q, K and V.
+    cache_dtype = kv_cache_dtype_str_to_dtype(selector.kv_cache_dtype or "auto", config.model_config)
+    if not 0 < selector.head_size <= 256 or cache_dtype != selector.dtype:
+        return False
+
     try:
         return Version(version("flash-attn-npu")) >= Version("0.6.0")
-    except PackageNotFoundError:
+    except (PackageNotFoundError, InvalidVersion):
         return False
 
 
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     """Select the optional FA3 backend for compatible target and draft layers."""
-    if backend_key != (False, False, False) or not get_current_hardware_profile().supports(
-        HardwareCapability.FLASH_ATTN_NPU_3
-    ):
+    profile = get_current_hardware_profile()
+    if backend_key != (False, False, False) or not profile.supports(HardwareCapability.FLASH_ATTN_NPU_3):
         return False
 
     # Model configuration imports platforms during initialization.
@@ -2360,20 +2368,11 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         return False
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
     if (
-        spec.method == "dspark"
+        model_tag == "dspark_head"
         and getattr(target_hf_config, "supports_dspark_device_length_flash_attn", False) is True
-        and _is_supported_flash_attn_draft(spec, model_tag)
-        and _supports_paged_gqa_fa3(selector)
+        and profile.supports(HardwareCapability.PAGED_GQA_FLASH_ATTN_NPU_3)
     ):
-        parallel = config.parallel_config
-        return (
-            parallel.pipeline_parallel_size
-            == parallel.prefill_context_parallel_size
-            == parallel.decode_context_parallel_size
-            == 1
-            and not getattr(selector, "use_pcp", False)
-            and _validate_fa3_common_constraints(config, selector)
-        )
+        return _validate_paged_gqa_fa3(config, selector)
     if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
         return False
     return (

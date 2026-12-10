@@ -90,6 +90,8 @@ class HardwareCapability(Enum):
     # Optional flash_attn_npu_3 device-tiling ABI on A2/A3/A5.
     # Model eligibility is checked separately by the attention selector.
     FLASH_ATTN_NPU_3 = auto()
+    # Paged GQA with device-computed sliding-window metadata in the Ascend 910 wheel.
+    PAGED_GQA_FLASH_ATTN_NPU_3 = auto()
     # QFA INT8 paged attention (quant_flash_attn, quant_mode=12): the fused
     # INT8 GQA operator only ships kernels for the A2/A3 arches.
     QFA_INT8_PAGED_ATTENTION = auto()
@@ -271,7 +273,6 @@ class FlashAttentionNpu3Model(Enum):
     STEP5 = auto()
     QWEN = auto()
     QWEN3 = auto()
-    KIMI_GQA_DSPARK = auto()
 
 
 class CPUBindingMode(Enum):
@@ -474,12 +475,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
             flash_attn_npu_3_models=frozenset(
-                {
-                    FlashAttentionNpu3Model.MINIMAX,
-                    FlashAttentionNpu3Model.QWEN,
-                    FlashAttentionNpu3Model.QWEN3,
-                    FlashAttentionNpu3Model.KIMI_GQA_DSPARK,
-                }
+                {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}
             ),
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.GLOBAL_SLICE,
@@ -495,6 +491,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.CANN_MEGAMOE,
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                 HardwareCapability.FLASH_ATTN_NPU_3,
+                HardwareCapability.PAGED_GQA_FLASH_ATTN_NPU_3,
                 HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
                 HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
                 HardwareCapability.NPU_TOP_K_TOP_P,
