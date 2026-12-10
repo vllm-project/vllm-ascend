@@ -26,7 +26,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from vllm.config import DeviceConfig, KVTransferConfig
+import pytest
+from vllm.config import DeviceConfig, KVTransferConfig, SpeculativeConfig
 from vllm.config import VllmConfig as _VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 
@@ -60,7 +61,6 @@ from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabl
 
 
 def test_shared_engram_config_schema():
-    import pytest
     from pydantic import TypeAdapter
 
     config = SharedEngramConfig(backend="a3", endpoints=["owner:29500"])
@@ -80,6 +80,97 @@ def test_shared_engram_config_schema():
     ):
         with pytest.raises(ValueError):
             TypeAdapter(SharedEngramConfig).validate_python(values)
+
+
+@pytest.fixture
+def input_embedding_host_vmm_configs():
+    ascend_config = AscendConfig(input_embedding_host_vmm=True, sparse_kv_offload_config=SparseKVOffloadConfig())
+    spec = SpeculativeConfig.__new__(SpeculativeConfig)
+    spec.method = "dspark"
+    vllm_config = SimpleNamespace(
+        use_v2_model_runner=True,
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="deepseek_v41"), enable_sleep_mode=False
+        ),
+        kv_transfer_config=None,
+        parallel_config=SimpleNamespace(tensor_parallel_size=2),
+        speculative_config=spec,
+        offload_config=SimpleNamespace(
+            uva=SimpleNamespace(cpu_offload_gb=0), prefetch=SimpleNamespace(offload_group_size=0)
+        ),
+        lora_config=None,
+        weight_transfer_config=None,
+        load_config=SimpleNamespace(load_format="auto"),
+    )
+    return ascend_config, vllm_config
+
+
+@pytest.mark.parametrize(
+    ("model_type", "method"),
+    [
+        ("deepseek_v41", "dspark"),
+        ("deepseek_v41", "ngram"),
+        ("deepseek_v41", "ngram_gpu"),
+        ("deepseek_v41_text", "dspark"),
+    ],
+)
+def test_input_embedding_host_vmm_allows_colocated_speculation_with_tensor_parallelism(
+    input_embedding_host_vmm_configs, model_type, method
+):
+    config, vc = input_embedding_host_vmm_configs
+    vc.model_config.hf_text_config.model_type = model_type
+    vc.speculative_config.method = method
+    with patch(
+        "vllm_ascend.ascend_config.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A3)
+    ):
+        config._validate_input_embedding_host_vmm(vc)
+
+
+@pytest.mark.parametrize(
+    ("model_type", "device_type", "use_v2_model_runner"),
+    [
+        ("deepseek_v4", AscendDeviceType.A3, True),
+        ("deepseek_v41", AscendDeviceType.A2, True),
+        ("deepseek_v41", AscendDeviceType.A3, False),
+    ],
+    ids=["unsupported-model", "non-a3", "mrv1"],
+)
+def test_input_embedding_host_vmm_requires_supported_model_hardware_and_runner(
+    input_embedding_host_vmm_configs, model_type, device_type, use_v2_model_runner
+):
+    config, vc = input_embedding_host_vmm_configs
+    vc.model_config.hf_text_config.model_type = model_type
+    vc.use_v2_model_runner = use_v2_model_runner
+    with (
+        patch("vllm_ascend.ascend_config.get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
+        pytest.raises(
+            ValueError, match=r"^input_embedding_host_vmm requires a supported model on A3 with Model Runner V2$"
+        ),
+    ):
+        config.derive_and_validate(vc)
+
+
+@pytest.mark.parametrize(
+    ("method", "load_format", "error"),
+    [
+        ("eagle3", "auto", "supports DSpark and n-gram speculative decoding"),
+        ("dspark", "dummy", "requires immutable weights and the auto or safetensors loader"),
+    ],
+)
+def test_input_embedding_host_vmm_rejects_unsupported_speculation_and_weight_loading(
+    input_embedding_host_vmm_configs, method, load_format, error
+):
+    config, vc = input_embedding_host_vmm_configs
+    vc.speculative_config.method = method
+    vc.load_config.load_format = load_format
+    with (
+        patch(
+            "vllm_ascend.ascend_config.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ),
+        pytest.raises(ValueError, match=f"^input_embedding_host_vmm {error}"),
+    ):
+        config.derive_and_validate(vc)
 
 
 def VllmConfig(*args: Any, **kwargs: Any) -> _VllmConfig:

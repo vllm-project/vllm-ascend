@@ -1,5 +1,7 @@
 from vllm import ModelRegistry
 
+from vllm_ascend.models.deepseek_v41 import supports_input_embedding_host_vmm as supports_input_embedding_host_vmm
+
 
 def register_model():
     ModelRegistry.register_model(
