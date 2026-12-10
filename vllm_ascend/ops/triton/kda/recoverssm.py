@@ -70,35 +70,6 @@ def _kda_gate(
 
 
 @triton.jit
-def _kda_recurrent_step(
-    state,
-    k,
-    v,
-    raw_g,
-    raw_beta,
-    dt_bias,
-    A,
-    lower_bound,
-    USE_LOWER_BOUND: tl.constexpr,
-):
-    normalized_k = _kda_l2_normalize(k)
-    gate = _kda_gate(
-        raw_g,
-        dt_bias,
-        A,
-        lower_bound,
-        USE_LOWER_BOUND,
-    )
-
-    tl.static_assert(gate.dtype == tl.float32)
-    state *= tl.exp(gate)[None, :]
-    correction = v - tl.sum(state * normalized_k[None, :], axis=1)
-    tl.static_assert(raw_beta.dtype == tl.float32)
-    correction *= tl.sigmoid(raw_beta)
-    return state + correction[:, None] * normalized_k[None, :], correction
-
-
-@triton.jit
 def _kda_recoverssm_verify_kernel(
     q_ptr,
     k_ptr,
