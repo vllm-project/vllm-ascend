@@ -1048,13 +1048,13 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             self._pack_keypool_indices = fused.pack_keypool_indices
             self._prepare_keypool_state = adapters.prepare_keypool_state
             self._write_keypool_caches = fused.write_keypool_caches
-            self._key_pool = torch.ops.cann_ops_transformer.key_pool
+            self._key_pool = torch.ops._C_ascend.key_pool
             self._pool_key_indexer = adapters.pool_key_indexer_nonempty
             self._cann_pool_key_indexer = torch.ops.cann_ops_transformer.pool_key_indexer
         except (ImportError, AttributeError) as exc:
             raise RuntimeError(
-                "GLM-5.3-Flash KPool requires cann_ops_transformer with key_pool and pool_key_indexer, "
-                "the matching CANN ops-transformer operator package and Triton cache/index adapters."
+                "GLM-5.3-Flash KPool requires vllm-ascend with key_pool and "
+                "cann_ops_transformer with pool_key_indexer, plus the matching Triton cache/index adapters."
             ) from exc
 
     def _pool_key_indexer_fp8(self, query: torch.Tensor, *args, k_descale: torch.Tensor, **kwargs):

@@ -876,9 +876,8 @@ def test_glm_nonempty_indexer_quantizes_fp8_after_padding(monkeypatch, quantized
     }
     loader = MagicMock(side_effect=modules.__getitem__)
     monkeypatch.setattr(backend_module, "import_module", loader)
-    monkeypatch.setattr(
-        torch.ops, "cann_ops_transformer", SimpleNamespace(key_pool=MagicMock(), pool_key_indexer=native)
-    )
+    monkeypatch.setattr(torch.ops, "cann_ops_transformer", SimpleNamespace(pool_key_indexer=native))
+    monkeypatch.setattr(torch.ops, "_C_ascend", SimpleNamespace(key_pool=MagicMock()))
     backend._init_cann_ops()
     select = partial(backend._pool_key_indexer_fp8, k_descale=k_descale) if quantized else native
 
