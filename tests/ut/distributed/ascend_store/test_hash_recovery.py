@@ -112,12 +112,52 @@ class ByteStore:
         return [True] * len(keys)
 
 
-def bare_worker(coord, db, store):
+def bare_worker(coord, db, store, kv_role="kv_both"):
     worker = object.__new__(KVPoolWorker)
     worker.cache_coordinator, worker.token_database, worker.m_store = coord, db, store
     worker.num_kv_cache_groups, worker.hash_block_size = 2, 4
+    worker.kv_role = kv_role
+    worker.max_model_len = 64
     worker._expand_lookup_key_variants = lambda key, group, all_ranks: [key]
     return worker
+
+
+@pytest.mark.parametrize(
+    "kv_role, prompt_length, expected_hit",
+    [
+        pytest.param("kv_producer", 21, 20, id="prefill-reuses-checkpoint"),
+        pytest.param("kv_producer", 20, 0, id="prefill-reserves-last-token"),
+        pytest.param("kv_consumer", 21, 0, id="consumer-keeps-eagle-drop"),
+        pytest.param("kv_both", 21, 0, id="mixed-role-keeps-eagle-drop"),
+    ],
+)
+def test_legacy_mtp_external_lookup_uses_prefill_checkpoint(kv_role, prompt_length, expected_hit):
+    coord = coordinator.AscendStoreCoordinator(
+        groups(),
+        16,
+        4,
+        group_block_sizes=[16, 16],
+        group_cache_families=["default", "default"],
+        use_eagle=True,
+        enable_partial_hash_hits=True,
+        num_hash_lookahead_tokens=0,
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(5)]
+    db = metadata.ChunkedTokenDatabase(
+        [metadata.KeyMetadata("model", 0, 0, 0, g) for g in range(2)], [16, 16], None, hash_block_size=4
+    )
+    store = ByteStore()
+    # Attention has a full page at 16 and a tail at 20. The recurrent
+    # checkpoint exists only at 20 and cannot restore the state at 16.
+    for group, hash_index in ((0, 3), (0, 4), (1, 4)):
+        key = db._get_key_prefix(group) + metadata.block_hash_to_str(hashes[hash_index])
+        store.values[key] = b"cached"
+
+    worker = bare_worker(coord, db, store, kv_role)
+    result = worker.lookup_scheduler(prompt_length, hashes, [0, 1], hbm_hit_tokens=0)
+
+    assert result.hit_length == expected_hit
+    assert result.tail_key_boundaries == (((0, 20), (1, 20)) if expected_hit else ())
 
 
 @pytest.mark.parametrize("store_job_id", [None, 99])
