@@ -2603,6 +2603,9 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                     quant_config=quant_config,
                     prefix=maybe_prefix(prefix, "lm_head"),
                 )
+                from vllm_ascend.models.deepseek_v41.deepgemm_lmhead import configure_deepgemm_lmhead
+
+                configure_deepgemm_lmhead(self.lm_head, vllm_config)
             else:
                 self.lm_head = PPMissingLayer()
             self.logits_processor = LogitsProcessor(config.vocab_size)
