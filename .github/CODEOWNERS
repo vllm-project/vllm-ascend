@@ -340,5 +340,4 @@
 # Files/modules not owned by any person(No need to be approved)
 # SKIP(owner): /tests/deepseek_v41_utils.py
 # SKIP(owner): /tests/ut/
-# Relocated IPC/HCCL target/ and draft/ modules retain this PR-test exemption.
 # SKIP(owner): /tests/e2e/pull_request/
