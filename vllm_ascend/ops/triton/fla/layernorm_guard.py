@@ -71,6 +71,8 @@ def layer_norm_fwd_kernel(
                 x *= tl.sigmoid(z)
             else:
                 x *= z * tl.sigmoid(z)
+            # Explicitly zero padded lanes (cols >= N) after pre-norm gating so
+            # tail lanes cannot contaminate the mean reduction over N elements.
             x = tl.where(cols < N, x, 0.0)
         if not IS_RMS_NORM:
             mean = tl.sum(x, axis=0) / N
