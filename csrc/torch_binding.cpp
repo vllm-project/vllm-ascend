@@ -54,7 +54,6 @@
 #include "attention/k2q_csr/k2q_csr_torch_adpt.h"
 #include "attention/hisparse_resolve_residency/hisparse_resolve_residency_torch_adpt.h"
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
-#include "moe/situ_mx_quant/situ_mx_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant/grouped_matmul_situ_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant_msd/grouped_matmul_situ_quant_msd_torch_adpt.h"
 #include <c10/core/Device.h>
@@ -484,7 +483,8 @@ void unregister_pinned_host_mmap(const torch::Tensor& host_tensor)
 
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 // Direct kernel wrappers depend on vllm_ascend_kernels, which is skipped on
-// 310P and A5 builds.
+// 310P and A5 builds. The LoRA wrappers below are guarded separately because
+// their kernels are built on 310P as well.
 void swap_blocks_impl(torch::Tensor& src, torch::Tensor& dst,
                  const torch::Tensor& block_mapping, aclrtStream stream)
 {
@@ -542,6 +542,11 @@ void swap_blocks(torch::Tensor &x, torch::Tensor &y, const torch::Tensor &z)
     return;
 }
 
+#endif
+
+// LoRA kernels are also built on 310P, where the remaining direct kernels are
+// not available.
+#if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) || defined(VLLM_ENABLE_LORA_DIRECT_KERNELS)
 AscendType get_dtype_from_torch(at::ScalarType scalarType)
 {
     if (scalarType == at::ScalarType::Float) {
@@ -2897,6 +2902,25 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("chunk_fwd_o_vllm", torch::kPrivateUse1, &vllm_ascend::chunk_fwd_o_vllm);
 
 
+#ifdef VLLM_ENABLE_LORA_DIRECT_KERNELS
+    // LoRA custom ops: the AscendC LoRA kernels are built on 310P as well.
+    // LoRA kernels update y in place. A void return lets AOTAutograd functionalize the write.
+    ops.def("bgmv_shrink(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y, float scale) -> ()");
+    ops.impl("bgmv_shrink", torch::kPrivateUse1, &vllm_ascend::bgmv_shrink);
+
+    ops.def(
+        "bgmv_expand(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y,"
+        "            int slice_offset, int slice_size) -> ()");
+    ops.impl("bgmv_expand", torch::kPrivateUse1, &vllm_ascend::bgmv_expand);
+
+    ops.def("sgmv_shrink(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y, float scale) -> ()");
+    ops.impl("sgmv_shrink", torch::kPrivateUse1, &vllm_ascend::sgmv_shrink);
+
+    ops.def(
+        "sgmv_expand(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y,"
+        "            int slice_offset, int slice_size) -> ()");
+    ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
+#endif
 }
 #else
 // Pybind on other platform
@@ -2950,14 +2974,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                   bool activate_left=True, "
         "                   str quant_mode=\"dynamic\") -> (Tensor y, Tensor scale)");
     ops.impl("dequant_situ_quant", torch::kPrivateUse1, &vllm_ascend::dequant_situ_quant);
-
-    ops.def(
-        "situ_mx_quant(Tensor x, "
-        "              float beta=1.0, "
-        "              float linear_beta=0.0, "
-        "              bool activate_left=False, "
-        "              int dst_type=36) -> (Tensor y, Tensor mxscale)");
-    ops.impl("situ_mx_quant", torch::kPrivateUse1, &vllm_ascend::situ_mx_quant);
 
     ops.def(
         "gmm_swiglu_oai_mx_quant(Tensor x, Tensor[] weight, Tensor[] weight_scale, Tensor x_scale, "

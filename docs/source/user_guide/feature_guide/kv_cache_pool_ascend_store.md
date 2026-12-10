@@ -84,6 +84,8 @@ on the same instances that previously exported the environment variable.
 
 ## Scenario 1: Mooncake Backend
 
+With whole-block Mooncake pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In P/D deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
+
 ### Configuration Examples
 
 #### Environment Preparation
@@ -664,6 +666,8 @@ done
 For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase before running actual performance benchmarks. Since HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections incur a one-time overhead (4 MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x number of devices.
 
 ## Scenario 2: Memcache Backend {: #scenario-2-memcache-backend }
+
+With whole-block Memcache pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In P/D deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
 
 ### Configuration Examples
 
@@ -1759,3 +1763,27 @@ Lazy initialization is requested automatically — no configuration is needed �
 | GLM-5.x sparse-indexer (SFA) models with an int8 or fp8 KV cache | `ASCEND_ENABLE_USE_FABRIC_MEM=1` + packed C8 KV cache path active. On v0.26-based releases this path is enabled by `c8_enable_reshape_optim`; on newer releases it is the native default for int8/fp8 KV cache dtype and the switch no longer exists. |
 
 All other models — dense models, and sparse-indexer models with other KV cache dtypes — keep the previous eager store setup unchanged.
+
+### Issue 9: "No device metadata submission is in flight" with Layerwise KV Pool and FULL_DECODE_ONLY Graph Mode
+
+**Problem Description:** In the PD-Mixed scenario with a layerwise-enabled KV pool (`use_layerwise`) and `cudagraph_mode=FULL_DECODE_ONLY`, the service fails during startup. The connector first overrides the graph mode — this override is expected, because layerwise async transfers cannot be captured as full graphs — and the subsequent PIECEWISE graph capture aborts on all ranks (observed with DeepSeek V4.1):
+
+```text
+WARNING: KV connector AscendStoreConnector requires PIECEWISE CUDA graph mode due to layerwise async operations that cannot be captured in CUDA graphs. Overriding cudagraph_mode from FULL_DECODE_ONLY to PIECEWISE.
+Capturing CUDA graphs (PIECEWISE):   0%|          | 0/44 [00:57<?, ?it/s]
+RuntimeError: No device metadata submission is in flight
+```
+
+**Root Cause Analysis:** After the override, graph capture runs through the default torch.compile PIECEWISE path with breakable CUDA graphs disabled. On this path, the device-metadata event waits required by the DeepSeek V4.1 attention layers execute inside the capture pass, where the preceding warmup has already retired the in-flight submission; `wait_for_device_metadata` therefore finds no submission in flight and raises. The breakable CUDA graph path executes these waits on eager steps outside the captured graph and is the supported configuration for this scenario combination (fixed by [vllm-ascend PR #24914](https://github.com/vllm-project/vllm-ascend/pull/24914)).
+
+**Resolution Steps:**
+
+1. Enable breakable CUDA graphs before starting every vLLM instance of the deployment (add it to the launch or test scripts of the mixed instance):
+
+    ```shell
+    export VLLM_USE_BREAKABLE_CUDAGRAPH=1
+    ```
+
+    For how this environment variable and the `CompilationConfig.use_breakable_cudagraph` field are resolved at startup, see the upstream [CompilationConfig.use_breakable_cudagraph](https://docs.vllm.ai/en/v0.34.0/api/vllm/config/compilation/#vllm.config.compilation.CompilationConfig.use_breakable_cudagraph) documentation.
+
+2. Verify after restart: the startup log shows `Breakable CUDAGraph on Ascend is opt-in; using VLLM_USE_BREAKABLE_CUDAGRAPH=1`, PIECEWISE graph capture reaches 100%, and the service becomes ready without the `RuntimeError` above.

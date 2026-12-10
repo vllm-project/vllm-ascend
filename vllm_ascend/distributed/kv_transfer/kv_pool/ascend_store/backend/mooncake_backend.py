@@ -323,7 +323,7 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
 
 
 class MooncakeBackend(Backend):
-    layerwise_data_plane = "block_key"
+    layerwise_data_plane: str | None = "block_key"
     LAYERWISE_SEND_FENCE_BACKLOG = 8
 
     @classmethod
@@ -424,21 +424,14 @@ class MooncakeBackend(Backend):
         self.config = MooncakeStoreConfig.load_from_env()
         if self.config.protocol != "ascend":
             raise NotImplementedError(f"MooncakeBackend does not support protocol {self.config.protocol!r}.")
-        _inject_store_qos(extra_config)
-        _validate_store_qos()
-        self.device_id = torch.npu.current_device()
-
         self.store: Any | None = None
         # Only device regions registered directly with this store. GlobalTE
         # releases and restores its own registrations in the worker hooks.
         self._device_regions: dict[int, int] = {}
         self._released_regions: set[int] = set()
         self.local_seg: str | None = None
-        self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
-        # ASCEND_GLOBAL_RESOURCE_CONFIG: dual-protocol / RoCE Store path where the store
-        # operates independently of the global transfer engine; setup goes through store
-        # and buffers are registered via store.register_buffer() instead of global_te.
-        self._use_store_independent_te = bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")) and not self._use_fabric_mem
+        self._configure_transfer_engine(extra_config)
+        self.device_id = torch.npu.current_device()
         self._lazy_init = lazy_init and self._use_fabric_mem
         self._contribute_memory = contribute_memory
         self._store_initialized = False
@@ -449,6 +442,23 @@ class MooncakeBackend(Backend):
         if not self._lazy_init:
             self.store = self._setup_store()
             self._store_initialized = True
+
+    def _close_store(self) -> None:
+        """Release the store's engine reference after its transfer threads exit."""
+        with self._store_init_lock:
+            if self.store is not None:
+                result = self.store.close()
+                if result not in (None, 0):
+                    raise RuntimeError(f"Mooncake store close failed: {result}")
+                self.store = None
+                self.local_seg = None
+                self._store_initialized = False
+
+    def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
+        _inject_store_qos(extra_config)
+        _validate_store_qos()
+        self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
+        self._use_store_independent_te = bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")) and not self._use_fabric_mem
 
     def ensure_initialized(self):
         # Host staging registers with an already initialized Store. After a
@@ -672,18 +682,12 @@ class MooncakeBackend(Backend):
                     self._host_staging = None
             raise
 
-    def _close_store(self) -> None:
-        if self.store is not None:
-            rc = self.store.close()
-            if rc not in (None, 0):
-                raise RuntimeError(f"Mooncake Store shutdown failed: status={rc}")
-            self.store = None
-            self._store_initialized = False
-
     def close(self) -> None:
         staging = self._host_staging
         if staging is not None:
             staging.shutdown()
+        else:
+            self._close_store()
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):
@@ -742,10 +746,12 @@ class MooncakeBackend(Backend):
                 len(keys),
             )
             return [0] * len(keys)
-        assert self.store is not None
-        if self._prefetch_conf.enabled and self._prefetch_conf.options is not None:
-            return self.store.batch_is_exist(keys, self._prefetch_conf.options)
-        return self.store.batch_is_exist(keys)
+        with self._store_init_lock:
+            if self.store is None:
+                return [0] * len(keys)
+            if self._prefetch_conf.enabled and self._prefetch_conf.options is not None:
+                return self.store.batch_is_exist(keys, self._prefetch_conf.options)
+            return self.store.batch_is_exist(keys)
 
     def remove_all(self) -> None:
         """Delete every object on the Mooncake master. The client stays open."""

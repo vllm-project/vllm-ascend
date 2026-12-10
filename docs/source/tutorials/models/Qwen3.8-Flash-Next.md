@@ -40,6 +40,8 @@ The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. Both PD r
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
 
 Select the image for your target hardware.
@@ -804,7 +806,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     Run Prefill and Decode in separate terminals. Start the proxy after both APIs are ready. Port 8087 is also used by the colocated example, so stop that service before starting this proxy.
 
-    These commands retain `VLLM_VERSION=0.32.0` from the validated runtime. This variable overrides vLLM version detection; it does not install or upgrade vLLM. Initialize CANN/ATB as described in Section 4.1.
+    Initialize CANN/ATB as described in Section 4.1. Both roles unset `VLLM_VERSION` so vLLM Ascend detects the installed vLLM version.
 
     **Prefill:**
 
@@ -823,7 +825,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export GLOO_SOCKET_IFNAME="${nic_name}"
     export TP_SOCKET_IFNAME="${nic_name}"
     export HCCL_SOCKET_IFNAME="${nic_name}"
-    export VLLM_VERSION=0.32.0
+    unset VLLM_VERSION
     export VLLM_RPC_TIMEOUT=3600000
     export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
@@ -893,7 +895,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export GLOO_SOCKET_IFNAME="${nic_name}"
     export TP_SOCKET_IFNAME="${nic_name}"
     export HCCL_SOCKET_IFNAME="${nic_name}"
-    export VLLM_VERSION=0.32.0
+    unset VLLM_VERSION
     export VLLM_RPC_TIMEOUT=3600000
     export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
@@ -2827,3 +2829,7 @@ Model Runner V2 automatically reduces CPU synchronization during decode when the
 ## 10 FAQ
 
 For common environment, installation, and parameter issues, refer to the [Public FAQs](../../faqs.md).
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

@@ -19,6 +19,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
 from typing import Any
@@ -493,6 +494,7 @@ class TestMooncakeBackendSetup(unittest.TestCase):
     ) -> MooncakeBackend:
         backend = MooncakeBackend.__new__(MooncakeBackend)
         backend._host_staging = None
+        backend._store_init_lock = threading.Lock()
         backend.device_id = 0
         backend.parallel_config = MagicMock()
         backend.config = config

@@ -27,8 +27,24 @@ def make_backend(store, staging=None):
     backend = MooncakeBackend.__new__(MooncakeBackend)
     backend.store = store
     backend._host_staging = staging
+    backend._store_init_lock = threading.Lock()
     backend._store_initialized = True
     return backend
+
+
+def test_backend_close_releases_non_staged_store():
+    sdk = Mock()
+    sdk.close.return_value = 0
+    backend = make_backend(sdk)
+    backend.local_seg = "pool:1234"
+
+    backend.close()
+    backend.close()
+
+    sdk.close.assert_called_once_with()
+    assert backend.store is None
+    assert backend.local_seg is None
+    assert not backend._store_initialized
 
 
 @pytest.fixture

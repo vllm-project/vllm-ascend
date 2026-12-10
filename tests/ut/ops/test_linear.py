@@ -1,5 +1,6 @@
 import unittest
 from contextlib import contextmanager
+from itertools import product
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -11,7 +12,7 @@ from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from tests.ut.base import TestBase
 from vllm_ascend import ascend_config
 from vllm_ascend.distributed import parallel_state
-from vllm_ascend.ops import linear
+from vllm_ascend.ops import linear, linear_op
 from vllm_ascend.ops.head_parallel import HeadParallelMergedColumnLinear
 from vllm_ascend.ops.linear import (
     AscendDCPGroupColumnParallelLinear,
@@ -304,6 +305,49 @@ class TestAscendRowParallelLinear(BaseLinearTest):
 
 
 class TestAscendMergedColumnParallelLinear(BaseLinearTest):
+    def test_shared_expert_weights_use_standard_tp_with_dense_mlp_tp_enabled(self):
+        config = MagicMock()
+        # DeepSeek V4.1 has no first_k_dense_replace. The draft prefix also has no layers.N.
+        config.model_config.hf_text_config = SimpleNamespace(n_routed_experts=256)
+        mlp_tp = SimpleNamespace(rank_in_group=0, world_size=8)
+        gate_weight = torch.arange(8 * 16, dtype=torch.float32).reshape(8, 16)
+        up_weight = gate_weight + gate_weight.numel()
+        down_weight = torch.arange(16 * 8, dtype=torch.float32).reshape(16, 8)
+        with (
+            patch("vllm.config.get_current_vllm_config", return_value=config),
+            patch("vllm_ascend.ops.linear_op.mlp_tp_enable", return_value=True),
+            patch("vllm_ascend.ops.linear_op.shared_expert_tp_enable", return_value=False),
+            patch("vllm_ascend.ops.linear_op.shared_expert_dp_enabled", return_value=False),
+            patch("vllm_ascend.ops.linear_op.get_mlp_tp_group", return_value=mlp_tp),
+        ):
+            for rank, size in ((0, 1), (1, 2)):
+                self.mock_group.rank_in_group = rank
+                self.mock_group.world_size = size
+                for prefix in ("model.layers.0.mlp.shared_experts", "mtp.0.mlp.shared_experts"):
+                    with self.subTest(prefix=prefix, rank=rank, size=size):
+                        gate_up = AscendMergedColumnParallelLinear(
+                            input_size=16,
+                            output_sizes=[8, 8],
+                            params_dtype=torch.float32,
+                            prefix=f"{prefix}.gate_up_proj",
+                        )
+                        down = AscendRowParallelLinear(
+                            input_size=8,
+                            output_size=16,
+                            params_dtype=torch.float32,
+                            prefix=f"{prefix}.down_proj",
+                        )
+
+                        for layer in (gate_up, down):
+                            self.assertIsNone(layer.custom_op)
+                            self.assertEqual((layer.tp_rank, layer.tp_size), (rank, size))
+                        gate_up.weight.weight_loader(gate_up.weight, gate_weight, 0)
+                        gate_up.weight.weight_loader(gate_up.weight, up_weight, 1)
+                        down.weight.weight_loader(down.weight, down_weight)
+                        expected_gate_up = torch.cat((gate_weight.chunk(size)[rank], up_weight.chunk(size)[rank]))
+                        torch.testing.assert_close(gate_up.weight, expected_gate_up)
+                        torch.testing.assert_close(down.weight, down_weight.chunk(size, dim=1)[rank])
+
     def test_shared_tp_loads_paired_gate_up_and_matching_down_shard(self):
         with (
             patch("vllm_ascend.ops.linear_op.shared_expert_tp_enable", return_value=True),
@@ -456,8 +500,7 @@ class TestColumnParallelOpDispatch(unittest.TestCase):
 
         return _get_column_parallel_op(prefix, self.mock_layer)
 
-    def test_share_expert_disabled_with_sp_column(self):
-        """share_expert / shared_expert prefix → None when SP enabled."""
+    def test_share_expert_column_op_is_none_when_mlp_tp_disabled(self):
         self.assertIsNone(self._get_column_op("model.layers.0.mlp.share_expert.gate_up_proj"))
         self.assertIsNone(self._get_column_op("model.layers.0.mlp.shared_expert.gate_up_proj"))
 
@@ -493,8 +536,7 @@ class TestRowParallelOpDispatch(unittest.TestCase):
 
         return _get_row_parallel_op(prefix, self.mock_layer)
 
-    def test_share_expert_disabled_with_sp_row(self):
-        """share_expert / shared_expert prefix → None when SP enabled."""
+    def test_share_expert_row_op_is_none_when_mlp_tp_disabled(self):
         self.assertIsNone(self._op("model.layers.0.mlp.share_expert.down_proj"))
         self.assertIsNone(self._op("model.layers.0.mlp.shared_expert.down_proj"))
 
@@ -505,16 +547,14 @@ class TestRowParallelOpDispatch(unittest.TestCase):
 
 
 class TestGetParallelOpShareExpert(unittest.TestCase):
-    """Tests for get_parallel_op — share_expert/shared_expert disables TP."""
+    """Shared-expert TP and DP dispatch through the public selector."""
 
     def setUp(self):
-        self.mock_layer = MagicMock()
-        self.mock_group = MagicMock()
-        self.mock_group.rank_in_group = 1
-        self.mock_group.world_size = 2
+        self.layer = SimpleNamespace(qrep_active=False)
+        self.standard_tp = SimpleNamespace(rank_in_group=1, world_size=2)
         self._patches = [
-            patch("vllm_ascend.ops.linear_op.shared_expert_tp_enable", return_value=False),
-            patch("vllm_ascend.ops.linear_op.get_tp_group", return_value=self.mock_group),
+            patch.object(linear_op, "shared_expert_tp_enable", return_value=False),
+            patch.object(linear_op, "get_tp_group", return_value=self.standard_tp),
         ]
         for p in self._patches:
             p.start()
@@ -523,60 +563,65 @@ class TestGetParallelOpShareExpert(unittest.TestCase):
         for p in self._patches:
             p.stop()
 
-    def _call(self, prefix: str):
-        from vllm_ascend.ops.linear_op import get_parallel_op
+    def _call(self, prefix: str, direct: str, *, disable_tp: bool = False):
+        return linear_op.get_parallel_op(disable_tp, prefix, self.layer, direct)
 
-        return get_parallel_op(False, prefix, self.mock_layer, False)
-
-    def test_share_expert_disables_tp(self):
-        """share_expert / shared_expert / shared_experts → (None, 0, 1)."""
-        with patch("vllm_ascend.ops.linear_op.shared_expert_dp_enabled", return_value=True):
-            for prefix in (
-                "model.layers.0.mlp.share_expert.gate_up_proj",
-                "model.layers.0.mlp.shared_expert.gate_up_proj",
-                "model.layers.0.mlp.shared_experts.gate_up_proj",
-            ):
-                custom_op, tp_rank, tp_size = self._call(prefix)
-                self.assertIsNone(custom_op)
-                self.assertEqual(tp_rank, 0)
-                self.assertEqual(tp_size, 1)
+    def test_shared_expert_dp_replicates_weights(self):
+        with patch.object(linear_op, "shared_expert_dp_enabled", return_value=True):
+            for expert in ("share_expert", "shared_expert", "shared_experts"):
+                for direct, proj in (("column", "gate_up_proj"), ("row", "down_proj")):
+                    with self.subTest(expert=expert, direct=direct):
+                        self.assertEqual(self._call(f"model.layers.0.mlp.{expert}.{proj}", direct), (None, 0, 1))
 
     def test_sequence_parallel_does_not_replicate_shared_expert_weights(self):
-        """After decoupling, SP alone keeps TP (weights not replicated)."""
-        with patch("vllm_ascend.ops.linear_op.shared_expert_dp_enabled", return_value=False):
-            custom_op, tp_rank, tp_size = self._call("model.layers.0.mlp.shared_experts.gate_up_proj")
+        with (
+            patch.object(linear_op, "shared_expert_dp_enabled", return_value=False),
+            patch.object(linear_op, "mlp_tp_enable", return_value=False),
+        ):
+            result = self._call("model.layers.0.mlp.shared_experts.gate_up_proj", "column", disable_tp=True)
+        self.assertEqual(result, (None, 1, 2))
 
-        self.assertIsNone(custom_op)
-        self.assertEqual(tp_rank, 1)
-        self.assertEqual(tp_size, 2)
+    def test_shared_expert_standard_tp_skips_generic_selectors(self):
+        prefixes = ("model.layers.0.mlp.shared_experts", "mtp.0.mlp.shared_experts")
+        with (
+            patch.object(linear_op, "shared_expert_dp_enabled", return_value=False),
+            # A factory returning None must still count as a dispatch failure.
+            patch.object(linear_op, "_get_column_parallel_op", return_value=None) as column_selector,
+            patch.object(linear_op, "_get_row_parallel_op", return_value=None) as row_selector,
+        ):
+            for prefix, disable_tp in product(prefixes, (False, True)):
+                for direct, proj in (("column", "gate_up_proj"), ("row", "down_proj")):
+                    with self.subTest(prefix=prefix, direct=direct, disable_tp=disable_tp):
+                        column_selector.reset_mock()
+                        row_selector.reset_mock()
+                        result = self._call(f"{prefix}.{proj}", direct, disable_tp=disable_tp)
+                        self.assertEqual(result, (None, 1, 2))
+                        column_selector.assert_not_called()
+                        row_selector.assert_not_called()
 
-    def test_shared_expert_keeps_tp_without_dp_or_sequence_parallel(self):
-        with patch("vllm_ascend.ops.linear_op.shared_expert_dp_enabled", return_value=False):
-            custom_op, tp_rank, tp_size = self._call("model.layers.0.mlp.shared_experts.gate_up_proj")
+    def test_shared_expert_dp_replicates_weights_with_sequence_parallel(self):
+        with patch.object(linear_op, "shared_expert_dp_enabled", return_value=True):
+            result = self._call("model.layers.0.mlp.shared_experts.gate_up_proj", "column", disable_tp=True)
+        self.assertEqual(result, (None, 0, 1))
 
-        self.assertIsNone(custom_op)
-        self.assertEqual(tp_rank, 1)
-        self.assertEqual(tp_size, 2)
-
-    def test_shared_expert_ignores_disable_tp_from_model(self):
-        """Models pass disable_tp=is_sequence_parallel for shared experts; after
-        decoupling, only the shared-expert DP switch replicates weights."""
-        from vllm_ascend.ops.linear_op import get_parallel_op
-
-        prefix = "model.layers.0.mlp.shared_experts.gate_up_proj"
-        with patch("vllm_ascend.ops.linear_op.shared_expert_dp_enabled", return_value=False):
-            custom_op, tp_rank, tp_size = get_parallel_op(True, prefix, self.mock_layer, False)
-
-        self.assertIsNone(custom_op)
-        self.assertEqual(tp_rank, 1)
-        self.assertEqual(tp_size, 2)
-
-        with patch("vllm_ascend.ops.linear_op.shared_expert_dp_enabled", return_value=True):
-            custom_op, tp_rank, tp_size = get_parallel_op(True, prefix, self.mock_layer, False)
-
-        self.assertIsNone(custom_op)
-        self.assertEqual(tp_rank, 0)
-        self.assertEqual(tp_size, 1)
+    def test_dense_mlp_projections_still_use_finegrained_tp(self):
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(n_routed_experts=256, first_k_dense_replace=1))
+        )
+        mlp_tp = SimpleNamespace(rank_in_group=3, world_size=8)
+        with (
+            patch("vllm.config.get_current_vllm_config", return_value=config),
+            patch.object(linear_op, "mlp_tp_enable", return_value=True),
+            patch.object(linear_op, "get_mlp_tp_group", return_value=mlp_tp),
+        ):
+            for direct, proj, op_type in (
+                ("column", "gate_up_proj", linear_op.MLPColumnParallelOp),
+                ("row", "down_proj", linear_op.MLPRowParallelOp),
+            ):
+                with self.subTest(direct=direct):
+                    op, rank, size = self._call(f"model.layers.0.mlp.{proj}", direct)
+                    self.assertIsInstance(op, op_type)
+                    self.assertEqual((rank, size), (3, 8))
 
 
 class TestAscendDCPGroupColumnParallelLinear(unittest.TestCase):
@@ -698,6 +743,90 @@ class TestAscendDCPGroupColumnParallelLinear(unittest.TestCase):
                 expected_local *= scales[local_slice].flatten()
                 torch.testing.assert_close(local_result, expected_local)
                 matmul.assert_called_once()
+
+
+class TestPrequantizedInput(unittest.TestCase):
+    def setUp(self):
+        self.activation = (torch.ones(2, 4, dtype=torch.int8), torch.ones(2, 1))
+
+    def test_unrelated_tuples_follow_upstream_dispatch(self):
+        x, scale = self.activation
+        for cls, activation in (
+            (linear.AscendMergedColumnParallelLinear, (x,)),
+            (linear.AscendColumnParallelLinear, (None, scale)),
+            (linear.AscendRowParallelLinear, (x, None)),
+        ):
+            layer = cls.__new__(cls)
+            torch.nn.Module.__init__(layer)
+            layer.custom_op = None
+            with self.subTest(layer=cls.__name__), patch.object(cls.__base__, "forward") as forward:
+                self.assertIs(layer.forward(activation), forward.return_value)
+                forward.assert_called_once_with(activation)
+
+    def _check_forward(self, cls, activation, *, size=2, rank=0, communicate=True, skip=False, return_bias=True):
+        layer = SimpleNamespace(
+            custom_op=None,
+            quant_method=mock.Mock(),
+            bias=torch.ones(4),
+            tp_size=size,
+            skip_bias_add=skip,
+            return_bias=return_bias,
+        )
+        if cls is linear.AscendRowParallelLinear:
+            layer.tp_rank = rank
+            layer.input_is_parallel = True
+            layer.reduce_results = communicate
+            collective = "tensor_model_parallel_all_reduce"
+        else:
+            layer.gather_output = communicate
+            collective = "tensor_model_parallel_all_gather"
+        with patch.object(linear_op, collective) as collect:
+            result = cls.forward(layer, activation)
+        layer.quant_method.apply.assert_called_once_with(layer, activation, bias=None if skip or rank else layer.bias)
+        output = layer.quant_method.apply.return_value
+        if communicate and size > 1:
+            collect.assert_called_once_with(output)
+            output = collect.return_value
+        else:
+            collect.assert_not_called()
+        if return_bias:
+            result, bias = result
+            self.assertIs(bias, layer.bias if skip else None)
+        self.assertIs(result, output)
+
+    def test_column_contract(self):
+        self._check_forward(linear.AscendMergedColumnParallelLinear, self.activation, skip=True)
+        self._check_forward(linear.AscendColumnParallelLinear, self.activation, size=1)
+        self._check_forward(linear.AscendColumnParallelLinear, self.activation, communicate=False, return_bias=False)
+
+    def test_row_contract(self):
+        row = linear.AscendRowParallelLinear
+        prepared = linear.PreparedLinearInput(*self.activation, torch.bfloat16)
+        self._check_forward(row, self.activation)
+        self._check_forward(row, prepared, rank=1, return_bias=False)
+        self._check_forward(row, self.activation, communicate=False, skip=True)
+        self._check_forward(row, prepared, size=1, return_bias=False)
+
+    def test_reject_unsharded_scales(self):
+        layer = SimpleNamespace(custom_op=None, input_is_parallel=False, tp_size=2)
+        with self.assertRaisesRegex(ValueError, "sharded"):
+            linear.AscendRowParallelLinear.forward(layer, self.activation)
+
+    def test_tensor_uses_upstream_flatten(self):
+        from vllm.model_executor.layers import linear as upstream_linear
+
+        if not hasattr(upstream_linear, "apply_flattened"):
+            self.skipTest("This vLLM version predates apply_flattened")
+        layer = linear.AscendMergedColumnParallelLinear.__new__(linear.AscendMergedColumnParallelLinear)
+        torch.nn.Module.__init__(layer)
+        layer.custom_op = None
+        layer.bias = None
+        layer.skip_bias_add = layer.return_bias = layer.gather_output = False
+        layer.quant_method = mock.Mock()
+        layer.quant_method.apply.side_effect = lambda _, x, bias: x
+        x = torch.randn(2, 3, 4)
+        torch.testing.assert_close(layer.forward(x), x)
+        self.assertEqual(layer.quant_method.apply.call_args.args[1].shape, (6, 4))
 
 
 if __name__ == "__main__":
