@@ -203,7 +203,6 @@ def test_dflash_window_rejects_dcp_with_split_provider(monkeypatch):
         "quant",
         "dtype",
         "nz",
-        "pcp",
         "pp",
         "pd",
         "dimensions",
@@ -227,8 +226,6 @@ def test_unsupported_config_retains_fia(reason):
         impl.dtype = torch.float32
     elif reason == "nz":
         impl.enable_kv_nz = True
-    elif reason == "pcp":
-        impl.use_pcp = True
     elif reason == "pp":
         cfg.parallel_config.pipeline_parallel_size = 2
     elif reason == "pd":
@@ -700,3 +697,10 @@ def test_dspark_does_not_read_host_lengths_when_a3_selected(dcp):
     instance.use_flashmla = True
     lengths, _ = method(instance, 2, 4, 8)
     assert lengths is None
+
+
+def test_split_query_pcp_selection():
+    impl = selection_impl()
+    impl.use_pcp = True
+    impl.vllm_config.parallel_config.prefill_context_parallel_size = 2
+    assert sink.supports_a3_mla(impl, is_a3=True, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout)

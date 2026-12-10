@@ -472,6 +472,52 @@ def _make_pcp_metadata(
     )
 
 
+@pytest.mark.parametrize("sharded", [False, True])
+def test_external_mla_pcp_mixed_batch(sharded):
+    builder = AscendMLAMetadataBuilder.__new__(AscendMLAMetadataBuilder)
+    builder.use_pcp, builder.pcp_size, builder.is_pcp_decode_sharded = True, 2, sharded
+    builder.metadata_cls = builder.decode_metadata_cls = SimpleNamespace
+    builder.build_prefill_metadata = MagicMock(return_value=SimpleNamespace())
+    flash = SimpleNamespace(
+        slots=torch.tensor([5]),
+        positions=torch.tensor([4]),
+        block_table=torch.tensor([[0]]),
+        cache_lens=torch.tensor([5]),
+        cos=None,
+        sin=None,
+    )
+    builder.flashmla_state = MagicMock()
+    builder.flashmla_state.build.return_value = flash
+    offsets = torch.tensor([0, 1, 3])
+    lengths = torch.tensor([5, 11])
+    common = SimpleNamespace(
+        num_reqs=2,
+        num_actual_tokens=3,
+        num_input_tokens=4,
+        max_seq_len=11,
+        positions=torch.arange(4),
+        pcp_context=object(),
+        is_prefilling=torch.tensor([False, True]),
+        slot_mapping=torch.tensor([5, 10, 11, -1, -1, 20, 21, -1]),
+        block_table_tensor=torch.tensor([[0], [1]]),
+        query_start_loc_cpu=offsets,
+        query_start_loc=offsets,
+        seq_lens=lengths,
+        _seq_lens_cpu=lengths,
+        causal=True,
+        attn_state=AscendAttentionState.PrefillCacheHit,
+    )
+    with patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla", return_value=(1, 2)) as rope:
+        metadata = builder._build_external_flashmla(0, common)
+    assert metadata.slot_mapping is common.slot_mapping
+    assert metadata.external_flashmla is flash
+    assert metadata.uses_pcp_sharded_layout and metadata.prefill.pcp_local_num_input_tokens == 4
+    assert metadata.num_decode_tokens == 1 and metadata.attn_state == AscendAttentionState.ChunkedPrefill
+    assert rope.call_count == int(sharded)
+    if sharded:
+        assert (metadata.pcp_cos, metadata.pcp_sin) == (1, 2)
+
+
 def test_mla_pcp_metadata_keeps_expanded_slot_mapping() -> None:
     expanded_slots = torch.tensor(
         [5, 10, 11, -1, -1, 20, 21, -1],
@@ -485,7 +531,8 @@ def test_mla_pcp_metadata_keeps_expanded_slot_mapping() -> None:
     builder = AscendMLAMetadataBuilder.__new__(AscendMLAMetadataBuilder)
     builder.pcp_size = 2
 
-    builder._finalize_pcp_metadata(metadata, expanded_slots)
+    builder.is_pcp_decode_sharded = False
+    builder._finalize_pcp_metadata(metadata, expanded_slots, torch.arange(4))
 
     assert metadata.uses_pcp_sharded_layout
     assert metadata.slot_mapping is expanded_slots
