@@ -13,6 +13,7 @@
  * \brief
  */
 #include "grouped_matmul_swiglu_quant_weight_nz_tensor_list.h"
+#include "grouped_matmul_swiglu_quant_weight_nz_tensor_list_tiling_data.h"
 #include <typeinfo>
 #include "grouped_matmul_swiglu_quant_weight_nz_tensor_list_split_ws.h"
 using namespace AscendC;
@@ -32,9 +33,10 @@ using yType = MatmulType<AscendC::TPosition::GM, CubeFormat::ND, MM_DTYPE_Y>;
     do {                                                                                                           \
         using matmulType = MMImplType<aType<transA>, bType<transB>, cType, cType, cfg>;                            \
         matmulType::MT mm;                                                                                         \
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantTensorListTilingDataVllm, gmmSwigluTensorListBaseParams, gmmSwigluTensorListBaseParams_, tiling);       \
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantTensorListTilingDataVllm, mmTilingData, mmTilingData_, tiling);                     \
-        GET_TILING_DATA_MEMBER(GMMSwigluQuantTensorListTilingDataVllm, gmmSwigluTensorList, gmmSwiglu_, tiling);                           \
+        GET_TILING_DATA_WITH_STRUCT(GMMSwigluQuantTensorListTilingDataVllm, _tilingData, tiling);                  \
+        auto& gmmSwigluTensorListBaseParams_ = _tilingData.gmmSwigluTensorListBaseParams;                          \
+        auto& mmTilingData_ = _tilingData.mmTilingData;                                                            \
+        auto& gmmSwiglu_ = _tilingData.gmmSwigluTensorList;                                                        \
         if ASCEND_IS_AIC {                                                                                         \
         mm.SetSubBlockIdx(0);                                                                                      \
         mm.Init(&mmTilingData_, &tPipe);                                                                           \
@@ -51,6 +53,7 @@ extern "C" __global__ __aicore__ void grouped_matmul_swiglu_quant_weight_nz_tens
     TPipe tPipe;
     AscendCUtils::SetOverflow(1);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    REGISTER_TILING_DEFAULT(GMMSwigluQuantTensorListTilingDataVllm);
     GM_ADDR user1 = GetUserWorkspace(workspace);
     if (TILING_KEY_IS(0)) {  // antiquant msd
         KERNEL_TASK_TYPE(0, KERNEL_TYPE_MIX_AIC_1_2);
