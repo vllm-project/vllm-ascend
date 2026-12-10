@@ -364,7 +364,14 @@ def test_every_device_type_has_a_profile() -> None:
         (AscendDeviceType.A2, frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN})),
         (
             AscendDeviceType.A3,
-            frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}),
+            frozenset(
+                {
+                    FlashAttentionNpu3Model.MINIMAX,
+                    FlashAttentionNpu3Model.QWEN,
+                    FlashAttentionNpu3Model.QWEN3,
+                    FlashAttentionNpu3Model.KIMI_GQA_DSPARK,
+                }
+            ),
         ),
         (AscendDeviceType.A5, frozenset({FlashAttentionNpu3Model.STEP5})),
         (AscendDeviceType._310P, frozenset()),

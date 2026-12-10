@@ -21,11 +21,13 @@ from __future__ import annotations
 import math
 import os
 from importlib import import_module, util
+from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import torch
 import vllm.envs as envs_vllm
+from packaging.version import Version
 from vllm.logger import logger
 from vllm.platforms import Platform, PlatformEnum
 
@@ -2276,7 +2278,7 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
 
 
 def _validate_fa3_common_constraints(config, selector) -> bool:
-    """Validate attention properties shared by every FA3 model family."""
+    """Validate the selected layer's attention properties and FA3 availability."""
     if config is None or config.model_config is None:
         return False
 
@@ -2298,7 +2300,6 @@ def _validate_fa3_common_constraints(config, selector) -> bool:
                 "use_rswa",
             )
         )
-        and config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
         and not getattr(config.speculative_config, "enable_adaptive_verification", False)
         and util.find_spec("flash_attn_npu_3") is not None
     )
@@ -2316,8 +2317,25 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
     )
 
 
+def _supports_paged_gqa_fa3(selector) -> bool:
+    """Check the Ascend 910 FA3 wheel against the draft layer's actual layout."""
+    if not (
+        FlashAttentionNpu3Model.KIMI_GQA_DSPARK in get_current_hardware_profile().flash_attn_npu_3_models
+        and selector.head_size == 64
+        and selector.dtype == torch.bfloat16
+        and selector.kv_cache_dtype in (None, "auto", "bfloat16")
+    ):
+        return False
+
+    # The optional Ascend 910 build added the paged BF16 GQA window path in 0.6.0.
+    try:
+        return Version(version("flash-attn-npu")) >= Version("0.6.0")
+    except PackageNotFoundError:
+        return False
+
+
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
-    """Select optional FA3 for compatible MiniMax, Step5, Qwen, or local GLM DFlash2 attention."""
+    """Select the optional FA3 backend for compatible target and draft layers."""
     if backend_key != (False, False, False) or not get_current_hardware_profile().supports(
         HardwareCapability.FLASH_ATTN_NPU_3
     ):
@@ -2332,18 +2350,36 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         return False
     from vllm.compilation import backends
 
+    model_tag = getattr(backends, "model_tag", None)
     local_glm_dflash = (
         spec.method == "dflash"
-        and _is_supported_flash_attn_draft(spec, getattr(backends, "model_tag", None))
+        and _is_supported_flash_attn_draft(spec, model_tag)
         and not getattr(selector, "use_pcp", False)
     )
     if config is None or config.model_config is None:
         return False
+    target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
+    if (
+        spec.method == "dspark"
+        and getattr(target_hf_config, "supports_dspark_device_length_flash_attn", False) is True
+        and _is_supported_flash_attn_draft(spec, model_tag)
+        and _supports_paged_gqa_fa3(selector)
+    ):
+        parallel = config.parallel_config
+        return (
+            parallel.pipeline_parallel_size
+            == parallel.prefill_context_parallel_size
+            == parallel.decode_context_parallel_size
+            == 1
+            and not getattr(selector, "use_pcp", False)
+            and _validate_fa3_common_constraints(config, selector)
+        )
     if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
         return False
-    return _validate_fa3_common_constraints(config, selector) and _validate_fa3_global_constraints(
-        config,
-        allow_local_draft=local_glm_dflash,
+    return (
+        config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+        and _validate_fa3_common_constraints(config, selector)
+        and _validate_fa3_global_constraints(config, allow_local_draft=local_glm_dflash)
     )
 
 
