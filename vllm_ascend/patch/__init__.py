@@ -99,8 +99,7 @@
 #       requests simultaneously in a single scheduling session. This can impact the overall system throughput
 #       and performance in some scenarios.
 #    How：
-#       Set --additional-config '{"enable_balance_scheduling": true}' or
-#       set environmental variable VLLM_ASCEND_BALANCE_SCHEDULING=1 (deprecated).
+#       Set --additional-config '{"enable_balance_scheduling": true}'.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/29721
 #    Future Plan:

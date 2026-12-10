@@ -829,7 +829,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export VLLM_RPC_TIMEOUT=3600000
     export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
-    export VLLM_ASCEND_ENABLE_MLAPO=1
     export VLLM_USE_V1=1
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
@@ -899,7 +898,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export VLLM_RPC_TIMEOUT=3600000
     export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
-    export VLLM_ASCEND_ENABLE_MLAPO=1
     export VLLM_USE_V1=1
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
@@ -1043,7 +1041,6 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
-    export VLLM_ASCEND_PLE_BACKEND=torch
     ```
 
     **Prefill:**
@@ -1196,7 +1193,6 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
-    export VLLM_ASCEND_PLE_BACKEND=torch
     ```
 
     **Prefill:**
@@ -1338,7 +1334,6 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
-    export VLLM_ASCEND_PLE_BACKEND=torch
     export VLLM_PP_LAYER_PARTITION=25,23
     export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
     export HCCL_BUFFSIZE=512
@@ -1374,7 +1369,6 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
-    export VLLM_ASCEND_PLE_BACKEND=torch
     unset VLLM_PP_LAYER_PARTITION
     export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
     export HCCL_BUFFSIZE=512
@@ -1438,7 +1432,6 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     - Decode uses TP2 × DP2 behind one API endpoint on port `8248`; the proxy routes to that endpoint rather than separate DP-rank APIs.
     - Both roles enable prefix caching. Prefill disables graph capture and sets MTP `enforce_eager=true`. Decode uses `FULL_DECODE_ONLY`, sets MTP `enforce_eager=false`, enables static kernels, and disables super kernels.
     - Both roles enable Engram CPU offload. Decode enables DP shared memory for its two replicas. Both roles use `HCCL_BUFFSIZE=512` and set `VLLM_ENGINE_READY_TIMEOUT_S=4800`. Provide sufficient host memory and container shared memory for the deployment.
-    - `VLLM_ASCEND_PLE_BACKEND` only applies to runtimes that implement it; an unknown-variable warning means it has no effect.
 
 ### 5.4 Long-Context PD Separation Deployment
 
@@ -1765,7 +1758,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
     export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
-    export VLLM_ASCEND_PLE_BACKEND=torch
     export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
     export HCCL_BUFFSIZE=512
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
@@ -1807,7 +1799,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
     export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
-    export VLLM_ASCEND_PLE_BACKEND=torch
     export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
     export HCCL_BUFFSIZE=512
     export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
@@ -1873,7 +1864,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
     - Both roles use Mamba cache mode `align` and Mamba SSM cache dtype `bfloat16`.
     - Prefill disables graph capture and sets MTP `enforce_eager=true`. Decode uses `FULL_DECODE_ONLY`, sets MTP `enforce_eager=false`, and enables static kernels and recompute scheduling.
     - Both roles enable Engram CPU offload with `dp_shared_memory=false` and use `HCCL_BUFFSIZE=512`. The supplied configuration sets the engine-ready timeout to 2400 seconds on Prefill and 4800 seconds on Decode; the model-execution timeout is 3000 seconds on both roles.
-    - `VLLM_ASCEND_PLE_BACKEND` only applies to runtimes that implement it; an unknown-variable warning means it has no effect.
 
 ### 5.5 PD Separation with MemCache Three-Tier KV Cache Pool
 

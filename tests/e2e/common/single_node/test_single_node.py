@@ -498,10 +498,6 @@ def _extract_hardware(runner: str) -> str:
 
 _PORT_ENV_KEYS = {"SERVER_PORT", "ENCODE_PORT", "PD_PORT", "PROXY_PORT", "PREFILL_PORT", "DECODE_PORT"}
 
-_FEATURE_ENVS: dict[str, str] = {
-    "VLLM_ASCEND_ENABLE_TOPK_OPTIMIZE": "topk_optimize",
-}
-
 _FEATURE_CONFIGS: dict[str, str] = {
     "enable_fused_mc2": "fused_mc2",
     "enable_mlapo": "mlapo",
@@ -524,7 +520,7 @@ def _extract_dtype(config: SingleNodeConfig) -> str:
     return "w8a8" if (has_w8a8 and has_quant_ascend) else "bf16"
 
 
-def _extract_features(server_cmd: list[str] | str, envs: dict[str, Any]) -> list[str]:
+def _extract_features(server_cmd: list[str] | str) -> list[str]:
     """Extract enabled feature names from server_cmd and environment variables."""
     if isinstance(server_cmd, str):
         try:
@@ -563,12 +559,6 @@ def _extract_features(server_cmd: list[str] | str, envs: dict[str, Any]) -> list
     # Features from direct flags
     if "--enable-expert-parallel" in cmd_list:
         features.append("expert_parallel")
-
-    # Features from environment variables
-    for env_key, feature_name in _FEATURE_ENVS.items():
-        val = str(envs.get(env_key, "0"))
-        if val not in ("0", "", "false", "False"):
-            features.append(feature_name)
 
     return features
 
@@ -683,7 +673,7 @@ def _save_benchmark_results_json(config: SingleNodeConfig, benchmark_keys: list[
         "model_name": config.model,
         "hardware": _extract_hardware(runner),
         "dtype": _extract_dtype(config),
-        "feature": _extract_features(_primary_server_cmd(config), config.envs),
+        "feature": _extract_features(_primary_server_cmd(config)),
         "vllm_version": vllm.__version__,
         "vllm_ascend_version": os.environ.get("VLLM_ASCEND_VERSION", ""),
         "tasks": tasks,

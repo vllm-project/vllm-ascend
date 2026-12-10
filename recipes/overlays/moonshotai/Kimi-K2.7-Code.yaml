@@ -179,8 +179,6 @@ presets:
         env:
           HCCL_BUFFSIZE: '256'
           VLLM_ASCEND_ENABLE_FLASHCOMM1: '1'
-          VLLM_ASCEND_ENABLE_MLAPO: '1'
-          VLLM_ASCEND_ENABLE_NZ: '1'
           VLLM_USE_V1: '1'
           VLLM_ENGINE_ITER_TIMEOUT: '600'
           HCCL_IF_IP: $PREFILL_NODE_1
@@ -227,8 +225,6 @@ presets:
         env:
           HCCL_BUFFSIZE: '1100'
           VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: '0'
-          VLLM_ASCEND_ENABLE_MLAPO: '1'
-          VLLM_ASCEND_ENABLE_NZ: '1'
           VLLM_USE_V1: '1'
           VLLM_ENGINE_ITER_TIMEOUT: '600'
           HCCL_IF_IP: $DECODE_NODE_1
