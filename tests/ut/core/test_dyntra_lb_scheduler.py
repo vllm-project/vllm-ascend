@@ -256,7 +256,8 @@ def test_dyntra_lb_prepare_moves_prefetched_request_to_kv_holding_waiting():
     assert request in scheduler.kv_holding_waiting
     assert request not in scheduler.waiting
     assert request not in candidates
-    assert request in scheduler._inflight_prefills
+    assert scheduler._parked_reservations[request] == scheduler._request_remaining_blocks(request)
+    assert request not in scheduler._inflight_prefills
 
 
 def test_dyntra_lb_priority_drains_kv_holders_before_waiting():
@@ -1178,17 +1179,17 @@ def test_dyntra_lb_paused_request_keeps_watermark_enabled(monkeypatch):
 
 def test_dyntra_lb_pause_emits_diagnostics(monkeypatch):
     messages = []
-    monkeypatch.setattr(
-        dyntra_lb_scheduler_module.logger,
-        "info",
-        lambda message, *args: messages.append(message % args if args else message),
-    )
     scheduler = _create_scheduler_with_diagnostics(True)
     request = create_request(request_id=1)
     scheduler.add_request(request)
     scheduler.schedule()
     scheduler.running.remove(request)
 
+    monkeypatch.setattr(
+        dyntra_lb_scheduler_module.logger,
+        "info",
+        lambda message, *args: messages.append(message % args if args else message),
+    )
     scheduler._lb_pause_request(request, 0.0)
 
     assert f"DYNTRA_LB_PAUSE request_id={request.request_id}" in messages
@@ -1867,6 +1868,9 @@ def test_dyntra_lb_pause_hides_lb_paused_req_from_connectors(monkeypatch):
             return SimpleNamespace(preempted_req_ids=scheduler_output.preempted_req_ids)
 
         def take_unavailable_requests(self):
+            return ()
+
+        def take_events(self):
             return ()
 
         def update_connector_output(self, connector_output):
