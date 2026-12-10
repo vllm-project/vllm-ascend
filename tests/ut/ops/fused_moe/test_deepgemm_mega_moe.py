@@ -14,6 +14,7 @@ import pytest
 import torch
 from vllm.model_executor.layers.activation import SiluAndMulWithClamp
 
+from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
 
 
@@ -38,10 +39,6 @@ def _quantize_on_cpu(x, *, dst_type):
 def context(backend_module):
     backend = backend_module
     config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(model_type="deepseek_v41", n_routed_experts=384, n_shared_experts=0),
-            multimodal_config=None,
-        ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
         parallel_config=SimpleNamespace(use_ubatching=False),
         lora_config=None,
@@ -129,11 +126,12 @@ def test_selecting_mega_moe_requires_all_runtime_operators(backend_module, missi
         backend_module.load_deepgemm()
 
 
-def layer(experts=384, topk=6, ep_size=8):
+def layer(experts=384, topk=6, ep_size=8, *, shared_experts=0):
     local = experts // ep_size
     result = torch.nn.Module()
     result.moe_config = SimpleNamespace(
         activation="silu",
+        deepgemm_packed_weights=DeepGemmPackedWeights(shared_experts),
         num_experts=experts,
         num_logical_experts=experts,
         num_local_experts=local,
@@ -257,9 +255,8 @@ def test_target_draft_share_one_allocation_and_keep_layouts(context):
 
 @pytest.mark.parametrize("previous_dry_run", [False, True])
 def test_failed_cold_compile_restores_mode_without_publishing_buffer(context, previous_dry_run):
-    backend, config, group, dependency = context
-    config.model_config.hf_text_config.n_shared_experts = 1
-    item, shared = layer(), shared_module()
+    backend, _, group, dependency = context
+    item, shared = layer(shared_experts=1), shared_module()
     item._deepgemm_mega_moe_shared_experts = weakref.ref(shared)
     raw_shared_scale = shared.layer.down_proj.weight_scale.detach()
     raw_routed = item.w13_weight.detach()
@@ -298,14 +295,12 @@ def test_strided_checkpoint_weights_and_scales_pack_identically(context):
         torch.testing.assert_close(pair[1].view(torch.uint8), original[prefix + "_weight_scale"])
 
 
-@pytest.mark.parametrize("mode", ["model", "v4", "tp", "input_weight", "activation", "lora"])
+@pytest.mark.parametrize("mode", ["missing_layout", "tp", "input_weight", "activation", "lora"])
 def test_unsupported_config_fails_before_weight_conversion(context, mode):
     backend, config, group, dependency = context
     item = layer()
-    if mode == "model":
-        config.model_config.hf_text_config.model_type = "other"
-    if mode == "v4":
-        config.model_config.hf_text_config.model_type = "deepseek_v4"
+    if mode == "missing_layout":
+        item.moe_config.deepgemm_packed_weights = None
     if mode == "tp":
         backend.get_tensor_model_parallel_world_size = lambda: 2
     if mode == "input_weight":
@@ -323,12 +318,37 @@ def test_unsupported_config_fails_before_weight_conversion(context, mode):
     dependency.transform_weights_for_mega_moe.assert_not_called()
 
 
-@pytest.mark.parametrize("model_type", ["deepseek_v41", "deepseek_v41_text"])
-def test_v41_variants_use_same_kernel(context, model_type):
-    backend, config, _, dependency = context
-    config.model_config.hf_text_config.model_type = model_type
-    backend.DeepGemmExperts(layer())
-    dependency.fp8_fp4_mega_moe.assert_called_once()
+@pytest.mark.parametrize(
+    "model_type,group_size,declares_layout",
+    [
+        ("deepseek_v41", 32, True),
+        ("deepseek_v41_text", 32, True),
+        ("dspark", 32, True),
+        ("deepseek_v4", 32, False),
+        ("deepseek_v41", 64, False),
+    ],
+)
+def test_v41_quantization_declares_packed_weights(monkeypatch, model_type, group_size, declares_layout):
+    from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4 as quantization
+
+    text = SimpleNamespace(model_type=model_type, n_shared_experts=1)
+    if model_type == "dspark":
+
+        class DraftTextConfig:
+            model_type = "deepseek_v41_text"
+
+        text = DraftTextConfig()
+        text.model_type = model_type
+        text.n_shared_experts = 1
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=text),
+        quant_config=SimpleNamespace(quant_description={"group_size": group_size}),
+        parallel_config=SimpleNamespace(enable_eplb=False),
+    )
+    monkeypatch.setattr(quantization, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(quantization, "require_mx_weight_format", lambda _: None)
+    scheme = quantization.AscendW4A8MXFPDynamicFusedMoEMethod()
+    assert scheme.deepgemm_packed_weights == (DeepGemmPackedWeights(1) if declares_layout else None)
 
 
 @pytest.mark.parametrize(
@@ -381,9 +401,8 @@ def test_backend_uses_ep_group_size(context, ep_size):
 
 @pytest.mark.parametrize("block,fp32_scale", [(0, False), (32, False), (32, True), (128, True)])
 def test_shared_checkpoint_scales_and_kernel_weight_ownership(context, block, fp32_scale):
-    backend, config, _, dependency = context
-    config.model_config.hf_text_config.n_shared_experts = 1
-    item, shared = layer(), shared_module(block=block, fp32_scale=fp32_scale)
+    backend, _, _, dependency = context
+    item, shared = layer(shared_experts=1), shared_module(block=block, fp32_scale=fp32_scale)
     shared.moe_config = item.moe_config
     shared.moe_config.deepgemm_mega_moe = True
     shared._setup_megamoe_shared_fusion()
@@ -409,17 +428,15 @@ def test_shared_checkpoint_scales_and_kernel_weight_ownership(context, block, fp
 
 
 def test_main_draft_shared_experts_reuse_base_but_keep_different_shared_layouts(context):
-    backend, config, _, dependency = context
-    config.model_config.hf_text_config.n_shared_experts = 1
-    main_layer, main_shared = layer(), shared_module()
+    backend, _, _, dependency = context
+    main_layer, main_shared = layer(shared_experts=1), shared_module()
     main_layer._deepgemm_mega_moe_shared_experts = weakref.ref(main_shared)
     main = backend.DeepGemmExperts(main_layer)
-    draft_layer, draft_shared = layer(128, 3), shared_module()
+    draft_layer, draft_shared = layer(128, 3, shared_experts=1), shared_module()
     draft_layer._deepgemm_mega_moe_shared_experts = weakref.ref(draft_shared)
     draft = backend.DeepGemmExperts(draft_layer)
     assert draft.buffer.base is main.buffer
     assert draft.shared_l1_weights[0] is not main.shared_l1_weights[0]
-    config.model_config.hf_text_config.n_shared_experts = 0
     routed_only = backend.DeepGemmExperts(layer())
     assert routed_only.buffer is not main.buffer
     assert routed_only.buffer.base is main.buffer
@@ -427,9 +444,8 @@ def test_main_draft_shared_experts_reuse_base_but_keep_different_shared_layouts(
 
 
 def test_two_shared_experts_keep_routed_expert_count_and_topk(context):
-    backend, config, _, dependency = context
-    config.model_config.hf_text_config.n_shared_experts = 2
-    item, shared = layer(), shared_module(count=2)
+    backend, _, _, dependency = context
+    item, shared = layer(shared_experts=2), shared_module(count=2)
     item._deepgemm_mega_moe_shared_experts = weakref.ref(shared)
     adapter = backend.DeepGemmExperts(item)
     assert adapter.num_shared_experts == adapter.buffer.num_shared_experts == 2
@@ -439,10 +455,9 @@ def test_two_shared_experts_keep_routed_expert_count_and_topk(context):
 
 
 def test_configured_shared_expert_cannot_be_silently_skipped(context):
-    backend, config, _, _ = context
-    config.model_config.hf_text_config.n_shared_experts = 1
+    backend, _, _, _ = context
     with pytest.raises(RuntimeError, match="module reference"):
-        backend.DeepGemmExperts(layer())
+        backend.DeepGemmExperts(layer(shared_experts=1))
 
 
 @pytest.mark.parametrize("mode", ["activation", "bias", "gate"])
@@ -464,9 +479,8 @@ def test_incompatible_shared_experts_fail_before_installing_hooks(mode):
 
 @pytest.mark.parametrize(("scaling_factor", "limit"), [(1.0, None), (1.5, 10.0)])
 def test_apply_fuses_shared_once_and_scales_only_routed_weights(context, scaling_factor, limit):
-    backend, config, _, dependency = context
-    config.model_config.hf_text_config.n_shared_experts = 1
-    item, shared = layer(), shared_module()
+    backend, _, _, dependency = context
+    item, shared = layer(shared_experts=1), shared_module()
     item._deepgemm_mega_moe_shared_experts = weakref.ref(shared)
     item.moe_config.swiglu_limit = limit
     item.ascend_megamoe_fold_scale = scaling_factor

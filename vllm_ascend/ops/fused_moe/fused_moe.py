@@ -195,7 +195,10 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             self.moe_config.ep_group = get_ep_group()
             self.moe_config.mc2_group = get_mc2_group()
 
-        setup_moe_comm_method(self.moe_config, self.quant_type)
+        scheme = getattr(getattr(routed_experts, "quant_method", None), "quant_method", None)
+        setup_moe_comm_method(
+            self.moe_config, self.quant_type, packed_weights=getattr(scheme, "deepgemm_packed_weights", None)
+        )
         if self.moe_config.deepgemm_mega_moe and (
             shared_expert_gate is not None or routed_input_transform is not None or routed_output_transform is not None
         ):

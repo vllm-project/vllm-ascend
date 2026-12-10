@@ -67,7 +67,7 @@ def capture_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(prepare_finalize, "get_tensor_model_parallel_rank", lambda: tp_group.rank_in_group)
 
     # No expert kernels or NPU communication objects are needed for capture.
-    def setup_moe_comm_method_for_capture(config, _quant_type):
+    def setup_moe_comm_method_for_capture(config, _quant_type, *, packed_weights):
         config.deepgemm_mega_moe = False
 
     monkeypatch.setattr(fused_moe, "setup_moe_comm_method", setup_moe_comm_method_for_capture)

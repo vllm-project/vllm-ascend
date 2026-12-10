@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""DeepSeek V4.1 FP8 x FP4 MegaMoE on Ascend 950.
+"""FP8 x FP4 MegaMoE on Ascend 950.
 
 Like the CUDA adapter, load checkpoint weights once into the kernel layout,
 stage local tokens and global expert IDs into symmetric memory, then run the
 fused dispatch/GEMM/SwiGLU/combine operation, including the shared FP8 experts.
 Each EP rank owns a contiguous range of physical expert slots.
 """
+
+from typing import NamedTuple
 
 import torch
 import torch_npu
@@ -17,7 +19,6 @@ from vllm.logger import logger
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
-from vllm_ascend.utils import is_deepseek_v41
 
 # The pinned kernel keeps its 32-block launch grid on both device variants.
 _SUPPORTED_DEEPGEMM_CUBE_COUNTS = (32, 36)
@@ -81,14 +82,21 @@ def deepgemm_device_supported(group):
     return supported
 
 
+class DeepGemmPackedWeights(NamedTuple):
+    """Checkpoint MXFP4 bytes and UE8M0 scales grouped by 32 along K, before NZ packing."""
+
+    num_shared_experts: int
+
+
 class DeepGemmExperts:
     """One layer's weights over process-group-owned symmetric scratch."""
 
     def __init__(self, layer):
         config = get_current_vllm_config()
-        text = config.model_config.hf_text_config
-        if not is_deepseek_v41(text):
-            raise ValueError("DeepGEMM MegaMoE requires a DeepSeek V4.1 model")
+        moe = layer.moe_config
+        packed_weights = getattr(moe, "deepgemm_packed_weights", None)
+        if packed_weights is None:
+            raise ValueError("DeepGEMM MegaMoE requires a packed-weight declaration")
         if get_tensor_model_parallel_world_size() != 1:
             raise ValueError("DeepGEMM MegaMoE requires TP1")
         group = get_ep_group()
@@ -104,7 +112,6 @@ class DeepGemmExperts:
             raise ValueError("DeepGEMM MegaMoE does not support RL sleep_mode_extra_cleanup. Disable extra cleanup.")
         if layer.apply_router_weight_on_input:
             raise ValueError("MegaMoE expects output routing weights")
-        moe = layer.moe_config
         if getattr(moe.activation, "value", moe.activation) != "silu":
             raise ValueError("MegaMoE requires SwiGLU")
 
@@ -132,7 +139,7 @@ class DeepGemmExperts:
         deep_gemm = load_deepgemm()
         self.kernel = deep_gemm.fp8_fp4_mega_moe
         self.mega_gate = deep_gemm.bf16_mega_gate
-        self.num_shared_experts = text.n_shared_experts or 0
+        self.num_shared_experts = packed_weights.num_shared_experts
         shared, shared_l1, shared_l2 = self._prepare_shared_weights(layer, deep_gemm.transform_weights_for_mega_moe)
         # Byte-paired UE8M0 is packed along K, not the NZ-transposed layout
         # used by the existing CANN grouped matmul backend.

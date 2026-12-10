@@ -28,13 +28,14 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import (
     AscendRoutedExperts,  # noqa: F401
     EplbExpertTensorList,
 )
 from vllm_ascend.quantization.nz import NzCastSpec, fp4_packed_nz, fp4_semantic_nz
-from vllm_ascend.utils import FP8_METHOD, dispose_tensor
+from vllm_ascend.utils import FP8_METHOD, dispose_tensor, is_deepseek_v41
 
 from ..base import (
     AscendLinearScheme,
@@ -178,6 +179,13 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
+        text = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+        # This adapter owns the checkpoint layout used by V4.1 target and DSpark.
+        self.deepgemm_packed_weights = (
+            DeepGemmPackedWeights(num_shared_experts=getattr(text, "n_shared_experts", None) or 0)
+            if self.group_size == 32 and is_deepseek_v41(text)
+            else None
+        )
 
     def validate_weight_shapes(self, layer: torch.nn.Module, intermediate_size_per_partition: int) -> None:
         # With 32-channel MXFP groups, routed GMM2 requires a reduction width

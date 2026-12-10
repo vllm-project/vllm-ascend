@@ -35,7 +35,7 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInp
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput, build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dispatch_input
-from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import deepgemm_device_supported
+from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights, deepgemm_device_supported
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp, maybe_record_event
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalize,
@@ -69,11 +69,15 @@ def get_moe_comm_method(
     return _MoECommMethods.get(_moe_config_key(moe_comm_type, moe_config))
 
 
-def setup_moe_comm_method(moe_config, quant_type=QuantType.NONE):
+def setup_moe_comm_method(
+    moe_config, quant_type=QuantType.NONE, *, packed_weights: DeepGemmPackedWeights | None = None
+):
+    moe_config.deepgemm_packed_weights = packed_weights
     # The weight loader and the model's communication snapshot must agree per layer.
     moe_config.deepgemm_mega_moe = (
         moe_config.ep_size > 1
         and quant_type == QuantType.W4A8MXFP
+        and packed_weights is not None
         and is_deepgemm_mega_moe_requested()
         and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
         and deepgemm_device_supported(moe_config.ep_group)
