@@ -76,12 +76,16 @@ def install(ops_module: Any = None) -> bool:
     target = vllm_custom_ops if ops_module is None else ops_module
 
     current_prefill = getattr(target, PREFILL_ENTRY, None)
-    if getattr(current_prefill, "_ascend_dispatch", False):
+    current_decode = getattr(target, DECODE_ENTRY, None)
+    if getattr(current_prefill, "_ascend_dispatch", False) or getattr(current_decode, "_ascend_dispatch", False):
         return False
     # Keep whatever vLLM installed, so the wrappers can fall back to it while the
     # Ascend operator is not registered (or not built at all, e.g. on CPU).
+    # Both entries are plain module-level defs in vllm._custom_ops, present at
+    # import time (the torch.ops lookup happens per call inside them), so the
+    # captured fallbacks cannot go stale.
     fallback_prefill = current_prefill
-    fallback_decode = getattr(target, DECODE_ENTRY, None)
+    fallback_decode = current_decode
 
     # Same positional signatures as vllm._custom_ops.top_k_per_row_{prefill,decode}.
     # The CUDA kernels take stride0/stride1; the Ascend operator derives the row

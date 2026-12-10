@@ -82,6 +82,19 @@ def test_install_is_idempotent(monkeypatch):
     assert target.top_k_per_row_prefill is rebound
 
 
+def test_install_does_not_rewrap_decode_when_prefill_was_replaced(monkeypatch):
+    """A replaced prefill entry must not make a second install stack wrappers."""
+    monkeypatch.setattr(patch_indexer_topk, "_LOOKUP", lambda name: None)
+
+    target = types.SimpleNamespace(**_fake_ops([], "vllm"))
+    assert patch_indexer_topk.install(ops_module=target) is True
+    rebound_decode = target.top_k_per_row_decode
+    # Simulate the prefill entry being replaced after the first install.
+    target.top_k_per_row_prefill = _recording_op("vllm-prefill-replaced", [])
+    assert patch_indexer_topk.install(ops_module=target) is False
+    assert target.top_k_per_row_decode is rebound_decode
+
+
 def test_auto_backend_resolves_to_per_row_without_cuda():
     """The chain the NPU takes: cooperative and persistent both need CUDA."""
     selector = SparseIndexerTopk(backend="auto")
