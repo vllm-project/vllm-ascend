@@ -29,13 +29,11 @@ class QSAUnionBatch:
 class QSAUnionPreparedBatch:
     """Device metadata prepared once and shared by every QSA layer."""
 
-    visible_lengths: torch.Tensor
     cu_q: torch.Tensor
     seq_lens: torch.Tensor
     block_table: torch.Tensor
     cu_q_cpu: torch.Tensor
     seq_lens_cpu: torch.Tensor
-    group_row_map: torch.Tensor | None
     max_query_length: int
     fixed_q_length: int | None
     fixed_kv_length: int | None
@@ -105,19 +103,6 @@ def build_qsa_request_plan(
     return QSARequestPlan(requests_tuple, union_batches, tuple(decode_spans))
 
 
-def build_qsa_union_group_row_map(query_starts: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
-    """Map padded Union lanes to batch-local rows without crossing requests."""
-    if len(query_starts) < 2 or query_starts[0] != 0:
-        raise ValueError("Packed query starts must begin at zero")
-    groups: list[tuple[int, ...]] = []
-    for start, end in zip(query_starts, query_starts[1:]):
-        if end <= start:
-            raise ValueError("Packed query starts must describe nonempty requests")
-        for group_start in range(start, end, 8):
-            groups.append(tuple(row if row < end else -1 for row in range(group_start, group_start + 8)))
-    return tuple(groups)
-
-
 def _union_metadata_tensor(
     values: tuple[int, ...] | tuple[tuple[int, ...], ...], *, dtype: torch.dtype, device: torch.device
 ) -> torch.Tensor:
@@ -129,7 +114,6 @@ def _union_metadata_tensor(
 
 def prepare_qsa_union_batches(
     request_plan: QSARequestPlan,
-    visible_lengths: torch.Tensor,
     seq_lens: torch.Tensor,
     block_table: torch.Tensor,
     *,
@@ -148,18 +132,8 @@ def prepare_qsa_union_batches(
             selected = _union_metadata_tensor(request_indices, dtype=torch.int64, device=seq_lens.device)
             selected_lengths = seq_lens.index_select(0, selected)
             selected_table = block_table.index_select(0, selected)
-        # The public CANN API takes CPU lengths and infers bottom-right causal
-        # positions. Check its inferred boundary once per batch, across all layers.
         seq_lens_cpu = selected_lengths.to(device="cpu", dtype=torch.int32)
-        visible = visible_lengths[batch.query_start : batch.query_end]
         widths = cu_q_cpu.diff()
-        initial = seq_lens_cpu - widths - cu_q_cpu[:-1] + 1
-        inferred = (initial.repeat_interleave(widths) + torch.arange(visible.numel(), device="cpu")).clamp_min(0)
-        group_row_map = None
-        if not torch.equal(visible.cpu(), inferred):
-            group_row_map = _union_metadata_tensor(
-                build_qsa_union_group_row_map(batch.query_starts), dtype=torch.int32, device=visible.device
-            )
         if len(request_indices) == 1:
             max_query_length = batch.query_end - batch.query_start
             fixed_q_length = max_query_length
@@ -171,19 +145,18 @@ def prepare_qsa_union_batches(
             fixed_q_length = q_lengths[0] if len(set(q_lengths)) == 1 else None
             fixed_kv_length = kv_lengths[0] if len(set(kv_lengths)) == 1 else None
         # Share the existing boundaries transfer. Keep both NPU views aligned.
-        scan_width = candidate_slots + int(group_row_map is not None)
+        num_rows = batch.query_end - batch.query_start
         boundary_words = cu_q_cpu.numel() * 2
         count_offset = ((boundary_words + 127) // 128) * 128
-        staging = torch.empty(count_offset + visible.numel(), dtype=torch.int32, device="cpu")
+        staging = torch.empty(count_offset + num_rows, dtype=torch.int32, device="cpu")
         staging[:boundary_words].view(torch.int64).copy_(cu_q_cpu)
         staging[boundary_words:count_offset].zero_()
-        staging[count_offset:].fill_(scan_width)
-        packed = staging.to(device=visible.device)
+        staging[count_offset:].fill_(candidate_slots)
+        packed = staging.to(device=seq_lens.device)
         cu_q = packed[:boundary_words].view(torch.int64)
-        sparse_counts = packed[count_offset:].view(1, visible.numel())
+        sparse_counts = packed[count_offset:].view(1, num_rows)
         prepared.append(
             QSAUnionPreparedBatch(
-                visible_lengths=visible,
                 sparse_counts=sparse_counts,
                 fixed_q_length=fixed_q_length,
                 fixed_kv_length=fixed_kv_length,
@@ -192,7 +165,6 @@ def prepare_qsa_union_batches(
                 cu_q=cu_q,
                 seq_lens=selected_lengths,
                 block_table=selected_table,
-                group_row_map=group_row_map,
                 max_query_length=max_query_length,
             )
         )

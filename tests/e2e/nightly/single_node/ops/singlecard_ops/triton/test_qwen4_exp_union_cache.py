@@ -108,7 +108,7 @@ def test_shared_prefix_union_matches_distinct_page_reference():
     indices[:, :511] = torch.arange(511, dtype=torch.int32).npu()
     indices[:, 511] = (positions + 1) // 4 - 1
     candidate_slots = indices.shape[1] - 3
-    prepared = prepare_qsa_union_batches(plan, positions + 1, lengths, table, candidate_slots=candidate_slots)
+    prepared = prepare_qsa_union_batches(plan, lengths, table, candidate_slots=candidate_slots)
     layout = prepare_union_layout(
         pool,
         slots,
@@ -146,7 +146,7 @@ def test_shared_prefix_union_matches_distinct_page_reference():
 
     query = torch.randn(rows, 12, dim, dtype=torch.bfloat16).npu()
     reference_plan = prepare_qsa_union_batches(
-        plan, positions + 1, lengths, reference_table, candidate_slots=candidate_slots
+        plan, lengths, reference_table, candidate_slots=candidate_slots
     )
     expected_output = dispatch_qsa_attention(
         query,

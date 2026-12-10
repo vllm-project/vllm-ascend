@@ -795,7 +795,6 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     ) -> None:
         """Prepare shared QSA inputs after all cache metadata has been built."""
         from vllm_ascend.models.qwen4_exp.attention_dispatch import prepare_qsa_union_batches
-        from vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton import prepare_qsa_visible_lengths
 
         if not layer_names:
             return
@@ -813,28 +812,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             return
         if id(main_metadata) in prepared_metadata_ids:
             return
-        device = compressed_metadata.seq_lens.device
-        max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
-        signature = (device, max_tokens)
-        buffer_cache = getattr(self, "_qsa_visible_length_buffers", None)
-        if buffer_cache is None:
-            buffer_cache = {}
-            self._qsa_visible_length_buffers = buffer_cache
-        visible_lengths = buffer_cache.get(signature)
-        if visible_lengths is None:
-            visible_lengths = torch.empty(max_tokens, dtype=torch.int32, device=device)
-            buffer_cache[signature] = visible_lengths
-
-        prepare_qsa_visible_lengths(
-            compressed_metadata.logical_positions,
-            compressed_metadata.seq_lens,
-            compressed_metadata.token_to_req,
-            visible_lengths,
-            rows,
-        )
         main_metadata.qsa_request_plan = prepare_qsa_union_batches(
             request_plan,
-            visible_lengths,
             compressed_metadata.seq_lens,
             main_metadata.block_table,
             candidate_slots=_compact_qsa_width(layer) - 3,
