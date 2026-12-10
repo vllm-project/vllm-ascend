@@ -997,11 +997,15 @@ def test_finegrained_tp_enable_requires_weight_sharding(knob, enable_fn, size, e
 
 @pytest.mark.parametrize("qkv_size,shared_size", [(1, 1), (2, 1), (4, 1), (1, 8)])
 @pytest.mark.parametrize("is_draft", [False, True])
+@pytest.mark.parametrize(
+    "comm_alg, comm_type",
+    [("fullmesh", MoECommType.MC2), ("fullmesh", MoECommType.FUSED_MC2), ("hierarchy", MoECommType.FUSED_MC2)],
+)
 @pytest.mark.parametrize("ft_enabled", [False, True])
 @pytest.mark.parametrize("failure_policy", ["abort", "recompute"])
 @pytest.mark.parametrize("is_moe", [False, True])
 def test_projection_tp_dp_coordination_for_moe_target_and_draft(
-    monkeypatch, qkv_size, shared_size, is_draft, ft_enabled, failure_policy, is_moe
+    monkeypatch, qkv_size, shared_size, is_draft, comm_alg, comm_type, ft_enabled, failure_policy, is_moe
 ):
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
@@ -1013,21 +1017,75 @@ def test_projection_tp_dp_coordination_for_moe_target_and_draft(
         compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(separate_routine=lambda: False)),
     )
     ascend = SimpleNamespace(
-        get_mc2_comm_alg=lambda: "fullmesh",
+        get_mc2_comm_alg=lambda: comm_alg,
         scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
         finegrained_tp_config=FinegrainedTPConfig(
             qkv_iproj_tensor_parallel_size=qkv_size, shared_expert_tensor_parallel_size=shared_size
         ),
     )
     monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
-    monkeypatch.setattr(utils, "is_mega_moe_supported", lambda: False)
     monkeypatch.setattr(utils, "is_moe_model", lambda _: is_moe)
     monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: is_moe)
     monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
-    monkeypatch.setattr(ascend_forward_context, "use_cann_megamoe", lambda _: False)
-    monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.MC2)
-    expect_skip = not is_moe or (not ft_enabled and qkv_size == 1 and (is_draft or shared_size == 1))
+    monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: comm_type)
+    monkeypatch.setattr(ascend_forward_context, "select_draft_moe_comm_routes", lambda *_: (comm_type, {}))
+    expect_skip = comm_alg != "hierarchy" and (
+        not is_moe or (not ft_enabled and qkv_size == 1 and (is_draft or shared_size == 1))
+    )
     assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=is_draft) is expect_skip
+
+
+@pytest.mark.parametrize("layer_routes", [{}, {"fused": MoECommType.FUSED_MC2, "fallback": MoECommType.ALLTOALL}])
+def test_moe_draft_keeps_dp_sync_for_non_mc2_route(monkeypatch, layer_routes):
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=True),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
+        compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(separate_routine=lambda: False)),
+    )
+    ascend = SimpleNamespace(
+        get_mc2_comm_alg=lambda: "fullmesh",
+        scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
+        finegrained_tp_config=FinegrainedTPConfig(),
+    )
+    monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
+    monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
+    monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.FUSED_MC2)
+    monkeypatch.setattr(
+        ascend_forward_context, "select_draft_moe_comm_routes", lambda *_: (MoECommType.ALLTOALL, layer_routes)
+    )
+    assert not utils.should_skip_allreduce_across_dp_group(config, is_draft_model=True)
+
+
+@pytest.mark.parametrize(
+    "recompute, producer, decode_route, expected",
+    [
+        (False, False, MoECommType.FUSED_MC2, False),
+        (True, False, MoECommType.FUSED_MC2, True),
+        (True, True, MoECommType.FUSED_MC2, False),
+        (True, False, MoECommType.ALLTOALL, False),
+    ],
+)
+def test_recompute_skips_dp_sync_on_decode_mc2_only(monkeypatch, recompute, producer, decode_route, expected):
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=not producer),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=1024),
+        compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(separate_routine=lambda: True)),
+    )
+    ascend = SimpleNamespace(
+        get_mc2_comm_alg=lambda: "fullmesh",
+        scheduler_config=SimpleNamespace(recompute_scheduler_enable=recompute),
+        finegrained_tp_config=FinegrainedTPConfig(),
+    )
+    monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
+    monkeypatch.setattr(
+        ascend_forward_context,
+        "select_moe_comm_method",
+        lambda n, _: decode_route if n == 128 else MoECommType.ALLTOALL,
+    )
+    assert utils.should_skip_allreduce_across_dp_group(config) is expected
 
 
 @pytest.mark.parametrize("lmhead", [False, True])
@@ -1065,7 +1123,6 @@ def test_projection_dp_sync_does_not_change_dense_drafter(monkeypatch, knob, dra
     config = SimpleNamespace(finegrained_tp_config=FinegrainedTPConfig(**{f"{knob}_tensor_parallel_size": 8}))
     config.get_mc2_comm_alg = lambda: "fullmesh"
     monkeypatch.setattr(utils, "get_ascend_config", lambda: config)
-    monkeypatch.setattr(utils, "is_mega_moe_supported", lambda: False)
     monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
     monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: False)
     assert utils.should_skip_allreduce_across_dp_group(SimpleNamespace(), is_draft_model=draft) is draft
