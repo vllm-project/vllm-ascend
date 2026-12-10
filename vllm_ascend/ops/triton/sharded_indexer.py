@@ -264,7 +264,8 @@ def _merge_owner_prefix(
         peer_valid = (peer_id >= 0) & (tl.abs(peer_score) < float("inf"))
         if WORLD <= 24:
             # A sorted peer with an invalid head has no valid candidates.
-            # Pack the active peers once per row, with an exact FP32 sum.
+            # Bits 0 through 23 sum to at most 2**24 - 1, so FP32 is exact.
+            # Bit 24 plus bit 0 would round, so larger groups scan all peers.
             peer_bits = tl.where(peer_valid, 1 << ranks, 0)
             active_peers = tl.sum(peer_bits.to(tl.float32), 0).to(tl.int32)
         before_tail = peer_valid & ((peer_score > tail_score) | ((peer_score == tail_score) & (peer_id < tail_id)))

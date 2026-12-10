@@ -195,10 +195,19 @@ def test_bf16_candidates_pack_and_global_topk_match_reference():
     torch.testing.assert_close(result.cpu(), expected)
 
 
-@pytest.mark.parametrize("world", [8, 16])
-def test_owner_prefix_replay_uses_peer_activated_after_capture(world):
+@pytest.mark.parametrize(
+    "world,owner,peers",
+    [
+        (8, 7, (1,)),
+        (16, 15, (1,)),
+        (24, 1, (0, 23)),  # Both ends of the 24-bit mask.
+        (25, 1, (0, 24)),  # Extending the FP32 mask would lose bit 0.
+    ],
+)
+def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, peers):
     torch.npu.set_device(0)
-    topk, interleave, owner, peer = 2048, 768, world - 1, 1
+    topk, interleave = 2048, 768
+    candidates_per_peer = topk // len(peers)
     shape = (world, 1, 1, topk)
     ids = torch.full(shape, -1, dtype=torch.int32)
     scores = torch.full(shape, -torch.inf, dtype=torch.float32)
@@ -259,15 +268,18 @@ def test_owner_prefix_replay_uses_peer_activated_after_capture(world):
         with torch.npu.graph(graph):
             run()
 
-        ids[peer, 0, 0].copy_(candidate_ids)
-        scores[peer].fill_(2.0)
+        # Every activated peer is needed to displace all owner candidates.
+        for peer in peers:
+            ids[peer, 0, 0, :candidates_per_peer].copy_(candidate_ids[:candidates_per_peer])
+            scores[peer, 0, 0, :candidates_per_peer] = 2.0
         device_ids.copy_(ids)
         device_scores.copy_(scores)
         graph.replay()
         check(0)
 
-        ids[peer].fill_(-1)
-        scores[peer].fill_(-torch.inf)
+        for peer in peers:
+            ids[peer].fill_(-1)
+            scores[peer].fill_(-torch.inf)
         device_ids.copy_(ids)
         device_scores.copy_(scores)
         graph.replay()
