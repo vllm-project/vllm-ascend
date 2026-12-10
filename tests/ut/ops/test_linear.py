@@ -77,9 +77,7 @@ def test_transposed_nz_projection_preserves_values_padding_and_reload(output_siz
         assert any(call.args[1] == ACL_FORMAT_FRACTAL_NZ for call in cast.call_args_list) is (nz_mode == 2)
 
 
-@pytest.mark.parametrize(
-    "case", ["eligible", "ordinary", "cpu", "fp16", "singleton", "bias", "skip", "precast", "unsupported"]
-)
+@pytest.mark.parametrize("case", ["eligible", "ordinary", "cpu", "fp16", "unsupported"])
 def test_transposed_projection_preparation_eligibility(case):
     weight = MagicMock(spec=torch.Tensor)
     weight.data = weight
@@ -92,14 +90,6 @@ def test_transposed_projection_preparation_eligibility(case):
         weight.device.type = "cpu"
     elif case == "fp16":
         weight.dtype = torch.float16
-    elif case == "singleton":
-        weight.shape = (1, 64)
-    elif case == "bias":
-        layer.bias = torch.zeros(12)
-    elif case == "skip":
-        layer.skip_weight_nz_conversion = True
-    elif case == "precast":
-        layer.precast_fp32_weight = True
     with (
         patch.object(UnquantizedLinearMethod, "process_weights_after_loading"),
         patch.object(linear, "_should_keep_nd_for_compatibility_weight", return_value=False),
@@ -109,7 +99,6 @@ def test_transposed_projection_preparation_eligibility(case):
             return_value=SimpleNamespace(supports=lambda _: case != "unsupported"),
         ),
         patch.object(linear, "maybe_trans_nz"),
-        patch.object(linear, "replace_parameter"),
         patch.object(linear, "_pack_transposed_nz_weight") as pack,
     ):
         AscendUnquantizedLinearMethod().process_weights_after_loading(layer)

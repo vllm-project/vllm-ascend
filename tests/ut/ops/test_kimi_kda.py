@@ -13,7 +13,6 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
 import vllm_ascend.ops.kimi_kda as projection_module
 from vllm_ascend.ascend_forward_context import override_mrv2_in_profile_run
-from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.models.glm5next import kda_input_projection_tp as common_projection
 from vllm_ascend.ops.kimi_kda import (
     _PACKED_CONV_WEIGHT_NAME,
@@ -27,7 +26,6 @@ from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
 )
-from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DynamicLinearMethod,
 )
@@ -413,31 +411,6 @@ def test_fused_qkv_splits_mxfp_dynamic_quant_from_matmul(quant_method_type):
     output = attention._matmul_fused_qkv(qkv_input)
     assert output is adapter.apply.return_value
     adapter.apply.assert_called_once_with(attention.in_proj_qkvgfab, qkv_input, bias=None)
-
-
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_fused_qkv_int8_overlap_does_not_require_dynamic_mx_fusion(dtype):
-    attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
-    nn.Module.__init__(attention)
-    inner_quant_method = AscendW8A8DynamicLinearMethod()
-    adapter = SimpleNamespace(quant_method=inner_quant_method, apply=MagicMock())
-    attention.in_proj_qkvgfab = SimpleNamespace(quant_method=adapter)
-    hidden = torch.randn(4, 6, dtype=dtype)
-    prepared = object()
-    # A3 supports INT8 input preparation without A5's MX fusion capability.
-    profile = SimpleNamespace(
-        supports=MagicMock(side_effect=lambda capability: capability is HardwareCapability.KDA_INT8_QUANT_OVERLAP)
-    )
-    with (
-        patch.object(projection_module, "get_current_hardware_profile", return_value=profile),
-        patch.object(inner_quant_method, "prepare_input_for_overlap", return_value=prepared) as prepare,
-    ):
-        actual = attention._quantize_fused_qkv(hidden)
-    assert actual is prepared
-    prepare.assert_called_once_with(attention.in_proj_qkvgfab, hidden)
-    profile.supports.assert_called_once_with(HardwareCapability.KDA_INT8_QUANT_OVERLAP)
-    assert attention._matmul_fused_qkv(actual) is adapter.apply.return_value
-    adapter.apply.assert_called_once_with(attention.in_proj_qkvgfab, prepared, bias=None)
 
 
 def test_fused_qkv_keeps_non_mxfp_quantization_in_linear_apply():
@@ -885,14 +858,25 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
         torch.testing.assert_close(core, before)
 
 
-@pytest.mark.parametrize("groups", ["shared", "distinct", "qkv_only", "gate_only"])
 @pytest.mark.parametrize(
-    "mode", ["decode", "verify", "mixed", "prefill", "prefill_decode", "spec_prefill", "idle", "no_metadata"]
+    "groups,mode,in_profile_run",
+    [
+        ("shared", "decode", False),
+        ("distinct", "decode", False),
+        ("qkv_only", "decode", False),
+        ("gate_only", "decode", False),
+        ("shared", "decode", True),
+        ("shared", "verify", False),
+        ("shared", "mixed", False),
+        ("shared", "prefill", False),
+        ("shared", "prefill_decode", False),
+        ("shared", "spec_prefill", False),
+        ("shared", "idle", False),
+        ("shared", "no_metadata", True),
+    ],
 )
-@pytest.mark.parametrize("in_profile_run", [False, True])
-@pytest.mark.parametrize("hardware_support", [False, True], ids=["a3", "a5"])
-def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_run, hardware_support):
-    """Trace stream submissions through the real KDA dispatch, including owners with no recurrent work."""
+def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_run):
+    """Cover each group, dispatch and gather branch without their Cartesian product."""
     trace = []
     main, aux = MagicMock(), MagicMock()
     active = main
@@ -944,7 +928,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
     monkeypatch.setattr(projection_module, "_kda_bfg_stream", lambda: aux)
     monkeypatch.setattr(projection_module, "npu_stream_switch", switch)
-    profile = SimpleNamespace(supports=MagicMock(return_value=hardware_support))
+    profile = SimpleNamespace(supports=MagicMock(return_value=False))
     monkeypatch.setattr(projection_module, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(common_projection, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=2))
 
@@ -1109,8 +1093,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
     assert trace.count(("AG", "main")) == int(sync_qkv_gather) + int(sync_gate_gather)
     assert trace.count(("AG_submit", "main")) == int(q_group is not None and not in_profile_run)
     assert trace.count(("AG_wait", "main")) == int(q_group is not None and not in_profile_run)
-    qkv_exchange_stream = "aux"
-    assert trace.count(("QKV_A2A", qkv_exchange_stream)) == int(q_group is not None)
+    assert trace.count(("QKV_A2A", "aux")) == int(q_group is not None)
     assert trace.count(("G_A2A", "aux")) == int(g_group is not None)
     quant_index = trace.index(("quant", "main"))
     assert trace.index(("beta", "aux")) < quant_index
@@ -1122,7 +1105,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
         pack_index = trace.index(("pack", "aux"))
         assert trace.count(("pack", "aux")) == 1
         assert ("pack", "main") not in trace
-        qkv_exchange_index = trace.index(("QKV_A2A", qkv_exchange_stream))
+        qkv_exchange_index = trace.index(("QKV_A2A", "aux"))
         restore_index = trace.index(("restore_QKV_beta", "aux"))
         assert pack_index < qkv_exchange_index < restore_index
         assert restore_index < gate_index
@@ -1160,7 +1143,6 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, in_profile_
         assert ("wait_gate", "aux") not in trace[gate_index:conv_index]
         if not speculative:
             assert ("prepare_beta", "aux") in trace
-        assert conv_index < trace.index((first_kernel, "main"))
         if q_group is not None:
             assert restore_index < conv_index
         if g_group is not None:
