@@ -5,6 +5,7 @@
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import replace
+from functools import partial
 from typing import Any, cast
 
 import numpy as np
@@ -64,12 +65,14 @@ def detect_draft_attn_architecture(
     return None, False, False
 
 
-def install_ascend_dflash_input_preparation() -> None:
+def install_ascend_dflash_input_preparation(*, circular_buffer: bool = False) -> None:
     # DFlash and DSpark share the input-preparation symbol in the upstream module.
     if vllm_version_is("0.34.0"):
         dflash_speculator.prepare_dflash_inputs = prepare_dflash_inputs_triton
     else:
         dflash_speculator.prepare_dflash_inputs = _prepare_dflash_inputs_with_block_stride
+    if circular_buffer:
+        dflash_speculator.prepare_dflash_inputs = partial(dflash_speculator.prepare_dflash_inputs, circular_buffer=True)
 
 
 def _prepare_dflash_inputs_with_block_stride(

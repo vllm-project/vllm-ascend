@@ -625,6 +625,46 @@ def test_prepare_dflash_inputs_partition_boundaries(num_reqs, context_len):
     _run_case(case)
 
 
+@pytest.mark.parametrize("context_len,rejected", [(9, 4), (8192, 0), (8192, 5)])
+def test_prepare_draft_ring_writes_have_no_collisions(context_len, rejected):
+    capacity, queries = 2304, 6
+    case = {
+        "req_lens": [context_len, 9],
+        "position_starts": [131072, 2300],
+        "idx_mapping": [0, 1],
+        "num_rejected": [rejected, 0],
+        "max_num_reqs": 4,
+        "max_num_tokens": context_len + 16,
+        "max_model_len": 262144,
+        "block_size": capacity,
+        "num_query_per_req": queries,
+        "num_speculative_steps": 5,
+        "parallel_drafting_token_id": 151669,
+    }
+    data = _build_inputs(case, "npu")
+    data.block_table = torch.tensor([[2], [5], [0], [0]], dtype=torch.int32, device="npu")
+    prepare_dflash_inputs_triton(*_impl_args(data, case), circular_buffer=True)
+    context_slots = data.outputs.context_slot_mapping.cpu().tolist()
+    query_slots = data.outputs.query_slot_mapping.cpu().tolist()
+    offset = 0
+    for row, (start, count, rejected, owner) in enumerate(
+        zip(case["position_starts"], case["req_lens"], case["num_rejected"], [2, 5])
+    ):
+        query_start = start + count - rejected
+        oldest = query_start + queries - capacity
+        expected = [
+            owner * capacity + position % capacity if oldest <= position < query_start else PAD_SLOT_ID
+            for position in range(start, start + count)
+        ]
+        assert context_slots[offset : offset + count] == expected
+        expected_query = [owner * capacity + (query_start + q) % capacity for q in range(queries)]
+        assert query_slots[row * queries : (row + 1) * queries] == expected_query
+        live = [slot for slot in expected if slot != PAD_SLOT_ID] + expected_query
+        assert len(set(live)) == len(live)
+        offset += count
+    _cleanup()
+
+
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
