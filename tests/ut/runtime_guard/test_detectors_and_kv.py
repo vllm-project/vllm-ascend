@@ -28,9 +28,6 @@ import torch
 
 from vllm_ascend.observability.runtime_guard.action.actions import ActionContext
 from vllm_ascend.observability.runtime_guard.detector.manager import AfterSampleCpuSnapshot, DetectorManager
-from vllm_ascend.observability.runtime_guard.detector.token_repeat import (
-    TokenRepeatDetector,
-)
 from vllm_ascend.observability.runtime_guard.dump import KvCacheReader, _slice_blocks
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
 from vllm_ascend.observability.runtime_guard.state import Incident, RequestGuardStore
@@ -90,72 +87,8 @@ def _dump_ctx(
     )
 
 
-def test_w1_1_r04_second_append_is_kept_and_seen_follows_store(tmp_path: Path):
-    """A second append of the same row is another token; fold follows Store."""
-    from types import SimpleNamespace
-    from unittest.mock import patch
-
-    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
-
-    RequestGuardStore.reset_for_tests()
-    RequestIoSnapshotManager.reset_for_tests()
-    cfg = RuntimeConfig(
-        config_path=tmp_path / "c.json",
-        report_dir=tmp_path / "r",
-        ensure_file=True,
-        hot_reload=False,
-    )
-    cfg._data["detector"]["token_repeat"]["enabled"] = True
-
-    class Backend:
-        def start(self):
-            return SimpleNamespace(received=0, fired_at=-1, reason="", failed=False)
-
-        def feed_events(self, states, rows):
-            for state, row in zip(states, rows):
-                state.received += len(row)
-            return []
-
-        def finish(self, state):
-            return SimpleNamespace(is_ill=False, fired_at=-1, reason="")
-
-        def progress(self, state):
-            return state.received, state.received, state.fired_at, state.reason
-
-    with patch(
-        "vllm_ascend.observability.runtime_guard.detector.pattern_backend.load_pattern_backend",
-        return_value=Backend(),
-    ):
-        det = TokenRepeatDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
-        det.refresh_from_config()
-        io = RequestIoSnapshotManager.get()
-        rid = "r1"
-
-        def one_step(tok: int, *, double: bool) -> None:
-            row = [[tok]]
-            io.append_batch([rid], row)
-            det.check_all(None, req_ids=[rid])
-            if double:
-                io.append_batch([rid], row)
-                det.check_all(None, req_ids=[rid])
-
-        for i in range(5):
-            one_step(100 + i, double=False)
-        for i in range(5):
-            one_step(200 + i, double=True)
-
-        st = RequestGuardStore.get().get_state(rid)
-        assert st is not None
-        oc = len(st.output_token_ids)
-        snap = io.snapshot(None, rid, None, include_token_ids=False, use_cache=False)
-        assert oc == 15
-        assert det._consumed_len[rid] == oc
-        assert snap.output_token_count == oc
-
-
 def test_w1_1_run_after_sample_cpu_folds_store_only(tmp_path: Path):
-    """DetectorManager CPU path must not re-fold frozen sampled rows past Store."""
-    from types import SimpleNamespace
+    """Each Store append counts once, including consecutive identical tokens."""
     from unittest.mock import patch
 
     from vllm_ascend.observability.runtime_config.config import RuntimeConfig
@@ -170,53 +103,27 @@ def test_w1_1_run_after_sample_cpu_folds_store_only(tmp_path: Path):
     )
     cfg._data["detector"]["token_repeat"]["enabled"] = True
 
-    class Backend:
-        def __init__(self):
-            self.calls = []
-
-        def start(self):
-            return SimpleNamespace(received=0, fired_at=-1, reason="", failed=False)
-
-        def feed_events(self, states, rows):
-            self.calls.append([list(r) for r in rows])
-            for state, row in zip(states, rows):
-                state.received += len(row)
-            return []
-
-        def finish(self, state):
-            return SimpleNamespace(is_ill=False, fired_at=-1, reason="")
-
-        def progress(self, state):
-            return state.received, state.received, state.fired_at, state.reason
-
-    backend = Backend()
-    with patch(
-        "vllm_ascend.observability.runtime_guard.detector.pattern_backend.load_pattern_backend",
-        return_value=backend,
-    ):
+    with patch("vllm_ascend.observability.runtime_guard.detector.pattern_backend.load_pattern_backend") as load:
+        backend = load.return_value
+        backend.feed_events.return_value = []
         runner = SimpleNamespace(tp_rank=0, input_batch=None)
         mgr = DetectorManager(runtime_config=cfg, runner=runner)
         mgr.apply_runtime_config()
         io = RequestIoSnapshotManager.get()
         rid = "poem"
 
-        io.append_batch([rid], [[7]])
-        snap = AfterSampleCpuSnapshot(
-            req_ids=[rid],
-            output_ends={rid: 1},
-            skip_req_ids=None,
-        )
-        mgr.run_after_sample_cpu(snap)
-        io.append_batch([rid], [[7]])
-        snap.output_ends = {rid: 2}
-        mgr.run_after_sample_cpu(snap)
+        for end, token in enumerate((3, 7, 7), start=1):
+            io.append_batch([rid], [[token]])
+            snap = AfterSampleCpuSnapshot(req_ids=[rid], output_ends={rid: end}, skip_req_ids=None)
+            mgr.run_after_sample_cpu(snap)
+            mgr.run_after_sample_cpu(snap)
 
         st = RequestGuardStore.get().get_state(rid)
         assert st is not None
-        assert len(st.output_token_ids) == 2
-        # Second CPU job feeds only the new Store suffix.
-        assert backend.calls == [[[7]], [[7]]]
-        assert mgr.get("token_repeat")._consumed_len[rid] == 2  # type: ignore[attr-defined]
+        assert st.output_token_ids == [3, 7, 7]
+        assert [call.args[1] for call in backend.feed_events.call_args_list] == [[[3]], [[7]], [[7]]]
+        assert mgr.get("token_repeat")._consumed_len[rid] == 3  # type: ignore[attr-defined]
+        assert io.snapshot(None, rid, None, include_token_ids=False, use_cache=False).output_token_count == 3
 
 
 def test_slice_blocks_selects_requested_and_empty():

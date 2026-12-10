@@ -170,16 +170,18 @@ class ProductionPatternTests(_PatternFixture):
         self.assertNotIn("new", self.det._states)
 
     def test_old_row_keeps_other_snapshot_indices(self):
-        snap = self.snapshot(["old", "live", "clean"], [[4], [9], [2]])
+        snap = self.snapshot(["old", "live", "clean"], [[4, 4], [9], [2]])
         store = RequestGuardStore.get()
         store.clear("old", detectors=self.manager)
-        store.append_output_ids("old", [5])
+        self.sampled(["old"], [[5]])
+        # The stale snapshot reaches an unread token in the new request with the same ID.
+        store.append_output_ids("old", [9])
         alerts = self.manager.run_after_sample_cpu(snap)
         self.assertEqual([(a.req_id, a.req_idx) for a in alerts], [("live", 1)])
-        self.assertEqual(self.backend.calls, [[[9], [2]]])
+        self.assertEqual(self.backend.calls, [[[5]], [[9], [2]]])
         self.det.check_all([[7], [8], [6]], snap.req_ids, expected_states=snap.request_states)
         self.assertEqual(self.backend.calls[-1], [[6]])
-        self.assertEqual(store.new_output_ids_since("old", 0)[1], [5])
+        self.assertEqual(store.new_output_ids_since("old", 0)[1], [5, 9])
         self.assertEqual(store.new_output_ids_since("live", 0)[1], [9, 8])
 
     def test_repeat_report_uses_current_request_after_batch_reorder(self):
@@ -369,12 +371,6 @@ class ProductionPatternTests(_PatternFixture):
         self.assertEqual(self.det._consumed_len["a"], 3)
         self.assertEqual(self.manager.finish_requests(["a"]), [])
 
-    def test_cancel_is_cleanup_and_id_reuse_is_fresh(self):
-        self.sampled(["a"], [[1]])
-        RequestGuardStore.get().clear("a", detectors=self.manager)
-        self.assertFalse(self.det._states)
-        self.assertEqual(self.sampled(["a"], [[9]])[0].detail["fired_at"], 1)
-
     def test_disable_reenable_rejects_queued_old_snapshot(self):
         old = self.snapshot(["a"], [[1]])
         epoch = self.det.epoch
@@ -392,13 +388,6 @@ class ProductionPatternTests(_PatternFixture):
         self.assertFalse(self.backend.calls)
         self.sampled(["a"], [[9]])
         self.assertEqual(self.backend.calls, [[[9]]])
-
-    def test_old_snapshot_cannot_consume_reused_id(self):
-        old = self.snapshot(["a"], [[1]])
-        RequestGuardStore.get().clear("a", detectors=self.manager)
-        self.sampled(["a"], [[2]])
-        self.manager.run_after_sample_cpu(old)
-        self.assertEqual(self.backend.calls, [[[2]]])
 
     def test_partial_exception_keeps_committed_alert_and_never_replays(self):
         self.backend.fail = True
@@ -709,7 +698,9 @@ class ProductionPatternTests(_PatternFixture):
         self.sampled(["a"], [[1]])
         old = RequestGuardStore.get().get_state("a")
         RequestGuardStore.get().clear("a", detectors=self.manager)
-        self.sampled(["a"], [[2]])
+        self.assertNotIn("a", self.det._states)
+        (alert,) = self.sampled(["a"], [[9]])
+        self.assertEqual(alert.detail["fired_at"], 1)
         native = self.det._states["a"]
         self.manager.clear_finished("a", expected_state=old)
         self.assertIs(self.det._states["a"], native)
@@ -862,12 +853,7 @@ class ProductionPatternTests(_PatternFixture):
         self.assertEqual(self.det._consumed_len["a"], 1)
 
     def test_warmup_only_on_enable_and_model_rebind(self):
-        self.sampled(
-            ["a"],
-            [
-                [1],
-            ],
-        )
+        self.sampled(["a"], [[1]])
         self.det.check_all(None, ["a"])
         self.det.refresh_from_config()
         self.loader.target.load_pattern_backend.assert_called_once()
@@ -879,6 +865,9 @@ class ProductionPatternTests(_PatternFixture):
         self.assertTrue(self.det.warmup_failed)
         self.assertIsNone(self.det._backend)
         self.assertFalse(self.manager.token_repeat_enabled())
+        _, snap = self.manager.after_sample_hot_path([[9]], ["b"])
+        self.assertIsNone(snap)
+        self.assertEqual(self.backend.calls, [[[1]]])
         # Latched: refresh must not retry until disable/re-enable (or rebind clears latch).
         self.det.refresh_from_config()
         self.assertEqual(self.loader.target.load_pattern_backend.call_count, 3)
@@ -894,19 +883,6 @@ class ProductionPatternTests(_PatternFixture):
         self.assertFalse(self.det.warmup_failed)
         self.assertIs(self.det._backend, self.backend)
         self.assertTrue(self.manager.token_repeat_enabled())
-
-    def test_warmup_failure_skips_cpu_enqueue_until_reenable(self):
-        self.loader.target.load_pattern_backend.side_effect = RuntimeError("no extension")
-        self.section["enabled"] = False
-        self.det.refresh_from_config()
-        with self.assertLogs("vllm_ascend.observability.runtime_guard.detector.token_repeat", level="WARNING"):
-            self.section["enabled"] = True
-            self.det.refresh_from_config()
-        self.assertTrue(self.det.warmup_failed)
-        self.assertFalse(self.manager.token_repeat_enabled())
-        _, snap = self.manager.after_sample_hot_path([[1]], ["a"])
-        self.assertIsNone(snap)
-        self.assertEqual(self.backend.calls, [])
 
 
 class ResourceValidationTests(unittest.TestCase):
@@ -1202,13 +1178,11 @@ class NativePatternTests(_PatternFixture):
                         backend.feed_events(states, rows)
                     self.assertEqual([backend.progress(state)[0] for state in original], [0] * size)
 
-    def test_native_feed_events_releases_gil(self):
+    def _detector_with_high_persist_thresholds(self):
         import numpy as np
         from vllm_ascend.observability.runtime_guard.native_pattern._pattern_native import Detector
 
-        # Unreachable persist thresholds: the batch folds fully without ever
-        # alerting, so the whole feed is pure native compute.
-        det = Detector(
+        return Detector(
             np.ascontiguousarray(self.tables["norm"], dtype=np.int32),
             np.ascontiguousarray(self.tables["chars"], dtype=np.int32),
             np.ascontiguousarray(self.tables["ws"], dtype=np.int32),
@@ -1223,6 +1197,9 @@ class NativePatternTests(_PatternFixture):
             np.zeros((1, 4), dtype=np.float64),
             np.full(4, 1_000_000, dtype=np.int32),
         )
+
+    def test_native_feed_events_releases_gil(self):
+        det = self._detector_with_high_persist_thresholds()
         states = [det.start() for _ in range(2)]
         rows = [[(i * 97 + 13) % 256 for i in range(20000)] for _ in range(2)]
         done = Event()
@@ -1248,9 +1225,6 @@ class NativePatternTests(_PatternFixture):
         import random
         import time
 
-        import numpy as np
-        from vllm_ascend.observability.runtime_guard.native_pattern._pattern_native import Detector
-
         # Near-constant stream with sparse breakers: the 6-point precheck
         # passes for most periods (the sampled history positions almost all
         # hold the constant token), so each survivor pays a full ring scan
@@ -1259,21 +1233,7 @@ class NativePatternTests(_PatternFixture):
         # this 2x20k fold measures ~2s locally and monopolizes the CPU
         # action-queue worker; with it the fold stays in the tens/hundreds
         # of milliseconds.
-        det = Detector(
-            np.ascontiguousarray(self.tables["norm"], dtype=np.int32),
-            np.ascontiguousarray(self.tables["chars"], dtype=np.int32),
-            np.ascontiguousarray(self.tables["ws"], dtype=np.int32),
-            np.ascontiguousarray(self.tables["run_char"], dtype=np.int32),
-            np.ascontiguousarray(self.tables["marker"], dtype=np.int32),
-            np.ascontiguousarray(self.tables["sentence_end"], dtype=np.int32),
-            -1,
-            np.array([[32, 500, 5], [32, 2000, 3]], dtype=np.int32),
-            500,
-            np.array([1024, 512, 512, 1024, 2048, 1024, 1024, 16, 256], dtype=np.int32),
-            np.array([[1, 0, 0, 0, 0, 0, 0, 0, 0]], dtype=np.int32),
-            np.zeros((1, 4), dtype=np.float64),
-            np.full(4, 1_000_000, dtype=np.int32),
-        )
+        det = self._detector_with_high_persist_thresholds()
         rng = random.Random(99)
         row = []
         while len(row) < 20000:
