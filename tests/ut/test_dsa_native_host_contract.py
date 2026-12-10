@@ -47,7 +47,7 @@ class Contract(unittest.TestCase):
             kernel.assert_called_once()
 
     def test_registration_needs_no_worker_config(self):
-        family = SimpleNamespace(A3=object())
+        family = SimpleNamespace(A2=object(), A3=object())
         chip = Mock(return_value=family.A3)
         device_op = SimpleNamespace(dsa_backend=None)
         vllm = Mock()
@@ -63,8 +63,11 @@ class Contract(unittest.TestCase):
         with patch.dict(sys.modules, modules):
             path = Path(__file__).resolve().parents[2] / "vllm_ascend/batch_invariant.py"
             register = runpy.run_path(str(path))["_register_dsa_backend"]
-            register()
-            self.assertIs(device_op.dsa_backend, self.api)
+            for supported in (family.A2, family.A3):
+                chip.return_value = supported
+                device_op.dsa_backend = None
+                register()
+                self.assertIs(device_op.dsa_backend, self.api)
             chip.return_value = object()
             register()
             self.assertIsNone(device_op.dsa_backend)

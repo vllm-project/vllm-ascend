@@ -11,7 +11,9 @@ from vllm_ascend.ops.triton.batch_invariant.dsa import attention, indexer
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 
-pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="A3 DSA kernel")
+pytestmark = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="requires A2 or A3"
+)
 
 
 @pytest.mark.parametrize("counts", [(1, 1), (2, 3)], ids=["decode", "ragged-prefill"])
