@@ -203,6 +203,8 @@ class AscendColumnParallelLinearWithLoRA(_SingleLinearLoRAWrapper, ColumnParalle
 class AscendVariableSliceWithLoRA(MergedColumnParallelLinearVariableSliceWithLoRA):
     """Reuse upstream LoRA handling for KDA's ordinary TP projections."""
 
+    output_ids: tuple[int, ...]
+
     def __init__(self, base_layer: MergedColumnParallelLinear) -> None:
         super().__init__(base_layer)
         # Remove only this compatibility initializer once paired vLLM includes
