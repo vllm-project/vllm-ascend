@@ -57,6 +57,12 @@ if TYPE_CHECKING:
 GDN_TREE_DIRECT_VERIFY_MAX_SLOTS = 16
 _TREE_KERNEL_BLOCK_SIZE = 128
 
+# State blocks per request on the RecoverSSM path: verify reads the root
+# page and commit writes the accepted-path page, so a small ring suffices
+# (the third keeps the conv page out of the rotation); the baseline keeps
+# one block per node.
+RECOVERSSM_STATE_RING_BLOCKS = 3
+
 
 def tree_state_slot_count(vllm_config) -> int | None:
     """Number of GDN state slots needed per request.
@@ -151,8 +157,18 @@ def _align_tree_mamba_page_size(page_size: int, spec: "MambaSpec", vllm_config: 
 
 def widen_mamba_spec_for_tree(spec: "MambaSpec", vllm_config: "VllmConfig", slots: int) -> "MambaSpec":
     """Widen the convolution state layout for tree verification."""
+    from vllm_ascend.ascend_config import gdn_recoverssm_enabled
+
     validate_tree_state_slots(slots, spec.mamba_type)
     num_spec = vllm_config.speculative_config.num_speculative_tokens
+    if gdn_recoverssm_enabled(vllm_config):
+        # The record path never reads per-node pages back, so the pool keeps
+        # a small ring instead (baseline: one block per node).
+        state_blocks = RECOVERSSM_STATE_RING_BLOCKS - 1
+    else:
+        state_blocks = slots - 1
+    if state_blocks != spec.num_speculative_blocks:
+        spec = replace(spec, num_speculative_blocks=state_blocks)
     conv_shape = tuple(spec.shapes[0])
     width = tree_conv_width(spec.mamba_type, conv_shape, num_spec)
     extra_columns = slots - num_spec
@@ -384,11 +400,9 @@ def compute_tree_conv_rows(
         chain.append(torch.gather(parents, 1, chain[-1].clamp(min=0)))
     chain = torch.stack(chain, dim=2)
 
-    # Token-major packing: the ``p``-th token of the step is node
-    # ``p - start(r)`` of row ``r``. The tables are built on the fixed
-    # ``R * slots`` capacity -- so the result keeps its shape and the cost does
-    # not depend on the widths -- and only the first ``row_widths.sum()`` rows
-    # hold windows the layer reads.
+    # Token-major packing: token p of the step sits at the packed offset
+    # of its request's cell range.
+
     starts = torch.cumsum(row_widths, dim=0) - row_widths
     ends = starts + row_widths
     positions = torch.arange(rows * slots, device=device)
@@ -531,6 +545,35 @@ def allocate_tree_verify_plan_buffers(slots: int, rows: int, device: torch.devic
     )
 
 
+@dataclass
+class TreeRecoverBuffers:
+    """Graph-stable RecoverSSM tree tables owned by one cache group's builder.
+
+    Allocated once at the builder's maximum row capacity; FULL graph replays
+    read these buffers by address, so the tensors are never reallocated.
+    """
+
+    state_pages: torch.Tensor
+    parent_slots: torch.Tensor
+    visit_order: torch.Tensor
+    visit_scratch: torch.Tensor
+    branch_index: torch.Tensor
+    root_state_indices: torch.Tensor
+    row_mask: torch.Tensor
+
+
+@dataclass(frozen=True)
+class TreeRecoverTables:
+    """One step's ``[rows, ...]`` views of the graph-stable tree tables."""
+
+    state_pages: torch.Tensor
+    parent_slots: torch.Tensor
+    visit_order: torch.Tensor
+    branch_index: torch.Tensor
+    root_state_indices: torch.Tensor
+    row_mask: torch.Tensor
+
+
 def compute_tree_verify_plan(
     row_widths: torch.Tensor,
     state_indices: torch.Tensor,
@@ -592,7 +635,15 @@ class SharedGDNTreeMetadata:
     conv_prefix_src: torch.Tensor
     request_id: str | tuple[str, ...] | None = None
     page_batch: "GDNTreePageBatch | None" = field(default=None, repr=False, compare=False)
+    # Which rows carry a live draft tree (``num_nodes > 0``); linear rows keep
+    # the chain convention and must not feed the RecoverSSM commit kernels.
+    row_mask: torch.Tensor | None = field(default=None, repr=False, compare=False)
+    # Monotonic creation stamp: every cache group's builder refreshes the
+    # same tree each step, so they use this stamp to dedupe the shared
+    # visit-order computation down to one kernel launch (followers copy).
+    seq: int = field(default=0, compare=False)
     _written_graph_inputs: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
+    _creation_seq = 0
 
     @classmethod
     def create(
@@ -608,9 +659,11 @@ class SharedGDNTreeMetadata:
         request_id: str | tuple[str, ...] | None = None,
         use_fused_topology: bool = False,
         page_batch: "GDNTreePageBatch | None" = None,
+        with_row_mask: bool = False,
     ) -> "SharedGDNTreeMetadata":
         if parents.ndim != 2 or not parents.shape[0] or not parents.shape[1]:
             raise ValueError("Shared GDN tree metadata requires rootless parents [rows, budget].")
+        cls._creation_seq += 1
         rows = parents.shape[0]
         if depths.shape != parents.shape:
             raise ValueError("TreeLayout depths must have the same shape as parents.")
@@ -647,6 +700,8 @@ class SharedGDNTreeMetadata:
                 conv_prefix_source_rows,
                 request_id=request_id,
                 page_batch=page_batch,
+                row_mask=num_nodes > 0 if with_row_mask else None,
+                seq=cls._creation_seq,
             )
         chain_parents = torch.arange(slots - 1, device=device, dtype=torch.long)
         parent_columns = torch.where(num_nodes[:, None] > 0, parents.to(torch.long), chain_parents[None, :])
@@ -657,6 +712,8 @@ class SharedGDNTreeMetadata:
             page_batch=page_batch,
             conv_width=conv_width,
             request_id=request_id,
+            row_mask=num_nodes > 0 if with_row_mask else None,
+            seq=cls._creation_seq,
             init_state_columns=init_state_columns,
             conv_window_rows=compute_tree_conv_rows(
                 parents,
