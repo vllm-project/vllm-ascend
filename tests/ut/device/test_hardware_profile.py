@@ -311,6 +311,19 @@ def test_qwen4exp_hc_gate_mix_row_block_threshold(device_type, expected_min_rows
 
 
 @pytest.mark.parametrize(
+    "device_type,expected_min_tokens",
+    [
+        (AscendDeviceType.A2, 2048),
+        (AscendDeviceType.A3, None),
+        (AscendDeviceType.A5, None),
+        (AscendDeviceType._310P, None),
+    ],
+)
+def test_moe_allgather_microbatch_min_tokens(device_type, expected_min_tokens):
+    assert get_hardware_profile(device_type).moe_allgather_microbatch_min_tokens == expected_min_tokens
+
+
+@pytest.mark.parametrize(
     "device_type,expected_precision",
     [
         (AscendDeviceType.A2, 0),
