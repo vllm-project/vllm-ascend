@@ -34,8 +34,9 @@ def layer_context(monkeypatch):
     own = metadata()
     other = metadata(prefill=True, starts=(0, 7))
     context = SimpleNamespace(attn_metadata={"other.attn": other, "layers.8.attn": own})
-    monkeypatch.setattr(attention_metadata, "get_forward_context", lambda: context)
-    monkeypatch.setattr(attention_metadata, "is_forward_context_available", lambda: True)
+    for reader in (attention_metadata, engram):
+        monkeypatch.setattr(reader, "get_forward_context", lambda: context)
+        monkeypatch.setattr(reader, "is_forward_context_available", lambda: True)
     return context, own, other
 
 
