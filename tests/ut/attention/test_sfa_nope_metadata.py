@@ -335,18 +335,15 @@ def test_nope_operator_returns_kernel_output_with_unwritten_graph_rows(monkeypat
 @pytest.mark.parametrize("plan_size", [1024, 2048])
 def test_a5_smla_uses_original_cache_sorted_indices_and_stable_metadata(monkeypatch, plan_size):
     buffer = torch.empty(sparse_mla.SMLA_METADATA_SIZE, dtype=torch.int32)
-    metadata = SimpleNamespace(
+    # Persistent state buffers: every forward's fresh metadata object wraps
+    # the same storage, as SparseMLAMetadataState hands out per build.
+    persistent = SimpleNamespace(
         query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
         seq_lens=torch.tensor([8, 4], dtype=torch.int32),
-        max_query_len=1,
-        max_seq_len=8,
         block_table=torch.tensor([[2], [1]], dtype=torch.int32),
-        smla_metadata=buffer,
         smla_topk_length=torch.full((2, 1), 3, dtype=torch.int32),
         smla_valid_mask=torch.ones(2, 1, dtype=torch.bool),
-        block_size=8,
         smla_sinks=torch.ones(2, dtype=torch.float32),
-        num_actual_tokens=2,
     )
 
     def build(**kwargs):
@@ -384,7 +381,21 @@ def test_a5_smla_uses_original_cache_sorted_indices_and_stable_metadata(monkeypa
     monkeypatch.setattr("vllm_ascend.attention.sparse_flash_mla._get_sparse_flash_mla_ops", lambda: (None, build))
     monkeypatch.setattr(sparse_mla, "_get_sparse_flash_mla_ops", lambda: (smla, None))
     for max_seq_len in (8, 12):
-        metadata.max_seq_len = max_seq_len
+        # One iteration is one forward: a fresh metadata object over the same
+        # persistent buffers, carrying this forward's scheduler scalars.
+        metadata = SimpleNamespace(
+            query_start_loc=persistent.query_start_loc,
+            seq_lens=persistent.seq_lens,
+            max_query_len=1,
+            max_seq_len=max_seq_len,
+            block_table=persistent.block_table,
+            smla_metadata=buffer,
+            smla_topk_length=persistent.smla_topk_length,
+            smla_valid_mask=persistent.smla_valid_mask,
+            block_size=8,
+            smla_sinks=persistent.smla_sinks,
+            num_actual_tokens=2,
+        )
         torch.testing.assert_close(sparse_mla.sparse_mla(query, cache, indices, metadata, 0.5), query + 1)
         assert metadata.smla_metadata is buffer
 
@@ -485,26 +496,26 @@ def test_a5_smla_rebuilds_plan_for_the_draft_model(monkeypatch):
 
 
 def test_a5_smla_plans_from_reused_indices_for_the_target(monkeypatch):
-    # A FULL target call must not retain an equal-shaped, position-based plan.
-    metadata = SimpleNamespace(
+    # A FULL target call must not retain an equal-shaped, position-based plan:
+    # the next forward rewrites the shared indices buffer and hands its fresh
+    # metadata a new selection; the plan has to be derived from what is passed.
+    # Persistent state buffers: every forward's fresh metadata object wraps
+    # the same storage, as SparseMLAMetadataState hands out per build.
+    persistent = SimpleNamespace(
         query_start_loc=torch.tensor([0, 1, 3], dtype=torch.int32),
         seq_lens=torch.tensor([4097, 4100], dtype=torch.int32),
-        max_query_len=1,
-        max_seq_len=4100,
         block_table=torch.zeros(2, 33, dtype=torch.int32),
         smla_metadata=torch.zeros(sparse_mla.SMLA_METADATA_SIZE, dtype=torch.int32),
         smla_topk_length=torch.tensor([[2049], [2048], [2051]], dtype=torch.int32),
         smla_valid_mask=torch.tensor([[True], [True], [False]]),
         smla_sinks=torch.ones(2, dtype=torch.float32),
-        block_size=128,
-        num_actual_tokens=2,
     )
     query = torch.ones(3, 2, 128, dtype=torch.bfloat16)
     indices = torch.full((3, 1, 2176), -1, dtype=torch.int32)
     indices[0, 0, :2048] = torch.arange(2048, dtype=torch.int32)
     indices[1, 0, :2051] = torch.arange(2051, dtype=torch.int32)
     indices[2] = 0  # Padding can contain stale non-negative indices.
-    addresses = metadata.smla_metadata.data_ptr(), metadata.smla_topk_length.data_ptr()
+    addresses = persistent.smla_metadata.data_ptr(), persistent.smla_topk_length.data_ptr()
     planned = []
 
     def plan(**kwargs):
@@ -529,10 +540,91 @@ def test_a5_smla_plans_from_reused_indices_for_the_target(monkeypatch):
     monkeypatch.setattr(sparse_mla, "get_forward_context", lambda: pytest.fail("no forward context"))
     cache = torch.zeros(1, 128, 1, 128, dtype=torch.bfloat16)
     for expected in ([[2048], [2051], [0]], [[2049], [2048], [0]]):
+        # One iteration is one forward: a fresh metadata object over the same
+        # persistent buffers. The second forward reuses the indices buffer
+        # after the target step rewrote its selection.
+        metadata = SimpleNamespace(
+            query_start_loc=persistent.query_start_loc,
+            seq_lens=persistent.seq_lens,
+            max_query_len=1,
+            max_seq_len=4100,
+            block_table=persistent.block_table,
+            smla_metadata=persistent.smla_metadata,
+            smla_topk_length=persistent.smla_topk_length,
+            smla_valid_mask=persistent.smla_valid_mask,
+            block_size=128,
+            smla_sinks=persistent.smla_sinks,
+            num_actual_tokens=2,
+        )
         torch.testing.assert_close(sparse_mla.sparse_mla(query, cache, indices, metadata, 0.5), query)
         torch.testing.assert_close(planned[-1], torch.tensor(expected, dtype=torch.int32))
         indices[0, 0, 2048] = 4096
         indices[1, 0, 2048:] = -1
+
+
+def test_a5_smla_builds_one_plan_per_forward_across_layers(monkeypatch):
+    """Every sparse layer of one forward receives the same metadata object and
+    the same selection, so the plan the first layer builds serves the rest.
+    The next forward rewrites the shared indices buffer and gets a fresh
+    metadata object, and the plan is derived from its own selection."""
+    persistent = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+        seq_lens=torch.tensor([8, 4], dtype=torch.int32),
+        block_table=torch.tensor([[2], [1]], dtype=torch.int32),
+        smla_metadata=torch.zeros(sparse_mla.SMLA_METADATA_SIZE, dtype=torch.int32),
+        smla_topk_length=torch.zeros(2, 1, dtype=torch.int32),
+        smla_valid_mask=torch.ones(2, 1, dtype=torch.bool),
+        smla_sinks=torch.ones(2, dtype=torch.float32),
+    )
+    query = torch.ones(2, 2, 8, dtype=torch.bfloat16)
+    cache = torch.zeros(2, 8, 1, 8, dtype=torch.bfloat16)
+    indices = torch.tensor([[[5, 1, -1]], [[2, -1, 3]]], dtype=torch.int32)
+    planned = []
+    attended = []
+
+    def plan(**kwargs):
+        planned.append(kwargs["ori_topk_length"].clone())
+        return torch.full_like(persistent.smla_metadata, len(planned))
+
+    def attend(q, **kwargs):
+        attended.append(kwargs)
+        return (q,)
+
+    monkeypatch.setattr(sparse_mla, "sparse_flash_mla_metadata", plan)
+    monkeypatch.setattr(sparse_mla, "_get_sparse_flash_mla_ops", lambda: (attend, None))
+
+    def build_metadata():
+        return SimpleNamespace(
+            query_start_loc=persistent.query_start_loc,
+            seq_lens=persistent.seq_lens,
+            max_query_len=1,
+            max_seq_len=8,
+            block_table=persistent.block_table,
+            smla_metadata=persistent.smla_metadata,
+            smla_topk_length=persistent.smla_topk_length,
+            smla_valid_mask=persistent.smla_valid_mask,
+            block_size=8,
+            smla_sinks=persistent.smla_sinks,
+            num_actual_tokens=2,
+        )
+
+    # One forward, two sparse layers: one shared metadata object, one plan.
+    metadata = build_metadata()
+    for _ in range(2):
+        torch.testing.assert_close(sparse_mla.sparse_mla(query, cache, indices, metadata, 0.5), query)
+    assert len(planned) == 1
+    for call in attended:
+        assert (call["metadata"] == 1).all()
+        assert call["ori_topk_length"].data_ptr() == persistent.smla_topk_length.data_ptr()
+    torch.testing.assert_close(attended[0]["ori_topk_length"], torch.tensor([[2], [2]], dtype=torch.int32))
+
+    # The next forward rewrites the shared indices buffer with a longer row-0
+    # selection; its fresh metadata object must rebuild from the new content.
+    indices[0, 0, 2] = 4
+    metadata = build_metadata()
+    torch.testing.assert_close(sparse_mla.sparse_mla(query, cache, indices, metadata, 0.5), query)
+    assert len(planned) == 2
+    torch.testing.assert_close(planned[-1], torch.tensor([[3], [2]], dtype=torch.int32))
 
 
 def test_build_smla_metadata_rejects_a_plan_of_the_wrong_size(monkeypatch):
