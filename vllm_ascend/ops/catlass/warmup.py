@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Sharded multi-worker precompilation for optional CATLASS QLI and QSFA kernels.
+"""Sharded multi-worker precompilation for CATLASS QLI, QSFA, and MLA Prolog.
 
 During ``compile_or_warm_up_model()``, local workers on the same host share one
 CATLASS disk cache directory. Instead of having all 8 workers compile the same
 shape sequentially behind a global lock during CUDA-graph capture (Decode) or
-on live traffic (Prefill), this module enumerates the worker's reachable QLI
-and QSFA specializations and executes a lock-free two-pass schedule:
+on live traffic (Prefill), this module enumerates the worker's reachable QLI,
+QSFA, and MLA Prolog specializations and executes a lock-free two-pass schedule:
 
 1. **Pass 1 (Sharded parallel compile)**: Worker ``r`` (``local_rank % S``)
    compiles only ``tasks[i]`` with ``i % S == r`` using CPU placeholder tensors
@@ -48,6 +48,13 @@ from vllm_ascend.attention.catlass_qsfa import (
     CATLASS_RECORD_BYTES,
     supports_catlass_qsfa,
 )
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
+
+CATLASS_MLA_PROLOG_BUCKET_MIN = 8
+_MLA_PROLOG_KV_DIM = 512
+_MLA_PROLOG_ROPE_DIM = 64
+_MLA_PROLOG_MX_GROUP = 32
+_MLA_PROLOG_SUPPORTED_MODELS = ("glm_loop_text", "glm_moe_dsa")
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.worker import NPUWorker
@@ -290,6 +297,245 @@ def _enumerate_qli_shapes(
             shapes.add((warm_size, min(max_num_seqs, max(1, (warm_size + query_len - 1) // query_len))))
 
     return sorted(shapes)
+
+
+def _enumerate_mla_prolog_tokens(
+    worker: NPUWorker,
+    *,
+    long_d192_supported: bool,
+) -> list[int]:
+    """Return sorted unique ``tokens`` extents to precompile for CATLASS MLA Prolog.
+
+    * Eager / PCP Prefill: power-of-two row buckets ``8..max_row_bucket`` so
+      arbitrary dynamic prompt lengths execute with zero runtime compilation.
+    * Graph-captured Decode: all exact ``cudagraph_capture_sizes`` (zero padding
+      inside captured decode graphs) plus power-of-two eager buckets ``8..512``
+      so eager warmup runs and eager speculative drafters (e.g. MTP with
+      ``enforce_eager=True``) also execute with zero runtime compilation.
+    """
+    vllm_cfg = worker.vllm_config
+    sched_cfg = vllm_cfg.scheduler_config
+    comp_cfg = vllm_cfg.compilation_config
+    model_cfg = vllm_cfg.model_config
+    par_cfg = vllm_cfg.parallel_config
+
+    pcp_size = max(1, int(getattr(par_cfg, "prefill_context_parallel_size", 1) or 1))
+    max_batched_tokens = max(1, int(sched_cfg.max_num_batched_tokens))
+    token_cap = None if long_d192_supported else 512
+
+    tokens_set: set[int] = set()
+    is_decode_graph = (
+        pcp_size == 1
+        and not bool(getattr(model_cfg, "enforce_eager", False))
+        and comp_cfg.cudagraph_mode != CUDAGraphMode.NONE
+    )
+    if is_decode_graph:
+        for nt, _nr in _enumerate_qli_shapes(worker, use_pcp=False):
+            if token_cap is None or nt <= token_cap:
+                tokens_set.add(int(nt))
+        max_eager_bucket = max(
+            CATLASS_MLA_PROLOG_BUCKET_MIN,
+            1 << (max_batched_tokens - 1).bit_length(),
+        )
+        if token_cap is not None:
+            max_eager_bucket = min(max_eager_bucket, token_cap)
+        b = CATLASS_MLA_PROLOG_BUCKET_MIN
+        while b <= max_eager_bucket:
+            tokens_set.add(b)
+            b <<= 1
+        return sorted(tokens_set)
+
+    max_local_rows = max(
+        CATLASS_MLA_PROLOG_BUCKET_MIN,
+        (max_batched_tokens + pcp_size - 1) // pcp_size,
+    )
+    max_row_bucket = max(
+        CATLASS_MLA_PROLOG_BUCKET_MIN,
+        1 << (max_local_rows - 1).bit_length(),
+    )
+    if token_cap is not None:
+        max_row_bucket = min(max_row_bucket, token_cap)
+    b = CATLASS_MLA_PROLOG_BUCKET_MIN
+    while b <= max_row_bucket:
+        tokens_set.add(b)
+        b <<= 1
+    return sorted(tokens_set)
+
+
+def _discover_mla_prolog_specs(worker: NPUWorker) -> list[dict[str, Any]]:
+    """Discover unique MLA Prolog layer geometries/caches and prepare layer bindings."""
+    fusion = get_ascend_config().ascend_fusion_config
+    enabled = getattr(fusion, "fusion_ops_catlass_mla_prolog", False)
+    hf_text_cfg = getattr(worker.vllm_config.model_config, "hf_text_config", None)
+    model_type = getattr(hf_text_cfg, "model_type", None)
+    if enabled is False:
+        return []
+    if enabled is None and model_type != "glm_loop_text":
+        return []
+    if enabled is True and model_type not in _MLA_PROLOG_SUPPORTED_MODELS:
+        return []
+
+    try:
+        from vllm_ascend.ops.catlass import mla_prolog_opt as mla_mod
+    except ImportError:
+        return []
+
+    specs_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+    synced_devices: set[torch.device] = set()
+    static_ctx = worker.vllm_config.compilation_config.static_forward_context
+
+    for layer in static_ctx.values():
+        impl = getattr(layer, "impl", None)
+        if impl is None or getattr(impl, "rl_weight_update_enabled", False):
+            continue
+        qt = getattr(impl, "_quant_type", None)
+        if (
+            getattr(qt, "__name__", "") != "AscendW8A8MXFP8DynamicLinearMethod"
+            or not getattr(impl, "enable_sparse_sfa_c8", False)
+            or getattr(impl, "c8_cache_dtype", None) != torch.float8_e4m3fn
+            or not getattr(impl, "use_rope", False)
+            or getattr(impl, "sfa_qsfa_tile_size", None) != 128
+            or getattr(impl, "sfa_qsfa_k_nope_clip_alpha", None) is not None
+        ):
+            continue
+
+        cache = _extract_first_cache_tensor(getattr(layer, "kv_cache", None))
+        if (
+            cache is None
+            or cache.ndim != 4
+            or tuple(cache.shape[2:]) != (1, CATLASS_RECORD_BYTES)
+            or cache.dtype != torch.float8_e4m3fn
+            or not cache.is_contiguous()
+        ):
+            continue
+        cache_rows = int(cache.numel() // CATLASS_RECORD_BYTES)
+        if cache_rows <= 0 or cache_rows >= 2**31:
+            continue
+
+        q_ln = getattr(impl, "q_a_layernorm", None)
+        kv_ln = getattr(impl, "kv_a_layernorm", None)
+        w_dq = getattr(impl, "weight_dq", None)
+        w_dkv = getattr(impl, "weight_dkv_kr", None)
+        w_uq = getattr(impl, "weight_uq_qr", None)
+        w_uk = getattr(impl, "W_UK_T", None)
+        s_dq = getattr(impl, "weight_dq_scale", None)
+        s_dkv = getattr(impl, "weight_dkv_kr_scale", None)
+        s_uq = getattr(impl, "weight_uq_qr_scale", None)
+        if any(x is None for x in (q_ln, kv_ln, w_dq, w_dkv, w_uq, w_uk, s_dq, s_dkv, s_uq)):
+            continue
+
+        gamma_q = q_ln.weight.data
+        gamma_kv = kv_ln.weight.data
+        if w_uk.ndim != 3 or w_uk.dtype != torch.bfloat16 or not w_uk.is_contiguous():
+            continue
+        heads, head_dim, kv_dim = (int(v) for v in w_uk.shape)
+        if w_dq.ndim != 2 or kv_dim != _MLA_PROLOG_KV_DIM:
+            continue
+        hidden, rank = int(w_dq.shape[0]), int(w_dq.shape[1])
+        valid_geometry = (
+            (hidden, rank, head_dim) == (7168, 1536, 128)
+            and heads in (12, 96)
+            or ((hidden, rank, head_dim) == (6144, 2048, 192) and heads in (8, 64))
+        )
+        if not valid_geometry:
+            continue
+
+        weight_shapes = (
+            (hidden, rank),
+            (hidden, _MLA_PROLOG_KV_DIM + _MLA_PROLOG_ROPE_DIM),
+            (rank, heads * (head_dim + _MLA_PROLOG_ROPE_DIM)),
+        )
+        weights = (w_dq, w_dkv, w_uq)
+        raw_scales = (
+            s_dq.view(torch.float8_e8m0fnu),
+            s_dkv.view(torch.float8_e8m0fnu),
+            s_uq.view(torch.float8_e8m0fnu),
+        )
+        if any(
+            tuple(w.shape) != (inp, out)
+            or w.dtype != torch.float8_e4m3fn
+            or torch_npu.get_npu_format(w) != ACL_FORMAT_FRACTAL_NZ
+            or tuple(sc.shape) != (out, inp // _MLA_PROLOG_MX_GROUP)
+            for w, sc, (inp, out) in zip(weights, raw_scales, weight_shapes)
+        ):
+            continue
+
+        eps_cq = float(q_ln.variance_epsilon)
+        eps_ckv = float(kv_ln.variance_epsilon)
+        prepared = getattr(impl, "_catlass_mla_prolog_prepared", None)
+        if prepared is None or not prepared.matches(eps_cq, eps_ckv, 1.0, 1.0, 1):
+            prepared = mla_mod.PreparedMlaPrologWeights(
+                w_dq,
+                w_uq,
+                w_uk,
+                w_dkv,
+                gamma_q,
+                gamma_kv,
+                raw_scales[0],
+                raw_scales[2],
+                raw_scales[1],
+                eps_cq,
+                eps_ckv,
+                qc_qr_scale=1.0,
+                kc_scale=1.0,
+                weight_layout=1,
+            )
+            impl._catlass_mla_prolog_prepared = prepared
+            synced_devices.add(w_dq.device)
+
+        spec_key = (w_dq.device, hidden, rank, heads, head_dim, kv_dim, cache_rows)
+        if spec_key not in specs_by_key:
+            cache_bytes = cache.view(torch.uint8).view(-1, CATLASS_RECORD_BYTES)
+            long_d192 = enabled is True and (hidden, rank, head_dim, heads) == (6144, 2048, 192, 64)
+            specs_by_key[spec_key] = {
+                "device": w_dq.device,
+                "hidden": hidden,
+                "low_rank": rank,
+                "heads": heads,
+                "head_dim": head_dim,
+                "kv_dim": kv_dim,
+                "cache_rows": cache_rows,
+                "prepared": prepared,
+                "cache_bytes_binding": mla_mod._static(cache_bytes),
+                "long_d192_supported": long_d192,
+            }
+
+    # Ensure converted weight scale events are completed before NPU graph capture starts.
+    for dev in synced_devices:
+        torch.npu.current_stream(dev).synchronize()
+
+    return [specs_by_key[k] for k in sorted(specs_by_key, key=lambda x: (str(x[0]), x[1:]))]
+
+
+def _make_mla_prolog_warmup_task(
+    *,
+    spec: dict[str, Any],
+    tokens: int,
+    cores: int,
+) -> Callable[[], bool]:
+    def _run() -> bool:
+        from vllm_ascend.ops.catlass import mla_prolog_opt as mla_mod
+
+        precompile_fn = getattr(mla_mod, "precompile_mla_prolog_for_warmup", None)
+        if callable(precompile_fn):
+            return bool(
+                precompile_fn(
+                    device=spec["device"],
+                    tokens=tokens,
+                    hidden=spec["hidden"],
+                    low_rank=spec["low_rank"],
+                    heads=spec["heads"],
+                    head_dim=spec["head_dim"],
+                    kv_dim=spec["kv_dim"],
+                    cache_rows=spec["cache_rows"],
+                    prepared=spec["prepared"],
+                    cache_bytes_binding=spec["cache_bytes_binding"],
+                    block_num=cores,
+                )
+            )
+        return False
+
+    return _run
 
 
 def _enumerate_qsfa_constants(
@@ -729,7 +975,8 @@ def warmup_catlass_kernels(worker: NPUWorker) -> None:
         return
 
     fusion = get_ascend_config().ascend_fusion_config
-    if not (fusion.fusion_ops_catlass_qli or fusion.fusion_ops_catlass_qsfa):
+    mla_prolog_enabled = bool(getattr(fusion, "fusion_ops_catlass_mla_prolog", False))
+    if not (fusion.fusion_ops_catlass_qli or fusion.fusion_ops_catlass_qsfa or mla_prolog_enabled):
         worker._catlass_kernels_warmed_up = True
         return
 
@@ -739,7 +986,8 @@ def warmup_catlass_kernels(worker: NPUWorker) -> None:
 
     qli_layouts = _discover_qli_layouts(worker, layer_cols, default_cols)
     qsfa_pages = _discover_qsfa_page_counts(worker)
-    if not qli_layouts and not qsfa_pages:
+    mla_specs = _discover_mla_prolog_specs(worker)
+    if not qli_layouts and not qsfa_pages and not mla_specs:
         worker._catlass_kernels_warmed_up = True
         return
 
@@ -757,14 +1005,20 @@ def warmup_catlass_kernels(worker: NPUWorker) -> None:
         1,
     )
 
-    # Place heavier tasks first (QSFA -> QLI main -> QLI plan) so round-robin
-    # sharding distributes long hivmc-a5 compiles evenly across local ranks.
+    # Place heavier tasks first (QSFA -> MLA Prolog -> QLI main -> QLI plan) so
+    # round-robin sharding distributes long hivmc-a5 compiles evenly across ranks.
     tasks: list[Callable[[], bool]] = []
     qsfa_task_count = 0
     for kv_pages in sorted(qsfa_pages):
         for constants in _enumerate_qsfa_constants(cores=cores, kv_pages=kv_pages, max_rows=max_rows):
             tasks.append(_make_qsfa_warmup_task(device_str, constants))
             qsfa_task_count += 1
+
+    mla_prolog_tasks: list[Callable[[], bool]] = []
+    for spec in mla_specs:
+        for tok_rows in _enumerate_mla_prolog_tokens(worker, long_d192_supported=spec["long_d192_supported"]):
+            mla_prolog_tasks.append(_make_mla_prolog_warmup_task(spec=spec, tokens=tok_rows, cores=cores))
+    tasks.extend(mla_prolog_tasks)
 
     qli_main_tasks: list[Callable[[], bool]] = []
     qli_plan_tasks: list[Callable[[], bool]] = []
@@ -805,11 +1059,13 @@ def warmup_catlass_kernels(worker: NPUWorker) -> None:
 
     shard_rank, num_shards = _resolve_local_shard_topology(worker)
     logger.info(
-        "CATLASS kernel warmup starting (rank=%d/%d, total_tasks=%d: qsfa=%d, qli_main=%d, qli_plan=%d).",
+        "CATLASS kernel warmup starting "
+        "(rank=%d/%d, total_tasks=%d: qsfa=%d, mla_prolog=%d, qli_main=%d, qli_plan=%d).",
         shard_rank,
         num_shards,
         len(tasks),
         qsfa_task_count,
+        len(mla_prolog_tasks),
         len(qli_main_tasks),
         len(qli_plan_tasks),
     )

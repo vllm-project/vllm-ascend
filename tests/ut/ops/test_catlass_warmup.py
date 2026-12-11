@@ -255,3 +255,72 @@ def test_is_catlass_warmup_enabled_handles_enforce_eager_and_env(monkeypatch):
 
     monkeypatch.setenv("VLLM_CATLASS_WARMUP", "0")
     assert _is_catlass_warmup_enabled(eager_prefill) is False
+
+
+def test_enumerate_mla_prolog_tokens_pcp_and_decode():
+    from vllm_ascend.ops.catlass.warmup import _enumerate_mla_prolog_tokens
+
+    pcp_worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=500, max_num_batched_tokens=16384),
+            compilation_config=SimpleNamespace(
+                cudagraph_mode=CUDAGraphMode.NONE,
+                cudagraph_capture_sizes=[],
+                compile_sizes=[],
+            ),
+            model_config=SimpleNamespace(enforce_eager=True),
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=8),
+            speculative_config=SimpleNamespace(num_speculative_tokens=1),
+        ),
+        model_runner=None,
+    )
+    assert _enumerate_mla_prolog_tokens(pcp_worker, long_d192_supported=True) == [
+        8,
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024,
+        2048,
+    ]
+    assert _enumerate_mla_prolog_tokens(pcp_worker, long_d192_supported=False) == [
+        8,
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+    ]
+
+    decode_worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=60, max_num_batched_tokens=360),
+            compilation_config=SimpleNamespace(
+                cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+                cudagraph_capture_sizes=[6, 12, 18, 360],
+                compile_sizes=[],
+            ),
+            model_config=SimpleNamespace(enforce_eager=False),
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+            speculative_config=SimpleNamespace(num_speculative_tokens=5),
+            uniform_decode_query_len=6,
+            get_decode_cudagraph_query_lens=lambda q: [q],
+        ),
+        model_runner=None,
+    )
+    assert _enumerate_mla_prolog_tokens(decode_worker, long_d192_supported=True) == [
+        6,
+        8,
+        12,
+        16,
+        18,
+        32,
+        64,
+        128,
+        256,
+        360,
+        512,
+    ]
