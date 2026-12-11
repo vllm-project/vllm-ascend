@@ -26,10 +26,12 @@ from vllm.forward_context import ForwardContext, override_forward_context
 
 from vllm_ascend.distributed import parallel_state
 from vllm_ascend.ops.vocab_parallel_embedding import (
+    DP_EMBEDDING_CAPTURE_BUCKET,
     AscendLogitsProcessor,
     AscendParallelLMHead,
     AscendVocabParallelEmbedding,
     VocabParallelMode,
+    _dp_bucket_embedding,
     _resolve_vocab_parallel_plan,
 )
 
@@ -373,6 +375,43 @@ def _exchange_embedding(monkeypatch, mode, tp_rank=0, tp_size=1, exchange_rank=0
     layer.weight_loader(layer.weight, weight)
     assert layer.parallel_mode is mode
     return layer, weight
+
+
+def test_embedding_dp_bucket_keeps_owner_rows_and_shadow_input(monkeypatch):
+    layer, weight = _exchange_embedding(monkeypatch, VocabParallelMode.FINE_GRAINED)
+    # Both DP replicas replay four rows. Their real row counts differ and
+    # the last IDs are the existing shadow rows supplied by the graph.
+    ids = torch.tensor([[1, 5, 0, 0], [2, 6, 7, 0]])
+    original = ids.clone()
+
+    def run(bucket, span):
+        padded = torch.nn.functional.pad(ids, (0, span - ids.shape[1]))
+        all_rows = padded.flatten()
+
+        def gather(input_, dim):
+            assert dim == 0
+            torch.testing.assert_close(input_, padded[0])
+            return all_rows
+
+        def scatter(input_, dim):
+            assert dim == 0
+            expected_shard = weight[all_rows] * (all_rows < layer.num_embeddings_per_partition).unsqueeze(-1)
+            torch.testing.assert_close(input_, expected_shard)
+            return weight[padded[0]]
+
+        monkeypatch.setattr(layer.token_exchange_group, "all_gather", gather, raising=False)
+        monkeypatch.setattr(layer.token_exchange_group, "reduce_scatter", scatter, raising=False)
+        context = ForwardContext({"model.embed_tokens": layer}, {}, {})
+        if bucket is not None:
+            context.additional_kwargs[DP_EMBEDDING_CAPTURE_BUCKET] = bucket
+        with override_forward_context(context):
+            return _dp_bucket_embedding(ids[0], layer.weight, "model.embed_tokens")
+
+    expected = weight[ids[0]]
+    torch.testing.assert_close(run(None, 8), expected)
+    torch.testing.assert_close(run(("model.embed_tokens", 4), 4), expected)
+    torch.testing.assert_close(run(("model.embed_tokens", 3), 8), expected)
+    torch.testing.assert_close(ids, original)
 
 
 @pytest.mark.parametrize(

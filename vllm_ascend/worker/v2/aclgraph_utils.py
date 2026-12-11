@@ -49,6 +49,7 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+from vllm_ascend.ops.vocab_parallel_embedding import DP_EMBEDDING_CAPTURE_BUCKET
 from vllm_ascend.utils import use_updatable_graph, vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -219,6 +220,21 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         graph.update(self.update_stream, resolved_tasks)
         return ret
 
+    def _dp_embedding_capture_layer(self, model: nn.Module, model_state: ModelState, pcp_manager: Any) -> str | None:
+        if (
+            getattr(self, "cudagraph_mode", None) != CUDAGraphMode.FULL_DECODE_ONLY
+            or self.varlen_decode
+            or pcp_manager is not None
+            or model_state.supports_mm_inputs
+        ):
+            return None
+
+        from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3SparseForCausalLM
+
+        if isinstance(model, MiniMaxM3SparseForCausalLM):
+            return model.model.dp_embedding_layer_name
+        return None
+
     def capture(
         self,
         model: nn.Module,
@@ -237,7 +253,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
-        model = ModelWithContext(model, device_metadata=metadata)
+        embedding_capture_layer = self._dp_embedding_capture_layer(model, model_state, pcp_manager)
+        model = ModelWithContext(model, device_metadata=metadata, embedding_capture_layer=embedding_capture_layer)
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.34.0") else {"pp_handler": pp_handler}
         try:
@@ -267,12 +284,39 @@ class ModelWithContext(nn.Module):
     so we can inherit vllm's CudaGraphManager._capture_full_graph.
     """
 
-    def __init__(self, original_model, is_draft_model=False, is_draft_model_prefill=False, device_metadata=None):
+    def __init__(
+        self,
+        original_model,
+        is_draft_model=False,
+        is_draft_model_prefill=False,
+        device_metadata=None,
+        *,
+        embedding_capture_layer: str | None = None,
+    ):
         super().__init__()
         self.original_model = original_model
         self.is_draft_model = is_draft_model
         self.is_draft_model_prefill = is_draft_model_prefill
         self.device_metadata = device_metadata
+        self.embedding_capture_layer = embedding_capture_layer
+
+    @staticmethod
+    def _has_shared_embedding_bucket(
+        input_ids: torch.Tensor | None, inputs_embeds: torch.Tensor | None, dp_metadata: Any
+    ) -> bool:
+        if input_ids is None or input_ids.ndim != 1 or inputs_embeds is not None or dp_metadata is None:
+            return False
+        # Capture constructs both the input buffer view and this CPU vector
+        # from the same uniform FULL descriptor, before any shadow padding.
+        num_tokens = input_ids.shape[0]
+        dp_tokens = dp_metadata.num_tokens_across_dp_cpu
+        return (
+            num_tokens > 0
+            and dp_tokens.device.type == "cpu"
+            and dp_tokens.ndim == 1
+            and dp_tokens.numel() > 1
+            and bool(torch.all(dp_tokens == num_tokens))
+        )
 
     def forward(self, *args, **kwargs):
         forward_context = get_forward_context()
@@ -287,11 +331,27 @@ class ModelWithContext(nn.Module):
         if self.is_draft_model_prefill:
             _EXTRA_CTX.is_draft_model_prefill = True
 
+        bucket = None
+        if self.embedding_capture_layer is not None and self._has_shared_embedding_bucket(
+            kwargs.get("input_ids"), kwargs.get("inputs_embeds"), forward_context.dp_metadata
+        ):
+            bucket = (self.embedding_capture_layer, kwargs["input_ids"].shape[0])
+
+        previous_bucket = None
+        if bucket is not None:
+            previous_bucket = forward_context.additional_kwargs.get(DP_EMBEDDING_CAPTURE_BUCKET)
         try:
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
+            if bucket is not None:
+                forward_context.additional_kwargs[DP_EMBEDDING_CAPTURE_BUCKET] = bucket
             return self.original_model(*args, **kwargs)
         finally:
+            if bucket is not None:
+                if previous_bucket is None:
+                    forward_context.additional_kwargs.pop(DP_EMBEDDING_CAPTURE_BUCKET, None)
+                else:
+                    forward_context.additional_kwargs[DP_EMBEDDING_CAPTURE_BUCKET] = previous_bucket
             # Breakable PIECEWISE records metadata events before capture.
             # run_pw_graph retires unused producers after the last segment closes.
             if self.device_metadata is not None and (

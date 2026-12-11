@@ -124,6 +124,11 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _quantize_index_int8
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
+from vllm_ascend.ops.vocab_parallel_embedding import (
+    AscendVocabParallelEmbedding,
+    VocabParallelMode,
+    supports_dp_embedding_capture_bucket,
+)
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, vllm_version_is
 from vllm_ascend.worker.v2.pp_transport import (
@@ -1191,6 +1196,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
 @support_torch_compile
 class MiniMaxM3Model(nn.Module, EagleModelMixin):
     fall_back_to_pt_during_load = False
+    dp_embedding_layer_name: str | None = None
     # vLLM #50514 validates and relays the model's existing PP aux payload.
     supports_aux_hidden_states_over_pp = True
     AUX_HIDDEN_STATE_KEY = "pp_transport_aux_hidden_states_"
@@ -1220,6 +1226,18 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             )
         else:
             self.embed_tokens = PPMissingLayer()
+        if (
+            isinstance(self.embed_tokens, AscendVocabParallelEmbedding)
+            and self.embed_tokens.parallel_mode is VocabParallelMode.FINE_GRAINED
+            and self.embed_tokens.weight.dtype is torch.bfloat16
+            and supports_dp_embedding_capture_bucket(vllm_config)
+        ):
+            layer_name = f"{prefix}.embed_tokens"
+            static_context = vllm_config.compilation_config.static_forward_context
+            if layer_name in static_context:
+                raise ValueError(f"Duplicate MiniMax embedding layer name: {layer_name}")
+            static_context[layer_name] = self.embed_tokens
+            self.dp_embedding_layer_name = layer_name
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             text_config.num_hidden_layers,
@@ -1244,6 +1262,10 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self.dp_embedding_layer_name is not None and is_forward_context_available():
+            return torch.ops.vllm.ascend_dp_bucket_embedding(
+                input_ids, self.embed_tokens.weight, self.dp_embedding_layer_name
+            )
         return self.embed_tokens(input_ids)
 
     def forward(
