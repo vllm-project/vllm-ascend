@@ -156,7 +156,6 @@ def apply_qsa_rope(
     tensor: torch.Tensor,
 ) -> torch.Tensor:
     """Apply RoPE using the QSA head width rather than the main Q/K width."""
-    rotary_dim = int(rotary_emb.rotary_dim)
     cache = rotary_emb._match_cos_sin_cache_dtype(tensor)  # noqa: SLF001
     sections = list(getattr(rotary_emb, "mrope_section", None) or ())
     # Keep the materialized normalization/RoPE boundary portable on Ascend.
@@ -164,6 +163,15 @@ def apply_qsa_rope(
     # has identical semantics and is graph-capturable by the NPU backend.
     safe_positions = positions.clamp(0, cache.shape[0] - 1).contiguous()
     cos_sin = cache[safe_positions]
+    if is_310p() and positions.ndim == 2 and getattr(rotary_emb, "mrope_interleaved", False):
+        # Select the same axis for both halves without strided in-place writes.
+        half = cos_sin.shape[-1] // 2
+        columns = torch.arange(half, device=positions.device, dtype=torch.int32)
+        lane = columns % 3
+        axis1 = (lane == 1) & (columns < sections[1] * 3)
+        axis2 = (lane == 2) & (columns < sections[2] * 3)
+        cos_sin = torch.where(axis2.repeat(2), cos_sin[2], torch.where(axis1.repeat(2), cos_sin[1], cos_sin[0]))
+        return _apply_qsa_rotary(rotary_emb, tensor, *cos_sin.chunk(2, dim=-1))
     cos, sin = cos_sin.chunk(2, dim=-1)
 
     if positions.ndim == 2:
@@ -185,6 +193,11 @@ def apply_qsa_rope(
                 dim=-1,
             )
 
+    return _apply_qsa_rotary(rotary_emb, tensor, cos, sin)
+
+
+def _apply_qsa_rotary(rotary_emb, tensor, cos, sin):
+    rotary_dim = int(rotary_emb.rotary_dim)
     cos = cos.unsqueeze(1)
     sin = sin.unsqueeze(1)
     rotary = tensor[..., :rotary_dim]

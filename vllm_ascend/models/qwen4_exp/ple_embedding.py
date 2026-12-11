@@ -81,6 +81,7 @@ class PLECheckpoint:
                     raise ValueError(f"Inconsistent PLE shard shape {key}")
                 self.shards.append((path, key, self.rows, self.rows + shape[0]))
                 self.rows += shape[0]
+        self._cpu_shard_ends = np.asarray([right for _, _, _, right in self.shards], dtype=np.int64)
         if self.width * 2 > GIB:
             raise ValueError("PLE row exceeds BM mapping size")
         self.weight_names = frozenset(shard[1] for shard in self.shards)
@@ -95,11 +96,12 @@ class PLECheckpoint:
         """Read only the rows owned by this ETP rank from the mapped checkpoint."""
         flat = ids.to(device="cpu", dtype=torch.int64).reshape(-1)
         output = torch.zeros((flat.numel(), self.width), device="cpu", dtype=dtype)
-        owned = (flat >= vocab_start) & (flat < vocab_end)
-        for path, key, left, right in self.shards:
-            positions = (owned & (flat >= left) & (flat < right)).nonzero().flatten()
-            if positions.numel() == 0:
-                continue
+        flat_np = flat.numpy()
+        owned = np.flatnonzero((flat_np >= max(0, vocab_start)) & (flat_np < min(self.rows, vocab_end)))
+        shard_ids = np.searchsorted(self._cpu_shard_ends, flat_np[owned], side="right")
+        for shard_id in np.unique(shard_ids):
+            path, key, left, _ = self.shards[shard_id]
+            positions = torch.from_numpy(owned[shard_ids == shard_id])
             handle = self._cpu_shard_files.get(path)
             if handle is None:
                 handle = safe_open(path, framework="pt", device="cpu")

@@ -18,11 +18,19 @@ def _page_major_index_cache(cache):
     return cache
 
 
-def _write_slots(cache, slots, rows):
-    width = cache.shape[1]
+def _live_slots(slots):
     live = (slots >= 0).nonzero().flatten()
-    slots = slots.index_select(0, live)
-    cache[slots // width, slots % width] = rows.index_select(0, live)
+    return live, slots.index_select(0, live)
+
+
+def _write_slots(cache, mapping, rows):
+    live, slots = mapping
+    width = cache.shape[1]
+    rows = rows.index_select(0, live)
+    if cache.shape[0] == 1 or cache.stride(0) == width * cache.stride(1):
+        cache.view(-1, *cache.shape[2:]).index_copy_(0, slots, rows)
+    else:
+        cache[slots // width, slots % width] = rows
 
 
 def _update_indexer(indexer, hidden, positions, raw, compressed, starts, logical):
@@ -70,13 +78,12 @@ def _update_indexer(indexer, hidden, positions, raw, compressed, starts, logical
             group_ids = raw.logical_positions.index_select(0, closes) // ratio
             group_pages = compressed.block_table[req, group_ids // group_page_size].long()
             group_slots = group_pages * group_page_size + group_ids % group_page_size
-            _write_slots(group_cache, group_slots, group_key)
+            _write_slots(group_cache, _live_slots(group_slots), group_key)
         retained = max(first, stop - raw_cache.shape[1])
-        _write_slots(raw_cache, raw.slot_mapping[retained:stop].long(), token_key[retained:stop])
+        raw_mapping = _live_slots(raw.slot_mapping[retained:stop].long())
+        _write_slots(raw_cache, raw_mapping, token_key[retained:stop])
         if rope_cache is not None:
-            _write_slots(
-                rope_cache, raw.slot_mapping[retained:stop].long(), position_rows[retained:stop, None, :].contiguous()
-            )
+            _write_slots(rope_cache, raw_mapping, position_rows[retained:stop, None, :].contiguous())
     return query, group_cache
 
 
@@ -116,7 +123,7 @@ def sparse_paged_qsa(
         indexer, hidden[:tokens], positions[..., :tokens], raw, compressed, starts, logical
     )
     cache_k, cache_v = cache
-    slots = main.slot_mapping[:tokens].long()
+    slots = _live_slots(main.slot_mapping[:tokens].long())
     _write_slots(cache_k, slots, key[:tokens])
     _write_slots(cache_v, slots, value[:tokens])
     page_size = cache_k.shape[1]
