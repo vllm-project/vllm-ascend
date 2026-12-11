@@ -17,6 +17,8 @@
 
 import os
 
+import pytest
+
 from tests.e2e.conftest import wait_until_npu_memory_free
 from tests.e2e.pull_request.utils import compare_logprobs
 
@@ -76,4 +78,28 @@ def test_qwen3_8_27b_dense_sequence_parallel_tp2_graph(monkeypatch) -> None:
             },
         },
         prompts=PROMPTS,
+    )
+
+
+@wait_until_npu_memory_free(0.7)
+@pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "decode-graph"])
+def test_qwen3_8_27b_w8a8_projection_fusion_tp2(monkeypatch, enforce_eager) -> None:
+    """Compare automatic W8A8 fusion with FlashComm SP against plain eager."""
+    monkeypatch.delenv("HCCL_OP_EXPANSION_MODE", raising=False)
+    compare_logprobs(
+        runner_kwargs={
+            **RUNNER_KWARGS,
+            "model_name": "Eco-Tech/Qwen3.8-27B-w8a8",
+            "quantization": "ascend",
+            "max_model_len": 8192,
+            "max_num_batched_tokens": 8192,
+            "enforce_eager": enforce_eager,
+            "additional_config": {"enable_flashcomm1": True},
+            "compilation_config": {
+                "cudagraph_capture_sizes": [4],
+                "cudagraph_mode": "NONE" if enforce_eager else "FULL_DECODE_ONLY",
+            },
+        },
+        # The long prompt exercises M>=2048; short prompts retain small-M fallback.
+        prompts=["Hello " * 3072, *PROMPTS],
     )

@@ -108,7 +108,10 @@ def _make_layer(layer_type: str = "full_attention", mlp=None, upstream_sp: bool 
     if layer_type == "linear_attention":
         layer.linear_attn = SimpleNamespace(out_proj=SimpleNamespace(reduce_results=True))
     else:
-        layer.self_attn = SimpleNamespace(o_proj=SimpleNamespace(reduce_results=True))
+        layer.self_attn = SimpleNamespace(
+            o_proj=SimpleNamespace(reduce_results=True),
+            qkv_proj=SimpleNamespace(custom_op=None, quant_method=None),
+        )
     layer.mlp = mlp if mlp is not None else SimpleNamespace(down_proj=SimpleNamespace(reduce_results=True))
     return layer
 
@@ -379,3 +382,276 @@ class TestPatchInstallation:
             patch_qwen3_5.Qwen3_5DecoderLayer.__init__(layer, config, "full_attention", prefix="model.layers.0")
 
         assert calls == [(config, "full_attention", "model.layers.0")]
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+@pytest.mark.parametrize("flashcomm", [True, False])
+def test_w8a8_fusion_installs_automatically_with_flashcomm(monkeypatch, tp_size, flashcomm):
+    monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
+    config = _make_vllm_config(tensor_parallel_size=tp_size, enable_flashcomm1=flashcomm)
+    layer = _make_layer()
+    projections = (layer.self_attn.qkv_proj, layer.self_attn.o_proj, layer.mlp.down_proj)
+    for projection in projections:
+        projection.custom_op = None
+        projection.quant_method = object()
+    agmm = patch_qwen3_5.SequenceParallelW8A8AllGatherMMOp
+    mmrs = patch_qwen3_5.SequenceParallelW8A8MMReduceScatterOp
+    with (
+        patch.object(
+            patch_qwen3_5, "get_current_hardware_profile", return_value=SimpleNamespace(supports=lambda cap: True)
+        ),
+        patch.object(agmm, "supports_quant_method", return_value=True),
+        patch.object(mmrs, "supports_quant_method", return_value=True),
+        patch.object(agmm, "__init__", return_value=None) as install_agmm,
+        patch.object(mmrs, "__init__", return_value=None) as install_mmrs,
+    ):
+        _run_layer_init(layer, config, "full_attention", dense_sp=enable_dense_sp(config))
+    if flashcomm and tp_size in (2, 4):
+        install_agmm.assert_called_once()
+        assert install_mmrs.call_count == 2
+        assert isinstance(projections[0].custom_op, agmm)
+        assert all(isinstance(projection.custom_op, mmrs) for projection in projections[1:])
+    else:
+        install_agmm.assert_not_called()
+        install_mmrs.assert_not_called()
+        assert all(projection.custom_op is None for projection in projections)
+
+
+class TestDenseW8A8MMRS:
+    @pytest.mark.parametrize("layer_type", ["full_attention", "linear_attention"])
+    def test_installs_attention_and_down_projection_with_matching_metadata(self, layer_type):
+        layer = _make_layer(layer_type)
+        projection = layer.linear_attn.out_proj if layer_type == "linear_attention" else layer.self_attn.o_proj
+        for linear in (projection, layer.mlp.down_proj):
+            linear.custom_op = None
+            linear.quant_method = object()
+        config = _make_vllm_config()
+        cls = patch_qwen3_5.SequenceParallelW8A8MMReduceScatterOp
+        with (
+            patch.object(
+                patch_qwen3_5,
+                "get_current_hardware_profile",
+                return_value=SimpleNamespace(supports=lambda capability: True),
+            ),
+            patch.object(cls, "supports_quant_method", return_value=True),
+            patch.object(cls, "__init__", return_value=None) as install,
+        ):
+            _run_layer_init(layer, config, layer_type, dense_sp=True)
+        assert isinstance(projection.custom_op, cls)
+        assert isinstance(layer.mlp.down_proj.custom_op, cls)
+        key = ".linear_attn" if layer_type == "linear_attention" else ".self_attn.attn"
+        assert [call.args[1] for call in install.call_args_list] == [key, key]
+        assert all(
+            call.kwargs == {"min_tokens": patch_qwen3_5.DENSE_W8A8_FUSION_MIN_TOKENS} for call in install.call_args_list
+        )
+        assert projection.reduce_results is layer.mlp.down_proj.reduce_results is False
+
+    @pytest.mark.parametrize(
+        "gate", ["hardware", "layer_scale", "quantization", "custom_op", "lora", "pcp", "dcp", "tp8"]
+    )
+    def test_installation_keeps_existing_paths_when_ineligible(self, gate):
+        layer = _make_layer()
+        for linear in (layer.self_attn.o_proj, layer.mlp.down_proj):
+            linear.custom_op = object() if gate == "custom_op" else None
+            linear.quant_method = object()
+        previous = layer.self_attn.o_proj.custom_op
+        layer.layer_scale = gate == "layer_scale"
+        config = _make_vllm_config()
+        if gate == "lora":
+            config.lora_config = object()
+        elif gate == "pcp":
+            config.parallel_config.prefill_context_parallel_size = 2
+        elif gate == "dcp":
+            config.parallel_config.decode_context_parallel_size = 2
+        elif gate == "tp8":
+            config.parallel_config.tensor_parallel_size = 8
+        cls = patch_qwen3_5.SequenceParallelW8A8MMReduceScatterOp
+        profile = SimpleNamespace(supports=lambda capability: gate != "hardware")
+        with (
+            patch.object(patch_qwen3_5, "get_current_hardware_profile", return_value=profile),
+            patch.object(cls, "supports_quant_method", return_value=gate != "quantization"),
+            patch.object(cls, "__init__", return_value=None) as install,
+        ):
+            patch_qwen3_5._install_dense_w8a8_mmrs(layer, config, "model.layers.0")
+        install.assert_not_called()
+        assert layer.self_attn.o_proj.custom_op is previous
+
+    @pytest.mark.parametrize("layer_type", ["full_attention", "linear_attention"])
+    def test_attention_owned_rs_is_not_repeated_by_decoder(self, layer_type):
+        layer = _make_forward_layer(layer_type)
+        attention = layer.linear_attn if layer_type == "linear_attention" else layer.self_attn
+        attention.return_value = torch.full((2, 2), 3.0)
+        owner = object.__new__(patch_qwen3_5.SequenceParallelW8A8MMReduceScatterOp)
+        projection = SimpleNamespace(custom_op=owner)
+        if layer_type == "linear_attention":
+            attention.out_proj = projection
+        else:
+            attention.o_proj = projection
+        with (
+            patch.object(patch_qwen3_5, "sp_all_gather", return_value=torch.ones(4, 2)),
+            patch.object(patch_qwen3_5, "sp_reduce_scatter", side_effect=lambda x: x[:2]) as scatter,
+        ):
+            output, residual = layer.forward(torch.zeros(2, 2), torch.zeros(2, 2), torch.zeros(4, dtype=torch.long))
+        assert scatter.call_count == 1  # Only the unfused dense down projection.
+        assert output.shape == residual.shape == (2, 2)
+
+    def test_down_projection_owned_rs_is_not_repeated_by_mlp(self):
+        owner = object.__new__(patch_qwen3_5.SequenceParallelW8A8MMReduceScatterOp)
+
+        class Projection:
+            custom_op = owner
+
+            def __call__(self, x):
+                assert x.shape == (4, 2)
+                return torch.full((2, 2), 7.0), None
+
+        mlp = SimpleNamespace(gate_up_proj=lambda x: (x, None), act_fn=lambda x: x, down_proj=Projection())
+        with (
+            patch.object(patch_qwen3_5, "sp_all_gather", return_value=torch.ones(4, 2)),
+            patch.object(patch_qwen3_5, "sp_reduce_scatter") as scatter,
+        ):
+            output = patch_qwen3_5._sequence_parallel_dense_mlp_forward(mlp, torch.ones(2, 2))
+        scatter.assert_not_called()
+        torch.testing.assert_close(output, torch.full((2, 2), 7.0))
+
+
+class TestDenseW8A8AGMM:
+    @pytest.mark.parametrize("layer_type", ["full_attention", "linear_attention"])
+    def test_installs_only_full_attention_qkv(self, layer_type):
+        layer = _make_layer(layer_type)
+        layer.mlp.gate_up_proj = SimpleNamespace(custom_op=None, quant_method=object())
+        if layer_type == "full_attention":
+            layer.self_attn.qkv_proj = SimpleNamespace(custom_op=None, quant_method=object())
+        else:
+            layer.linear_attn.in_proj_qkvz = SimpleNamespace(custom_op=None, quant_method=object())
+            layer.linear_attn.in_proj_ba = SimpleNamespace(custom_op=None, quant_method=object())
+        cls = patch_qwen3_5.SequenceParallelW8A8AllGatherMMOp
+        with (
+            patch.object(
+                patch_qwen3_5, "get_current_hardware_profile", return_value=SimpleNamespace(supports=lambda cap: True)
+            ),
+            patch.object(cls, "supports_quant_method", return_value=True),
+            patch.object(cls, "__init__", return_value=None) as install,
+        ):
+            patch_qwen3_5._install_dense_w8a8_agmm(layer, _make_vllm_config(), "model.layers.3")
+        assert layer.mlp.gate_up_proj.custom_op is None
+        if layer_type == "full_attention":
+            assert isinstance(layer.self_attn.qkv_proj.custom_op, cls)
+            install.assert_called_once_with(
+                layer.self_attn.qkv_proj,
+                "model.layers.3.self_attn.attn",
+                min_tokens=patch_qwen3_5.DENSE_W8A8_FUSION_MIN_TOKENS,
+            )
+        else:
+            assert layer.linear_attn.in_proj_qkvz.custom_op is None
+            assert layer.linear_attn.in_proj_ba.custom_op is None
+            install.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "gate", ["hardware", "lora", "pcp", "dcp", "custom", "gather_output", "disable_tp", "quant", "tp8"]
+    )
+    def test_installation_guards(self, gate):
+        layer = _make_layer()
+        previous = object() if gate == "custom" else None
+        for owner, name in [(layer.self_attn, "qkv_proj"), (layer.mlp, "gate_up_proj")]:
+            setattr(
+                owner,
+                name,
+                SimpleNamespace(
+                    custom_op=previous,
+                    gather_output=gate == "gather_output",
+                    disable_tp=gate == "disable_tp",
+                    quant_method=object(),
+                ),
+            )
+        config = _make_vllm_config()
+        config.lora_config = object() if gate == "lora" else None
+        config.parallel_config.prefill_context_parallel_size = 2 if gate == "pcp" else 1
+        config.parallel_config.decode_context_parallel_size = 2 if gate == "dcp" else 1
+        if gate == "tp8":
+            config.parallel_config.tensor_parallel_size = 8
+        cls = patch_qwen3_5.SequenceParallelW8A8AllGatherMMOp
+        with (
+            patch.object(
+                patch_qwen3_5,
+                "get_current_hardware_profile",
+                return_value=SimpleNamespace(supports=lambda cap: gate != "hardware"),
+            ),
+            patch.object(cls, "supports_quant_method", return_value=gate != "quant"),
+            patch.object(cls, "__init__", return_value=None) as install,
+        ):
+            patch_qwen3_5._install_dense_w8a8_agmm(layer, config, "model.layers.3")
+        install.assert_not_called()
+        assert layer.self_attn.qkv_proj.custom_op is previous
+
+    @pytest.mark.parametrize("mmrs", [True, False])
+    def test_mlp_keeps_plain_all_gather_with_optional_mmrs(self, mmrs):
+        rs_owner = object.__new__(patch_qwen3_5.SequenceParallelW8A8MMReduceScatterOp) if mmrs else None
+
+        class Gate:
+            custom_op = None
+
+            def __call__(self, x):
+                assert x.shape[0] == 4
+                return torch.ones(4, 2), None
+
+        class Down:
+            custom_op = rs_owner
+
+            def __call__(self, x):
+                assert x.shape[0] == 4
+                return (x[:2] if mmrs else x), None
+
+        mlp = SimpleNamespace(gate_up_proj=Gate(), act_fn=lambda x: x, down_proj=Down())
+        with (
+            patch.object(patch_qwen3_5, "sp_all_gather", side_effect=lambda x: x.repeat(2, 1)) as gather,
+            patch.object(patch_qwen3_5, "sp_reduce_scatter", side_effect=lambda x: x[:2]) as scatter,
+        ):
+            result = patch_qwen3_5._sequence_parallel_dense_mlp_forward(mlp, torch.ones(2, 2))
+        assert result.shape == (2, 2)
+        gather.assert_called_once()
+        assert scatter.call_count == int(not mmrs)
+
+    @pytest.mark.parametrize("layer_type", ["full_attention", "linear_attention"])
+    def test_decoder_skips_only_full_attention_input_gather(self, layer_type):
+        layer = _make_forward_layer(layer_type)
+        owner = object.__new__(patch_qwen3_5.SequenceParallelW8A8AllGatherMMOp)
+        attention = layer.self_attn if layer_type == "full_attention" else layer.linear_attn
+        attention.qkv_proj = SimpleNamespace(custom_op=owner)
+        with (
+            patch.object(patch_qwen3_5, "sp_all_gather", return_value=torch.ones(4, 2)) as gather,
+            patch.object(patch_qwen3_5, "sp_reduce_scatter", side_effect=lambda x: x[:2]),
+            patch.object(patch_qwen3_5, "_sequence_parallel_dense_mlp_forward", return_value=torch.ones(2, 2)),
+        ):
+            layer.forward(torch.ones(2, 2), torch.ones(2, 2), torch.zeros(3, dtype=torch.long))
+        assert gather.call_count == int(layer_type == "linear_attention")
+        assert attention.call_args.kwargs["hidden_states"].shape[0] == (2 if layer_type == "full_attention" else 3)
+
+    def test_qkv_trims_padding_before_rope_and_attention(self):
+        owner = object.__new__(patch_qwen3_5.SequenceParallelW8A8AllGatherMMOp)
+        qkv = SimpleNamespace(custom_op=owner)
+
+        class Projection:
+            custom_op = qkv.custom_op
+
+            def __call__(self, x):
+                return torch.ones(4, 6), None
+
+        attention = SimpleNamespace(
+            qkv_proj=Projection(),
+            config=SimpleNamespace(model_type="qwen3_next"),
+            attn_output_gate=False,
+            q_size=2,
+            kv_size=2,
+            num_heads=1,
+            num_kv_heads=1,
+            head_dim=2,
+            q_norm=lambda x: x,
+            k_norm=lambda x: x,
+            rotary_emb=lambda positions, q, k: (q, k),
+            attn=MagicMock(side_effect=lambda q, k, v: v),
+            o_proj=lambda x: (x, None),
+        )
+        output = patch_qwen3_5.AscendQwen3NextAttention.forward(attention, torch.arange(3), torch.ones(2, 2))
+        assert output.shape == (3, 2)
+        assert all(x.shape[0] == 3 for x in attention.attn.call_args.args)

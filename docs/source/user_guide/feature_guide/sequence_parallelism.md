@@ -145,6 +145,32 @@ The current eligibility matrix is:
 | **Forward context** | Must exist with nonempty `attn_metadata` | Must exist with nonempty SWA `attn_metadata` | Must satisfy the pure-prefill check |
 | **Underlying interface** | `npu_mm_reduce_scatter_base` | `npu_mm_reduce_scatter_base` | `npu_quant_mm_reduce_scatter` |
 
+#### Qwen3.8 W8A8 projection fusion
+
+With `additional_config.enable_flashcomm1=true`, eligible dynamic INT8 W8A8
+projections in the dense `qwen3_5_text` SP path automatically use fused
+communication and MatMul. No separate fusion configuration is required.
+The 27B integration requires TP2/TP4, PP1 and operand M >= 2048; smaller M,
+TP8 and unsupported projections retain the ordinary path.
+
+- Full Attention `qkv_proj` uses AllGather + INT8 MatMul. FFN gate/up and
+  GDN input projections retain their existing AllGather path.
+- Eligible FFN `down_proj` and attention output projections use INT8 MatMul +
+  ReduceScatter. The tested checkpoint's BF16 GDN outputs retain their original path.
+
+AGMM counts the gathered, padded rows; MMRS checks input rows before RS
+padding. Dispatch is independent of scheduling phase, allowing large
+prefill/mixed batches to fuse. Tested C8/C32 pure-decode batches fall below
+the threshold. Each installed projection owns its collective on fused and
+fallback paths, so the decoder/MLP does not repeat it.
+
+The adapters check A2/A3 hardware capability, native INT8 APIs, dynamic
+W8A8 method, weight/scale layout, bias and projection ownership. Ineligible
+LoRA, context-parallel and layer-scaling configurations retain the ordinary path.
+Performance measurements cover A3 TP2/TP4 only; see
+[PR #24919](https://github.com/vllm-project/vllm-ascend/pull/24919)
+for prefill and end-to-end results and measured conditions.
+
 ### FlashComm switch (Ascend only)
 
 vLLM Ascend enables SP MoE through the FlashComm switch. The switch is still

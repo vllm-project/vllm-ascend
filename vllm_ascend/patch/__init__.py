@@ -1451,6 +1451,26 @@
 #       for regular and online-quantized loading, migrate parameter producers
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
+
+# ** File: worker/patch_qwen3_5.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `Qwen3_5DecoderLayer` dense sequence-parallel output projections
+#    Why:
+#       Dense Qwen3.8 W8A8 projections need to own their ReduceScatter when
+#       FlashComm1 selects GEMM-communication fusion; upstream has no platform hook.
+#    How:
+#       Install the INT8 MMRS op on supported output projections and skip the
+#       external RS on both fused and fallback paths, retaining the SP layout.
+#       Eligible full-attention QKV automatically installs an INT8 AGMM column
+#       op, skipping the external AG on fused and fallback paths.
+#       Trim QKV padding before RoPE; FFN and GDN retain plain input AG.
+#    Related PR (if no, explain why):
+#       No upstream PR; this adapts the Ascend-only INT8 MMRS operator.
+#    Future Plan:
+#       Move the communication ownership into an upstream row-linear SP hook
+#       once available, then remove the model-specific installation logic.
+#       Do the same for column-linear SP input hooks (AG wiring follows
+#       vllm-ascend PR #21715, extended for dynamic W8A8).
 #
 # ** File: platform/patch_qwen4_config.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

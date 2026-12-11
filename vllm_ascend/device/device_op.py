@@ -426,6 +426,32 @@ class BaseDeviceAdaptor:
         )
 
     @staticmethod
+    def npu_all_gather_base_mm(
+        x1: torch.Tensor,
+        x2: torch.Tensor,
+        hcom: str,
+        world_size: int,
+        *,
+        x1_scale: torch.Tensor,
+        x2_scale: torch.Tensor,
+        output_dtype: torch.dtype,
+        gather_output: bool = True,
+        comm_mode: str = "aiv",
+    ):
+        """A2/A3 quantized AGMM, preserving the native gathered output."""
+        return torch_npu.npu_all_gather_base_mm(
+            x1,
+            x2,
+            hcom,
+            world_size,
+            x1_scale=x1_scale,
+            x2_scale=x2_scale,
+            output_dtype=output_dtype,
+            gather_output=gather_output,
+            comm_mode=comm_mode,
+        )
+
+    @staticmethod
     def npu_dynamic_quant(
         hidden_states: torch.Tensor,
         dynamic_scale: torch.Tensor | None = None,

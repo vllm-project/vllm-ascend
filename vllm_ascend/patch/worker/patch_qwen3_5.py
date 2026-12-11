@@ -46,7 +46,9 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
 )
+from vllm_ascend.ops.agmm import SequenceParallelW8A8AllGatherMMOp
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
+from vllm_ascend.ops.mmrs import SequenceParallelW8A8MMReduceScatterOp
 from vllm_ascend.utils import vllm_version_is
 
 _GDN_PATCH_TARGET = _GDNBaseCls
@@ -74,6 +76,10 @@ def _flashcomm_switch_enabled(vllm_config) -> bool:
 # FlashComm switch on Ascend. The Qwen3.5 dense family covers Qwen3.5-27B,
 # Qwen3.6-27B and Qwen3.8-27B dense checkpoints (model_type "qwen3_5_text").
 DENSE_SP_MODEL_TYPES = ("qwen3_5_text",)
+
+# Global operand rows, including SP padding. Scoped to the 27B dense W8A8
+# integration; the same gate covers QKV, FFN down and full-attention output.
+DENSE_W8A8_FUSION_MIN_TOKENS = 2048
 
 
 def enable_dense_sp(vllm_config=None) -> bool:
@@ -138,6 +144,8 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
         self, positions: torch.Tensor, hidden_states: torch.Tensor | QuantizedActivation, output: torch.Tensor = None
     ):
         qkv, _ = self.qkv_proj(hidden_states)
+        if isinstance(getattr(self.qkv_proj, "custom_op", None), SequenceParallelW8A8AllGatherMMOp):
+            qkv = qkv[: positions.shape[-1]]
         if _uses_multimodal_rope(self):
             # MRV2 MTP uses 1D text positions; the fused kernel reads three planes.
             if positions.ndim == 1:
@@ -195,13 +203,15 @@ def _sequence_parallel_dense_mlp_forward(mlp: torch.nn.Module, hidden_states: to
 
     ``gate_up_proj``/``down_proj`` keep their TP weight shards, so every rank
     must see the same (padded) token rows: all-gather the shard, run the
-    column-parallel / row-parallel GEMMs (``down_proj.reduce_results=False``
-    leaves partial sums) and reduce-scatter back to the rank-local shard.
+    column-parallel / row-parallel GEMMs and reduce-scatter back to the
+    rank-local shard. An installed MMRS projection already owns that RS.
     """
     hidden_states = sp_all_gather(hidden_states)
     gate_up, _ = mlp.gate_up_proj(hidden_states)
     hidden_states = mlp.act_fn(gate_up)
     hidden_states, _ = mlp.down_proj(hidden_states)
+    if isinstance(getattr(mlp.down_proj, "custom_op", None), SequenceParallelW8A8MMReduceScatterOp):
+        return hidden_states
     return sp_reduce_scatter(hidden_states)
 
 
@@ -250,7 +260,11 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
             # Attention (full and GDN) needs the full token sequence; the
             # sequence-parallel output projection above it leaves partial
             # sums that the reduce-scatter below completes on the shard.
-            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+            qkv_owns_ag = self.layer_type == "full_attention" and isinstance(
+                getattr(self.self_attn.qkv_proj, "custom_op", None), SequenceParallelW8A8AllGatherMMOp
+            )
+            if not qkv_owns_ag:
+                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
         if self.layer_type == "linear_attention":
             hidden_states = self.linear_attn(hidden_states=hidden_states)
@@ -269,7 +283,9 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                 hidden_states = hidden_states * (self.attn_layer_scale.to(hidden_states.dtype) + 1)
 
         if use_sp:
-            hidden_states = sp_reduce_scatter(hidden_states)
+            projection = self.linear_attn.out_proj if self.layer_type == "linear_attention" else self.self_attn.o_proj
+            if not isinstance(getattr(projection, "custom_op", None), SequenceParallelW8A8MMReduceScatterOp):
+                hidden_states = sp_reduce_scatter(hidden_states)
 
         # Fully Connected
         if use_sp or isinstance(self.mlp, Qwen3NextSparseMoeBlock):
@@ -330,6 +346,77 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
         self.self_attn.o_proj.reduce_results = False
     if not isinstance(self.mlp, Qwen3NextSparseMoeBlock):
         self.mlp.down_proj.reduce_results = False
+    _install_dense_w8a8_mmrs(self, vllm_config, prefix)
+    _install_dense_w8a8_agmm(self, vllm_config, prefix)
+
+
+def _install_dense_w8a8_agmm(layer, vllm_config: VllmConfig, prefix: str) -> None:
+    """Full-attention QKV owns AG independently of output RS projections.
+
+    Follows PR #21715's SP layout. Remove this wiring when upstream exposes
+    an input-projection communication hook. FFN and GDN retain plain input AG.
+    """
+    if layer.layer_type != "full_attention":
+        return
+    if not get_current_hardware_profile().supports(HardwareCapability.ALL_GATHER_MM_INT8):
+        return
+    if getattr(vllm_config, "lora_config", None) is not None:
+        return
+    parallel_config = vllm_config.parallel_config
+    if (
+        parallel_config.tensor_parallel_size not in SequenceParallelW8A8AllGatherMMOp.SUPPORTED_TP_SIZES
+        or getattr(parallel_config, "prefill_context_parallel_size", 1) != 1
+        or getattr(parallel_config, "decode_context_parallel_size", 1) != 1
+    ):
+        return
+    projection = layer.self_attn.qkv_proj
+    if (
+        getattr(projection, "custom_op", None) is not None
+        or getattr(projection, "gather_output", False)
+        or getattr(projection, "disable_tp", False)
+    ):
+        return
+    if SequenceParallelW8A8AllGatherMMOp.supports_quant_method(getattr(projection, "quant_method", None)):
+        projection.custom_op = SequenceParallelW8A8AllGatherMMOp(
+            projection, f"{prefix}.self_attn.attn", min_tokens=DENSE_W8A8_FUSION_MIN_TOKENS
+        )
+
+
+def _install_dense_w8a8_mmrs(layer, vllm_config: VllmConfig, prefix: str) -> None:
+    """Install eligible quantized MMRS projections in dense FlashComm SP.
+
+    The projection owns RS on both its fused and fallback paths. Keep the
+    existing decoder patch as the layout owner until upstream exposes a
+    platform hook for SP output-projection communication.
+    """
+    if not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_INT8):
+        return
+    if getattr(vllm_config, "lora_config", None) is not None:
+        return
+    parallel_config = vllm_config.parallel_config
+    if (
+        parallel_config.tensor_parallel_size not in SequenceParallelW8A8MMReduceScatterOp.SUPPORTED_TP_SIZES
+        or getattr(parallel_config, "prefill_context_parallel_size", 1) != 1
+        or getattr(parallel_config, "decode_context_parallel_size", 1) != 1
+    ):
+        return
+    # Layer scaling currently sits between the projection and the decoder RS.
+    if getattr(layer, "layer_scale", False):
+        return
+    if layer.layer_type == "linear_attention":
+        attention_projection = layer.linear_attn.out_proj
+        attention_layer_name = f"{prefix}.linear_attn"
+    else:
+        attention_projection = layer.self_attn.o_proj
+        attention_layer_name = f"{prefix}.self_attn.attn"
+    for projection in (attention_projection, layer.mlp.down_proj):
+        if getattr(projection, "custom_op", None) is not None:
+            continue
+        if not SequenceParallelW8A8MMReduceScatterOp.supports_quant_method(getattr(projection, "quant_method", None)):
+            continue
+        projection.custom_op = SequenceParallelW8A8MMReduceScatterOp(
+            projection, attention_layer_name, min_tokens=DENSE_W8A8_FUSION_MIN_TOKENS
+        )
 
 
 if Qwen3_5MultiTokenPredictor is not None:
