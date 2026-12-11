@@ -1195,7 +1195,11 @@ class NPUWorker(GPUWorker):
                 # skipping it: every kernel still compiles, so the warmup keeps
                 # covering the decode/spec-decode paths; only the largest batch
                 # shape is not exercised under pressure.
-                warmup_headroom = 8 << 30  # bytes; measured full-size transient
+                # The dummy forwards need their own transient on top of whatever is
+                # still free, so the headroom must exceed that transient rather than
+                # equal it: a free-memory reading just below the requirement has to
+                # scale the batch down too.
+                warmup_headroom = 16 << 30  # bytes; transient plus a margin
                 free_bytes = torch.npu.mem_get_info()[0]
                 original_max_num_tokens = self.model_runner.max_num_tokens
                 if free_bytes < warmup_headroom:
@@ -1211,6 +1215,12 @@ class NPUWorker(GPUWorker):
                     torch.npu.empty_cache()
                     with eplb.suppress() if eplb is not None else nullcontext():
                         warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+                except torch.OutOfMemoryError:
+                    # A warmup is an optimization, never a reason to fail engine
+                    # startup: fall back to compiling those kernels on first use.
+                    logger.warning(
+                        "V2 warmup ran out of NPU memory; skipped it. The kernels will compile on first use."
+                    )
                 finally:
                     self.model_runner.max_num_tokens = original_max_num_tokens
                     torch.npu.empty_cache()

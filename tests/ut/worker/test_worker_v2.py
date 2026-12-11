@@ -552,7 +552,7 @@ class TestNPUWorkerV2(TestBase):
             patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config),
             patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
             patch("vllm_ascend.worker.worker.set_random_seed"),
-            # 2 GiB free against the 8 GiB full-size transient: a quarter fits.
+            # 2 GiB free against the 16 GiB headroom: an eighth fits.
             patch.object(torch.npu, "mem_get_info", return_value=(2 << 30, 64 << 30)),
             patch.object(torch.npu, "empty_cache"),
         ):
@@ -583,8 +583,61 @@ class TestNPUWorkerV2(TestBase):
 
             mock_warmup_kernels.assert_called_once()
             # Scaled to 2/8 of 8192 while warming, restored afterwards.
-            assert seen_max_num_tokens == [2048]
+            assert seen_max_num_tokens == [1024]
             assert worker.model_runner.max_num_tokens == 8192
+
+    def test_compile_or_warm_up_model_survives_warmup_oom(self):
+        """A warmup OOM must not fail engine startup.
+
+        Warming up is an optimization; when the dummy forwards cannot fit, the
+        kernels compile on first use instead. The batch limit is restored and
+        the allocator cache is emptied either way.
+        """
+        from vllm_ascend.worker.worker import NPUWorker
+
+        ascend_config = SimpleNamespace(
+            ascend_compilation_config=SimpleNamespace(enable_npugraph_ex=False),
+            enable_cpu_binding=False,
+        )
+        with (
+            patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
+            patch.object(NPUWorker, "_warm_up_atb"),
+            patch.object(kw_module, "kernel_warmup"),
+            patch("vllm.triton_utils.HAS_TRITON", True),
+            patch("vllm_ascend.utils.lmhead_tp_enable", return_value=False),
+            patch("vllm.v1.worker.gpu.warmup.warmup_kernels") as mock_warmup_kernels,
+            patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config),
+            patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
+            patch("vllm_ascend.worker.worker.set_random_seed"),
+            patch.object(torch.npu, "mem_get_info", return_value=(4 << 30, 64 << 30)),
+            patch.object(torch.npu, "empty_cache") as mock_empty_cache,
+        ):
+            profile.return_value = get_hardware_profile(AscendDeviceType.A2)
+            worker = NPUWorker()
+            worker.model_runner = MagicMock()
+            worker.model_runner.supports_v2_triton_warmup.return_value = True
+            worker.model_runner._finegrained_tp_requires_graph = False
+            worker.model_runner.max_num_tokens = 8192
+            worker.vllm_config = MagicMock(attention_config=AttentionConfig())
+            worker.vllm_config.kernel_config = MagicMock()
+            worker.vllm_config.kernel_config.enable_jit_warmup = True
+            worker.model_config = MagicMock()
+            worker.model_config.enforce_eager = True
+            worker.model_config.seed = 12345
+            worker.cache_config = MagicMock()
+            worker.cache_config.kv_cache_memory_bytes = 1024
+            worker.vllm_config.compilation_config = MagicMock()
+            worker.vllm_config.compilation_config.compile_sizes = []
+            worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
+            worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+            worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
+            mock_warmup_kernels.side_effect = torch.OutOfMemoryError("NPU out of memory")
+
+            worker.compile_or_warm_up_model()  # must not raise
+
+            mock_warmup_kernels.assert_called_once()
+            assert worker.model_runner.max_num_tokens == 8192
+            assert mock_empty_cache.called
 
 
 class TestNPUWorkerV2WeightUpdate(TestBase):
