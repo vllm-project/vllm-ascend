@@ -449,6 +449,25 @@
 #       supports local drafter models with PP > 1, or moves the PP validation to a
 #       separate hook that can be overridden per-model-type.
 #
+# ** 17a. File: platform/patch_responses_min_tokens.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.entrypoints.openai.responses.protocol.ResponsesRequest.to_sampling_params`
+#    Why:
+#       Motor marks the prefill request with kv_transfer_params so that the
+#       prefill node can provide its KV cache to the decode node. It requests
+#       one non-EOS token by setting min_tokens=1 and max_output_tokens=1.
+#       vLLM 0.34 forwards the KV parameters but drops min_tokens. If the first
+#       token is EOS, the Mooncake pull connector returns no KV handoff metadata
+#       because it requires the prefill request to finish at the length limit.
+#    How:
+#       If ResponsesRequest lacks min_tokens, register it as an integer with
+#       default 0. Forward a nonzero value to SamplingParams and run vLLM's
+#       bounds checks against the effective output budget.
+#    Related PR (if no, explain why):
+#       https://github.com/vllm-project/vllm/pull/71191
+#    Future Plan:
+#       Remove when all vLLM versions supported by this branch include #71191.
+#
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.speculative.SpeculativeConfig.hf_config_override`
