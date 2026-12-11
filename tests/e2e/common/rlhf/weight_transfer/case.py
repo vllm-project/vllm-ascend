@@ -86,6 +86,52 @@ class WeightUpdateModelCase:
         ]
 
 
+def _step5_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import Step5WeightSource
+
+    return Step5WeightSource(case, device)
+
+
+STEP5_CASE = WeightUpdateModelCase(
+    id="step5-vl-tp2",
+    model="stepfun-ai/Step-5-Preview-BF16",
+    hf_overrides={
+        "text_config": {
+            # Keep three sliding-attention layers and one full-attention DSA/MoE layer.
+            "num_hidden_layers": 4,
+            "layer_types": ["sliding_attention"] * 3 + ["full_attention"],
+            "rope_theta": [10_000.0] * 3 + [10_000_000.0],
+            "partial_rotary_factors": [1.0] * 3 + [1 / 3],
+            "swiglu_limits": [7.0] * 4,
+            "swiglu_limits_shared": [7.0] * 4,
+            "num_nextn_predict_layers": 0,
+            "moe_num_experts": 16,
+            "moe_layer_list": [3],
+            "moe_layers_enum": "3",
+            # TP2 leaves one local KV head per rank in the DSA layer.
+            "num_attention_heads": 32,
+            "num_sliding_attention_heads": 32,
+            "num_attention_groups": 2,
+            "num_attention_groups_full_attention": 2,
+            "num_attention_groups_sliding_attention": 2,
+            "attention_other_setting": {"num_attention_heads": 32, "num_attention_groups": 2},
+            # Keep one past region so the indexer must rank candidates on the image request.
+            "sparse_config": {"sparse_indexer_num_heads": 8, "num_provider_groups": 2, "topk": 1},
+        },
+        "vision_config": {"layers": 2},
+    },
+    weight_source_factory=_step5_weight_source,
+    image_prompt=True,
+    extra_server_args=(
+        "--no-enable-prefix-caching",
+        "--max-num-seqs",
+        "1",
+        "--mm-processor-cache-gb",
+        "0",
+    ),
+)
+
+
 QWEN35_CASE = WeightUpdateModelCase(
     id="qwen3.5-35b-a3b-moe-layout",
     model="Qwen/Qwen3.5-35B-A3B",
@@ -263,6 +309,17 @@ DEEPSEEK_V41_CASE = WeightUpdateModelCase(
     },
     extra_server_args=("--tokenizer-mode", "deepseek_v41"),
     weight_source_factory=_deepseek_v41_weight_source,
+    # The lane derives its payload layout from the released checkpoint's index and
+    # shard headers, and a rerun whose checkpoint is already synced still goes to a
+    # mirror for the headers that `DSV41_HEADER_CACHE` does not hold: 429 from the
+    # mirror and 503 from huggingface.co fail the case before the NPU IPC transfer.
+    # #22162 makes those readers resolve the synced checkpoint locally; re-enable
+    # this case together with that fix.
+    skip_reason=(
+        "the V4.1 weight-transfer lane reads its payload layout from the released "
+        "index and shard headers, and a rerun with the checkpoint already on disk "
+        "still depends on HTTP range reads (429/503); unskip with #22162"
+    ),
 )
 
 

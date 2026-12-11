@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ctypes
-import logging
 import queue
 import threading
 import time
@@ -29,6 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database imp
 )
 
 _TRANSFER_SHUTDOWN_POLL_S = 0.1
+_MEMCACHE_GET_DATA_FOR_LAYER_WISE = 1
 
 
 def get_bulk_by_memory_location(
@@ -217,19 +217,26 @@ class KVTransferThread(threading.Thread):
         with self.done_task_lock:
             self.finished_requests.add(req_id)
 
-    def _batch_copy(self, gvas: np.ndarray, addrs: np.ndarray, sizes: np.ndarray, direction: int) -> int:
+    def _batch_copy(
+        self,
+        gvas: np.ndarray,
+        addrs: np.ndarray,
+        sizes: np.ndarray,
+        direction: int,
+        *,
+        uses_scheduler_lease: bool = False,
+    ) -> int:
         if len(gvas) == 0:
             return 0
 
-        # direction: 0/SMEMB_COPY_L2G = save (write), 1/SMEMB_COPY_G2L = load (read)
-        dir_name = "save(L2G)" if direction == 0 else "load(G2L)" if direction == 1 else f"dir{direction}"
-        gva_list, size_list = gvas.tolist(), sizes.tolist()
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("[KVPOOL] batch_copy %s gvas=%d total_bytes=%d", dir_name, len(gvas), sizes.sum())
-            logger.debug("[KVPOOL] batch_copy %s gvas=%s sizes=%s", dir_name, gva_list, size_list)
         assert self.m_store.store is not None
-        res = self.m_store.store.batch_copy(gva_list, addrs.tolist(), size_list, direction)
+        batch_copy = self.m_store.store.batch_copy
+        if uses_scheduler_lease and direction == 1:
+            res = batch_copy(gvas, addrs, sizes, direction, _MEMCACHE_GET_DATA_FOR_LAYER_WISE)
+        else:
+            res = batch_copy(gvas, addrs, sizes, direction)
         if res != 0:
+            dir_name = "save(L2G)" if direction == 0 else "load(G2L)" if direction == 1 else f"dir{direction}"
             logger.error("[KVPOOL] batch_copy %s FAILED res=%d", dir_name, res)
         return res
 
