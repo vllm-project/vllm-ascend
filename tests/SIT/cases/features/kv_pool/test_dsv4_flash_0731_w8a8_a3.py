@@ -494,6 +494,7 @@ def _run_pd_case(backend: str, case_name: str) -> None:
         lcm_block_size=PD_LCM_BLOCK_SIZE,
         control_port=PD_CONTROL_PORTS[backend],
         block_size=DSV4_BLOCK_SIZE,
+        accuracy_max_tokens=SECRET_ACC_MAX_TOKENS,
         token_identity=False,
         perf_prompt_tokens=PD_PERF_PROMPT_TOKENS,
         perf_shared_tokens=PD_PERF_SHARED_TOKENS,

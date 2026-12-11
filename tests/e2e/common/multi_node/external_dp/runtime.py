@@ -56,6 +56,11 @@ MOONCAKE_LIBRARY_PATHS = (
 MEMCACHE_STANDALONE_DRAM_SIZE = os.environ.get(
     "KV_POOL_MEMCACHE_STANDALONE_DRAM", "20GB"
 )
+# The engines run with zero local capacity, so startup must not return before
+# this provider has registered its DRAM tier with the metadata service.
+MEMCACHE_PROVIDER_READY_MARKER = "MEMCACHE_PROVIDER_READY"
+MEMCACHE_PROVIDER_READY_TIMEOUT_SECONDS = int(os.environ.get("KV_POOL_MEMCACHE_PROVIDER_READY_TIMEOUT_S", "300"))
+MEMCACHE_PROVIDER_POLL_SECONDS = float(os.environ.get("KV_POOL_MEMCACHE_PROVIDER_POLL_S", "1"))
 PRIMARY_NODE_INDEX = 0
 TEMPLATE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 ENV_VAR_RE = re.compile(r"(?<!\$)\$([A-Za-z_][A-Za-z0-9_]*)")
@@ -325,6 +330,7 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
                 "res = store.init(0)\n"
                 "if res != 0:\n"
                 "    raise SystemExit(f'Failed to initialize memcache, res = {res}')\n"
+                f"print({MEMCACHE_PROVIDER_READY_MARKER!r}, flush=True)\n"
                 "while True:\n"
                 "    time.sleep(1)\n"
             ),
@@ -334,8 +340,43 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
             "ASCEND_RT_VISIBLE_DEVICES": "0",
         }
         log_file = self.log_root / f"node-{self.current_node_index}" / "memcache-standalone-provider.log"
+        # The log is appended across A/B legs; only inspect this provider's run.
+        log_offset = log_file.stat().st_size if log_file.exists() else 0
         self.provider_process = start_logged_process(cmd, env, log_file)
         logger.info("Memcache standalone provider launched on node %d", self.current_node_index)
+        self._wait_provider_ready(log_file, log_offset)
+
+    def _wait_provider_ready(self, log_file: Path, offset: int) -> None:
+        """Block until the standalone provider has joined the pool.
+
+        The engines start with zero local DRAM, so a provider that exits during
+        ``DistributedObjectStore.init()`` would otherwise surface much later as
+        a store or hit-check failure. Fail startup with the provider log tail.
+        """
+        marker = MEMCACHE_PROVIDER_READY_MARKER.encode()
+        deadline = time.monotonic() + MEMCACHE_PROVIDER_READY_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            process = self.provider_process
+            if process is not None and process.poll() is not None:
+                tail = read_log_tail(log_file, RANK_LOG_ERROR_TAIL_LINES)
+                raise RuntimeError(
+                    "Memcache standalone provider exited before becoming ready "
+                    f"with code {process.returncode}; log tail:\n{tail}"
+                )
+            try:
+                with log_file.open("rb") as handle:
+                    handle.seek(offset)
+                    if marker in handle.read():
+                        logger.info("Memcache standalone provider ready on node %d", self.current_node_index)
+                        return
+            except OSError:
+                pass
+            time.sleep(MEMCACHE_PROVIDER_POLL_SECONDS)
+        tail = read_log_tail(log_file, RANK_LOG_ERROR_TAIL_LINES)
+        raise TimeoutError(
+            "Timed out waiting for memcache standalone provider to initialize "
+            f"after {MEMCACHE_PROVIDER_READY_TIMEOUT_SECONDS}s; log tail:\n{tail}"
+        )
 
     def _ready_ports(self) -> tuple[int, ...]:
         return (
