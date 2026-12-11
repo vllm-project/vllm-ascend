@@ -40,7 +40,7 @@ def _topk_log_softmax_kernel(
     BLOCK_SIZE: tl.constexpr,
     TOPK_BLOCK_SIZE: tl.constexpr,
 ):
-    req_idx = tl.program_id(0)
+    req_idx = tl.program_id(0).to(tl.int64)
     row_ptr = logits_ptr + req_idx * logits_stride
 
     max_val = float("-inf")
@@ -74,6 +74,8 @@ def compute_token_logprobs(logits: torch.Tensor, token_ids: torch.Tensor) -> tor
     token_ids = token_ids.to(torch.int64)
     num_logprobs = token_ids.shape[1]
     logprobs = logits.new_empty((batch_size, num_logprobs), dtype=torch.float32)
+    if batch_size == 0 or num_logprobs == 0:
+        return logprobs
     _topk_log_softmax_kernel[(batch_size,)](
         logprobs,
         logits,
@@ -100,13 +102,15 @@ def _ranks_kernel(
     rows_per_core,
     BLOCK_SIZE: tl.constexpr,
 ):
-    core_id = tl.program_id(0)
+    core_id = tl.program_id(0).to(tl.int64)
+    rows_per_core_i64 = rows_per_core.to(tl.int64)
+    batch_size_i64 = batch_size.to(tl.int64)
 
-    start_row = core_id * rows_per_core
-    end_row = start_row + rows_per_core
+    start_row = core_id * rows_per_core_i64
+    end_row = start_row + rows_per_core_i64
 
     for req_idx in range(start_row, end_row):
-        if req_idx < batch_size:
+        if req_idx < batch_size_i64:
             row_ptr = logits_ptr + req_idx * logits_stride
 
             token_id = tl.load(token_ids_ptr + req_idx)
@@ -168,23 +172,24 @@ def compute_topk_scores(
         device=logits.device,
     )
 
-    vec_core = get_vectorcore_num()
-    NUM_CORES = min(batch_size, vec_core)
+    if batch_size > 0:
+        vec_core = get_vectorcore_num()
+        NUM_CORES = min(batch_size, vec_core)
 
-    rows_per_core = triton.cdiv(batch_size, NUM_CORES)
-    BLOCK_SIZE = 8192
-    grid = (NUM_CORES,)
-    _ranks_kernel[grid](
-        token_ranks,
-        logits,
-        logits.stride(0),
-        sampled_token_ids,
-        vocab_size,
-        batch_size,
-        rows_per_core,
-        BLOCK_SIZE=BLOCK_SIZE,
-        multibuffer=False,
-    )
+        rows_per_core = triton.cdiv(batch_size, NUM_CORES)
+        BLOCK_SIZE = 8192
+        grid = (NUM_CORES,)
+        _ranks_kernel[grid](
+            token_ranks,
+            logits,
+            logits.stride(0),
+            sampled_token_ids,
+            vocab_size,
+            batch_size,
+            rows_per_core,
+            BLOCK_SIZE=BLOCK_SIZE,
+            multibuffer=False,
+        )
 
     is_tensor = isinstance(cu_num_logits, torch.Tensor)
     return LogprobsTensors(
