@@ -140,18 +140,19 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
 
 
 @pytest.mark.parametrize(
-    ("backend", "dcp", "role", "impl_cls", "swa_bytes", "long_bytes"),
+    ("backend", "pcp", "dcp", "role", "impl_cls", "swa_bytes", "long_bytes"),
     [
-        (None, 1, "kv_producer", dsa_v41.AscendDSAV41Impl, 544, 320),
-        (None, 2, "kv_producer", dsa_v41.AscendDSAV41Impl, 544, 320),
-        (None, 2, "kv_consumer", dsa_v41.AscendDSAV41Impl, 544, 320),
-        (None, 2, "kv_both", dsa_v41.AscendDSAV41Impl, 544, 320),
-        (None, 2, None, dsa_v41.AscendDSAV41Impl, 544, 320),
-        ("FLASHMLA_MEGA_ATTN_DSV41", 1, None, dsa_v41_flashmla.AscendDSAV41FlashMLAImpl, 528, 288),
+        (None, 1, 1, "kv_producer", dsa_v41.AscendDSAV41Impl, 544, 320),
+        (None, 1, 2, "kv_producer", dsa_v41.AscendDSAV41Impl, 544, 320),
+        (None, 2, 2, "kv_producer", dsa_v41_cp.AscendDSAV41PCPImpl, 544, 320),
+        (None, 1, 2, "kv_consumer", dsa_v41.AscendDSAV41Impl, 544, 320),
+        (None, 1, 2, "kv_both", dsa_v41.AscendDSAV41Impl, 544, 320),
+        (None, 1, 2, None, dsa_v41.AscendDSAV41Impl, 544, 320),
+        ("FLASHMLA_MEGA_ATTN_DSV41", 1, 1, None, dsa_v41_flashmla.AscendDSAV41FlashMLAImpl, 528, 288),
     ],
 )
 def test_v41_attention_config_selects_backend_and_cache_layout(
-    monkeypatch, backend, dcp, role, impl_cls, swa_bytes, long_bytes
+    monkeypatch, backend, pcp, dcp, role, impl_cls, swa_bytes, long_bytes
 ):
     from vllm.config import KVTransferConfig
     from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
@@ -163,14 +164,29 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
         attention_config=AttentionConfig(backend=backend),
         cache_config=SimpleNamespace(block_size=128, cache_dtype="auto", enable_prefix_caching=False),
         model_config=SimpleNamespace(max_model_len=4096, architecture="DeepseekV41ForCausalLM", dtype=torch.bfloat16),
-        kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role) if role else None,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
+                    {
+                        "kv_connector": "AscendStoreConnector",
+                        "kv_role": role,
+                        "kv_connector_extra_config": {"use_layerwise": True},
+                    },
+                ],
+            },
+        )
+        if role
+        else None,
         speculative_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
         compilation_config=SimpleNamespace(static_forward_context={}),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=dcp,
             pipeline_parallel_size=1,
-            prefill_context_parallel_size=1,
+            prefill_context_parallel_size=pcp,
             decode_context_parallel_size=dcp,
             cp_kv_cache_interleave_size=128,
             use_sequence_parallel_moe=False,
@@ -209,7 +225,7 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
     monkeypatch.setattr(model, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(model.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: None)
     monkeypatch.setattr(model, "DeepseekV41Compressor", lambda *_: None)
-    monkeypatch.setattr(dsa_v41_cp, "is_pcp_enabled", lambda: False)
+    monkeypatch.setattr(dsa_v41_cp, "is_pcp_enabled", lambda: pcp > 1)
 
     # Use the real target, wrapper, inner attention and cache constructors; stub weight and device allocation.
     for name in (
@@ -242,7 +258,7 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
     assert context[f"{prefix}.swa_cache"] is swa
     assert context[f"{prefix}.long_kv_cache"] is layer.long_kv_cache
     assert layer.dsa_attn.dsa_attn.impl is projector
-    if dcp > 1 and role == "kv_producer":
+    if pcp > 1 and dcp > 1 and role == "kv_producer":
         assert f"{prefix}.attn" not in context
         check_attention_cp_compatibility(vllm_config)
     else:

@@ -52,6 +52,8 @@ def uses_a5_packed_cache() -> bool:
 
 
 def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
+    if config.parallel_config.pipeline_parallel_size != 1 or not config.model_config.enforce_eager:
+        raise ValueError("V4.1 producer DCP requires eager MRV2 and PP=1. Otherwise use DCP=1.")
     if not uses_a5_packed_cache():
         raise ValueError("V4.1 producer DCP requires the A5 packed cache layout.")
     if config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:

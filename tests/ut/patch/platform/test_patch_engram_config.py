@@ -119,12 +119,28 @@ def test_engram_dcp_exception_is_producer_only(engram_config, role, monkeypatch)
 
     validate_layout = Mock()
     monkeypatch.setattr(cache_config, "validate_producer_dcp_cache_layout", validate_layout)
+    engram_config.parallel_config.prefill_context_parallel_size = 2
     engram_config.parallel_config.decode_context_parallel_size = 2
     engram_config.model_config.use_mla = True
     engram_config.model_config.enforce_eager = True
     engram_config.attention_config = SimpleNamespace(backend=None)
     engram_config.kv_transfer_config = (
-        KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role) if role else None
+        KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
+                    {
+                        "kv_connector": "AscendStoreConnector",
+                        "kv_role": role,
+                        "kv_connector_extra_config": {"use_layerwise": True},
+                    },
+                ],
+            },
+        )
+        if role
+        else None
     )
     _validate_target_dcp_config(engram_config)
     if role == "kv_producer":

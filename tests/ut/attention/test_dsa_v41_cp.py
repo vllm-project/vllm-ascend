@@ -446,7 +446,22 @@ def builders(monkeypatch):
                 pcp_shard_decode_requests=decode_sharded,
             ),
             scheduler_config=SimpleNamespace(max_num_seqs=max_seqs, max_num_batched_tokens=64),
-            kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role) if role else None,
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MultiConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "connectors": [
+                        {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
+                        {
+                            "kv_connector": "AscendStoreConnector",
+                            "kv_role": role,
+                            "kv_connector_extra_config": {"use_layerwise": True},
+                        },
+                    ],
+                },
+            )
+            if role
+            else None,
             speculative_config=None if decode_sharded else SimpleNamespace(num_speculative_tokens=5),
             compilation_config=SimpleNamespace(
                 cudagraph_capture_sizes=graph_sizes,
@@ -944,20 +959,18 @@ class TestPCPMetadata:
         with pytest.raises(NotImplementedError, match="DCP=1"):
             builders(dcp=2, role=role)
 
-    @pytest.mark.parametrize("producer", [False, True])
-    def test_dcp_without_pcp_uses_producer_read_layout_only_on_producer(self, builders, producer):
+    def test_dcp_without_pcp_keeps_ordinary_read_metadata(self, builders):
         common = _batch(2, 0, "decode").local
         common = common.replace(slot_mapping=common.slot_mapping[: common.num_input_tokens])
-        for kind, owner in builders(world=1, max_seqs=common.num_reqs).items():
+        for owner in builders(world=1, max_seqs=common.num_reqs).values():
             config = owner.vllm_config
             config.parallel_config.decode_context_parallel_size = 2
-            config.kv_transfer_config = SimpleNamespace(is_kv_producer=producer, is_kv_consumer=not producer)
             builder = dsa_v41.AscendDSAV41MetadataBuilder(
                 owner.kv_cache_spec, owner.layer_names, config, torch.device("cpu")
             )
             builder.prepare_source_rope()
             metadata = builder.build(0, common)
-            assert (metadata.dcp_read_layout is not None) == (producer and kind in {"long_kv", "index_k"})
+            assert metadata.dcp_read_layout is None
 
     def test_builds_ordinary_metadata_without_pcp_context(self, builders):
         # A replicated draft decode builds through PCP builders without a

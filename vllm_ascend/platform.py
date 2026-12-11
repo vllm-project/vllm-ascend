@@ -2584,8 +2584,6 @@ def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
     model_config = vllm_config.model_config
     validate_layout = get_producer_dcp_layout_validator(vllm_config)
     if validate_layout is not None:
-        if vllm_config.parallel_config.pipeline_parallel_size != 1 or not model_config.enforce_eager:
-            raise ValueError("Producer DCP requires eager MRV2 and PP=1. Otherwise use DCP=1.")
         validate_layout(vllm_config)
     elif not model_supports_dcp(model_config):
         raise ValueError(

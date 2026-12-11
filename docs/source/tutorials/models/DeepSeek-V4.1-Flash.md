@@ -3492,15 +3492,16 @@ For common environment, installation, and parameter issues, refer to the
 
 ## 11 Limitations
 
-On Ascend 950, eager MRV2 PD producers can stripe long KV and index pages
-across DCP ranks. With PCP=1, choose a DCP size that divides TP. With PCP>1,
-choose DCP=PCP or DCP=PCP*TP; for example, use TP2/PCP2/DCP2 or TP2/PCP2/DCP4.
+On Ascend 950, eager MRV2 PD producers with layerwise KV pooling and PCP
+can stripe long KV and index pages across DCP ranks. Configure a P-to-D
+connector alongside a layerwise AscendStore connector. Layerwise P-to-D
+transfer alone does not enable KV pooling. Choose DCP=PCP or DCP=PCP*TP;
+for example, TP2/PCP2/DCP2 or TP2/PCP2/DCP4.
 The sliding window and compressor ring stay replicated. Use PP=1, whole-block
 interleave (`--cp-kv-cache-interleave-size` equal to `--block-size`), and a
 DCP=1 consumer. With speculative decoding, use a fixed draft length and disable
 adaptive verification. Producer DCP with speculative decoding still needs
-end-to-end device validation. Only TP2/PCP1/DCP2 has prior device
-validation; the joint configurations are experimental. The
+end-to-end device validation. The joint configurations are experimental. The
 TP2 producer needs the A5 mixed-quant attention path to accept 32 local query
 heads (see [#20266](https://github.com/vllm-project/vllm-ascend/pull/20266)).
 

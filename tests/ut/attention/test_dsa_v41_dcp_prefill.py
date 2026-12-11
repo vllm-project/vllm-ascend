@@ -11,24 +11,40 @@ from vllm_ascend.models.deepseek_v41.dcp_prefill import DCPReadLayout
 
 
 @pytest.mark.parametrize(
-    "role,dcp,sharded",
+    "role,pcp,dcp,sharded",
     [
-        (None, 2, False),
-        ("kv_consumer", 2, False),
-        ("kv_both", 2, False),
-        ("kv_producer", 1, False),
-        ("kv_producer", 2, True),
+        (None, 2, 2, False),
+        ("kv_consumer", 2, 2, False),
+        ("kv_both", 2, 2, False),
+        ("kv_producer", 2, 1, False),
+        ("kv_producer", 1, 2, False),
+        ("kv_producer", 2, 2, True),
     ],
 )
-def test_cache_spec_follows_producer_role(role, dcp, sharded):
+def test_cache_spec_follows_producer_dcp_path(role, pcp, dcp, sharded):
     from vllm.config import KVTransferConfig
 
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
     from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
-        kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role) if role else None,
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
+                    {
+                        "kv_connector": "AscendStoreConnector",
+                        "kv_role": role,
+                        "kv_connector_extra_config": {"use_layerwise": True},
+                    },
+                ],
+            },
+        )
+        if role
+        else None,
         compilation_config=SimpleNamespace(static_forward_context={}),
         model_config=SimpleNamespace(architecture="DeepseekV41ForCausalLM"),
     )
