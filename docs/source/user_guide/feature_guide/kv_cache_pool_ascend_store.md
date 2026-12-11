@@ -819,7 +819,7 @@ When using Memcache on A3, apply the [standalone configuration changes in Step 6
 | `ock.mmc.local_service.dram.size` | int | 1GB | Yes | [0, 1TB], auto-aligned to 2MB (`host_*` protocols) or 1GB (`device_*` protocols) | DRAM contributed by this LocalService. Supported formats include `134217728`, `2048KB`, `200MB`, `2.5GB`, and `1TB`. In Memcache configs for A3 vLLM workers, set this to `0GB`. Set the pool capacity in the standalone provider config. |
 | `ock.mmc.local_service.hbm.size` | int | 0 | No | Non-negative memory size | HBM contributed by this LocalService. In Memcache configs for A3 vLLM workers, set this to `0GB`. |
 | `ock.mmc.local_service.max.dram.size` | int | 1TB | No | [0, 1TB] | Maximum DRAM size. Needed when ranks contribute different sizes of DRAM. The default 1TB is binary 1024^4 bytes. |
-| `ock.mmc.local_service.storage.enabled` | bool | false | No | true / false | Enable SSD caching. |
+| `ock.mmc.local_service.storage.enabled` | bool | false | No | true / false | Enable SSD caching. On A3, set this to `false` in vLLM workers; configure SSD caching on the standalone provider. |
 | `ubsio.disk.path` | str | No default | Required when SSD enabled | Absolute paths, multiple paths separated by `:` | SSD block device, partition, or loop device paths. Devices must be dedicated with no mount points or filesystem signatures. `/dev/sd*` not recommended. |
 | `ubsio.mem.size_in_gb` | int | 10 | No | Integer [0, 3072]; SSD cache requires >= 5 | DRAM size requested by UBS IO per die (i.e., per LocalService/process), in GB. Data storage flow: HBM → second-level pooled DRAM → third-level pooled DRAM → SSD. The total allocation must not exceed the node memory available after reserving memory for the operating system, vLLM, and the Memcache DRAM pool. Typically 10; 50 recommended for separated deployment. |
 | `ubsio.standalone.device_count` | int | No default | Required when SSD enabled | Positive integer | Number of DRAM-enabled LocalServices on the host. In a co-located deployment, count the vLLM workers that contribute DRAM. For example, use `8` if eight A2 workers contribute DRAM, or `4` if four do. On A3, set this to `1` when one standalone provider contributes DRAM on the host. |
@@ -1074,7 +1074,10 @@ On each node, copy the `mmc-local.conf` example from Step 3 to `mmc-local-standa
     ock.mmc.local_service.max.dram.size = 1TB
     ```
 
-    Save the following as `memcache_standalone.py` on each node.
+    On each node, save the following as `memcache_standalone.py` in the
+    same configuration directory as `mmc-local-standalone.conf`.
+    The `0` in `store.init(0)` is the NPU device ID visible to the
+    provider process.
 
     ```python
     import time
@@ -1092,15 +1095,17 @@ On each node, copy the `mmc-local.conf` example from Step 3 to `mmc-local-standa
         time.sleep(1)
     ```
 
-    After MetaService is ready, run the script from its directory in a separate terminal on each node and leave it running.
+    After MetaService is ready, run the script in a separate terminal on
+    each node and leave it running. Replace `<config_dir>` with the absolute
+    path to the configuration directory.
 
     ```shell
     export MMC_LOCAL_CONFIG_PATH="<config_dir>/mmc-local-standalone.conf"
-    python3 memcache_standalone.py
+    python3 "<config_dir>/memcache_standalone.py"
     ```
 
 3. Wait for `Successfully initialized Memcache` on every node. If the installed SDK exposes the MetaService segment API, check `/get_all_segments` and `/query_segment` for the providers' nonzero registered DRAM capacity.
-4. Apply the settings below to the worker's `mmc-local.conf`. Point `MMC_LOCAL_CONFIG_PATH` at this file and start vLLM. vLLM reports a startup error if `dram.size` is omitted or the worker would contribute local pool capacity.
+4. Apply the settings below to the worker's `mmc-local.conf`. Point `MMC_LOCAL_CONFIG_PATH` at this file and start vLLM. vLLM reports a startup error if `dram.size` is omitted, either `dram.size` or `hbm.size` is nonzero, or `storage.enabled` is `true`.
 
     ```ini
     ock.mmc.local_service.dram.size = 0GB
@@ -1127,6 +1132,8 @@ ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
 ock.mmc.local_service.dram.size = 0GB
 ock.mmc.local_service.max.dram.size = 1TB
+ock.mmc.local_service.hbm.size = 0GB
+ock.mmc.local_service.storage.enabled = false
 ```
 
 ##### mmc-local-standalone.conf (used by the standalone Memcache process)
