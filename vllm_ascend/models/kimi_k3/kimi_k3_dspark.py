@@ -321,6 +321,7 @@ class AscendK3DSparkModel(UpstreamK3DSparkModel):
                 kv_by_layer = torch.matmul(context_states, self._ctx_kv_w_kn_nz).split(576, dim=-1)
                 for idx, impl, cache, slots in writes:
                     cache_views = split_flashmla_cache(cache, 512, quantized=True)
+                    # Keep the same FP8 writer as the per-layer path to preserve history KV numerics.
                     impl.exec_kv_prefill(
                         kv_by_layer[idx].contiguous(), cos, sin, cache_views, slots, return_bf16_kv=False
                     )
