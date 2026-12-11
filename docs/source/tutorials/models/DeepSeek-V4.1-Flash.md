@@ -125,7 +125,8 @@ separate images.
       --name deepseek-v41 \
       --net=host \
       --ipc=host \
-      -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
+      --device /dev/loop0 \
+      -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
       -v /etc/hccn.conf:/etc/hccn.conf \
       -v "$MODEL_ROOT:$MODEL_ROOT" \
       "$IMAGE" bash
@@ -2173,7 +2174,7 @@ Select the tab for the target hardware.
     ock.mmc.log_level = error
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_sdma
-    ock.mmc.local_service.dram.size = 200GB
+    ock.mmc.local_service.dram.size = 80GB
     ock.mmc.local_service.max.dram.size = 1024GB
     ock.mmc.local_service.storage.enabled = false
     ```
@@ -2195,7 +2196,7 @@ Select the tab for the target hardware.
     `world_size` is the maximum number of LocalServices that can join the pool, not
     the DP size. Changing it after LocalServices connect requires restarting
     MetaService. `device_sdma` is recommended for A3 HCCS and requires LingQu
-    Computing Network 1.5 or later. The `200GB` standalone DRAM value is an example;
+    Computing Network 1.5 or later. The `80GB` standalone DRAM value is an example;
     set it according to the host memory available after reserving capacity for the
     operating system and vLLM. `max.dram.size` must be at least the largest
     `dram.size` contributed by any LocalService.
