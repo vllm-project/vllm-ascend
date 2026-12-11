@@ -501,6 +501,8 @@ class AscendParallelLMHead(ParallelLMHead):
 def lmhead_all_to_all(
     logits: torch.Tensor,
     comm_group: GroupCoordinator,
+    *,
+    owner_rows: int | None = None,
 ) -> torch.Tensor:
     """All-to-all for lm-head TP: redistribute `[N, V/P]` (all tokens, partial
     vocab) into `[N/P, V]` (partial tokens, full vocab).
@@ -522,7 +524,7 @@ def lmhead_all_to_all(
     """
     world_size = comm_group.world_size
     if world_size == 1:
-        return logits
+        return logits if owner_rows is None else logits[:owner_rows]
     # all_to_all_single in SPMD mode requires equal split along dim 0:
     # the view [P, N/P, V/P] below needs N divisible by P.
     if logits.shape[0] % world_size != 0:
@@ -535,6 +537,10 @@ def lmhead_all_to_all(
     input_ = logits.contiguous().view(world_size, -1, vocab_per_partition)
     output = torch.empty_like(input_)
     dist.all_to_all_single(output, input_, group=comm_group.device_group)
+    if owner_rows is not None:
+        # Different DP owners may have different live rows. Trim only after
+        # the fixed-size cross-DP exchange has finished routing these rows.
+        output = output[:, :owner_rows, :]
     # [P, N/P, V/P] -> [N/P, P, V/P] -> [N/P, V]
     return output.permute(1, 0, 2).contiguous().view(-1, world_size * vocab_per_partition)
 
@@ -550,6 +556,8 @@ def gather_lm_head_outputs(
     output: torch.Tensor,
     parallel_mode: VocabParallelMode,
     output_gather_group: GroupCoordinator | None = None,
+    *,
+    owner_rows: int | None = None,
 ) -> torch.Tensor:
     """Exchange dense logits or candidates, keeping any trailing score/ID pairs intact.
 
@@ -561,11 +569,11 @@ def gather_lm_head_outputs(
     """
     if parallel_mode is VocabParallelMode.FINE_GRAINED:
         group = get_lmhead_tp_group()
-        exchanged = lmhead_all_to_all(output.flatten(1), group)
-        output = exchanged.reshape(
-            output.shape[0] // group.world_size, output.shape[1] * group.world_size, *output.shape[2:]
-        )
+        exchanged = lmhead_all_to_all(output.flatten(1), group, owner_rows=owner_rows)
+        output = exchanged.reshape(exchanged.shape[0], output.shape[1] * group.world_size, *output.shape[2:])
         if output_gather_group is not None and output_gather_group.world_size > 1:
+            # The outer TP group contains the same DP owner's row set on
+            # every participant, so it can communicate only the live rows.
             output = output_gather_group.all_gather(output.contiguous(), dim=1 - output.ndim)
         return output
     # Use the same vocabulary/candidate axis for [rows, vocab] logits and
@@ -639,18 +647,35 @@ class AscendLogitsProcessor(LogitsProcessor):
         hidden_states: torch.Tensor,
         lm_head: AscendParallelLMHead,
         embedding_bias: torch.Tensor | None,
-    ) -> torch.Tensor | None:
+        *,
+        owner_rows: int | None = None,
+    ) -> torch.Tensor:
         # Gather hidden states from all devices in tensor parallel group
         gathered_hidden_states = gather_lm_head_hidden_states(hidden_states)
         logits = self._apply_head(lm_head, gathered_hidden_states, embedding_bias)
         # Gather logits for tensor parallel; a composed head also joins the other
         # TP columns after the all-to-all, so that collective moves local rows only.
-        logits = gather_lm_head_outputs(logits, lm_head.parallel_mode, getattr(lm_head, "output_gather_group", None))
+        logits = gather_lm_head_outputs(
+            logits, lm_head.parallel_mode, getattr(lm_head, "output_gather_group", None), owner_rows=owner_rows
+        )
 
-        # Remove paddings in vocab (if any)
-        if logits is not None:
-            logits = logits[..., : self.org_vocab_size]
-        return logits
+        return logits[..., : self.org_vocab_size]
+
+    def forward_for_owner_rows(
+        self,
+        lm_head: AscendParallelLMHead,
+        padded_hidden_states: torch.Tensor,
+        owner_rows: int,
+    ) -> torch.Tensor:
+        """Return full active logits for a draft head with mirrored TP rows."""
+        if (
+            lm_head.parallel_mode is not VocabParallelMode.FINE_GRAINED
+            or self.logits_as_input
+            or self.scale != 1.0
+            or self.soft_cap is not None
+        ):
+            return self(lm_head, padded_hidden_states)[:owner_rows]
+        return self._get_logits_lmheadtp(padded_hidden_states, lm_head, None, owner_rows=owner_rows)
 
     def _get_logits_normal(
         self,

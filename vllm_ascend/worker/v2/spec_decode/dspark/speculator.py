@@ -132,6 +132,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             return
 
         original = model.compute_draft_logits
+        compute_owner_rows = getattr(model, "compute_draft_logits_for_owner_rows", None)
         capacity = lmhead_tp_max_num_logits(self.max_num_reqs, self.num_speculative_steps)
 
         def aligned(hidden_states: torch.Tensor) -> torch.Tensor:
@@ -145,6 +146,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             if num_logits < capacity:
                 # Zero rows carry no draft token; they are trimmed back off.
                 padded = torch.nn.functional.pad(hidden_states, (0, 0, 0, capacity - num_logits))
+                if compute_owner_rows is not None and num_logits > 0:
+                    # The pre-pad tensor shape fixes this count for the graph
+                    # capture bucket. Mirrored TP ranks own the same rows.
+                    return compute_owner_rows(padded, num_logits)
             return original(padded)[:num_logits]
 
         model.compute_draft_logits = aligned

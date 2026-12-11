@@ -224,6 +224,34 @@ def test_dspark_adaptive_verification_with_lmhead_tp(monkeypatch):
     torch.testing.assert_close(logits, hidden @ weight)
 
 
+def test_dspark_lmhead_uses_prepad_row_count_for_owner_trim(monkeypatch):
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.max_num_reqs, spec.num_speculative_steps = 128, 7
+    baseline_calls = []
+    owner_calls = []
+    weight = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+
+    def original(hidden):
+        baseline_calls.append(hidden.shape[0])
+        return hidden @ weight
+
+    def compute_owner_rows(padded, live):
+        owner_calls.append((padded.shape[0], live))
+        assert torch.count_nonzero(padded[live:]) == 0
+        return (padded @ weight)[:live]
+
+    model = SimpleNamespace(compute_draft_logits=original, compute_draft_logits_for_owner_rows=compute_owner_rows)
+    monkeypatch.setattr(dspark_module, "lmhead_tp_enable", lambda: True)
+    spec._lmhead_tp_wrap_draft_logits(model)
+
+    for live in (56, 49, 0, 896):
+        hidden = torch.arange(live * 2, dtype=torch.float32).reshape(live, 2)
+        torch.testing.assert_close(model.compute_draft_logits(hidden), hidden @ weight)
+
+    assert owner_calls == [(896, 56), (896, 49)]
+    assert baseline_calls == [896, 896]
+
+
 def _context_speculator(monkeypatch, group_ids=(0, 1), layer_map=(1, 0)):
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
     spec.model = SimpleNamespace(get_draft_kv_cache_layer_names=lambda: ("draft.0", "draft.1"))
