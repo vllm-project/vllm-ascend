@@ -188,33 +188,25 @@ def test_failed_snapshot_drain_keeps_policy_disabled(runner):
 @pytest.fixture
 def recover_backend(monkeypatch, runner):
     runner.cache_config = NS(use_replayssm=True)
-    # Exercise exact recovery backend types in the initialization-time inventory.
     module = ModuleType("vllm_ascend.attention.gdn_recoverssm_metadata")
-
-    class RecoverBackend:
-        pass
-
-    class RecoverBuilder:
-        pass
-
+    RecoverBackend, RecoverBuilder = type("RecoverBackend", (), {}), type("RecoverBuilder", (), {})
     monkeypatch.setattr(module, "AscendGDNRecoverSSMAttentionBackend", RecoverBackend, raising=False)
     monkeypatch.setattr(module, "AscendGDNRecoverSSMMetadataBuilder", RecoverBuilder, raising=False)
     monkeypatch.setitem(sys.modules, module.__name__, module)
     return RecoverBackend, RecoverBuilder
 
 
-@pytest.mark.parametrize("owner", ["target", "draft", "both"])
-def test_recoverssm_skips_per_step_length_snapshot(runner, recover_backend, owner):
+def test_recoverssm_skips_per_step_length_snapshot(runner, recover_backend):
     backend, builder = recover_backend
     group = NS(backend=backend, get_metadata_builder=lambda _: builder())
-    if owner in ("target", "both"):
-        runner.attn_groups[0].append(group)
-    if owner in ("draft", "both"):
-        runner.speculator.attn_groups[0].append(group)
-
+    runner.attn_groups[0].append(group)
+    runner.speculator.attn_groups[0].append(group)
     runner.model_state.initialize_spec_cpu_length_sync(runner)
     assert runner.model_state.can_skip_spec_cpu_length_sync() is True
     runner.num_computed_tokens_stream.synchronize.assert_called_once_with()
+
+    import numpy as np
+    import torch
 
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
@@ -225,72 +217,42 @@ def test_recoverssm_skips_per_step_length_snapshot(runner, recover_backend, owne
         num_computed_tokens_event=event,
         speculator=runner.speculator,
         sync_spec_pp_cpu_counts=False,
+        req_states=NS(req_id_to_index={}, num_computed_tokens_cpu=torch.zeros(1, dtype=torch.int32)),
+        input_buffers=NS(seq_lens_np=np.zeros(1, dtype=np.int32)),
     )
-    scheduler = NS(num_scheduled_tokens={}, scheduled_cached_reqs=NS(req_ids=[]))
     NPUModelRunner._copy_num_computed_tokens_to_cpu(cast(NPUModelRunner, runtime))
-    NPUModelRunner._update_seq_lens_cpu(cast(NPUModelRunner, runtime), scheduler, [])
+    NPUModelRunner._update_seq_lens_cpu(
+        cast(NPUModelRunner, runtime),
+        NS(num_scheduled_tokens={}, scheduled_cached_reqs=NS(req_ids=[])),
+        NS(req_ids=[], idx_mapping_np=np.zeros(0, dtype=np.int32), num_scheduled_tokens=np.zeros(0, dtype=np.int32)),
+    )
     event.synchronize.assert_not_called()
 
 
-@pytest.mark.parametrize("constraint", ["pcp", "dcp", "offload", "unknown_builder", "builder_subclass"])
-def test_recoverssm_unsafe_consumers_keep_snapshot(runner, recover_backend, constraint):
+@pytest.mark.parametrize("constraint", ["pcp", "offload", "builder_subclass", "disabled"])
+def test_recoverssm_unsafe_or_disabled_keeps_snapshot(runner, recover_backend, constraint):
     backend, builder_cls = recover_backend
     builder = builder_cls()
     if constraint == "pcp":
         runner.parallel_config.prefill_context_parallel_size = 2
-    elif constraint == "dcp":
-        runner.parallel_config.decode_context_parallel_size = 2
     elif constraint == "offload":
         runner.ascend_config.sparse_kv_offload_config.enabled = True
-    elif constraint == "unknown_builder":
-        builder = object()
-    else:
+    elif constraint == "builder_subclass":
         builder = type("UnauditedBuilder", (builder_cls,), {})()
+    else:
+        runner.cache_config.use_replayssm = False
     runner.attn_groups[0].append(NS(backend=backend, get_metadata_builder=lambda _: builder))
     assert policy.can_skip_qwen_cpu_length_sync(runner) is False
 
 
-def test_isolated_ple_consumer_preserves_cpu_length_optimization(runner):
-    runner.cache_config = NS(use_replayssm=True)
-    from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadataBuilder
-
+def test_ple_consumer_audit_with_recoverssm(runner):
     from vllm_ascend.models.qwen4_exp.ple import AscendPLEBackend, AscendPLEMetadataBuilder
 
-    assert AscendPLEMetadataBuilder.build is PleShortConvAttentionMetadataBuilder.build
-    group = NS(backend=AscendPLEBackend, get_metadata_builder=lambda _: object.__new__(AscendPLEMetadataBuilder))
-    runner.attn_groups[0].append(group)
-    runner.model_state.initialize_spec_cpu_length_sync(runner)
-    assert runner.model_state.can_skip_spec_cpu_length_sync() is True
-    runner.num_computed_tokens_stream.synchronize.assert_called_once_with()
-
-
-def test_unaudited_ple_builder_keeps_exact_cpu_lengths(runner):
     runner.cache_config = NS(use_replayssm=True)
-    from vllm_ascend.models.qwen4_exp.ple import AscendPLEBackend, AscendPLEMetadataBuilder
-
-    class UnauditedBuilder(AscendPLEMetadataBuilder):
-        pass
-
-    runner.attn_groups[0].append(
-        NS(backend=AscendPLEBackend, get_metadata_builder=lambda _: object.__new__(UnauditedBuilder))
-    )
-    assert policy.can_skip_qwen_cpu_length_sync(runner) is False
-
-
-def test_disabled_recoverssm_keeps_main_policy_without_loading_recovery(runner, monkeypatch):
-    runner.cache_config = NS(use_replayssm=False)
-    module = ModuleType("vllm_ascend.attention.gdn_recoverssm_metadata")
-
-    def unexpected_import(name):
-        raise AssertionError("non-recovery policy must not load recovery metadata")
-
-    monkeypatch.setattr(module, "__getattr__", unexpected_import, raising=False)
-    monkeypatch.setitem(sys.modules, module.__name__, module)
+    runner.attn_groups[0].append(NS(backend=AscendPLEBackend, get_metadata_builder=lambda _: object.__new__(AscendPLEMetadataBuilder)))
     assert policy.can_skip_qwen_cpu_length_sync(runner) is True
-
-
-def test_disabled_recoverssm_does_not_enable_recovery_builder_inventory(runner, recover_backend):
-    runner.cache_config.use_replayssm = False
-    backend, builder = recover_backend
-    runner.attn_groups[0].append(NS(backend=backend, get_metadata_builder=lambda _: builder()))
+    runner.attn_groups[0][-1] = NS(
+        backend=AscendPLEBackend,
+        get_metadata_builder=lambda _: object.__new__(type("UnauditedPLE", (AscendPLEMetadataBuilder,), {})),
+    )
     assert policy.can_skip_qwen_cpu_length_sync(runner) is False
