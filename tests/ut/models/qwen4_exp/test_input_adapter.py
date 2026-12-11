@@ -166,6 +166,18 @@ def test_qli_read64_table_is_shared_within_step_and_updated_for_replay(monkeypat
         assert adapter._prepare_qli_read_table(layer, unsupported, metadata, {}) is None
     assert len(calls) == 2
 
+    # The runner can present the same metadata object after the batch changes.
+    # A local prefill must drop the paired block table installed for decode.
+    adapter = adapter_cls([layer])
+    monkeypatch.setattr(adapter, "_prepare_lightning", lambda *args, **kwargs: None)
+    monkeypatch.setattr(adapter, "_prepare_gbsa", lambda *args, **kwargs: None)
+    bindings = {layer.layer_name: main, "raw": SimpleNamespace(), "compressed": metadata}
+    adapter.prepare_attention_metadata(bindings, full_graph=True)
+    assert metadata.qsa_qli_read_block_table is not None
+    main.qsa_qli_decode = False
+    adapter.prepare_attention_metadata(bindings, full_graph=False)
+    assert metadata.qsa_qli_read_block_table is None
+
 
 def test_rotary_wrapper_consumes_prepared_rows_without_replacing_upstream_projection(monkeypatch):
     wrapper_cls, _ = _load_adapter(monkeypatch, load_wrapper=True)

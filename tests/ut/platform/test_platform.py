@@ -890,6 +890,8 @@ class TestNPUPlatform(TestBase):
             _validate_eplb_config(vllm_config)
 
     def test_get_recompute_scheduler_cls(self):
+        from importlib import import_module
+
         from vllm_ascend import platform
 
         cases = (
@@ -926,6 +928,17 @@ class TestNPUPlatform(TestBase):
                     ),
                     expected_scheduler_cls,
                 )
+                qsa_cls = platform._get_recompute_scheduler_cls(
+                    async_scheduling=async_scheduling,
+                    dyntra_lb_enabled=dyntra_lb_enabled,
+                    qsa_mxfp4=True,
+                )
+                module, name = qsa_cls.rsplit(".", 1)
+                base_module, base_name = expected_scheduler_cls.rsplit(".", 1)
+                scheduler = getattr(import_module(module), name)
+                base = getattr(import_module(base_module), base_name)
+                self.assertTrue(issubclass(scheduler, base))
+                self.assertIsNot(scheduler.output_cls, base.output_cls)
 
     def test_is_sleep_mode_available(self):
         self.assertTrue(self.platform.is_sleep_mode_available())
