@@ -15,6 +15,7 @@
 
 #include "kernel_operator.h"
 #include "kernel_operator_intf.h"
+#include "hc_pre_tiling_data.h"
 
 #if defined(__DAV_C310__)
 #include "hc_pre_m_k_split_core_arch35.h"
@@ -45,6 +46,7 @@ extern "C" __global__ __aicore__ void hc_pre(GM_ADDR x, GM_ADDR hc_fn, GM_ADDR h
         return;
     }
     TPipe pipe;
+    REGISTER_TILING_DEFAULT(HcPreTilingData);
 
     // 950PR 950DT
 #if defined(__DAV_C310__)

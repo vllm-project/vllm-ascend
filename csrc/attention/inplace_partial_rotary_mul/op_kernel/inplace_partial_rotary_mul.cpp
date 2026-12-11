@@ -12,6 +12,8 @@
  * \file rotary_position_embedding.cpp
  * \brief
  */
+#include "inplace_partial_rotary_mul_tiling_data.h"
+
 #if defined(__DAV_C310__)
     #include "kernel_operator.h"
     #include "rotary_position_embedding_reg_bab.h"
@@ -68,6 +70,7 @@ extern "C" __global__ __aicore__ void inplace_partial_rotary_mul(GM_ADDR x, GM_A
                                                                  GM_ADDR workspace, GM_ADDR tiling)
 {
     AscendC::TPipe pipe;
+    REGISTER_TILING_DEFAULT(RopeRegbaseTilingData);
     #if defined(__DAV_C310__)
         if (TILING_KEY_IS(TILING_KEY_ABA))
         {

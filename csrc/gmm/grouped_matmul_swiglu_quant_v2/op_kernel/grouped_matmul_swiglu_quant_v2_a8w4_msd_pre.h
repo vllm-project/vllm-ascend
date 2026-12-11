@@ -32,7 +32,7 @@ class GMMA8W4PreProcess {
 public:
     __aicore__ inline GMMA8W4PreProcess(){};
     __aicore__ inline void Init(const GMAddrParams gmAddrParams,
-                                const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParamsIN);
+                                const GMMSwigluQuantV2BaseParamsVllm *__restrict gmmSwigluQuantV2BaseParamsIN);
     __aicore__ inline void CalculateTaskInfoEachCore(uint32_t &curCoreTaskNum_, uint32_t &curCoreStartOffset_);
     __aicore__ inline void Process(WorkSpaceSplitConfig &workspaceSplitConfig, int64_t workspaceSplitLoopIdx,
                                    TPipe *pipe);
@@ -46,7 +46,7 @@ private:
     TQue<QuePosition::VECOUT, BUFFER_NUM_A8W4_PRE> vecOutQueue0F;
     TQue<QuePosition::VECOUT, BUFFER_NUM_A8W4_PRE> vecOutQueueRowSum;
     TBuf<TPosition::VECCALC> tempBuff;
-    const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParams;
+    const GMMSwigluQuantV2BaseParamsVllm *__restrict gmmSwigluQuantV2BaseParams;
     LocalTensor<int8_t> xTensor;
     LocalTensor<half> xHighHalfTensor;
     LocalTensor<float> xHighFloatTensor;
@@ -76,7 +76,7 @@ private:
 
 __aicore__ inline void
 GMMA8W4PreProcess::Init(const GMAddrParams gmAddrParams,
-                        const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParamsIN)
+                        const GMMSwigluQuantV2BaseParamsVllm *__restrict gmmSwigluQuantV2BaseParamsIN)
 {
     if ASCEND_IS_AIV {
         xGM.SetGlobalBuffer((__gm__ int8_t *)gmAddrParams.xGM);

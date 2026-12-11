@@ -5,6 +5,7 @@
 
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
+#include "fused_lightning_indexer_manage_tiling_data.h"
 #include "fused_lightning_indexer_manage_template_tiling_key.h"
 #include "fused_lightning_indexer_manage_constants.h"
 #include "lightning_indexer_kernel.h"
@@ -318,6 +319,7 @@ __global__ __aicore__ void fused_lightning_indexer_manage(
 {
 #if (__CCE_AICORE__ == 310) || (defined __DAV_310R6__) || (__CCE_AICORE__ == 200)
 #else
+    REGISTER_TILING_DEFAULT(FusedLightningIndexerManageTilingData);
     TPipe tPipe;
     (void)queryDequantScale;
     (void)keyDequantScale;

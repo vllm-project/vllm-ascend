@@ -29,8 +29,8 @@ class GMMA8W4PostProcess {
 public:
     __aicore__ inline GMMA8W4PostProcess(){};
     __aicore__ inline void Init(const GMAddrParams gmAddrParams,
-                                const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParamsIN,
-                                const GMMSwigluQuantV2 *__restrict gmmSwigluIN);
+                                const GMMSwigluQuantV2BaseParamsVllm *__restrict gmmSwigluQuantV2BaseParamsIN,
+                                const GMMSwigluQuantV2Vllm *__restrict gmmSwigluIN);
 
     __aicore__ inline void Process(WorkSpaceSplitConfig &workspaceSplitConfig, int64_t workspaceSplitLoopIdx,
                                    TPipe *pipe);
@@ -60,8 +60,8 @@ private:
 
     __aicore__ inline void MulPertokenScale(uint32_t loopIdx, VecConfig &vecConfig,
                                             WorkSpaceSplitConfig &workspaceSplitConfig);
-    const GMMSwigluQuantV2 *__restrict gmmSwigluQuantV2;
-    const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParams;
+    const GMMSwigluQuantV2Vllm *__restrict gmmSwigluQuantV2;
+    const GMMSwigluQuantV2BaseParamsVllm *__restrict gmmSwigluQuantV2BaseParams;
     GlobalTensor<float> perTokenScaleGM;
     GlobalTensor<int64_t> groupListGM;
     GlobalTensor<int8_t> quantOutputGM;
@@ -84,8 +84,8 @@ private:
 
 __aicore__ inline void
 GMMA8W4PostProcess::Init(const GMAddrParams gmAddrParams,
-                         const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParamsIN,
-                         const GMMSwigluQuantV2 *__restrict gmmSwigluIN)
+                         const GMMSwigluQuantV2BaseParamsVllm *__restrict gmmSwigluQuantV2BaseParamsIN,
+                         const GMMSwigluQuantV2Vllm *__restrict gmmSwigluIN)
 {
     if ASCEND_IS_AIV {
         aicCoreNum = GetBlockNum();
