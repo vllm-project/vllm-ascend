@@ -273,11 +273,17 @@ def sparse_mla(
     the selected sparse indices already encode causal visibility.
     """
     if fp4:
-        if cache.dtype is torch.int8:
-            cache = cache.view(torch.uint8)
         if cache.dim() == 1:
             row_bytes = get_sfa_fp4_packed_head_dim(query.shape[2])
+            page_elems = metadata.block_size * row_bytes
+            if cache.numel() % page_elems:
+                raise ValueError(
+                    f"A packed FP4 cache of {cache.numel()} elements does not hold whole "
+                    f"{metadata.block_size} x {row_bytes} pages."
+                )
             cache = cache.view(-1, metadata.block_size, 1, row_bytes)
+        if cache.dtype is torch.int8:
+            cache = cache.view(torch.uint8)
     cache = _view_cache_as_operator_pages(cache, metadata.block_size)
     dcp = getattr(metadata, "dcp_context", None) is not None
     hif8 = hif8_scales is not None
@@ -336,6 +342,40 @@ def sparse_mla(
             )
             if cache_plan:
                 metadata.smla_plan_cache = (signature, plan, cu_seqlens_q)  # type: ignore[attr-defined]
+        if fp4:
+            cmp_indices = sorted_indices
+            if cmp_indices.dim() == 2:
+                # N2 = 1 compressed head: (T, K) -> (T, 1, K).
+                cmp_indices = cmp_indices.unsqueeze(1)
+            if cmp_indices.dtype is not torch.int32:
+                # Every producer creates the buffer as int32 (GLM, DSv4,
+                # DSv4.1) and the KPool indexer rejects anything else, so
+                # a cast here would only hide a broken producer.
+                raise ValueError(
+                    f"The packed FP4 sparse MLA reads the top-k buffer as an int32 operand, got {cmp_indices.dtype}."
+                )
+            fp4_result = _cann_ops_transformer().mixed_quant_sparse_flash_mla(
+                query.contiguous(),
+                FP4_MQSMLA_QUANT_MODE,
+                cmp_kv=cache,
+                cmp_sparse_indices=cmp_indices.contiguous(),
+                cmp_block_table=metadata.block_table,
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_cmp_kv=metadata.seq_lens,
+                cmp_topk_length=topk_length,
+                sinks=metadata.smla_sinks,
+                metadata=plan,
+                rope_head_dim=FP4_MQSMLA_ROPE_HEAD_DIM,
+                softmax_scale=scale,
+                cmp_ratio=1,
+                cmp_mask_mode=0,
+                ori_mask_mode=0,
+                layout_q="TND",
+                layout_kv="PA_BBND",
+                topk_value_mode=1,
+                return_softmax_lse=False,
+            )
+            return fp4_result[0] if isinstance(fp4_result, (tuple, list)) else fp4_result
         # SFA supplies its own sparse mask. The DSA adapter strips decode indices.
         attention_op, _ = _get_sparse_flash_mla_ops()
         quant_kwargs = {}
@@ -1615,7 +1655,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     cache_bytes = cache.view(torch.uint8) if cache.dtype is torch.int8 else cache
                     _cann_ops_transformer().kv_compress_epilog(
                         cache_bytes.view(-1, self.sfa_fp4_kv_row_bytes),
-                        values.to(torch.bfloat16).contiguous(),
+                        values.to(torch.bfloat16),
                         slots[: values.shape[0]].contiguous(),
                         quant_group_size=FP4_KV_QUANT_GROUP_SIZE,
                         quant_mode="nope_rope_fp4_bf16",
