@@ -18,21 +18,27 @@ QLI_V2_QUERY_HEADS = 32
 QLI_V2_MAX_QUERY_HEADS = 64
 
 
-@triton.jit(do_not_specialize=("num_rows", "blocks_per_core"))
+@triton.jit(do_not_specialize=("num_rows", "num_blocks"))
 def _quantize_c8_query(
     query,
     codes,
     scales,
     num_rows,
-    blocks_per_core,
+    num_blocks,
     DIM: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     QUANT_MAX: tl.constexpr,
     SCALE_MIN: tl.constexpr,
 ):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    base_blocks = num_blocks // num_progs
+    extra_blocks = num_blocks % num_progs
+    start_block = pid * base_blocks + tl.where(pid < extra_blocks, pid, extra_blocks)
+    count = base_blocks + tl.where(pid < extra_blocks, 1, 0)
     channels = tl.arange(0, DIM)
-    for block in range(blocks_per_core):
-        rows = (tl.program_id(0) * blocks_per_core + block) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    for block in range(start_block, start_block + count):
+        rows = block * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
         valid = rows < num_rows
         offsets = rows[:, None] * DIM + channels[None, :]
         values = tl.load(query + offsets, valid[:, None], other=0).to(tl.float32)
@@ -68,7 +74,7 @@ def quantize_qsa_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
         codes,
         scales,
         rows,
-        triton.cdiv(blocks, cores),
+        blocks,
         DIM=dim,
         BLOCK_ROWS=block_rows,
         QUANT_MAX=float(INT8_C8_QUANT_MAX),
