@@ -434,6 +434,9 @@ class MooncakeBackend(Backend):
         self.local_seg: str | None = None
         self._configure_transfer_engine(extra_config)
         self.device_id = torch.npu.current_device()
+        self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
+        self._use_store_independent_te = bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")) and not self._use_fabric_mem
+        self.requires_owner_transport_staging = not self._use_fabric_mem
         self._lazy_init = lazy_init and self._use_fabric_mem
         self._contribute_memory = contribute_memory
         self._store_initialized = False
