@@ -162,9 +162,7 @@ def test_kimi_hisparse_binds_kda_state_without_repacking():
 
 def test_kimi_hisparse_binds_resident_draft_kernel_pages():
     name = "model.layers.8.attn"
-    spec = AscendMLAAttentionSpec(
-        block_size=256, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, is_draft=True
-    )
+    spec = AscendMLAAttentionSpec(block_size=256, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, is_draft=True)
     config = KVCacheConfig(NUM_BLOCKS, [], [KVCacheGroupSpec([name], spec)])
     slab_stride = spec.page_size_bytes + 256
     slab = torch.empty(NUM_BLOCKS * slab_stride, dtype=torch.int8)
