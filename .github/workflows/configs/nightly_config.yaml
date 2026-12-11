@@ -160,6 +160,9 @@ a3:
       - name: glm53-flash-pd-mooncake-128k
         tests: tests/SIT/cases/features/kv_pool/test_glm53_flash_w8a8_a3.py::test_glm53_flash_pd_mooncake_128k
         size: 2
+      - name: dsv4-0731-pd-memcache-64k
+        tests: tests/SIT/cases/features/kv_pool/test_dsv4_flash_0731_w8a8_a3.py::test_dsv4_flash_0731_pd_memcache_64k
+        size: 2
   single_node:
     test_config:
       - name: dsv41-memcache-colocation-64k

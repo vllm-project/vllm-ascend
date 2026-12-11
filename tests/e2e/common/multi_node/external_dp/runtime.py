@@ -50,6 +50,17 @@ MOONCAKE_LIBRARY_PATHS = (
     "/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake",
     "/usr/local/Ascend/ascend-toolkit/latest/python/site-packages",
 )
+# A3 memcache engines join the pool with zero local capacity; a standalone
+# provider owns the DRAM tier on every node. Keep it at the 20GB tier used by
+# the A3 separated-deployment guide so the host still has room for the engines.
+MEMCACHE_STANDALONE_DRAM_SIZE = os.environ.get(
+    "KV_POOL_MEMCACHE_STANDALONE_DRAM", "20GB"
+)
+# The engines run with zero local capacity, so startup must not return before
+# this provider has registered its DRAM tier with the metadata service.
+MEMCACHE_PROVIDER_READY_MARKER = "MEMCACHE_PROVIDER_READY"
+MEMCACHE_PROVIDER_READY_TIMEOUT_SECONDS = int(os.environ.get("KV_POOL_MEMCACHE_PROVIDER_READY_TIMEOUT_S", "300"))
+MEMCACHE_PROVIDER_POLL_SECONDS = float(os.environ.get("KV_POOL_MEMCACHE_PROVIDER_POLL_S", "1"))
 PRIMARY_NODE_INDEX = 0
 TEMPLATE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 ENV_VAR_RE = re.compile(r"(?<!\$)\$([A-Za-z_][A-Za-z0-9_]*)")
@@ -233,13 +244,29 @@ class ExternalDPMooncakeManager(ExternalDPKVPoolManager):
 
 
 class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
-    """Materialize Memcache configs and manage one cluster-wide MetaService."""
+    """Materialize Memcache configs, one MetaService, and one standalone provider per node."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         runtime_dir = self.log_root / f"node-{self.current_node_index}" / "runtime"
         self.meta_config_path = (runtime_dir / "mmc-meta.conf").resolve()
         self.local_config_path = (runtime_dir / "mmc-local.conf").resolve()
+        self.standalone_config_path = (runtime_dir / "mmc-local-standalone.conf").resolve()
+        self.provider_process: subprocess.Popen | None = None
+
+    def start(self) -> None:
+        self._write_config()
+        if self.current_node_index == PRIMARY_NODE_INDEX:
+            self._start_service()
+        self._wait_ready()
+        self._start_provider()
+
+    def cleanup(self) -> None:
+        if self.provider_process is not None:
+            logger.info("Stopping memcache standalone provider pid=%d", self.provider_process.pid)
+            terminate_process_tree(self.provider_process.pid, kill_group=self.kill_process_group)
+            self.provider_process = None
+        super().cleanup()
 
     @property
     def memcache_config(self) -> MemcacheKVPoolConfig:
@@ -275,8 +302,22 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
         local_config["ock.mmc.local_service.config_store_url"] = config_store_url
         self._write_text_atomic(self.meta_config_path, self._format_config(meta_config))
         self._write_text_atomic(self.local_config_path, self._format_config(local_config))
+        standalone_config = dict(local_config)
+        standalone_config["ock.mmc.local_service.dram.size"] = MEMCACHE_STANDALONE_DRAM_SIZE
+        self._write_text_atomic(self.standalone_config_path, self._format_config(standalone_config))
         self.server_envs = {"MMC_LOCAL_CONFIG_PATH": str(self.local_config_path)}
         logger.info("Generated Memcache configs for node %d", self.current_node_index)
+        # TEMPORARY CI diagnostics: remove before submitting. Dump every
+        # generated Memcache config so a queued CI run is diagnosable.
+        for label, path in (
+            ("meta", self.meta_config_path),
+            ("local", self.local_config_path),
+            ("standalone", self.standalone_config_path),
+        ):
+            print(
+                f"[kv_pool_diag] memcache {label} config {path}:\n{path.read_text(encoding='utf-8')}",
+                flush=True,
+            )
 
     def _start_service(self) -> None:
         cmd = [
@@ -288,6 +329,65 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
         log_file = self.log_root / f"node-{self.current_node_index}" / "memcache-meta-service.log"
         self.process = start_logged_process(cmd, env, log_file)
         logger.info("Memcache MetaService launched on node 0")
+
+    def _start_provider(self) -> None:
+        cmd = [
+            sys.executable,
+            "-c",
+            (
+                "import time\n"
+                "from memcache_hybrid import DistributedObjectStore\n"
+                "store = DistributedObjectStore()\n"
+                "res = store.init(0)\n"
+                "if res != 0:\n"
+                "    raise SystemExit(f'Failed to initialize memcache, res = {res}')\n"
+                f"print({MEMCACHE_PROVIDER_READY_MARKER!r}, flush=True)\n"
+                "while True:\n"
+                "    time.sleep(1)\n"
+            ),
+        ]
+        env = {
+            "MMC_LOCAL_CONFIG_PATH": str(self.standalone_config_path),
+            "ASCEND_RT_VISIBLE_DEVICES": "0",
+        }
+        log_file = self.log_root / f"node-{self.current_node_index}" / "memcache-standalone-provider.log"
+        # The log is appended across A/B legs; only inspect this provider's run.
+        log_offset = log_file.stat().st_size if log_file.exists() else 0
+        self.provider_process = start_logged_process(cmd, env, log_file)
+        logger.info("Memcache standalone provider launched on node %d", self.current_node_index)
+        self._wait_provider_ready(log_file, log_offset)
+
+    def _wait_provider_ready(self, log_file: Path, offset: int) -> None:
+        """Block until the standalone provider has joined the pool.
+
+        The engines start with zero local DRAM, so a provider that exits during
+        ``DistributedObjectStore.init()`` would otherwise surface much later as
+        a store or hit-check failure. Fail startup with the provider log tail.
+        """
+        marker = MEMCACHE_PROVIDER_READY_MARKER.encode()
+        deadline = time.monotonic() + MEMCACHE_PROVIDER_READY_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            process = self.provider_process
+            if process is not None and process.poll() is not None:
+                tail = read_log_tail(log_file, RANK_LOG_ERROR_TAIL_LINES)
+                raise RuntimeError(
+                    "Memcache standalone provider exited before becoming ready "
+                    f"with code {process.returncode}; log tail:\n{tail}"
+                )
+            try:
+                with log_file.open("rb") as handle:
+                    handle.seek(offset)
+                    if marker in handle.read():
+                        logger.info("Memcache standalone provider ready on node %d", self.current_node_index)
+                        return
+            except OSError:
+                pass
+            time.sleep(MEMCACHE_PROVIDER_POLL_SECONDS)
+        tail = read_log_tail(log_file, RANK_LOG_ERROR_TAIL_LINES)
+        raise TimeoutError(
+            "Timed out waiting for memcache standalone provider to initialize "
+            f"after {MEMCACHE_PROVIDER_READY_TIMEOUT_SECONDS}s; log tail:\n{tail}"
+        )
 
     def _ready_ports(self) -> tuple[int, ...]:
         return (
@@ -364,6 +464,13 @@ class ServerCommandBuilder:
 
         env = {key: str(value) for key, value in rendered_env.items()}
         display_cmd = format_server_cmd(cmd, env)
+        # TEMPORARY CI diagnostics: remove before submitting. The rendered
+        # command and env are what actually reaches vllm serve.
+        print(
+            f"[kv_pool_diag] rendered node={rank.node_index} local_rank={rank.local_rank} "
+            f"port={rank.port} devices={rank.visible_devices} pcp={rank.pcp_size}\n{display_cmd}",
+            flush=True,
+        )
         logger.info(
             "External DP server command node=%s rank=%s: %s",
             rank.node_index,
@@ -387,6 +494,7 @@ class ServerCommandBuilder:
             "LOCAL_RANK": str(rank.local_rank),
             "TP_SIZE": str(rank.tp_size),
             "CP_SIZE": str(rank.cp_size),
+            "PCP_SIZE": str(rank.pcp_size),
             "SP_SIZE": str(rank.sp_size),
             "PP_SIZE": str(rank.pp_size),
             "DP_ADDRESS": rank.dp_address,

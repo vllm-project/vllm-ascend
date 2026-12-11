@@ -27,6 +27,7 @@ from tests.e2e.pull_request.kv_pool_watch import (
     run_pool_ab,
     run_pool_hit_sequence,
 )
+from vllm_ascend.utils import vllm_version_is
 
 QWEN38_MODEL = os.environ.get("QWEN38_DENSE_MODEL", "Eco-Tech/Qwen3.8-27B-w8a8")
 
@@ -78,7 +79,7 @@ def _qwen_leg(use_pool: bool, case_name: str):
             gpu_memory_utilization=0.9,
             quantization="ascend",
             enable_prefix_caching=True,
-            mamba_cache_mode="align",
+            **({"mamba_cache_mode": "align"} if vllm_version_is("0.34.0") else {}),
             disable_log_stats=False,
             enable_chunked_prefill=True,
             async_scheduling=True,
