@@ -38,9 +38,8 @@ def _is_power_of_two(value: int) -> bool:
 
 def supports_a5_decomposed_textgr() -> bool:
     """Return True when the active hardware profile supports decomposed TextGR."""
-    return (
-        not envs.VLLM_BATCH_INVARIANT
-        and get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_DECOMPOSED_TEXTGR)
+    return not envs.VLLM_BATCH_INVARIANT and get_current_hardware_profile().supports(
+        HardwareCapability.QWEN4EXP_HC_DECOMPOSED_TEXTGR
     )
 
 

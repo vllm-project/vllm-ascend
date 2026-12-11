@@ -166,9 +166,7 @@ def test_a5_decomposed_hc_npugraph_and_zero_serving_recompiles() -> None:
     ref_h, ref_m, ref_i = a5_decomposed_hc_combine_and_mix(xg, bg, ig, w_down_merged, w_up, gamma, r, hc, eps, True)
     g = torch.npu.NPUGraph()
     with torch.npu.graph(g):
-        out_h, out_m, out_i = a5_decomposed_hc_combine_and_mix(
-            xg, bg, ig, w_down_merged, w_up, gamma, r, hc, eps, True
-        )
+        out_h, out_m, out_i = a5_decomposed_hc_combine_and_mix(xg, bg, ig, w_down_merged, w_up, gamma, r, hc, eps, True)
     g.replay()
     torch.npu.synchronize()
     assert torch.equal(out_h, ref_h)
