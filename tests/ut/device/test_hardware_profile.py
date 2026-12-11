@@ -26,6 +26,7 @@ from vllm_ascend.device.hardware_profile import (
 
 _STANDARD_CAPABILITIES = frozenset(
     {
+        HardwareCapability.DSA_CANN_SHARED_KV,
         HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
         HardwareCapability.ATB_EXTENSIONS,
         HardwareCapability.ATB_WARMUP,
