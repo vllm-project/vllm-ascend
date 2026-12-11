@@ -24,8 +24,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parameter import Parameter
-from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -51,39 +50,14 @@ from vllm_ascend.distributed.parallel_state import (
     get_lmhead_tp_group,
 )
 from vllm_ascend.utils import (
-    AscendDeviceType,
     embedding_tp_enable,
     enable_pcp_embedding_lmhead_weight_sharding,
-    get_ascend_device_type,
     get_potential_max_tokens,
     lmhead_tp_enable,
     lmhead_tp_pad_rows,
-    requires_lmhead_dp_sync,
-    vllm_version_is,
 )
 
-DP_EMBEDDING_CAPTURE_BUCKET = "ascend_target_dp_embedding_capture_bucket"
-
-
-def supports_dp_embedding_capture_bucket(vllm_config: VllmConfig) -> bool:
-    parallel = vllm_config.parallel_config
-    transfer = vllm_config.kv_transfer_config
-    return (
-        vllm_version_is("0.34.0")
-        and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-        and vllm_config.lora_config is None
-        and vllm_config.model_config.architecture == "MiniMaxM3SparseForCausalLM"
-        and not vllm_config.model_config.is_multimodal_model
-        and parallel.data_parallel_size > 1
-        and parallel.pipeline_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 1
-        and not parallel.use_ubatching
-        and not parallel.enable_elastic_ep
-        and not parallel.enable_fault_tolerance
-        and (transfer is None or (transfer.is_kv_consumer and not transfer.is_kv_producer))
-        and requires_lmhead_dp_sync(vllm_config)
-        and get_ascend_device_type() == AscendDeviceType.A3
-    )
+DP_EMBEDDING_CAPTURE_BUCKET = "ascend_dp_embedding_capture_bucket"
 
 
 class VocabParallelMode(Enum):
@@ -404,7 +378,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         # prefill and decode.
         capacity = self.embedding_tp_capacity
         assert capacity is not None
-        exchange_tokens = capacity
+        exchange_tokens = num_tokens if use_dp_bucket else capacity
         # Fine-grained embedding TP normally spans independent DP batches.
         # Only a coordinated uniform decode graph may use its agreed bucket.
         if self.parallel_mode == VocabParallelMode.PCP_X_TP:
@@ -421,8 +395,6 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 num_tokens_padded = self._embedding_num_tokens_padded
                 if num_tokens_padded is not None:
                     exchange_tokens = num_tokens_padded
-        elif self.parallel_mode == VocabParallelMode.FINE_GRAINED and use_dp_bucket:
-            exchange_tokens = num_tokens
         if num_tokens > exchange_tokens or exchange_tokens > capacity:
             raise ValueError(
                 f"embedding exchange span {exchange_tokens} must cover {num_tokens} tokens "
@@ -488,8 +460,9 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
 def _dp_bucket_embedding(input_ids: torch.Tensor, weight: torch.Tensor, layer_name: str) -> torch.Tensor:
     context = get_forward_context()
     embedding = context.no_compile_layers[layer_name]
-    bucket = context.additional_kwargs.get(DP_EMBEDDING_CAPTURE_BUCKET)
-    return embedding._forward_with_token_exchange(input_ids, use_dp_bucket=(bucket == (layer_name, input_ids.shape[0])))
+    return embedding._forward_with_token_exchange(
+        input_ids, use_dp_bucket=context.additional_kwargs.get(DP_EMBEDDING_CAPTURE_BUCKET, False)
+    )
 
 
 def _dp_bucket_embedding_fake(input_ids: torch.Tensor, weight: torch.Tensor, layer_name: str) -> torch.Tensor:

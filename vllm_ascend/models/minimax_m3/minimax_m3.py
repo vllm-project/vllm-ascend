@@ -40,6 +40,7 @@ from vllm.config import (
     VllmConfig,
     get_current_vllm_config,
 )
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -124,13 +125,9 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _quantize_index_int8
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
-from vllm_ascend.ops.vocab_parallel_embedding import (
-    AscendVocabParallelEmbedding,
-    VocabParallelMode,
-    supports_dp_embedding_capture_bucket,
-)
+from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding, VocabParallelMode
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, vllm_version_is
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, requires_lmhead_dp_sync, vllm_version_is
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
@@ -1196,7 +1193,6 @@ class MiniMaxM3DecoderLayer(nn.Module):
 @support_torch_compile
 class MiniMaxM3Model(nn.Module, EagleModelMixin):
     fall_back_to_pt_during_load = False
-    dp_embedding_layer_name: str | None = None
     # vLLM #50514 validates and relays the model's existing PP aux payload.
     supports_aux_hidden_states_over_pp = True
     AUX_HIDDEN_STATE_KEY = "pp_transport_aux_hidden_states_"
@@ -1217,27 +1213,38 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
 
         self.vocab_size = text_config.vocab_size
         self.num_hidden_layers = text_config.num_hidden_layers
+        embedding_name = f"{prefix}.embed_tokens"
         if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
             self.embed_tokens = VocabParallelEmbedding(
                 text_config.vocab_size,
                 text_config.hidden_size,
                 quant_config=quant_config,
-                prefix=f"{prefix}.embed_tokens",
+                prefix=embedding_name,
             )
         else:
             self.embed_tokens = PPMissingLayer()
+        self.dp_embedding_layer_name: str | None = None
+        parallel = vllm_config.parallel_config
+        transfer = vllm_config.kv_transfer_config
         if (
             isinstance(self.embed_tokens, AscendVocabParallelEmbedding)
             and self.embed_tokens.parallel_mode is VocabParallelMode.FINE_GRAINED
             and self.embed_tokens.weight.dtype is torch.bfloat16
-            and supports_dp_embedding_capture_bucket(vllm_config)
+            and get_ascend_device_type() == AscendDeviceType.A3
+            and model_config.architecture == "MiniMaxM3SparseForCausalLM"
+            and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and vllm_config.lora_config is None
+            and parallel.data_parallel_size > 1
+            and parallel.pipeline_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and not parallel.use_ubatching
+            and not parallel.enable_elastic_ep
+            and not parallel.enable_fault_tolerance
+            and requires_lmhead_dp_sync(vllm_config)
+            and (transfer is None or (transfer.is_kv_consumer and not transfer.is_kv_producer))
         ):
-            layer_name = f"{prefix}.embed_tokens"
-            static_context = vllm_config.compilation_config.static_forward_context
-            if layer_name in static_context:
-                raise ValueError(f"Duplicate MiniMax embedding layer name: {layer_name}")
-            static_context[layer_name] = self.embed_tokens
-            self.dp_embedding_layer_name = layer_name
+            vllm_config.compilation_config.static_forward_context[embedding_name] = self.embed_tokens
+            self.dp_embedding_layer_name = embedding_name
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             text_config.num_hidden_layers,
@@ -1262,10 +1269,6 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        if self.dp_embedding_layer_name is not None and is_forward_context_available():
-            return torch.ops.vllm.ascend_dp_bucket_embedding(
-                input_ids, self.embed_tokens.weight, self.dp_embedding_layer_name
-            )
         return self.embed_tokens(input_ids)
 
     def forward(
@@ -1279,6 +1282,10 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         if pp_group.is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
+            elif self.dp_embedding_layer_name is not None:
+                hidden_states = torch.ops.vllm.ascend_dp_bucket_embedding(
+                    input_ids, self.embed_tokens.weight, self.dp_embedding_layer_name
+                )
             else:
                 hidden_states = self.embed_input_ids(input_ids)
             residual = None
@@ -1629,6 +1636,10 @@ class MiniMaxM3SparseForCausalLM(
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    @property
+    def uses_dp_embedding_bucket(self) -> bool:
+        return self.model.dp_embedding_layer_name is not None
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.model.set_aux_hidden_state_layers(layers)

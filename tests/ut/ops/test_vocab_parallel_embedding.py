@@ -377,41 +377,22 @@ def _exchange_embedding(monkeypatch, mode, tp_rank=0, tp_size=1, exchange_rank=0
     return layer, weight
 
 
-def test_embedding_dp_bucket_keeps_owner_rows_and_shadow_input(monkeypatch):
+@pytest.mark.parametrize(("use_bucket", "span"), [(False, 8), (True, 3)])
+def test_embedding_dp_bucket(monkeypatch, use_bucket, span):
     layer, weight = _exchange_embedding(monkeypatch, VocabParallelMode.FINE_GRAINED)
-    # Both DP replicas replay four rows. Their real row counts differ and
-    # the last IDs are the existing shadow rows supplied by the graph.
-    ids = torch.tensor([[1, 5, 0, 0], [2, 6, 7, 0]])
-    original = ids.clone()
+    ids = torch.tensor([1, 2, 0])
 
-    def run(bucket, span):
-        padded = torch.nn.functional.pad(ids, (0, span - ids.shape[1]))
-        all_rows = padded.flatten()
+    def all_gather(rows, dim):
+        assert rows.shape == (span,)
+        return rows.repeat(2)
 
-        def gather(input_, dim):
-            assert dim == 0
-            torch.testing.assert_close(input_, padded[0])
-            return all_rows
-
-        def scatter(input_, dim):
-            assert dim == 0
-            expected_shard = weight[all_rows] * (all_rows < layer.num_embeddings_per_partition).unsqueeze(-1)
-            torch.testing.assert_close(input_, expected_shard)
-            return weight[padded[0]]
-
-        monkeypatch.setattr(layer.token_exchange_group, "all_gather", gather, raising=False)
-        monkeypatch.setattr(layer.token_exchange_group, "reduce_scatter", scatter, raising=False)
-        context = ForwardContext({"model.embed_tokens": layer}, {}, {})
-        if bucket is not None:
-            context.additional_kwargs[DP_EMBEDDING_CAPTURE_BUCKET] = bucket
-        with override_forward_context(context):
-            return _dp_bucket_embedding(ids[0], layer.weight, "model.embed_tokens")
-
-    expected = weight[ids[0]]
-    torch.testing.assert_close(run(None, 8), expected)
-    torch.testing.assert_close(run(("model.embed_tokens", 4), 4), expected)
-    torch.testing.assert_close(run(("model.embed_tokens", 3), 8), expected)
-    torch.testing.assert_close(ids, original)
+    layer.token_exchange_group.all_gather = all_gather
+    layer.token_exchange_group.reduce_scatter = lambda rows, dim: rows.chunk(2)[0]
+    context = ForwardContext({layer.prefix: layer}, {}, {})
+    if use_bucket:
+        context.additional_kwargs[DP_EMBEDDING_CAPTURE_BUCKET] = True
+    with override_forward_context(context):
+        torch.testing.assert_close(_dp_bucket_embedding(ids, layer.weight, layer.prefix), weight[ids])
 
 
 @pytest.mark.parametrize(

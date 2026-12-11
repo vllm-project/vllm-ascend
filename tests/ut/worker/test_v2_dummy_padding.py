@@ -13,7 +13,7 @@ from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager, ModelWithContext
+from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
@@ -23,23 +23,6 @@ from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridMod
 @pytest.fixture
 def buffers():
     return AscendInputBuffers(16, 64, torch.device("cpu"))
-
-
-@pytest.mark.parametrize(
-    ("dp_tokens", "has_mm_embeds", "expected"),
-    [
-        ([64, 64, 64, 64], False, True),
-        ([64, 56, 64, 64], False, False),
-        ([64], False, False),
-        (None, False, False),
-        ([64, 64, 64, 64], True, False),
-    ],
-)
-def test_embedding_bucket_uses_only_shared_text_capture_descriptor(dp_tokens, has_mm_embeds, expected):
-    input_ids = torch.arange(64)
-    inputs_embeds = torch.empty(64, 2) if has_mm_embeds else None
-    dp_metadata = SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor(dp_tokens)) if dp_tokens else None
-    assert ModelWithContext._has_shared_embedding_bucket(input_ids, inputs_embeds, dp_metadata) is expected
 
 
 @pytest.fixture
