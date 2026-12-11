@@ -1,5 +1,7 @@
 # HiSparse on Ascend
 
+This document introduces HiSparse on Ascend, which keeps a Host mirror of sparse MLA KV rows and refills only the missing rows selected by attention to reduce the NPU cache capacity needed for long contexts, and describes how to configure, verify, and tune it for sparse RoPE MLA/SFA models served by Model Runner V2 on A2/A3 and 950PR&950DT Products.
+
 ## Feature Introduction
 
 HiSparse keeps a Host mirror of sparse MLA KV rows and refills only the missing
@@ -27,7 +29,7 @@ and native C8 (E4M3FN values with FP32 scales), with independent Main and
 Indexer KV dtype selection. The A2/A3 extension does not add a BF16 HiSparse
 serving path or change the existing non-HiSparse BF16 path.
 
-On a single A3 or Ascend 950 node with colocated Prefill and Decode, you can
+On a single A3 or Ascend 950PR&950DT node with colocated Prefill and Decode, you can
 [combine HiSparse with AscendStore](#combining-hisparse-with-ascendstore)
 to offload historical KV to local DDR and reuse full KV blocks from MemCache
 across requests.
@@ -135,6 +137,78 @@ for the metrics to check after startup.
 The Mooncake storage backend for AscendStore is deferred pending a fix for
 [PUT timeout data corruption](https://github.com/kvcache-ai/Mooncake/issues/4491).
 
+#### Qualifying direct Mooncake Store transfers over MemFabric
+
+The `mooncake_memfabric` backend registers the CPU address of HiSparse's
+mapped Host Source and the device address of the NPU Indexer with the Store.
+The Store reads and writes the tensors directly through its own TENT engine.
+The private HiSparse mapping stays live through Store teardown. The pool
+worker registers complete 2 MiB ranges only when they fit in the underlying
+tensor storage. Transfers retain their original addresses and byte lengths.
+The live HiSparse connector retains the PUT timeout admission check above.
+
+Run the following check on a dedicated two-host pool with Ascend devices,
+the MemFabric Offload and Trans APIs, and a Mooncake build with TENT and
+MemFabric support. Use the same TENT settings on the remote holder and
+test client. Set `MF_STORE_PROTOCOL` to the transport supported by both
+endpoints (`device_rdma` or `device_urma`).
+
+Use MemFabric Trans for the existing HiSparse allocations. If your Mooncake
+build supports GVA, leave `transports.memfabric.gva.enabled` unset or false.
+GVA publishes whole buffers allocated by its own context.
+
+Mooncake reads the TENT configuration and selects the transport. The example
+below routes both Host Source and Indexer transfers exclusively through MemFabric.
+
+```bash
+export MC_USE_TENT=1 MF_STORE_PROTOCOL=device_rdma MC_STORE_MEMCPY=0
+unset MC_FORCE_TCP
+export MC_TENT_CONF='{"transports":{"memfabric":{"enable":true}},"policy":[{"name":"default_memory","segment_type":"memory","transports":["memfabric"]}]}'
+```
+
+Start a dedicated master and metadata service as described in [KV Cache
+Pool](kv_cache_pool_ascend_store.md). On the remote host, select the NPU
+before starting the Store client and contribute a DDR segment. For example,
+run the following holder with `METADATA_SERVER` and `MASTER_SERVER` set to
+the endpoints from the client configuration:
+
+```python
+import os
+from threading import Event
+
+import torch
+import torch_npu
+from mooncake.store import MooncakeDistributedStore
+from vllm.utils.network_utils import get_ip
+
+torch.npu.set_device(0)
+store = MooncakeDistributedStore()
+rc = store.setup(get_ip(), os.environ["METADATA_SERVER"], 1 << 30, 0,
+                 "ascend", "", os.environ["MASTER_SERVER"])
+if rc != 0:
+    raise RuntimeError(f"Remote holder setup failed: {rc}")
+try:
+    Event().wait()
+finally:
+    store.close()
+```
+
+On the test host, set `MOONCAKE_CONFIG_PATH` to a Mooncake JSON file with
+the same master and metadata endpoints, `protocol="ascend"`,
+`global_segment_size=0`, and `preferred_segment=false`. From the repository
+root run:
+
+```bash
+python benchmarks/qualify_hisparse_memfabric.py --isolated-test-pool --device 0
+```
+
+The check uses one A5 C8 Host Source object and one scattered Indexer object.
+It reads both into distinct offsets, compares every byte, and removes its
+private keys on success. Check the transport logs on both hosts for the
+MemFabric installation and selected data protocol. Discard the isolated
+pool after an unconfirmed operation. This check exercises transfer
+correctness. Serving throughput and token latency require a model run.
+
 If the Hub revision resolver is unavailable, pin the checkpoint commit when sharing
 a persistent pool. Use a versioned directory when replacing local weights.
 
@@ -170,7 +244,7 @@ A request served from the local prefix cache may leave both counters unchanged.
 | `eager_host_mirror` | Keep `true` for this foundation; Core maintains the Host KV mirror. |
 | `host_pool_gib` | Host pool size in GiB. With PCP > 1, budget this amount per worker for the planned context lengths and concurrency. |
 | `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and fit the resolver's on-chip UB budget. |
-| `kv_cache_dtype` / `indexer_kv_dtype` | Select main and Indexer KV formats independently from model-weight quantization. |
+| `kv_cache_dtype` / `indexer_kv_dtype` | Select Main and Indexer KV formats independently from model-weight quantization. |
 | `use_layerwise` (`MooncakeConnectorV2`) | Set in `kv_connector_extra_config` on both Prefill and Decode. With `false` (default), Decode pulls KV from Prefill. With `true`, Prefill pushes each layer's KV to Decode as it becomes ready. |
 
 ### AscendStore settings

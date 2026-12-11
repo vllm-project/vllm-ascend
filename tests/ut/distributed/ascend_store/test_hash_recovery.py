@@ -92,6 +92,41 @@ def test_partial_full_hit_falls_back_to_recoverable_hbm_boundary():
     assert coord.find_partial_hit_tokens(hashes, 28, pool, hbm_hit_tokens=16) == 16
 
 
+@pytest.mark.parametrize(("prompt_len", "expected_hit"), [(30, 28), (29, 16)])
+def test_partial_lookup_reserves_all_mtp_lookahead_tokens(prompt_len, expected_hit):
+    coord = coordinator.AscendStoreCoordinator(
+        groups(),
+        16,
+        4,
+        group_block_sizes=[16, 16],
+        group_cache_families=["default", "default"],
+        use_eagle=True,
+        enable_partial_hash_hits=True,
+        num_hash_lookahead_tokens=2,
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(7)]
+    db = metadata.ChunkedTokenDatabase(
+        [metadata.KeyMetadata("model", 0, 0, 0, g) for g in range(2)], [16, 16], None, hash_block_size=4
+    )
+    store = ByteStore()
+    for group in range(2):
+        store.values[db._get_key_prefix(group) + metadata.block_hash_to_str(hashes[-1])] = b"checkpoint"
+    worker = bare_worker(coord, db, store)
+    scheduler = object.__new__(KVPoolScheduler)
+    scheduler._failed_external_load_req_ids = set()
+    scheduler.enable_partial_hash_hits = True
+    scheduler.num_hash_lookahead_tokens = 2
+    scheduler.cacheable_group_ids = scheduler.kv_cache_group_ids = [0, 1]
+    scheduler.original_block_size = [16, 16]
+    scheduler.cache_transfer_granularity = 16
+    scheduler.client = Mock(closed=False, lookup=worker.lookup_scheduler)
+    request = SimpleNamespace(request_id="replay", prompt_token_ids=list(range(prompt_len)), block_hashes=hashes)
+
+    # The checkpoint at 28 can be reused once the prompt has both proof tokens.
+    result = scheduler._lookup_external_hit_tokens(request, num_computed_tokens=16)
+    assert result is not None and result.hit_length == expected_hit
+
+
 class ByteStore:
     requires_exists_before_put = True
 
@@ -111,6 +146,7 @@ def bare_worker(coord, db, store):
     worker = object.__new__(KVPoolWorker)
     worker.cache_coordinator, worker.token_database, worker.m_store = coord, db, store
     worker.num_kv_cache_groups, worker.hash_block_size = 2, 4
+    worker.max_model_len = 32
     worker._expand_lookup_key_variants = lambda key, group, all_ranks: [key]
     return worker
 
@@ -214,7 +250,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_prompt_checkpoint(
         hash_block_size=4,
         lcm_block_size=16,
         use_eagle=vllm_version_is("0.34.0"),
-        num_hash_lookahead_tokens=7,
+        num_hash_lookahead_tokens=0 if vllm_version_is("0.34.0") else 7,
         eagle_proof_margin_by_group={0: 4} if vllm_version_is("0.34.0") else {},
     )
     scheduler.grouped_block_size = [4, 16]
@@ -244,7 +280,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_eagle_drop(blocks, expected
         hash_block_size=4,
         lcm_block_size=16,
         use_eagle=vllm_version_is("0.34.0"),
-        num_hash_lookahead_tokens=5,
+        num_hash_lookahead_tokens=0 if vllm_version_is("0.34.0") else 5,
         eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [16, 16]
@@ -270,7 +306,7 @@ def finishing_tail():
         mamba_group_ids=[1],
         hash_block_size=4,
         lcm_block_size=16,
-        use_eagle=vllm_version_is("0.34.0"),
+        use_eagle=False,
         num_hash_lookahead_tokens=5,
         eagle_proof_margin_by_group={},
     )

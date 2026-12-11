@@ -2,13 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 import vllm_ascend.ops.fused_moe.routed_experts as routed_experts_module
+from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.ops.fused_moe import prepare_finalize as pf
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, EplbExpertTensorList
+from vllm_ascend.ops.fused_moe.router import fused_topk_router as routers
 from vllm_ascend.quantization.nz import NzCastSpec
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 class _FakeNpuTensor:
@@ -297,3 +302,91 @@ def test_ascend_expert_map_uses_upstream_placement():
     object.__setattr__(routed_experts, "_expert_map", upstream_map)
 
     assert routed_experts.ascend_expert_map is upstream_map
+
+
+def _make_owner_routed_layer(monkeypatch, *, num_experts=8, top_k=1, max_tokens=2, apply_weight_on_input=False):
+    layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.quant_method = SimpleNamespace(
+        quant_method=SimpleNamespace(quant_type=QuantType.W4A8),
+        apply=lambda **kw: SimpleNamespace(routed_out=kw["x"]),
+    )
+    layer.moe_config = SimpleNamespace(is_sequence_parallel=False, num_experts=num_experts)
+    layer.router = routers.AscendFusedTopKRouter(
+        top_k=top_k, global_num_experts=num_experts, scoring_func="sqrtsoftplus"
+    )
+    layer.apply_router_weight_on_input = apply_weight_on_input
+    layer.enable_npugraph_ex_static_kernel = layer.mix_placement = layer.return_with_event = False
+    prepare = pf.PrepareAndFinalizeWithAllGather.__new__(pf.PrepareAndFinalizeWithAllGather)
+    monkeypatch.setattr(prepare, "can_use_flat_ep", lambda: True)
+    method = routed_experts_module.AllGatherCommImpl.__new__(routed_experts_module.AllGatherCommImpl)
+    method.prepare_finalize = prepare
+    method.finalize = lambda **kw: kw["hidden_states"]
+    monkeypatch.setattr(
+        routed_experts_module,
+        "_EXTRA_CTX",
+        SimpleNamespace(
+            moe_comm_type=MoECommType.ALLGATHER,
+            in_profile_run=False,
+            is_draft_model=False,
+            max_tokens_across_dp=max_tokens,
+        ),
+    )
+    monkeypatch.setattr(routed_experts_module, "get_ascend_config", lambda: SimpleNamespace(enable_force_eplb=False))
+    return layer, method
+
+
+@pytest.mark.parametrize(
+    "max_tokens,force_lb,apply_w,expected",
+    [(777, False, False, True), (0, False, False, False), (777, True, False, False), (777, False, True, False)],
+)
+def test_owner_routing_guards(monkeypatch, max_tokens, force_lb, apply_w, expected):
+    layer, method = _make_owner_routed_layer(
+        monkeypatch, num_experts=384, top_k=6, max_tokens=max_tokens, apply_weight_on_input=apply_w
+    )
+    assert layer._can_route_on_owner(method, force_lb) == expected
+
+
+def test_owner_native_routes_skip_global_id_gather(monkeypatch):
+    router = routers.AscendFusedTopKRouter(
+        top_k=2,
+        global_num_experts=8,
+        scoring_func="sqrtsoftplus",
+        tid2eid=torch.tensor([[0, 1], [2, 3], [4, 5]], dtype=torch.int32),
+        bias_vl=torch.arange(8, dtype=torch.float32),
+    )
+    prepare_ids = Mock(side_effect=AssertionError("unexpected ID gather"))
+    monkeypatch.setattr(router, "_prepare_routing_input_ids", prepare_ids)
+    monkeypatch.setattr(routers, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda cap: False))
+    logits, ids = torch.arange(24, dtype=torch.float32).reshape(3, 8) / 10, torch.tensor([1, -1, 2], dtype=torch.int32)
+    expected = routers.select_deepseek_v4_vision_experts(
+        logits, ids.long().clamp_min(0), router.tid2eid, router.bias_vl, None, 2, True
+    )
+    weights, selected = router._compute_native_routing(
+        torch.empty(3, 5120), logits, torch.int32, input_ids=ids, input_ids_are_local=True
+    )
+    assert torch.equal(weights, expected[0]) and torch.equal(selected, expected[1].int())
+    prepare_ids.assert_not_called()
+
+
+def test_owner_producer_refreshes_shared_routing_ids(monkeypatch):
+    layer, method = _make_owner_routed_layer(monkeypatch)
+    monkeypatch.setattr(routed_experts_module, "get_forward_context", lambda: SimpleNamespace())
+    monkeypatch.setattr(routed_experts_module, "get_moe_comm_method", lambda *a: method)
+    monkeypatch.setattr(
+        method.prepare_finalize,
+        "prepare_owner_routes",
+        lambda x, w, i: (x.repeat(8, 1), w.repeat(8, 1), i.repeat(8, 1), torch.ones(16)),
+    )
+    layer.router.routing_input_ids_buffer = torch.zeros(16, dtype=torch.int64)
+    layer.router.is_routing_input_ids_producer = True
+    monkeypatch.setattr(
+        layer.router,
+        "_compute_native_routing",
+        lambda *a, **kw: (torch.ones(2, 1), torch.zeros(2, 1, dtype=torch.int32)),
+    )
+    refresh_ids = Mock()
+    monkeypatch.setattr(layer.router, "_prepare_routing_input_ids", refresh_ids)
+    ids = torch.tensor([3, 4])
+    layer.forward_impl(hidden_states=torch.ones(2, 64), router_logits=torch.zeros(2, 8), input_ids=ids)
+    refresh_ids.assert_called_once_with(ids, 16)

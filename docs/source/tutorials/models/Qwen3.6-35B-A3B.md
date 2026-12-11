@@ -42,6 +42,8 @@ It is recommended to download the model weight to the shared directory of multip
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
 
 === "950DT Products"
@@ -162,6 +164,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
       --host 0.0.0.0 \
       --port 8000 \
+      --distributed-executor-backend mp \
       --served-model-name qwen3.6 \
       --trust-remote-code \
       --quantization ascend \
@@ -230,6 +233,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
       --host 0.0.0.0 \
       --port 8000 \
+      --distributed-executor-backend mp \
       --data-parallel-size 1 \
       --tensor-parallel-size 2 \
       --enable-expert-parallel \
@@ -275,6 +279,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
       --host 127.0.0.1 \
       --port 8080 \
+      --distributed-executor-backend mp \
       --tensor-parallel-size 2 \
       --gpu-memory-utilization 0.90 \
       --max-num-seqs 16 \
@@ -369,6 +374,7 @@ export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-pack
 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --host "$local_ip" \
   --port 30060 \
+  --distributed-executor-backend mp \
   --served-model-name qwen3.6 \
   --trust-remote-code \
   --quantization ascend \
@@ -459,6 +465,7 @@ export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-pack
 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --host "$local_ip" \
   --port 30050 \
+  --distributed-executor-backend mp \
   --served-model-name qwen3.6 \
   --trust-remote-code \
   --quantization ascend \
@@ -823,6 +830,10 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     Profiling is optional. To collect traces, export `VLLM_SERVER_DEV_MODE=1` and add `--profiler-config` to the relevant service command with a writable, service-specific `torch_profiler_dir`. Mount that output directory into the container. Validate this example on A3 hardware before relying on it; no PD performance result is implied by the starting parameters.
 
 ### 5.4 Pooled Prefill-Decode Disaggregation
+
+!!! warning "Validation only"
+
+    The [model support matrix](../../user_guide/support_matrix/supported_models.md) lists non-layerwise MemCache KV pooling as unsupported for Qwen3.6-35B-A3B on A3 and 950DT. Use the examples in this section to validate the configurations.
 
 Add a shared MemCache DRAM KV cache pool to the ordinary PD deployment for your hardware. Prefill (P) looks up and stores reusable prefixes through AscendStore. Decode (D) pulls the current request's KV from P through `MooncakeConnectorV2`.
 
@@ -1268,7 +1279,7 @@ By default, prefix caching matches whole blocks only, so a shared prefix aligned
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section only covers model-specific issues for Qwen3.6-35B-A3B.
+For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3.6-35B-A3B and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
 
 ### 10.1 Why does the service report OOM during startup or soon after accepting requests?
 
@@ -1285,3 +1296,7 @@ For common environment, installation, and general parameter issues, refer to [Pu
 **Cause:** Prefix caching only helps when requests share reusable prefixes. For random prompts or low cache hit rates, it may add memory pressure without visible gains.
 
 **Solution:** Enable prefix caching for repeated-prefix workloads. For random benchmark datasets or memory-constrained long-context workloads, compare with `--no-enable-prefix-caching`.
+
+### 10.3 Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
