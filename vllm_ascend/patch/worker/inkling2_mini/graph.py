@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Use Ascend breakable ACL graphs around dynamic attention and conv state."""
-import torch
 
+import torch
 from vllm.compilation.breakable_cudagraph import (
     BreakableCUDAGraphCapture,
     eager_break_during_capture,
@@ -18,8 +18,9 @@ def capturing():
 
 def install():
     from vllm.models.inkling2.nvidia.attention import Inkling2Attention
-    from .eager import reuse_host_metadata
     from vllm.models.inkling2.nvidia.sconv import Inkling2ShortConv
+
+    from .eager import reuse_host_metadata
 
     forward = Inkling2ShortConv.forward
     mix = Inkling2ShortConv.conv_mix
@@ -30,8 +31,11 @@ def install():
         replay(self)
         if not getattr(self, "_inkling2_replay_logged", False):
             self._inkling2_replay_logged = True
-            logger.info("Inkling 2 Mini ACL graph replay: %d captured segments, %d eager breaks",
-                        self.num_graphs, self.num_eager_breaks)
+            logger.info(
+                "Inkling 2 Mini ACL graph replay: %d captured segments, %d eager breaks",
+                self.num_graphs,
+                self.num_eager_breaks,
+            )
 
     BreakableCUDAGraphCapture.replay = replay_with_metadata
 
@@ -48,21 +52,66 @@ def install():
         return out
 
     @eager_break_during_capture
-    def mix_into(self, x, positions, out, stack, last, queries, norm, addend,
-                 residual, sp, halo, prefix_align, owner, destination):
-        destination.copy_(mix(self, x, positions, out, stack, last, queries,
-                              norm, addend, residual, sp, halo, prefix_align, owner))
+    def mix_into(
+        self,
+        x,
+        positions,
+        out,
+        stack,
+        last,
+        queries,
+        norm,
+        addend,
+        residual,
+        sp,
+        halo,
+        prefix_align,
+        owner,
+        destination,
+    ):
+        destination.copy_(
+            mix(self, x, positions, out, stack, last, queries, norm, addend, residual, sp, halo, prefix_align, owner)
+        )
 
-    def conv_mix(self, x, positions, out, stack, last, queries, norm,
-                 addend=None, residual=None, sp=None, halo=0, prefix_align=0, owner=None):
+    def conv_mix(
+        self,
+        x,
+        positions,
+        out,
+        stack,
+        last,
+        queries,
+        norm,
+        addend=None,
+        residual=None,
+        sp=None,
+        halo=0,
+        prefix_align=0,
+        owner=None,
+    ):
         if not capturing():
-            return mix(self, x, positions, out, stack, last, queries,
-                       norm, addend, residual, sp, halo, prefix_align, owner)
+            return mix(
+                self, x, positions, out, stack, last, queries, norm, addend, residual, sp, halo, prefix_align, owner
+            )
         assert sp is None
-        destination = out.new_empty((queries.shape[0], *out.shape),
-                                    dtype=torch.float32 if norm is None else out.dtype)
-        mix_into(self, x, positions, out, stack, last, queries, norm,
-                 addend, residual, sp, halo, prefix_align, owner, destination)
+        destination = out.new_empty((queries.shape[0], *out.shape), dtype=torch.float32 if norm is None else out.dtype)
+        mix_into(
+            self,
+            x,
+            positions,
+            out,
+            stack,
+            last,
+            queries,
+            norm,
+            addend,
+            residual,
+            sp,
+            halo,
+            prefix_align,
+            owner,
+            destination,
+        )
         return destination
 
     Inkling2Attention._attention = eager_break_during_capture(Inkling2Attention._attention)

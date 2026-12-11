@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ascend execution for the upstream Inkling 2 Mini text model."""
+
 from functools import cache
 
 

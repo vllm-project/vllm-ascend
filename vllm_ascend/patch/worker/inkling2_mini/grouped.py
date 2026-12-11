@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Grouped expert execution for the Ascend eager adaptation."""
+
 import torch
 import torch.nn.functional as F
 import torch_npu
-
 from vllm.distributed import tensor_model_parallel_all_reduce
 
 from .eager import experts_after_load, linear_groups
@@ -18,8 +18,12 @@ def prepare(self):
 
 def grouped(x, weight, counts):
     return torch_npu.npu_grouped_matmul(
-        x=[x], weight=[weight], split_item=2, group_type=0,
-        group_list_type=1, group_list=counts,
+        x=[x],
+        weight=[weight],
+        split_item=2,
+        group_type=0,
+        group_list_type=1,
+        group_list=counts,
     )[0]
 
 
