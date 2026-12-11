@@ -81,8 +81,7 @@ def _write_mxfp4_index_key(key, slot_mapping, data_cache, scale_cache) -> None:
             "install or upgrade the CANN operator package (DeepSeek-V4 has no in-tree fallback)."
         )
     if not key.is_contiguous():
-        # The packaged operator takes a contiguous operand; the Triton writer
-        # would copy it internally as well.
+        # The packaged operator takes a contiguous operand.
         key = key.contiguous()
     write(data_cache, scale_cache, key, slot_mapping.to(torch.int32), quant_mode="mxfp4")
 
@@ -1661,8 +1660,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
         The FP8 path uses ``indexer_compress_epilog_v2``, which writes both the
         K cache and its FP32 scales. MXFP4 has no fused epilogue yet, so the
-        Triton writer publishes the packed E2M1 plane and the E8M0 plane in one
-        launch."""
+        packaged ``indexer_quant_cache`` publishes the packed E2M1 plane and the
+        E8M0 plane in one launch."""
         if layout.mxfp4:
             q, q_scale = A5DeviceAdaptor.indexer_quantize_query(q, layout)
             if kv is not None:

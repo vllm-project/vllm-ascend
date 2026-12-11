@@ -89,7 +89,7 @@ class DSAIndexerLayout:
             return scale
         if tuple(scale.shape[-2:]) != (MX_E8M0_SCALE_PACK, MX_E8M0_SCALE_PACK):
             # The CANN MX quantizer already returns the (2, 2) pair layout;
-            # the Triton packer hands back the flat four bytes.
+            # the Ascend C MX quantizer hands back the flat four bytes.
             scale = scale.unflatten(-1, (MX_E8M0_SCALE_PACK, MX_E8M0_SCALE_PACK))
         return scale.view(self.scale_op_dtype)
 
