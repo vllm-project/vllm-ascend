@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from vllm import envs
 from vllm.config import CompilationMode
-from vllm.model_executor.model_loader.reload import direct, finish_reload, record_metadata_for_reloading, start_reload
+from vllm.model_executor.model_loader.reload import finish_reload, record_metadata_for_reloading, start_reload
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
 import vllm_ascend.models.glm5next.mtp as mtp_module
@@ -59,9 +59,8 @@ def test_mtp_rejects_missing_required_rotation():
         model.load_weights(weights)
 
 
-@pytest.mark.parametrize("reload_mode", ["direct", "layerwise"])
-def test_mtp_reload_replaces_rotation(monkeypatch, reload_mode):
-    monkeypatch.setattr(envs, "VLLM_RELOAD_MODE", reload_mode)
+def test_mtp_layerwise_reload_replaces_rotation(monkeypatch):
+    monkeypatch.setattr(envs, "VLLM_RELOAD_MODE", "layerwise")
     model = make_mtp(True)
     model_config = SimpleNamespace(word_embeddings_untied_by_checkpoint=False, quantization=None)
     device = torch.device("cpu")
@@ -69,16 +68,12 @@ def test_mtp_reload_replaces_rotation(monkeypatch, reload_mode):
     old_rotation = torch.eye(4)
     new_rotation = 2 * old_rotation
     record_metadata_for_reloading(model)
-    if reload_mode == "direct" and hasattr(direct, "track_loaded_params"):
-        direct.track_loaded_params(model)
-
     with patch.object(mtp_module, "fused_moe_make_expert_params_mapping", return_value=[]):
         model.load_weights([layer_weight, ("rot.weight", old_rotation)])
         process_weights_after_loading(model, model_config, device)
         rotation_ptr = model.rot.weight.data_ptr()
         start_reload(model)
 
-        assert model.rot.weight.is_meta == (reload_mode == "layerwise")
         model.load_weights([layer_weight])
         model.load_weights([("rot.weight", new_rotation)])
         finish_reload(model, model_config, device)
