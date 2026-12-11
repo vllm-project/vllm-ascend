@@ -339,7 +339,7 @@ def test_compute_wy_qwen35_2b_l2norm_matches_torch():
     q_pad, k_pad, v_pad, g_pad, beta_pad = chunk_mod._pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
     assert chunk_mod._can_use_npu_compute_wy(q_pad, v_pad)
 
-    inputs_cpu = tuple(tensor.cpu() for tensor in (q_pad, k_pad, v_pad, g_pad, beta_pad))
+    inputs_cpu = (q_pad.cpu(), k_pad.cpu(), v_pad.cpu(), g_pad.cpu(), beta_pad.cpu())
     ref = chunk_mod._compute_kernel_inputs_from_torch_wy(*inputs_cpu, CHUNK_SIZE)
     dbl = _compute_kernel_inputs_from_doubling_wy(*inputs_cpu, CHUNK_SIZE)
     out = torch.ops._C_ascend.chunk_gated_delta_rule_compute_wy(q_pad, k_pad, v_pad, g_pad, beta_pad, CHUNK_SIZE)
@@ -373,7 +373,7 @@ def test_compute_wy_correlated_qk_uses_stable_fp32_path():
     q = l2norm_310p(q)
     k = l2norm_310p(k)
     q, k, v, g, beta = chunk_mod._pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
-    inputs_cpu = tuple(tensor.cpu() for tensor in (q, k, v, g, beta))
+    inputs_cpu = (q.cpu(), k.cpu(), v.cpu(), g.cpu(), beta.cpu())
     a_mat, _, _, _ = _wy_build_A_and_R(*inputs_cpu[1:], CHUNK_SIZE)
     max_row_sum = a_mat.abs().sum(dim=-1).amax().item()
     assert max_row_sum >= 0.75, f"test did not select stable path: ||A||_inf={max_row_sum}"
