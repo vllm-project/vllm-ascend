@@ -52,6 +52,15 @@ _SPEC_PP_SUPPORT_BY_METHOD: Mapping[str, SpecPPSupport] = MappingProxyType(
             ),
             needs_aux_hidden_states=True,
         ),
+        "dflash": SpecPPSupport(
+            architectures=frozenset(
+                {
+                    "Qwen4ExpForCausalLM",
+                    "Qwen4ExpForConditionalGeneration",
+                }
+            ),
+            needs_aux_hidden_states=True,
+        ),
         "dspark": SpecPPSupport(
             architectures=frozenset(
                 {
@@ -62,6 +71,8 @@ _SPEC_PP_SUPPORT_BY_METHOD: Mapping[str, SpecPPSupport] = MappingProxyType(
                     "KimiK3ForCausalLM",
                     "KimiK3ForConditionalGeneration",
                     "KimiK31ForConditionalGeneration",
+                    "Qwen4ExpForCausalLM",
+                    "Qwen4ExpForConditionalGeneration",
                 }
             ),
             needs_aux_hidden_states=True,

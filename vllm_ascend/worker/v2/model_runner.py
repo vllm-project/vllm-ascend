@@ -725,6 +725,14 @@ class NPUModelRunner(GPUModelRunner):
             for groups in self.attn_groups
             for group in groups
         )
+        # Target builders that opt into post-reallocation host query boundaries
+        # also consume CPU query_start_loc when adaptive verification runs.
+        self._sync_adaptive_query_start_loc = self.use_fia or any(
+            any(layer_name not in draft_layer_names for layer_name in group.layer_names)
+            and self._group_consumes_host_query_boundaries(group)
+            for groups in self.attn_groups
+            for group in groups
+        )
 
         self.kvpp = KVPPRuntime.create_from_kv_cache(
             vllm_config=self.vllm_config,
@@ -737,6 +745,18 @@ class NPUModelRunner(GPUModelRunner):
         if self.vllm_config.attention_config.hisparse_config is not None:
             self.kv_connector = adapt_pcp_hisparse_connector(self)
             self.kv_connector = overlap_target_host_mirror(self)
+
+    @staticmethod
+    def _group_consumes_host_query_boundaries(group: Any) -> bool:
+        builders = getattr(group, "metadata_builders", None) or ()
+        if builders:
+            return any(
+                getattr(builder, "consumes_host_query_boundaries_after_draft_reallocation", False)
+                for builder in builders
+            )
+        backend = getattr(group, "backend", None)
+        builder_cls = backend.get_builder_cls() if backend is not None and hasattr(backend, "get_builder_cls") else None
+        return bool(getattr(builder_cls, "consumes_host_query_boundaries_after_draft_reallocation", False))
 
     def _fill_c8_mxfp_v_scale_caches(self) -> None:
         """Initialize C8 V scales and retain views for page reassignment."""
@@ -1255,8 +1275,9 @@ class NPUModelRunner(GPUModelRunner):
                 batch_desc.cg_mode,
             )
 
-            # Non-fia backends skip padding query boundary when using adaptive verification
-            if self.use_fia:
+            # Non-fia backends skip padding query boundary when using adaptive verification,
+            # but FIA and QSA still consume host query_start_loc_np during metadata build.
+            if getattr(self, "_sync_adaptive_query_start_loc", self.use_fia):
                 self._sync_adaptive_fia_query_start_loc(
                     query_start_loc_np,
                     query_start_loc,
