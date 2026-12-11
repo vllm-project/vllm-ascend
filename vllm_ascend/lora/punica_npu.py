@@ -208,7 +208,14 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         )
 
     def _get_token_lora_indices(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.narrow(self._token_lora_indices, 0, 0, x.size(0))
+        # `_token_lora_indices` is allocated with torch.empty() and only its first
+        # `indices_len[0]` entries are filled by _update_base_metadata(), so slicing by
+        # x.size(0) alone can hand uninitialized memory to the kernels.  Clamp to the
+        # initialized region -- and never exceed x.size(0), because bgmv computes
+        # y[i] = x[i] @ w[indices[i]] and more indices than rows would over-index x.
+        return torch.narrow(
+            self._token_lora_indices, 0, 0, min(x.size(0), self.indices_len[0])
+        )
 
     def _in_graph_mode(self) -> bool:
         try:
