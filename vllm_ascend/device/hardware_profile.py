@@ -162,6 +162,8 @@ class HardwareCapability(Enum):
     KDA_CHUNKED_VERIFY = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
+    # Paged INT8 QLI v2 with request-batched compressed causal decode.
+    INT8_QLI_V2_REQUEST_BATCHED_DECODE = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
     IRQ_CPU_RESERVATION = auto()
     # Create the local communication resource used by supported KV-transfer deployments.
@@ -430,6 +432,7 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.KDA_CHUNKED_VERIFY,
     HardwareCapability.NATIVE_INT8_SPARSE,
+    HardwareCapability.INT8_QLI_V2_REQUEST_BATCHED_DECODE,
     HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
     HardwareCapability.ENGRAM_ROTATED_GATE,
     HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,

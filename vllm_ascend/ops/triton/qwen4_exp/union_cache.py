@@ -13,6 +13,9 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
 )
 
 # Marking a bounded request table avoids scanning every selected group on large batches.
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+_RESTORE_INT8_ROWS = 64
 _SPARSE_MARK_ELEMENT_THRESHOLD = 16384
 _REQUEST_SUPERSET_PAGE_LIMIT = 4096
 # Prefix-cached 128K prefill batches can schedule 16-32 requests whose logical
@@ -25,6 +28,21 @@ _MARK_COLUMNS_PER_TILE = 64
 _COMPACT_PAGES_PER_TILE = 256
 # Split a page across programs to bound the live FP32 dequantization buffers.
 _RESTORE_ROWS_PER_TILE = 32
+
+
+def _vector_core_count() -> int:
+    try:
+        return get_vectorcore_num()
+    except AssertionError:
+        init_device_properties_triton()
+        return get_vectorcore_num()
+
+
+def _pick_col_block(dim: int) -> int:
+    for block in (256, 128, 64, 32):
+        if dim >= block and dim % block == 0:
+            return block
+    return min(triton.next_power_of_2(dim), 256)
 
 
 @triton.jit
@@ -372,4 +390,183 @@ def materialize_prepared_pages(cache, current_kv, pages, destinations, *, restor
     else:
         out_k = current_k.new_zeros(shape)
         out_v = current_v.new_zeros(shape)
+    return out_k, out_v
+
+
+@triton.jit
+def _restore_int8_pages(
+    pages,
+    restore_indices,
+    k,
+    v,
+    ks,
+    vs,
+    out_k,
+    out_v,
+    k_page_stride,
+    v_page_stride,
+    ks_page_stride,
+    ks_head_stride,
+    total_tiles,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    COL_BLOCK: tl.constexpr,
+    EVEN_DIM: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    tiles_per_page: tl.constexpr = PAGE_SIZE // ROWS
+    col_tiles: tl.constexpr = (DIM + COL_BLOCK - 1) // COL_BLOCK
+    row_offs = tl.arange(0, ROWS)
+    col_arange = tl.arange(0, COL_BLOCK)
+    row_stride: tl.constexpr = HEADS * DIM
+
+    for tile in range(tl.program_id(0), total_tiles, tl.num_programs(0)):
+        head = tile % HEADS
+        page_tile = tile // HEADS
+        dest_page = page_tile // tiles_per_page
+        row_start = (page_tile % tiles_per_page) * ROWS
+        rows = row_start + row_offs
+
+        if restore_indices is not None:
+            dest_page = tl.load(restore_indices + dest_page)
+        src_page = tl.load(pages + tl.maximum(dest_page, 0), dest_page >= 0, other=-1).to(tl.int64)
+        if src_page >= 0:
+            k_scale = tl.load(ks + src_page * ks_page_stride + head * ks_head_stride + rows)[:, None]
+            k_tile_base = src_page * k_page_stride + row_start * row_stride + head * DIM
+            v_tile_base = src_page * v_page_stride + row_start * row_stride + head * DIM
+            dest_base = (dest_page.to(tl.int64) * PAGE_SIZE + row_start) * row_stride + head * DIM
+
+            for ct in range(col_tiles):
+                cols = ct * COL_BLOCK + col_arange
+                offs_2d = row_offs[:, None] * row_stride + cols[None, :]
+                if EVEN_DIM:
+                    kc = tl.load(k + k_tile_base + offs_2d).to(tl.float32)
+                    tl.store(out_k + dest_base + offs_2d, (kc * k_scale).to(tl.bfloat16))
+                    vs_row = tl.load(vs + head * DIM + cols)[None, :]
+                    vc = tl.load(v + v_tile_base + offs_2d).to(tl.float32)
+                    tl.store(out_v + dest_base + offs_2d, (vc * vs_row).to(tl.bfloat16))
+                else:
+                    cmask = cols < DIM
+                    mask_2d = cmask[None, :]
+                    kc = tl.load(k + k_tile_base + offs_2d, mask=mask_2d, other=0).to(tl.float32)
+                    tl.store(out_k + dest_base + offs_2d, (kc * k_scale).to(tl.bfloat16), mask=mask_2d)
+                    vs_row = tl.load(vs + head * DIM + cols, mask=cmask, other=0.0)[None, :]
+                    vc = tl.load(v + v_tile_base + offs_2d, mask=mask_2d, other=0).to(tl.float32)
+                    tl.store(out_v + dest_base + offs_2d, (vc * vs_row).to(tl.bfloat16), mask=mask_2d)
+
+
+@triton.jit
+def _scatter_int8_current_rows(
+    destinations,
+    k,
+    v,
+    out_k,
+    out_v,
+    kr,
+    vr,
+    kh,
+    vh,
+    num_rows,
+    max_dest,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    COL_BLOCK: tl.constexpr,
+    EVEN_DIM: tl.constexpr,
+):
+    col_tiles: tl.constexpr = (DIM + COL_BLOCK - 1) // COL_BLOCK
+    col_arange = tl.arange(0, COL_BLOCK)
+    row_stride: tl.constexpr = HEADS * DIM
+    total = num_rows * HEADS
+
+    for idx in range(tl.program_id(0), total, tl.num_programs(0)):
+        head = idx % HEADS
+        row = idx // HEADS
+        dest = tl.load(destinations + row)
+        if (dest >= 0) & (dest < max_dest):
+            d_base = dest.to(tl.int64) * row_stride + head * DIM
+            rk_base = row.to(tl.int64) * kr + head * kh
+            rv_base = row.to(tl.int64) * vr + head * vh
+            for ct in range(col_tiles):
+                cols = ct * COL_BLOCK + col_arange
+                if EVEN_DIM:
+                    tl.store(out_k + d_base + cols, tl.load(k + rk_base + cols))
+                    tl.store(out_v + d_base + cols, tl.load(v + rv_base + cols))
+                else:
+                    cmask = cols < DIM
+                    tl.store(out_k + d_base + cols, tl.load(k + rk_base + cols, mask=cmask, other=0), mask=cmask)
+                    tl.store(out_v + d_base + cols, tl.load(v + rv_base + cols, mask=cmask, other=0), mask=cmask)
+
+
+def materialize_int8_union_pages(cache, current_kv, pages, destinations, *, v_scale, restore_indices=None):
+    """Dequantize selected A2/A3 INT8 history pages to BF16 and overlay fresh BF16 rows."""
+    k, v, k_scales = cache
+    current_k, current_v = current_kv
+    _, page_size, heads, dim = k.shape
+    num_pages = pages.numel()
+    if not num_pages:
+        shape = (1, page_size, heads, dim)
+        return current_k.new_zeros(shape), current_v.new_zeros(shape)
+    if k.stride(-1) != 1 or k.stride(1) != heads * dim:
+        k = k.contiguous()
+    if v.stride(-1) != 1 or v.stride(1) != heads * dim:
+        v = v.contiguous()
+    if k_scales.stride(-1) != 1:
+        k_scales = k_scales.contiguous()
+    if v_scale.stride(-1) != 1 or v_scale.stride(0) != dim:
+        v_scale = v_scale.contiguous()
+    if current_k.numel() and current_k.stride(-1) != 1:
+        current_k = current_k.contiguous()
+    if current_v.numel() and current_v.stride(-1) != 1:
+        current_v = current_v.contiguous()
+
+    shape = (num_pages, page_size, heads, dim)
+    out_k, out_v = current_k.new_empty(shape), current_v.new_empty(shape)
+    rows = min(_RESTORE_INT8_ROWS, page_size)
+    restore_count = num_pages if restore_indices is None else restore_indices.numel()
+    total_tiles = restore_count * heads * (page_size // rows)
+    col_block = _pick_col_block(dim)
+    even_dim = dim % col_block == 0
+    cores = _vector_core_count()
+    if total_tiles:
+        _restore_int8_pages[(min(total_tiles, cores),)](
+            pages,
+            restore_indices,
+            k,
+            v,
+            k_scales,
+            v_scale,
+            out_k,
+            out_v,
+            k.stride(0),
+            v.stride(0),
+            k_scales.stride(0),
+            k_scales.stride(1),
+            total_tiles,
+            HEADS=heads,
+            DIM=dim,
+            COL_BLOCK=col_block,
+            EVEN_DIM=even_dim,
+            PAGE_SIZE=page_size,
+            ROWS=rows,
+        )
+    fresh_rows = min(destinations.numel(), current_k.shape[0], current_v.shape[0])
+    if fresh_rows:
+        _scatter_int8_current_rows[(min(fresh_rows * heads, cores),)](
+            destinations,
+            current_k,
+            current_v,
+            out_k,
+            out_v,
+            current_k.stride(0),
+            current_v.stride(0),
+            current_k.stride(1) if current_k.ndim >= 2 else 0,
+            current_v.stride(1) if current_v.ndim >= 2 else 0,
+            fresh_rows,
+            num_pages * page_size,
+            HEADS=heads,
+            DIM=dim,
+            COL_BLOCK=col_block,
+            EVEN_DIM=even_dim,
+        )
     return out_k, out_v
