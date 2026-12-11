@@ -28,6 +28,7 @@ from vllm_ascend.observability.runtime_config.schema import (
     DetectorSchema,
     validate_detector_section,
 )
+from vllm_ascend.observability.runtime_guard.detector.draft_logits_finite import DraftLogitsFiniteDetector
 from vllm_ascend.observability.runtime_guard.detector.logits_finite import LogitsFiniteDetector
 from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
 from vllm_ascend.observability.runtime_guard.detector.token_repeat import TokenRepeatDetector
@@ -37,6 +38,7 @@ REGISTERED_DETECTOR_TYPES: tuple[type, ...] = (
     SpecAcceptanceDetector,
     TokenRepeatDetector,
     LogitsFiniteDetector,
+    DraftLogitsFiniteDetector,
 )
 
 

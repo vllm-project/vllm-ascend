@@ -598,6 +598,74 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
 
         self._soft_fail("check_before_sample", _run)
 
+    def check_before_verify_draft(self, *, draft_logits: Any, input_batch: Any) -> None:
+        """Verify-entry hook: launch the draft-row finite gate (spec decode).
+
+        Called from the rejection-sampling branch of the runner's sample
+        path. Extracts the per-request cache-row slots and draft-row
+        boundaries from ``input_batch``; without usable metadata the gate
+        is skipped (attribution never guesses).
+        """
+
+        def _run() -> None:
+            req_ids = [str(r) for r in (getattr(input_batch, "req_ids", None) or []) if r]
+            num_reqs = len(req_ids)
+            if num_reqs == 0:
+                return
+            # Cache mode: pass the device tensors the verifier itself reads
+            # (batch-position → cache-row slots, and cu_num_logits). Slicing
+            # on device is zero-copy — no H2D, no stream sync on this path.
+            slots_dev: Any = getattr(input_batch, "idx_mapping", None)
+            cu_dev: Any = getattr(input_batch, "cu_num_logits", None)
+            if slots_dev is not None:
+                slots_dev = slots_dev[:num_reqs]
+            if cu_dev is not None:
+                cu_dev = cu_dev[: num_reqs + 1]
+            device_ok = slots_dev is not None and cu_dev is not None
+            # Flat (legacy tensor) mode: host cu boundaries, from the host np
+            # mirror that already exists on the batch — no new device sync.
+            # ``Any`` annotation: getattr with a None default yields
+            # ``Any | None`` under mypy, and indexing that union errors.
+            raw_cu: Any = getattr(input_batch, "cu_num_logits_np", None)
+            cu: list[int] | None = None
+            if raw_cu is not None:
+                try:
+                    cu = [int(x) for x in list(raw_cu[: num_reqs + 1])]
+                except Exception:
+                    cu = None
+            cu_ok = cu is not None and len(cu) == num_reqs + 1
+            if not device_ok and not cu_ok:
+                # Neither attribution source is usable — flat mode needs the
+                # host boundaries, cache mode needs the device tensors. Note
+                # cache mode does NOT depend on the host mirror (Major 4,
+                # #24755): when the device tensors exist but the host mirror
+                # is missing/unshaped, the cache path proceeds and only the
+                # flat path skips inside the detector.
+                logger.warning_once(
+                    "[runtime_guard] draft gate skipped: unusable slot/logits metadata (never guessed)",
+                )
+                return
+            # Host boundaries for the flat path (packed layout: per request
+            # one target row + ``draft_count`` draft rows).
+            cu_num_draft_tokens: list[int] | None = None
+            if cu is not None and len(cu) == num_reqs + 1:
+                draft_counts = [int(cu[i + 1]) - int(cu[i]) - 1 for i in range(num_reqs)]
+                cu_num_draft_tokens = []
+                total = 0
+                for count in draft_counts:
+                    total += max(0, count)
+                    cu_num_draft_tokens.append(total)
+
+            self.detectors.check_before_verify_draft(
+                draft_logits=draft_logits,
+                req_ids=req_ids,
+                cu_num_draft_tokens=cu_num_draft_tokens,
+                draft_row_slots=slots_dev,
+                cu_num_logits_dev=cu_dev,
+            )
+
+        self._soft_fail("check_before_verify_draft", _run)
+
     def check_after_sample(
         self,
         sampled_token_ids: Any,
