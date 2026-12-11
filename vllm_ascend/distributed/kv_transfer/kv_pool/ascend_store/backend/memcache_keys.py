@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import re
 import threading
 from collections.abc import Mapping
 from typing import Any
+
+import regex as re
 
 # Whitelist the two full-key grammars that reach the MemCache SDK boundary.
 # Besides preventing unsupported key families from being rewritten, anchoring
