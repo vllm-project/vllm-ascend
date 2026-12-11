@@ -11,12 +11,12 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu as cpu_npu_mod
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu as npu_mod
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector as connector_mod
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (
     AscendOffloadingConnectorWorker,
 )
@@ -124,6 +124,51 @@ def test_npu_worker_supports_shared_region_view_apis(
     assert len(captured_cpu_tensors) == 2
     assert captured_cpu_tensors[0][0] is captured_cpu_tensors[1][0]
     assert captured_cpu_tensors[0][0].shape == (3, 8)
+    worker.shutdown()
+
+
+@pytest.mark.parametrize("pin_available,expected", [(True, [True]), (False, [])])
+def test_npu_worker_marks_pinned_allocator_for_migration_skip(
+    monkeypatch: pytest.MonkeyPatch,
+    pin_available: bool,
+    expected: list[bool],
+) -> None:
+    marked = []
+
+    class FakeHandler:
+        def __init__(self, **kwargs):
+            pass
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(cpu_npu_mod, "is_pin_memory_available", lambda: pin_available)
+    monkeypatch.setattr(cpu_npu_mod, "register_pinned_host_memory", lambda: marked.append(True))
+    monkeypatch.setattr(cpu_npu_mod, "SingleDirectionNPUOffloadingHandler", FakeHandler)
+    real_zeros = torch.zeros
+
+    def cpu_zeros(shape, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return real_zeros(shape, **kwargs)
+
+    monkeypatch.setattr(cpu_npu_mod.torch, "zeros", cpu_zeros)
+    kv_caches = SimpleNamespace(
+        tensors=[
+            SimpleNamespace(
+                page_size_bytes=4,
+                tensor=torch.empty((6, 4), dtype=torch.int8),
+            )
+        ],
+        group_data_refs=[],
+    )
+
+    worker = cpu_npu_mod.NPUOffloadingWorker(
+        kv_caches=kv_caches,
+        blocks_per_chunk=2,
+        num_cpu_blocks=3,
+    )
+
+    assert marked == expected
     worker.shutdown()
 
 

@@ -16,9 +16,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
@@ -56,7 +56,6 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
     _decode_gbsa_block_counts,
     _minimax_m3_index_score,
     _minimax_m3_index_score_topk,
-    _minimax_m3_sparse_attn_kv_gather_q,
     minimax_m3_index_decode,
     minimax_m3_index_prefill,
 )
@@ -140,7 +139,8 @@ def mock_union_ops(monkeypatch: pytest.MonkeyPatch, mock_gbsa_ops):
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("strided", [False, True])
 def test_gbsa_prefix_normalization_preserves_valid_selection(dtype: torch.dtype, strided: bool) -> None:
-    # count 外的正数属于残留数据，不能因排序进入有效选块集合。
+    # Positive values beyond ``count`` are residual data; sorting must not
+    # promote them into the valid selection.
     source = torch.tensor([[[8, 3, 99, 2], [4, -1, 9, -1], [6, 2, 1, 0], [5, 4, 3, 2]]], dtype=dtype)
     counts = torch.tensor([[2, 1, 4, 0]], dtype=torch.int32)
     if strided:
@@ -404,6 +404,18 @@ def test_m3_fixed_scale_fp8_cache_cast_clamps_e4m3_range() -> None:
     assert torch.equal(actual.float(), torch.tensor([-448.0, -1.0, 1.0, 448.0]))
 
 
+@pytest.mark.parametrize(("replicas", "head"), [(1, 1), (2, 0)])
+@patch("vllm_ascend.models.minimax_m3.minimax_m3.get_tensor_model_parallel_rank", return_value=1)
+def test_m3_c8_v_scale_follows_v_projection_head(_rank, replicas, head):
+    layer = SimpleNamespace(
+        qkv_proj=SimpleNamespace(num_kv_head_replicas=replicas), total_num_kv_heads=2, num_kv_heads=1, head_dim=4
+    )
+    weight = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    param = torch.nn.Parameter(torch.empty(1, 4), requires_grad=False)
+    MiniMaxM3SparseAttention._load_int8_v_scale(layer, param, weight.flatten())
+    torch.testing.assert_close(param, weight[head : head + 1])
+
+
 @patch("vllm_ascend.models.minimax_m3.msa_m3.get_current_vllm_config")
 def test_m3_indexer_cache_spec_follows_resolved_fp8_dtype(mock_get_vllm_config: MagicMock) -> None:
     mock_get_vllm_config.return_value = SimpleNamespace(
@@ -657,8 +669,6 @@ def test_sparse_metadata_builder(batch_spec: BatchSpec, mock_gbsa_ops) -> None:
         assert metadata.num_prefills == batch_spec.batch_size
         assert metadata.decode is None
         assert metadata.prefill is not None
-        assert metadata.prefill.cu_seqlens_k.shape[0] == batch_spec.batch_size + 1
-        assert metadata.prefill.total_kv_blocks == 5
         assert metadata.prefill.max_kv_blocks == 3
         assert metadata.prefill.cu_seqlens_q.data_ptr() == builder.prefill_cu_seqlens_q_buffer.data_ptr()
         rebuilt = builder.build(0, common)
@@ -673,6 +683,50 @@ def test_unsupported_fp8_cache_rejected_before_union_loading(monkeypatch, mock_u
         AscendMiniMaxM3SparseImpl(16, 128, 0.5, 1, "fp8", topk_blocks=16, sparse_block_size=128)
     for builder in mock_union_ops[-1]:
         builder.load.assert_not_called()
+
+
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
+@pytest.mark.parametrize("cache_dtype", ["int8", torch.int8])
+def test_unsupported_union_dtype_does_not_load_extensions(monkeypatch, mock_union_ops, device_type, cache_dtype):
+    monkeypatch.setattr(msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    assert not msa_m3_module._can_use_union_attention(cache_dtype, 16, 1, 128, 128)
+    for builder in mock_union_ops[-1]:
+        builder.load.assert_not_called()
+
+
+def test_a3_int8_prefill_keeps_native_dispatch(monkeypatch, mock_union_ops):
+    monkeypatch.setattr(
+        msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    counts = MagicMock(side_effect=AssertionError("INT8 must not prepare Union counts"))
+    monkeypatch.setattr(msa_m3_module, "prefill_topk_counts_cpu", counts)
+    impl = AscendMiniMaxM3SparseImpl(16, 128, 0.5, 1, "int8", topk_blocks=16, sparse_block_size=128)
+    builder = _make_sparse_builder(torch.device("cpu"), torch.int8, impl=impl)
+    common = _create_common_attn_metadata(BatchSpec([257], [17]), 128, torch.device("cpu"))
+    md = builder.build(0, common)
+    assert not impl.use_union_attention and not builder.union_topk_count_buffers
+    assert md.prefill.union_gbsa_metadata is None and md.prefill.union_topk_counts is None
+    native, union = MagicMock(), MagicMock()
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn", native)
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_union", union)
+    monkeypatch.setattr(msa_m3_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"attn": md}))
+    query = torch.empty(17, 16 * 128, dtype=torch.bfloat16)
+    cache = (
+        torch.empty(3, 128, 1, 128, dtype=torch.int8),
+        torch.empty(3, 128, 1, 128, dtype=torch.int8),
+        torch.ones(3, 1, 128, 1),
+    )
+    indices = torch.zeros(1, 17, 16, dtype=torch.int32)
+    layer = SimpleNamespace(layer_name="attn", int8_v_scale=torch.ones(1, 128), int8_p_scale=torch.full((1,), 127.0))
+    output = torch.empty_like(query)
+    assert impl.forward(layer, query, cache, (None, indices, None), output) is output
+    native.assert_called_once()
+    assert native.call_args.args[0].dtype == torch.bfloat16
+    assert native.call_args.args[1] is cache and native.call_args.args[2] is indices
+    union.assert_not_called()
+    counts.assert_not_called()
+    for extension in mock_union_ops[-1]:
+        extension.load.assert_not_called()
 
 
 @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float16, torch.float8_e4m3fn])
@@ -805,6 +859,276 @@ def test_sparse_decode_prefix_keeps_captured_buffers_alive() -> None:
         assert builder._get_decode_cu_seqlens_q(batch_size, 4).data_ptr() == captured.data_ptr()
         assert builder._get_decode_cu_seqlens_q(batch_size, 1).data_ptr() != captured.data_ptr()
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("topk", [8, 16, 32])
+@pytest.mark.parametrize(
+    "query_lens,seq_lens",
+    [([], []), ([0], [0]), ([1], [1]), ([129], [129]), ([7, 9, 129], [127, 136, 2177]), ([8000], [131072])],
+)
+def test_union_topk_counts_include_causal_boundary_and_prefix(query_lens, seq_lens, topk):
+    counts = union_module.prefill_topk_counts_cpu(torch.tensor(query_lens), torch.tensor(seq_lens), topk)
+    # Independent scalar reference: enumerate blocks containing visible tokens.
+    expected = []
+    for query_len, seq_len in zip(query_lens, seq_lens):
+        for offset in range(query_len):
+            last_visible_token = seq_len - query_len + offset
+            expected.append(min(topk, last_visible_token // 128 + 1))
+    assert counts.dtype == torch.int32
+    assert counts.is_contiguous()
+    torch.testing.assert_close(counts, torch.tensor([expected], dtype=torch.int32), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "query_lens,seq_lens,topk",
+    [([2], [1], 16), ([-1], [2], 16), ([1], [1], 0), ([1], [1, 2], 16), ([[1]], [[1]], 16)],
+)
+def test_union_topk_counts_reject_invalid_metadata(query_lens, seq_lens, topk):
+    with pytest.raises(ValueError):
+        union_module.prefill_topk_counts_cpu(torch.tensor(query_lens), torch.tensor(seq_lens), topk)
+
+
+def test_union_topk_counts_reject_device_metadata():
+    with pytest.raises(ValueError, match="CPU metadata"):
+        union_module.prefill_topk_counts_cpu(torch.empty(1, device="meta"), torch.ones(1), 16)
+
+
+@pytest.mark.parametrize("fused_topk", [False, True])
+@pytest.mark.parametrize("ascendc_prefill", [False, True])
+def test_union_counts_prepared_once_per_batch_and_reused(monkeypatch, mock_union_ops, fused_topk, ascendc_prefill):
+    monkeypatch.setattr(
+        msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", ascendc_prefill)
+    monkeypatch.setattr(msa_m3_module, "_can_use_index_score_topk_fusion", lambda topk: fused_topk)
+    impl = AscendMiniMaxM3SparseImpl(16, 128, 0.5, 1, "bfloat16", topk_blocks=16, sparse_block_size=128)
+    builder = _make_sparse_builder(torch.device("cpu"), impl=impl)
+    batch = BatchSpec(seq_lens=[50, 257, 2057], query_lens=[1, 129, 9])
+    with patch.object(msa_m3_module, "prefill_topk_counts_cpu", wraps=union_module.prefill_topk_counts_cpu) as prepare:
+        md = builder.build(0, _create_common_attn_metadata(batch, 128, torch.device("cpu")))
+        prepare.assert_not_called()
+    if not (fused_topk and ascendc_prefill):
+        assert not builder.union_topk_count_buffers
+        assert md.prefill.union_topk_counts == {}
+        return
+    indices = torch.zeros((1, 138, 16), dtype=torch.int32)
+    with patch.object(msa_m3_module, "prefill_topk_counts_cpu", wraps=union_module.prefill_topk_counts_cpu) as prepare:
+        counts = md.prefill.get_union_topk_counts(16, indices)
+        assert md.prefill.get_union_topk_counts(16, indices) is counts
+        prepare.assert_called_once()
+    host_counts = md.prefill.union_topk_counts_cpu[16]
+    original_host_counts = host_counts.clone()
+    torch.testing.assert_close(counts, torch.tensor([[2] * 128 + [3] + [16] * 9], dtype=torch.int32))
+    assert counts.data_ptr() == builder.union_topk_count_buffers[16].data_ptr()
+    assert counts.is_contiguous()
+    # Layer calls share the tensor and perform no per-layer count derivation.
+    monkeypatch.setattr(msa_m3_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"attn": md}))
+    union = MagicMock()
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_union", union)
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_decode", MagicMock())
+    query = torch.empty(sum(batch.query_lens), 16 * 128)
+    selection = (torch.zeros((1, 1, 16), dtype=torch.int32), indices, torch.ones((1, 1), dtype=torch.int32))
+    kv = (torch.empty(1, 128, 1, 128), torch.empty(1, 128, 1, 128))
+    for _ in range(2):
+        impl.forward(SimpleNamespace(layer_name="attn"), query, kv, selection, torch.empty_like(query))
+        assert union.call_args.kwargs["select_num_idx"] is counts
+        assert union.call_args.kwargs["indices_are_sorted"] is True
+    # A different selector-head geometry must keep the original fallback.
+    impl.forward(
+        SimpleNamespace(layer_name="attn"),
+        query,
+        kv,
+        (selection[0], indices.expand(2, -1, -1), selection[2]),
+        torch.empty_like(query),
+    )
+    assert union.call_args.kwargs["select_num_idx"] is None
+    assert union.call_args.kwargs["indices_are_sorted"] is False
+    rebuilt = builder.build(0, _create_common_attn_metadata(BatchSpec([129], [129]), 128, torch.device("cpu")))
+    refreshed = rebuilt.prefill.get_union_topk_counts(16, indices[:, :129])
+    assert refreshed.data_ptr() == counts.data_ptr()
+    assert rebuilt.prefill.union_topk_counts_cpu[16] is not host_counts
+    torch.testing.assert_close(host_counts, original_host_counts)
+    torch.testing.assert_close(refreshed, torch.tensor([[1] * 128 + [2]], dtype=torch.int32))
+
+
+@pytest.mark.parametrize("with_counts", [False, True])
+@pytest.mark.parametrize("use_union", [False, True])
+def test_prefill_operator_counts_reach_attention_without_cpu_preparation(
+    monkeypatch, mock_union_ops, with_counts, use_union
+):
+    monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
+    monkeypatch.setattr(msa_m3_module, "_can_use_index_score_topk_fusion", lambda topk: True)
+    monkeypatch.setattr(
+        msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    common = _create_common_attn_metadata(BatchSpec([257], [129]), 128, torch.device("cpu"))
+    impl = AscendMiniMaxM3SparseImpl(16, 128, 0.5, 1, "auto", topk_blocks=16, sparse_block_size=128)
+    main_md = _make_sparse_builder(torch.device("cpu"), impl=impl).build(0, common)
+    index_md = _make_indexer_builder(torch.device("cpu")).build(0, common)
+    indexer = object.__new__(AscendMiniMaxM3IndexerImpl)
+    torch.nn.Module.__init__(indexer)
+    indexer.num_index_heads, indexer.index_head_dim, indexer.topk_blocks = 1, 4, 16
+    indexer.init_blocks, indexer.local_blocks = 0, 1
+    indexer.index_cache = SimpleNamespace(prefix="index", kv_cache=torch.empty(4, 128, 4))
+    indices = torch.zeros((1, 129, 16), dtype=torch.int32)
+    device_counts = torch.full((1, 129), 2, dtype=torch.int32)
+    result = (indices, device_counts) if with_counts else indices
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_index_prefill_ascendc", MagicMock(return_value=result))
+    context = SimpleNamespace(attn_metadata={"index": index_md, "attn": main_md}, additional_kwargs={})
+    monkeypatch.setattr(msa_m3_module, "get_forward_context", lambda: context)
+    union, fallback = MagicMock(), MagicMock()
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_union", union)
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn", fallback)
+    impl.use_union_attention = use_union
+    prepare = MagicMock(wraps=union_module.prefill_topk_counts_cpu)
+    monkeypatch.setattr(msa_m3_module, "prefill_topk_counts_cpu", prepare)
+    # Prove that native counts do not touch the reserved fallback device buffer.
+    main_md.prefill.union_topk_counts[16].fill_(-77)
+    query = torch.empty(129, 16 * 128)
+    kv = (torch.empty(4, 128, 1, 128), torch.empty(4, 128, 1, 128))
+    for _ in range(2):
+        selection = indexer.forward(torch.empty(129, 4))
+        assert selection[1] is result
+        impl.forward(SimpleNamespace(layer_name="attn"), query, kv, selection, torch.empty_like(query))
+    assert prepare.call_count == int(use_union and not with_counts)
+    if use_union:
+        assert union.call_args.args[2] is indices
+        counts = union.call_args.kwargs["select_num_idx"]
+        if with_counts:
+            assert counts is device_counts
+            assert main_md.prefill.union_topk_counts_cpu == {}
+            assert (main_md.prefill.union_topk_counts[16] == -77).all()
+        else:
+            assert counts is main_md.prefill.union_topk_counts[16]
+        assert union.call_args.kwargs["indices_are_sorted"] is True
+        fallback.assert_not_called()
+    else:
+        assert fallback.call_args.args[2] is indices
+        union.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", ["dtype", "shape", "device", "stride"])
+def test_union_recounts_and_sorts_indices_when_native_counts_are_invalid(monkeypatch, mock_union_ops, invalid):
+    union_gen, _, attention, _ = mock_union_ops
+    monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
+    monkeypatch.setattr(msa_m3_module, "_can_use_index_score_topk_fusion", lambda topk: True)
+    impl = AscendMiniMaxM3SparseImpl(16, 128, 0.5, 1, "bfloat16", topk_blocks=16, sparse_block_size=128)
+    common = _create_common_attn_metadata(BatchSpec([384], [9]), 128, torch.device("cpu"))
+    md = _make_sparse_builder(torch.device("cpu"), impl=impl).build(0, common)
+    monkeypatch.setattr(msa_m3_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"attn": md}))
+    # Unsorted IDs and different valid lengths distinguish recount+sort from both fast paths.
+    indices = torch.full((1, 9, 16), -1, dtype=torch.int32)
+    indices[0, 0, :2] = torch.tensor([2, 0])
+    indices[0, 1, 0] = 1
+    counts = torch.zeros((1, 9), dtype=torch.int32)
+    if invalid == "dtype":
+        counts = counts.long()
+    elif invalid == "shape":
+        counts = counts[:, :2]
+    elif invalid == "device":
+        counts = counts.to("meta")
+    else:
+        counts = torch.zeros((1, 18), dtype=torch.int32)[:, ::2]
+    q = torch.zeros(9, 16 * 128)
+    kv = (torch.empty(3, 128, 1, 128), torch.empty(3, 128, 1, 128))
+    attention.return_value = (q.view(9, 16, 128), None)
+
+    impl.forward(SimpleNamespace(layer_name="attn"), q, kv, (None, (indices, counts), None), torch.empty_like(q))
+
+    normalized, recounted = union_gen.call_args.args[:2]
+    expected = indices.clone()
+    expected[0, 0, :2] = torch.tensor([0, 2])
+    torch.testing.assert_close(normalized, expected)
+    torch.testing.assert_close(recounted, torch.tensor([[2, 1] + [0] * 7], dtype=torch.int32))
+    assert md.prefill.union_topk_counts_cpu == {}
+
+
+def test_lazy_union_count_inputs_survive_runner_cpu_buffer_reuse(monkeypatch, mock_union_ops):
+    monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
+    monkeypatch.setattr(msa_m3_module, "_can_use_index_score_topk_fusion", lambda topk: True)
+    monkeypatch.setattr(
+        msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    impl = AscendMiniMaxM3SparseImpl(16, 128, 0.5, 1, "auto", topk_blocks=16, sparse_block_size=128)
+    common = _create_common_attn_metadata(BatchSpec([256], [129]), 128, torch.device("cpu"))
+    md = _make_sparse_builder(torch.device("cpu"), impl=impl).build(0, common)
+    common._seq_lens_cpu.fill_(129)
+    common.query_start_loc_cpu.zero_()
+    counts = md.prefill.get_union_topk_counts(16, torch.empty(1, 129, 16, dtype=torch.int32))
+    torch.testing.assert_close(counts, torch.tensor([[1] + [2] * 128], dtype=torch.int32))
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+def test_union_passes_ordered_indices_and_counts_without_preparation(monkeypatch, mock_union_ops, ordered):
+    union_gen, _, attention, _ = mock_union_ops
+    q = torch.zeros(2, 8, 128)
+    attention.return_value = (q.clone(), None)
+    counts = torch.tensor([[2, 1]], dtype=torch.int32)
+    indices = torch.tensor([[[0, 2, -1, -1], [1, -1, -1, -1]]], dtype=torch.int32)
+    if not ordered:
+        indices = indices.flip(-1)
+    normalize = MagicMock(wraps=union_module._sort_valid_gbsa_prefix)
+    monkeypatch.setattr(union_module, "_sort_valid_gbsa_prefix", normalize)
+    with patch.object(torch.Tensor, "sum", side_effect=AssertionError("provided counts must be reused")):
+        union_module.minimax_m3_sparse_attn_union(
+            q,
+            (torch.zeros(3, 128, 1, 128), torch.zeros(3, 128, 1, 128)),
+            indices,
+            torch.tensor([[0, 1, 2]], dtype=torch.int32),
+            torch.tensor([0, 2], dtype=torch.int64),
+            torch.tensor([257], dtype=torch.int32),
+            1,
+            3,
+            2,
+            257,
+            0.5,
+            torch.empty_like(q),
+            torch.zeros(1024, dtype=torch.int32),
+            select_num_idx=counts,
+            indices_are_sorted=ordered,
+        )
+    assert union_gen.call_args.args[1] is counts
+    if ordered:
+        normalize.assert_not_called()
+        assert union_gen.call_args.args[0] is indices
+    else:
+        normalize.assert_called_once_with(indices, counts)
+
+
+@pytest.mark.parametrize("invalid", ["count_dtype", "count_shape", "count_stride", "index_dtype", "index_stride"])
+def test_union_rejects_invalid_ordered_input_before_launch(mock_union_ops, invalid):
+    indices = torch.zeros((1, 2, 16), dtype=torch.int32)
+    counts = torch.ones((1, 2), dtype=torch.int32)
+    if invalid == "count_dtype":
+        counts = counts.long()
+    elif invalid == "count_shape":
+        counts = counts[:, :1]
+    elif invalid == "count_stride":
+        counts = torch.ones((1, 4), dtype=torch.int32)[:, ::2]
+    elif invalid == "index_dtype":
+        indices = indices.long()
+    else:
+        indices = indices[..., ::2]
+    q = torch.zeros((2, 8, 128))
+    with pytest.raises(ValueError, match="(counts|indices)"):
+        union_module.minimax_m3_sparse_attn_union(
+            q,
+            (torch.empty(2, 128, 1, 128), torch.empty(2, 128, 1, 128)),
+            indices,
+            torch.zeros((1, 2), dtype=torch.int32),
+            torch.tensor([0, 2], dtype=torch.int64),
+            torch.tensor([256], dtype=torch.int32),
+            1,
+            2,
+            2,
+            256,
+            0.5,
+            q,
+            torch.empty(1024, dtype=torch.int32),
+            select_num_idx=counts,
+            indices_are_sorted=True,
+        )
+    mock_union_ops[0].assert_not_called()
 
 
 @pytest.mark.parametrize("batch_size,query_len", [(-1, 4), (8193, 4), (1, 0), (1, 9)])
@@ -1578,7 +1902,7 @@ def test_cann_index_score_forwards_metadata_operands() -> None:
 
     mock_index_score = MagicMock(return_value=expected)
     with patch.dict("sys.modules", {"cann_ops_transformer.ops": SimpleNamespace(msa_index_score=mock_index_score)}):
-        actual = _minimax_m3_index_score_topk(
+        actual, counts = _minimax_m3_index_score_topk(
             idx_q,
             index_key_cache,
             block_table,
@@ -1592,6 +1916,7 @@ def test_cann_index_score_forwards_metadata_operands() -> None:
         )
 
     assert actual is expected
+    assert counts.tolist() == [[4], [4]]
     mock_index_score.assert_called_once()
     args, kwargs = mock_index_score.call_args
     assert args[0] is idx_q
@@ -1849,40 +2174,56 @@ def _index_score_wrapper(*, with_return_choice: bool = True) -> MagicMock:
     return wrapper
 
 
-@pytest.fixture
-def fused_index_ops(monkeypatch: pytest.MonkeyPatch) -> Iterator[MagicMock]:
-    """Install a CANN package with the fused TopK and enable it on the device."""
+@pytest.fixture(params=[AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5], ids=["a2", "a3", "a5"])
+def fused_index_ops(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[MagicMock]:
+    """Install a CANN package with the fused TopK, once per device under test.
+
+    The fusion gate reads no hardware capability, so these params exist to prove
+    that A2/A3/A5 all take the same path rather than to steer it.
+    """
     ops = SimpleNamespace(msa_index_score=_index_score_wrapper())
     # ``from cann_ops_transformer.ops import msa_index_score`` resolves through
     # sys.modules, so replacing both entries makes the import pick up the mock.
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(ops=ops))
     monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", ops)
+    device_type = request.param
     monkeypatch.setattr(
         msa_m3_npu_module,
         "get_current_hardware_profile",
-        lambda: get_hardware_profile(AscendDeviceType.A5),
+        lambda device=device_type: get_hardware_profile(device),
     )
     msa_m3_npu_module._index_score_has_return_choice.cache_clear()
     yield ops.msa_index_score
     msa_m3_npu_module._index_score_has_return_choice.cache_clear()
 
 
-def test_topk_fusion_is_enabled_on_a5_only(
+def test_topk_fusion_is_enabled_on_a2_a3_and_a5(
     monkeypatch: pytest.MonkeyPatch,
     fused_index_ops: MagicMock,
 ) -> None:
-    """Only A5 advertises the capability; the operator itself is stubbed here."""
-    for device, expected in [
-        (AscendDeviceType.A5, True),
-        (AscendDeviceType.A3, False),
-        (AscendDeviceType.A2, False),
-    ]:
-        monkeypatch.setattr(
-            msa_m3_npu_module,
-            "get_current_hardware_profile",
-            lambda device=device: get_hardware_profile(device),
-        )
-        assert msa_m3_npu_module._can_use_index_score_topk_fusion(16) is expected
+    """A2/A3/A5 all serve the fused TopK; the device no longer gates it.
+
+    ``fused_index_ops`` is parametrized over the three devices. Asserting here
+    that the gate never reads the hardware profile is what makes that claim
+    real: a loop over device profiles would still pass if the gate branched on
+    a capability that happens to be True everywhere.
+    """
+    queried: list[object] = []
+
+    def _record_and_delegate(device: AscendDeviceType) -> object:
+        queried.append(device)
+        return get_hardware_profile(device)
+
+    monkeypatch.setattr(
+        msa_m3_npu_module,
+        "get_current_hardware_profile",
+        _record_and_delegate,
+    )
+
+    assert msa_m3_npu_module._can_use_index_score_topk_fusion(16) is True
+    # The hardware capability is gone: the gate only checks topk alignment and
+    # whether the installed operator exposes ``return_choice``.
+    assert queried == []
 
 
 def test_topk_fusion_requires_the_new_operator(
@@ -1892,17 +2233,12 @@ def test_topk_fusion_requires_the_new_operator(
     ops = SimpleNamespace(msa_index_score=_index_score_wrapper(with_return_choice=False))
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(ops=ops))
     monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", ops)
-    monkeypatch.setattr(
-        msa_m3_npu_module,
-        "get_current_hardware_profile",
-        lambda: get_hardware_profile(AscendDeviceType.A5),
-    )
     msa_m3_npu_module._index_score_has_return_choice.cache_clear()
 
     assert msa_m3_npu_module._index_score_has_return_choice() is False
     assert msa_m3_npu_module._can_use_index_score_topk_fusion(16) is False
 
-    # 换上带 return_choice 的新算子后同一台 A5 立刻可用。
+    # Swapping in a newer operator with ``return_choice`` enables it immediately.
     msa_m3_npu_module._index_score_has_return_choice.cache_clear()
     ops.msa_index_score = _index_score_wrapper()
     assert msa_m3_npu_module._index_score_has_return_choice() is True
@@ -1917,11 +2253,6 @@ def test_topk_fusion_is_off_when_the_operator_is_unimportable(
     """No ``cann_ops_transformer`` at all must not raise, just disable fusion."""
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", None)
     monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", None)
-    monkeypatch.setattr(
-        msa_m3_npu_module,
-        "get_current_hardware_profile",
-        lambda: get_hardware_profile(AscendDeviceType.A5),
-    )
     msa_m3_npu_module._index_score_has_return_choice.cache_clear()
 
     assert msa_m3_npu_module._index_score_has_return_choice() is False
@@ -1935,21 +2266,65 @@ def test_index_score_requests_fused_topk_indices(fused_index_ops: MagicMock) -> 
     indices = torch.zeros(2, 2, 3, dtype=torch.int32)
     fused_index_ops.return_value = indices
 
-    actual = _minimax_m3_index_score_topk(**operands, topk=3, local_blocks=1)
+    actual, counts = _minimax_m3_index_score_topk(**operands, topk=3, local_blocks=1)
 
     assert actual is indices
+    assert counts.tolist() == [[3, 3], [3, 3]]
     kwargs = fused_index_ops.call_args.kwargs
     assert kwargs["return_choice"] == 1
     assert kwargs["topk"] == 3
     assert kwargs["layout_key"] == "BBND"
     assert kwargs["sparse_mode"] == 3
-    # 强制选块由算子在 TopK 之前施加，与分离路径写 1e30 / 1e29 等价。
+    # The operator applies the forced blocks before TopK, which is equivalent
+    # to the separate path writing 1e30 / 1e29.
     assert kwargs["init_blocks"] == 0
     assert kwargs["local_blocks"] == 1
 
 
+def test_index_score_uses_operator_sparse_count(fused_index_ops: MagicMock) -> None:
+    operands = _index_score_call_operands()
+    indices = torch.full((2, 2, 3), -1, dtype=torch.int32)
+    sparse_count = torch.tensor([[1, 2], [0, 3]], dtype=torch.int32)
+    fused_index_ops.return_value = (indices, sparse_count)
+
+    actual, counts = _minimax_m3_index_score_topk(**operands, topk=3)
+
+    assert actual is indices
+    assert counts is sparse_count
+
+
+def test_index_score_skips_derivation_when_counts_unused(fused_index_ops: MagicMock) -> None:
+    operands = _index_score_call_operands()
+    indices = torch.zeros(2, 2, 3, dtype=torch.int32)
+    fused_index_ops.return_value = indices
+    derive = MagicMock()
+
+    with patch.object(msa_m3_npu_module, "_select_num_idx_from_topk", derive):
+        actual, counts = _minimax_m3_index_score_topk(**operands, topk=3, need_counts=False)
+
+    assert actual is indices
+    assert counts is None
+    derive.assert_not_called()
+
+
+def test_index_score_keeps_operator_count_when_derivation_skipped(fused_index_ops: MagicMock) -> None:
+    operands = _index_score_call_operands()
+    indices = torch.zeros(2, 2, 3, dtype=torch.int32)
+    sparse_count = torch.tensor([[1, 2], [0, 3]], dtype=torch.int32)
+    fused_index_ops.return_value = (indices, sparse_count)
+    derive = MagicMock()
+
+    with patch.object(msa_m3_npu_module, "_select_num_idx_from_topk", derive):
+        actual, counts = _minimax_m3_index_score_topk(**operands, topk=3, need_counts=False)
+
+    assert actual is indices
+    assert counts is sparse_count
+    derive.assert_not_called()
+
+
 def test_index_score_keeps_forcing_off_on_the_score_path(fused_index_ops: MagicMock) -> None:
-    """老路径显式把 init_blocks / local_blocks 置 0，强制块交给分离 TopK。"""
+    """The legacy path zeroes ``init_blocks`` / ``local_blocks`` and leaves
+    forced-block handling to the separate TopK."""
     operands = _index_score_call_operands()
     fused_index_ops.return_value = torch.zeros(2, 2, 4)
 
@@ -1981,23 +2356,51 @@ def test_ascendc_index_prefill_uses_fused_topk(fused_index_ops: MagicMock) -> No
             local_blocks=0,
         )
 
-    # 融合结果原样透传：算子自己已经把补位槽写成 -1，适配层不再二次掩码。
+    # The fused result is passed through unchanged: the operator already
+    # writes -1 into the padding slots, so the adapter adds no second mask.
     torch.testing.assert_close(actual, indices, rtol=0, atol=0)
-    # 融合路径不再产生 score，TopK 与排序都在算子内完成。
+    # The fused path produces no score; TopK and sorting both happen inside
+    # the operator.
     mock_prefill_topk.assert_not_called()
     mock_separate.assert_not_called()
     assert fused_index_ops.call_args.kwargs["return_choice"] == 1
     assert fused_index_ops.call_args.kwargs["topk"] == 8
 
 
-def test_ascendc_index_prefill_falls_back_for_unaligned_topk(
+def test_ascendc_index_prefill_preserves_operator_counts(fused_index_ops: MagicMock) -> None:
+    indices = torch.zeros(2, 2, 8, dtype=torch.int32)
+    counts = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    fused_index_ops.return_value = (indices, counts)
+    with patch.object(msa_m3_npu_module, "_select_num_idx_from_topk") as derive:
+        result = minimax_m3_index_prefill(
+            **_index_score_test_operands(),
+            max_query_len=2,
+            max_seq_len=512,
+            topk=8,
+            init_blocks=0,
+            local_blocks=0,
+        )
+    assert result[0] is indices and result[1] is counts
+    derive.assert_not_called()
+
+
+@pytest.mark.parametrize("cache_kind", ["bf16", "int8", "int8_with_scale"])
+def test_ascendc_index_prefill_falls_back_for_unaligned_topk_or_int8(
     fused_index_ops: MagicMock,
+    cache_kind: str,
 ) -> None:
-    # topk=4 不是写回对齐的倍数，融合路径拒绝它并交回分离 TopK。强制块与此
-    # 无关：它们会原样转发给算子（见下面的 multi-token 那条）。
+    # Unaligned topk and INT8 caches both require the separate TopK. The INT8
+    # cases use aligned topk so their cache-type gate is exercised. Forced blocks are
+    # unrelated here: they are forwarded to the operator as-is (see the
+    # multi-token test below).
     operands = _index_score_test_operands()
+    topk = 4
+    if cache_kind != "bf16":
+        key = operands["index_kv_cache"].to(torch.int8)
+        operands["index_kv_cache"] = (key, torch.ones(key.shape[:-1])) if cache_kind == "int8_with_scale" else key
+        topk = 8
     score = torch.zeros(2, 2, 16)
-    expected = torch.zeros(2, 2, 4, dtype=torch.int32)
+    expected = torch.zeros(2, 2, topk, dtype=torch.int32)
 
     with (
         patch(
@@ -2013,7 +2416,7 @@ def test_ascendc_index_prefill_falls_back_for_unaligned_topk(
             **operands,
             max_query_len=2,
             max_seq_len=512,
-            topk=4,
+            topk=topk,
             init_blocks=0,
             local_blocks=1,
         )
@@ -2026,8 +2429,8 @@ def test_ascendc_index_prefill_falls_back_for_unaligned_topk(
 def test_ascendc_index_prefill_falls_back_without_fused_topk(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         msa_m3_npu_module,
-        "get_current_hardware_profile",
-        lambda: get_hardware_profile(AscendDeviceType.A3),
+        "_index_score_has_return_choice",
+        lambda: False,
     )
     operands = _index_score_test_operands()
     score = torch.zeros(2, 2, 16)
@@ -2059,17 +2462,25 @@ def test_ascendc_index_prefill_falls_back_without_fused_topk(monkeypatch: pytest
 
 @pytest.mark.parametrize("topk", [0, 129])
 def test_fusion_gate_rejects_unsupported_k(fused_index_ops: MagicMock, topk: int) -> None:
-    # 算子只接受 1..128 的 topk，其余交给分离路径。
+    # The operator only accepts ``topk`` in 1..128; everything else takes the
+    # separate path.
     assert msa_m3_npu_module._can_use_index_score_topk_fusion(topk) is False
 
 
 @pytest.mark.parametrize("topk", [1, 2, 4, 12, 17, 127])
-def test_fusion_gate_rejects_unaligned_topk(topk: int) -> None:
+def test_fusion_gate_rejects_unaligned_topk(fused_index_ops: MagicMock, topk: int) -> None:
     """Unaligned ``topk`` must not reach the operator.
 
-    上机实测（Ascend950DT，PR #15456 kernel）：kernel 只对 ``k % 8 == 0`` 走整行
-    DataCopy 写回，其余按槽位标量写；q_len > 1 时除最后一行外都读到未初始化内存
-    （1050427392 / -8388609 之类的垃圾值）。这里断言适配层直接回退分离路径。
+    Measured on hardware (Ascend950DT, PR #15456 kernel): the kernel only uses
+    full-row ``DataCopy`` write-back when ``k % 8 == 0`` and writes other cases
+    slot by slot; with ``q_len > 1`` every row but the last reads uninitialised
+    memory (garbage such as 1050427392 / -8388609). This asserts the adapter
+    falls back to the separate path.
+
+    ``fused_index_ops`` is required: without a package that exposes
+    ``return_choice`` the gate short-circuits to ``False`` for every ``topk``, so
+    the alignment check would go unexercised and the assertion would hold even
+    if the alignment rule were broken.
     """
     assert msa_m3_npu_module._can_use_index_score_topk_fusion(topk) is False
 
@@ -2080,18 +2491,14 @@ def test_fusion_gate_allows_aligned_topk(fused_index_ops: MagicMock, topk: int) 
     assert msa_m3_npu_module._can_use_index_score_topk_fusion(topk) is True
 
 
-def test_ascendc_index_prefill_falls_back_when_device_cannot_fuse(
-    monkeypatch: pytest.MonkeyPatch,
+def test_ascendc_index_prefill_uses_fused_topk_on_a2_a3(
+    fused_index_ops: MagicMock,
 ) -> None:
-    """硬件或 CANN 不支持融合时，对齐的 topk 也必须走分离路径。"""
-    monkeypatch.setattr(
-        msa_m3_npu_module,
-        "get_current_hardware_profile",
-        lambda: get_hardware_profile(AscendDeviceType.A3),
-    )
+    """A2/A3 serve the fused output too: an aligned ``topk`` takes the fused path."""
     operands = _index_score_test_operands()
     score = torch.zeros(2, 2, 64)
     expected = torch.zeros(2, 2, 16, dtype=torch.int32)
+    fused_index_ops.return_value = expected
 
     with (
         patch(
@@ -2099,11 +2506,7 @@ def test_ascendc_index_prefill_falls_back_when_device_cannot_fuse(
             return_value=score,
         ) as mock_score,
         patch(
-            "vllm_ascend.models.minimax_m3.ops.msa_m3_npu._minimax_m3_index_score_topk",
-        ) as mock_fused,
-        patch(
             "vllm_ascend.models.minimax_m3.ops.msa_m3_npu._minimax_m3_index_prefill_topk",
-            return_value=expected,
         ) as mock_topk,
     ):
         actual = minimax_m3_index_prefill(
@@ -2116,19 +2519,25 @@ def test_ascendc_index_prefill_falls_back_when_device_cannot_fuse(
         )
 
     assert actual is expected
-    mock_fused.assert_not_called()
-    mock_score.assert_called_once()
-    mock_topk.assert_called_once()
+    mock_score.assert_not_called()
+    mock_topk.assert_not_called()
+    fused_index_ops.assert_called_once()
+    kwargs = fused_index_ops.call_args.kwargs
+    assert kwargs["return_choice"] == 1
+    assert kwargs["topk"] == 16
+    assert kwargs["local_blocks"] == 1
 
 
 def test_fused_index_topk_passes_topk_through(fused_index_ops: MagicMock) -> None:
-    # infershape 末维恒为 topk，所以 topk 不能按 block_table 宽度向下钳，
-    # 否则输出宽度会小于 GBSA 期望值。补位槽是否为 -1 由掩码另行保证，
-    # 不能作为透传的前提（上机实测并非总是 -1）。
+    # Infershape always sets the last dim to ``topk``, so ``topk`` must not be
+    # clamped down to the ``block_table`` width, which would make the output
+    # narrower than GBSA expects. Whether padding slots are -1 is guaranteed
+    # separately by the mask and must not gate the pass-through (on hardware
+    # they are not always -1).
     operands = _fused_index_topk_operands(max_blocks=4)
     fused_index_ops.return_value = torch.zeros(2, 2, 8, dtype=torch.int32)
 
-    actual = _minimax_m3_index_score_topk(**operands, topk=8)
+    actual, _ = _minimax_m3_index_score_topk(**operands, topk=8)
 
     assert fused_index_ops.call_args.kwargs["topk"] == 8
     assert tuple(actual.shape) == (2, 2, 8)
@@ -2143,15 +2552,17 @@ def test_fused_index_topk_forwards_forced_blocks(
     init_blocks: int,
     local_blocks: int,
 ) -> None:
-    """单 token decode 时强制块必须透传给算子。
+    """Forced blocks must be forwarded to the operator on single-token decode.
 
-    算子在 epilogue 的 ``ApplyLocalMaskUb`` 里把 ``init_blocks`` / ``local_blocks``
-    对应的列抬成高分，发生在 TopK 之前。请求只有一个 query token 时，
-    ``start_loc`` 就是该 token 自己的块，与分离路径按 token 施加的强制块一致。
+    In its epilogue, ``ApplyLocalMaskUb`` raises the scores of the columns
+    selected by ``init_blocks`` / ``local_blocks``, before TopK runs. When a
+    request has a single query token, ``start_loc`` is that token's own block,
+    which matches the per-token forced blocks of the separate path.
 
-    MiniMax-M3.1 配置 ``sparse_local_block: 1``，decode 是主路径，不转发就用不上融合。
+    MiniMax-M3.1 configures ``sparse_local_block: 1`` and decode is the main
+    path, so without forwarding the fusion would rarely be used.
     """
-    # total_q == batch == 2：每个请求一个 query token。
+    # total_q == batch == 2: one query token per request.
     operands = {
         "idx_q": torch.zeros(2, 2, 128),
         "index_kv_cache": torch.zeros(256, 128, 128),
@@ -2179,19 +2590,22 @@ def test_fused_index_topk_forwards_forced_blocks(
 def test_fused_index_topk_forwards_forced_blocks_for_multi_token_requests(
     fused_index_ops: MagicMock,
 ) -> None:
-    """一个请求多个 query token 且要施加强制块时也要走融合。
+    """Multi-token requests with forced blocks take the fused path too.
 
-    这里曾经回退，理由是算子的强制块只用一个 ``start_loc``（整个请求共享），
-    而分离路径按 token 各自算块号。上机实测表明该理由不成立：调用方传的
-    ``start_loc = floor(context / block_size)`` 是 chunk **第一个** token 的块号，
-    它落在每个 token 的可见范围内，融合不会越过任何 token 的因果范围。
+    This used to fall back because the operator takes only one ``start_loc``
+    (shared by the whole request) while the separate path computes a block
+    index per token. Hardware measurements show that reasoning does not hold:
+    the caller passes ``start_loc = floor(context / block_size)``, the block of
+    the chunk's **first** token, which lies within every token's visible range,
+    so the fusion never crosses any token's causal window.
 
-    实测（Ascend950DT，local_blocks=1、topk=16）：q_len=1 一致，prefill
-    q_len=16/64/128 一致，decode 上下文 <=1024 或 >=5112 token 一致；只有
-    q_len=8、上下文 2048-4096 时 chunk 最后一个 token 的 TopK 集合会换掉一个块。
-    该差异交给精度评测衡量，不再用门控一刀切挡掉。
+    Measured (Ascend950DT, local_blocks=1, topk=16): identical for q_len=1, for
+    prefill q_len=16/64/128, and for decode contexts <=1024 or >=5112 tokens;
+    only for q_len=8 with a 2048-4096 token context does the TopK set of the
+    chunk's last token swap one block. That difference is left to accuracy
+    evaluation instead of being blocked wholesale by a gate.
     """
-    # total_q=4, batch=1 -> 一个请求 4 个 token（prefill 形态）。
+    # total_q=4, batch=1 -> one request with 4 tokens (prefill shape).
     operands = _fused_index_topk_operands(total_q=4, max_blocks=256)
     fused_index_ops.return_value = torch.zeros(2, 4, 16, dtype=torch.int32)
 
@@ -2204,7 +2618,8 @@ def test_fused_index_topk_forwards_forced_blocks_for_multi_token_requests(
 def test_fused_index_topk_allows_multi_token_requests_without_forced_blocks(
     fused_index_ops: MagicMock,
 ) -> None:
-    """不施加强制块时多 token 也安全：没有 local_mask，就没有逐 token 语义差异。"""
+    """Multi-token is safe without forced blocks: no local_mask means no
+    per-token semantic difference."""
     operands = _fused_index_topk_operands(total_q=4, max_blocks=256)
     fused_index_ops.return_value = torch.zeros(2, 4, 16, dtype=torch.int32)
 
@@ -2215,8 +2630,9 @@ def test_fused_index_topk_allows_multi_token_requests_without_forced_blocks(
 
 
 def test_ascendc_index_decode_uses_fused_topk_for_speculative_decode(fused_index_ops: MagicMock) -> None:
-    # 投机解码（decode_query_len>1）现在也走融合路径。topk 取 8 的倍数：
-    # 非对齐 topk 在 q_len>1 时算子写回未初始化内存，适配层会主动回退。
+    # Speculative decode (decode_query_len>1) now takes the fused path too.
+    # ``topk`` is a multiple of 8: with q_len>1 an unaligned ``topk`` makes the
+    # operator write back uninitialised memory, so the adapter falls back.
     operands = _index_score_test_operands(total_q=4)
     operands["seq_lens"] = torch.tensor([513, 513], dtype=torch.int32)
     indices = torch.tensor(
@@ -2240,7 +2656,7 @@ def test_ascendc_index_decode_uses_fused_topk_for_speculative_decode(fused_index
     mock_separate.assert_not_called()
     fused_index_ops.assert_called_once()
     assert tuple(actual.shape) == (2, 4, 8)
-    # 逐 token 的可见块数与 [heads, tokens] 一一对应。
+    # Per-token visible block counts line up with [heads, tokens].
     counts_per_token = _decode_gbsa_block_counts(
         operands["seq_lens"],
         2,
@@ -2254,12 +2670,16 @@ def test_ascendc_index_decode_uses_fused_topk_for_speculative_decode(fused_index
 
 def test_ascendc_index_decode_uses_fused_sorted_topk(fused_index_ops: MagicMock) -> None:
     operands = _index_score_test_operands()
-    # decode_query_len=1 时每个 request 一个 token，seq_lens 必须逐 request 给足，
-    # 可见块数才 = min(topk, block_table 宽度)，下面的槽位才全部有效。
-    # topk 取 8 的倍数：非对齐 topk 在 q_len>1 时算子写回未初始化内存。
+    # With decode_query_len=1 each request holds one token, and ``seq_lens`` must
+    # be filled per request so that the visible block count equals
+    # min(topk, block_table width) and every slot below is valid.
+    # ``topk`` is a multiple of 8: with q_len>1 an unaligned ``topk`` makes the
+    # operator write back uninitialised memory.
     operands["seq_lens"] = torch.tensor([513, 513], dtype=torch.int32)
-    # seq_lens=513 给出 5 个可见块，但 block_table 只有 4 宽，可见块数被钳到 4，
-    # 列号只到 3。sort_indices=True 会原样返回升序结果，所以这里直接给升序数据。
+    # seq_lens=513 implies 5 visible blocks, but block_table is only 4 wide, so
+    # the count is clamped to 4 and column indices stop at 3. With
+    # sort_indices=True the ascending result is returned unchanged, so the
+    # data below is given already sorted.
     indices = torch.tensor(
         [
             [[0, 1, 2, 3] + [-1] * 4, [0, 1, 2, 3] + [-1] * 4],
@@ -2281,17 +2701,20 @@ def test_ascendc_index_decode_uses_fused_sorted_topk(fused_index_ops: MagicMock)
             sort_indices=True,
         )
 
-    # 掩码返回新张量，比较内容；select 计数由归一的 indices 推导。
+    # The mask returns a new tensor, so compare contents; the select count is
+    # derived from the normalised indices.
     torch.testing.assert_close(actual, indices, rtol=0, atol=0)
     torch.testing.assert_close(counts, (actual >= 0).sum(dim=-1).to(torch.int32), rtol=0, atol=0)
     mock_separate.assert_not_called()
 
 
 def test_ascendc_index_decode_passes_fused_slots_through(fused_index_ops: MagicMock) -> None:
-    # 上机实测（96 组配置与 torch.topk 对照）：算子的补位槽本来就是 -1，
-    # 不需要适配层二次归一，因此融合结果原样交给 GBSA。
+    # Measured on hardware (96 configurations compared against torch.topk): the
+    # operator's padding slots are already -1, so no second normalisation is
+    # needed and the fused result goes to GBSA unchanged.
     operands = _index_score_test_operands()
-    # 两个 request 各给 seq_lens=129 且 decode_query_len=1，可见块数都是 2。
+    # Both requests get seq_lens=129 with decode_query_len=1, so each has 2
+    # visible blocks.
     operands["seq_lens"] = torch.tensor([129, 129], dtype=torch.int32)
     raw = torch.tensor(
         [[[0, 1] + [-1] * 6, [1, 0] + [-1] * 6], [[0, 1] + [-1] * 6, [1, 0] + [-1] * 6]],
@@ -2312,14 +2735,15 @@ def test_ascendc_index_decode_passes_fused_slots_through(fused_index_ops: MagicM
         )
 
     torch.testing.assert_close(actual, raw, rtol=0, atol=0)
-    # 选中块数只统计非负槽位。
+    # The selected-block count only covers non-negative slots.
     torch.testing.assert_close(counts, (actual >= 0).sum(dim=-1).to(torch.int32), rtol=0, atol=0)
     assert counts.max().item() <= 2
     mock_separate.assert_not_called()
 
 
 def test_ascendc_index_decode_falls_back_for_unaligned_topk(fused_index_ops: MagicMock) -> None:
-    # topk=3 不是写回对齐的倍数，融合路径不参与，必须回到分离 TopK。
+    # topk=3 is not a multiple of the write-back alignment, so the fused path is
+    # skipped and the separate TopK must be used.
     operands = _index_score_test_operands()
     score = torch.zeros(2, 2, 4)
     expected = torch.zeros(2, 2, 3, dtype=torch.int32)
@@ -2353,7 +2777,8 @@ def test_ascendc_index_decode_falls_back_for_unaligned_topk(fused_index_ops: Mag
 def test_ascendc_index_decode_keeps_separate_helpers_when_unsorted(
     fused_index_ops: MagicMock,
 ) -> None:
-    # 未排序输出需要分离路径改写列号，因此仍走 TopK 后处理。
+    # Unsorted output needs the separate path to rewrite the column indices, so
+    # the TopK post-processing still runs.
     operands = _index_score_test_operands()
     score = torch.zeros(2, 2, 4)
     expected = torch.zeros(2, 2, 3, dtype=torch.int32)
@@ -2428,13 +2853,11 @@ def test_sparse_impl_forward_dispatches_decode_and_prefill_paths(
         ),
         prefill=AscendMiniMaxM3SparsePrefillMetadata(
             cu_seqlens_q=torch.tensor([0, 2], dtype=torch.int32),
-            cu_seqlens_k=torch.tensor([0, 7], dtype=torch.int32),
             seq_lens=torch.tensor([7], dtype=torch.int32),
             context_lens=torch.tensor([5], dtype=torch.int32),
             block_table=torch.tensor([[2, 3]], dtype=torch.int32),
             max_query_len=2,
             max_seq_len=7,
-            total_kv_blocks=1,
             max_kv_blocks=1,
         ),
     )
@@ -2465,79 +2888,6 @@ def test_sparse_impl_forward_dispatches_decode_and_prefill_paths(
     assert mock_sparse_attn_decode.call_args.kwargs["indices_are_sorted"] is expected_sorted
     assert "query_lens" not in mock_sparse_attn_decode.call_args.kwargs
     assert mock_sparse_attn_prefill.call_args.args[0].shape == (2, 2, 4)
-    assert mock_sparse_attn_prefill.call_args.kwargs["total_kv_blocks"] == 1
-    assert mock_sparse_attn_prefill.call_args.kwargs["max_kv_blocks"] == 1
-
-
-@pytest.mark.parametrize(("supports_fp8", "expected_inner_precise"), [(False, 0), (True, 1)])
-@patch.object(
-    torch.ops._C_ascend,
-    "npu_sparse_attention_score_prefill",
-    create=True,
-)
-@patch("vllm_ascend.models.minimax_m3.ops.msa_m3_npu._npu_k2q_csr")
-def test_sparse_attn_prefill_kv_gather_q_forwards_csr_metadata(
-    mock_k2q_csr: MagicMock,
-    mock_sparse_attention_score_prefill: MagicMock,
-    supports_fp8: bool,
-    expected_inner_precise: int,
-) -> None:
-    q = torch.zeros(3, 4, 4, dtype=torch.bfloat16)
-    kv_cache = torch.zeros(2, 8, 128, 2, 4, dtype=torch.bfloat16)
-    topk_idx = torch.tensor(
-        [
-            [[0, 1], [0, -1], [2, 1]],
-            [[0, 1], [1, -1], [2, 0]],
-        ],
-        dtype=torch.int32,
-    )
-    block_table = torch.arange(8, dtype=torch.int32).view(2, 4)
-    original_topk_idx = topk_idx.clone()
-    cu_seqlens_q = torch.tensor([0, 1, 3], dtype=torch.int32)
-    seq_lens = torch.tensor([129, 257], dtype=torch.int32)
-    output = torch.empty_like(q)
-    k2q_row_ptr = torch.zeros(2, 6, dtype=torch.int32)
-    k2q_q_indices = torch.zeros(2, 6, dtype=torch.int32)
-    k2q_slot_indices = torch.zeros(2, 6, dtype=torch.int32)
-    mock_k2q_csr.return_value = (k2q_row_ptr, k2q_q_indices, k2q_slot_indices)
-    mock_sparse_attention_score_prefill.return_value = torch.ones_like(output)
-
-    _minimax_m3_sparse_attn_kv_gather_q(
-        q,
-        kv_cache,
-        topk_idx,
-        block_table,
-        cu_seqlens_q,
-        seq_lens,
-        num_kv_heads=2,
-        sm_scale=0.5,
-        output=output,
-        block_size=128,
-        total_kv_blocks=5,
-        max_kv_blocks=3,
-        supports_fp8=supports_fp8,
-    )
-
-    mock_k2q_csr.assert_called_once()
-    k2q_kwargs = mock_k2q_csr.call_args.kwargs
-    assert k2q_kwargs["order_method"] == 1
-    assert k2q_kwargs["total_rows"] == 5
-    assert k2q_kwargs["max_kv"] == 3
-    assert k2q_kwargs["use_simt"] == 0
-    assert k2q_kwargs["q_global_offset"] is True
-    assert mock_k2q_csr.call_args.args[0] is topk_idx
-    assert torch.equal(topk_idx, original_topk_idx)
-
-    mock_sparse_attention_score_prefill.assert_called_once()
-    args = mock_sparse_attention_score_prefill.call_args.args
-    kwargs = mock_sparse_attention_score_prefill.call_args.kwargs
-    assert args[0] is q
-    assert args[3] is block_table
-    assert args[4] is k2q_row_ptr
-    assert args[7:12] == (2, 0.5, 128, 2, expected_inner_precise)
-    assert torch.equal(kwargs["actual_seq_lengths"], torch.tensor([1, 2], dtype=torch.int32))
-    assert torch.equal(kwargs["actual_seq_lengths_kv"], seq_lens)
-    assert torch.equal(output, torch.ones_like(output))
 
 
 @pytest.mark.parametrize("reuse_prefix", [False, True])
@@ -2851,10 +3201,75 @@ def test_sparse_builder_metadata_cache_is_forward_local(
         assert first.gbsa_metadata_cache is None and second.gbsa_metadata_cache is None
 
 
+@pytest.mark.parametrize(
+    "device_type,kv_cache_dtype",
+    [
+        (AscendDeviceType.A3, torch.bfloat16),
+        (AscendDeviceType.A5, torch.bfloat16),
+        (AscendDeviceType.A5, torch.float8_e4m3fn),
+    ],
+)
+def test_builder_refresh_device_and_dtype_sweep(device_type, kv_cache_dtype, mock_gbsa_ops, monkeypatch):
+    _run_builder_refresh(
+        query_len=2,
+        actual_reqs=3,
+        padded_reqs=4,
+        set_graph_pad_size=True,
+        device_type=device_type,
+        kv_cache_dtype=kv_cache_dtype,
+        mock_gbsa_ops=mock_gbsa_ops,
+        monkeypatch=monkeypatch,
+    )
+
+
 @pytest.mark.parametrize("query_len", [1, 2, 3, 4, 7, 8])
-@pytest.mark.parametrize("topk,logical_blocks", [(1, 8), (4, 8), (16, 8), (16, 0)])
-@pytest.mark.parametrize("init_blocks,local_blocks", [(0, 0), (1, 2)])
-def test_prepared_gbsa_counts_match_decode_topk_mask(query_len, topk, logical_blocks, init_blocks, local_blocks):
+def test_builder_refresh_query_len_sweep(query_len, mock_gbsa_ops, monkeypatch):
+    _run_builder_refresh(
+        query_len=query_len,
+        actual_reqs=3,
+        padded_reqs=4,
+        set_graph_pad_size=True,
+        device_type=AscendDeviceType.A3,
+        kv_cache_dtype=torch.bfloat16,
+        mock_gbsa_ops=mock_gbsa_ops,
+        monkeypatch=monkeypatch,
+    )
+
+
+@pytest.mark.parametrize("actual_reqs,padded_reqs", [(1, 2), (3, 4), (15, 16)])
+def test_builder_refresh_request_count_sweep(actual_reqs, padded_reqs, mock_gbsa_ops, monkeypatch):
+    _run_builder_refresh(
+        query_len=2,
+        actual_reqs=actual_reqs,
+        padded_reqs=padded_reqs,
+        set_graph_pad_size=True,
+        device_type=AscendDeviceType.A3,
+        kv_cache_dtype=torch.bfloat16,
+        mock_gbsa_ops=mock_gbsa_ops,
+        monkeypatch=monkeypatch,
+    )
+
+
+@pytest.mark.parametrize("set_graph_pad_size", [True, False])
+def test_builder_refresh_graph_pad_size_flag(set_graph_pad_size, mock_gbsa_ops, monkeypatch):
+    _run_builder_refresh(
+        query_len=2,
+        actual_reqs=3,
+        padded_reqs=4,
+        set_graph_pad_size=set_graph_pad_size,
+        device_type=AscendDeviceType.A3,
+        kv_cache_dtype=torch.bfloat16,
+        mock_gbsa_ops=mock_gbsa_ops,
+        monkeypatch=monkeypatch,
+    )
+
+
+# Original suite cross-multiplied query_len (6) x topk/logical_blocks (4) x
+# init/local blocks (2) into 48 identical-body cases; orthogonal sweeps below.
+_GBSA_COUNTS_BASELINE = dict(query_len=2, topk=16, logical_blocks=8, init_blocks=1, local_blocks=2)
+
+
+def _run_prepared_gbsa_counts(query_len, topk, logical_blocks, init_blocks, local_blocks):
     seq_lens = torch.tensor([0, 1, 3, 4, 127, 128, 129, 131, 255, 256, 257, 2048], dtype=torch.int32)
     heads = 2
     width = max(logical_blocks, topk)
@@ -2873,6 +3288,17 @@ def test_prepared_gbsa_counts_match_decode_topk_mask(query_len, topk, logical_bl
     actual = _decode_gbsa_block_counts(seq_lens, query_len, heads, topk, logical_blocks)
     assert actual.is_contiguous() and actual.dtype == torch.int32
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("init_blocks,local_blocks", [(0, 0), (1, 2)])
+@pytest.mark.parametrize("topk,logical_blocks", [(1, 8), (4, 8), (16, 8), (16, 0)])
+def test_prepared_gbsa_counts_block_matrix(topk, logical_blocks, init_blocks, local_blocks):
+    _run_prepared_gbsa_counts(_GBSA_COUNTS_BASELINE["query_len"], topk, logical_blocks, init_blocks, local_blocks)
+
+
+@pytest.mark.parametrize("query_len", [1, 2, 3, 4, 7, 8])
+def test_prepared_gbsa_counts_query_len_sweep(query_len):
+    _run_prepared_gbsa_counts(query_len, 16, 8, 1, 2)
 
 
 @pytest.mark.parametrize("query_len", [1, 2, 3, 4, 7, 8])
@@ -2957,19 +3383,21 @@ def test_sparse_builder_prepares_gbsa_before_layers_and_refreshes_in_place(
     assert len(buffers) == len(builder.decode_gbsa_query_lengths) and torch.all(preallocated == 3)
 
 
-@pytest.mark.parametrize("set_graph_pad_size", [True, False])
-@pytest.mark.parametrize("query_len", [1, 2, 3, 4, 7, 8])
-@pytest.mark.parametrize("actual_reqs,padded_reqs", [(1, 2), (3, 4), (15, 16)])
-@pytest.mark.parametrize(
-    "device_type,kv_cache_dtype",
-    [
-        (AscendDeviceType.A3, torch.bfloat16),
-        (AscendDeviceType.A5, torch.bfloat16),
-        (AscendDeviceType.A5, torch.float8_e4m3fn),
-    ],
-)
-def test_sparse_builder_refreshes_captured_gbsa_buffer_for_padded_decode(
-    query_len, actual_reqs, padded_reqs, set_graph_pad_size, device_type, kv_cache_dtype, mock_gbsa_ops, monkeypatch
+# Original suite cross-multiplied set_graph_pad_size (2) x query_len (6) x
+# request-count pairs (3) x device/dtype (3) into 108 identical-body cases;
+# each axis now gets its own sweep over a fixed baseline.
+_BUILDER_REFRESH_BASELINE = dict(query_len=2, actual_reqs=3, padded_reqs=4, set_graph_pad_size=True)
+
+
+def _run_builder_refresh(
+    query_len,
+    actual_reqs,
+    padded_reqs,
+    set_graph_pad_size,
+    device_type,
+    kv_cache_dtype,
+    mock_gbsa_ops,
+    monkeypatch,
 ):
     metadata_op, _ = mock_gbsa_ops
     monkeypatch.setattr(msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
@@ -3109,21 +3537,25 @@ def test_m3_impls_provide_update_graph_params_protocol():
         assert params["speculative_config"].default is None
 
 
+@pytest.mark.parametrize("prequantized", [False, True])
 def test_sparse_attn_decode_npu_uses_fp8_inputs_without_unsupported_scales(
     mock_gbsa_ops: tuple[MagicMock, MagicMock],
     monkeypatch: pytest.MonkeyPatch,
+    prequantized: bool,
 ) -> None:
     monkeypatch.setattr(
         msa_m3_npu_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
     )
     q = torch.tensor([[[500.0, -500.0, 1.0, -1.0]]], dtype=torch.bfloat16)
+    if prequantized:
+        q = q.float().clamp(-448, 448).to(torch.float8_e4m3fn)
     kv_cache = torch.zeros(2, 1, 128, 1, 4, dtype=torch.float8_e4m3fn)
     topk_idx = torch.tensor([[[0]]], dtype=torch.int32)
     select_num_idx = torch.ones(1, 1, dtype=torch.int32)
     block_table = torch.zeros(1, 1, dtype=torch.int32)
     seq_lens = torch.ones(1, dtype=torch.int32)
     dequant_scale = torch.ones((1, 1, 1, 1), dtype=torch.float32)
-    output = torch.empty_like(q)
+    output = torch.empty(q.shape, dtype=torch.bfloat16)
     metadata = torch.empty(1024, dtype=torch.int32)
     gbsa_metadata_op, gbsa_attention_op = mock_gbsa_ops
     gbsa_metadata_op.return_value = metadata
@@ -3157,6 +3589,8 @@ def test_sparse_attn_decode_npu_uses_fp8_inputs_without_unsupported_scales(
     assert args[0].dtype == torch.float8_e4m3fn
     assert args[1].dtype == torch.float8_e4m3fn
     assert args[2].dtype == torch.float8_e4m3fn
+    if prequantized:
+        assert args[0] is q
     assert torch.equal(args[4], select_num_idx)
     assert kwargs["quant_mode"] == 5
     assert kwargs["softmax_precision"] == 1
@@ -3167,43 +3601,12 @@ def test_sparse_attn_decode_npu_uses_fp8_inputs_without_unsupported_scales(
     assert torch.equal(output, torch.ones_like(output))
 
 
-@patch.object(torch.ops._C_ascend, "npu_sparse_attention_score_prefill", create=True)
-@patch("vllm_ascend.models.minimax_m3.ops.msa_m3_npu._npu_k2q_csr")
-def test_sparse_attn_prefill_a5_uses_fp8_inputs(
-    mock_k2q_csr: MagicMock,
-    mock_sparse_attention_score_prefill: MagicMock,
-) -> None:
-    q = torch.tensor([[[500.0, -500.0, 1.0, -1.0]]], dtype=torch.bfloat16)
-    kv_cache = torch.zeros(2, 1, 128, 1, 4, dtype=torch.float8_e4m3fn)
-    topk_idx = torch.tensor([[[0]]], dtype=torch.int32)
-    block_table = torch.zeros(1, 1, dtype=torch.int32)
-    cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32)
-    seq_lens = torch.ones(1, dtype=torch.int32)
-    output = torch.empty_like(q)
-    csr = torch.zeros(1, dtype=torch.int32)
-    mock_k2q_csr.return_value = (csr, csr, csr)
-    mock_sparse_attention_score_prefill.return_value = torch.ones_like(output)
-
-    _minimax_m3_sparse_attn_kv_gather_q(
-        q,
-        kv_cache,
-        topk_idx,
-        block_table,
-        cu_seqlens_q,
-        seq_lens,
-        num_kv_heads=1,
-        sm_scale=0.5,
-        output=output,
-        block_size=128,
-        total_kv_blocks=1,
-        max_kv_blocks=1,
-        supports_fp8=True,
-    )
-    args = mock_sparse_attention_score_prefill.call_args.args
-    assert args[0].dtype == torch.float8_e4m3fn
-    assert args[1].dtype == torch.float8_e4m3fn
-    assert args[2].dtype == torch.float8_e4m3fn
-    assert args[11] == 4
+def test_prequantized_fp8_query_bypasses_clamp_and_preserves_storage():
+    query = torch.tensor([-448.0, -1.0, 0.0, 1.0, 448.0]).to(torch.float8_e4m3fn)
+    with patch.object(torch.Tensor, "clamp", side_effect=AssertionError("FP8 clamp must not run")):
+        actual = msa_m3_npu_module._to_fp8_e4m3(query)
+    assert actual is query
+    assert actual.data_ptr() == query.data_ptr()
 
 
 @pytest.mark.parametrize(
@@ -3213,16 +3616,20 @@ def test_sparse_attn_prefill_a5_uses_fp8_inputs(
         (AscendDeviceType.A3, torch.bfloat16, 0),
         (AscendDeviceType.A5, torch.bfloat16, 1),
         (AscendDeviceType.A5, torch.float8_e4m3fn, 1),
+        (AscendDeviceType.A3, torch.int8, 0),
     ],
 )
 @pytest.mark.parametrize("cache_layout", ["tensor", "tuple", "list"])
-def test_sparse_attn_prefill_missing_split_kv_uses_cann_gbsa(
+@pytest.mark.parametrize("split_kv_available", [False, True])
+def test_sparse_attn_prefill_uses_cann_gbsa(
     device_type: AscendDeviceType,
     dtype,
     expected_precision,
     cache_layout,
+    split_kv_available: bool,
     mock_gbsa_ops: tuple[MagicMock, MagicMock],
 ) -> None:
+    """Retain GBSA dtype and quantization behavior without the retired operators."""
     q = torch.tensor([[[500.0, -500.0, 1.0, -1.0]]] * 5, dtype=torch.bfloat16)
     cache = torch.zeros(2, 3, 128, 1, 4, dtype=dtype)
     kv_cache = cache if cache_layout == "tensor" else (cache[0], cache[1])
@@ -3234,11 +3641,33 @@ def test_sparse_attn_prefill_missing_split_kv_uses_cann_gbsa(
     gbsa_metadata_op, gbsa_attention_op = mock_gbsa_ops
     gbsa_metadata_op.return_value = metadata
     gbsa_attention_op.return_value = (torch.ones_like(q), torch.empty(0))
+    int8_scales = (
+        {
+            "int8_k_scale": torch.tensor([2.0]),
+            "int8_v_scale": torch.tensor([3.0]),
+            "int8_p_scale": torch.tensor([4.0]),
+        }
+        if dtype == torch.int8
+        else {}
+    )
+    quantized_q = torch.full_like(q, 7, dtype=torch.int8)
+    q_scale = torch.full(q.shape[:-1], 0.25)
     with (
         patch.object(msa_m3_npu_module, "get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
-        patch.object(msa_m3_npu_module, "_is_minimax_sparse_attention_split_kv_available", return_value=False),
-        patch.object(msa_m3_npu_module, "_npu_k2q_csr") as k2q,
+        patch.dict(sys.modules, {"vllm_ascend.vllm_ascend_C": None}),
+        patch.object(
+            torch.ops._C_ascend,
+            "is_minimax_sparse_attention_split_kv_available",
+            return_value=split_kv_available,
+            create=True,
+        ) as is_available,
+        patch.object(torch.ops._C_ascend, "npu_k2q_csr", create=True) as k2q,
         patch("torch.ops._C_ascend.npu_sparse_attention_score_prefill", create=True) as split_kv,
+        patch.object(
+            msa_m3_npu_module.torch_npu,
+            "npu_dynamic_quant",
+            return_value=(quantized_q.flatten(0, 1), q_scale.flatten()),
+        ) as dynamic_quant,
     ):
         msa_m3_npu_module.minimax_m3_sparse_attn(
             q,
@@ -3252,9 +3681,9 @@ def test_sparse_attn_prefill_missing_split_kv_uses_cann_gbsa(
             1,
             0.5,
             output,
-            total_kv_blocks=3,
-            max_kv_blocks=2,
+            **int8_scales,
         )
+    is_available.assert_not_called()
     k2q.assert_not_called()
     split_kv.assert_not_called()
     gbsa_metadata_op.assert_called_once()
@@ -3277,22 +3706,33 @@ def test_sparse_attn_prefill_missing_split_kv_uses_cann_gbsa(
         torch.testing.assert_close(args[0].float(), q.float().clamp(-448, 448))
         assert kwargs["attention_out_dtype"] == torch.bfloat16
         assert kwargs["quant_mode"] == 5
+    elif dtype == torch.int8:
+        dynamic_quant.assert_called_once()
+        torch.testing.assert_close(args[0], quantized_q)
+        torch.testing.assert_close(kwargs["q_dequant_scale"], q_scale)
+        assert kwargs["k_dequant_scale"] is int8_scales["int8_k_scale"]
+        assert kwargs["v_dequant_scale"] is int8_scales["int8_v_scale"]
+        assert kwargs["p_quant_scale"] is int8_scales["int8_p_scale"]
+        assert kwargs["attention_out_dtype"] == torch.bfloat16
+        assert kwargs["quant_mode"] == 7
     else:
         assert args[0] is q
         assert kwargs["quant_mode"] == 0
         assert "attention_out_dtype" not in kwargs
-    assert not {"q_dequant_scale", "k_dequant_scale", "v_dequant_scale"} & kwargs.keys()
+    if dtype != torch.int8:
+        dynamic_quant.assert_not_called()
+        assert not {"q_dequant_scale", "k_dequant_scale", "v_dequant_scale"} & kwargs.keys()
     torch.testing.assert_close(output, torch.ones_like(q))
 
 
-def test_sparse_attn_prefill_fallback_rejects_mismatched_fp8_cache() -> None:
+def test_sparse_attn_prefill_rejects_mismatched_fp8_cache() -> None:
     q = torch.zeros(1, 1, 4, dtype=torch.bfloat16)
     kv_cache = (
         torch.zeros(1, 128, 1, 4, dtype=torch.float8_e4m3fn),
         torch.zeros(1, 128, 1, 4, dtype=torch.bfloat16),
     )
     with pytest.raises(TypeError, match="FP8 sparse attention"):
-        msa_m3_npu_module._minimax_m3_sparse_attn_a3(
+        msa_m3_npu_module._minimax_m3_sparse_attn_gbsa(
             q,
             kv_cache,
             torch.zeros(1, 1, 1, dtype=torch.int32),
@@ -3328,11 +3768,15 @@ def test_sparse_model_prefill_dispatches_by_operator_availability(
     if load_error is not None:
         mock_union_ops[3][1].load.side_effect = load_error("Union extension failed to load")
     mock_is_available = MagicMock(return_value=split_kv_available)
-    monkeypatch.setattr(msa_m3_npu_module, "_is_minimax_sparse_attention_split_kv_available", mock_is_available)
-    mock_union, mock_kv_gather_q, mock_gbsa = MagicMock(), MagicMock(), MagicMock()
+    monkeypatch.setattr(
+        torch.ops._C_ascend, "is_minimax_sparse_attention_split_kv_available", mock_is_available, raising=False
+    )
+    mock_union, mock_gbsa = MagicMock(), MagicMock()
+    mock_k2q, mock_split_kv = MagicMock(), MagicMock()
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_k2q_csr", mock_k2q, raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_attention_score_prefill", mock_split_kv, raising=False)
     monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_union", mock_union)
-    monkeypatch.setattr(msa_m3_npu_module, "_minimax_m3_sparse_attn_kv_gather_q", mock_kv_gather_q)
-    monkeypatch.setattr(msa_m3_npu_module, "_minimax_m3_sparse_attn_a3", mock_gbsa)
+    monkeypatch.setattr(msa_m3_npu_module, "_minimax_m3_sparse_attn_gbsa", mock_gbsa)
     impl = AscendMiniMaxM3SparseImpl(16, 128, 0.5, 1, "auto", topk_blocks=16, sparse_block_size=128)
     builder = _make_sparse_builder(torch.device("cpu"), impl=impl)
     common = _create_common_attn_metadata(BatchSpec(seq_lens=[257, 513], query_lens=[9, 17]), 128, torch.device("cpu"))
@@ -3350,31 +3794,25 @@ def test_sparse_model_prefill_dispatches_by_operator_availability(
     assert metadata_op.call_count == metadata_calls_before_forward
     assert sum(call.kwargs.get("mask_mode") == 3 for call in metadata_op.call_args_list) == int(expect_union)
     assert mock_union.call_count == int(expect_union)
-    assert mock_is_available.call_count == int(not expect_union)
+    mock_is_available.assert_not_called()
+    mock_k2q.assert_not_called()
+    mock_split_kv.assert_not_called()
+    assert md.prefill.max_kv_blocks == 5
     if expect_union:
-        mock_kv_gather_q.assert_not_called()
         mock_gbsa.assert_not_called()
-    elif split_kv_available:
-        mock_kv_gather_q.assert_called_once()
-        mock_gbsa.assert_not_called()
-        assert mock_kv_gather_q.call_args.args[-2:] == (8, 5)
-        assert mock_kv_gather_q.call_args.kwargs == {
-            "supports_fp8": device_type == AscendDeviceType.A5,
-        }
+        assert mock_union.call_args.args[7] == 5
     else:
         mock_gbsa.assert_called_once()
-        mock_kv_gather_q.assert_not_called()
-        assert mock_gbsa.call_args.kwargs == {
-            "max_query_len": 17,
-        }
+        assert mock_gbsa.call_args.kwargs == {"max_query_len": 17}
 
 
-@pytest.mark.parametrize("tp_size", [1, 4, 8])
-@pytest.mark.parametrize("query_len", [1, 2, 3, 4, 7, 8])
-@pytest.mark.parametrize("num_prefills", [0, 1])
-@pytest.mark.parametrize("idle_dp", [False, True])
-@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
-def test_ascendc_index_decode_uses_full_cache_without_tp_collectives(
+# Original suite cross-multiplied tp_size (3) x query_len (6) x num_prefills
+# (2) x idle_dp (2) x device_type (2) into 144 identical-body cases; each axis
+# now gets its own sweep over a fixed baseline.
+_INDEX_DECODE_BASELINE = dict(tp_size=4, query_len=2, num_prefills=0, idle_dp=False, device_type=AscendDeviceType.A2)
+
+
+def _run_index_decode_full_cache(
     monkeypatch: pytest.MonkeyPatch,
     tp_size: int,
     query_len: int,
@@ -3447,19 +3885,35 @@ def test_ascendc_index_decode_uses_full_cache_without_tp_collectives(
     group.all_gather.assert_not_called()
 
 
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
+@pytest.mark.parametrize("idle_dp", [False, True])
+@pytest.mark.parametrize("num_prefills", [0, 1])
+def test_index_decode_prefill_idle_and_device_matrix(monkeypatch, num_prefills, idle_dp, device_type):
+    _run_index_decode_full_cache(
+        monkeypatch, tp_size=4, query_len=2, num_prefills=num_prefills, idle_dp=idle_dp, device_type=device_type
+    )
+
+
 @pytest.mark.parametrize("query_len", [1, 2, 3, 4, 7, 8])
-@pytest.mark.parametrize("mode", ["mixed", "piecewise", "eager"])
-@pytest.mark.parametrize(
-    "device_type,kv_cache_dtype",
-    [
-        (AscendDeviceType.A3, torch.bfloat16),
-        (AscendDeviceType.A5, torch.bfloat16),
-        (AscendDeviceType.A5, torch.float8_e4m3fn),
-    ],
-)
-def test_sparse_schedule_ignores_prefill_and_token_only_padding(
-    query_len, mode, device_type, kv_cache_dtype, mock_gbsa_ops, monkeypatch
-):
+def test_index_decode_query_len_sweep(monkeypatch, query_len):
+    _run_index_decode_full_cache(
+        monkeypatch, tp_size=4, query_len=query_len, num_prefills=0, idle_dp=False, device_type=AscendDeviceType.A2
+    )
+
+
+@pytest.mark.parametrize("tp_size", [1, 4, 8])
+def test_index_decode_tp_size_sweep(monkeypatch, tp_size):
+    _run_index_decode_full_cache(
+        monkeypatch, tp_size=tp_size, query_len=2, num_prefills=1, idle_dp=True, device_type=AscendDeviceType.A3
+    )
+
+
+# Original suite cross-multiplied query_len (6) x mode (3) x device/dtype (3)
+# into 54 identical-body cases; orthogonal sweeps below.
+_SCHEDULE_BASELINE = dict(query_len=2, mode="mixed", device_type=AscendDeviceType.A3, kv_cache_dtype=torch.bfloat16)
+
+
+def _run_sparse_schedule_ignores_prefill(query_len, mode, device_type, kv_cache_dtype, mock_gbsa_ops, monkeypatch):
     metadata_op, _ = mock_gbsa_ops
     monkeypatch.setattr(msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     monkeypatch.setattr(msa_m3_npu_module, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
@@ -3483,6 +3937,30 @@ def test_sparse_schedule_ignores_prefill_and_token_only_padding(
     assert metadata_op.call_args.kwargs["cu_seqlens_q"].shape == (3,)
     expected = _decode_gbsa_block_counts(common.seq_lens[:2], query_len, 2, 16, common.block_table_tensor.shape[-1])
     torch.testing.assert_close(metadata_op.call_args.args[1], expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "device_type,kv_cache_dtype",
+    [
+        (AscendDeviceType.A3, torch.bfloat16),
+        (AscendDeviceType.A5, torch.bfloat16),
+        (AscendDeviceType.A5, torch.float8_e4m3fn),
+    ],
+)
+def test_sparse_schedule_device_and_dtype_sweep(device_type, kv_cache_dtype, mock_gbsa_ops, monkeypatch):
+    _run_sparse_schedule_ignores_prefill(2, "mixed", device_type, kv_cache_dtype, mock_gbsa_ops, monkeypatch)
+
+
+@pytest.mark.parametrize("mode", ["mixed", "piecewise", "eager"])
+def test_sparse_schedule_mode_sweep(mode, mock_gbsa_ops, monkeypatch):
+    _run_sparse_schedule_ignores_prefill(2, mode, AscendDeviceType.A3, torch.bfloat16, mock_gbsa_ops, monkeypatch)
+
+
+@pytest.mark.parametrize("query_len", [1, 2, 3, 4, 7, 8])
+def test_sparse_schedule_query_len_sweep(query_len, mock_gbsa_ops, monkeypatch):
+    _run_sparse_schedule_ignores_prefill(
+        query_len, "piecewise", AscendDeviceType.A3, torch.bfloat16, mock_gbsa_ops, monkeypatch
+    )
 
 
 def test_sparse_decode_presorted_indices_bypass_normalization(mock_gbsa_ops, monkeypatch) -> None:

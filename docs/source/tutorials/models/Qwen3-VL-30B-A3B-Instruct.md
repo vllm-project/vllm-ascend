@@ -33,6 +33,8 @@ It is recommended to download the model weight to a shared directory across mult
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image based on your machine type and start the Docker image on your node, refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image).
 
 === "950DT Products"
@@ -202,7 +204,7 @@ Single-node deployment runs both Prefill and Decode on the same node. The follow
     # Reduce memory fragmentation and avoid out-of-memory errors.
 
     # Ensure the model path matches the directory recorded during download
-    vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct --additional-config '{"enable_fused_mc2":1}' \
+    vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
       --host 0.0.0.0 \
       --port 8000 \
       --served-model-name qwen3-vl-30b \
@@ -230,7 +232,7 @@ Key Parameter Descriptions:
 
 - `--tensor-parallel-size 2` maps the model to two NPUs. Increase TP only after validating memory, communication, and throughput on your hardware.
 - `--enable-expert-parallel` enables expert parallelism for MoE layers. Do not mix MoE tensor parallelism and expert parallelism in the same MoE layer.
-- `--max-model-len` is the maximum input plus output length for a single request. By default, the model can support long context, but `128000` is a practical validation value for many image/video workloads.
+- `--max-model-len` is the maximum input plus output length for a single request. The deployment examples set it to `32768`; `128000` is a practical validation value for long-context image/video workloads and can be used after confirming KV cache capacity.
 - `--max-num-seqs` is the maximum number of active requests scheduled by each DP group. Video requests consume more memory, so the video example uses a smaller value.
 - `--max-num-batched-tokens` is the maximum number of tokens processed in one scheduler step. A larger value can improve prefill efficiency but consumes more activation memory.
 - `--gpu-memory-utilization` controls how much HBM vLLM can use to calculate KV cache capacity. Increase it only after confirming the service is stable.
@@ -322,7 +324,7 @@ vllm bench serve \
   --model Qwen/Qwen3-VL-30B-A3B-Instruct \
   --served-model-name qwen3-vl-30b \
   --dataset-name random \
-  --random-input 200 \
+  --random-input-len 200 \
   --num-prompts 200 \
   --request-rate 1 \
   --save-result \
@@ -388,7 +390,7 @@ Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_mat
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section only covers model-specific issues for Qwen3-VL-30B-A3B-Instruct.
+For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3-VL-30B-A3B-Instruct and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
 
 ### Q1: Why does the service report OOM during startup?
 
@@ -429,3 +431,7 @@ For common environment, installation, and general parameter issues, refer to [Pu
 **Cause:** Qwen3-VL multimodal tasks rely on the model chat template to insert image placeholder tokens before multimodal processing.
 
 **Solution:** Enable chat template application in the evaluation configuration. For lm_eval-based multimodal tasks, set `apply_chat_template` to true.
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

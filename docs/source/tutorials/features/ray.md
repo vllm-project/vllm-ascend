@@ -2,11 +2,11 @@
 
 Multi-node inference is suitable for scenarios where the model cannot be deployed on a single machine. In such cases, the model can be distributed using tensor parallelism or pipeline parallelism. The specific parallelism strategies will be covered in the following sections. To successfully deploy multi-node inference, the following three steps need to be completed:
 
-* **Verify Multi-Node Communication Environment**
+* **Verify Multi-node Communication Environment**
 * **Set Up and Start the Ray Cluster**
 * **Start the Online Inference Service on Multi-node scenario**
 
-## Verify Multi-Node Communication Environment
+## Verify Multi-node Communication Environment
 
 ### Physical Layer Requirements
 
@@ -59,7 +59,7 @@ Below is the example container setup command, which should be executed on **all 
 
 ```bash
 # Update the vllm-ascend image
-export IMAGE=quay.nju.edu.cn/ascend/vllm-ascend:{{ vllm_ascend_version }}
+export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
 export NAME=vllm-ascend
 
 # Run the container using the defined variables
@@ -179,7 +179,7 @@ curl http://localhost:8000/v1/completions \
     -d '{
         "model": "qwen",
         "prompt": "tell me how to sleep well",
-        "max_completion_tokens": 100,
+        "max_tokens": 100,
         "temperature": 0
     }'
 ```

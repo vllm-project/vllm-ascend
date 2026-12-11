@@ -17,6 +17,7 @@ from vllm_ascend.attention.indexer_kpool import (
     AscendIndexerKPoolRowShard,
     _ensure_row_shard_exchange_workspace,
     _exchange_row_shard_topk,
+    _row_shard_exchange_chunk_rows,
     _row_shard_exchange_reservation_supported,
     balanced_indexer_row_shard,
 )
@@ -181,6 +182,51 @@ def test_row_shard_rebases_a_request_cut_midway():
     assert torch.equal(tail.pool_tail, torch.tensor([total_len % POOL_SIZE], dtype=torch.int64))
 
 
+def test_row_shard_uploads_npu_metadata_in_one_non_blocking_copy():
+    common = _common_metadata([5000, 1, 6000, 13000], [5000, 4097, 41000, 13002])
+    builder = _builder()
+    fake_npu = SimpleNamespace(type="npu")
+    transfers: list[tuple[str, object]] = []
+    real_to = torch.Tensor.to
+
+    class NpuBlockTable:
+        device = fake_npu
+
+        def __init__(self, tensor):
+            self.tensor = tensor
+
+        def __getitem__(self, index):
+            return NpuBlockTable(self.tensor[index])
+
+        def index_select(self, dim, indices):
+            return self.tensor.index_select(dim, indices)
+
+    def pin_metadata(tensor):
+        transfers.append(("pin", tuple(tensor.shape)))
+        return tensor
+
+    def transfer_metadata(tensor, *args, **kwargs):
+        if args and args[0] is fake_npu:
+            transfers.append(("upload", kwargs))
+            return tensor.clone()
+        return real_to(tensor, *args, **kwargs)
+
+    with patch(f"{MODULE}.get_tensor_model_parallel_rank", return_value=1):
+        expected = builder._build_indexer_row_shard(common, graph_capture=False)
+        builder.device = fake_npu
+        common.block_table_tensor = NpuBlockTable(common.block_table_tensor)
+        with (
+            patch.object(torch.Tensor, "pin_memory", pin_metadata),
+            patch.object(torch.Tensor, "to", transfer_metadata),
+        ):
+            actual = builder._build_indexer_row_shard(common, graph_capture=False)
+
+    assert expected is not None and actual is not None
+    assert transfers == [("pin", (4, expected.cum_query_lens.numel())), ("upload", {"non_blocking": True})]
+    for field in ("cum_query_lens", "seq_lens", "pool_tail", "block_table"):
+        torch.testing.assert_close(getattr(actual, field), getattr(expected, field))
+
+
 def test_exchange_pads_slices_and_restores_global_row_order():
     """The padded all-gather reassembles per-rank slices in place; trailing
     padding rows of the output buffer are never touched."""
@@ -274,11 +320,12 @@ def test_exchange_allocates_and_shares_workspace_across_layers():
             _exchange_row_shard_topk(buffer, shard, width)
             assert torch.equal(buffer[:total], expected)
 
-    # The workspace was allocated once from the first exchange, with the
-    # buffer's row capacity and one gather slot per rank.
+    # The workspace was allocated once from the first exchange, sized to
+    # ceil(capacity / world_size) per rank so gather_out stays O(capacity).
+    expected_chunk_rows = _row_shard_exchange_chunk_rows(capacity, len(sizes))
     scratch, gather = _ROW_SHARD_EXCHANGE_WORKSPACE[torch.empty(0).device]
-    assert scratch.shape == (capacity, width)
-    assert gather.shape == (len(sizes) * capacity, width)
+    assert scratch.shape == (expected_chunk_rows, width)
+    assert gather.shape == (len(sizes) * expected_chunk_rows, width)
     # Every layer's exchange staged and gathered through the same tensors.
     assert seen_ptrs and all(local == scratch.data_ptr() and out == gather.data_ptr() for local, out in seen_ptrs)
     # A later layer (or the draft model) fetching the workspace gets the
@@ -354,3 +401,202 @@ def test_build_indexer_row_shard_declines_below_floor():
     untouched."""
     short = _common_metadata([16], [16])
     assert _builder()._build_indexer_row_shard(short, graph_capture=False) is None
+
+
+def test_topk_buffer_padding_survives_exchange_and_mtp_compact():
+    """Aligned Sparse-MLA padding columns stay -1 across TP exchange and MTP
+    compact_topk_indices reuse (the skip_topk path that previously fed dirty
+    padding into QSFA).
+
+    Mirrors production: logical width = topk + kpool - 1, buffer width rounded
+    up to BLOCK_N=128; the exchange only touches the logical columns.
+    """
+    from vllm_ascend.models.glm5next.mtp import Glm5NextMultiTokenPredictor
+
+    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
+    sizes = (5, 2, 4)
+    total = sum(sizes)
+    # Logical top-k width < 128-aligned buffer (e.g. 2051 vs 2176 in GLM-5.3).
+    logical_width = 11
+    sparse_topk_block_n = 128
+    aligned_width = ((logical_width + sparse_topk_block_n - 1) // sparse_topk_block_n) * sparse_topk_block_n
+    assert aligned_width > logical_width
+    capacity = total + 3
+    max_rows = max(sizes)
+    # Mutable holder so the gather stub always sees the active batch rows.
+    logical_rows: list[torch.Tensor] = []
+
+    def fake_all_gather_into_tensor(out, local, group=None):
+        expected = logical_rows[0]
+        for rank, size in enumerate(sizes):
+            start = sum(sizes[:rank])
+            out[rank * max_rows : rank * max_rows + size] = expected[start : start + size]
+
+    def _run_producer_exchange(buffer: torch.Tensor, expected_logical: torch.Tensor) -> None:
+        logical_rows.clear()
+        logical_rows.append(expected_logical)
+        with (
+            patch(f"{MODULE}.get_tp_group") as group,
+            patch("torch.distributed.all_gather_into_tensor", fake_all_gather_into_tensor),
+        ):
+            group.return_value.device_group = object()
+            group.return_value.world_size = len(sizes)
+            for rank, shard in enumerate(_make_shards(sizes)):
+                start = sum(sizes[:rank])
+                # Producer only fills the logical columns of its local slice.
+                buffer[start : start + sizes[rank], :logical_width] = expected_logical[start : start + sizes[rank]]
+                _exchange_row_shard_topk(buffer, shard, logical_width)
+
+    def _compact(buffer: torch.Tensor, slot_ids: torch.Tensor) -> None:
+        # Call the real MTP gather: entire rows (including padding) move.
+        predictor = Glm5NextMultiTokenPredictor.__new__(Glm5NextMultiTokenPredictor)
+        predictor._mtp_mla_attns = [SimpleNamespace(topk_indices_buffer=buffer)]
+        predictor.compact_topk_indices(slot_ids)
+
+    # Batch 1: construct with -1 padding (the production fix), exchange, compact.
+    buffer = torch.full((capacity, aligned_width), -1, dtype=torch.int32)
+    expected = torch.arange(total * logical_width, dtype=torch.int32).reshape(total, logical_width)
+    _run_producer_exchange(buffer, expected)
+    assert torch.equal(buffer[:total, :logical_width], expected)
+    assert torch.all(buffer[:, logical_width:] == -1)
+
+    # Reordered slots mimic MTP selecting a subset of prior token rows.
+    slot_ids = torch.tensor([8, 1, 5, 0], dtype=torch.int64)
+    _compact(buffer, slot_ids)
+    assert torch.equal(buffer[: slot_ids.numel(), :logical_width], expected[slot_ids])
+    assert torch.all(buffer[:, logical_width:] == -1), "compact must not invent padding values"
+
+    # Batch 2 on the same buffer: proves preservation under reuse, not only
+    # constructor initialization (skip_topk keeps the buffer across steps).
+    expected2 = (torch.arange(total * logical_width, dtype=torch.int32) + 1000).reshape(total, logical_width)
+    # Leave prior compact front rows dirty in the logical columns; the next
+    # producer rewrite + exchange must restore global order and keep padding.
+    _run_producer_exchange(buffer, expected2)
+    assert torch.equal(buffer[:total, :logical_width], expected2)
+    assert torch.all(buffer[:, logical_width:] == -1)
+
+    slot_ids2 = torch.tensor([3, 10, 2], dtype=torch.int64)
+    _compact(buffer, slot_ids2)
+    assert torch.equal(buffer[: slot_ids2.numel(), :logical_width], expected2[slot_ids2])
+    assert torch.all(buffer[:, logical_width:] == -1), "padding must survive a second compact reuse"
+
+
+def test_row_shard_exchange_chunk_rows_scales_workspace_as_o_n():
+    """Chunk sizing keeps total workspace at (1 + 1/tp) * capacity (a 1/tp
+    factor vs the old (1 + tp) * capacity reservation), with no fixed byte cap."""
+    assert _row_shard_exchange_chunk_rows(8192, 8) == 1024
+    assert _row_shard_exchange_chunk_rows(16384, 8) == 2048
+    assert _row_shard_exchange_chunk_rows(32768, 8) == 4096
+    assert _row_shard_exchange_chunk_rows(65536, 8) == 8192
+    # Non-divisible capacities round up so balanced splits still fit 1 chunk.
+    assert _row_shard_exchange_chunk_rows(8193, 8) == 1025
+    assert _row_shard_exchange_chunk_rows(100, 4) == 25
+    assert _row_shard_exchange_chunk_rows(100, 2) == 50
+    assert _row_shard_exchange_chunk_rows(100, 1) == 100
+    # Verify exact -87.5% (1/8) workspace reduction at GLM-5.3-Flash TP8 / 8192.
+    width, elem = 2051, 4
+    chunk_rows = _row_shard_exchange_chunk_rows(8192, 8)
+    new_bytes = (chunk_rows + 8 * chunk_rows) * width * elem
+    old_bytes = (8192 + 8 * 8192) * width * elem
+    assert new_bytes * 8 == old_bytes
+
+
+def test_exchange_chunks_skewed_shards_in_place_without_aliasing():
+    """Skewed splits exceeding chunk_rows exchange in multiple bounded chunks,
+    preserve total gathered rows (sum(chunk_lens) == max(sizes)), never
+    overwrite unread local rows or tail sentinels, and keep workspace O(N)."""
+    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
+    sizes = (11, 1, 1, 1)
+    total = sum(sizes)
+    capacity = 16  # chunk_rows = ceil(16 / 4) = 4 -> 3 chunks: [4, 4, 3]
+    width = 6
+    expected = torch.arange(total * width, dtype=torch.int32).reshape(total, width)
+    chunk_lens_per_rank: list[list[int]] = []
+
+    with patch(f"{MODULE}.get_tp_group") as group:
+        group.return_value.device_group = object()
+        group.return_value.world_size = len(sizes)
+
+        for rank, shard in enumerate(_make_shards(sizes)):
+            seen_chunks: list[int] = []
+            row_cursor = 0
+
+            def fake_all_gather(out, local, group=None, _seen=seen_chunks, _rank=rank):
+                nonlocal row_cursor
+                chunk_len = local.shape[0]
+                _seen.append(chunk_len)
+                assert out.shape == (len(sizes) * chunk_len, width)
+                # Confirm the staged local chunk was not corrupted by earlier chunks.
+                my_start = sum(sizes[:_rank])
+                my_valid = max(0, min(sizes[_rank] - row_cursor, chunk_len))
+                if my_valid:
+                    assert torch.equal(
+                        local[:my_valid],
+                        expected[my_start + row_cursor : my_start + row_cursor + my_valid],
+                    )
+                if my_valid < chunk_len:
+                    assert torch.all(local[my_valid:] == -1)
+                out.fill_(-1)
+                for r, sz in enumerate(sizes):
+                    r_start = sum(sizes[:r])
+                    valid = max(0, min(sz - row_cursor, chunk_len))
+                    if valid:
+                        out[r * chunk_len : r * chunk_len + valid] = expected[
+                            r_start + row_cursor : r_start + row_cursor + valid
+                        ]
+                row_cursor += chunk_len
+
+            buffer = torch.full((capacity, width), -7, dtype=torch.int32)
+            start = sum(sizes[:rank])
+            buffer[start : start + sizes[rank]] = expected[start : start + sizes[rank]]
+            with patch("torch.distributed.all_gather_into_tensor", fake_all_gather):
+                _exchange_row_shard_topk(buffer, shard, width)
+            assert torch.equal(buffer[:total], expected)
+            assert torch.all(buffer[total:] == -7)
+            chunk_lens_per_rank.append(seen_chunks)
+
+    assert all(chunks == [4, 4, 3] for chunks in chunk_lens_per_rank)
+    scratch, gather = _ROW_SHARD_EXCHANGE_WORKSPACE[torch.empty(0).device]
+    assert scratch.shape == (4, width)
+    assert gather.shape == (16, width)
+    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
+
+
+def test_exchange_handles_zero_sized_shard_without_skipping_peer():
+    """A zero-row rank shares offset 0 with the next non-empty rank; self-copy
+    skipping must not drop that peer's rows."""
+    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
+    sizes = (0, 6, 2)
+    total = sum(sizes)
+    capacity = 9  # chunk_rows = ceil(9 / 3) = 3 -> 2 chunks: [3, 3]
+    width = 4
+    expected = torch.arange(total * width, dtype=torch.int32).reshape(total, width)
+
+    with patch(f"{MODULE}.get_tp_group") as group:
+        group.return_value.device_group = object()
+        group.return_value.world_size = len(sizes)
+
+        for rank, shard in enumerate(_make_shards(sizes)):
+            row_cursor = 0
+
+            def fake_all_gather(out, local, group=None):
+                nonlocal row_cursor
+                chunk_len = local.shape[0]
+                out.fill_(-1)
+                for r, sz in enumerate(sizes):
+                    r_start = sum(sizes[:r])
+                    valid = max(0, min(sz - row_cursor, chunk_len))
+                    if valid:
+                        out[r * chunk_len : r * chunk_len + valid] = expected[
+                            r_start + row_cursor : r_start + row_cursor + valid
+                        ]
+                row_cursor += chunk_len
+
+            buffer = torch.full((capacity, width), -7, dtype=torch.int32)
+            start = sum(sizes[:rank])
+            buffer[start : start + sizes[rank]] = expected[start : start + sizes[rank]]
+            with patch("torch.distributed.all_gather_into_tensor", fake_all_gather):
+                _exchange_row_shard_topk(buffer, shard, width)
+            assert torch.equal(buffer[:total], expected)
+            assert torch.all(buffer[total:] == -7)
+    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
