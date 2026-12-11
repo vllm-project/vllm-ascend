@@ -14,6 +14,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
 
 from vllm.config import VllmConfig
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
     unify_hybrid_kv_cache_specs,
@@ -114,6 +115,11 @@ if not vllm_version_is("0.34.0"):
         resident_context: bool = field(default=False, compare=False)
 
 
+def _uses_v41_flashmla_planner(vllm_config: VllmConfig) -> bool:
+    attention = getattr(vllm_config, "attention_config", None)
+    return getattr(attention, "backend", None) is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+
+
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -130,13 +136,16 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         mixed-page-size shared slots, then the Kimi-K3 DSpark mixed grouping,
         then vLLM's generic grouping.
         """
-        if vllm_version_is("0.34.0"):
+        if _uses_v41_flashmla_planner(vllm_config):
+            groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+        elif vllm_version_is("0.34.0"):
             groups = self._get_release_groups(vllm_config, kv_cache_spec)
         else:
             groups = self._get_native_groups(vllm_config, kv_cache_spec)
-            speculative = getattr(vllm_config, "speculative_config", None)
-            if speculative is not None and speculative.method == "dspark":
-                groups = _annotate_dspark_groups(groups, kv_cache_spec)
+
+        speculative = getattr(vllm_config, "speculative_config", None)
+        if speculative is not None and speculative.method == "dspark" and not vllm_version_is("0.34.0"):
+            groups = _annotate_dspark_groups(groups, kv_cache_spec)
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
@@ -234,6 +243,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
         with host_pool_plan:
+            if _uses_v41_flashmla_planner(vllm_config):
+                config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+                return _attach_transfer_and_speculation_metadata(vllm_config, config)
             if vllm_version_is("0.34.0"):
                 if self._get_native_pool_bytes_per_block(vllm_config, kv_cache_groups) is None:
                     return _attach_transfer_and_speculation_metadata(
@@ -302,6 +314,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups,
     ) -> int | None:
         """Return the pool cost used to build the native descriptors."""
+        if _uses_v41_flashmla_planner(vllm_config):
+            return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
         native_groups = kv_cache_groups
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
