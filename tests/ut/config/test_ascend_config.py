@@ -2782,6 +2782,18 @@ class TestKVPPConfig(TestBase):
 
 
 class TestEngramSharedMemoryDefaults(TestBase):
+    def test_hy4_private_cpu_tables_are_not_implicitly_shared(self):
+        from vllm.config import EngramConfig
+
+        for architecture in ("HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"):
+            with self.subTest(architecture=architecture):
+                config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+                config.model_config.architecture = architecture
+                config.parallel_config.data_parallel_size = 4
+                config.engram_config = EngramConfig(cpu_offload=True, dp_shared_memory=False)
+                AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig()).derive_and_validate(config)
+                self.assertFalse(config.engram_config.dp_shared_memory)
+
     def test_deepseek_cpu_tables_require_sharing_with_dp_or_pcp(self):
         from vllm.config import EngramConfig
 

@@ -33,6 +33,9 @@ from vllm_ascend.ops.hy_v4_flash import gather_cache, sparse_mla
 class FlashMetadataBuilder(AttentionMetadataBuilder[CommonAttentionMetadata]):
     _cudagraph_support = AttentionCGSupport.NEVER
 
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         return common_attn_metadata
 
@@ -186,7 +189,8 @@ class AscendHYV4FlashAttention(nn.Module):
         q = self.q_b_proj(q_c)[0].view(-1, self.heads, self.nope_dim + self.rope_dim)
         latent, pe = kv.split((self.latent_dim, self.rope_dim), -1)
         latent = self.kv_a_layernorm(latent)
-        q_pe, k_pe = self.rotary_emb(positions, q[..., self.nope_dim :], pe[:, None])
+        q_pe, k_pe = self.rotary_emb(positions, q[..., self.nope_dim :].flatten(1), pe)
+        q_pe = q_pe.view(q.shape[0], self.heads, self.rope_dim)
         key = (
             torch.zeros_like(latent[:, :128])
             if self.indexer is None

@@ -115,6 +115,24 @@ def test_engram_patch_retains_layer_check(engram_config):
         engram_config.engram_config.verify_model_config(engram_config.model_config)
 
 
+@pytest.mark.parametrize("architecture", ["HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"])
+@pytest.mark.parametrize("shared", [False, True])
+def test_hy4_engram_resolution_preserves_requested_storage(engram_config, architecture, shared):
+    from vllm.config import EngramConfig, VllmConfig
+
+    from vllm_ascend.platform import _validate_engram_config
+
+    config = engram_config
+    config.model_config.architecture = architecture
+    config.engram_config = EngramConfig(cpu_offload=True, dp_shared_memory=shared)
+    VllmConfig._resolve_and_verify_engram_config(config)
+    _validate_engram_config(config)
+    assert config.engram_config.dp_shared_memory is shared
+    config.model_config.hf_text_config.engram_layer_ids = []
+    with pytest.raises(ValueError, match="non-empty n-gram"):
+        config.engram_config.verify_model_config(config.model_config)
+
+
 def test_cross_node_hbm_engram_config(engram_config, monkeypatch):
     from vllm.config import EngramConfig, VllmConfig
 

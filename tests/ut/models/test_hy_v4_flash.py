@@ -20,7 +20,7 @@ from vllm.model_executor.models.extract_hidden_states import basic_cache
 from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashForCausalLM
 
 from vllm_ascend.models.hy_v4_flash import attention
-from vllm_ascend.models.hy_v4_flash.engram import FlashNgramHashState
+from vllm_ascend.models.hy_v4_flash.engram import FlashNgramHashState, hash_ngrams
 from vllm_ascend.models.hy_v4_flash.model import (
     AscendHYV4FlashForCausalLM,
     AscendHYV4FlashVLForConditionalGeneration,
@@ -28,9 +28,23 @@ from vllm_ascend.models.hy_v4_flash.model import (
     validate_runtime,
 )
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp
-from vllm_ascend.ops.hy_v4_flash import gated_engram_update, gather_cache, hash_ngrams, lookup_norm, sparse_mla
+from vllm_ascend.ops.hy_v4_flash import gather_cache, sparse_mla
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.registry import get_scheme_class
+
+
+def _hash_request(ids, history, state):
+    return hash_ngrams(
+        ids,
+        history,
+        state.token_map,
+        state.multipliers,
+        state.primes,
+        state.offsets,
+        state.pad_id,
+        state.layout.pad_token_id,
+        state.visual_token_ids,
+    )
 
 
 class _TupleLinear(nn.Linear):
@@ -45,6 +59,11 @@ class TestHYV4Flash(unittest.TestCase):
             mocked = patch(f"{target}.get_ascend_config", return_value=self.ascend)
             mocked.start()
             self.addCleanup(mocked.stop)
+
+    def test_metadata_builder_preserves_public_request_metadata(self):
+        builder = attention.FlashMetadataBuilder(None, ["test.attn"], None, torch.device("cpu"))
+        common = SimpleNamespace(seq_lens_cpu=torch.tensor([3]), query_start_loc_cpu=torch.tensor([0, 1]))
+        self.assertIs(builder.build(0, common), common)
 
     def test_attention_rejects_unimplemented_geometry_before_allocation(self):
         for changed in ({"kv_lora_rank": 128}, {"gated_mla": False}, {"full_nope": True}):
@@ -79,7 +98,7 @@ class TestHYV4Flash(unittest.TestCase):
         )
         state = FlashNgramHashState(config, dummy=True)
         ids = torch.tensor([2, 3, 4, 5, 6, 31, 7])
-        full = hash_ngrams(ids, torch.tensor([-1, -1]), state)
+        full = _hash_request(ids, torch.tensor([-1, -1]), state)
         expected = torch.empty_like(full)
         for layer in range(2):
             for token in range(len(ids)):
@@ -91,7 +110,7 @@ class TestHYV4Flash(unittest.TestCase):
                         signed = rolling if rolling < 1 << 63 else rolling - (1 << 64)
                         for head in range(2):
                             col = (shift - 1) * 2 + head
-                            expected[layer, token, col] = signed % int(state.primes[layer, col]) + int(
+                            expected[layer, token, col] = signed % int(state.primes.flatten(1)[layer, col]) + int(
                                 state.offsets[layer, col]
                             )
         expected[:, ids == 31] = -1
@@ -99,41 +118,8 @@ class TestHYV4Flash(unittest.TestCase):
         for boundary in (1, 2, 5):
             with self.subTest(boundary=boundary):
                 history = torch.nn.functional.pad(ids[:boundary].flip(0)[:2], (0, max(0, 2 - boundary)), value=-1)
-                chunk = hash_ngrams(ids[boundary:], history, state)
+                chunk = _hash_request(ids[boundary:], history, state)
                 torch.testing.assert_close(chunk, full[:, boundary:], rtol=0, atol=0)
-
-    def test_lookup_masks_other_tp_shards_and_applies_row_scales(self):
-        gamma = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
-        hashes = torch.tensor([[10, 11], [-1, 99]])
-        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
-            with self.subTest(dtype=dtype):
-                table = torch.tensor([[2.0, 4.0], [8.0, 16.0]]).to(dtype)
-                scales = torch.tensor([0.5, 2.0]) if dtype == torch.float8_e4m3fn else None
-                rows = table.float().view(1, 2, 2)
-                if scales is not None:
-                    rows = rows * scales[None, :, None]
-                expected = torch.nn.functional.rms_norm(rows, (2,), eps=torch.finfo(torch.float32).eps) * gamma
-                actual = lookup_norm(table, scales, hashes, 10, 12, gamma, torch.bfloat16)
-                torch.testing.assert_close(actual[0], expected.bfloat16().flatten())
-                self.assertTrue(actual[1].eq(0).all())
-
-    def test_engram_keeps_dead_tokens_and_per_channel_scales(self):
-        hidden = torch.ones(2, 2, 4, dtype=torch.bfloat16)
-        layer = SimpleNamespace(
-            hc_mult=2,
-            hidden_size=4,
-            key_norm_weight=torch.ones(2, 4),
-            query_norm_weight=torch.ones(2, 4),
-            unified_pre_gamma=torch.ones(4),
-            hc_scale_weight=torch.tensor([[0.0] * 4, [1.0] * 4]),
-        )
-        projections = torch.zeros(2, 12, dtype=torch.bfloat16)
-        projections[:, -4:] = 1
-        hashes = torch.tensor([[0, 1], [-1, -1]])
-        actual = gated_engram_update(hidden, projections, hashes, layer)
-        torch.testing.assert_close(actual[0, 0], torch.full((4,), 1.5, dtype=torch.bfloat16))
-        torch.testing.assert_close(actual[0, 1], torch.full((4,), 2.5, dtype=torch.bfloat16))
-        torch.testing.assert_close(actual[1], hidden[1])
 
     def test_paged_reads_follow_logical_order(self):
         cache = torch.arange(5 * 2 * 3).view(5, 1, 2, 3)

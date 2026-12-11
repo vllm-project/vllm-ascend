@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Minimal eager HY4 Flash text execution with upstream model/loading logic."""
 
+from contextlib import contextmanager
+
 import torch
 from torch import nn
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -59,8 +61,8 @@ def validate_runtime(config):
     if config.cache_config.cache_dtype not in ("auto", "bfloat16"):
         raise ValueError("HY4 Flash minimal serving uses BF16 KV cache")
     storage = config.engram_config
-    if storage.disk_offload or storage.dp_shared_memory or storage.embedding_across_dp:
-        raise ValueError("HY4 Flash minimal serving uses private, TP-sharded Engram tables")
+    if storage.disk_offload or storage.embedding_across_dp:
+        raise ValueError("HY4 Flash Engram does not support disk offload or DP head sharding")
     if config.lora_config is not None:
         raise ValueError("HY4 Flash minimal serving does not support LoRA")
     if getattr(model, "is_multimodal_model", False):
@@ -134,10 +136,13 @@ class AscendFlashModel(HYV4FlashModel):
         self.local_engram_layer_ids = list(self.config.engram_layer_ids or ())
         if self.local_engram_layer_ids:
             self.engram_hash = FlashNgramHashState(self.config, dummy=loads_dummy_weights(vllm_config))
+            self.engram_hash.use_fused_prefill = True
             for layer_id in self.local_engram_layer_ids:
                 self.layers[layer_id - 1].engram_layer = FlashEngram(
                     vllm_config, self.engram_hash.layout, layer_id, f"{prefix}.layers.{layer_id - 1}.engram_layer"
                 )
+                layer = self.layers[layer_id - 1]
+                layer.engram_layer.metadata_layer_name = layer.self_attn.mla_attn.layer_name
         self.token_lookback_depth = self.config.engram_max_ngram_size - 1 if self.local_engram_layer_ids else 0
 
 
@@ -156,6 +161,16 @@ class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
 
     def load_weights(self, weights):
         return super().load_weights(remap_block_fp8_scale(name, value, self.quant_config) for name, value in weights)
+
+    @contextmanager
+    def weight_loading_session(self):
+        with super().weight_loading_session():
+            yield
+        if not self._weight_loading_depth:
+            for module in self.model.modules():
+                if isinstance(module, FlashEngram):
+                    module.pack_prefill_weights()
+                    module.pack_decode_weights()
 
 
 @MULTIMODAL_REGISTRY.register_processor(

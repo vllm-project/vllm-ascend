@@ -9,3 +9,11 @@ entries:
       included in this minimal implementation.
     model: hy4-flash
     hardware: [950DT]
+  - category: feature
+    text: >-
+      Support HY4 Flash BF16, FP8 and groupwise INT8 Engram tables with CPU
+      offload. Eligible BF16 and FP8 tables use mapped NPU lookup; same-node
+      data-parallel replicas can share host tables with
+      --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'.
+    model: hy4-flash
+    hardware: [950DT]

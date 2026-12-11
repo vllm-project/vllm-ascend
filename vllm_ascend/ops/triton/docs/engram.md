@@ -229,3 +229,58 @@ Cases cover nonconsecutive owner ranks, table offsets, the reserved zero row,
 a partial final shard, noncontiguous token strides, and chunk boundaries within
 a token's heads. BF16 and INT8 run on supported NPUs; native MXFP8 cases require
 the `ENGRAM_MXFP8` hardware capability. This test does not exercise RDMA or URMA.
+
+## HY4 Flash adapter
+
+The HY4 kernels are in [engram_kernels.py](../hy_v4_flash/engram_kernels.py),
+reused from PR #24524. The model owns TP-partitioned table storage, same-node
+DP sharing, checkpoint loading, host registration and mapping lifetimes.
+
+### Description and parameters
+
+The hash algorithm XORs signed 64-bit token products and takes positive
+remainders in each head's prime bucket. Lookup resolves a TP-local row,
+converts BF16/FP8 storage to FP32 and preserves the caller's shard mask.
+Normalization and residual kernels retain the reference multiply/round order.
+These HY4 wrappers target Ascend 950; other hardware uses the tensor fallback.
+
+| Parameter family | Direction | Shape and meaning | Type/layout |
+| --- | --- | --- | --- |
+| Token IDs, lookback and query starts | Input | Packed tokens, request history and boundaries | Contiguous INT32/INT64 |
+| Token map, multipliers, primes and offsets | Input | Checkpoint-derived per-layer hash state | INT32/INT64 |
+| Table pointers and vocabulary range | Input | Registered local table addresses and shard bounds | INT64 pointers; host integer bounds |
+| Row IDs and rows | Input/output | `[tokens, local_heads]` hashes, `[tokens, local_heads, width]` rows | INT32/INT64 hashes; FP32 row output |
+| Gamma, gates, value and residual | Input/output | Per-head norms and `[tokens, hc, hidden]` residual update | BF16/FP32, wrapper-validated strides |
+
+`flash_prefill_hash` writes request-local signed-int64 n-gram hashes into
+INT32 `[layers, tokens, heads]` output, retaining lookback, visual/dead-token
+and padding rules. `gather_flash_engram_rows` reads registered BF16 or FP8
+rows into FP32 `[tokens, local_heads, width]` output. Negative IDs produce zero rows; local indices are clamped
+to the owned vocabulary interval, matching the existing CPU table path. INT8 tables retain CPU group-scale
+dequantization; they do not use the BF16 UVA gather.
+
+HY4-specific lookup normalization, key/query gates and residual kernels retain
+the model's BF16 rounding boundaries and learned per-channel residual scales.
+The four-layer Decode gather and row-scatter wrappers are retained for
+compatible callers; this eager baseline does not introduce ACLGraph serving.
+
+Layout, width, grouping and dtype are compile-time choices. Request lengths
+and hash contents remain runtime values; wrappers validate shape and stride
+constraints and keep tensor fallbacks when they do not apply. No new JIT
+warmup registry is introduced for this eager path. Imported CPU regression
+coverage checks hash boundaries, projection packing, shared storage, reload
+and read-only registration. BF16/INT8 NPU cases live in the corresponding
+`test_hy4_flash_*_engram.py` files. End-to-end performance remains unqualified.
+
+### Origin, constraints and tests
+
+The implementation is reused from #24524, with no kernel arithmetic changes.
+Mapped tables and address tensors must stay alive until all NPU reads finish;
+the model owns registration cleanup. FP8 row scales and INT8 group scales
+remain distinct formats. Wrapper guards retain safe tensor lookup for
+unsupported layouts. Model Runner graph capture is outside this PR's scope.
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_bf16_engram.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_int8_engram.py
+```
