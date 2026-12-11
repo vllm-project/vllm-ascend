@@ -1186,8 +1186,34 @@ class NPUWorker(GPUWorker):
                 # eplb (or a non-NPUModelRunner mock) must not raise
                 # AttributeError here, before the warmup itself even starts.
                 eplb = getattr(self.model_runner, "eplb", None)
-                with eplb.suppress() if eplb is not None else nullcontext():
-                    warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+                # The dummy forwards allocate real activation buffers on top of
+                # the already profiled weights and KV cache. On a tight device
+                # (measured: A2 single card running MTP spec decode, 57.8 of
+                # 61.0 GiB already allocated, a 5.98 GiB transient) that pushes
+                # the allocator over the edge and the engine fails to start.
+                # Scale the warmup batch to the memory actually free rather than
+                # skipping it: every kernel still compiles, so the warmup keeps
+                # covering the decode/spec-decode paths; only the largest batch
+                # shape is not exercised under pressure.
+                warmup_headroom = 8 << 30  # bytes; measured full-size transient
+                free_bytes = torch.npu.mem_get_info()[0]
+                original_max_num_tokens = self.model_runner.max_num_tokens
+                if free_bytes < warmup_headroom:
+                    scale = max(free_bytes, 0) / float(warmup_headroom)
+                    self.model_runner.max_num_tokens = max(1, int(original_max_num_tokens * scale))
+                    logger.info(
+                        "V2 warmup: %.1f GiB free, scaling the warmup batch to %d of %d tokens.",
+                        free_bytes / (1 << 30),
+                        self.model_runner.max_num_tokens,
+                        original_max_num_tokens,
+                    )
+                try:
+                    torch.npu.empty_cache()
+                    with eplb.suppress() if eplb is not None else nullcontext():
+                        warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+                finally:
+                    self.model_runner.max_num_tokens = original_max_num_tokens
+                    torch.npu.empty_cache()
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
