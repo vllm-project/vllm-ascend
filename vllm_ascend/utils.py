@@ -203,8 +203,16 @@ def dsv4_skips_indexer_topk(config: Any, layer_idx: int, pp_start_layer: int | N
 
 
 def is_deepseek_v4(hf_config: Any) -> bool:
-    """Identify a V4 config by its model type."""
-    return getattr(hf_config, "model_type", None) == "deepseek_v4"
+    """Identify a V4 config across flat and nested representations."""
+    if isinstance(hf_config, dict):
+        return hf_config.get("model_type") == "deepseek_v4" or is_deepseek_v4(hf_config.get("text_config"))
+    # Draft config conversion may overwrite the instance model_type.
+    # The config class still identifies the original V4 checkpoint.
+    return (
+        getattr(type(hf_config), "model_type", None) == "deepseek_v4"
+        or getattr(hf_config, "model_type", None) == "deepseek_v4"
+        or (getattr(hf_config, "text_config", None) is not None and is_deepseek_v4(hf_config.text_config))
+    )
 
 
 def is_deepseek_v41(hf_config: Any) -> bool:
