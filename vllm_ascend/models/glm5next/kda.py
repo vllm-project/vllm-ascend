@@ -683,18 +683,31 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             or records.correction.shape[1:] != (96, 6, 128)
         ):
             return False
-        hp, hr, hc = conv.stride()
-        sp, sh, sv, sk = state.stride()
-        return (
-            all(x.dtype == torch.bfloat16 for x in (qkv, g1, beta, g2, conv))
-            and state.dtype in (torch.bfloat16, torch.float32)
-            and hc == 1
-            and hr >= 36864
-            and hp >= 7 * hr + 36864
-            and (sv, sk) == (128, 1)
-            and sh >= 16384
-            and sp >= 95 * sh + 16384
-            and all(x % 16 == 0 for x in (hp, hr, sp, sh))
+        rows = records.correction.shape[0]
+        views = (
+            (conv, 1, torch.bfloat16, (conv.shape[0], 8, 36864)),
+            (state, 2, state.dtype, (conv.shape[0], 96, 128, 128)),
+            (records.correction, 2, torch.float32, (rows, 96, 6, 128)),
+            (records.key_gate, 2, torch.bfloat16, (rows, 96, 6, 256)),
+            (records.decay_cache, 2, torch.bfloat16, (rows, 96, 6, 128)),
+            (records.normalized_key_cache, 2, torch.bfloat16, (rows, 96, 6, 128)),
+        )
+        for value, row_axis, dtype, shape in views:
+            strides = value.stride()
+            if value.shape != shape or value.dtype != dtype or strides[-1] != 1 or min(strides) <= 0:
+                return False
+            # Accept padded and permuted outer dimensions without materializing
+            # the persistent cache or changing its in-place aliases.
+            extent = 1
+            for stride, size in sorted((s, n) for s, n in zip(strides, shape) if n > 1):
+                if stride < extent:
+                    return False
+                extent += (size - 1) * stride
+            if (strides[row_axis] - 128) * value.element_size() > 2**32 - 1:
+                return False
+        return all(x.dtype == torch.bfloat16 for x in (qkv, g1, beta, g2, conv)) and state.dtype in (
+            torch.bfloat16,
+            torch.float32,
         )
 
     def _pd_verify(self, qkv, g1, beta, g2, metadata) -> torch.Tensor:

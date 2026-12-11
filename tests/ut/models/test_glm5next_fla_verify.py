@@ -14,6 +14,27 @@ HEADS, DIM, WINDOW = 96, 128, 6
 CHANNELS = HEADS * DIM
 
 
+def strided_view(value, layout):
+    shape = tuple(value.shape)
+    strides = [0] * value.ndim
+    strides[-1] = 1
+    order = list(range(value.ndim - 2, -1, -1))
+    if layout == "permuted":
+        order[-2:] = reversed(order[-2:])
+    span = shape[-1]
+    for axis in order:
+        strides[axis] = span + 3
+        span += (shape[axis] - 1) * strides[axis]
+    storage = torch.empty(span + 16, dtype=value.dtype)
+    return torch.as_strided(storage, shape, strides, 7)
+
+
+def set_layout(layer, layout):
+    layer.kv_cache = tuple(strided_view(value, layout) for value in layer.kv_cache)
+    for name in ("correction", "key_gate", "decay_cache", "normalized_key_cache"):
+        setattr(layer.recoverssm_records, name, strided_view(getattr(layer.recoverssm_records, name), layout))
+
+
 def pd_operator(
     qkv,
     g1,
@@ -112,8 +133,11 @@ def test_h96_batch_range_matches_operator(batch, heads, eligible):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("capacity,buffered", [(6, False), (192, True)])
-def test_17_arguments_aliases_order_and_output_buffer(monkeypatch, dtype, capacity, buffered):
+@pytest.mark.parametrize("layout", ["dense", "padded", "permuted"])
+def test_17_arguments_aliases_order_and_output_buffer(monkeypatch, dtype, capacity, buffered, layout):
     layer, meta, projections = make_layer(capacity, dtype)
+    if layout != "dense":
+        set_layout(layer, layout)
     events = []
     context(monkeypatch, layer, meta, events)
     layer.projection_tp.project = lambda *_: (events.append("projection") or projections)
@@ -141,6 +165,7 @@ def test_17_arguments_aliases_order_and_output_buffer(monkeypatch, dtype, capaci
         for actual, wanted in zip(args, expected):
             assert actual.data_ptr() == wanted.data_ptr()
             assert actual.shape == wanted.shape and actual.stride() == wanted.stride()
+            assert actual.storage_offset() == wanted.storage_offset()
         assert kwargs == {"lower_bound": -5.0, "norm_eps": 1e-6}
         return pd_operator(*args, **kwargs)
 
@@ -234,6 +259,28 @@ def test_dim_first_view_preserves_sd_physical_history():
     layer.kv_cache = (history.transpose(1, 2), state)
     layer._conv_state_dim_first = True
     assert layer._can_pd_verify(*projections, meta)
+
+
+@pytest.mark.parametrize(
+    "name", ["conv_history", "checkpoint", "correction", "key_gate", "decay_cache", "normalized_key_cache"]
+)
+@pytest.mark.parametrize("layout", ["last_strided", "overlapping"])
+def test_unsupported_view_falls_back(name, layout):
+    layer, meta, projections = make_layer()
+    index = {"conv_history": 0, "checkpoint": 1}.get(name)
+    value = layer.kv_cache[index] if index is not None else getattr(layer.recoverssm_records, name)
+    if layout == "last_strided":
+        value = torch.empty(*value.shape[:-1], value.shape[-1] * 2, dtype=value.dtype)[..., ::2]
+    else:
+        strides = (1, *value.stride()[1:])
+        value = value.as_strided(value.shape, strides)
+    if index is not None:
+        caches = list(layer.kv_cache)
+        caches[index] = value
+        layer.kv_cache = tuple(caches)
+    else:
+        setattr(layer.recoverssm_records, name, value)
+    assert not layer._can_pd_verify(*projections, meta)
 
 
 def install_operator(monkeypatch, function):
