@@ -50,6 +50,9 @@ MOONCAKE_LIBRARY_PATHS = (
     "/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake",
     "/usr/local/Ascend/ascend-toolkit/latest/python/site-packages",
 )
+# A3 memcache engines join the pool with zero local capacity; a standalone
+# provider owns the DRAM tier on every node.
+MEMCACHE_STANDALONE_DRAM_SIZE = "200GB"
 PRIMARY_NODE_INDEX = 0
 TEMPLATE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 ENV_VAR_RE = re.compile(r"(?<!\$)\$([A-Za-z_][A-Za-z0-9_]*)")
@@ -233,13 +236,29 @@ class ExternalDPMooncakeManager(ExternalDPKVPoolManager):
 
 
 class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
-    """Materialize Memcache configs and manage one cluster-wide MetaService."""
+    """Materialize Memcache configs, one MetaService, and one standalone provider per node."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         runtime_dir = self.log_root / f"node-{self.current_node_index}" / "runtime"
         self.meta_config_path = (runtime_dir / "mmc-meta.conf").resolve()
         self.local_config_path = (runtime_dir / "mmc-local.conf").resolve()
+        self.standalone_config_path = (runtime_dir / "mmc-local-standalone.conf").resolve()
+        self.provider_process: subprocess.Popen | None = None
+
+    def start(self) -> None:
+        self._write_config()
+        if self.current_node_index == PRIMARY_NODE_INDEX:
+            self._start_service()
+        self._wait_ready()
+        self._start_provider()
+
+    def cleanup(self) -> None:
+        if self.provider_process is not None:
+            logger.info("Stopping memcache standalone provider pid=%d", self.provider_process.pid)
+            terminate_process_tree(self.provider_process.pid, kill_group=self.kill_process_group)
+            self.provider_process = None
+        super().cleanup()
 
     @property
     def memcache_config(self) -> MemcacheKVPoolConfig:
@@ -275,6 +294,9 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
         local_config["ock.mmc.local_service.config_store_url"] = config_store_url
         self._write_text_atomic(self.meta_config_path, self._format_config(meta_config))
         self._write_text_atomic(self.local_config_path, self._format_config(local_config))
+        standalone_config = dict(local_config)
+        standalone_config["ock.mmc.local_service.dram.size"] = MEMCACHE_STANDALONE_DRAM_SIZE
+        self._write_text_atomic(self.standalone_config_path, self._format_config(standalone_config))
         self.server_envs = {"MMC_LOCAL_CONFIG_PATH": str(self.local_config_path)}
         logger.info("Generated Memcache configs for node %d", self.current_node_index)
 
@@ -288,6 +310,29 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
         log_file = self.log_root / f"node-{self.current_node_index}" / "memcache-meta-service.log"
         self.process = start_logged_process(cmd, env, log_file)
         logger.info("Memcache MetaService launched on node 0")
+
+    def _start_provider(self) -> None:
+        cmd = [
+            sys.executable,
+            "-c",
+            (
+                "import time\n"
+                "from memcache_hybrid import DistributedObjectStore\n"
+                "store = DistributedObjectStore()\n"
+                "res = store.init(0)\n"
+                "if res != 0:\n"
+                "    raise SystemExit(f'Failed to initialize memcache, res = {res}')\n"
+                "while True:\n"
+                "    time.sleep(1)\n"
+            ),
+        ]
+        env = {
+            "MMC_LOCAL_CONFIG_PATH": str(self.standalone_config_path),
+            "ASCEND_RT_VISIBLE_DEVICES": "0",
+        }
+        log_file = self.log_root / f"node-{self.current_node_index}" / "memcache-standalone-provider.log"
+        self.provider_process = start_logged_process(cmd, env, log_file)
+        logger.info("Memcache standalone provider launched on node %d", self.current_node_index)
 
     def _ready_ports(self) -> tuple[int, ...]:
         return (
