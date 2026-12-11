@@ -2,6 +2,8 @@
 
 ## 1 Introduction
 
+Qwen3-32B model has been discontinued since vLLM Ascend v0.34.0 and will no longer receive support or fixes in subsequent versions. For deployment, please refer to the [historical version documentation](https://docs.vllm.ai/projects/ascend/en/v0.30.0/tutorials/models/Qwen3-Dense.html).
+
 Qwen3 is the latest generation of large language models in Qwen series, offering a comprehensive suite of dense and mixture-of-experts (MoE) models. Built upon extensive training, Qwen3 delivers groundbreaking advancements in reasoning, instruction-following, agent capabilities, and multilingual support. The Dense variants covered in this document include Qwen3-0.6B, 1.7B, 4B, 8B, 14B, and 32B, along with their quantized versions (W8A8, W4A4, and W8A8SC-310) optimized for Ascend NPU deployment.
 
 This document will demonstrate the main validation steps for Qwen3 Dense models in the vLLM-Ascend environment, including supported features, environment preparation, model quantization, single-node and multi-node deployment, as well as accuracy and performance evaluation. By tailoring service-level configurations to fit different use cases, you can ensure optimal performance across various scenarios.
@@ -73,7 +75,7 @@ docker pull quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
 
 **Docker Run:**
 
-Start the docker image on each node.
+Start the Docker image on each node.
 
 === "Atlas A3 inference products"
 
@@ -93,7 +95,7 @@ Start the docker image on each node.
 
     !!! note
 
-        Atlas A3 inference products have 8 NPUs with a dual-die design, so `ASCEND_VISIBLE_DEVICES=0-15` selects all 16 DIE devices.
+        Atlas A3 inference products have 8 NPUs with a dual-die design, so `ASCEND_VISIBLE_DEVICES=0-15` selects all 16 Die devices.
         If you are on a shared machine, select only the devices you need, for example `ASCEND_VISIBLE_DEVICES=0-7` for NPU 0-3.
 
 === "Atlas A2 inference products"
@@ -317,7 +319,7 @@ Single-node deployment completes both Prefill and Decode within the same node, s
 
 If the service starts successfully, the following startup log will be displayed:
 
-```text
+```output
 (APIServer pid=<pid>) INFO:     Started server process [<pid>]
 (APIServer pid=<pid>) INFO:     Waiting for application startup.
 (APIServer pid=<pid>) INFO:     Application startup complete.
@@ -494,13 +496,13 @@ Please refer to the [vLLM Features](https://docs.vllm.ai/en/stable/features), [v
 
 #### Table 1: Scenario Overview
 
-| Scenario | Deployment Mode | *Total NPUs | Weight Version | Key Considerations |
+| Scenario | Deployment Mode | Total NPUs | Weight Version | Key Considerations |
 |----------|----------------|-------------|----------------|---------------------|
 | High Throughput | Single-Node (TP4) | 4 (Atlas A3 inference products) | W8A8 | 4-card TP maximizes concurrent request processing |
 | Long Context | Single-Node (TP4) | 4 (Atlas A3 inference products) | W8A8 | 4-card TP extends context window for long sequences |
 | Low Latency | Single-Node (TP8) | 8 (Atlas A3 inference products) | W8A8 | 8-card TP reduces per-token latency for interactive responses |
 
-> `*Total NPUs` indicates the total number of NPUs used across all nodes.
+> `Total NPUs` indicates the total number of NPUs used across all nodes.
 
 #### Table 2: Detailed Node Configuration
 
@@ -510,7 +512,7 @@ Please refer to the [vLLM Features](https://docs.vllm.ai/en/stable/features), [v
 | Long Context | Single-Node | 4 | 4 | 1 | Off | Off | On |
 | Low Latency | Single-Node | 8 | 8 | 1 | Off | Off | On |
 
->For detailed parameter descriptions, please refer to the deployment examples in [Section 5.1](#51-single-node-online-deployment).
+> For detailed parameter descriptions, please refer to the deployment examples in [Section 5.1](#51-single-node-online-deployment).
 
 <u>High Throughput Configuration:</u>
 

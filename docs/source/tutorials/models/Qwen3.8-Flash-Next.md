@@ -42,7 +42,7 @@ The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. Both PD r
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
+Refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
 
 Select the image for your target hardware.
 
@@ -295,7 +295,7 @@ Check MemCache dependency versions in Section 5.5. Budget pool DRAM and UBS IO m
     export LD_LIBRARY_PATH="${MODEL_RUNTIME_LIB_DIRS}:${LD_LIBRARY_PATH:-}"
     ```
 
-    Use the active environment's Mooncake, Torch, and torch_npu library directories. MemCache/MemFabric library paths are set in Section 5.5.
+    Use the active environment's Mooncake, Torch, and TorchNPU library directories. MemCache/MemFabric library paths are set in Section 5.5.
 
 ### 4.4 Verify the GBSA interface
 
@@ -2828,9 +2828,9 @@ Refer to the [Public Performance Tuning Documentation](../../developer_guide/per
 for cold requests that share a long prefix and have different suffixes.
 Check HBM usage, since retaining more checkpoints can increase cache use.
 
-#### 9.2.1 Tool-Assisted Tuning with msmodeling
+#### 9.2.1 Tool-Assisted Tuning with msModeling
 
-MindStudio-Modeling (msmodeling) tunes serving and benchmark parameters using measured results and its knowledge base.
+MindStudio-Modeling (msModeling) tunes serving and benchmark parameters using measured results and its knowledge base.
 
 For instructions, see [Optix-for-PD-disaggregation](https://gitcode.com/Ascend/msmodeling/blob/master/docs/en/quick_start/optix_agent_pd_disaggregation.md).
 
@@ -2842,6 +2842,6 @@ Model Runner V2 automatically reduces CPU synchronization during decode when the
 
 For common environment, installation, and parameter issues, refer to the [Public FAQs](../../faqs.md).
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
