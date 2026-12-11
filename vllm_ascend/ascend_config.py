@@ -81,13 +81,8 @@ def is_mega_moe_supported() -> bool:
     return _MEGA_MOE_SUPPORTED
 
 
-def is_mega_moe_decode_only() -> bool:
-    """Whether MegaMoe is restricted to decode steps on this hardware.
-
-    A2/A3 INT quant methods retain the standard weight layout, so prefill can
-    keep the non-fused MC2/ALLGATHER path in the same process. A5's MXFP path
-    deletes that layout, so A5 keeps the fused operator for every batch.
-    """
+def is_mega_moe_token_gated() -> bool:
+    """Whether MegaMoe runs only within the decode-size token budget (A2/A3)."""
     return not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
 
 

@@ -25,7 +25,7 @@ from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.utils import replace_parameter
 
-from vllm_ascend.ascend_config import is_mega_moe_decode_only
+from vllm_ascend.ascend_config import is_mega_moe_token_gated
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, draft_megamoe_requires_mxfp, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -340,13 +340,9 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 setattr(layer, f"{tensor_name}_list", expert_list)
                 delattr(layer, tensor_name)
         elif use_mega_moe:
-            # Decode-only MegaMoe keeps the stacked weights so prefill can run
-            # the non-fused MC2/ALLGATHER path in the same process. The
-            # per-expert MegaMoe lists are then views over the same storage
-            # instead of clones, and the prefill layout is the int32 dtype view
-            # of that storage, so both layouts coexist without an extra copy of
-            # the MoE weights.
-            keep_prefill_layout = is_mega_moe_decode_only()
+            # Token-gated MegaMoe keeps the stacked weights for the non-fused
+            # prefill path; the per-expert lists are views over the same storage.
+            keep_prefill_layout = is_mega_moe_token_gated()
             if keep_prefill_layout:
                 layer.cann_mega_moe_w13_weight_list = list(layer.w13_weight.data.unbind(dim=0))
                 layer.cann_mega_moe_w2_weight_list = list(layer.w2_weight.data.unbind(dim=0))
@@ -365,8 +361,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 t.reshape(-1).to(torch.float32) for t in layer.w2_scale_bias.data.unbind(dim=0)
             ]
             if keep_prefill_layout:
-                # Same storage, int32 dtype: this is what the grouped-matmul
-                # path expects, and `_pack_to_int32` is a pure dtype view.
+                # Same storage as the int8 views, only the dtype differs.
                 layer.w13_weight.data = self._pack_to_int32(layer.w13_weight.data)
                 layer.w2_weight.data = self._pack_to_int32(layer.w2_weight.data)
             else:

@@ -948,7 +948,6 @@ class NPUPlatform(Platform):
         # NOTE(Ronald1995): avoid circular import.
         from vllm_ascend.ascend_forward_context import (
             _is_decode_only_node,
-            detect_decode_batch,
             get_mc2_mask,
             get_mrv2_draft_routing_config,
             get_mrv2_in_profile_run,
@@ -1008,20 +1007,19 @@ class NPUPlatform(Platform):
 
         # NOTE: Must use max_tokens_across_dp instead of num_tokens for MoE comm method selection
         # to ensure consistent communication method across all DP ranks
-        is_decode_batch = detect_decode_batch(attn_metadata, batch_descriptor, cudagraph_runtime_mode)
         draft_routing_config = get_mrv2_draft_routing_config()
         draft_moe_comm_types = None
         if draft_routing_config is None:
             moe_comm_type = select_moe_comm_method(
                 max_tokens_across_dp,
                 vllm_config,
-                is_decode_batch=is_decode_batch,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
             )
         else:
             moe_comm_type, draft_moe_comm_types = select_draft_moe_comm_routes(
                 max_tokens_across_dp,
                 draft_routing_config,
-                is_decode_batch=is_decode_batch,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
             )
         moe_comm_method = get_moe_comm_method(moe_comm_type)
 
@@ -1039,7 +1037,7 @@ class NPUPlatform(Platform):
         extras = {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,
-            "use_mega_moe": use_cann_megamoe_for_batch(max_tokens_across_dp, vllm_config, is_decode_batch),
+            "use_mega_moe": use_cann_megamoe_for_batch(max_tokens_across_dp, vllm_config, cudagraph_runtime_mode),
             "is_decode_only_node": _is_decode_only_node(vllm_config),
             "capturing": capturing,
             "mmrs_fusion": mmrs_fusion,
