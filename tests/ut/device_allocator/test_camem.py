@@ -451,12 +451,13 @@ class TestCaMem(PytestBase):
 
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
     @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
-    def test_sleep_discards_only_parameter_allocations(self, mock_memcpy, mock_unmap):
+    def test_sleep_discards_rewritten_weights_and_backs_up_graph_pool(self, mock_memcpy, mock_unmap):
         allocator = CaMemAllocator()
         fake_allocations = {
             1000: AllocationData((1, 10, 1000, 0), "weights"),
             2000: AllocationData((2, 20, 2000, 0), "weights"),
             3000: AllocationData((3, 30, 3000, 0), "weights"),
+            4000: AllocationData((4, 40, 4000, 0), "cudagraph"),
         }
         snapshot = [
             {"address": 1000, "blocks": [{"address": 1000, "state": "active"}]},
@@ -471,18 +472,24 @@ class TestCaMem(PytestBase):
         ]
         pool = MagicMock()
         pool.snapshot.return_value = snapshot
-        allocator.allocator_and_pools = {"weights": [(pool, None)]}
+        graph_pool = MagicMock()
+        graph_pool.snapshot.return_value = [{"address": 4000, "blocks": [{"address": 4000, "state": "inactive"}]}]
+        allocator.allocator_and_pools = {"weights": [(pool, None)], "cudagraph": [(graph_pool, None)]}
 
         with patch.object(allocator, "pointer_to_data", fake_allocations):
-            allocator.sleep(offload_tags=("weights",), discardable={1000, 2000})
+            allocator.sleep(offload_tags=("weights", "cudagraph"), discardable={1000, 2000})
 
             # 1000 is a pure parameter allocation: discard without CPU backup.
             assert allocator.pointer_to_data[1000].cpu_backup_tensor is None
             # 2000 has a non-parameter block and 3000 is not a parameter: back up.
             assert allocator.pointer_to_data[2000].cpu_backup_tensor is not None
             assert allocator.pointer_to_data[3000].cpu_backup_tensor is not None
-            assert mock_unmap.call_count == 3
-            assert mock_memcpy.call_count == 2
+            graph_allocation = allocator.pointer_to_data[4000]
+            assert graph_allocation.is_asleep
+            assert graph_allocation.cpu_backup_tensor is not None
+            assert graph_allocation.cpu_backup_tensor.nbytes == graph_allocation.handle[1]
+            assert mock_unmap.call_count == 4
+            assert mock_memcpy.call_count == 3
 
     def test_level2_parameter_only_skips_backup_and_preserves_non_parameter(self, _npu_camem_allocator):
         allocator = _npu_camem_allocator
