@@ -92,9 +92,11 @@ class WaitProgressTest(unittest.TestCase):
     def test_missing_model_response_still_times_out(self):
         engine, _ = self.setup_engine()
         future = SimpleNamespace(poll=lambda: False)
-        with patch.object(progress.time, "monotonic", side_effect=[0, 3001]):
-            with self.assertRaisesRegex(TimeoutError, "Model output timed out"):
-                progress.wait_with_ec_progress(engine, future, Mock())
+        with (
+            patch.object(progress.time, "monotonic", side_effect=[0, 3001]),
+            self.assertRaisesRegex(TimeoutError, "Model output timed out"),
+        ):
+            progress.wait_with_ec_progress(engine, future, Mock())
 
     def test_executor_failure_does_not_spin_forever(self):
         engine, _ = self.setup_engine()
