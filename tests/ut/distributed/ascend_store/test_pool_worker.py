@@ -413,7 +413,9 @@ class TestPCPPoolWorker(unittest.TestCase):
         self.assertNotEqual(tp1, tp2)
         self.assertEqual(wire_key(1, role="kv_producer", peer=2), tp2)
         self.assertEqual(wire_key(4), tp2)  # two distinct KV heads, each replicated twice
-        self.assertNotEqual(tp1, tp1.replace("@tp_shards:1", ""))
+        # The wire key must identify the number of stored TP shards.
+        self.assertIn("@tp_shards:1", tp1)
+        self.assertIn("@tp_shards:2", tp2)
 
     def test_scheduler_and_worker_share_resolved_cache_policy(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
