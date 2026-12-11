@@ -181,10 +181,9 @@ separate images.
     local DP sharing. Use the same image and absolute checkpoint path on
     every participating node. For [Memcache pooling](#531-memcache-kv-cache-pool),
     prepare the host files described in the [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
-    Add both options before `"$IMAGE"` in the `docker run` command on each node:
+    Add the following option before `"$IMAGE"` in the `docker run` command on each node:
 
     - `-v /lib/route.conf:/lib/route.conf:ro`
-    - `-v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro`
 
 Change `MODEL_ROOT` if the checkpoint is stored elsewhere. Keep the same
 absolute path inside and outside every container.
