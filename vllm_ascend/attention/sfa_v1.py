@@ -10,10 +10,10 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
-from vllm.model_executor.layers.attention.mla_attention import MLAAttention, MLACommonMetadataBuilder
+from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadataBuilder
 from vllm.model_executor.utils import replace_parameter
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (
     AttentionBackend,  # type: ignore
     AttentionCGSupport,
@@ -400,10 +400,13 @@ def _get_config_bool(configs: tuple[Any, ...], attr: str) -> bool:
 
 class AscendSFABackend(AttentionBackend):
     accept_output_buffer: bool = True
-    # Current Ascend SFA preprocess and attention kernels require each main
-    # cache component (NoPE / RoPE, or packed rows) to stay contiguous across
-    # blocks within its layer slice.
-    uses_contiguous_cache_components: ClassVar[bool] = True
+
+    @classmethod
+    def uses_contiguous_cache_components(cls, spec: KVCacheSpec | None = None) -> bool:
+        # Standard Ascend SFA preprocess and attention kernels require each main
+        # cache component (NoPE / RoPE, or packed rows) to stay contiguous
+        # across blocks, except block-strided single-component NoPE pages.
+        return not getattr(spec, "indexes_kv_by_block_stride", False)
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
@@ -479,40 +482,6 @@ class AscendSFABackend(AttentionBackend):
         cache_dtype_str: str = "auto",
     ) -> tuple[int, ...]:
         return (num_blocks, block_size, num_kv_heads, head_size)
-
-    @staticmethod
-    def prepare_layerwise_cache_view(
-        raw_cache: torch.Tensor,
-        spec: KVCacheSpec,
-        layer: MLAAttention,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Expose the native NoPE and RoPE layout from a shared offload slot.
-
-        Without offload, allocation already provides separate NoPE and RoPE
-        tensors. Before the first KV write, slice the shared slot into two
-        contiguous views, each holding all N blocks of one component.
-
-            | NoPE B0 ... NoPE B(N-1) | RoPE B0 ... RoPE B(N-1) |
-            ^                         ^
-            0                         nope_bytes
-
-        Both views share the slot's storage. Packed and compressed MLA keep
-        the raw slot as a single view.
-        """
-        if (
-            not isinstance(spec, AscendMLAAttentionSpec)
-            or spec.uses_packed_sfa_main_cache
-            or spec.tokens_per_state != 1
-        ):
-            return raw_cache
-        num_blocks = raw_cache.numel() // spec.page_size_bytes
-        num_rows = num_blocks * spec.block_size * spec.num_kv_heads
-        elem_size = get_dtype_size(spec.dtype)
-        nope_bytes = num_rows * layer.kv_lora_rank * elem_size
-        rope_bytes = num_rows * layer.qk_rope_head_dim * elem_size
-        # Both parts use the same dtype, so RoPE starts at an aligned offset.
-        nope, rope = raw_cache.split((nope_bytes, rope_bytes))
-        return nope, rope
 
     @staticmethod
     def get_impl_cls() -> type["AscendSFAImpl"]:
@@ -1491,19 +1460,16 @@ class AscendSFAImpl(MLAAttentionImpl):
             cache = kv_cache[0]
             write_slots = slots[: values.shape[0]]
             values = values.to(cache.dtype)
-            if cache.is_contiguous() or not self.enable_sparse_sfa_hif8:
-                # Upstream keeps NoPE main KV pages packed; anything that is
-                # not the HIF8 layout must merge into one flat view, and
-                # view() rejects unmergeable pages.
+            if cache.is_contiguous():
+                # Dense unpadded NoPE pages merge into one flat view.
                 torch_npu.npu_scatter_nd_update_(
                     cache.view(-1, self.kv_lora_rank),
                     write_slots.view(-1, 1),
                     values,
                 )
             else:
-                # HIF8 stores half the bytes of the bf16 latent inside the
-                # same shared physical page, so the MLA block stride is
-                # larger than the HIF8 payload.
+                # Shared physical pages (e.g. padded to KDA Mamba page size or
+                # HIF8 half-width payloads) have block_stride > logical payload.
                 write_dsa_cache(cache, values, write_slots)
             return None, None
         B = kv_no_split.shape[0]
@@ -1659,6 +1625,8 @@ class AscendSFAImpl(MLAAttentionImpl):
                 k_nope_clip_alpha=self.sfa_qsfa_k_nope_clip_alpha,
             )
             kr_cache = self.sfa_qsfa_kr_cache_dummy
+        elif self.qk_rope_head_dim == 0 and len(kv_cache) == 1:
+            kr_cache = kv_cache_nope[..., :0]
         else:
             kr_cache = kv_cache[1]
         if self.qk_rope_head_dim == 0:
@@ -1823,9 +1791,14 @@ class AscendSFAImpl(MLAAttentionImpl):
         block_table=None,
     ):
         if self.enable_sparse_sfa_turboquant:
+            kv_cache_tq = (
+                _view_cache_as_operator_pages(kv_cache[0], attn_metadata.block_size)
+                if self.qk_rope_head_dim == 0
+                else kv_cache[0]
+            )
             attn_out, _, _ = self._turboquant_sfa(
                 self._tq_rotate_query(ql_nope, q_pe),
-                kv_cache[0],
+                kv_cache_tq,
                 topk_indices,
                 attn_metadata.block_table if block_table is None else block_table,
                 actual_seq_lengths_query,
@@ -1841,8 +1814,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             return sparse_mla(ql_nope, kv_cache[0], topk_indices, attn_metadata, self.scale, hif8_scales=hif8_scales)
         if self.qk_rope_head_dim == 0:
             # Present packed NoPE cache with the logical page size used by its metadata.
-            cache = kv_cache[0]
-            kv_cache = (cache.view(-1, attn_metadata.block_size, *cache.shape[2:]), *kv_cache[1:])
+            kv_cache = (_view_cache_as_operator_pages(kv_cache[0], attn_metadata.block_size), *kv_cache[1:])
         output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,
@@ -1898,11 +1870,17 @@ class AscendSFAImpl(MLAAttentionImpl):
         packed_head_dim = self.sfa_qsfa_packed_kv_head_dim
         assert packed_kv.shape[-1] == packed_head_dim
         packed_kv = packed_kv.view(-1, packed_head_dim)
-        DeviceOperator.scatter_cache(
-            kv_cache[0].view(-1, packed_head_dim),
-            slot_mapping_sfa[: packed_kv.shape[0]].view(-1, 1),
-            packed_kv,
-        )
+        cache = kv_cache[0]
+        write_slots = slot_mapping_sfa[: packed_kv.shape[0]]
+        if cache.is_contiguous():
+            DeviceOperator.scatter_cache(
+                cache.view(-1, packed_head_dim),
+                write_slots.view(-1, 1),
+                packed_kv,
+            )
+        else:
+            assert cache.element_size() == packed_kv.element_size() == 1
+            write_dsa_cache(cache.view(torch.int8), packed_kv.view(torch.int8), write_slots)
 
     def _sync_pcp_kv_cache(self, kv_cache: tuple[torch.Tensor, ...], attn_metadata: M) -> None:
         local_slots = attn_metadata.pcp_prolog_local_slots
@@ -1915,18 +1893,32 @@ class AscendSFAImpl(MLAAttentionImpl):
         )
         # Same stream orders the fused cache write, pack, collective and scatter.
         # C8 packs quantized K, BF16 RoPE and scales into the first cache.
+        # Unified NoPE SFA (qk_rope_head_dim == 0) also carries a 1-tuple cache.
         # The remaining tensors belong to the indexer and synchronize separately.
-        main_cache = kv_cache[:1] if self.enable_sparse_sfa_c8 else kv_cache[:2]
+        if self.enable_sparse_sfa_c8:
+            main_cache: tuple[torch.Tensor, ...] = kv_cache[:1]
+        elif len(kv_cache) == 1:
+            main_cache = (kv_cache[0], kv_cache[0][..., :0])
+        else:
+            main_cache = kv_cache[:2]
         packed = copy_pcp_kv_cache(main_cache, local_slots[num_replicated_tokens:])
         group = get_pcp_group()
         gathered = group.all_gather(packed, dim=0)
         if self.enable_sparse_sfa_c8:
+            cache_bytes = main_cache[0].view(torch.int8)
+            if not cache_bytes.is_contiguous():
+                write_dsa_cache(cache_bytes, gathered.view(-1, cache_bytes.shape[-1]), global_slots)
+                return
             # Preserve packed K, RoPE and scale bytes, including FP8 storage.
             # The paired scatter writes the same payload to the same cache.
             packed_kv = gathered.unsqueeze(1)
-            cache_bytes = main_cache[0].view(torch.int8)
             key, value = packed_kv, packed_kv
             key_cache, value_cache = cache_bytes, cache_bytes
+        elif len(kv_cache) == 1 or not main_cache[0].is_contiguous():
+            write_dsa_cache(main_cache[0], gathered[:, : main_cache[0].shape[-1]], global_slots)
+            if main_cache[1].shape[-1]:
+                write_dsa_cache(main_cache[1], gathered[:, main_cache[0].shape[-1] :], global_slots)
+            return
         else:
             k_nope, k_pe = gathered.split([kv_cache[0].shape[-1], kv_cache[1].shape[-1]], dim=-1)
             key, value = k_nope.unsqueeze(1), k_pe.unsqueeze(1)

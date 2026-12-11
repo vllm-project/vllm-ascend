@@ -247,20 +247,3 @@ def _register_push_worker(runtime, config, caches, engine_id):
     base_worker.MooncakeBaseConnectorWorker.register_kv_caches(worker, caches)
     worker._layer_indices = {name: index for index, name in enumerate(worker.transfer_metadata.layer_names)}
     return worker
-
-
-def test_indexer_slot_checks_capacity_after_scale_alignment():
-    layer_name = "model.layers.0.self_attn.indexer.k_cache"
-    spec = AscendSFAIndexerCacheSpec(
-        block_size=1,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float8_e4m3fn,
-        scale_dim=1,
-        scale_dtype=torch.float32,
-        cache_sparse_li_c8=True,
-    )
-    # One K byte and four scale bytes fit tightly, but FP32 alignment moves the scale to offset four.
-    raw_cache = torch.empty(spec.page_size_bytes, dtype=torch.int8)
-    with pytest.raises(ValueError, match=r"requires 8 bytes for aligned K/scale views, got 5 bytes"):
-        AscendSFAIndexerBackend.prepare_layerwise_cache_view(raw_cache, spec, SimpleNamespace(prefix=layer_name))

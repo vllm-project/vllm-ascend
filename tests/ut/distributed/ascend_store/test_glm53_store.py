@@ -63,13 +63,16 @@ def make_glm53_plan(layer_offset=0, *, use_recoverssm=False):
 
 
 def make_glm53_caches(plan):
-    # Match the runner's padded, aliased storage and 2 MiB NPU alignment.
+    # Match the unified runner's single 2 MiB-aligned backing and shared-slot offsets.
     storage = {}
     alignment = 2 * 1024 * 1024
+    backing_size = plan.kv_cache_tensors[0].size
+    buffer = np.zeros(backing_size + alignment, dtype=np.uint8)
+    aligned_offset = -buffer.ctypes.data % alignment
+    backing = torch.from_numpy(buffer[aligned_offset : aligned_offset + backing_size])
     for tensor in plan.kv_cache_tensors:
-        buffer = np.zeros(tensor.size + alignment, dtype=np.uint8)
-        offset = -buffer.ctypes.data % alignment
-        raw = torch.from_numpy(buffer[offset : offset + tensor.size])
+        slot_bytes = plan.num_blocks * tensor.block_stride
+        raw = backing[tensor.offset : tensor.offset + slot_bytes]
         for name in get_kv_cache_tensor_layers(tensor):
             storage[name] = raw
     caches = {}
@@ -106,7 +109,7 @@ def make_glm53_caches(plan):
                 view = view.as_strided(
                     (plan.num_blocks, *shape), (spec.page_size_bytes // view.element_size(), *strides)
                 )
-                caches[name] = (view, view[..., :0]) if name.endswith(".attn") else (view,)
+                caches[name] = (view,)
     return caches
 
 

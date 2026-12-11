@@ -8,9 +8,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheTensor,
+    MambaSpec,
     compute_layout_strides,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -19,6 +21,7 @@ from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -28,6 +31,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
     register_ascend_kv_cache_specs,
@@ -129,6 +133,12 @@ def _allocate_unified(
         for name, spec in get_group_layer_layouts(group).items():
             if isinstance(spec, AscendSFAIndexerCacheSpec):
                 backend = AscendSFAIndexerBackend
+            elif isinstance(spec, AscendIndexerKPoolTailSpec):
+                backend = AscendIndexerKPoolTailBackend
+            elif isinstance(spec, MambaSpec):
+                backend = GDNAttentionBackend
+            elif isinstance(spec, AscendMLAAttentionSpec) and spec.tokens_per_state > 1:
+                backend = AscendIndexerKPoolBackend
             elif isinstance(spec, AscendMLAAttentionSpec):
                 backend = AscendSFABackend
             elif isinstance(spec, FullAttentionSpec):
@@ -528,7 +538,6 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
     "scenario",
     [
         "kimi_linear",
-        "glm5_next_text",
         "store_on_host",
         "kvpp",
         "blhnc_non_dense_main",
@@ -537,7 +546,7 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
     ],
 )
 def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypatch, scenario):
-    model_type = scenario if scenario in ("kimi_linear", "glm5_next_text") else "glm_moe_dsa"
+    model_type = "kimi_linear" if scenario == "kimi_linear" else "glm_moe_dsa"
     layout = KVCacheLayout.BLHNC if scenario == "blhnc_non_dense_main" else KVCacheLayout.LBNHC
     runtime = _make_glm_runtime(model_type=model_type, layout=layout, enable_kvpp=(scenario == "kvpp"))
     main = AscendMLAAttentionSpec(
@@ -586,7 +595,7 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     legacy.assert_called_once()
 
 
-@pytest.mark.parametrize("model_type", ["deepseek_v41", "glm_moe_dsa"])
+@pytest.mark.parametrize("model_type", ["deepseek_v41", "glm_moe_dsa", "glm5_next", "glm5_next_text", "glm5_next_mtp"])
 def test_unified_models_fail_fast_on_mismatched_descriptor_sizes(monkeypatch, model_type):
     """Unified models must never silently fall back to legacy allocation on invalid descriptors."""
     runtime = _make_glm_runtime(model_type=model_type)
@@ -768,7 +777,13 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
         resolve_kv_cache_layout,
     )
 
-    for backend in (AscendSFABackend, AscendSFAIndexerBackend, AscendDSABackend):
+    for backend in (
+        AscendSFABackend,
+        AscendSFAIndexerBackend,
+        AscendDSABackend,
+        AscendIndexerKPoolBackend,
+        AscendIndexerKPoolTailBackend,
+    ):
         assert backend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
 
     main_spec = AscendMLAAttentionSpec(
@@ -851,3 +866,116 @@ def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():
         decode_segments = worker._get_cache_transfer_segments(decode_part)
         assert len(prefill_segments) == len(decode_segments) == 1
         assert prefill_segments[0][1:] == decode_segments[0][1:]
+
+
+def test_glm5_next_multi_group_layerwise_stays_on_unified_allocator(monkeypatch):
+    """Page-strided GLM-5.3-Flash slots stay on unified allocation under multi-group layerwise reuse."""
+    runtime = _make_glm_runtime(model_type="glm5_next_text")
+    specs = {
+        "model.layers.0.linear_attn": MambaSpec(
+            block_size=8,
+            shapes=((2, 4), (2, 4, 4)),
+            dtypes=(torch.bfloat16, torch.float32),
+        ),
+        "model.layers.1.self_attn.attn": AscendMLAAttentionSpec(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=16,
+            kv_lora_rank=16,
+            qk_rope_head_dim=0,
+            dtype=torch.bfloat16,
+            model_version="glm5_next",
+            indexes_kv_by_block_stride=True,
+        ),
+        "model.layers.1.self_attn.indexer.k_cache": AscendMLAAttentionSpec(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.int8,
+            scale_dim=1,
+            scale_dtype=torch.float16,
+            model_version="glm5_next",
+            indexes_kv_by_block_stride=True,
+            tokens_per_state=2,
+        ),
+        "model.layers.1.self_attn.indexer.tail_cache": AscendIndexerKPoolTailSpec(
+            block_size=2,
+            ring_capacity=2,
+            sliding_window=2,
+            compress_ratio=2,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.float32,
+            model_version="glm5_next",
+            indexes_kv_by_block_stride=True,
+        ),
+    }
+    config = _build_glm_plan(runtime, specs, num_blocks=3)
+    assert len(config.kv_cache_groups) > 1
+    monkeypatch.setattr(attn_utils, "get_layerwise_reuse_layout", lambda *_: SimpleNamespace())
+    raw, caches = _allocate_unified(config, runtime, kernel_block_sizes=[4, 2, 8])
+    assert {part.untyped_storage().data_ptr() for parts in caches.values() for part in parts} == {
+        raw.untyped_storage().data_ptr()
+    }
+
+
+@pytest.mark.parametrize("connector", ["MooncakeConnectorV2", "MooncakePullConnector"])
+def test_mooncake_v2_registers_single_backing_for_glm5_next_pd(connector, monkeypatch):
+    """MooncakeConnectorV2 PD registration merges GLM-5.3-Flash shared slots into one registered buffer."""
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
+
+    runtime = _make_glm_runtime(model_type="glm5_next_text", connector=connector)
+    specs = {
+        "model.layers.0.linear_attn": MambaSpec(
+            block_size=8,
+            shapes=((2, 4), (2, 4, 4)),
+            dtypes=(torch.bfloat16, torch.float32),
+        ),
+        "model.layers.1.self_attn.attn": AscendMLAAttentionSpec(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=16,
+            kv_lora_rank=16,
+            qk_rope_head_dim=0,
+            dtype=torch.bfloat16,
+            model_version="glm5_next",
+            indexes_kv_by_block_stride=True,
+        ),
+        "model.layers.1.self_attn.indexer.k_cache": AscendMLAAttentionSpec(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.float8_e4m3fn,
+            scale_dim=1,
+            scale_dtype=torch.float32,
+            model_version="glm5_next",
+            indexes_kv_by_block_stride=True,
+            tokens_per_state=2,
+        ),
+        "model.layers.1.self_attn.indexer.tail_cache": AscendIndexerKPoolTailSpec(
+            block_size=2,
+            ring_capacity=2,
+            sliding_window=2,
+            compress_ratio=2,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.float32,
+            model_version="glm5_next",
+            indexes_kv_by_block_stride=True,
+        ),
+    }
+    config = _build_glm_plan(runtime, specs, num_blocks=3)
+    _, caches = _allocate_unified(config, runtime, kernel_block_sizes=[4, 2, 8])
+
+    metadata = _register_mooncake_worker(config, caches, monkeypatch)
+    regions = base_worker.collect_configured_register_regions(config, caches)
+    assert len(regions.ptrs) == 1
+    assert set(metadata.layer_names) == set(specs)
+    main_idx = metadata.layer_names.index("model.layers.1.self_attn.attn")
+    idx_idx = metadata.layer_names.index("model.layers.1.self_attn.indexer.k_cache")
+    tail_idx = metadata.layer_names.index("model.layers.1.self_attn.indexer.tail_cache")
+    assert len(metadata.kv_caches_base_addr[main_idx]) == 1
+    # FP8 KPool key + FP32 scale inside each kernel page coalesce into one page span per block.
+    assert len(metadata.kv_caches_base_addr[idx_idx]) == 1
+    assert metadata.block_size_scales[idx_idx] == [2]
+    assert metadata.block_lens[tail_idx] == [2 * 16 * 4]

@@ -227,16 +227,17 @@ def _certified_shared_slots(config, caches):
         names = descriptor.layers
         groups = {owner_groups.get(name) for name in names}
         stride, blocks = descriptor.block_stride, config.num_blocks
+        slot_bytes = stride * blocks
         if (
             len(names) < 2
             or len(groups) != len(names)
             or None in groups
             or not all(name in caches for name in names)
             or descriptor.layer_stride != 0
-            or descriptor.offset != 0
+            or descriptor.offset < 0
             or stride <= 0
             or blocks <= 0
-            or descriptor.size != stride * blocks
+            or descriptor.offset + slot_bytes > descriptor.size
         ):
             continue
         parts = [tuple(tensor for tensor in as_kv_cache_tensors(caches[name]) if tensor.numel()) for name in names]
@@ -248,10 +249,11 @@ def _certified_shared_slots(config, caches):
             continue
         ((storage, storage_bytes),) = storages
         base = (storage + KV_CACHE_BUFFER_ALIGNMENT - 1) // KV_CACHE_BUFFER_ALIGNMENT * KV_CACHE_BUFFER_ALIGNMENT
-        if base + descriptor.size > storage + storage_bytes:
+        slot_base = base + descriptor.offset
+        if base + descriptor.size > storage + storage_bytes or slot_base + slot_bytes > storage + storage_bytes:
             continue
-        if all(_uses_slot_pages(tensor, base, stride, blocks) for tensor in tensors):
-            slots.update((name, _SharedSlot(index, base, stride, blocks, owner_groups[name])) for name in names)
+        if all(_uses_slot_pages(tensor, slot_base, stride, blocks) for tensor in tensors):
+            slots.update((name, _SharedSlot(index, slot_base, stride, blocks, owner_groups[name])) for name in names)
     return slots
 
 
