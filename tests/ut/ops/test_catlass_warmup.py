@@ -82,7 +82,22 @@ def test_enumerate_qli_shapes_pcp_and_decode(monkeypatch):
         (1024, 16),
         (2048, 8),
         (2048, 16),
+        (4096, 8),
+        (4096, 16),
     ]
+
+    # Single-sequence PCP (max_num_seqs=1) cannot accumulate multi-request ceiling slack.
+    single_seq_pcp_worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=16384),
+            compilation_config=pcp_worker.vllm_config.compilation_config,
+            model_config=pcp_worker.vllm_config.model_config,
+            parallel_config=pcp_worker.vllm_config.parallel_config,
+            speculative_config=pcp_worker.vllm_config.speculative_config,
+        ),
+        model_runner=None,
+    )
+    assert max(r for r, _ in _enumerate_qli_shapes(single_seq_pcp_worker, use_pcp=True)) == 2048
 
     decode_worker = SimpleNamespace(
         vllm_config=SimpleNamespace(
@@ -304,7 +319,19 @@ def test_enumerate_mla_prolog_tokens_pcp_and_decode():
         512,
         1024,
         2048,
+        4096,
     ]
+    single_seq_pcp_worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=16384),
+            compilation_config=pcp_worker.vllm_config.compilation_config,
+            model_config=pcp_worker.vllm_config.model_config,
+            parallel_config=pcp_worker.vllm_config.parallel_config,
+            speculative_config=pcp_worker.vllm_config.speculative_config,
+        ),
+        model_runner=None,
+    )
+    assert _enumerate_mla_prolog_tokens(single_seq_pcp_worker, long_d192_supported=True)[-1] == 2048
     assert _enumerate_mla_prolog_tokens(pcp_worker, long_d192_supported=False) == [
         8,
         16,

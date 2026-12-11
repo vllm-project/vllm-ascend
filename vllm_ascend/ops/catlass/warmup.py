@@ -213,6 +213,37 @@ def _discover_qsfa_page_counts(worker: NPUWorker) -> set[int]:
     return page_counts
 
 
+def _max_pcp_local_rows(
+    *,
+    max_batched_tokens: int,
+    pcp_size: int,
+    max_num_seqs: int,
+) -> int:
+    """Return an upper bound on per-rank local rows after PCP DualChunkSwap.
+
+    Under ``PCP = P > 1``, ``PCPManager`` partitions each prefill request ``L_i``
+    into ``2 * P`` chunks of width ``ceil(L_i / (2 * P))`` and assigns two chunks
+    to each rank (ranks ``1..P-1`` receive two full chunks while rank ``0``
+    absorbs the tail slack), padding all ranks to ``max(per_rank_num_tokens)``.
+    When multiple chunked-prefill slices share a step (``max_num_seqs > 1``),
+    per-request ceiling remainders accumulate beyond ``ceil(M / P)`` (e.g.
+    ``8170 + 8214 = 16384`` at ``P = 8`` yields ``2 * (511 + 514) = 2050 > 2048``),
+    requiring the next power-of-two bucket (``4096``).
+    """
+    if pcp_size <= 1:
+        return max(1, max_batched_tokens)
+    num_chunks = 2 * pcp_size
+    if max_num_seqs <= 1:
+        return min(max_batched_tokens, max(1, 2 * ((max_batched_tokens + num_chunks - 1) // num_chunks)))
+    k = min(max_num_seqs, max_batched_tokens)
+    ceil_bound = 2 * ((max_batched_tokens + (num_chunks - 1) * k) // num_chunks)
+    slope_bound = max(
+        (2 * max_batched_tokens) // (pcp_size + 1),
+        (max_batched_tokens + pcp_size - 1) // pcp_size + k,
+    )
+    return min(max_batched_tokens, max(1, min(ceil_bound, slope_bound)))
+
+
 def _enumerate_qli_shapes(
     worker: NPUWorker,
     *,
@@ -235,7 +266,11 @@ def _enumerate_qli_shapes(
         pcp_size = max(1, int(par_cfg.prefill_context_parallel_size))
         max_local_rows = max(
             CATLASS_QLI_QUERY_BUCKET_MIN,
-            (max_batched_tokens + pcp_size - 1) // pcp_size,
+            _max_pcp_local_rows(
+                max_batched_tokens=max_batched_tokens,
+                pcp_size=pcp_size,
+                max_num_seqs=max_num_seqs,
+            ),
         )
         max_row_bucket = max(
             CATLASS_QLI_QUERY_BUCKET_MIN,
@@ -346,9 +381,14 @@ def _enumerate_mla_prolog_tokens(
             b <<= 1
         return sorted(tokens_set)
 
+    max_num_seqs = max(1, int(sched_cfg.max_num_seqs))
     max_local_rows = max(
         CATLASS_MLA_PROLOG_BUCKET_MIN,
-        (max_batched_tokens + pcp_size - 1) // pcp_size,
+        _max_pcp_local_rows(
+            max_batched_tokens=max_batched_tokens,
+            pcp_size=pcp_size,
+            max_num_seqs=max_num_seqs,
+        ),
     )
     max_row_bucket = max(
         CATLASS_MLA_PROLOG_BUCKET_MIN,
