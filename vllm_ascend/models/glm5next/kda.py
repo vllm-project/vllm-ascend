@@ -365,7 +365,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     defer_hybrid_cache_alignment = True
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
-    _project_outside_kda = False
     # Ascend RecoverSSM only implements the Triton commit path; the upstream
     # metadata builder reads this attribute when creating the commit context.
     recoverssm_backend = "triton"
@@ -569,7 +568,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # eager KDA op between captured segments. Other modes can return the
         # op's own output and skip a hidden_size-wide copy per layer.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
-        self._project_outside_kda = self.pcp_size == 1 and self.projection_tp is None
 
     def register_tilelang_kda_prefill_warmup(self, dtype: torch.dtype) -> None:
         self.tilelang_kda_prefill = None
@@ -585,7 +583,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         try:
             from vllm_ascend.ops.tilelang.kda_prefill import chunk_kda_prefill, register_kda_prefill_warmup
         except (ImportError, OSError) as exc:
-            logger.warning_once("Using CANN for GLM KDA prefill because TileLang could not load (%s).", exc)
+            logger.warning_once("Using CANN for GLM KDA prefill because TileLang could not load (%s).", str(exc))
             return
 
         state = kv_cache[1]
@@ -638,17 +636,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        if self._project_outside_kda:
-            projected = self.in_proj_qkvbfg_a(hidden_states)[0]
-            if self._needs_output_buffer:
-                # Keep the output address visible to the next captured piece.
-                normalized = projected.new_empty((projected.shape[0], self.local_projection_size))
-                torch.ops.vllm.glm5next_kda_from_projection_with_output(projected, normalized, self.prefix)
-            else:
-                normalized = torch.ops.vllm.glm5next_kda_from_projection(
-                    projected, self.local_projection_size, self.prefix
-                )
-            return self.o_proj(normalized)[0]
         if self._needs_output_buffer:
             # Allocate in the compiled graph so downstream captures retain the
             # same output address when this split op executes on each
@@ -1049,40 +1036,4 @@ direct_register_custom_op(
     op_func=glm5next_kda_forward,
     mutates_args=[],
     fake_impl=glm5next_kda_forward_fake,
-)
-
-
-def glm5next_kda_from_projection(projected: torch.Tensor, projection_size: int, layer_name: str) -> torch.Tensor:
-    layer = get_forward_context().no_compile_layers[layer_name]
-    return layer._forward_from_projection(projected)
-
-
-def glm5next_kda_from_projection_fake(projected: torch.Tensor, projection_size: int, layer_name: str) -> torch.Tensor:
-    return projected.new_empty((projected.shape[0], projection_size))
-
-
-direct_register_custom_op(
-    op_name="glm5next_kda_from_projection",
-    op_func=glm5next_kda_from_projection,
-    mutates_args=[],
-    fake_impl=glm5next_kda_from_projection_fake,
-)
-
-
-@eager_break_during_capture
-def glm5next_kda_from_projection_with_output(projected: torch.Tensor, output: torch.Tensor, layer_name: str) -> None:
-    output.copy_(glm5next_kda_from_projection(projected, output.shape[1], layer_name))
-
-
-def glm5next_kda_from_projection_with_output_fake(
-    projected: torch.Tensor, output: torch.Tensor, layer_name: str
-) -> None:
-    return
-
-
-direct_register_custom_op(
-    op_name="glm5next_kda_from_projection_with_output",
-    op_func=glm5next_kda_from_projection_with_output,
-    mutates_args=["output"],
-    fake_impl=glm5next_kda_from_projection_with_output_fake,
 )
