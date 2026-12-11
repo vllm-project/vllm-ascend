@@ -32,7 +32,27 @@ See [supported features](../../user_guide/support_matrix/supported_features.md) 
 | `Qwen3.8-Flash-Next-w4a8` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8) |
 | `Qwen3.8-Flash-Next-w4a8-mxfp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp) |
 
-The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. Both PD roles must load the same checkpoint.
+!!! note
+
+    For vLLM-Ascend v0.32.0rc, use the `v0.32.0rc` revision of `Qwen3.8-Flash-Next-w4a8` and `Qwen3.8-Flash-Next-w4a8-mxfp`. Download the checkpoint for your hardware with `--revision v0.32.0rc`:
+
+=== "A2 series / A3 series"
+
+    ```bash
+    modelscope download \
+        --model Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
+        --revision v0.32.0rc
+    ```
+
+=== "950DT products"
+
+    ```bash
+    modelscope download \
+        --model Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+        --revision v0.32.0rc
+    ```
+
+The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. For the two W4A8 checkpoints above, add `--revision v0.32.0rc` to the serving commands below when using a ModelScope model ID. Both PD roles must load the same checkpoint and revision.
 
 ## 4 Installation
 
