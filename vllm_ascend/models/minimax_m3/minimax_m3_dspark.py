@@ -12,6 +12,7 @@ Draft configuration and quantization metadata use upstream normalization.
 """
 
 from copy import copy
+from typing import cast
 
 import torch.nn.functional as F
 from torch import Tensor, nn
@@ -28,7 +29,7 @@ from vllm.models.minimax_m3.common.dspark import MiniMaxM3DSparkForCausalLM
 
 from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3MLP
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
-from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor
+from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, AscendParallelLMHead
 
 PREFIX = "language_model.model.dspark."
 MXFP8_GROUP_SIZE = 32
@@ -243,7 +244,6 @@ class MiniMaxFlashDSparkForCausalLM(AscendQwen3DSparkForCausalLM):
         return super().load_weights(normalized)
 
     def compute_draft_logits_for_owner_rows(self, padded_hidden_states: Tensor, owner_rows: int) -> Tensor:
-        processor = self.logits_processor
-        if not isinstance(processor, AscendLogitsProcessor):
-            return super().compute_draft_logits(padded_hidden_states)[:owner_rows]
-        return processor.forward_for_owner_rows(self.lm_head, padded_hidden_states, owner_rows)
+        processor = cast(AscendLogitsProcessor, self.logits_processor)
+        lm_head = cast(AscendParallelLMHead, self.lm_head)
+        return processor.forward_for_owner_rows(lm_head, padded_hidden_states, owner_rows)

@@ -538,9 +538,8 @@ def lmhead_all_to_all(
     output = torch.empty_like(input_)
     dist.all_to_all_single(output, input_, group=comm_group.device_group)
     if owner_rows is not None:
-        # Different DP owners may have different live rows. Trim only after
-        # the fixed-size cross-DP exchange has finished routing these rows.
-        output = output[:, :owner_rows, :]
+        # Trim after the fixed-size DP exchange. Live rows can differ across DP owners.
+        output = output[:, :owner_rows]
     # [P, N/P, V/P] -> [N/P, P, V/P] -> [N/P, V]
     return output.permute(1, 0, 2).contiguous().view(-1, world_size * vocab_per_partition)
 
@@ -572,8 +571,7 @@ def gather_lm_head_outputs(
         exchanged = lmhead_all_to_all(output.flatten(1), group, owner_rows=owner_rows)
         output = exchanged.reshape(exchanged.shape[0], output.shape[1] * group.world_size, *output.shape[2:])
         if output_gather_group is not None and output_gather_group.world_size > 1:
-            # The outer TP group contains the same DP owner's row set on
-            # every participant, so it can communicate only the live rows.
+            # All TP ranks in this group have the same owner's rows.
             output = output_gather_group.all_gather(output.contiguous(), dim=1 - output.ndim)
         return output
     # Use the same vocabulary/candidate axis for [rows, vocab] logits and
@@ -667,15 +665,11 @@ class AscendLogitsProcessor(LogitsProcessor):
         padded_hidden_states: torch.Tensor,
         owner_rows: int,
     ) -> torch.Tensor:
-        """Return full active logits for a draft head with mirrored TP rows."""
-        if (
-            lm_head.parallel_mode is not VocabParallelMode.FINE_GRAINED
-            or self.logits_as_input
-            or self.scale != 1.0
-            or self.soft_cap is not None
-        ):
-            return self(lm_head, padded_hidden_states)[:owner_rows]
-        return self._get_logits_lmheadtp(padded_hidden_states, lm_head, None, owner_rows=owner_rows)
+        """Score this DP owner's live rows with the fine-grained DSpark head."""
+        logits = self._get_logits_lmheadtp(padded_hidden_states, lm_head, None, owner_rows=owner_rows)
+        if self.scale != 1.0:
+            logits *= self.scale
+        return logits
 
     def _get_logits_normal(
         self,

@@ -146,9 +146,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             if num_logits < capacity:
                 # Zero rows carry no draft token; they are trimmed back off.
                 padded = torch.nn.functional.pad(hidden_states, (0, 0, 0, capacity - num_logits))
+                # Idle owners keep a nonempty outer collective.
                 if compute_owner_rows is not None and num_logits > 0:
-                    # The pre-pad tensor shape fixes this count for the graph
-                    # capture bucket. Mirrored TP ranks own the same rows.
                     return compute_owner_rows(padded, num_logits)
             return original(padded)[:num_logits]
 
