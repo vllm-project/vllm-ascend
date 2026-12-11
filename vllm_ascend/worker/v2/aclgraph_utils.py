@@ -96,6 +96,11 @@ class AscendGraphManagerMixin:
 class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
 
+    # The upstream manager creates both dictionaries. Ascend substitutes
+    # NPUGraph/UpdatableGraph for the CUDA graph value at runtime.
+    graphs: dict[BatchExecutionDescriptor, Any]
+    _capture_descs: dict[CUDAGraphMode, list[BatchExecutionDescriptor]]
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -310,6 +315,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             self.graphs = {}
             self._capture_descs = {CUDAGraphMode.FULL: descriptors}
             capture(*args, **kwargs)
+            # Qwen3.5-9B has eight Full Attention layers and 24 GDN layers.
             if len(layers) == 8:
                 groups = [
                     i

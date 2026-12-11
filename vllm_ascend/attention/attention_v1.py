@@ -731,6 +731,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         layers = shared_prefix_decode.captured_prefix_layers.get()
         if (
             layers is not None
+            and self._layer_name is not None
             and layer is None
             and self.sliding_window is None
             and not self.enable_c8_quant
