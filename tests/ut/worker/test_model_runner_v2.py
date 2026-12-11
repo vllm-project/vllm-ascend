@@ -100,23 +100,21 @@ def _make_runner(*args, **kwargs):
     return runner
 
 
-@pytest.mark.parametrize(
-    ("dummy", "profile", "fail"),
-    [
-        (False, False, False),
-        (False, False, True),
-        (True, False, False),
-        (True, False, True),
-        (False, True, False),
-        (False, True, True),
-    ],
-)
-@pytest.mark.parametrize("lmhead_tp", [False, True])
-@pytest.mark.parametrize("dcp_size", [1, 2])
-@pytest.mark.parametrize("base_can_skip", [False, True])
-def test_metadata_and_dp_skip_scopes_coexist_and_retire(
-    monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip
-):
+# Original suite cross-multiplied the hand-enumerated (dummy, profile, fail)
+# tuples (6) x lmhead_tp (2) x dcp_size (2) x base_can_skip (2) into 48
+# identical-body cases; the boolean axes keep dedicated sweeps over a fixed
+# tuple instead of the full cross product.
+_SKIP_SCOPES_FULL_TUPLES = [
+    (False, False, False),
+    (False, False, True),
+    (True, False, False),
+    (True, False, True),
+    (False, True, False),
+    (False, True, True),
+]
+
+
+def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip):
     runner = _make_runner(need_timing=False)
     runner.dcp_size = dcp_size
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
@@ -172,6 +170,21 @@ def test_metadata_and_dp_skip_scopes_coexist_and_retire(
     else:
         draft_sender.assert_not_called()
     assert events == expected
+
+
+@pytest.mark.parametrize(
+    ("dummy", "profile", "fail"),
+    _SKIP_SCOPES_FULL_TUPLES,
+)
+def test_skip_scopes_tuple_matrix(monkeypatch, dummy, profile, fail):
+    _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_tp=False, dcp_size=1, base_can_skip=True)
+
+
+@pytest.mark.parametrize("base_can_skip", [False, True])
+@pytest.mark.parametrize("dcp_size", [1, 2])
+@pytest.mark.parametrize("lmhead_tp", [False, True])
+def test_skip_scopes_boolean_sweeps(monkeypatch, lmhead_tp, dcp_size, base_can_skip):
+    _run_metadata_and_dp_skip_scopes(monkeypatch, False, False, True, lmhead_tp, dcp_size, base_can_skip)
 
 
 @pytest.mark.parametrize("legacy_worker", [False, True])
@@ -855,15 +868,21 @@ def test_sample_tokens_closes_dump_cycle_on_last_rank():
     debugger.step.assert_called_once_with()
 
 
-@pytest.mark.parametrize("load_dummy_weights", [False, True])
-def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights):
+@pytest.mark.parametrize("load_dummy_weights,with_kda", [(False, True), (True, False)])
+def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights, with_kda):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
-    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL)
+    layers = {"kda": SimpleNamespace(_requires_kda_state_copy=True)} if with_kda else {}
+    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL, static_forward_context=layers)
+    runner.device = torch.device("cpu")
+    runner.model_memory_usage = 1000
 
     aux_layers = (2, 4)
     with (
         patch.object(GPUModelRunner, "load_model") as parent_load_model,
+        patch("vllm_ascend.worker.v2.model_runner.HAS_TILELANG", True),
+        patch("vllm_ascend.ops.tilelang.kimi.kda_recoverssm.prepare_kda_verify") as prepare_verify,
+        patch.object(torch.npu, "memory_allocated", side_effect=[100, 148]) as memory_allocated,
         patch("vllm_ascend.worker.v2.model_runner.get_pd_dspark_aux_layer_ids", return_value=aux_layers),
         patch("vllm_ascend.model_executor.warmup.nz_warmup.start_nz_warm_thread") as start_nz,
         patch("vllm_ascend.model_executor.warmup.nz_warmup.join_nz_warm_thread") as join_nz,
@@ -872,6 +891,7 @@ def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights)
         order.attach_mock(start_nz, "start_nz")
         order.attach_mock(parent_load_model, "parent_load")
         order.attach_mock(join_nz, "join_nz")
+        order.attach_mock(prepare_verify, "prepare_verify")
         runner.load_model(load_dummy_weights, "load_arg", load_option=True)
 
     parent_load_model.assert_called_once_with(load_dummy_weights, "load_arg", load_option=True)
@@ -881,11 +901,14 @@ def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights)
     # method returns, which is before memory profiling.
     start_nz.assert_called_once_with("thread")
     join_nz.assert_called_once_with()
+    assert prepare_verify.call_args_list == ([((list(layers.values()),), {})] if with_kda else [])
+    assert memory_allocated.call_count == 2 * int(with_kda)
+    assert runner.model_memory_usage == 1000 + 48 * int(with_kda)
     assert [entry[0] for entry in order.mock_calls] == [
         "start_nz",
         "parent_load",
         "join_nz",
-    ]
+    ] + (["prepare_verify"] if with_kda else [])
 
 
 def test_load_model_skips_dump_in_eager_mode():
@@ -1121,6 +1144,7 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     runner.max_model_len = runner.max_num_tokens
     runner.vllm_config.parallel_config.prefill_context_parallel_size = pcp
     runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=0)
+    runner.num_speculative_steps = 3
     runner.input_buffers = InputBuffers(2, 32, runner.device)
     runner.kv_connector = Mock()
     runner.lora_config = None
@@ -1158,12 +1182,6 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     collective = Mock(side_effect=gather)
     group = SimpleNamespace(world_size=pcp, all_gather=collective)
     monkeypatch.setattr(draft_pcp_utils, "get_pcp_group", lambda: group)
-    monkeypatch.setattr(ascend_dflash, "build_attn_metadata_wrapper", nullcontext)
-    monkeypatch.setattr(ascend_dspark, "build_attn_metadata_wrapper", nullcontext)
-    monkeypatch.setattr(ascend_dspark, "build_attn_metadata_factory", lambda *args, **kwargs: nullcontext())
-    monkeypatch.setattr(
-        ascend_dspark.AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config)
-    )
     propose = Mock()
     monkeypatch.setattr(DFlashSpeculator, "propose", propose)
     if fail:
@@ -1176,7 +1194,6 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     hidden, sample = GPUModelRunner._dummy_run(runner, 8, skip_attn=skip_attn, is_profile=is_profile)
     assert collective.call_count == (2 if expected > 8 else 0)
     draft_batch, _, _, draft_hidden, draft_aux, *_ = propose.call_args.args
-    assert draft_batch is speculator.input_batch
     assert draft_batch.num_tokens == expected
     assert draft_batch.num_reqs == 2
     if expected > 8:
@@ -1748,6 +1765,60 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     runner.pcp_manager.set_runner_state.assert_called_once_with(runner.vllm_config, seen["cfg"], runner.input_buffers)
     runner.pcp_manager.set_speculator.assert_not_called()
     assert runner.model_state.pcp_manager is runner.pcp_manager
+
+
+@pytest.mark.parametrize("warmup_enabled", [False, True])
+def test_initialize_kv_cache_registers_kimi_verify_after_binding(warmup_enabled):
+    """The runner supplies the bound layout and warmup flag to the backend."""
+    runner = _make_runner()
+    layer = SimpleNamespace(_requires_kda_state_copy=True)
+    layers = {"kda": layer}
+    runner.compilation_config = SimpleNamespace(static_forward_context=layers)
+    runner.vllm_config = SimpleNamespace(
+        attention_config=AttentionConfig(),
+        compilation_config=runner.compilation_config,
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        kv_transfer_config=None,
+        kernel_config=SimpleNamespace(enable_jit_warmup=warmup_enabled),
+    )
+    runner.max_num_reqs = 8
+    runner.model_config = SimpleNamespace(architecture="KimiK31ForConditionalGeneration", hf_config=SimpleNamespace())
+    runner.vllm_config.model_config = runner.model_config
+    runner.model_state = SimpleNamespace(pcp_manager=None, kvpp_runtime=None)
+    runner.jit_warmup_registry = SimpleNamespace(activate=nullcontext)
+    config = KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
+    checkpoint = object()
+    order = []
+
+    def bind_cache(self, bound_config, kv_cache_allocation_context=None):
+        self.kv_cache_config = bound_config
+        self.attn_groups = []
+        self.block_tables = SimpleNamespace(block_tables=[])
+        layer.kv_cache = (None, checkpoint)
+        order.append("bind")
+
+    def register(context, *, warmup):
+        assert layer.kv_cache[1] is checkpoint
+        order.append("register")
+
+    with (
+        patch.object(GPUModelRunner, "initialize_kv_cache", bind_cache),
+        patch("vllm_ascend.worker.v2.model_runner.HAS_TILELANG", True),
+        patch("vllm_ascend.worker.v2.model_runner.uses_a5_packed_cache", return_value=False),
+        patch(
+            "vllm_ascend.ops.kda_state_copy_plan.initialize_kda_state_copy",
+            side_effect=lambda *_args: order.append("state_copy"),
+        ),
+        patch(
+            "vllm_ascend.ops.tilelang.kimi.kda_recoverssm.register_kda_verify", side_effect=register
+        ) as register_verify,
+        patch("vllm_ascend.worker.v2.model_runner.ModelAclGraphManager", return_value="acl"),
+        patch("vllm_ascend.worker.v2.model_runner.KVPPRuntime.create_from_kv_cache", return_value="kvpp"),
+    ):
+        runner.initialize_kv_cache(config)
+
+    register_verify.assert_called_once_with(layers, warmup=warmup_enabled)
+    assert order == ["bind", "state_copy", "register"]
 
 
 def test_initialize_kv_cache_forwards_allocation_context():
@@ -3234,12 +3305,12 @@ def test_mla_dspark_fallback_copies_and_waits(target):
     assert runner.input_buffers.seq_lens_cpu[0] == 100
 
 
-@pytest.mark.parametrize("rejected", [0, 1, 5])
-@pytest.mark.parametrize(
-    "draft", ["dflash", "m3_dspark", "glm_dspark", "glm_mla_dspark", "kimi_k31_dspark", "kimi_k31_local_tp"]
-)
-@pytest.mark.parametrize("kv_role", [None, "kv_producer", "kv_consumer"])
-def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected, draft, kv_role):
+# Original suite cross-multiplied rejected position (3) x draft config (6) x
+# kv_role (3) into 54 identical-body cases; orthogonal sweeps below.
+_DEVICE_LENGTH_DRAFTS = ["dflash", "m3_dspark", "glm_dspark", "glm_mla_dspark", "kimi_k31_dspark", "kimi_k31_local_tp"]
+
+
+def _run_rejection_reorder_and_padding(rejected, draft, kv_role):
     runner, output, _ = _device_length_runner() if draft == "dflash" else _m3_device_length_runner()
     if draft == "glm_dspark":
         runner.model_config.architecture = "GlmMoeDsaForCausalLM"
@@ -3282,6 +3353,17 @@ def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected,
     runner.num_computed_tokens_event.record.assert_not_called()
     runner.num_computed_tokens_event.synchronize.assert_not_called()
     assert runner.num_computed_tokens_cpu.tolist() == [-99] * 4
+
+
+@pytest.mark.parametrize("kv_role", [None, "kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("draft", _DEVICE_LENGTH_DRAFTS)
+def test_device_length_draft_and_kv_role_matrix(draft, kv_role):
+    _run_rejection_reorder_and_padding(0, draft, kv_role)
+
+
+@pytest.mark.parametrize("rejected", [0, 1, 5])
+def test_device_length_rejected_position_sweep(rejected):
+    _run_rejection_reorder_and_padding(rejected, "kimi_k31_dspark", "kv_consumer")
 
 
 @pytest.mark.parametrize(

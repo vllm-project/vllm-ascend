@@ -239,8 +239,8 @@ public:
                     for (uint32_t tokenBatchIdx = 0; tokenBatchIdx < cubeBlockScheduler.tokenBatch; tokenBatchIdx++) {
                         uint32_t batchIdx = isVariedLen ? tokenBatchIdx : shapeBatchIdx;
                         uint32_t chunkOffset = isVariedLen ? gmNumChunks.GetValue(tokenBatchIdx) : 0;
-                        uint64_t initialStateOffset = (static_cast<uint64_t>(batchIdx) * vNumHead + vHeadIdx) * stateBlockSize;
-                        uint64_t hOffset = (static_cast<uint64_t>(shapeBatchIdx) * vNumHead * totalChunks + static_cast<uint64_t>(vHeadIdx) * totalChunks + chunkOffset) * stateBlockSize;
+                        uint32_t initialStateOffset = (batchIdx * vNumHead + vHeadIdx) * stateBlockSize;
+                        uint32_t hOffset = (shapeBatchIdx * vNumHead * totalChunks + vHeadIdx * totalChunks + chunkOffset) * stateBlockSize;
                         AscendC::LocalTensor<ElementInitialState> stateUbTensor = pingpongFlag ? stateUbTensorPing : stateUbTensorPong;
                         AscendC::LocalTensor<ElementH> hUbTensor = pingpongFlag ? hUbTensorPing : hUbTensorPong;
                         auto event_id = pingpongFlag ? EVENT_ID1 : EVENT_ID0;
@@ -433,8 +433,8 @@ public:
                         for (uint32_t tokenBatchIdx = 0; tokenBatchIdx < vecBlockScheduler.tokenBatch; tokenBatchIdx++) {
                             uint32_t batchIdx = isVariedLen ? tokenBatchIdx : shapeBatchIdx;
                             uint32_t chunkOffset = isVariedLen ? gmNumChunks.GetValue(tokenBatchIdx) : 0;
-                            uint64_t initialStateSrcOffset = (static_cast<uint64_t>(batchIdx) * vNumHead + vHeadIdx) * kHeadDim * initalStateStride0;
-                            uint64_t hOffset = (static_cast<uint64_t>(shapeBatchIdx) * vNumHead * totalChunks + static_cast<uint64_t>(vHeadIdx) * totalChunks + chunkOffset) * stateBlockSize;
+                            uint32_t initialStateSrcOffset = (batchIdx * vNumHead + vHeadIdx) * kHeadDim * initalStateStride0;
+                            uint32_t hOffset = (shapeBatchIdx * vNumHead * totalChunks + vHeadIdx * totalChunks + chunkOffset) * stateBlockSize;
                             AscendC::LocalTensor<ElementInitialState> stateUbTensor = pingpongFlag ? stateUbTensorPing : stateUbTensorPong;
                             AscendC::LocalTensor<ElementH> hUbTensor = pingpongFlag ? hUbTensorPing : hUbTensorPong;
                             auto event_id = pingpongFlag ? EVENT_ID1 : EVENT_ID0;

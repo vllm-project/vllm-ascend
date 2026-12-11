@@ -300,12 +300,14 @@ Check MemCache dependency versions in Section 5.5. Budget pool DRAM and UBS IO m
 ### 4.4 Verify the GBSA interface
 
 Qwen3.8-Flash-Next uses the `cann_ops_transformer` Python interface for standard GBSA Decode
-and Union GBSA Prefill. After installing the CANN ops package for your device and initializing
+and Union GBSA Prefill. Prefill also requires the CANN ops-nn `union_sparse_gen` interface
+to prepare the Union indices, counts, and mask. After installing the CANN ops package for your device and initializing
 the CANN and ATB environments, run this check in the same shell you will use to start
 `vllm serve`. For Docker installations, run it inside the serving container.
 
 ```bash
 python -c "from cann_ops_transformer.ops.attention.generic_block_sparse_attention import generic_block_sparse_attention"
+python -c "from cann_ops_nn import union_sparse_gen"
 ```
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }

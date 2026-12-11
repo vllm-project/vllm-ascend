@@ -16,6 +16,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace, launch_kda_chunked_verify
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
 from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, get_vectorcore_num, init_device_properties_triton
@@ -552,6 +553,7 @@ def kda_recoverssm_verify(
     out: torch.Tensor | None = None,
     decay_cache: torch.Tensor,
     normalized_key_cache: torch.Tensor,
+    chunked_workspace: KDAChunkedVerifyWorkspace | None = None,
 ) -> torch.Tensor:
     """Verify a KDA speculative window without modifying its checkpoint."""
     if q.ndim != 4 or q.shape[0] != 1:
@@ -572,7 +574,11 @@ def kda_recoverssm_verify(
         key_dim,
     ):
         raise ValueError("KDA RecoverSSM checkpoint shape is incompatible")
+    if state_indices.ndim != 1:
+        raise ValueError("KDA RecoverSSM state indices must have shape [batch]")
     batch = state_indices.shape[0]
+    if query_start_loc.ndim != 1 or query_start_loc.numel() != batch + 1:
+        raise ValueError("KDA RecoverSSM query offsets must have shape [batch + 1]")
     if correction_cache.ndim != 4 or correction_cache.shape[0] < batch:
         raise ValueError("KDA RecoverSSM records must cover every speculative request")
     record_capacity = correction_cache.shape[0]
@@ -603,8 +609,6 @@ def kda_recoverssm_verify(
         raise ValueError("KDA RecoverSSM gate parameters are incompatible")
     if not A_log.is_contiguous() or not dt_bias.is_contiguous():
         raise ValueError("KDA RecoverSSM gate parameters must be contiguous")
-    if query_start_loc.shape[0] != batch + 1:
-        raise ValueError("KDA RecoverSSM query metadata is incompatible")
     if total_tokens > batch * spec_query_len:
         raise ValueError("KDA RecoverSSM speculative decode input exceeds its activation capacity")
     if out is None:
@@ -635,6 +639,34 @@ def kda_recoverssm_verify(
     ):
         raise ValueError("KDA RecoverSSM inputs must be on the same device")
     if total_tokens == 0:
+        return out
+
+    if (
+        chunked_workspace is not None
+        and lower_bound is not None
+        and chunked_workspace.supports(q, k, v, checkpoint_state, batch, spec_query_len, lower_bound)
+    ):
+        launch_kda_chunked_verify(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            A_log,
+            dt_bias,
+            lower_bound,
+            checkpoint_state,
+            correction_cache,
+            kg_cache,
+            query_start_loc,
+            state_indices,
+            out,
+            chunked_workspace,
+            batch=batch,
+            window=spec_query_len,
+            decay_cache=decay_cache,
+            normalized_key_cache=normalized_key_cache,
+        )
         return out
 
     block_k = triton.next_power_of_2(key_dim)
