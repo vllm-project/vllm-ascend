@@ -2,7 +2,7 @@ import importlib
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import torch
 from vllm.config import CacheConfig, ModelConfig, ParallelConfig, ProfilerConfig, VllmConfig
@@ -1725,8 +1725,9 @@ class TestNPUWorker(TestBase):
 
             # Setup allocator mock
             mock_allocator = MagicMock()
-            mock_context = MagicMock()
-            mock_allocator.use_memory_pool.return_value = mock_context
+            kv_cache_context = MagicMock()
+            runtime_context = MagicMock()
+            mock_allocator.use_memory_pool.side_effect = [kv_cache_context, runtime_context]
             mock_allocator_class.get_instance.return_value = mock_allocator
 
             # Create mock kv_cache_config
@@ -1737,15 +1738,20 @@ class TestNPUWorker(TestBase):
             worker.cache_config = worker.vllm_config.cache_config
             worker.initialize_from_config(mock_kv_cache_config)
 
-            # Verify the kv_cache pool is created but not entered by the worker.
-            # Model runners enter it only around backing cache allocation.
-            mock_allocator_class.get_instance.assert_called_once()
-            mock_allocator.use_memory_pool.assert_called_once_with(tag="kv_cache")
-            mock_context.__enter__.assert_not_called()
-            mock_context.__exit__.assert_not_called()
+            # KV backing stays in the inner kv_cache pool; init metadata uses
+            # the outer runtime pool, matching upstream.
+            assert mock_allocator_class.get_instance.call_count == 2
+            assert mock_allocator.use_memory_pool.call_args_list == [
+                call(tag="kv_cache"),
+                call(tag="runtime"),
+            ]
+            kv_cache_context.__enter__.assert_not_called()
+            kv_cache_context.__exit__.assert_not_called()
+            runtime_context.__enter__.assert_called_once_with()
+            runtime_context.__exit__.assert_called_once()
             worker.model_runner.initialize_kv_cache.assert_called_once_with(
                 mock_kv_cache_config,
-                kv_cache_allocation_context=mock_context,
+                kv_cache_allocation_context=kv_cache_context,
             )
 
     def test_acl_graph_sleep_wakeup_manager_sleep_resets_acl_graph_state(self):

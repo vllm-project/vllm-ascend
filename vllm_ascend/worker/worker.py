@@ -1408,13 +1408,12 @@ class NPUWorker(GPUWorker):
                 reuse_layout.independent_layers,
             )
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
-        # Restrict the discardable kv_cache pool to backing cache allocations.
-        # Persistent metadata created during initialize_kv_cache must stay
-        # outside this pool so sleep/wake does not drop its contents.
-        self.model_runner.initialize_kv_cache(
-            kv_cache_config,
-            kv_cache_allocation_context=self._maybe_get_memory_pool_context(tag="kv_cache"),
-        )
+        allocation_context = self._maybe_get_memory_pool_context(tag="kv_cache")
+        with self._maybe_get_memory_pool_context(tag="runtime"):
+            self.model_runner.initialize_kv_cache(
+                kv_cache_config,
+                kv_cache_allocation_context=allocation_context,
+            )
 
         from vllm_ascend.worker.v2.kv_connector import maybe_wrap_c8_v_scale_connector
 
