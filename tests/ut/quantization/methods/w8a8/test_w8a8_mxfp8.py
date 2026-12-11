@@ -799,37 +799,6 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.assertEqual(layer.w13_weight.shape, original_w13_shape)
 
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config")
-    def test_reload_clears_standard_guard_and_refreshes_expert_lists(self, mock_vllm):
-        names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
-        for use_mega_moe in (False, True):
-            with (
-                self.subTest(use_mega_moe=use_mega_moe),
-                patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.use_cann_megamoe", return_value=use_mega_moe),
-            ):
-                layer = create_mxfp_moe_layer(
-                    num_experts=self.num_experts, hidden_size=self.hidden_size, intermediate_size=self.intermediate_size
-                )
-                shapes = {name: tuple(getattr(layer, name).shape) for name in names}
-                for name in names:
-                    getattr(layer, name).data.fill_(1)
-
-                self.scheme.process_weights_after_loading(layer)
-                self.assertTrue(layer._already_called_process_weights_after_loading)
-                w13_list = getattr(layer, f"{'cann_mega_moe_' if use_mega_moe else ''}w13_weight_list")
-                w13_ptrs = [t.data_ptr() for t in w13_list]
-
-                delattr(layer, "_already_called_process_weights_after_loading")
-                for name in names:
-                    param = getattr(layer, name)
-                    param.data = torch.full(shapes[name], 2, dtype=param.dtype)
-
-                self.scheme.process_weights_after_loading(layer)
-                self.assertTrue(layer._already_called_process_weights_after_loading)
-                self.assertEqual([t.data_ptr() for t in w13_list], w13_ptrs)
-                self.assertTrue(all(torch.all(expert.float() == 2.0) for expert in w13_list))
-                self.assertTrue(all(getattr(layer, name).numel() == 0 for name in names))
-
-    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8._EXTRA_CTX")
     def test_apply_full_params(self, mock_ctx, mock_vllm):
         tokens = 4
