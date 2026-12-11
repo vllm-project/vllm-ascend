@@ -122,6 +122,8 @@ class EngramModelState(AscendModelState):
             self.decoder_replay_state.keeps_rows[req_index] = params is not None and (
                 params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None
             )
+            self.decoder_replay_state.has_mm_req[req_index] = bool(getattr(new_req_data, "mm_features", None))
+            self.decoder_replay_state.decoder_skipped_until[req_index] = 0
 
     def finish_execution(self, *, failed: bool) -> None:
         # Engram owns its lookup buffers and events. Keep their retirement
