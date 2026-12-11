@@ -7,6 +7,7 @@ from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, lora_linear
+from vllm_ascend.lora.prompt_logits_rows import in_prompt_logits, prompt_logits_start
 from vllm_ascend.lora.utils import refresh_all_lora_classes
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
@@ -627,19 +628,20 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         x = x.view(-1, x.shape[-1])
         r = lora_b_stacked.size(-1)
 
-        # _sampler_indices holds one entry per request, so it is only valid for
-        # the first indices_len[1] rows. Batched prompt logits hand us one row
-        # per token instead, and reading past that region returns the
-        # torch.empty leftovers -> bgmv faults. Those extra rows are prompt
-        # tokens, so take them from the per-token mapping; anything it does not
-        # cover is reset to -1 (skipped by the kernels) in the reusable buffer.
-        if x.size(0) <= (self.indices_len[1] or 0):
+        # _sampler_indices holds one entry per sampled row and only the first
+        # indices_len[1] entries are written; prompt logits instead hand us a
+        # slice of the batch's token rows. The prompt-logprobs patch publishes
+        # that slice's start row, so map it through the per-token buffer. With
+        # no row mapping, skip the delta instead of reading the uninitialized
+        # sampler tail (bgmv 507057 / 507035).
+        prompt_start = prompt_logits_start()
+        if prompt_start is not None and prompt_start + x.size(0) <= (self.indices_len[0] or 0):
+            indices = self._token_lora_indices[prompt_start : prompt_start + x.size(0)]
+        elif not in_prompt_logits() and x.size(0) == (self.indices_len[1] or 0):
             indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
         else:
             indices = self._logits_indices_buffer[: x.size(0)]
-            token_len = min(x.size(0), self.indices_len[0] or 0)
-            indices[:token_len].copy_(self._token_lora_indices[:token_len])
-            indices[token_len:].fill_(-1)
+            indices.fill_(-1)
 
         if y.size(1) < r:
             # Ascend bgmv_expand requires hidden_out >= hidden_in (LoRA rank).

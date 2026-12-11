@@ -66,3 +66,7 @@ import vllm_ascend.patch.worker.patch_dspark  # noqa
 import vllm_ascend.patch.worker.patch_v2_static_kernel  # noqa
 
 import vllm_ascend.patch.worker.patch_external_weight_filter  # noqa
+
+# Publishes the prompt-logit row range so the LoRA logits wrapper maps prompt
+# rows to the right adapter (see lora/prompt_logits_rows.py).
+import vllm_ascend.patch.worker.patch_prompt_logprobs  # noqa
