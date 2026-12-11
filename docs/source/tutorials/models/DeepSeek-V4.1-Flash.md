@@ -3415,10 +3415,10 @@ With multiple pipeline stages or context parallelism enabled, the indexer uses Q
 
 For disaggregated serving, set the same backend option on the Prefill worker
 to enable MQA and DeepSelect for eager, causal, pure Prefill batches. The
-Prefill worker uses the non-paged dense and sparse MQA APIs from DeepGEMM.
-It gathers compressed index K from the page table and scores query chunks
-with per-token causal bounds. Older wheels without these APIs and batches
-containing both Prefill and Decode requests use QLI/QSLI.
+Prefill and Decode workers share the paged dense and sparse DeepGEMM APIs.
+Without a graph plan, the indexer splits large query batches to bound the
+logits workspace. Each query keeps its request's page table and its own
+causal bound. Batches containing both Prefill and Decode requests use QLI/QSLI.
 
 vLLM Ascend includes the C1 candidate-block kernels from
 [DeepInfer a679bb86](https://github.com/deepseek-ai/DeepInfer/tree/a679bb86ce36e883a98a97733492b686e5b9a08e).
