@@ -68,6 +68,28 @@ def request_output_len(request) -> int:
     return int(num_output_tokens)
 
 
+_PROMPT_KEY_ATTR = "history_prompt_key"
+
+
+def cached_prompt_key(request) -> int:
+    """Return the request's prompt hash, computing and memoizing it once.
+
+    The waiting-queue selection scan calls this for every waiting request on
+    every schedule() step; without memoization the same prompt would be
+    re-hashed step after step (an O(prompt_tokens) cost repeated per request
+    per step). SGLang pre-computes the equivalent key once at request
+    arrival; lazy memoization on the first scan keeps ``add_request``
+    hash-free and reaches the same one-hash-per-request budget. Upstream
+    ``Request`` is a plain class, so the extra attribute is safe to add, and
+    a prompt never changes after creation.
+    """
+    key = getattr(request, _PROMPT_KEY_ATTR, None)
+    if key is None:
+        key = prompt_key(request.prompt_token_ids)
+        setattr(request, _PROMPT_KEY_ATTR, key)
+    return key
+
+
 def retraction_key(request) -> float:
     """Estimated KV footprint of a running request (SGLang's ``per_token_num``).
 
@@ -174,7 +196,7 @@ class HistoryReqLensRequestQueue(RequestQueue):
         best_request: Request | None = None
         best_pred = -1.0
         for request in self._waiting:
-            pred = self.db.predict(prompt_key(request.prompt_token_ids))
+            pred = self.db.predict(cached_prompt_key(request))
             if pred is None:
                 pred = 0.0
             # Strictly greater keeps the earliest request on ties (FCFS).
@@ -192,7 +214,7 @@ class HistoryReqLensRequestQueue(RequestQueue):
         the value on a fresh hit and keeps the old prediction on a miss,
         mirroring SGLang.
         """
-        predicted = self.db.predict(prompt_key(request.prompt_token_ids))
+        predicted = self.db.predict(cached_prompt_key(request))
         if predicted is None:
             self.db.miss_count += 1
         else:
@@ -290,7 +312,7 @@ class HistoryReqLensRequestQueue(RequestQueue):
             self._waiting.insert(0, request)
         self._maybe_log_stats()
 
-    def prepend_requests(self, requests: RequestQueue) -> None:
+    def prepend_requests(self, requests: Iterable[Request]) -> None:
         for request in requests:
             self.prepend_request(request)
 
@@ -361,7 +383,8 @@ class RetractOrderRunningList(list):
       ``Scheduler.reset_prefix_cache`` relies on: it drains ``running`` with
       bare ``pop()`` calls and needs reverse order so preempted requests are
       re-admitted FIFO;
-    - any other mutation clears the pin, so a victim selected by an aborted
+    - any other mutation clears the pin, and ``clear_step_schedule`` drops it
+      at the start of every schedule(), so a victim selected by an aborted
       preemption attempt (``_request_blocks_can_be_freed`` said no) can never
       be popped by a later unrelated ``pop()``.
     """
@@ -376,8 +399,16 @@ class RetractOrderRunningList(list):
         self._scheduled_this_step: set[str] = set()
 
     def clear_step_schedule(self) -> None:
-        """Reset the scheduled-this-step set at the start of each schedule()."""
+        """Reset per-step state at the start of each schedule().
+
+        The victim pin must not outlive the schedule() call that created it:
+        an aborted preemption attempt (``_request_blocks_can_be_freed`` said
+        no) leaves its victim pinned, and a pin surviving into the next step
+        would be consumed by the next unrelated bare ``pop()`` -- e.g. the
+        ``reset_prefix_cache`` drain -- instead of stock order.
+        """
         self._scheduled_this_step.clear()
+        self._pinned_request = None
 
     def note_scheduled(self, request_id: str) -> None:
         """Record a request as scheduled into the current step."""
@@ -401,8 +432,12 @@ class RetractOrderRunningList(list):
             if request.request_id in self._scheduled_this_step:
                 continue
             key = retraction_key(request)
-            # ``>=`` keeps the newest request on ties: without history (or with
-            # equal keys) the choice degrades to the stock LIFO victim.
+            # ``>=`` keeps the newest request on ties. Note that the
+            # no-history case does NOT degrade to stock LIFO: the key still
+            # ranks by the actual decode length (retraction_key falls back to
+            # request_output_len), so the victim is the request holding the
+            # most decoded tokens (SGLang's most-KV-freed choice); only equal
+            # keys fall back to the stock LIFO victim.
             if key >= victim_key:
                 victim = request
                 victim_key = key

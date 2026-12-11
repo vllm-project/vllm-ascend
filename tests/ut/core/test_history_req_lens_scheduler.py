@@ -310,6 +310,32 @@ def test_pop_counts_hit_and_miss_once_each():
     assert not hasattr(miss, "last_decode_len")
 
 
+def test_waiting_scan_memoizes_prompt_key_once_per_request():
+    scheduler = make_scheduler()
+    queue = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
+    db = scheduler._history_req_lens_db
+
+    seed_history(db, [1], [100])
+    hit = make_request("hit", [1])
+    miss = make_request("miss", [2])
+    queue.add_request(hit)
+    queue.add_request(miss)
+
+    # The selection scan hashes each waiting request once and memoizes the
+    # key on the request; later scans and admissions reuse it (SGLang
+    # pre-computes the equivalent key once at arrival).
+    with patch(
+        "vllm_ascend.core.history_req_lens_scheduler.prompt_key", side_effect=prompt_key
+    ) as hash_mock:
+        assert queue.peek_request() is hit  # scan: one hash per waiting request
+        assert queue.pop_request() is hit  # pinned pop + admission: no re-hash
+        assert queue.pop_request() is miss  # re-scan + admission: no re-hash
+
+    assert hash_mock.call_count == 2
+    assert hit.history_prompt_key == prompt_key([1])
+    assert miss.history_prompt_key == prompt_key([2])
+
+
 def test_pop_and_peek_raise_on_empty_queue():
     scheduler = make_scheduler()
     install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
@@ -605,6 +631,30 @@ def test_pop_without_pin_keeps_stock_fifo_drain_order():
     # must keep reverse order so preempted requests are re-admitted FIFO.
     assert running.pop() is newest
     assert running.pop() is old
+
+
+def test_clear_step_schedule_drops_stale_victim_pin():
+    db = HistoryReqLensDB(max_size=16, window_size=6)
+    small = make_request("small", [1])
+    small.last_decode_len = 10
+    big = make_request("big", [2])
+    big.last_decode_len = 900
+    tail = make_request("tail", [3])
+    tail.last_decode_len = 20
+    running = make_running_list(db, small, big, tail)
+
+    # An aborted preemption attempt leaves its victim pinned -- here the
+    # mid-list request with the highest retraction key, not the tail.
+    assert running[-1] is big
+
+    # The next schedule() starts with clear_step_schedule (see
+    # _install_retraction_rewrap_hook): the pin must not outlive its step.
+    running.clear_step_schedule()
+
+    # A bare pop (the reset_prefix_cache drain) follows stock order.
+    assert running.pop() is tail
+    assert running.pop() is big
+    assert running.pop() is small
 
 
 def test_append_invalidates_stale_pin():
