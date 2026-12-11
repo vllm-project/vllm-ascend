@@ -11,7 +11,6 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_SCALE_MIN,
     qsa_int8_c8_indexer_cache_views,
     quantize_qsa_rows,
-    quantize_qsa_values,
 )
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
@@ -438,22 +437,6 @@ def _store_c8_kv_rows(
                 tl.store(value_codes + vc_dst + dim, v_q, dmask)
 
 
-def _scatter_cpu_rows(
-    codes: torch.Tensor,
-    scales: torch.Tensor | None,
-    slots: torch.Tensor,
-    q_codes: torch.Tensor,
-    q_scales: torch.Tensor | None,
-) -> None:
-    capacity = codes.shape[0] * codes.shape[1]
-    for row_idx, slot in enumerate(slots[: q_codes.shape[0]].tolist()):
-        if 0 <= slot < capacity:
-            p, o = divmod(int(slot), codes.shape[1])
-            codes[p, o].copy_(q_codes[row_idx])
-            if scales is not None and q_scales is not None:
-                scales[p, o].copy_(q_scales[row_idx])
-
-
 def store_qsa_c8_kv_rows(
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
@@ -468,15 +451,11 @@ def store_qsa_c8_kv_rows(
     updates = min(slots.shape[0], keys.shape[0])
     if not updates:
         return
+    if key_cache.device.type != "npu" or not HAS_TRITON:
+        raise RuntimeError("QSA INT8 C8 KV cache store requires NPU and Triton")
     if key_scales.ndim == 4 and key_scales.shape[-1] == 1:
         key_scales = key_scales.squeeze(-1)
     scales_view = key_scales.transpose(1, 2)
-    if key_cache.device.type != "npu" or not HAS_TRITON:
-        k_codes, k_sc = quantize_qsa_rows(keys[:updates])
-        v_codes = quantize_qsa_values(values[:updates], v_scale)
-        _scatter_cpu_rows(key_cache, scales_view, slots[:updates], k_codes, k_sc)
-        _scatter_cpu_rows(value_cache, None, slots[:updates], v_codes, None)
-        return
     dim = key_cache.shape[-1]
     block = triton.next_power_of_2(dim)
     cores = min(updates * keys.shape[1], get_vectorcore_num())
@@ -520,9 +499,7 @@ def store_qsa_c8_rows(
     if not updates:
         return
     if compressed_cache.device.type != "npu" or not HAS_TRITON:
-        q_codes, q_sc = quantize_qsa_rows(rows[:updates])
-        _scatter_cpu_rows(codes, scales, slots[:updates], q_codes, q_sc.to(scales.dtype))
-        return
+        raise RuntimeError("QSA INT8 C8 indexer cache store requires NPU and Triton")
     dim = codes.shape[-1]
     block = triton.next_power_of_2(dim)
     cores = min(updates, get_vectorcore_num())

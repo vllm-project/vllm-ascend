@@ -73,13 +73,12 @@ def test_dynamic_and_static_v_quantization_and_indexer_views():
     assert (raw[:, 0] == 42).all()
 
     kc_page = torch.zeros((1, 128, 1, 4), dtype=torch.int8)
-    vc_page = torch.zeros_like(kc_page)
     ks_page = torch.zeros((1, 1, 128, 1), dtype=torch.float32)
-    store_qsa_c8_kv_rows(kc_page, vc_page, ks_page, torch.tensor([3, -1]), rows[:, :1], v_rows.bfloat16(), v_scale)
-    assert kc_page[0, 3, 0].tolist() == [127, -127, 0, 2] and vc_page[0, 3, 0].tolist() == [0, 2, -128, 127]
+    with pytest.raises(RuntimeError, match="requires NPU and Triton"):
+        store_qsa_c8_kv_rows(kc_page, kc_page, ks_page, torch.tensor([3]), rows[:1, :1], v_rows[:1].bfloat16(), v_scale)
     idx_page = torch.zeros((1, 32, 1, 132), dtype=torch.int8)
-    store_qsa_c8_rows(idx_page, torch.tensor([2]), rows[:1, :1].repeat(1, 1, 32))
-    assert qsa_int8_c8_indexer_cache_views(idx_page)[1][0, 2, 0].item() == 1.0
+    with pytest.raises(RuntimeError, match="requires NPU and Triton"):
+        store_qsa_c8_rows(idx_page, torch.tensor([2]), rows[:1, :1].repeat(1, 1, 32))
 
 
 def test_int8_c8_spec_and_hybrid_block_alignment(monkeypatch):

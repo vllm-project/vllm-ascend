@@ -592,10 +592,10 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
     rows = min(_RESTORE_INT8_ROWS, page_size)
     restore_count = num_pages if restore_indices is None else restore_indices.numel()
     cores = _vector_core_count()
+    col_block = _pick_col_block(dim)
+    even_dim = dim % col_block == 0
     if restore_count:
         total_tiles = restore_count * heads * (page_size // rows)
-        col_block = _pick_col_block(dim)
-        even_dim = dim % col_block == 0
         _restore_int8_pages[(min(total_tiles, cores),)](
             pages,
             restore_indices if restore_indices is not None else pages,
@@ -620,7 +620,6 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
             USE_RESTORE_INDICES=restore_indices is not None,
         )
     if fresh_rows:
-        col_block = _pick_col_block(dim)
         _scatter_current[(min(fresh_rows * heads, cores),)](
             destinations,
             current_k,
@@ -640,6 +639,6 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
             PAGE_SIZE=page_size,
             DIM=dim,
             COL_BLOCK=col_block,
-            EVEN_DIM=dim % col_block == 0,
+            EVEN_DIM=even_dim,
         )
     return out_k, out_v

@@ -13,9 +13,10 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAKVCacheFormat,
     qsa_int8_c8_indexer_cache_views,
     quantize_qsa_rows,
+    quantize_qsa_values,
 )
 from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
-from vllm_ascend.ops.triton.qwen4_exp.c8 import qli_padded_query_heads, store_qsa_c8_kv_rows
+from vllm_ascend.ops.triton.qwen4_exp.c8 import qli_padded_query_heads
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import (
     _mark_pages,
@@ -77,7 +78,9 @@ def test_c8_sparse_attention_matches_dense_quantized_reference(monkeypatch, kv_h
     p_scale = torch.tensor([127.0], dtype=torch.float32)
     raw_k = torch.randn(seq_len, kv_heads, 128, dtype=torch.bfloat16)
     raw_v = torch.randn(seq_len, kv_heads, 128, dtype=torch.bfloat16)
-    store_qsa_c8_kv_rows(k_cache, v_cache, k_scales, torch.arange(seq_len), raw_k, raw_v, v_scale)
+    pages, offs = torch.arange(seq_len) // 128, torch.arange(seq_len) % 128
+    k_cache[pages, offs], k_scales.transpose(1, 2)[pages, offs, :, 0] = quantize_qsa_rows(raw_k)
+    v_cache[pages, offs] = quantize_qsa_values(raw_v, v_scale)
 
     query = torch.randn(2, 4, 128, dtype=torch.bfloat16)
     compact = torch.full((2, 515), -1, dtype=torch.int32)

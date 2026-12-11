@@ -182,9 +182,10 @@ def qsa_gbsa_attention(
         residual_block_mode=1,
         is_consistent_topk=False,
     )
-    q_input = query.contiguous()
     if is_int8:
         q_input, q_scale = quantize_qsa_query(query)
+    else:
+        q_input = query.contiguous()
     metadata = prepared_metadata
     if metadata is None:
         metadata = generic_block_sparse_attention_metadata(
