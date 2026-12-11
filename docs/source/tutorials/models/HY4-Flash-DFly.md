@@ -6,29 +6,29 @@ This is the DFly-only split of [HY4 adaptation #24524](https://github.com/vllm-p
 It supplies an Ascend draft runtime for the embedded HY4-Flash draft, using the
 upstream vLLM DFly configuration, input preparation, sampling and decoder classes.
 The target language model, Engram, sparse indexer and target attention backend are
-owned by a separate target-model adaptation. The existing
-[minimal model split #25711](https://github.com/vllm-project/vllm-ascend/pull/25711)
-does not yet provide all of those interfaces.
+owned by the separate
+[minimal model adapter #25711](https://github.com/vllm-project/vllm-ascend/pull/25711),
+which exposes its existing BF16 cache-only storage and sparse Top-K selections to
+this runtime.
 
 !!! warning
 
-    This split is a draft integration. Main alone does not yet supply the Ascend
-    target cache/Top-K interface required by this runtime. The complete interface
-    currently exists in #24524 and must be ported in the separate target adapter
-    before deployment; #25711 alone is insufficient. CPU unit tests do not establish model
-    accuracy, NPU operator compatibility or performance.
+    Install both this runtime and #25711 including its DFly target-interface
+    follow-up. W4A8/W4A4 short generation has been verified on 950DT with TP4+EP4,
+    BF16 KV and eager execution. This does not qualify full model accuracy,
+    performance, native C8 KV, PD or ACLGraph.
 
 ## Supported features and requirements
 
 | Area | Implementation | Validation for this split |
 | --- | --- | --- |
-| Draft configuration | Upstream HY4 policy; embedded ModelSlim namespace adapter | CPU tests |
-| Target history | Read target paged KV and sparse Top-K; temporary causal draft KV | CPU reference tests |
-| Draft quantization | Native FP8 and per-tensor ModelSlim exclusions | CPU metadata tests; real weights pending |
+| Draft configuration | Upstream HY4 policy; embedded ModelSlim namespace adapter | CPU tests and ModelSlim short-generation smoke |
+| Target history | Read target paged KV and sparse Top-K; temporary causal draft KV | CPU reference and BF16 KV smoke |
+| Draft quantization | Native FP8 and per-tensor ModelSlim exclusions | ModelSlim W4A8/W4A4 smoke passed; native FP8 pending |
 | Draft graph | Private ACLGraph pool; padded/idle DP participation | CPU control-flow tests; NPU pending |
 | Packed FP8 KV | 512 FP8 latent bytes, 64 BF16 rotary values, four FP32 scales | CPU codec tests; native CANN path pending |
-| Hardware | 950PR/950DT native C8 and MXFP8 paths; tensor reference otherwise | No hardware qualification in this split |
-| EP / FlashComm / multimodal | Target model and deployment dependent | Not established by this split |
+| Hardware | 950PR/950DT native C8 and MXFP8 paths; tensor reference otherwise | 950DT TP4+EP4, BF16 KV/eager smoke only |
+| EP / FlashComm / multimodal | Target model and deployment dependent | EP4 smoke passed; FlashComm not enabled; image/video disabled |
 
 The Ascend target attention objects expose `layer_name`, `kv_cache`,
 `cache_width`, `kv_storage_width`, `indexer` and `topk_snapshot`. The speculator
@@ -50,21 +50,26 @@ main `429f33b55cbabb1c87ba1d03bc26598fd564cf90`, paired with vLLM
 files are changed. Operator bodies originate from #24524 revision
 `a006d90aaf4895c44d41609d31c1710e2959164a`.
 
-After the target adapter is available, enable the embedded draft with the existing
-option on the Decode or colocated service:
+With both PRs installed, the following is the tested colocated ModelSlim
+configuration (replace the checkpoint path):
 
 ```bash
 vllm serve /models/Hy4-Flash \
     --served-model-name hy4-flash \
-    --trust-remote-code \
-    --kv-cache-dtype fp8 \
-    --speculative-config '{"method":"dfly","num_speculative_tokens":5}'
+    --tensor-parallel-size 4 --enable-expert-parallel \
+    --quantization ascend --dtype bfloat16 --kv-cache-dtype bfloat16 \
+    --enforce-eager --max-model-len 4096 \
+    --max-num-seqs 4 --max-num-batched-tokens 512 \
+    --gpu-memory-utilization 0.85 --seed 1024 --trust-remote-code \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+    --additional-config '{"enable_fused_mc2":0,"multistream_overlap_shared_expert":false}' \
+    --limit-mm-per-prompt '{"image":0,"video":0}' \
+    --speculative-config '{"method":"dfly","num_speculative_tokens":5,"enforce_eager":true}'
 ```
 
-This is the DFly portion of a launch command. The target tutorial supplies
-parallelism, Engram, quantization, communication and memory settings. ModelSlim
-checkpoints also require `--quantization ascend`. FP8 checkpoints use their
-native quantization metadata. No new environment variables or additional-config
+The minimal target retains BF16 KV and eager execution. Native FP8 checkpoint
+execution, packed FP8 KV and the graph configuration require separate validation.
+The target tutorial supplies the checkpoint and Engram storage requirements. No new environment variables or additional-config
 keys are introduced. Draft graph eligibility follows the existing compilation
 and speculative eager settings; `speculative_config.enforce_eager` disables the
 draft graph without changing the target model's compilation settings.
@@ -81,6 +86,18 @@ installed Triton interpreter and `TRITON_INTERPRET=1`.
 
 NPU operator cases are in
 `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy_v4_flash_dfly.py`.
-Their execution, real-weight generation, complete GPQA/AIME and matched AISBench
-ITL/TPOT comparisons remain pending. Results from the parent PR or a different
-revision must not be assigned to this split.
+Their execution, native C8 KV, complete GPQA/AIME and matched AISBench ITL/TPOT
+comparisons remain pending. Results from the parent PR must not be assigned to
+this split.
+
+The integration branch `codex/hy4-minimal-dfly-validate-1211` at
+`3136e5d6916f6360f730688d7b422778cd2ec45a` combines #25711 at `e9ae21e6`,
+this runtime at `4063671b`, and the small target-interface follow-up. It passed
+native AISBench short-generation smoke on physical cards 4–7 of a 950DT server,
+with TP4+EP4, BF16 KV, eager, C1, temperature 0, no_think and max output 64.
+Both `hy4flash_w4a8c8_ceilx_engram_rtg16_out` and
+`hy4flash_w4a4c8_prefill_ceilx_engram_rtg16_out` completed 2/2 requests, with
+zero failures or truncations. Both returned a normal Chinese capability statement
+and `156` for 12×13, and each recorded 50 draft and 15 accepted tokens. These
+counts establish DFly participation, not an acceptance-rate or throughput
+benchmark. Native outputs and logs were downloaded and SHA-256 verified.
