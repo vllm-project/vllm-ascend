@@ -278,6 +278,170 @@ def test_kpool_pcp_prefill_gathers_only_allocated_rank_local_pages(monkeypatch, 
     assert metadata.block_table.tolist() == ([[0, 1, 3, 4, 6, 7, 9, 10]] if has_local_queries else [])
 
 
+def test_kpool_empty_pcp_rank_participates_in_key_and_scale_gathers(monkeypatch):
+    op = kpool.Glm5NextKPoolIndexerBackend.__new__(kpool.Glm5NextKPoolIndexerBackend)
+    torch.nn.Module.__init__(op)
+    op.topk_tokens, op.index_kpool, op.topk_indices_buffer = 8, 4, None
+    metadata = kpool.AscendIndexerKPoolMetadata(
+        block_table=torch.empty(0, 2, dtype=torch.int32),
+        slot_mapping=torch.empty(0, dtype=torch.int64),
+        seq_lens=torch.empty(0, dtype=torch.int32),
+        positions=torch.empty(0, dtype=torch.int64),
+        block_size=32,
+        compress_ratio=4,
+        kv_gather_block_ids=torch.tensor([1, 3]),
+    )
+    group = object()
+    monkeypatch.setattr(kpool, "get_dcp_group", lambda: group)
+    gather = Mock(side_effect=lambda data, group, async_op: (data, None))
+    monkeypatch.setattr(kpool, "all_gather_async", gather)
+    keys = torch.arange(4, dtype=torch.float32).view(4, 1, 1, 1).to(torch.float8_e4m3fn)
+    scales = torch.arange(4, dtype=torch.float32).view(4, 1, 1, 1) + 10
+
+    result = op._forward_cann(
+        torch.empty(0, 2),
+        torch.empty(0, 1, 1),
+        torch.empty(0, 1),
+        keys,
+        torch.empty(4, 4, 2),
+        metadata,
+        SimpleNamespace(),
+        compute_topk=True,
+        indexer_scale_cache=scales,
+    )
+
+    assert result.shape == (0, 1, 11)
+    assert gather.call_count == 2
+    keys_call, scales_call = gather.call_args_list
+    assert keys_call.args[1] is scales_call.args[1] is group
+    assert keys_call.kwargs == scales_call.kwargs == {"async_op": False}
+    torch.testing.assert_close(keys_call.args[0], keys.view(torch.uint8)[[1, 3]])
+    torch.testing.assert_close(scales_call.args[0], scales[[1, 3]])
+
+
+@pytest.mark.parametrize("reuse_output", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.int8], ids=["bf16", "fp8", "int8"])
+def test_kpool_mixed_dcp_gathers_only_prefill_and_merges_decode_candidates(monkeypatch, reuse_output, dtype):
+    config = _config(128, 2)
+    config.speculative_config = SimpleNamespace(num_speculative_tokens=1)
+    builder = AscendIndexerKPoolMetadataBuilder(
+        _spec(128, 4), ["model.layers.0.indexer.k_cache"], config, torch.device("cpu")
+    )
+    local_table = torch.tensor([[2, 3], [7, 8]], dtype=torch.int32)
+    offsets = torch.tensor([0, 2, 5], dtype=torch.int32)
+    positions = torch.tensor([130, 131, 0, 1, 2])
+    metadata = kpool.AscendIndexerKPoolMetadata(
+        block_table=local_table,
+        slot_mapping=torch.full((5,), -1, dtype=torch.int64),
+        seq_lens=torch.tensor([33, 0], dtype=torch.int32),
+        positions=positions,
+        block_size=32,
+        compress_ratio=4,
+        cum_query_lens=offsets[1:],
+        num_actual_tokens=5,
+        query_start_loc=offsets,
+        start_pos=torch.tensor([130, 0], dtype=torch.int32),
+        pool_tail=torch.tensor([0, 3]),
+        pooled_slot_mapping=torch.empty(0, dtype=torch.int64),
+        dcp_pool_interleave=32,
+    )
+    common = SimpleNamespace(
+        pcp_context=None,
+        num_reqs=2,
+        max_query_len=3,
+        num_actual_tokens=5,
+        query_start_loc_cpu=offsets,
+        is_prefilling=torch.tensor([False, True]),
+    )
+    builder._build_dcp_history(metadata, common)
+    assert metadata.block_table is local_table
+    prefill = metadata.dcp_prefill_metadata
+    assert prefill is not None
+    assert metadata.dcp_num_decode_tokens == 2
+    assert prefill.kv_gather_block_ids.tolist() == [7, 8]
+    assert prefill.block_table.tolist() == [[0, 2, 1, 3]]
+    assert prefill.cum_query_lens.tolist() == [3]
+
+    op = kpool.Glm5NextKPoolIndexerBackend.__new__(kpool.Glm5NextKPoolIndexerBackend)
+    torch.nn.Module.__init__(op)
+    op.topk_tokens, op.index_kpool, op.head_dim = 8, 4, 1
+    op.topk_indices_buffer = torch.full((5, 12), -1, dtype=torch.int32) if reuse_output else None
+    op.wk_weights_proj = torch.nn.Linear(2, 2, bias=False)
+    op.k_norm = torch.nn.LayerNorm(1)
+    op.index_kpool_compress_gate = torch.zeros(1, 2)
+    op.index_kpool_compress_ape = torch.zeros(4, 1)
+    op._prepare_keypool_state = Mock(return_value=torch.empty(0))
+    op._key_pool = Mock(return_value=torch.empty(0, op.head_dim))
+    op._write_keypool_caches = Mock()
+    op._cann_pool_key_indexer = object()
+    group = SimpleNamespace(world_size=2, rank_in_group=0)
+    monkeypatch.setattr(kpool, "get_dcp_group", lambda: group)
+    monkeypatch.setattr(
+        kpool, "get_forward_context", lambda: SimpleNamespace(cudagraph_runtime_mode=kpool.CUDAGraphMode.NONE)
+    )
+    merge = Mock(side_effect=lambda ids, *args, **kwargs: ids)
+    monkeypatch.setattr(kpool, "distributed_topk", merge)
+
+    def select(_operator, query, cache, weights, tails, **kwargs):
+        marker = query[:, 0].to(torch.int32)
+        indices = marker.expand(-1, kwargs["topk"]).contiguous()
+        return indices, indices.float()
+
+    def pack(indices, scoring, topk, pool, output, **kwargs):
+        width = topk + pool - 1
+        packed = indices[:, :1].expand(-1, width)
+        if output is None:
+            return packed.unsqueeze(1)
+        output[: len(indices), :width].copy_(packed)
+        return output[: len(indices), :width].unsqueeze(1)
+
+    op._pool_key_indexer = Mock(side_effect=select)
+    op._pack_keypool_indices = Mock(side_effect=pack)
+    cache = torch.empty(9, 32, 1, 1, dtype=dtype)
+    gathered = torch.empty(4, 32, 1, 1, dtype=dtype)
+    scale_dtype = torch.float16 if dtype == torch.int8 else torch.float32
+    scales = torch.ones(9, 32, 1, 1, dtype=scale_dtype) if dtype != torch.bfloat16 else None
+    gathered_scales = torch.full((4, 32, 1, 1), 2.0, dtype=scale_dtype) if scales is not None else None
+    op._gather_dcp_history = Mock(return_value=(gathered, gathered_scales))
+    calls = Mock()
+    calls.attach_mock(op._write_keypool_caches, "write")
+    calls.attach_mock(op._gather_dcp_history, "gather")
+    calls.attach_mock(merge, "merge")
+    tail_metadata = SimpleNamespace(block_size=4, cann_inputs=SimpleNamespace(retained_indices=None))
+    query = torch.arange(5, dtype=torch.bfloat16).view(5, 1, 1)
+    result = op._forward_cann(
+        torch.empty(5, 2),
+        query,
+        torch.empty(5, 1),
+        cache,
+        torch.empty(2, 4, 2),
+        metadata,
+        tail_metadata,
+        compute_topk=True,
+        indexer_scale_cache=scales,
+    )
+
+    assert [call[0] for call in calls.mock_calls] == ["write", "gather", "merge"]
+    assert op._write_keypool_caches.call_args.args[5] is metadata
+    gather = op._gather_dcp_history.call_args
+    assert gather.args[0] is cache and gather.args[1] is scales
+    torch.testing.assert_close(gather.args[2], torch.tensor([7, 8], dtype=torch.int32))
+    decode, prefill_call = op._pool_key_indexer.call_args_list
+    assert decode.kwargs["return_value"] and not prefill_call.kwargs.get("return_value")
+    assert decode.args[2] is cache and prefill_call.args[2] is gathered
+    torch.testing.assert_close(decode.kwargs["block_table"], local_table[:1].expand(2, -1))
+    torch.testing.assert_close(prefill_call.kwargs["block_table"], prefill.block_table)
+    assert prefill_call.kwargs["actual_seq_k"].tolist() == [0]
+    if scales is not None:
+        assert decode.args[0].keywords["k_descale"].data_ptr() == scales.data_ptr()
+        assert prefill_call.args[0].keywords["k_descale"].data_ptr() == gathered_scales.data_ptr()
+    assert merge.call_args.args[0].shape == (2, 1, 2)
+    torch.testing.assert_close(result[:, 0, 0], torch.arange(5, dtype=torch.int32))
+    if reuse_output:
+        assert result.data_ptr() == op.topk_indices_buffer.data_ptr()
+        assert op.topk_indices_buffer[:, 11].eq(-1).all()
+
+
 def test_kpool_dcp_writer_keeps_owner_mask_and_global_positions(monkeypatch):
     import vllm_ascend.ops.triton.glm5_next_cann_keypool as triton_keypool
 

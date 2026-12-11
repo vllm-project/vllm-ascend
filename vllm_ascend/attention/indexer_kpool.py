@@ -3,7 +3,7 @@
 """Cache metadata and execution backends for the GLM-Next pooled indexer."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from importlib import import_module
 from typing import Any
@@ -318,6 +318,9 @@ class AscendIndexerKPoolMetadata:
     dcp_pool_interleave: int = 0
     # Prefill with DCP uses a transient, rank-major view of the active history.
     kv_gather_block_ids: torch.Tensor | None = None
+    # A mixed standalone DCP batch scores its Prefill suffix separately.
+    dcp_num_decode_tokens: int = 0
+    dcp_prefill_metadata: "AscendIndexerKPoolMetadata | None" = None
 
 
 @dataclass
@@ -540,8 +543,9 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
 
     def _build_dcp_history(self, metadata: AscendIndexerKPoolMetadata, common: AscendCommonAttentionMetadata) -> None:
         pcp_context = common.pcp_context
+        num_decodes = num_decode_tokens = 0
         if pcp_context is None:
-            _, num_prefills, _, _ = split_decodes_and_prefills(
+            num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
                 common,
                 decode_threshold=self.decode_threshold,
                 treat_short_extends_as_decodes=is_pd_decode_recompute_scheduler_enabled(self.vllm_config),
@@ -560,8 +564,11 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             )
             global_counts = pcp_context.global_block_table_num_blocks[group_idx]
         local_table = get_sfa_dcp_local_block_table(metadata.block_table, common.num_reqs, self._dcp_local_cols)
-        metadata.kv_gather_block_ids, metadata.block_table = build_sfa_dcp_compact_kv_metadata(
-            local_table,
+        # PCP ranks can have different local Prefill requests. Only split here
+        # when every DCP rank uses the same scheduler rows and boundaries.
+        split_batch = self.pcp_size == 1 and 0 < num_decode_tokens < common.num_actual_tokens
+        gather_blocks, compact_table = build_sfa_dcp_compact_kv_metadata(
+            local_table[num_decodes:] if split_batch else local_table,
             self._dcp_columns,
             self.dcp_size,
             self.kernel_block_size,
@@ -569,6 +576,22 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             global_dcp_block_table=global_table,
             global_dcp_num_blocks=global_counts,
         )
+        if split_batch:
+            assert metadata.cum_query_lens is not None and metadata.pool_tail is not None
+            metadata.dcp_prefill_metadata = replace(
+                metadata,
+                block_table=compact_table,
+                kv_gather_block_ids=gather_blocks,
+                cum_query_lens=metadata.cum_query_lens[num_decodes:] - num_decode_tokens,
+                positions=metadata.positions[num_decode_tokens:],
+                seq_lens=metadata.seq_lens[num_decodes:],
+                pool_tail=metadata.pool_tail[num_decodes:],
+                num_actual_tokens=common.num_actual_tokens - num_decode_tokens,
+            )
+            metadata.dcp_num_decode_tokens = num_decode_tokens
+        else:
+            metadata.kv_gather_block_ids = gather_blocks
+            metadata.block_table = compact_table
 
     def _get_state_table(self, common: CommonAttentionMetadata, graph_capture: bool, step: int) -> torch.Tensor:
         # Capture owns each table; eager shapes reuse one growing allocation.
@@ -1248,10 +1271,12 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 raise ValueError("GLM KPool output buffer must cover the token rows and top-k width.")
         if self.index_kpool <= 0 or self.topk_tokens <= 0 or self.topk_tokens % self.index_kpool:
             raise ValueError("KPool top-k must be divisible by its positive pool size.")
-        gather_blocks = indexer_metadata.kv_gather_block_ids
+        prefill_metadata = indexer_metadata.dcp_prefill_metadata or indexer_metadata
+        gather_blocks = prefill_metadata.kv_gather_block_ids
         if hidden_states.shape[0] == 0:
             if not compute_topk:
                 return None
+            # Peers still need this rank's key and scale pages when it has no local queries.
             self._gather_dcp_history(indexer_cache, indexer_scale_cache, gather_blocks)
             if self.topk_indices_buffer is not None:
                 return self.topk_indices_buffer[:0, :output_width].unsqueeze(1)
@@ -1341,7 +1366,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         if not compute_topk:
             return None
         # PCP ranks without query rows must still supply their owned history.
-        indexer_cache, indexer_scale_cache = self._gather_dcp_history(indexer_cache, indexer_scale_cache, gather_blocks)
+        prefill_cache, prefill_scale_cache = self._gather_dcp_history(indexer_cache, indexer_scale_cache, gather_blocks)
         # Empty batches must update caches but skip CANN's unsafe no-work path.
         # FULL capture retains selection because replay may have live queries.
         if num_tokens == 0 or (
@@ -1354,6 +1379,48 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 return output[:, :output_width].unsqueeze(1)
             return torch.full((num_tokens, 1, output_width), -1, dtype=torch.int32, device=hidden_states.device)
         assert q_values is not None and weights is not None
+        output_buffer = self.topk_indices_buffer
+        if prefill_metadata is indexer_metadata:
+            return self._score_topk(
+                q_values, weights, prefill_cache, prefill_scale_cache, indexer_metadata, output_buffer
+            )
+
+        # Cache writes and the Prefill history collective have already run once
+        # for this step. The leading Decode rows still match the original
+        # request offsets and can select from the rank-local cache.
+        split = indexer_metadata.dcp_num_decode_tokens
+        decode_indices = self._score_topk(
+            q_values[:split],
+            weights[:split],
+            indexer_cache,
+            indexer_scale_cache,
+            indexer_metadata,
+            output_buffer[:split] if output_buffer is not None else None,
+        )
+        prefill_indices = self._score_topk(
+            q_values[split:],
+            weights[split:],
+            prefill_cache,
+            prefill_scale_cache,
+            prefill_metadata,
+            output_buffer[split:] if output_buffer is not None else None,
+            mixed_prefill=True,
+        )
+        if output_buffer is not None:
+            return output_buffer[:num_tokens, :output_width].unsqueeze(1)
+        return torch.cat((decode_indices, prefill_indices), dim=0)
+
+    def _score_topk(
+        self,
+        q_values: torch.Tensor,
+        weights: torch.Tensor,
+        indexer_cache: torch.Tensor,
+        indexer_scale_cache: torch.Tensor | None,
+        indexer_metadata: AscendIndexerKPoolMetadata,
+        output_buffer: torch.Tensor | None,
+        *,
+        mixed_prefill: bool = False,
+    ) -> torch.Tensor:
         # Under TP row sharding the scorer and packer address the rank's
         # slice only; every sliced row still scores its full visible key
         # history, so the packed indices are bitwise-equal to the
@@ -1361,14 +1428,15 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         row_shard = indexer_metadata.indexer_row_shard
         if row_shard is not None:
             scoring: AscendIndexerKPoolRowShard | AscendIndexerKPoolMetadata = row_shard
-            output_buffer: torch.Tensor | None = (
-                self.topk_indices_buffer[row_shard.start :] if self.topk_indices_buffer is not None else None
-            )
+            if output_buffer is not None:
+                output_buffer = output_buffer[row_shard.start :]
         else:
             scoring = indexer_metadata
-            output_buffer = self.topk_indices_buffer
-        score_local_pools = indexer_metadata.dcp_pool_interleave > 0 and gather_blocks is None
-        if fp8 or (int8 and score_local_pools):
+        score_local_pools = indexer_metadata.dcp_pool_interleave > 0 and indexer_metadata.kv_gather_block_ids is None
+        fp8 = indexer_cache.dtype == torch.float8_e4m3fn
+        int8 = indexer_cache.dtype == torch.int8
+        # A short Prefill suffix can contain zero complete pools on its own.
+        if fp8 or (int8 and (score_local_pools or mixed_prefill)):
             assert indexer_scale_cache is not None
             query = q_values
             indexer_op = partial(self._pool_key_indexer_quantized, k_descale=indexer_scale_cache[..., 0])
@@ -1405,6 +1473,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             **extra,
         )
         output = self._pack_keypool_indices(indices, scoring, self.topk_tokens, self.index_kpool, output_buffer)
+        output_width = self.topk_output_width
         if row_shard is not None and self.topk_indices_buffer is not None:
             _exchange_row_shard_topk(self.topk_indices_buffer, row_shard, output_width)
             return self.topk_indices_buffer[: sum(row_shard.sizes), :output_width].unsqueeze(1)

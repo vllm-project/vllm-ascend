@@ -186,7 +186,12 @@ def _view_cache_as_operator_pages(cache: torch.Tensor, block_size: int) -> torch
 def sparse_mla(
     query, cache, indices, metadata, scale, *, hif8_scales=None, return_lse=False, sparse_mode=3, sinks=None
 ):
-    """Attend to original latent KV, using the platform's NoPE operator."""
+    """Attend to original latent KV using the platform's NoPE operator.
+
+    ``sparse_mode`` is passed to ``npu_sparse_flash_attention``. When SMLA
+    metadata is present, its plan and operator use ``ori_mask_mode=0`` because
+    the selected sparse indices already encode causal visibility.
+    """
     cache = _view_cache_as_operator_pages(cache, metadata.block_size)
     cu_seqlens_q = metadata.query_start_loc
     # DCP's FIA dummy requests can extend beyond the local query even at full buffer size.

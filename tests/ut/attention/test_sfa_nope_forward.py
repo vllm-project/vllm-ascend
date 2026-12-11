@@ -69,9 +69,11 @@ def test_nope_attention_bounds_dummy_query_lengths_to_query_capacity(monkeypatch
         kwargs = operator.call_args.kwargs
         expected = torch.tensor([query_ends[0], 6], dtype=torch.int32)
         if a5:
+            assert kwargs["ori_mask_mode"] == 0
             torch.testing.assert_close(kwargs["cu_seqlens_q"], torch.cat((torch.zeros(1, dtype=torch.int32), expected)))
             assert plan.call_args.args[-2] is kwargs["cu_seqlens_q"]
         else:
+            assert kwargs["sparse_mode"] == 0
             torch.testing.assert_close(kwargs["actual_seq_lengths_query"], expected)
         torch.testing.assert_close(metadata.query_start_loc, original_lengths)
         if return_lse:
