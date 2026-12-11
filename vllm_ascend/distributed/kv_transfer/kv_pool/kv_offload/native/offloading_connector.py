@@ -185,7 +185,7 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                 layer_spec = per_layer_specs.get(layer_name, group_spec)
                 layer_cache = kv_caches[layer_name]
                 if (isinstance(layer_spec, AttentionSpec) and not isinstance(layer_cache, torch.Tensor)) or (
-                    isinstance(layer_spec, MambaSpec) and isinstance(layer_cache, (list, tuple))
+                    isinstance(layer_spec, MambaSpec) and isinstance(layer_cache, tuple)
                 ):
                     requires_layout_adaptation = True
                     break
@@ -300,8 +300,8 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                     else:
                         raise TypeError(f"Unsupported KV cache type for {layer_name}: {type(layer_cache).__name__}")
                 elif isinstance(layer_spec, MambaSpec):
-                    if not isinstance(layer_cache, (list, tuple)) or not layer_cache:
-                        raise TypeError(f"Mamba KV cache for {layer_name} must be a non-empty list or tuple")
+                    if not isinstance(layer_cache, tuple) or not layer_cache:
+                        raise TypeError(f"Mamba KV cache for {layer_name} must be a non-empty tuple")
                     unpadded_page_size_bytes = sum(
                         math.prod(state.shape[1:]) * state.element_size() for state in layer_cache
                     )

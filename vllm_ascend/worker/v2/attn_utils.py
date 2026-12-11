@@ -1437,7 +1437,7 @@ def create_cache_component_views(
     cache_shapes: Sequence[tuple[int, ...]],
     cache_dtypes: Sequence[torch.dtype],
     block_stride: int,
-) -> list[torch.Tensor]:
+) -> tuple[torch.Tensor, ...]:
     """Create dense page-internal components with a fixed physical page stride.
 
     Shared by DeepSeek attention and Mamba state views, whose component shapes
@@ -1467,14 +1467,14 @@ def create_cache_component_views(
             )
         )
         offset += component_bytes
-    return views
+    return tuple(views)
 
 
 def create_contiguous_cache_component_views(
     raw_tensor: torch.Tensor,
     cache_shapes: Sequence[tuple[int, ...]],
     cache_dtypes: Sequence[torch.dtype],
-) -> list[torch.Tensor]:
+) -> tuple[torch.Tensor, ...]:
     """Create contiguous component planes sequentially across a layer's byte slice."""
     base = raw_tensor.storage_offset() * raw_tensor.element_size()
     offset = 0
@@ -1488,7 +1488,7 @@ def create_contiguous_cache_component_views(
             raise ValueError("Cache view exceeds the backing allocation")
         views.append(raw_tensor.narrow(0, offset, size).view(dtype).view(shape))
         offset += size
-    return views
+    return tuple(views)
 
 
 def _runtime_cache_groups(
@@ -1597,7 +1597,7 @@ def create_kv_cache_runtime_views(
                         )
                     block_stride //= ratio
                 components = create_cache_component_views(raw, cache_shapes, dtypes, block_stride)
-            caches[name] = tuple(components)
+            caches[name] = components
     for name, target in shared_layers.items():
         caches[name] = caches[target]
     return caches
@@ -1763,7 +1763,7 @@ def allocate_kv_cache_main(
 def _reshape_mamba_kv_cache(
     raw_cache: torch.Tensor,
     kv_cache_spec: MambaSpec,
-) -> list[torch.Tensor]:
+) -> tuple[torch.Tensor, ...]:
     """Create logical state views over padded physical hybrid pages."""
     physical_page_size = (
         kv_cache_spec.page_size_padded if kv_cache_spec.page_size_padded is not None else kv_cache_spec.page_size_bytes
@@ -1775,7 +1775,7 @@ def _reshape_mamba_kv_cache(
     return create_cache_component_views(
         raw_cache,
         cache_shapes,
-        list(kv_cache_spec.dtypes),
+        kv_cache_spec.dtypes,
         physical_page_size,
     )
 
@@ -1786,13 +1786,12 @@ def _reshape_packed_attention_cache(
     kernel_pages = spec.block_size // kernel_block_size
     num_blocks = raw_cache.numel() // spec.page_size_bytes * kernel_pages
     shapes, dtypes = spec.get_packed_cache_layout(kernel_block_size)
-    views = create_cache_component_views(
+    return create_cache_component_views(
         raw_cache,
         [(num_blocks, *shape) for shape in shapes],
         dtypes,
         spec.page_size_bytes // kernel_pages,
     )
-    return tuple(views)
 
 
 def _reshape_kv_cache_v2(
@@ -1903,7 +1902,7 @@ def _reshape_kv_cache_v2(
                 if isinstance(raw_cache, torch.Tensor) and group_spec.scale_dim:
                     # Each kernel page contains its keys followed by its scales.
                     page_bytes = group_spec.page_size_bytes // parts_per_block
-                    kv_caches[layer_name] = tuple(create_cache_component_views(raw_cache, shapes, dtypes, page_bytes))
+                    kv_caches[layer_name] = create_cache_component_views(raw_cache, shapes, dtypes, page_bytes)
                 else:
                     kv_caches[layer_name] = tuple(
                         part.view(dtype).view(shape)
