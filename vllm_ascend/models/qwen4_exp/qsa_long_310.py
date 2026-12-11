@@ -74,8 +74,9 @@ def _update_indexer(indexer, hidden, positions, raw, compressed, starts, logical
         retained = max(first, stop - raw_cache.shape[1])
         _write_slots(raw_cache, raw.slot_mapping[retained:stop].long(), token_key[retained:stop])
         if rope_cache is not None:
-            _write_slots(rope_cache, raw.slot_mapping[retained:stop].long(),
-                         position_rows[retained:stop, None, :].contiguous())
+            _write_slots(
+                rope_cache, raw.slot_mapping[retained:stop].long(), position_rows[retained:stop, None, :].contiguous()
+            )
     return query, group_cache
 
 
@@ -104,8 +105,9 @@ def _selected_tokens(q, cache, table, query_pos, ratio, budget):
     return tokens, torch.cat((valid_complete, valid_tail), dim=1)
 
 
-def sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache, output,
-                      main, raw, compressed, scale, budget):
+def sparse_paged_qsa(
+    indexer, hidden, positions, query, key, value, cache, output, main, raw, compressed, scale, budget
+):
     """Update the raw and compressed caches, then score each causal sparse row."""
     tokens = raw.num_actual_tokens
     logical = raw.logical_positions[:tokens].cpu().tolist()
@@ -125,14 +127,19 @@ def sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache, outpu
         if first < last_dense:
             from .qsa_310 import _dense_request
 
-            _dense_request(query, output, cache_k, cache_v, main.block_table[req], page_size,
-                           logical, first, last_dense, scale)
+            _dense_request(
+                query, output, cache_k, cache_v, main.block_table[req], page_size, logical, first, last_dense, scale
+            )
         for start in range(last_dense, stop, _SPARSE_ROWS_PER_TILE):
             end = min(start + _SPARSE_ROWS_PER_TILE, stop)
             query_positions = raw.logical_positions[start:end].long()
             indices, valid = _selected_tokens(
-                index_query[start:end], group_cache,
-                compressed.block_table[req], query_positions, ratio, budget,
+                index_query[start:end],
+                group_cache,
+                compressed.block_table[req],
+                query_positions,
+                ratio,
+                budget,
             )
             safe = torch.minimum(indices, query_positions[:, None])
             pages = main.block_table[req, safe // page_size].long()
@@ -151,8 +158,7 @@ def sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache, outpu
             output[start:end].copy_(result.reshape_as(output[start:end]))
 
 
-def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
-                           output, inputs, scale, budget):
+def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache, output, inputs, scale, budget):
     """Single-query decode with fixed cache gathers and a device-side sparse mask."""
     pos, raw_page, main_slot, kv_rows, group_rows = inputs
     index_query, token_key = indexer.project_qk(hidden, positions)
@@ -163,9 +169,7 @@ def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
     raw = raw.flatten(0, 1)
     groups = groups.flatten(0, 1)
     group_start = pos - (ratio - 1)
-    history_slots = raw_page * ring_width + (
-        group_start + torch.arange(ratio - 1, device=pos.device)
-    ) % ring_width
+    history_slots = raw_page * ring_width + (group_start + torch.arange(ratio - 1, device=pos.device)) % ring_width
     history = raw.index_select(0, history_slots)
     pooled = torch.cat((history, token_key), dim=0).float().mean(0, keepdim=True).to(token_key.dtype)
     rope_cache = indexer.raw_key_cache.rope_position_cache
@@ -195,7 +199,7 @@ def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
     best = torch.where(visible <= topk, cols[:topk], best)
     offsets = torch.arange(ratio, device=pos.device)
     complete = (best[:, None] * ratio + offsets).flatten()
-    tail = visible * ratio + offsets[:ratio - 1]
+    tail = visible * ratio + offsets[: ratio - 1]
     selected = torch.cat((complete, tail))
     valid = torch.cat(((best[:, None] < visible).expand(-1, ratio).flatten(), tail <= pos))
     slots = kv_rows.index_select(0, torch.minimum(selected, pos))

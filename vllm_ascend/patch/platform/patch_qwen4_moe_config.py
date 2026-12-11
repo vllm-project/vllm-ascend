@@ -4,8 +4,8 @@
 """Load the official Qwen4 checkpoint through the pinned Qwen4Exp config."""
 
 import transformers
-from vllm.config.engram import _NGRAM_LAYER_FIELDS
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+from vllm.config.engram import _NGRAM_LAYER_FIELDS
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
@@ -26,7 +26,6 @@ def _register_qwen4_moe_config() -> None:
                 if isinstance(config.get(name), dict):
                     config[name] = {**config[name], "model_type": f"qwen4_exp_{name.removesuffix('_config')}"}
             return config_cls.from_dict(config, **kwargs)
-
 
     if "qwen4_moe" not in CONFIG_MAPPING and "qwen4_moe" not in _CONFIG_REGISTRY:
         _CONFIG_REGISTRY["qwen4_moe"] = Qwen4MoeConfigAdapter

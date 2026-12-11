@@ -12,7 +12,6 @@ from vllm.v1.attention.ops import metadata
 
 from vllm_ascend.device.device_config import is_310p
 
-
 _building_qsa = ContextVar("qwen4_310p_building_qsa_metadata", default=False)
 _original_mapping = metadata.compute_token_to_req_indices
 _original_build = qsa_indexer.build_qsa_metadata

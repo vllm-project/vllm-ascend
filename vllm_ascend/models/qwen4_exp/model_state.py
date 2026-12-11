@@ -208,8 +208,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             torch.zeros(max_requests, device=device, dtype=torch.int64),
         )
         self._graph_qsa_layers = tuple(
-            layer for layer in self.qsa_prepared_input_adapter._layers
-            if not layer.layer_name.startswith("mtp.")
+            layer for layer in self.qsa_prepared_input_adapter._layers if not layer.layer_name.startswith("mtp.")
         )
         self._graph_ple_layers = []
         from .ple_embedding import AscendPLEHostEmbedding
@@ -240,7 +239,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                 if any(offsets):
                     for item in metadata.values():
                         if isinstance(item, PleShortConvAttentionMetadata) and item.num_decodes:
-                            item.ple_310_decode_offsets = offsets[:item.num_decodes]
+                            item.ple_310_decode_offsets = offsets[: item.num_decodes]
             return metadata
         tokens = batch.num_tokens_after_padding
         if tokens > self._graph_qsa[0].numel():
@@ -278,7 +277,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             main = metadata[layer.layer_name]
             side = metadata[layer.indexer.raw_key_cache.prefix]
             page = layer.kv_cache[0].shape[1]
-            if int(batch.seq_lens_np[:batch.num_reqs].max()) > self._graph_arange.numel():
+            if int(batch.seq_lens_np[: batch.num_reqs].max()) > self._graph_arange.numel():
                 raise ValueError("310P Qwen4 Decode ACLGraph exceeds the dense QSA budget")
             pos = side.logical_positions[:live].long().unsqueeze(1)
             req = side.token_to_req[:live].long()
@@ -307,16 +306,16 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                 if item.spec_state_indices_tensor is not None:
                     states = item.spec_state_indices_tensor[:rows].reshape(-1)
                     accepted = item.num_accepted_tokens[:rows]
-                    accepted_offset[:accepted.numel()].copy_((accepted - 1).clamp(0, self._graph_query_len - 1))
-                    initial[:states.numel()].fill_(True)
+                    accepted_offset[: accepted.numel()].copy_((accepted - 1).clamp(0, self._graph_query_len - 1))
+                    initial[: states.numel()].fill_(True)
                 else:
                     states = item.state_indices_tensor[:rows].reshape(-1)
                     flags = item.has_initial_states_d
                     if flags is None:
-                        initial[:states.numel()].fill_(True)
+                        initial[: states.numel()].fill_(True)
                     else:
-                        initial[:min(rows, flags.numel())].copy_(flags[:rows])
-                conv_slot[:states.numel()].copy_(states.clamp_min(0))
+                        initial[: min(rows, flags.numel())].copy_(flags[:rows])
+                conv_slot[: states.numel()].copy_(states.clamp_min(0))
                 initial.logical_and_(conv_slot > 0)
             item.ple_310_graph_inputs = ple_inputs
         return metadata
@@ -329,7 +328,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                 from .ple_310 import ple_ngram_ids
 
                 ids = ple_ngram_ids(
-                    input_batch.input_ids[:input_batch.num_tokens_after_padding],
+                    input_batch.input_ids[: input_batch.num_tokens_after_padding],
                     inputs["query_start_loc"],
                     inputs["ngram_context"],
                     layer.layer_multipliers,

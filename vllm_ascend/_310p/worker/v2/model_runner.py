@@ -886,11 +886,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         with allocation_context:
             kv_caches_dict = self._allocate_kv_cache_tensors(kv_cache_config, shared_layers)
         self.kv_caches: list[Any] = []
-        if any(
-            group.backend.get_name().startswith("QWEN4_EXP_QSA")
-            for groups in self.attn_groups
-            for group in groups
-        ):
+        if any(group.backend.get_name().startswith("QWEN4_EXP_QSA") for groups in self.attn_groups for group in groups):
             # QSA has independently managed main, raw-index and compressed-index
             # caches at the same decoder-layer index. Bind by full layer name.
             self.kv_caches.extend(kv_caches_dict.values())
@@ -1030,7 +1026,12 @@ class NPUModelRunner310V2(NPUModelRunner):
                     backend = cache_key[1]
                     kernel_block_size = cache_key[2]
                     if getattr(backend, "uses_qsa_page_major_kv_view", False):
-                        shape = (num_blocks, kv_cache_spec.block_size, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size)
+                        shape = (
+                            num_blocks,
+                            kv_cache_spec.block_size,
+                            kv_cache_spec.num_kv_heads,
+                            kv_cache_spec.head_size,
+                        )
                         for name in cache_layer_names:
                             kv_caches[name] = tuple(
                                 torch.empty(shape, dtype=kv_cache_spec.dtype, device=self.device) for _ in range(2)

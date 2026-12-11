@@ -21,6 +21,7 @@ from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
 
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
 
+
 def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[object, ...]:
     """Identify the exact tensor view that supplies dynamic metadata values."""
     return (

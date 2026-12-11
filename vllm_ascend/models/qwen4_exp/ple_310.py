@@ -115,8 +115,7 @@ def ple_conv(
     if mode == "prefill" and has_initial_states is None:
         raise ValueError("PLE prefill requires state flags")
     initialized = (
-        has_initial_states[: len(slots)].cpu().tolist()
-        if has_initial_states is not None else [True] * len(slots)
+        has_initial_states[: len(slots)].cpu().tolist() if has_initial_states is not None else [True] * len(slots)
     )
     if speculative:
         if num_accepted_tokens is None:
@@ -132,7 +131,12 @@ def ple_conv(
     if conv_state.shape[1] < required_width or conv_state.shape[2] != channels:
         raise ValueError("Unexpected 310P PLE convolution cache layout")
     for slot, start, end, has_history, offset in zip(
-        slots, starts[:-1], starts[1:], initialized, offsets, strict=True,
+        slots,
+        starts[:-1],
+        starts[1:],
+        initialized,
+        offsets,
+        strict=True,
     ):
         if start == end:
             continue
@@ -167,12 +171,12 @@ def commit_decode_history(state, state_indices, offsets, history_len):
     """Select the accepted verify window before ordinary eager decode."""
     if state_indices is None:
         raise ValueError("310P PLE decode requires state indices")
-    slots = state_indices[:len(offsets)].reshape(len(offsets), -1)[:, 0].cpu().tolist()
+    slots = state_indices[: len(offsets)].reshape(len(offsets), -1)[:, 0].cpu().tolist()
     for slot, offset in zip(slots, offsets, strict=True):
         if slot > 0 and offset > 0:
             if history_len + offset > state.shape[1]:
                 raise ValueError("310P PLE acceptance offset exceeds the state capacity")
-            state[slot, :history_len].copy_(state[slot, offset:offset + history_len].clone())
+            state[slot, :history_len].copy_(state[slot, offset : offset + history_len].clone())
 
 
 def ple_graph_decode(inputs, residual, outer_residual, state, weights, dilation, metadata):
@@ -197,8 +201,8 @@ def ple_graph_decode(inputs, residual, outer_residual, state, weights, dilation,
         windows = sequence.unfold(1, history_len + 1, 1)[..., ::dilation]
         conv = (windows.float() * weights.float()).sum(dim=-1).to(inputs.dtype)
     activated = torch.nn.functional.silu(conv.float()).to(inputs.dtype).reshape_as(residual)
-    new_state = sequence[:, 1:1 + history_len + query_len - 1]
-    state[:, :new_state.shape[1]].index_copy_(0, slots, new_state.contiguous())
+    new_state = sequence[:, 1 : 1 + history_len + query_len - 1]
+    state[:, : new_state.shape[1]].index_copy_(0, slots, new_state.contiguous())
     if outer_residual is not None:
         activated = (residual + activated).to(residual.dtype) + outer_residual
     residual.copy_(activated)

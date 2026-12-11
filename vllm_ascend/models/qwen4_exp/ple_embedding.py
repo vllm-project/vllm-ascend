@@ -18,6 +18,7 @@ from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import logger
 from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbedding, Qwen4ExpPLEPinnedHostEmbedding
 
+from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.models.deepseek_v41.engram.npu import (
     CHUNK_ROWS,
     HostUvaBuffer,
@@ -28,7 +29,6 @@ from vllm_ascend.models.deepseek_v41.engram.shared_pool import ple_checkpoint_in
 from vllm_ascend.models.deepseek_v41.engram.shared_rdma import _reader_operation
 from vllm_ascend.models.host_offload import register_host_offload_owner
 from vllm_ascend.models.qwen4_exp.ple_quant import AscendPLEQuantizedEmbeddingMethod
-from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.ops.triton.qwen4_exp import ple_lookup, ple_lookup_quantized
 
 GIB = 1 << 30
@@ -385,10 +385,12 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
 
     def stage_310p_graph_rows(self, ids: torch.Tensor) -> None:
         rows = self._cpu_checkpoint.lookup_cpu(
-            ids, self.shard_indices.org_vocab_start_index,
-            self.shard_indices.org_vocab_end_index, self._cpu_lookup_dtype,
+            ids,
+            self.shard_indices.org_vocab_start_index,
+            self.shard_indices.org_vocab_end_index,
+            self._cpu_lookup_dtype,
         )
-        self.graph_rows_310p[:rows.shape[0]].copy_(rows)
+        self.graph_rows_310p[: rows.shape[0]].copy_(rows)
 
     def bind_preparation(self):
         self._preparation_bound = True
@@ -502,7 +504,7 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
     def _lookup(self, input_ids: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
         if self._cpu_checkpoint is not None:
             if getattr(self, "use_310p_graph_rows", False):
-                return self.graph_rows_310p[:input_ids.shape[0]]
+                return self.graph_rows_310p[: input_ids.shape[0]]
             if self._closing:
                 raise RuntimeError("310P PLE checkpoint reader has been closed")
             rows = self._cpu_checkpoint.lookup_cpu(

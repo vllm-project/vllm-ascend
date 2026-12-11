@@ -39,12 +39,12 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, Atte
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.triton.linearnorm import qsa_rmsnorm_mrope as _qsa_rmsnorm_mrope  # noqa: F401
@@ -56,8 +56,8 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
-from .qsa_310 import dense_paged_qsa, graph_paged_qsa
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
+from .qsa_310 import dense_paged_qsa, graph_paged_qsa
 from .topk_buffer import share_topk_buffer
 
 if TYPE_CHECKING:
@@ -987,16 +987,16 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 or vllm_config.parallel_config.data_parallel_size != 1
                 or vllm_config.parallel_config.pipeline_parallel_size != 1
             ):
-                raise ValueError("310P long QSA supports up to 4096 tokens with FP16, TP2, one sequence, and MTP disabled.")
+                raise ValueError(
+                    "310P long QSA supports up to 4096 tokens with FP16, TP2, one sequence, and MTP disabled."
+                )
             from vllm.config.compilation import CUDAGraphMode
 
             compilation = vllm_config.compilation_config
             graph_decode = (
                 compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
                 and vllm_config.scheduler_config.max_num_seqs <= (4 if speculative is None else 2)
-                and (speculative is None or (
-                    speculative.method == "mtp" and speculative.num_speculative_tokens == 1
-                ))
+                and (speculative is None or (speculative.method == "mtp" and speculative.num_speculative_tokens == 1))
                 and vllm_config.parallel_config.data_parallel_size == 1
                 and vllm_config.parallel_config.pipeline_parallel_size == 1
             )
@@ -1014,7 +1014,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             ):
                 raise ValueError(
                     "310P Qwen4 requires local KV without prefix cache. Long QSA requires MTP disabled. "
-                    "Use FULL_DECODE_ONLY with up to four requests without MTP, or up to two requests with one MTP draft."
+                    "Use FULL_DECODE_ONLY with up to four requests without MTP, "
+                    "or up to two requests with one MTP draft."
                 )
         if vllm_config.parallel_config.prefill_context_parallel_size == 1:
             model_config = vllm_config.model_config
@@ -1183,8 +1184,17 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 from .qsa_long_310 import graph_sparse_paged_qsa
 
                 graph_sparse_paged_qsa(
-                    self.indexer, hidden_states, positions, query, key, value,
-                    self.kv_cache, output, long_inputs, self.impl.scale, self._dense_qsa_budget,
+                    self.indexer,
+                    hidden_states,
+                    positions,
+                    query,
+                    key,
+                    value,
+                    self.kv_cache,
+                    output,
+                    long_inputs,
+                    self.impl.scale,
+                    self._dense_qsa_budget,
                 )
                 return
             graph_inputs = getattr(main_metadata, "qsa_310_graph_inputs", None)
@@ -1196,14 +1206,31 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
                 compressed_metadata = metadata[self.indexer.compressed_key_cache.prefix]
                 sparse_paged_qsa(
-                    self.indexer, hidden_states, positions, query, key, value, self.kv_cache,
-                    output, main_metadata, side_metadata, compressed_metadata,
-                    self.impl.scale, self._dense_qsa_budget,
+                    self.indexer,
+                    hidden_states,
+                    positions,
+                    query,
+                    key,
+                    value,
+                    self.kv_cache,
+                    output,
+                    main_metadata,
+                    side_metadata,
+                    compressed_metadata,
+                    self.impl.scale,
+                    self._dense_qsa_budget,
                 )
                 return
             dense_paged_qsa(
-                query, key, value, self.kv_cache, output, main_metadata,
-                side_metadata, self.impl.scale, self._dense_qsa_budget,
+                query,
+                key,
+                value,
+                self.kv_cache,
+                output,
+                main_metadata,
+                side_metadata,
+                self.impl.scale,
+                self._dense_qsa_budget,
                 share_request_kv=self._qsa_share_request_kv,
             )
             return

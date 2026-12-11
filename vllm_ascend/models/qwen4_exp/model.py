@@ -43,8 +43,10 @@ from vllm_ascend.models.qwen3_5_vl import (
 from vllm_ascend.ops.triton.qwen4_exp import hc as triton_hc
 
 from . import ops as torch_hc
-from . import ple_310
-from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
+from . import (
+    ple_310,
+    ple_embedding,  # noqa: F401 - register the OOT host embedding before model construction
+)
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from .ple import Ascend310PPLELayer, AscendPCPPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config

@@ -7,8 +7,17 @@ import torch
 
 
 def dense_paged_qsa(
-    query, key, value, cache, output, metadata, index_metadata, scale, token_budget,
-    *, share_request_kv=False,
+    query,
+    key,
+    value,
+    cache,
+    output,
+    metadata,
+    index_metadata,
+    scale,
+    token_budget,
+    *,
+    share_request_kv=False,
 ):
     num_tokens = metadata.num_actual_tokens
     requests = index_metadata.token_to_req[:num_tokens].cpu().tolist()
@@ -33,8 +42,18 @@ def dense_paged_qsa(
             while last < num_tokens and requests[last] == request:
                 last += 1
             if request >= 0:
-                _dense_request(query, output, key_cache, value_cache, metadata.block_table[request],
-                               page_size, positions, first, last, scale)
+                _dense_request(
+                    query,
+                    output,
+                    key_cache,
+                    value_cache,
+                    metadata.block_table[request],
+                    page_size,
+                    positions,
+                    first,
+                    last,
+                    scale,
+                )
             first = last
 
         return
@@ -54,8 +73,7 @@ def dense_paged_qsa(
         output[row].copy_(torch.bmm(probabilities, values).squeeze(1))
 
 
-def _dense_request(query, output, key_cache, value_cache, table, page_size, positions,
-                   first, last, scale):
+def _dense_request(query, output, key_cache, value_cache, table, page_size, positions, first, last, scale):
     """Share one paged K/V gather across a block of queries from the same request."""
     for start in range(first, last, 64):
         end = min(start + 64, last)

@@ -306,8 +306,13 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                 from .ple_310 import ple_graph_decode
 
                 ple_graph_decode(
-                    inputs, residual, outer_residual, conv_state, conv_weights,
-                    self.short_conv_dilation, graph_inputs,
+                    inputs,
+                    residual,
+                    outer_residual,
+                    conv_state,
+                    conv_weights,
+                    self.short_conv_dilation,
+                    graph_inputs,
                 )
                 return None
             decode_offsets = getattr(layer_attn_metadata, "ple_310_decode_offsets", None)
@@ -315,8 +320,10 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                 from .ple_310 import commit_decode_history
 
                 commit_decode_history(
-                    conv_state, layer_attn_metadata.state_indices_tensor_d,
-                    decode_offsets, self.conv_state_len,
+                    conv_state,
+                    layer_attn_metadata.state_indices_tensor_d,
+                    decode_offsets,
+                    self.conv_state_len,
                 )
             use_pcp = hasattr(layer_attn_metadata, "pcp_restore_idx")
             conv_inputs = inputs
