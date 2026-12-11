@@ -126,6 +126,7 @@ from vllm_ascend.utils import (
     get_mamba_cache_mode,
     get_pcp_profile_num_tokens,
     is_deepseek_v41,
+    is_drafter_moe_model,
     is_pd_decode_recompute_scheduler_enabled,
     lmhead_tp_enable,
     lmhead_tp_max_num_logits,
@@ -921,6 +922,18 @@ class NPUModelRunner(GPUModelRunner):
                 return super().capture_model()
             return super().capture_model(profile_only=profile_only)
 
+    @property
+    def _requires_draft_dp_vote(self) -> bool:
+        # Use the shared config so idle workers and all PP stages agree,
+        # including stages without a local speculator.
+        return (
+            self.speculative_config is not None
+            and self.speculative_config.draft_model_config is not None
+            and self.dp_size > 1
+            and self.parallel_config.enable_expert_parallel
+            and is_drafter_moe_model(self.vllm_config)
+        )
+
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
     # wave sync keeps running inside the inference-mode context.
     @torch.inference_mode()
@@ -959,8 +972,12 @@ class NPUModelRunner(GPUModelRunner):
         # DCP>1 retains full capacity and the original coordination policy.
         # TODO: Merge the requires_lmhead_dp_sync interface into
         # should_skip_allreduce_across_dp_group in a future refactor.
-        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(self.vllm_config) and not requires_lmhead_dp_sync(
-            self.vllm_config
+        # The upstream DP metadata reduction also votes on skipping drafts.
+        # A rank-local K=0 would leave its peers waiting in MoE dispatch.
+        skip_dp_metadata_sync = (
+            not self._requires_draft_dp_vote
+            and should_skip_allreduce_across_dp_group(self.vllm_config)
+            and not requires_lmhead_dp_sync(self.vllm_config)
         )
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}

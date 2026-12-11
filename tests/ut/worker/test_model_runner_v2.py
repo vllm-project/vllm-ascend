@@ -557,6 +557,27 @@ def test_execute_model_skips_dp_coordination_when_safe():
     mock_execute_model.assert_called_once()
 
 
+@pytest.mark.parametrize("dummy", [False, True])
+@pytest.mark.parametrize(
+    "dp_size,ep,moe,expect_vote",
+    [(2, True, True, True), (2, True, False, False), (2, False, True, False), (1, True, True, False)],
+)
+def test_draft_dp_vote(monkeypatch, dummy, dp_size, ep, moe, expect_vote):
+    runner = _make_runner()
+    runner.parallel_config = SimpleNamespace(data_parallel_size=dp_size, enable_expert_parallel=ep)
+    runner.speculative_config = SimpleNamespace(draft_model_config=object())
+    step = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+    module = "vllm_ascend.worker.v2.model_runner"
+    skip = MagicMock()
+    monkeypatch.setattr(f"{module}.is_drafter_moe_model", lambda config: moe)
+    monkeypatch.setattr(f"{module}.should_skip_allreduce_across_dp_group", lambda config: True)
+    monkeypatch.setattr(f"{module}.requires_lmhead_dp_sync", lambda config: False)
+    monkeypatch.setattr(f"{module}.skip_dp_coordination", skip)
+    with patch.object(GPUModelRunner, "execute_model", return_value=None):
+        runner.execute_model(step, dummy_run=dummy)
+    assert skip.called == (not expect_vote)
+
+
 def test_full_decode_only_keeps_graph_descriptor_request_count():
     runner = _make_runner()
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
