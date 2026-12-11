@@ -1109,6 +1109,8 @@ On each node, copy the `mmc-local.conf` example from Step 3 to `mmc-local-standa
     ock.mmc.local_service.storage.enabled = false
     ```
 
+The startup check only validates the worker's capacity and local SSD settings; it does not verify that the standalone provider is running.
+
 Startup script reference: [Memcache + vLLM + A3 Separated Deployment Case](https://gitcode.com/Ascend/memcache/wiki/MemCache+vLLM+A3%E5%88%86%E7%A6%BB%E9%83%A8%E7%BD%B2%E6%A1%88%E4%BE%8B.md)
 
 #### Step 7: Enable Memcache SSD Cache

@@ -230,9 +230,9 @@ class SingleNodeMemcacheManager(SingleNodeKVPoolManager):
             raise TypeError("Memcache manager requires MemcacheKVPoolConfig")
         return self.config
 
-    def start(self) -> None:
+    def start(self, *, start_provider: bool = True) -> None:
         super().start()
-        if self.standalone_config_path is not None:
+        if start_provider and self.standalone_config_path is not None:
             self._provider_stack.enter_context(
                 run_standalone_memcache(self.standalone_config_path, KV_POOL_READY_TIMEOUT_SECONDS)
             )
