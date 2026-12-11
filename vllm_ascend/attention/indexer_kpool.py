@@ -844,6 +844,28 @@ class AscendIndexerKPoolTailBackend(AttentionBackend):
         return (num_blocks, block_size, 2 * head_size)
 
 
+def _topk_buffer_is_observable(vllm_config) -> bool:
+    """Return whether the shared top-k buffer is read outside this layer.
+
+    PP transport (shared indexers / IndexCache) and the fused SFA KV offload
+    read ``topk_indices_buffer`` after the layer runs. In colocated
+    single-stage decode without offload the buffer has no external reader, so
+    the compact path can return the operator output without mirroring it.
+    """
+    if vllm_config.parallel_config.pipeline_parallel_size > 1:
+        return True
+    model_config = vllm_config.model_config
+    hf_config = getattr(model_config, "hf_text_config", None) or model_config.hf_config
+    if getattr(hf_config, "use_index_cache", False):
+        return True
+    try:
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        return bool(get_ascend_config().sparse_kv_offload_config.use_fused_copy_sfa)
+    except RuntimeError:
+        return False
+
+
 class Glm5NextKPoolIndexerBackend(nn.Module):
     """Model-side implementation of the unified seven-argument indexer API.
 
@@ -886,6 +908,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         self.kpool_int8 = getattr(self.k_cache, "dtype", torch.bfloat16) == torch.int8
         self.tail_cache: Any = vllm_indexer.tail_cache
         self.topk_indices_buffer: torch.Tensor | None = vllm_indexer.topk_indices_buffer
+        self._topk_buffer_observable = _topk_buffer_is_observable(vllm_indexer.vllm_config)
         # Reserve the shared exchange workspace at model-build time: backend
         # init runs before the memory profile on every runner, so the KV-cache
         # budget accounts for the worst sharded step even when profiling skips
@@ -1048,9 +1071,13 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             self._pack_keypool_indices = fused.pack_keypool_indices
             self._prepare_keypool_state = adapters.prepare_keypool_state
             self._write_keypool_caches = fused.write_keypool_caches
+            self._descale_fixup = fused.descale_fixup
             self._key_pool = torch.ops.cann_ops_transformer.key_pool
             self._pool_key_indexer = adapters.pool_key_indexer_nonempty
             self._cann_pool_key_indexer = torch.ops.cann_ops_transformer.pool_key_indexer
+            self._pki_compact_supported = adapters.pool_key_indexer_supports_sparse_indices_mode(
+                self._cann_pool_key_indexer
+            )
         except (ImportError, AttributeError) as exc:
             raise RuntimeError(
                 "GLM-5.3-Flash KPool requires cann_ops_transformer with key_pool and pool_key_indexer, "
@@ -1060,7 +1087,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
     def _pool_key_indexer_fp8(self, query: torch.Tensor, *args, k_descale: torch.Tensor, **kwargs):
         query, q_descale = torch_npu.npu_dynamic_quant(query, dst_type=torch.float8_e4m3fn)
         # Zero rows, including the sentinel, use a unit descale.
-        q_descale.masked_fill_(q_descale == 0, 1.0)
+        q_descale = self._descale_fixup(q_descale)
         return self._cann_pool_key_indexer(
             query, *args, q_descale=q_descale, k_descale=k_descale, quant_mode=0, **kwargs
         )
@@ -1209,6 +1236,10 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         else:
             scoring = indexer_metadata
             output_buffer = self.topk_indices_buffer
+        # The compact PKI layout already follows the pack rules, so the Triton
+        # index pack can be skipped when the installed operator exposes the
+        # attribute. Row sharding still needs the packer and its exchange.
+        compact = self._pki_compact_supported and row_shard is None
         if fp8:
             assert indexer_scale_cache is not None
             query = q_values
@@ -1224,6 +1255,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             query = q_values.to(indexer_cache.dtype)
             select = partial(self._pool_key_indexer, self._cann_pool_key_indexer)
             extra = {}
+        if compact:
+            extra["sparse_indices_mode"] = 1
         indices, _ = select(
             query,
             indexer_cache,
@@ -1239,7 +1272,19 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             mask_mode=3,
             **extra,
         )
-        output = self._pack_keypool_indices(indices, scoring, self.topk_tokens, self.index_kpool, output_buffer)
+        if compact:
+            # The operator already emitted the packed row (valid expanded tokens
+            # followed by the tail tokens, -1 only at the end). Mirror it into
+            # the shared buffer only when PP transport or SFA KV offload can
+            # observe it; otherwise return the operator output directly.
+            if output_buffer is None or not self._topk_buffer_observable:
+                output = indices.unsqueeze(1)
+            else:
+                output = output_buffer[: indices.shape[0], : indices.shape[1]]
+                output.copy_(indices)
+                output = output.unsqueeze(1)
+        else:
+            output = self._pack_keypool_indices(indices, scoring, self.topk_tokens, self.index_kpool, output_buffer)
         if row_shard is not None and self.topk_indices_buffer is not None:
             _exchange_row_shard_topk(self.topk_indices_buffer, row_shard, output_width)
             return self.topk_indices_buffer[: sum(row_shard.sizes), :output_width].unsqueeze(1)
