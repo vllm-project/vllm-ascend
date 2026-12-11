@@ -553,10 +553,17 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
 
         for name, loaded_weight in weights:
             is_draft_weight = name.startswith("mtp.")
-            mapped_name = DSparkDeepseekV4ForCausalLM._map_checkpoint_weight_name(self, name)
-            if mapped_name is None:
-                continue
-            name = mapped_name
+            if name == "embed.weight" and not self.rotation_path:
+                name = "model.embed_tokens.weight"
+            elif name == "head.weight" and not self.rotation_path:
+                name = "lm_head.weight"
+            elif name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
+                name = f"model.{name}"
+            else:
+                mapped_name = self._remap_dspark_name(name)
+                if mapped_name is None:
+                    continue
+                name = mapped_name
 
             # Main-model heads are fallbacks only. Concurrent shard loading can
             # yield either namespace first; an MTP head must always win without
@@ -649,17 +656,12 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
         return loaded_params
 
-    def _map_checkpoint_weight_name(self, name: str) -> str | None:
-        if name == "embed.weight" and not self.rotation_path:
-            return "model.embed_tokens.weight"
-        if name == "head.weight" and not self.rotation_path:
-            return "lm_head.weight"
-        if name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
-            return f"model.{name}"
-        return self._remap_dspark_name(name)
-
     def is_unused_checkpoint_weight(self, name: str) -> bool:
-        return self._map_checkpoint_weight_name(name) is None
+        if name in ("embed.weight", "head.weight") and not self.rotation_path:
+            return False
+        if name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
+            return False
+        return self._remap_dspark_name(name) is None
 
     def _remap_dspark_name(self, name: str) -> str | None:
         if name.startswith("context_wkv_proj."):
