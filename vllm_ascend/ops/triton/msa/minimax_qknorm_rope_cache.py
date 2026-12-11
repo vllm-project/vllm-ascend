@@ -146,34 +146,25 @@ def _minimax_qknorm_rope_cache_kernel(
             if KV_INT8:
                 # Main-cache GBSA quantType=7 writes. K: symmetric
                 # per-(token, head) dynamic quantization (max|x|/127, zero row
-                # -> 1, round-to-nearest-even, clip [-127, 127]; RNE ties are
-                # hand-written because Triton's float->int cast truncates);
-                # V: division by the static per-channel table. The eager
-                # fallback's npu_dynamic_quant truncates ties where this RNE
-                # rounds them; each side stays self-consistent with the scale
-                # it writes, which is all the GBSA kernel requires.
+                # -> 1, round-to-nearest-even, clip [-127, 127]); V: division
+                # by the static per-channel table. Quotients go through
+                # tl.div_rn (IEEE-correctly-rounded division) and nearbyint
+                # (half-to-even), matching the indexer cache kernels. The
+                # eager fallback's npu_dynamic_quant truncates ties where
+                # this rounds them; each side stays self-consistent with the
+                # scale it writes, which is all the GBSA kernel requires.
                 k_amax = tl.max(tl.abs(k), axis=1)
                 k_s = tl.where(k_amax > 0.0, k_amax * (1.0 / 127.0), 1.0)
-                kr = k / k_s[:, None]
-                kfl = tl.floor(kr)
-                kfrac = kr - kfl
-                kadj = tl.where(kfrac > 0.5, 1.0,
-                       tl.where(kfrac < 0.5, 0.0,
-                       tl.where(kfl % 2.0 != 0.0, 1.0, 0.0)))
-                k = tl.minimum(tl.maximum(kfl + kadj, -127.0), 127.0).to(tl.int8)
+                kr = tl.div_rn(k, k_s[:, None])
+                k = tl.minimum(tl.maximum(tl.extra.cann.libdevice.nearbyint(kr), -127.0), 127.0).to(tl.int8)
                 v_s = tl.load(v_scale + tl.arange(0, KV_HEADS)[:, None] * HEAD_DIM + dim[None, :])
                 # Divide in FP32, symmetric with the reader: GBSA restores V
                 # as int8 * the unrounded FP32 table, so the division must
                 # see the same unrounded table — a BF16 downcast of the
                 # quotient or the table would bias dequantized V once
                 # calibrated scales dock (see _quantize_kv_int8's eager path).
-                vr = v.to(tl.float32) / v_s
-                vfl = tl.floor(vr)
-                vfrac = vr - vfl
-                vadj = tl.where(vfrac > 0.5, 1.0,
-                       tl.where(vfrac < 0.5, 0.0,
-                       tl.where(vfl % 2.0 != 0.0, 1.0, 0.0)))
-                v = tl.minimum(tl.maximum(vfl + vadj, -127.0), 127.0).to(tl.int8)
+                vr = tl.div_rn(v.to(tl.float32), v_s)
+                v = tl.minimum(tl.maximum(tl.extra.cann.libdevice.nearbyint(vr), -127.0), 127.0).to(tl.int8)
             k_offset = slot // BLOCK_SIZE * K_BLOCK + slot % BLOCK_SIZE * K_TOKEN
             v_offset = slot // BLOCK_SIZE * V_BLOCK + slot % BLOCK_SIZE * V_TOKEN
             tl.store(key_cache + k_offset + tl.arange(0, KV_HEADS)[:, None] * K_HEAD + dim[None, :], k)
@@ -206,17 +197,12 @@ def _minimax_qknorm_rope_cache_kernel(
             if INDEX_INT8:
                 # Symmetric per-token INT8 quantization, ST-golden contract:
                 # scale = max|x| * (1/127) (zero row -> 1), round-to-nearest-even,
-                # clip [-127, 127]. RNE ties are hand-written because Triton's
-                # float->int cast truncates (C semantics).
+                # clip [-127, 127], via tl.div_rn + nearbyint like the indexer
+                # cache kernels.
                 amax = tl.max(tl.abs(ik))
                 scale = tl.where(amax > 0.0, amax * (1.0 / 127.0), 1.0)
-                r = ik / scale
-                fl = tl.floor(r)
-                frac = r - fl
-                adj = tl.where(frac > 0.5, 1.0,
-                       tl.where(frac < 0.5, 0.0,
-                       tl.where(fl % 2.0 != 0.0, 1.0, 0.0)))
-                ik_q = tl.minimum(tl.maximum(fl + adj, -127.0), 127.0).to(tl.int8)
+                r = tl.div_rn(ik, scale)
+                ik_q = tl.minimum(tl.maximum(tl.extra.cann.libdevice.nearbyint(r), -127.0), 127.0).to(tl.int8)
                 tl.store(index_cache + offset + dim, ik_q.reshape(HEAD_DIM))
                 tl.store(index_scale + slot, scale)
             else:

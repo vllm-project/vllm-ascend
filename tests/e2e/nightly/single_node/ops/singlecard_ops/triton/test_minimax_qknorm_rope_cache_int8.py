@@ -10,9 +10,11 @@ Reference chain, mirroring the separate C8 prepare/insert path:
 
 Scales, untouched slots, and all other outputs are compared exactly.
 int8 entries are compared exactly except for a near-tie tolerance: |dq| <= 1
-is accepted only when the fp64 quotient sits within 2^-16 of a .5 boundary,
-because on-device FP32 division is not IEEE-correctly-rounded and can flip
-the rounding direction of an exact tie (1 in 64,896 elements observed). The
+is accepted only when the fp64 quotient sits within 2^-16 of a .5 boundary.
+The kernel rounds quotients with tl.div_rn (IEEE-correctly-rounded division)
+and nearbyint (half-to-even); the tolerance is retained because A5 vector
+division can still miss an FP32 rounding boundary even with div_rn, and the
+pre-div_rn kernels observed one flipped exact tie in 64,896 elements. The
 (int8 value, scale) pair stays self-consistent, which is the contract the
 scoring operators require.
 """
