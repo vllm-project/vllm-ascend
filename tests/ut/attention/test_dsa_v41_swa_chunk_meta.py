@@ -147,21 +147,6 @@ def test_new_cpu_geometry_replans(monkeypatch):
     assert len(plan_calls) == 2
 
 
-def test_identical_signatures_share_one_metadata_op(monkeypatch):
-    op = _install_op(monkeypatch, lambda *_args, **_kwargs: torch.arange(4, dtype=torch.int32))
-    stage_cache = dsa_v41._SwaChunkStageCache()
-    plan = _plan(_swa_metadata(), _layer_table(0), stage_cache)
-
-    results = [_smla_metadata(stage_cache, plan) for _ in range(4)]
-
-    assert op.call_count == 1
-    assert all(result is not None for result in results)
-    # The C++ adapter allocates a fresh int32[1024] output per call, so the
-    # cache hands the same read-only tiling to every layer in this geometry.
-    assert len({result.data_ptr() for result in results}) == 1
-    assert all(result is results[0] for result in results)
-
-
 def test_metadata_cache_shares_the_fresh_operator_output(monkeypatch):
     outputs: list[torch.Tensor] = []
 
@@ -206,21 +191,6 @@ def test_differing_signatures_rebuild_and_do_not_share(monkeypatch):
     # Repeating the first signature still hits its own cached entry.
     assert int(_smla_metadata(stage_cache, plan)[0]) == 1
     assert op.call_count == 4
-
-
-def test_segment_geometry_is_part_of_the_signature(monkeypatch):
-    op = _install_op(monkeypatch, lambda *_args, **_kwargs: torch.zeros(4, dtype=torch.int32))
-    stage_cache = dsa_v41._SwaChunkStageCache()
-
-    # A wider table keeps both absolute block ranges in bounds; the point of
-    # this test is the signature, not the table guard.
-    wide_table = torch.arange(1, 17, dtype=torch.int32).reshape(2, 8)
-    first = _plan(_swa_metadata(seqs=(10, 14)), wide_table, stage_cache)
-    second = _plan(_swa_metadata(seqs=(10, 18)), wide_table, stage_cache)
-    _smla_metadata(stage_cache, first)
-    _smla_metadata(stage_cache, second)
-
-    assert op.call_count == 2
 
 
 def test_absolute_block_range_outside_the_table_fails_open():

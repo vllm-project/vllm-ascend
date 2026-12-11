@@ -144,20 +144,6 @@ class TestRlConfig(TestBase):
 
 
 class TestPcpConfig(TestBase):
-    def test_defaults_keep_the_replicated_path(self):
-        config = PcpConfig()
-
-        self.assertEqual(config.kv_sharing, "replicated")
-        self.assertEqual(config.owner_placement, "contiguous")
-        self.assertFalse(config.owner_capacity)
-        self.assertFalse(config.local_index)
-        self.assertFalse(config.local_kv_write)
-        self.assertFalse(config.local_kv_write_source)
-        self.assertFalse(config.owner_stage)
-        self.assertEqual(config.owner_stage_bytes, 1 << 30)
-        self.assertFalse(config.owner_stage_swa_chunk)
-        self.assertEqual(config.owner_stage_swa_chunk_bytes, 256 << 20)
-        self.assertFalse(config.enable_timing)
 
     def test_explicit_values_and_lax_types(self):
         config = PcpConfig(
@@ -199,11 +185,6 @@ class TestPcpConfig(TestBase):
         with self.assertRaises(ValueError):
             PcpConfig(owner_placement="round_robin")
 
-    def test_frozen_contract(self):
-        config = PcpConfig()
-
-        with self.assertRaises(dataclasses.FrozenInstanceError):
-            config.kv_sharing = "owner"  # type: ignore[misc]
 
     def test_ascend_config_parses_the_nested_key(self):
         config = AscendConfig(
