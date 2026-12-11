@@ -43,29 +43,8 @@ def _cann_union_inputs(compact_indices: torch.Tensor, prepared: Any) -> tuple[to
     )
 
 
-def _run_union_gbsa(
-    union_ops: ModuleType,
-    query: torch.Tensor,
-    key_cache: torch.Tensor,
-    value_cache: torch.Tensor,
-    union_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-    cu_q: torch.Tensor,
-    seq_lens: torch.Tensor,
-    block_table: torch.Tensor,
-    output: torch.Tensor,
-    *,
-    max_query_length: int,
-) -> torch.Tensor:
-    """Use the same native attention contract for single and packed requests."""
-    kv_heads, layout_kv = resolve_qsa_kv_layout(key_cache)
-    q_heads = query.shape[1]
-    if kv_heads < 1 or q_heads < 1 or q_heads % kv_heads or q_heads // kv_heads > 16:
-        raise ValueError("Union GBSA requires 1 to 16 Q heads per KV head and evenly sized head groups")
-    if kv_heads > 1:
-        # The QSA indexer selects the same blocks for all KV heads.
-        union_inputs = tuple(t.expand(kv_heads, *t.shape[1:]).contiguous() for t in union_inputs)
-    union_idx, union_count, exact = union_inputs
-    common = dict(
+def _common(cu_q, seq_lens, layout_kv):
+    return dict(
         cu_seqlens_q=cu_q,
         seqused_kv=seq_lens,
         layout_q="TND",
@@ -79,18 +58,46 @@ def _run_union_gbsa(
         residual_block_mode=0,
         is_consistent_topk=False,
     )
+
+
+def _run_union_gbsa(
+    union_ops: ModuleType,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    union_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    cu_q: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    max_query_length: int,
+    prepared_metadata=None,
+) -> torch.Tensor:
+    """Use the same native attention contract for single and packed requests."""
+    kv_heads, layout_kv = resolve_qsa_kv_layout(key_cache)
+    q_heads = query.shape[1]
+    if kv_heads < 1 or q_heads < 1 or q_heads % kv_heads or q_heads // kv_heads > 16:
+        raise ValueError("Union GBSA requires 1 to 16 Q heads per KV head and evenly sized head groups")
+    if kv_heads > 1:
+        # The QSA indexer selects the same blocks for all KV heads.
+        union_inputs = tuple(t.expand(kv_heads, *t.shape[1:]).contiguous() for t in union_inputs)
+    union_idx, union_count, exact = union_inputs
+    common = _common(cu_q, seq_lens, layout_kv)
     shape = [UNION_SIZE, BLOCK_Y]
-    metadata = union_ops.generic_block_sparse_attention_metadata(
-        union_idx,
-        union_count,
-        q_heads,
-        kv_heads,
-        query.shape[-1],
-        shape,
-        max_seqlen_q=max_query_length,
-        max_seqlen_kv=block_table.shape[1] * GBSA_PAGE_SIZE,
-        **common,
-    )
+    metadata = prepared_metadata
+    if metadata is None:
+        metadata = union_ops.generic_block_sparse_attention_metadata(
+            union_idx,
+            union_count,
+            q_heads,
+            kv_heads,
+            query.shape[-1],
+            shape,
+            max_seqlen_q=max_query_length,
+            max_seqlen_kv=block_table.shape[1] * GBSA_PAGE_SIZE,
+            **common,
+        )
     # A native superset alone does not guarantee the Python wrapper accepts out.
     supports_out = "out" in (getattr(union_ops.generic_block_sparse_attention, "__kwdefaults__", None) or {})
     native_out = hasattr(torch.ops._C_ascend, "npu_generic_block_sparse_attention_out")
@@ -149,6 +156,7 @@ def qsa_union_gbsa_attention(
         selected_table,
         output,
         max_query_length=max_query_length,
+        prepared_metadata=prepared.gbsa_metadata,
     )
 
 
@@ -188,4 +196,5 @@ def qsa_union_gbsa_attention_batch(
         table,
         output,
         max_query_length=max_query_length,
+        prepared_metadata=prepared.gbsa_metadata,
     )

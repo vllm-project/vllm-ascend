@@ -5,8 +5,10 @@ from dataclasses import dataclass, replace
 
 import torch
 
+from vllm_ascend.ops import gbsa
+
 from .gbsa import qsa_gbsa_attention
-from .gbsa_union import qsa_union_gbsa_attention, qsa_union_gbsa_attention_batch
+from .gbsa_union import _common, qsa_union_gbsa_attention, qsa_union_gbsa_attention_batch
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,7 @@ class QSAUnionPreparedBatch:
     fixed_q_length: int | None
     fixed_kv_length: int | None
     sparse_counts: torch.Tensor
+    gbsa_metadata: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +130,7 @@ def prepare_qsa_union_batches(
     block_table: torch.Tensor,
     *,
     candidate_slots: int,
+    geometry=None,
 ) -> QSARequestPlan:
     """Materialize request-invariant Union metadata once per model step."""
     prepared: list[QSAUnionPreparedBatch] = []
@@ -157,16 +161,42 @@ def prepare_qsa_union_batches(
         num_rows = batch.query_end - batch.query_start
         boundary_words = cu_q_cpu.numel() * 2
         count_offset = ((boundary_words + 127) // 128) * 128
-        staging = torch.empty(count_offset + num_rows, dtype=torch.int32, device="cpu")
+        cap_start = count_offset + num_rows
+        words = cap_start
+        if geometry is not None:
+            qh, kh, dim, layout = geometry
+            groups = sum((width + 7) // 8 for width in widths.tolist())
+            capacity = min(8 * (candidate_slots + 1), max(1, (max(seq_lens_cpu.tolist()) + 3) // 4))
+            cap_start = ((words + 127) // 128) * 128
+            words = cap_start + groups * kh
+        staging = torch.empty(words, dtype=torch.int32, device="cpu")
         staging[:boundary_words].view(torch.int64).copy_(cu_q_cpu)
         staging[boundary_words:count_offset].zero_()
         staging[count_offset:].fill_(candidate_slots)
+        if geometry is not None:
+            staging[cap_start:].fill_(capacity)
         packed = staging.to(device=seq_lens.device)
         cu_q = packed[:boundary_words].view(torch.int64)
-        sparse_counts = packed[count_offset:].view(1, num_rows)
+        sparse_counts = packed[count_offset : count_offset + num_rows].view(1, num_rows)
+        metadata = None
+        if geometry is not None:
+            # The metadata operator reads the index shape and the count values.
+            capacity_idx = torch.empty((kh, groups, capacity), dtype=torch.int32, device=seq_lens.device)
+            metadata = gbsa.generic_block_sparse_attention_metadata(
+                capacity_idx,
+                packed[cap_start:].view(kh, groups),
+                qh,
+                kh,
+                dim,
+                [8, 4],
+                max_seqlen_q=max_query_length,
+                max_seqlen_kv=selected_table.shape[1] * 128,
+                **_common(cu_q, selected_lengths, layout),
+            )
         prepared.append(
             QSAUnionPreparedBatch(
                 sparse_counts=sparse_counts,
+                gbsa_metadata=metadata,
                 fixed_q_length=fixed_q_length,
                 fixed_kv_length=fixed_kv_length,
                 cu_q_cpu=cu_q_cpu,
