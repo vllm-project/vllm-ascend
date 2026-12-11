@@ -1,0 +1,4 @@
+pr: 21896
+entries:
+  - category: performance
+    text: DeepSeek V4.1 native FULL_DECODE_ONLY execution can capture target-model metadata preparation and prioritize the earliest sliding-window attention inputs, reducing preparation that serializes decode execution.
