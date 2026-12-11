@@ -7,43 +7,67 @@ from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBackend,
 from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
 
 
-def _bind_kda_prefill_state(metadata):
-    if metadata.non_spec_prefill_metadata is None:
+class Glm5NextKDAPrefillBuffers:
+    """Store each batch's live KDA metadata at builder-owned addresses."""
+
+    def __init__(self, max_num_seqs: int, device: torch.device):
+        self.offsets = torch.empty(max_num_seqs + 1, dtype=torch.int32, device=device)
+        self.active_rows = torch.empty(max_num_seqs, dtype=torch.int32, device=device)
+        self.state_indices = torch.empty(max_num_seqs, dtype=torch.int32, device=device)
+        self.has_initial_state = torch.empty(max_num_seqs, dtype=torch.bool, device=device)
+
+    def prepare(self, metadata):
+        prefill = metadata.non_spec_prefill_metadata
+        if prefill is None:
+            return metadata
+
+        chunk = prefill.chunk
+        compact_offsets = chunk.cu_seqlens_kern
+        rows = None
+        if compact_offsets is None:
+            source = metadata.prefill_query_start_loc
+            offsets = self.offsets.narrow(0, 0, source.numel())
+            offsets.copy_(source, non_blocking=True)
+        else:
+            active_rows = tuple(
+                row
+                for row, (start, end) in enumerate(zip(chunk.cu_seqlens_host, chunk.cu_seqlens_host[1:]))
+                if end > start
+            )
+            offset_count = len(compact_offsets)
+            offsets = self.offsets.narrow(0, 0, offset_count)
+            rows = self.active_rows.narrow(0, 0, len(active_rows))
+            packed = torch.tensor(
+                (*compact_offsets, *active_rows),
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=self.offsets.device.type != "cpu",
+            )
+            offsets.copy_(packed[:offset_count], non_blocking=True)
+            rows.copy_(packed[offset_count:], non_blocking=True)
+        metadata.kda_prefill_query_start_loc = offsets
+        metadata.kda_prefill_rows = rows
+        return self.bind_state(metadata)
+
+    def bind_state(self, metadata):
+        if metadata.non_spec_prefill_metadata is None:
+            return metadata
+
+        indices = metadata.prefill_state_indices
+        has_initial_state = metadata.prefill_has_initial_state
+        rows = metadata.kda_prefill_rows
+        count = indices.numel() if rows is None else rows.numel()
+        staged_indices = self.state_indices.narrow(0, 0, count)
+        staged_flags = self.has_initial_state.narrow(0, 0, count)
+        if rows is None:
+            staged_indices.copy_(indices, non_blocking=True)
+            staged_flags.copy_(has_initial_state, non_blocking=True)
+        else:
+            torch.index_select(indices, 0, rows, out=staged_indices)
+            torch.index_select(has_initial_state, 0, rows, out=staged_flags)
+        metadata.kda_prefill_state_indices = staged_indices
+        metadata.kda_prefill_has_initial_state = staged_flags
         return metadata
-
-    indices = metadata.prefill_state_indices
-    has_initial_state = metadata.prefill_has_initial_state
-    rows = metadata.kda_prefill_rows
-    if rows is not None:
-        indices = indices.index_select(0, rows)
-        has_initial_state = has_initial_state.index_select(0, rows)
-    metadata.kda_prefill_state_indices = indices
-    metadata.kda_prefill_has_initial_state = has_initial_state
-    return metadata
-
-
-def prepare_glm_kda_prefill_metadata(metadata):
-    prefill = metadata.non_spec_prefill_metadata
-    if prefill is None:
-        return metadata
-
-    offsets = metadata.prefill_query_start_loc
-    chunk = prefill.chunk
-    compact_offsets = chunk.cu_seqlens_kern
-    rows = None
-    if compact_offsets is not None:
-        active_rows = tuple(
-            row for row, (start, end) in enumerate(zip(chunk.cu_seqlens_host, chunk.cu_seqlens_host[1:])) if end > start
-        )
-        device = offsets.device
-        packed = torch.tensor(
-            (*compact_offsets, *active_rows), dtype=torch.int32, device="cpu", pin_memory=device.type != "cpu"
-        ).to(device, non_blocking=True)
-        offsets = packed[: len(compact_offsets)]
-        rows = packed[len(compact_offsets) :]
-    metadata.kda_prefill_query_start_loc = offsets
-    metadata.kda_prefill_rows = rows
-    return _bind_kda_prefill_state(metadata)
 
 
 class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMetadataBuilder):
@@ -51,14 +75,15 @@ class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMeta
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
+        self._kda_prefill_buffers = Glm5NextKDAPrefillBuffers(vllm_config.scheduler_config.max_num_seqs, device)
 
     def build(self, *args, **kwargs):
         metadata = self._attach_pcp_permutation(super().build(*args, **kwargs))
-        return prepare_glm_kda_prefill_metadata(metadata)
+        return self._kda_prefill_buffers.prepare(metadata)
 
     def update_block_table(self, metadata, blk_table, slot_mapping=None, graph_state_updates=None):
         metadata = super().update_block_table(metadata, blk_table, slot_mapping, graph_state_updates)
-        return _bind_kda_prefill_state(metadata)
+        return self._kda_prefill_buffers.bind_state(metadata)
 
 
 class Glm5NextGDNHostMetadataBackend(AscendGDNHostMetadataBackend):

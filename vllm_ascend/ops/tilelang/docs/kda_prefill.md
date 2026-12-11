@@ -21,10 +21,11 @@ The shared policy in `kda_prefill_policy.py` admits batches with 2, 4, 8, 16,
 32 or 64 local heads and positive request lengths. It uses the sequence bounds
 after any PCP gather and compaction of empty sequences. The GLM KDA layer
 selects TileLang and reuses the prefill token offsets and host chunk indices
-from batch metadata. For empty sequences, GLM metadata preparation computes
-compact offsets and live rows, then applies the rows to each cache group's
-state indices and initial-state flags after binding its block table. All admitted batches use
-precompiled `npu_chunk_kda_fwd_prepare`.
+from batch metadata. GLM builders refresh persistent offsets, active rows,
+state indices and initial-state flags. Compatible cache groups share the
+offsets and row map, then write their own state views after binding their
+block tables. All admitted batches use precompiled
+`npu_chunk_kda_fwd_prepare`.
 Single requests use the fixed-length interface. Multi-request batches supply
 host sequence boundaries and chunk indices, including for ragged requests.
 For pure prefill, the GLM layer packs Q, K and V together so CANN can consume

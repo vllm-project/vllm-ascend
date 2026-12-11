@@ -27,7 +27,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     _build_non_spec_chunked_prefill_metadata,
     _compact_empty_segments,
 )
-from vllm_ascend.models.glm5next.gdn_metadata import prepare_glm_kda_prefill_metadata
+from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextKDAPrefillBuffers
 from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
 from vllm_ascend.ops.kda import KDA_CHUNK_SIZE
 from vllm_ascend.ops.triton.fla.utils import prepare_chunk_indices
@@ -228,10 +228,11 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
+        self._kda_prefill_buffers = Glm5NextKDAPrefillBuffers(vllm_config.scheduler_config.max_num_seqs, device)
 
     def build(self, *args, **kwargs):
         metadata = self._attach_pcp_permutation(super().build(*args, **kwargs))
-        return prepare_glm_kda_prefill_metadata(metadata)
+        return self._kda_prefill_buffers.prepare(metadata)
 
     def _build_prefill_chunks(self, cpu_starts, device):
         offsets = tuple(cpu_starts.tolist())

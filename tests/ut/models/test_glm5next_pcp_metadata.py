@@ -12,7 +12,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     GDNCausalConv1dMetadata,
     GDNPrefillMetadata,
 )
-from vllm_ascend.models.glm5next.gdn_metadata import prepare_glm_kda_prefill_metadata
+from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextKDAPrefillBuffers
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder, Glm5NextPCPMetadataMixin
 from vllm_ascend.models.glm5next.recoverssm_metadata import (
     AscendKDARecoverSSMMetadataBuilder,
@@ -96,6 +96,8 @@ def test_glm_metadata_rejects_invalid_permutations(invalid):
 @pytest.mark.parametrize("offsets", [(0, 64, 129), (0, 64, 64, 129)])
 def test_glm_build_attaches_permutation_and_kda_offsets(builder_cls, base_cls, offsets):
     builder = _make_permutation_builder(builder_cls)
+    buffers = Glm5NextKDAPrefillBuffers(4, torch.device("cpu"))
+    builder._kda_prefill_buffers = buffers
     context = _make_permutation_context(2, 4)
     common = SimpleNamespace()
     compact_offsets = (0, 64, 129) if len(offsets) == 4 else None
@@ -120,13 +122,34 @@ def test_glm_build_attaches_permutation_and_kda_offsets(builder_cls, base_cls, o
     assert context.padded_gather_idx is None
     assert metadata.prefill_query_start_loc is starts
     if compact_offsets is None:
-        assert metadata.kda_prefill_query_start_loc is starts
-        assert metadata.kda_prefill_state_indices is indices
-        assert metadata.kda_prefill_has_initial_state is flags
+        torch.testing.assert_close(metadata.kda_prefill_query_start_loc, starts)
+        torch.testing.assert_close(metadata.kda_prefill_state_indices, indices)
+        torch.testing.assert_close(metadata.kda_prefill_has_initial_state, flags)
     else:
         assert metadata.kda_prefill_query_start_loc.tolist() == list(compact_offsets)
         assert metadata.kda_prefill_state_indices.tolist() == [1, 3]
         assert metadata.kda_prefill_has_initial_state.tolist() == [False, True]
+        assert metadata.kda_prefill_rows.data_ptr() == buffers.active_rows.data_ptr()
+
+    updated = SimpleNamespace(
+        pcp_context=context,
+        prefill_query_start_loc=torch.tensor([0, 0, 48, 48], dtype=torch.int32),
+        prefill_state_indices=torch.tensor([11, 12, 13], dtype=torch.int32),
+        prefill_has_initial_state=torch.tensor([False, True, False]),
+        non_spec_prefill_metadata=SimpleNamespace(
+            chunk=SimpleNamespace(cu_seqlens_host=(0, 0, 48, 48), cu_seqlens_kern=(0, 48))
+        ),
+    )
+    with patch.object(base_cls, "build", return_value=updated):
+        live = builder.build(0, common)
+    assert live.kda_prefill_query_start_loc.data_ptr() == metadata.kda_prefill_query_start_loc.data_ptr()
+    assert live.kda_prefill_state_indices.data_ptr() == metadata.kda_prefill_state_indices.data_ptr()
+    assert live.kda_prefill_has_initial_state.data_ptr() == metadata.kda_prefill_has_initial_state.data_ptr()
+    assert live.kda_prefill_rows.data_ptr() == buffers.active_rows.data_ptr()
+    assert live.kda_prefill_query_start_loc.tolist() == [0, 48]
+    assert live.kda_prefill_rows.tolist() == [1]
+    assert live.kda_prefill_state_indices.tolist() == [12]
+    assert live.kda_prefill_has_initial_state.tolist() == [True]
 
 
 def test_glm_follower_compacts_state_after_block_table_update():
@@ -134,6 +157,8 @@ def test_glm_follower_compacts_state_after_block_table_update():
     builder.supports_update_block_table = True
     builder.use_full_cuda_graph = False
     builder._spec_conv_indices = builder._conv_output_buffer = None
+    device = torch.device("cpu")
+    builder._kda_prefill_buffers = Glm5NextKDAPrefillBuffers(3, device)
     builder.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none")
     )
@@ -141,7 +166,7 @@ def test_glm_follower_compacts_state_after_block_table_update():
     slots = torch.tensor([11, 12, 13], dtype=torch.int32)
     flags = torch.tensor([True, False, True])
     chunk = SimpleNamespace(cu_seqlens_host=(0, 64, 64, 129), cu_seqlens_kern=(0, 64, 129))
-    metadata = prepare_glm_kda_prefill_metadata(
+    metadata = Glm5NextKDAPrefillBuffers(3, device).prepare(
         SimpleNamespace(
             gdn_num_reqs=3,
             num_prefills=2,
@@ -162,10 +187,14 @@ def test_glm_follower_compacts_state_after_block_table_update():
         patch.object(builder, "_ensure_conv_output_buffer"),
     ):
         follower = builder.update_block_table(metadata, block_table, graph_state_updates=[])
+        refreshed = builder.update_block_table(metadata, block_table + 10, graph_state_updates=[])
 
     assert follower.kda_prefill_query_start_loc is metadata.kda_prefill_query_start_loc
-    assert follower.kda_prefill_state_indices.tolist() == [21, 23]
-    assert follower.kda_prefill_has_initial_state.tolist() == [True, True]
+    assert follower.kda_prefill_rows is metadata.kda_prefill_rows
+    assert follower.kda_prefill_state_indices.data_ptr() == refreshed.kda_prefill_state_indices.data_ptr()
+    assert follower.kda_prefill_has_initial_state.data_ptr() == refreshed.kda_prefill_has_initial_state.data_ptr()
+    assert refreshed.kda_prefill_state_indices.tolist() == [31, 33]
+    assert refreshed.kda_prefill_has_initial_state.tolist() == [True, True]
     assert metadata.kda_prefill_state_indices.tolist() == [11, 13]
 
 
