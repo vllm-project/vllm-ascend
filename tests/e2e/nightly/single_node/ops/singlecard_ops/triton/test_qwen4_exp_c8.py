@@ -123,7 +123,7 @@ def test_qwen4_exp_c8_end_to_end():
         seq_lens=lengths,
         query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32, device="npu"),
     )
-    compact = qsa_select_paged_tokens_lightning_v2(qli_q, idx_cache, meta, 2048, 4)
+    compact = qsa_select_paged_tokens_lightning_v2(qli_q, idx_cache, meta, 2048, 4)[:, :515]
     torch.testing.assert_close(compact[0, :32].cpu().sort().values, torch.arange(32, dtype=torch.int32))
 
     # 3. INT8 GBSA attention (eager + NPUGraph replay)
