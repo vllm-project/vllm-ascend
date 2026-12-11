@@ -351,3 +351,189 @@ def test_ascend_rms_norm_residual_uses_fused_op_when_custom_ops_enabled(
     mock_native.assert_not_called()
     assert torch.allclose(out_x, 2 * x)
     assert torch.allclose(out_residual, 2 * residual)
+
+
+def test_LayerNormFn_sets_return_stats_from_grad_requirement(default_vllm_config):
+    x = torch.randn(2, 8)
+    z = torch.randn_like(x)
+    weight = torch.ones(8, requires_grad=True)
+    expected = torch.empty_like(x)
+
+    with (
+        torch.inference_mode(),
+        patch("vllm_ascend.ops.layernorm.layer_norm_fwd_npu", return_value=(expected, None, None)) as npu_kernel,
+    ):
+        LayerNormFn.apply(x, weight, None, z, 1e-6, None, True, True, "swish")
+    assert npu_kernel.call_args.kwargs["return_stats"] is False
+
+    with (
+        torch.no_grad(),
+        patch("vllm_ascend.ops.layernorm.layer_norm_fwd_npu", return_value=(expected, None, None)) as npu_kernel,
+    ):
+        LayerNormFn.apply(x, weight, None, z, 1e-6, None, True, True, "swish")
+    assert npu_kernel.call_args.kwargs["return_stats"] is False
+
+    with (
+        torch.enable_grad(),
+        patch(
+            "vllm_ascend.ops.layernorm.layer_norm_fwd_npu",
+            return_value=(expected, None, torch.ones(2)),
+        ) as npu_kernel,
+    ):
+        LayerNormFn.apply(x, weight, None, z, 1e-6, None, True, True, "swish")
+    assert npu_kernel.call_args.kwargs["return_stats"] is True
+
+    with (
+        torch.enable_grad(),
+        patch("vllm_ascend.ops.layernorm.layer_norm_fwd_npu", return_value=(expected, None, None)) as npu_kernel,
+    ):
+        LayerNormFn.apply(x, weight.detach(), None, z, 1e-6, None, True, True, "swish")
+    assert npu_kernel.call_args.kwargs["return_stats"] is False
+
+
+class _KernelRecorder:
+    def __init__(self, name: str, calls: list[tuple[str, tuple, tuple, dict]]):
+        self.name = name
+        self.calls = calls
+
+    def __getitem__(self, grid):
+        def _launch(*args, **kwargs):
+            self.calls.append((self.name, grid, args, kwargs))
+
+        return _launch
+
+
+def test_layer_norm_fwd_npu_dispatches_inference_rms_kernels(monkeypatch):
+    from vllm_ascend.ops.triton import layernorm_gated
+
+    calls: list[tuple[str, tuple, tuple, dict]] = []
+    monkeypatch.setattr(
+        layernorm_gated,
+        "_layer_norm_fwd_1pass_kernel_npu",
+        _KernelRecorder("1pass", calls),
+    )
+    monkeypatch.setattr(
+        layernorm_gated,
+        "_layer_norm_fwd_infer_rms_kernel_npu",
+        _KernelRecorder("infer_rms", calls),
+    )
+    monkeypatch.setattr(
+        layernorm_gated,
+        "_layer_norm_fwd_infer_rms_contig_128_kernel_npu",
+        _KernelRecorder("infer_rms_contig_128", calls),
+    )
+
+    # 1. Contiguous (M >= 1024, 128) gated RMSNorm with return_stats=False hits contig-128 kernel.
+    x = torch.randn(1024, 128, dtype=torch.bfloat16)
+    z = torch.randn_like(x)
+    w = torch.ones(128, dtype=torch.bfloat16)
+    for act, expected_act_id in (("swish", 0), ("sigmoid", 1)):
+        calls.clear()
+        out, mean, rstd = layernorm_gated.layer_norm_fwd_npu(
+            x,
+            w,
+            None,
+            1e-5,
+            z=z,
+            norm_before_gate=True,
+            is_rms_norm=True,
+            activation=act,
+            return_stats=False,
+        )
+        assert out.shape == x.shape
+        assert mean is None and rstd is None
+        assert len(calls) == 1
+        name, grid, _args, kwargs = calls[0]
+        assert name == "infer_rms_contig_128"
+        assert grid == (8,)
+        assert kwargs["BLOCK_M"] == 128
+        assert kwargs["ACTIVATION"] == expected_act_id
+
+    # 2. Boundary M=1023, non-contiguous stride, bias, pre-gate, z=None, or ngroups>1 hit general infer_rms kernel.
+    small_x = torch.randn(1023, 128, dtype=torch.bfloat16)
+    small_z = torch.randn_like(small_x)
+    strided_buf = torch.randn(1024, 256, dtype=torch.bfloat16)
+    strided_x = strided_buf[:, :128]
+    strided_z = strided_buf[:, 128:]
+    cases = [
+        (small_x, w, None, small_z, None, True),
+        (strided_x, w, None, strided_z, None, True),
+        (x, w, torch.zeros_like(w), z, None, True),
+        (x, w, None, z, None, False),
+        (x, w, None, None, None, True),
+        (x, w, None, z, 64, True),
+    ]
+    for cx, cw, cb, cz, cgroup, cnorm_before in cases:
+        calls.clear()
+        out, mean, rstd = layernorm_gated.layer_norm_fwd_npu(
+            cx,
+            cw,
+            cb,
+            1e-5,
+            z=cz,
+            group_size=cgroup,
+            norm_before_gate=cnorm_before,
+            is_rms_norm=True,
+            return_stats=False,
+        )
+        assert out.shape == cx.shape
+        assert mean is None and rstd is None
+        assert len(calls) == 1
+        assert calls[0][0] == "infer_rms"
+
+    # 3. Default return_stats=True and non-RMS LayerNorm preserve the 1pass kernel and return stats.
+    calls.clear()
+    out, mean, rstd = layernorm_gated.layer_norm_fwd_npu(
+        x,
+        w,
+        None,
+        1e-5,
+        z=z,
+        norm_before_gate=True,
+        is_rms_norm=True,
+    )
+    assert mean is None and rstd is not None and rstd.shape == (1024,)
+    assert calls[0][0] == "1pass"
+
+    calls.clear()
+    out, mean, rstd = layernorm_gated.layer_norm_fwd_npu(
+        x,
+        w,
+        None,
+        1e-5,
+        z=z,
+        norm_before_gate=True,
+        is_rms_norm=False,
+        return_stats=False,
+    )
+    assert mean is not None and rstd is not None
+    assert calls[0][0] == "1pass"
+
+    # 4. Empty M=0 returns early without launching a zero-block Triton grid.
+    calls.clear()
+    empty_x = torch.empty((0, 128), dtype=torch.bfloat16)
+    empty_z = torch.empty((0, 128), dtype=torch.bfloat16)
+    out, mean, rstd = layernorm_gated.layer_norm_fwd_npu(
+        empty_x,
+        w,
+        None,
+        1e-5,
+        z=empty_z,
+        is_rms_norm=True,
+        return_stats=False,
+    )
+    assert out.shape == (0, 128) and mean is None and rstd is None
+    assert calls == []
+
+    # 5. Unsupported activation still raises ValueError on inference fast path.
+    with pytest.raises(ValueError, match="Unsupported activation"):
+        layernorm_gated.layer_norm_fwd_npu(
+            x,
+            w,
+            None,
+            1e-5,
+            z=z,
+            is_rms_norm=True,
+            activation="relu",
+            return_stats=False,
+        )
