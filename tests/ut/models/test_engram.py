@@ -812,3 +812,37 @@ def test_embed_gathered_walks_strided_hashes_without_a_copy(monkeypatch, quantiz
     rows = shard[torch.where(owned, columns - table.vocab_start_idx, 0)]
     expected = torch.where(owned.unsqueeze(-1), rows, torch.zeros(1, dtype=reference.dtype))
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+def test_engram_layer_dispatches_bf16_rotated_gate_for_2d_rotation_only(monkeypatch):
+    from vllm_ascend.device.hardware_profile import HardwareCapability
+    from vllm_ascend.models.deepseek_v41.engram import layer as layer_mod
+
+    mod = object.__new__(layer_mod.AscendEngram)
+    torch.nn.Module.__init__(mod)
+    mod.dim, mod.hc_mult, mod.eps = 64, 4, 1e-6
+    mod.wkv = lambda rows: torch.zeros(rows.shape[0], 5 * 64, dtype=torch.bfloat16)
+    mod.q_weight = torch.nn.Parameter(torch.ones(4, 64, dtype=torch.bfloat16))
+    mod.k_weight = torch.nn.Parameter(torch.ones(4, 64, dtype=torch.bfloat16))
+
+    profile = SimpleNamespace(supports=lambda cap: cap is HardwareCapability.ENGRAM_ROTATED_GATE_BF16)
+    monkeypatch.setattr(layer_mod, "get_current_hardware_profile", lambda: profile)
+    fused = Mock(return_value="fused_out")
+    fallback = Mock(return_value="fallback_out")
+    monkeypatch.setattr(layer_mod, "fused_engram_gate_a3", fused)
+    monkeypatch.setattr(layer_mod, "engram_gate", fallback)
+
+    hidden = SimpleNamespace(device=SimpleNamespace(type="npu"), shape=(2, 4, 64), dtype=torch.bfloat16)
+    rows = torch.zeros(2, 32, dtype=torch.bfloat16)
+    mask = torch.ones(2, dtype=torch.bool)
+
+    rot_2d = torch.eye(32)
+    assert mod.forward(hidden, rows, mask, rot_2d) == "fused_out"
+    assert fused.call_args.kwargs == {"bf16_rotation": True}
+    fallback.assert_not_called()
+
+    rot_3d = torch.eye(32).unsqueeze(0).repeat(2, 1, 1)
+    assert mod.forward(hidden, rows, mask, rot_3d) == "fallback_out"
+    fp16_hidden = SimpleNamespace(device=SimpleNamespace(type="npu"), shape=(2, 4, 64), dtype=torch.float16)
+    assert mod.forward(fp16_hidden, rows, mask, rot_2d) == "fallback_out"
+    assert fallback.call_count == 2
