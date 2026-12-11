@@ -1,7 +1,0 @@
-pr: 25497
-entries:
-  - category: performance
-    text: >-
-      DeepSeek V4 speculative decoding on Ascend now skips the host sequence-length
-      copy and wait, allowing CPU input preparation to proceed without that
-      dependency. No configuration change is required.
