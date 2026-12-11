@@ -1,0 +1,4 @@
+pr: 25731
+entries:
+  - category: bugfix
+    text: Fixed repetitive generation when serving Qwen3.6-35B-A3B with MXFP8 KV cache and MTP on Ascend 950DT.
