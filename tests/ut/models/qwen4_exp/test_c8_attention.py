@@ -326,6 +326,7 @@ def test_grouped_int8_prefill_schedule_not_shadowed_by_input_adapter(monkeypatch
     assert len(captured_meta_kwargs) == 1
     assert captured_meta_kwargs[0]["cu_seqlens_q"].tolist() == [0, tokens]
     assert captured_meta_kwargs[0]["max_seqlen_q"] == tokens
+    assert captured_meta_kwargs[0]["quant_mode"] == 7
 
 
 def test_vectorized_sparse_page_marker_matches_reference():

@@ -70,10 +70,10 @@ unit inner-dimension strides specialized for contiguous vector DMA and keeping
 - Supported on Ascend A2 and A3 (`910B` / `910C`); query quantization helpers
   retain a deterministic PyTorch fallback when `device.type != "npu"` or Triton
   is unavailable, while strided cache-store kernels require NPU and Triton.
-- Runtime INT8 C8 execution requires a `cann_ops_transformer` operator package
-  supporting GBSA `quant_mode=7` (`INT8_QK_DYNAMIC_V_STATIC`) and
-  `quant_lightning_indexer` / `quant_lightning_indexer_metadata` `quant_mode=2`
-  (`num_heads_q` in `[1, 64]`).
+- Runtime INT8 C8 execution requires CANN >= 9.3.0 with a `cann_ops_transformer`
+  operator package supporting GBSA `quant_mode=7` (`INT8_QK_DYNAMIC_V_STATIC`)
+  and `quant_lightning_indexer` / `quant_lightning_indexer_metadata`
+  `quant_mode=2` (`num_heads_q` in `[1, 64]`).
 - All query, KV, and fused/unfused indexer quantization kernels use `tl.div_rn`
   and `nearbyint` in FP32 so halfway values match PyTorch round-to-nearest-even.
 - Valid destination slots within one cache-store launch must be distinct;
