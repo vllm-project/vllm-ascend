@@ -28,6 +28,28 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_scheduler.py (Mooncake P/D scheduler initialization):
+#   Target: BlockPool.get_new_blocks (instance-bound via MooncakeBaseConnector.bind_gpu_block_pool).
+#   Why: Upstream frees blocks in reverse order (`free_blocks(reversed(blocks))`)
+#        and prepends uncached blocks in LIFO order, so subsequent `get_new_blocks`
+#        calls pop contiguous runs in descending order (`[N, ..., 1]`). Pairing an
+#        ascending P/D peer with a descending peer yields anti-parallel `(+1, -1)`
+#        block pairs that defeat RDMA range coalescing.
+#   How: Wrap `get_new_blocks` only on the engine's shared GPU `BlockPool`
+#        instance bound to a Mooncake P/D connector (`MooncakeConnectorV2`
+#        implementations selected for P/D, including `MooncakePullConnector`,
+#        `MooncakePushConnector`, `MooncakeSFACompatibleConnector`, and
+#        `_HiSparseMooncakePullConnector`), sorting every multi-block allocation
+#        returned from that pool in ascending `block_id` order (under
+#        `MultiConnector`, sibling connectors sharing the same engine GPU pool
+#        also observe ascending returns). Standalone instances, CPU/Host offload
+#        pools, standalone `pd_pool`, and upstream tests keep upstream
+#        `BlockPool.get_new_blocks` untouched.
+#   Related PR: No upstream PR sorts default `get_new_blocks` returns
+#               (`vllm#72031` only adds opt-in contiguous-window hooks).
+#   Future plan: Remove once upstream vLLM supports ascending or connector-configured
+#                `BlockPool` block-ID allocation order.
+# --------------------------------
 # * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
 #   Why: Multi-port external load balancing assigns too few devices to each

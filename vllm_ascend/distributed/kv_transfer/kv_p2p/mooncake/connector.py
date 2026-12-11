@@ -60,6 +60,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.attention.backend import AttentionMetadata
+    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
@@ -119,6 +120,11 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         # the DSV4.1 SWA replay-window check; a P/D transfer restores the
         # request's own blocks, i.e. every transfer group.
         return self._kv_cache_config.transfer_group_ids
+
+    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
+        super().bind_gpu_block_pool(gpu_block_pool)
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None

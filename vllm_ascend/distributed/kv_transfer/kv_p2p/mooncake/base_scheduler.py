@@ -4,6 +4,7 @@
 
 import threading
 from collections.abc import Mapping
+from operator import attrgetter
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -47,13 +48,16 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
+    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
 
 GET_META_MSG = b"get_meta_msg"
 _METADATA_TIMEOUT_MS = 1000
+_GET_BLOCK_ID = attrgetter("block_id")
 
 
 class MooncakeMetadataThread(threading.Thread):
@@ -597,6 +601,35 @@ class MooncakeBaseConnectorScheduler:
                 return count, True
 
         return 0, False
+
+    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
+        """Sort newly allocated blocks ascending on this instance's GPU BlockPool.
+
+        vLLM frees blocks in reverse order (``free_blocks(reversed(blocks))``)
+        and prepends uncached blocks in LIFO order, causing subsequent
+        ``get_new_blocks`` calls to return contiguous runs in descending order
+        (``[N, ..., 1]``). When one P/D peer allocates ascending blocks and the
+        other allocates descending blocks, paired RDMA transfers become
+        anti-parallel ``(+1, -1)`` and cannot coalesce.
+
+        Binding only this Mooncake P/D instance's GPU ``BlockPool`` preserves
+        upstream ``BlockPool.get_new_blocks`` for standalone serving, CPU
+        offload pools, and upstream tests, without changing eviction selection,
+        reuse-watcher notifications, or prefix-cache LRU behavior. Timsort
+        runs in O(n) on monotonic runs and O(n log n) worst case.
+        """
+        original_get_new_blocks = gpu_block_pool.get_new_blocks
+        if getattr(original_get_new_blocks, "_mooncake_ascending_alloc", False):
+            return
+
+        def _get_new_blocks_ascending(num_blocks: int) -> list["KVCacheBlock"]:
+            blocks = original_get_new_blocks(num_blocks)
+            if len(blocks) > 1:
+                blocks.sort(key=_GET_BLOCK_ID)
+            return blocks
+
+        _get_new_blocks_ascending._mooncake_ascending_alloc = True  # type: ignore[attr-defined]
+        gpu_block_pool.get_new_blocks = _get_new_blocks_ascending  # type: ignore[method-assign]
 
     def update_state_after_alloc(
         self,
