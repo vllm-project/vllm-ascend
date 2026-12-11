@@ -107,9 +107,7 @@ class TestAscendDSAPCPGraphPadding:
                 "vllm_ascend.attention.dsa_v1._require_req_metadata",
                 return_value=req_metadata,
             ),
-            # The op registers lazily at worker startup, so create the
-            # attribute on the op namespace for this CPU-only UT.
-            patch("torch.ops._C_ascend.inplace_partial_rotary_mul", rotary, create=True),
+            patch("vllm_ascend.attention.context_parallel.dsa_cp.DeviceOperator.apply_partial_rotary_inplace", rotary),
             patch(
                 "vllm_ascend.attention.context_parallel.dsa_cp.get_dsa_attn_kv_plan",
                 return_value=SimpleNamespace(dsa_kv_compress_scatter=scatter),

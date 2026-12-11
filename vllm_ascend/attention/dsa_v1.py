@@ -1910,15 +1910,13 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         cos = req_metadata.cos[layer_name]
         sin = req_metadata.sin[layer_name]
 
-        negate_sin = get_current_hardware_profile().supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN)
-        sin_arg = sin[:actual_tokens] if negate_sin else -sin[:actual_tokens]
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
+        DeviceOperator.apply_partial_rotary_inplace(
             o_proj_input[:actual_tokens].unsqueeze(1),
             cos[:actual_tokens],
-            sin_arg,
-            rotary_mode="interleave",
-            partial_slice=[self.nope_head_dim, self.head_dim],
-            negate_sin=negate_sin,
+            sin[:actual_tokens],
+            start=self.nope_head_dim,
+            end=self.head_dim,
+            inverse=True,
         )
 
         # o
@@ -1970,12 +1968,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             qr_pertoken_scale = None
         q = DeviceOperator.apply_dsa_q_rms(q, self.eps, self.q_norm_without_weight)
 
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
+        DeviceOperator.apply_partial_rotary_inplace(
             q.unsqueeze(1),
             cos,
             sin,
-            rotary_mode="interleave",
-            partial_slice=[self.nope_head_dim, self.head_dim],
+            start=self.nope_head_dim,
+            end=self.head_dim,
         )
 
         # win kv & tok_dis
@@ -1995,12 +1993,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             assert self.rope_head_dim is not None
             kv = kv.view(-1, 1, self.nope_head_dim + self.rope_head_dim)
 
-            torch.ops._C_ascend.inplace_partial_rotary_mul(
+            DeviceOperator.apply_partial_rotary_inplace(
                 kv.unsqueeze(1),
                 cos,
                 sin,
-                rotary_mode="interleave",
-                partial_slice=[self.nope_head_dim, self.head_dim],
+                start=self.nope_head_dim,
+                end=self.head_dim,
             )
 
             # swa exec kv
@@ -2107,12 +2105,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             kv = self.kv_norm(kv)
             assert self.rope_head_dim is not None
             kv = kv.view(-1, 1, self.nope_head_dim + self.rope_head_dim)
-            torch.ops._C_ascend.inplace_partial_rotary_mul(
+            DeviceOperator.apply_partial_rotary_inplace(
                 kv.unsqueeze(1),
                 cos,
                 sin,
-                rotary_mode="interleave",
-                partial_slice=[self.nope_head_dim, self.head_dim],
+                start=self.nope_head_dim,
+                end=self.head_dim,
             )
             self._write_kv_cache(swa_kv_cache, kv, slot_mapping, quantize=False)
 
@@ -2144,12 +2142,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             tail_overlap_output = overlap_result, e_tail_overlap_done
 
         q = DeviceOperator.apply_dsa_q_rms(q, self.eps, self.q_norm_without_weight)
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
+        DeviceOperator.apply_partial_rotary_inplace(
             q.unsqueeze(1),
             cos,
             sin,
-            rotary_mode="interleave",
-            partial_slice=[self.nope_head_dim, self.head_dim],
+            start=self.nope_head_dim,
+            end=self.head_dim,
         )
 
         return q, qr, qr_pertoken_scale, tail_overlap_output
