@@ -98,6 +98,21 @@ def test_update_seq_lens_matches_loop_semantics():
     assert runner.input_buffers.seq_lens_cpu.tolist() == [3, 13, 1, 0, 0, 0]
 
 
+@pytest.mark.parametrize("dmtp,skip_sync", [(True, False), (True, True), (False, False)])
+def test_fia_only_gets_a_synchronized_dmtp_mirror(dmtp, skip_sync):
+    runner = _make_runner(4, {"a": 0, "b": 1}, [9, 13, 0, 0], skip_sync=skip_sync)
+    runner.speculator = SimpleNamespace(uses_target_seq_lens_cpu_for_fia=dmtp)
+    # Optimistic counts before rejection; neither value is the live KV length.
+    runner.req_states.num_computed_tokens_cpu[:2] = 20
+    sched = _make_scheduler_output({"b": 8, "a": 2}, cached_req_ids=["a", "b"])
+    mirror = NPUModelRunner._update_seq_lens_cpu(runner, sched, _make_batch_state(runner, sched, ["b", "a"]))
+    if dmtp and not skip_sync:
+        assert mirror is runner.input_buffers.seq_lens_cpu
+        assert mirror.tolist() == [21, 11, 0, 0]
+    else:
+        assert mirror is None
+
+
 def test_update_seq_lens_keeps_padded_tail():
     """Rows past len(req_ids) belong to padding and must stay untouched."""
     mapping = {"a": 0, "b": 1}

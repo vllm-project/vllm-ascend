@@ -46,6 +46,7 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
     """D-MTP2 drafter: frozen-MTP first token + DFlash2 continuation."""
 
     _speculator_name = "DMTP2"
+    uses_target_seq_lens_cpu_for_fia = True
     t1_graph: DMTPFirstTokenGraphManager | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
@@ -254,6 +255,9 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
                     batch_desc=batch_desc,
                     query_start_loc_np=input_batch.query_start_loc_np,
                     seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
+                    # prepare_prefill_inputs copies target KV lengths verbatim.
+                    # Rejections shorten the query, not this length.
+                    dmtp_seq_lens_cpu=getattr(input_batch, "dmtp_seq_lens_cpu", None),
                     step=0,
                     causal=True,
                 )

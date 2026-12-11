@@ -1135,7 +1135,7 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
-        self._update_seq_lens_cpu(scheduler_output, batch_req_state)
+        dmtp_seq_lens_cpu = self._update_seq_lens_cpu(scheduler_output, batch_req_state)
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
@@ -1369,6 +1369,7 @@ class NPUModelRunner(GPUModelRunner):
             prompt_lens=prompt_lens,
             # extra attributes for ascend npus.
             seq_lens_np=self.input_buffers.seq_lens_np,
+            dmtp_seq_lens_cpu=dmtp_seq_lens_cpu,
             attn_state=attn_state,
             **mamba_prefill_checkpoint_fields(scheduler_output, req_ids),
         )
@@ -1761,7 +1762,7 @@ class NPUModelRunner(GPUModelRunner):
         self,
         scheduler_output: SchedulerOutput,
         batch_req_state: BatchReqState,
-    ):
+    ) -> torch.Tensor | None:
         req_ids = batch_req_state.req_ids
         req_id_to_index = self.req_states.req_id_to_index
         # The mirrors are CPU tensors; ``.numpy()`` is zero-copy, so bulk writes
@@ -1771,7 +1772,10 @@ class NPUModelRunner(GPUModelRunner):
 
         # Wait for and consume the snapshot only when its producer runs.
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
-        if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
+        synced = (
+            self.speculator is not None or self.sync_spec_pp_cpu_counts
+        ) and not self._can_skip_spec_cpu_length_sync()
+        if synced:
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
             self._sync_num_computed_tokens()
             cached_req_ids = scheduler_output.scheduled_cached_reqs.req_ids
@@ -1789,6 +1793,12 @@ class NPUModelRunner(GPUModelRunner):
         self.input_buffers.seq_lens_np[: len(req_ids)] = (
             num_computed_tokens_cpu[batch_req_state.idx_mapping_np] + batch_req_state.num_scheduled_tokens
         )
+
+        # Only DMTP consumes this mirror in FIA. The skip-sync path above can
+        # still hold optimistic lengths after speculative rejection.
+        if synced and getattr(self.speculator, "uses_target_seq_lens_cpu_for_fia", False) is True:
+            return self.input_buffers.seq_lens_cpu
+        return None
 
     def _pad_query_start_loc_for_fia(
         self,
