@@ -31,6 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     LoadSpec,
     ReqMeta,
+    StoreLookupResult,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 from vllm_ascend.models.glm5next.cache_config import (
@@ -184,10 +185,10 @@ class TestGLM53Store(unittest.TestCase):
                 self.assertEqual(worker.cacheable_group_ids, [0, 2, 3, 4])
                 self.assertEqual(scheduler.kv_cache_group_ids, [0, 1, 2, 3, 4])
                 self.assertEqual(worker.cache_transfer_granularity, 512)
-                for prompt_len, hit, expected in ((512, 512, 0), (1024, 1024, 512), (1025, 1024, 1024)):
+                for prompt_len, expected in ((512, 0), (1024, 512), (1025, 1024)):
                     scheduler.client = MagicMock()
                     scheduler.client.closed = False
-                    scheduler.client.lookup.return_value = SimpleNamespace(hit_length=hit, tail_key_boundaries=())
+                    scheduler.client.lookup.return_value = StoreLookupResult(expected)
                     request = SimpleNamespace(
                         request_id="hit", prompt_token_ids=[1] * prompt_len, num_tokens=prompt_len, block_hashes=[]
                     )
