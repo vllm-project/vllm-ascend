@@ -140,7 +140,7 @@ The container commands in this guide assume Ascend Docker Runtime **26.3.0 or la
 
 To mount an extra host path, create a lowercase `.list` file in `/etc/ascend-docker-runtime.d/`, one path per line, and name it in `ASCEND_RUNTIME_MOUNTS` for the containers that need it, for example `-e ASCEND_RUNTIME_MOUNTS=mylist,base`: that variable replaces the default list, so include `base`; otherwise the container loses the driver libraries and `npu-smi`. The default lists mount `/usr/local/bin/npu-smi`; on a product that installs `npu-smi` under `/usr/local/sbin`, such as Atlas 200I Pro, mount that path explicitly as the tutorial commands do.
 
-If the container exits during startup with a GLIBC version error, the host GLIBC is newer than the one in the image. See [Why does the container fail to start with a GLIBC version error?](../faqs.md#faq-glibc-version-error) for the two workarounds.
+If the container exits during startup with a GLIBC version error, the host Glibc is newer than the one in the image. See [Why does the container fail to start with a GLIBC version error?](../faqs.md#faq-glibc-version-error) for the two workarounds.
 
 {% include "getting_started/installation/prebuilt_image.inc.md" %}
 
