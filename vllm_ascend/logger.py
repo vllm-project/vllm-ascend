@@ -13,7 +13,6 @@ Provides two logging mechanisms:
 import logging
 from logging.handlers import RotatingFileHandler
 import os
-import re
 import sys
 from datetime import datetime
 from types import MethodType
@@ -23,7 +22,7 @@ from vllm import envs
 from vllm.logger import _METHODS_TO_PATCH, _VllmLogger
 from vllm.logging_utils import ColoredFormatter, NewLineFormatter
 
-from vllm_ascend.ascend_config import LogFileConfig
+from vllm_ascend.ascend_config import AscendLogConfig, LogFileConfig
 
 _FORMAT = "%(levelname)s %(asctime)s [%(fileinfo)s:%(lineno)d] %(message)s"
 _DATE_FORMAT = "%m-%d %H:%M:%S"
