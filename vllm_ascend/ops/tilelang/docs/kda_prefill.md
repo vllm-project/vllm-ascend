@@ -58,8 +58,8 @@ when it is narrower.
 
 ## Startup and testing
 
-The runner registers keys through `JitWarmupRegistry` after binding the
-recurrent cache. One wrapper per device owns the compiled launchers.
+The GLM model state registers keys through `JitWarmupRegistry` after the
+recurrent cache is bound. One wrapper per device owns the compiled launchers.
 The `AscendTileLangJitKernel` wrapper compiles explicit PrimFuncs at startup.
 Their tensor signatures carry the dynamic dimensions, so registration needs
 no placeholder tensors. Serving calls a compiled handle only after a key

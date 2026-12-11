@@ -15,8 +15,10 @@
 #
 """JIT kernel warmup orchestration on Ascend NPU.
 
-Ascend kernels register their specializations with the upstream
-``JitWarmupRegistry`` before compilation and ACL graph capture.
+Kernels register themselves declaratively (Ascend Triton or TileLang
+wrappers) into the upstream ``JitWarmupRegistry`` during model runner
+construction; this module expands those registrations and compiles every
+kernel/key pair once, before ACL graph capture.
 """
 
 from __future__ import annotations
@@ -193,45 +195,46 @@ def _prune_unlaunchable_registrations(registry) -> int:
     return len(pruned)
 
 
-def _jit_warmup_enabled(worker: NPUWorker) -> bool:
-    kernel_config = getattr(worker.vllm_config, "kernel_config", None)
-    return getattr(kernel_config, "enable_jit_warmup", True)
-
-
-def register_late_triton_warmup(worker: NPUWorker) -> None:
-    """Register Triton specializations that need the final cache and batch layouts."""
-    if not HAS_TRITON or not _jit_warmup_enabled(worker):
-        return
-
-    from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-
-    registry = worker.model_runner.jit_warmup_registry
-    with registry.activate():
-        for layer in worker.vllm_config.compilation_config.static_forward_context.values():
-            indexer = getattr(getattr(layer, "impl", None), "indexer", None)
-            if isinstance(indexer, AscendSFAIndexerBackend):
-                indexer.register_k_cache_warmup()
-
-    _register_dcp_warmup(worker)
-    dspark_registered = _register_dspark_swa_indices_warmup(worker)
-    if dspark_registered:
-        logger.info("Registered JIT warmup for %d DSpark groups.", dspark_registered)
-
-
 def kernel_warmup(worker: NPUWorker) -> None:
-    """Compile registered Ascend kernel specializations before ACL graph capture."""
-    if not _jit_warmup_enabled(worker):
+    """Expand JIT warmup registrations and compile every kernel/key pair
+    before ACL graph capture."""
+    kernel_config = getattr(worker.vllm_config, "kernel_config", None)
+    enable_jit_warmup = getattr(kernel_config, "enable_jit_warmup", True)
+    if not enable_jit_warmup:
         return
 
     logger.info("JIT kernel warmup starting.")
     start = time.perf_counter()
     registry = worker.model_runner.jit_warmup_registry
+
+    dspark_registered = 0
+    if HAS_TRITON:
+        # Cache-dependent keys are unavailable during model construction.
+        from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+
+        with registry.activate():
+            for layer in worker.vllm_config.compilation_config.static_forward_context.values():
+                indexer = getattr(getattr(layer, "impl", None), "indexer", None)
+                if isinstance(indexer, AscendSFAIndexerBackend):
+                    indexer.register_k_cache_warmup()
+
+        _register_dcp_warmup(worker)
+        dspark_registered = _register_dspark_swa_indices_warmup(worker)
     pruned = _prune_unlaunchable_registrations(registry)
-    if pruned:
-        logger.info("Pruned %d non-Ascend JIT warmup registrations.", pruned)
+    if dspark_registered or pruned:
+        logger.info(
+            "JIT warmup registrations adjusted: %d dspark group(s) added, %d non-Ascend registration(s) pruned.",
+            dspark_registered,
+            pruned,
+        )
 
     if len(registry) == 0:
-        logger.info("JIT kernel warmup registry has no entries.")
+        logger.warning(
+            "JIT kernel warmup found no registered kernels; JIT kernels "
+            "will compile lazily at runtime. If this run should use Ascend "
+            "JIT kernels, check that the model runner held a registry "
+            "window open during construction."
+        )
         return
 
     try:

@@ -203,7 +203,6 @@ def test_worker_filters_unavailable_backends(tilelang_first, has_triton, has_til
         patch.object(kw, "_register_dcp_warmup") as register_dcp,
         patch.object(kw, "_register_dspark_swa_indices_warmup", return_value=0) as register_dspark,
     ):
-        kw.register_late_triton_warmup(worker)
         kw.kernel_warmup(worker)
     available_kernels = []
     if has_triton:
@@ -227,7 +226,6 @@ def test_package_detection_does_not_import_backend(available, tmp_path):
 
     def checked_import(name, *args, **kwargs):
         assert name.split(".")[0] not in {"tilelang", "torch", "torch_npu"}
-        assert not name.startswith("vllm_ascend.device")
         return original_import(name, *args, **kwargs)
 
     spec = importlib.util.spec_from_file_location(

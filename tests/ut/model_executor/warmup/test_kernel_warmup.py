@@ -82,8 +82,7 @@ def test_indexer_cache_registration_precedes_compilation(enabled):
         side_effect=lambda: int8_ops._INDEXER_QUANT_CACHE_INT8_KERNEL in registry._registrations or pytest.fail()
     )
     with patch.object(kw, "_register_dspark_swa_indices_warmup", return_value=0):
-        kw.register_late_triton_warmup(worker)
-    kw.kernel_warmup(worker)
+        kw.kernel_warmup(worker)
     assert indexer.register_k_cache_warmup.call_count == int(enabled)
     assert registry.warmup.call_count == int(enabled)
 
@@ -99,7 +98,6 @@ def test_prunes_non_ascend_registrations_and_warms():
     registry._registrations[object()] = [((), {})]
     assert len(registry) == 2
 
-    del worker.vllm_config.compilation_config.static_forward_context
     registry.warmup = MagicMock()
     kw.kernel_warmup(worker)
 
@@ -415,7 +413,6 @@ def test_dcp_target_and_draft_owners_register_before_compilation(a3):
         patch.object(kw, "_register_dspark_swa_indices_warmup", return_value=0),
         patch.object(dcp_warmup, "register_dcp_warmup", side_effect=register),
     ):
-        kw.register_late_triton_warmup(worker)
         kw.kernel_warmup(worker)
     assert len(registered) == 2
     registry.warmup.assert_called_once()

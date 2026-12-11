@@ -591,12 +591,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     def register_tilelang_kda_prefill_warmup(self, dtype: torch.dtype) -> None:
         self.tilelang_kda_prefill = None
         kv_cache = getattr(self, "kv_cache", None)
-        if (
-            dtype != torch.bfloat16
-            or not _supports_tilelang_kda_prefill()
-            or not isinstance(kv_cache, (tuple, list))
-            or len(kv_cache) != 2
-        ):
+        if not isinstance(kv_cache, (tuple, list)) or len(kv_cache) != 2:
+            return
+
+        state = kv_cache[1]
+        dim = self.head_dim
+        state_stride = state.stride(0)
+        if state.dtype != torch.float32 or state.stride()[1:] != (dim * dim, dim, 1) or state_stride % 8:
             return
 
         try:
@@ -605,11 +606,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             logger.warning_once("Using CANN for GLM KDA prefill because TileLang could not load (%s).", str(exc))
             return
 
-        state = kv_cache[1]
-        dim = self.head_dim
-        state_stride = None
-        if state.dtype == torch.float32 and state.stride()[1:] == (dim * dim, dim, 1) and state.stride(0) % 8 == 0:
-            state_stride = state.stride(0)
         if register_kda_prefill_warmup(state.device, self.local_num_heads, dim, state_stride, dtype):
             self.tilelang_kda_prefill = chunk_kda_prefill
 

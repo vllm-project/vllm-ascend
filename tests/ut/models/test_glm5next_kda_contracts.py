@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -9,6 +10,63 @@ import torch
 
 import vllm_ascend.models.glm5next.ops.kda as kda
 import vllm_ascend.ops.kda as kda_ops
+
+
+def test_glm_model_state_registers_bound_tilelang_layout(monkeypatch):
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_ascend.models.glm5next import model as glm_model
+    from vllm_ascend.models.glm5next import model_state as glm_state
+    from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+    layer = Glm5NextLinearAttention.__new__(Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.local_num_heads, layer.head_dim = 8, 128
+    stride = 8 * 128**2 + 128
+    state = torch.empty_strided((2, 8, 128, 128), (stride, 128**2, 128, 1), dtype=torch.float32)
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={"kda": layer}),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        kernel_config=SimpleNamespace(enable_jit_warmup=True),
+    )
+    cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["kda"])])
+    registry = JitWarmupRegistry(config)
+    kernel = object()
+    launch = object()
+
+    def register(*args):
+        JitWarmupRegistry.register(kernel, stride)
+        return True
+
+    register_warmup = MagicMock(side_effect=register)
+    monkeypatch.setattr(glm_model, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
+    monkeypatch.setattr(glm_state, "_supports_tilelang_kda_prefill", lambda: True)
+    monkeypatch.setattr(glm_state.AscendMambaHybridModelState, "initialize_kv_cache", MagicMock())
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.tilelang.kda_prefill",
+        SimpleNamespace(chunk_kda_prefill=launch, register_kda_prefill_warmup=register_warmup),
+    )
+    model_state_cls = glm_model.Glm5NextForCausalLM.get_model_state_cls()
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.jit_warmup_registry = registry
+    runner.model_state = model_state_cls.__new__(model_state_cls)
+    runner.model_state.vllm_config = config
+
+    def bind_cache(self, kv_cache_config, kv_cache_allocation_context=None):
+        layer.kv_cache = (None, state)
+        self.model_state.initialize_kv_cache(kv_cache_config, None)
+
+    monkeypatch.setattr(GPUModelRunner, "initialize_kv_cache", bind_cache)
+    bind_cache(runner, cache_config)
+    register_warmup.assert_not_called()
+
+    runner._initialize_kv_cache_upstream(cache_config, None)
+    register_warmup.assert_called_once_with(state.device, 8, 128, stride, torch.bfloat16)
+    assert registry._registrations[kernel] == [((stride,), {})]
+    assert layer.tilelang_kda_prefill is launch
 
 
 @pytest.mark.parametrize(
