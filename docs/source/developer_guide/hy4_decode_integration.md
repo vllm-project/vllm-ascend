@@ -110,6 +110,8 @@ DFly rejection sampling corrects computed lengths on the device. Short-context
 attention can supply CANN with host length lists, so the runner waits for an
 asynchronous device-to-host snapshot before preparing those inputs. Scheduler
 lengths alone are optimistic and cannot replace that snapshot.
+Even when both captures have no host updates, the host's short/long graph
+selection can still require corrected lengths near their validity boundary.
 
 For pure Decode on a captured FULL graph, HY4 can omit this wait once every
 request has a confirmed history beyond the maximum short-graph limit. A
