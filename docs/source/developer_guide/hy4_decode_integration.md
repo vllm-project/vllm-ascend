@@ -27,8 +27,12 @@ Set `HY4_MODEL_PATH` to supply the checkpoint when the positional argument is om
 The launcher resolves its torch-npu entry point relative to the script. See the
 [PD launch examples](https://github.com/vllm-project/vllm-ascend/blob/28c4bb4c50ff3a51b12b4dbbb2f50d50172ee075/examples/hy4flash/pd_118/README.md) for separate
 Prefill and Decode services. Update model, source and CANN paths for your host.
-Mooncake's `kv_connector_extra_config.ascend_local_comm_res_path` must point
-to that host's per-device transport descriptors. Start the PD proxy separately.
+When the host requires explicit communication resources, each rank's launcher
+must export `ASCEND_LOCAL_COMM_RES` with the contents of its physical device's
+JSON descriptor before starting vLLM. For example, a Decode rank on physical
+card 4 loads `4.json`, even when its process uses logical device 0. The public
+connector does not load `kv_connector_extra_config.ascend_local_comm_res_path`.
+Start the PD proxy separately.
 
 For native CPU Engram lookup, compile `vllm_ascend/ops/cpu/engram_row_lookup_cpu.cpp` with
 `g++ -O3 -std=c++17 -shared -fPIC -fvisibility=hidden` and install the resulting
