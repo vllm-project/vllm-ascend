@@ -42,6 +42,17 @@ _DEFERRED_REPLAY_BATCH_THRESHOLD = 32
 _deferred_replay_contexts: list["KDARecoverSSMCommitContext"] = []
 
 
+def _layer_ref(layer: Any) -> Any:
+    """Weak ref for the layer registry, or the layer itself when it cannot be
+    weakly referenced (the op unit tests build layers as ``SimpleNamespace``).
+    A serving layer is an ``nn.Module``, which supports weak references, so
+    production never takes the fallback and a retired layer stays collectable."""
+    try:
+        return weakref.ref(layer)
+    except TypeError:
+        return layer
+
+
 def _find_replay_context(
     checkpoint_state: torch.Tensor,
 ) -> "KDARecoverSSMCommitContext | None":
@@ -926,10 +937,11 @@ class KDARecoverSSMCommitContext:
     spec_query_len: int
     conv_dim_stride: int | None
     cache_bindings: tuple[tuple[torch.Tensor, ...], ...]
-    # Weak refs to the bound layers: a rebuilt context supersedes the previous
-    # one for the same layer objects, and a context whose layers are gone is
-    # dropped instead of pinning their retired device tensors.
-    layer_refs: tuple["weakref.ref[Any]", ...]
+    # Refs to the bound layers: a rebuilt context supersedes the previous one
+    # for the same layer objects, and a context whose layers are gone is
+    # dropped instead of pinning their retired device tensors. Each entry is a
+    # weakref, or the layer itself when it cannot be weakly referenced.
+    layer_refs: tuple[Any, ...]
     # Fused-replay deferral state, staged in place: ``replay_pending`` holds
     # each record slot's accepted count awaiting the next verify's fold; the
     # owner check drops counts a departed request left on a reused slot.
@@ -962,7 +974,7 @@ class KDARecoverSSMCommitContext:
                 return False
         return True
 
-    def superseded_by(self, new_refs: Sequence["weakref.ref[Any]"]) -> bool:
+    def superseded_by(self, new_refs: Sequence[Any]) -> bool:
         """True when a context built for ``new_refs`` replaces this one: the
         bound layers are gone, or they are exactly the same objects.
 
@@ -970,10 +982,16 @@ class KDARecoverSSMCommitContext:
         rebuilt context whose caches were replaced does not match the old one
         and the old one would stay registered, holding the retired tensors.
         """
-        bound = [ref() for ref in self.layer_refs]
+        bound = [self._deref(ref) for ref in self.layer_refs]
         if any(layer is None for layer in bound):
             return True
-        return len(bound) == len(new_refs) and all(old is ref() for old, ref in zip(bound, new_refs))
+        return len(bound) == len(new_refs) and all(
+            old is self._deref(ref) for old, ref in zip(bound, new_refs)
+        )
+
+    @staticmethod
+    def _deref(ref: Any) -> Any:
+        return ref() if callable(ref) else ref
 
     @classmethod
     def create(
@@ -1145,14 +1163,14 @@ class KDARecoverSSMCommitContext:
                 conv_ref.stride(1) if all(state.stride(1) == conv_ref.stride(1) for state in conv_states) else None
             ),
             cache_bindings=tuple(tuple(layer.kv_cache) for layer in layers),
-            layer_refs=tuple(weakref.ref(layer) for layer in layers),
+            layer_refs=tuple(_layer_ref(layer) for layer in layers),
             **replay_buffers,
         )
         # A context rebuilt for the same layer objects supersedes the previous
         # one whether or not its caches were replaced; a context whose layers
         # are gone is dropped too.
         layers_seq = list(layers)
-        new_refs = tuple(weakref.ref(layer) for layer in layers_seq)
+        new_refs = tuple(_layer_ref(layer) for layer in layers_seq)
         _deferred_replay_contexts[:] = [
             context
             for context in _deferred_replay_contexts
