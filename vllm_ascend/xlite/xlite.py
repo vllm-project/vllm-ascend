@@ -76,12 +76,6 @@ if TYPE_CHECKING:
     XliteModelRunner: TypeAlias = XliteModelRunnerV2
 
 
-def _legacy_group_specs(group: Any) -> tuple[Any, ...]:
-    group_spec = group.kv_cache_spec
-    per_layer_specs = getattr(group_spec, "kv_cache_specs", None)
-    return tuple(per_layer_specs.values()) if per_layer_specs is not None else (group_spec,)
-
-
 XliteForwardResult: TypeAlias = torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]
 XliteLayerCaches: TypeAlias = Mapping[int, Mapping[str, Any]]
 """Per-layer runner cache views, keyed by layer index then cache name (see
