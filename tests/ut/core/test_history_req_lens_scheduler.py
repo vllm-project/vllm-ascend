@@ -107,15 +107,57 @@ def test_db_lru_eviction():
     assert db.predict(key_c) is not None
 
 
+def test_db_window_size_one_tracks_latest():
+    db = HistoryReqLensDB(max_size=16, window_size=1)
+    key = prompt_key([1])
+
+    db.record(key, 100)
+    assert db.predict(key) == pytest.approx(100.0)
+
+    db.record(key, 900)
+    assert db.predict(key) == pytest.approx(900.0)
+
+
+def test_record_request_falls_back_to_output_token_ids():
+    db = HistoryReqLensDB(max_size=16, window_size=6)
+
+    request = SimpleNamespace(
+        request_id="r1",
+        prompt_token_ids=[7],
+        output_token_ids=[1, 2, 3],
+    )
+    db.record_request("r1", request)
+
+    assert db.predict(prompt_key([7])) == pytest.approx(3.0)
+
+
+def test_recorded_ids_guard_evicts_oldest():
+    # limit = max_size * RECORDED_IDS_LIMIT_MULTIPLIER = 2 * 8 = 16
+    db = HistoryReqLensDB(max_size=2, window_size=6)
+
+    for i in range(17):
+        db.record_request(
+            f"r{i}",
+            SimpleNamespace(request_id=f"r{i}", prompt_token_ids=[i], num_output_tokens=i),
+        )
+
+    # r0 fell out of the 16-entry guard window and records again;
+    # r1 is still guarded and must be skipped.
+    db.record_request("r0", SimpleNamespace(request_id="r0", prompt_token_ids=[0], num_output_tokens=0))
+    db.record_request("r1", SimpleNamespace(request_id="r1", prompt_token_ids=[1], num_output_tokens=1))
+
+    assert db.record_count == 18
+
+
 # ---------------------------------------------------------------------------
 # Queue ordering behavior
 # ---------------------------------------------------------------------------
 
 
 def test_pop_orders_by_predicted_decode_length():
-    db = HistoryReqLensDB()
     scheduler = make_scheduler()
     queue = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
+    db = scheduler._history_req_lens_db
 
     short_prompt = [10, 11]
     long_prompt = [20, 21]
@@ -137,7 +179,6 @@ def test_pop_orders_by_predicted_decode_length():
 
 
 def test_no_history_degrades_to_fcfs():
-    db = HistoryReqLensDB()
     scheduler = make_scheduler()
     queue = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
 
@@ -150,9 +191,9 @@ def test_no_history_degrades_to_fcfs():
 
 
 def test_ties_keep_fcfs_order():
-    db = HistoryReqLensDB()
     scheduler = make_scheduler()
     queue = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
+    db = scheduler._history_req_lens_db
 
     prompt_a = [1]
     prompt_b = [2]
@@ -168,9 +209,9 @@ def test_ties_keep_fcfs_order():
 
 
 def test_peek_pin_then_pop_returns_same_request():
-    db = HistoryReqLensDB()
     scheduler = make_scheduler()
     queue = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
+    db = scheduler._history_req_lens_db
 
     long_prompt = [9]
     seed_history(db, long_prompt, [3000])
@@ -185,9 +226,9 @@ def test_peek_pin_then_pop_returns_same_request():
 
 
 def test_recovery_requests_pop_first():
-    db = HistoryReqLensDB()
     scheduler = make_scheduler()
     queue = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
+    db = scheduler._history_req_lens_db
 
     long_prompt = [7]
     seed_history(db, long_prompt, [5000])
@@ -201,7 +242,6 @@ def test_recovery_requests_pop_first():
 
 
 def test_queue_contract_methods():
-    db = HistoryReqLensDB()
     scheduler = make_scheduler()
     queue = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
 
@@ -224,6 +264,68 @@ def test_queue_contract_methods():
     assert list(queue) == [request_a, request_b]
 
 
+def test_add_request_invalidates_peek_pin():
+    scheduler = make_scheduler()
+    queue = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
+    db = scheduler._history_req_lens_db
+
+    seed_history(db, [20], [4000])
+    target = make_request("target", [20])
+    queue.add_request(target)
+
+    assert queue.peek_request() is target  # pins target
+
+    late = make_request("late", [30])  # no history, arrives after the peek
+    queue.add_request(late)  # add clears the pin
+
+    assert queue.pop_request() is target  # re-selection still wins on score
+    assert queue.pop_request() is late
+
+
+def test_pop_counts_hit_and_miss_once_each():
+    scheduler = make_scheduler()
+    queue = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
+    db = scheduler._history_req_lens_db
+
+    seed_history(db, [1], [100])
+    hit = make_request("hit", [1])
+    miss = make_request("miss", [2])
+    queue.add_request(hit)
+    queue.add_request(miss)
+
+    assert db.hit_count == 0 and db.miss_count == 0  # add/peek never count
+    assert queue.pop_request() is hit
+    assert queue.pop_request() is miss
+    assert db.hit_count == 1
+    assert db.miss_count == 1
+
+
+def test_pop_and_peek_raise_on_empty_queue():
+    scheduler = make_scheduler()
+    install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
+    queue = scheduler.waiting
+
+    with pytest.raises(IndexError):
+        queue.peek_request()
+    with pytest.raises(IndexError):
+        queue.pop_request()
+
+
+def test_prepend_recovery_request_resumes_first():
+    scheduler = make_scheduler()
+    queue = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
+    db = scheduler._history_req_lens_db
+
+    seed_history(db, [20], [4000])
+    predicted_long = make_request("predicted-long", [20])
+    recovery = make_request("recovery", [30], num_computed_tokens=5)
+    queue.add_request(predicted_long)
+    queue.prepend_request(recovery)  # preempted request returns to the front lane
+
+    assert queue.pop_request() is recovery
+    assert queue.pop_request() is predicted_long
+
+
 # ---------------------------------------------------------------------------
 # Record backfill hook
 # ---------------------------------------------------------------------------
@@ -238,13 +340,21 @@ def test_record_hook_backfills_finished_requests():
     scheduler.finished_req_ids = {"done"}
 
     recorded = []
-    scheduler.update_from_output = lambda *args, **kwargs: recorded.append(args)
+    sentinel = object()
+    scheduler.update_from_output = lambda *args, **kwargs: (
+        recorded.append(args),
+        sentinel,
+    )[1]
     scheduler._history_req_lens_db = db
     from vllm_ascend.core.history_req_lens_scheduler import _install_record_hook
 
     _install_record_hook(scheduler, db)
-    scheduler.update_from_output(SimpleNamespace(), SimpleNamespace())
+    result = scheduler.update_from_output(SimpleNamespace(), SimpleNamespace())
 
+    # The original call ran exactly once, its return value was propagated,
+    # and the finished request's decode length was backfilled.
+    assert len(recorded) == 1
+    assert result is sentinel
     assert db.predict(prompt_key([1, 2, 3])) == pytest.approx(3000.0)
 
 
@@ -270,11 +380,35 @@ def test_record_hook_swallows_errors():
     db = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6).db
     from vllm_ascend.core.history_req_lens_scheduler import _install_record_hook
 
+    # A raising requests access must not break the wrapped call, and the
+    # wrapped call must still return the original method's output.
+    sentinel = object()
+    scheduler.update_from_output = lambda *args, **kwargs: sentinel
     _install_record_hook(scheduler, db)
-    # requests access raising must not break the wrapped call
     scheduler.finished_req_ids = {"gone"}
     scheduler.requests = None
-    assert scheduler.update_from_output(SimpleNamespace(), SimpleNamespace()) is not None
+    assert scheduler.update_from_output(SimpleNamespace(), SimpleNamespace()) is sentinel
+
+
+def test_hook_propagates_original_method_errors():
+    scheduler = make_scheduler()
+    db = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6).db
+
+    def failing_original(*args, **kwargs):
+        raise RuntimeError("engine step failed")
+
+    scheduler.update_from_output = failing_original
+    from vllm_ascend.core.history_req_lens_scheduler import _install_record_hook
+
+    _install_record_hook(scheduler, db)
+    scheduler.finished_req_ids = set()
+    scheduler.requests = {}
+
+    # The catch-all guards recording only; engine errors must surface.
+    with pytest.raises(RuntimeError, match="engine step failed"):
+        scheduler.update_from_output(SimpleNamespace(), SimpleNamespace())
+
+    assert db.record_count == 0
 
 
 # ---------------------------------------------------------------------------
@@ -327,6 +461,7 @@ def test_async_scheduler_only_installs_queue_when_enabled(enabled):
         scheduler.waiting = create_request_queue(SchedulingPolicy.FCFS)
         scheduler.finished_req_ids = set()
         scheduler.requests = {}
+        scheduler.update_from_output = lambda *args, **kwargs: None
 
     with (
         patch.object(AsyncScheduler, "__init__", initialize_async_scheduler),
