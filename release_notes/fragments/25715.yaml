@@ -1,0 +1,8 @@
+pr: 25715
+entries:
+  - category: feature
+    text: >-
+      Users with a compatible Ascend HY4 Flash target adapter can enable the
+      embedded DFly draft with --speculative-config
+      '{"method":"dfly","num_speculative_tokens":5}'. DFly remains opt-in;
+      the target adapter must support paged KV and sparse Top-K reuse.
