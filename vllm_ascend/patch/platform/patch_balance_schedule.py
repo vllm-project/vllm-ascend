@@ -950,8 +950,7 @@ class BalanceScheduler(Scheduler):
             (self.kv_cache_manager.take_new_block_ids() or None) if self.needs_kv_cache_zeroing else None
         )
 
-        if not vllm_version_is("0.35.0"):
-            schedule_metadata.update(take_step_cache_operations(self))
+        schedule_metadata.update(take_step_cache_operations(self))
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
