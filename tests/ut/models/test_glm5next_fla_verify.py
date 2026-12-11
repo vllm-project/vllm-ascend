@@ -10,7 +10,7 @@ import torch
 
 import vllm_ascend.models.glm5next.kda as model_kda
 
-HEADS, DIM, WINDOW = 64, 128, 6
+HEADS, DIM, WINDOW = 96, 128, 6
 CHANNELS = HEADS * DIM
 
 
@@ -39,49 +39,57 @@ def pd_operator(
     return g2 + 2
 
 
-def make_layer(capacity=6, dtype=torch.float32):
+def make_layer(capacity=6, dtype=torch.float32, *, batch=2, heads=HEADS):
+    channels = heads * DIM
+    slots, rows = max(5, batch + 2), max(2, batch)
+    lengths = [1, 5] if batch == 2 else [6] * batch
+    starts = [0]
+    for length in lengths:
+        starts.append(starts[-1] + length)
+    pages = [3, 1] if batch == 2 else list(range(1, batch + 1))
+    accepted = [1, 2] if batch == 2 else [1] * batch
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.prefix, layer.tp_size = "kda", 1
-    layer.local_num_heads, layer.head_dim = HEADS, DIM
-    layer.local_projection_size = CHANNELS
+    layer.local_num_heads, layer.head_dim = heads, DIM
+    layer.local_projection_size = channels
     layer.is_pcp_decode_sharded = layer._conv_state_dim_first = False
     layer._use_fla_verify, layer._merged_conv_weight = True, None
     layer.kda_lower_bound = -5.0
-    layer.A_log, layer.dt_bias = torch.zeros(1, 1, HEADS, 1), torch.zeros(CHANNELS)
+    layer.A_log, layer.dt_bias = torch.zeros(1, 1, heads, 1), torch.zeros(channels)
     layer.o_norm = Mock(side_effect=lambda core, gate: core)
     layer.o_norm.weight, layer.o_norm.eps = torch.ones(DIM), 1e-6
-    layer.conv1d = SimpleNamespace(weight=torch.full((3 * CHANNELS, 1, 4), 1.003))
+    layer.conv1d = SimpleNamespace(weight=torch.full((3 * channels, 1, 4), 1.003))
     layer.kv_cache = (
-        torch.empty(5, WINDOW + 2, 3 * CHANNELS, dtype=torch.bfloat16),
-        torch.empty(5, HEADS, DIM, DIM, dtype=dtype),
+        torch.empty(slots, WINDOW + 2, 3 * channels, dtype=torch.bfloat16),
+        torch.empty(slots, heads, DIM, DIM, dtype=dtype),
     )
     layer.recoverssm_records = SimpleNamespace(
-        correction=torch.empty(2, HEADS, WINDOW, DIM),
-        key_gate=torch.empty(2, HEADS, WINDOW, 2 * DIM, dtype=torch.bfloat16),
-        decay_cache=torch.empty(2, HEADS, WINDOW, DIM, dtype=torch.bfloat16),
-        normalized_key_cache=torch.empty(2, HEADS, WINDOW, DIM, dtype=torch.bfloat16),
+        correction=torch.empty(rows, heads, WINDOW, DIM),
+        key_gate=torch.empty(rows, heads, WINDOW, 2 * DIM, dtype=torch.bfloat16),
+        decay_cache=torch.empty(rows, heads, WINDOW, DIM, dtype=torch.bfloat16),
+        normalized_key_cache=torch.empty(rows, heads, WINDOW, DIM, dtype=torch.bfloat16),
     )
     projections = (
-        torch.zeros(capacity, 3 * CHANNELS, dtype=torch.bfloat16),
-        torch.zeros(1, capacity, HEADS, DIM, dtype=torch.bfloat16),
-        torch.zeros(1, capacity, HEADS, dtype=torch.bfloat16),
-        torch.ones(capacity, HEADS, DIM, dtype=torch.bfloat16),
+        torch.zeros(capacity, 3 * channels, dtype=torch.bfloat16),
+        torch.zeros(1, capacity, heads, DIM, dtype=torch.bfloat16),
+        torch.zeros(1, capacity, heads, dtype=torch.bfloat16),
+        torch.ones(capacity, heads, DIM, dtype=torch.bfloat16),
     )
-    layer._verify_conv_weight = torch.zeros(4, 3 * CHANNELS, dtype=torch.bfloat16)
+    layer._verify_conv_weight = torch.zeros(4, 3 * channels, dtype=torch.bfloat16)
     layer._verify_norm_weight = layer.o_norm.weight.clone()
     layer._fla_verify_op = pd_operator
     layer.projection_tp = SimpleNamespace(project=lambda *_: projections)
     layer.o_proj = Mock(side_effect=lambda x: (x + 3,))
     meta = SimpleNamespace(
-        num_spec_decodes=2,
+        num_spec_decodes=batch,
         num_decodes=0,
         num_prefills=0,
-        num_actual_tokens=6,
-        spec_query_start_loc=torch.tensor([0, 1, 6], dtype=torch.int32),
-        spec_state_indices_tensor=torch.tensor([[3, 0], [1, 0]], dtype=torch.int32),
+        num_actual_tokens=starts[-1],
+        spec_query_start_loc=torch.tensor(starts, dtype=torch.int32),
+        spec_state_indices_tensor=torch.tensor([[page, 0] for page in pages], dtype=torch.int32).reshape(batch, 2),
         spec_decode_metadata=SimpleNamespace(
-            spec_causal_conv1d=SimpleNamespace(num_accepted_tokens=torch.tensor([1, 2], dtype=torch.int32))
+            spec_causal_conv1d=SimpleNamespace(num_accepted_tokens=torch.tensor(accepted, dtype=torch.int32))
         ),
     )
     return layer, meta, projections
@@ -91,6 +99,15 @@ def context(monkeypatch, layer, meta, events):
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: SimpleNamespace(attn_metadata={layer.prefix: meta}))
     monkeypatch.setattr(model_kda, "wait_for_kv_layer_from_connector", lambda _: events.append("wait"))
     monkeypatch.setattr(model_kda, "maybe_save_kv_layer_to_connector", lambda *_: events.append("save"))
+
+
+@pytest.mark.parametrize(
+    "batch,heads,eligible",
+    [(batch, 96, 1 <= batch <= 16) for batch in range(18)] + [(1, 64, False), (1, 128, False)],
+)
+def test_h96_batch_range_matches_operator(batch, heads, eligible):
+    layer, meta, projections = make_layer(6 * batch, batch=batch, heads=heads)
+    assert layer._can_pd_verify(*projections, meta) is eligible
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

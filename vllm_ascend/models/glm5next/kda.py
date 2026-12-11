@@ -560,7 +560,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self.use_recoverssm
             and get_ascend_config().kda_verify_backend == "fla"
             and is_950()
-            and self.local_num_heads == 64
+            and self.local_num_heads == 96
             and self.conv_size == 4
             and num_spec == 5
             and self.pcp_size == 1
@@ -663,22 +663,24 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if starts is None or pages is None or accepted is None:
             return False
         b = starts.numel() - 1
+        if not 1 <= b <= 16:
+            return False
         if (
-            qkv.shape != (c, 24576)
-            or g1.shape != (1, c, 64, 128)
-            or beta.shape != (1, c, 64)
-            or g2.shape != (c, 64, 128)
+            qkv.shape != (c, 36864)
+            or g1.shape != (1, c, 96, 128)
+            or beta.shape != (1, c, 96)
+            or g2.shape != (c, 96, 128)
             or metadata.num_actual_tokens > c
             or conv.ndim != 3
             or state.ndim != 4
-            or conv.shape[1:] != (8, 24576)
-            or state.shape[1:] != (64, 128, 128)
+            or conv.shape[1:] != (8, 36864)
+            or state.shape[1:] != (96, 128, 128)
             or state.shape[0] != conv.shape[0]
             or pages.ndim != 2
             or pages.shape[0] < b
             or accepted.numel() != b
             or records.correction.shape[0] < b
-            or records.correction.shape[1:] != (64, 6, 128)
+            or records.correction.shape[1:] != (96, 6, 128)
         ):
             return False
         hp, hr, hc = conv.stride()
@@ -687,11 +689,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             all(x.dtype == torch.bfloat16 for x in (qkv, g1, beta, g2, conv))
             and state.dtype in (torch.bfloat16, torch.float32)
             and hc == 1
-            and hr >= 24576
-            and hp >= 7 * hr + 24576
+            and hr >= 36864
+            and hp >= 7 * hr + 36864
             and (sv, sk) == (128, 1)
             and sh >= 16384
-            and sp >= 63 * sh + 16384
+            and sp >= 95 * sh + 16384
             and all(x % 16 == 0 for x in (hp, hr, sp, sh))
         )
 
