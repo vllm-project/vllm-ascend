@@ -8,6 +8,7 @@ entries:
       wheel or the operator bundled in A5 nightly images; no extra wheel is needed
       when the image provides it. If neither entry is available, or speculative
       decoding (including MTP) is configured, prefill and decode stay native.
+      The BF16 KPool decode path avoids quantizing the same input twice.
     model: glm-5.3-flash
     hardware: [A5]
   - category: config

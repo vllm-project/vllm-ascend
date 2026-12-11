@@ -106,7 +106,7 @@ def test_shared_forward_nope_shapes_and_indexer_scales(
     sfa_helpers, tokens, cache_quant, with_scale, indexer_mode, storage_page
 ):
     x_quant = torch.zeros((tokens, HIDDEN_SIZE), dtype=torch.uint8).view(torch.float8_e4m3fn)
-    x_scale = torch.zeros((tokens, HIDDEN_SIZE // 32), dtype=torch.uint8)
+    x_scale = torch.zeros((tokens, HIDDEN_SIZE // 64, 2), dtype=torch.uint8)
     q_norm = torch.zeros((tokens, Q_LORA_RANK), dtype=torch.uint8).view(torch.float8_e4m3fn)
     q_scale = torch.zeros((tokens, Q_LORA_RANK // 32), dtype=torch.uint8).view(torch.float8_e8m0fnu)
     if not with_scale:
@@ -188,7 +188,10 @@ def test_shared_forward_nope_shapes_and_indexer_scales(
     if native_query:
         needs_query = tokens > 0 and indexer_mode == "bf16"
         if needs_query:
-            impl.fused_qkv_a_proj.assert_called_once_with(hidden)
+            impl.fused_qkv_a_proj.assert_called_once()
+            proj_x, proj_scale = impl.fused_qkv_a_proj.call_args.args[0]
+            assert proj_x is x_quant
+            assert proj_scale is x_scale  # Keep the grouped scale layout for native QMM.
             impl.q_a_layernorm.assert_called_once()
             norm_input = impl.q_a_layernorm.call_args.args[0]
             assert norm_input.shape == (tokens, Q_LORA_RANK)  # Keep FULL graph padding.
@@ -212,7 +215,7 @@ def test_shared_forward_nope_shapes_and_indexer_scales(
         assert isinstance(latent, torch.Tensor)
         assert latent.shape == (tokens, Q_LORA_RANK)
     if tokens:
-        npu.npu_dynamic_mx_quant.assert_called_once_with(hidden, dst_type=torch.float8_e4m3fn)
+        npu.npu_dynamic_mx_quant.assert_called_once_with(hidden, dst_type=torch.float8_e4m3fn, scale_alg=0)
     else:
         npu.npu_dynamic_mx_quant.assert_not_called()
     adapter.assert_called_once()

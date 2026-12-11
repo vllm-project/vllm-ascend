@@ -1813,6 +1813,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             _int64_kv_slots(slot_mapping, attn_metadata) if attn_metadata is not None else slot_mapping.to(torch.int64)
         ).view(-1)
 
+        indexer_proj_input: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = hidden_states
         if qt is not None:
             if qt is AscendW8A8MXFP8DynamicLinearMethod:
                 if cannbot and hidden_states.shape[0] == 0:
@@ -1823,8 +1824,14 @@ class AscendSFAImpl(MLAAttentionImpl):
                         device=hidden_states.device,
                     )
                 else:
-                    token_x, ds = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)
-                    ds = ds.reshape(token_x.shape[0], -1)
+                    token_x, input_scale = torch_npu.npu_dynamic_mx_quant(
+                        hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=0
+                    )
+                    if cannbot and hidden_states.dtype == torch.bfloat16 and hidden_states.ndim == 2:
+                        # CANNBot requires the same per-32 quantization as the native A projection,
+                        # without input padding. Its flattened scale view is not the QMM layout.
+                        indexer_proj_input = (token_x, input_scale)
+                    ds = input_scale.reshape(token_x.shape[0], -1)
                 branch = dict(
                     dequant_scale_x=ds.view(torch.float8_e8m0fnu),
                     dequant_scale_w_dq=self.weight_dq_scale.view(torch.float8_e8m0fnu),
@@ -1884,7 +1891,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             )
             if needs_query:
                 assert self.fused_qkv_a_proj is not None, "BF16 Indexer query recomputation requires fused_qkv_a_proj"
-                qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+                qkv_lora = self.fused_qkv_a_proj(indexer_proj_input)[0]
                 q_c = self.q_a_layernorm(qkv_lora[..., : self.q_lora_rank])
             else:
                 q_c = None
