@@ -892,10 +892,8 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
     """Ascend SWA cache registered with the V4.1 allocator."""
 
     def __init__(self, head_dim, window_size, dtype, prefix, cache_config, bounded_replay=False, *, use_flashmla=False):
-        config = get_current_vllm_config()
-        block_size = 32 if uses_a3_block_outermost(config) else cache_config.block_size
         spec = make_swa_cache_spec(
-            block_size=block_size,
+            block_size=cache_config.block_size,
             window_size=window_size,
             head_size=head_dim,
             dtype=dtype,
@@ -907,7 +905,7 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
         self.head_dim = head_dim
         self.window_size = window_size
         self.dtype = dtype
-        self.block_size = block_size
+        self.block_size = spec.block_size
         self.cache_config = cache_config
 
     def get_attn_backend(self):
