@@ -637,25 +637,27 @@ done
 
 #### Mooncake Host Segment Registration with Huge Pages (`MC_STORE_USE_HUGEPAGE`)
 
-> The cleanup guidance above targets residual-page performance issues on 950PR&950DT. On A2 (910B), and on A3 over RoCE links — the same series/link combinations where the example launch scripts reserve huge pages (`if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }`) — the requirement is the opposite of cleanup: you must **reserve** 2MB huge pages **and** let Mooncake actually use them via `MC_STORE_USE_HUGEPAGE=1`, otherwise large host segments may fail RDMA registration intermittently. A3 over HCCS takes the fabric-mem path (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and does not use this mechanism; A5 (950PR&950DT) is not applicable.
+> The cleanup guidance above targets residual-page performance issues on 950PR&950DT. On A2 (910B), and on A3 over RoCE links — the same series/link combinations where the example launch scripts reserve huge pages (`if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }`) — the requirement is the opposite of cleanup: you must **reserve** 2MB huge pages **and** let Mooncake actually use them via `MC_STORE_USE_HUGEPAGE=1`, otherwise large host segments may fail RDMA registration intermittently. A3 over HCCS takes the fabric-mem path (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and does not use this mechanism. A5 (950PR&950DT) does not need it — A5 host segments already take an mmap/THP allocation path, and residual huge pages hurt A5 performance (see the cleanup guidance above) — so it is not recommended on A5.
 
 **Q: What does `MC_STORE_USE_HUGEPAGE` do?**
 
-A: It is an environment variable consumed by the Mooncake transfer engine (Ascend path). When set to `1`, the host memory used for `global_segment_size` segments is backed by explicit 2MB HugeTLB pages instead of default 4KB pages, before the segments are registered with the HCCL RoCE layer (`aclrtMallocHost` → `HcommMemReg` / `hrtRaRegGlobalMr`).
+A: It is an environment variable consumed by the Mooncake **store** (`libmooncake_store.so`, Ascend path), not the transfer engine. Host segment memory is allocated via `aclrtMallocHost` by default, or via hugepage-backed `mmap(MAP_HUGETLB)` (`allocate_buffer_mmap_memory()`) when the variable is set; the segment is then registered with the HCCL RoCE layer (`HcommMemReg` / `hrtRaRegGlobalMr`). The switch is enabled by **presence**, not by value — `HugepageConfig::IsEnabledFromEnvironment()` checks `has_value()`, so even `MC_STORE_USE_HUGEPAGE=0` turns it on. Disable it with `unset MC_STORE_USE_HUGEPAGE`.
 
 **Q: When is it needed?**
 
-A: MR registration pressure scales with the number of pages, not bytes. A 25GB segment spans ~6.5M pages at 4KB versus ~12.8K pages at 2MB — a 512x reduction. Field reports on A2 (e.g. [issue #21406](https://github.com/vllm-project/vllm-ascend/issues/21406), 8-node 1P1D, 25GB segments) show that without huge pages, single-card 25GB registration is **unstable** — it may succeed or fail intermittently with `Failed to mount segment: INVALID_PARAMS` (underlying errors: `RaHdcTypicalMrReg ret(-13)` / `hrtRaRegGlobalMr` 128102 / `ret=-600`). With 2MB huge pages enabled, 25GB and even 40GB segments register reliably.
+A: MR registration pressure scales with the number of pages, not bytes. A 25GB segment spans ~6.5M pages at 4KB versus ~12.8K pages at 2MB — a 512x reduction. Field reports on A2 (e.g. [issue #21406](https://github.com/vllm-project/vllm-ascend/issues/21406), 8-node 1P1D, 25GB segments) show that without huge pages, single-card 25GB registration is **unstable** — it may succeed or fail intermittently with `Failed to mount segment: INVALID_PARAMS` (underlying errors: `RaHdcTypicalMrReg ret(-13)` / `hrtRaRegGlobalMr` 128102 / `ret=-600`). With 2MB huge pages enabled, 25GB segments register reliably.
 
 **Q: How to enable it?**
 
-1. Reserve huge pages **on the host** (not inside the container — the `echo` silently fails there without privileges):
+1. Reserve huge pages **on the host** (or from a privileged container): writing `/proc/sys/vm/nr_hugepages` requires host root; a non-privileged container fails with `Permission denied` (visible unless output is redirected):
 
    ```shell
-   # Host: the reservation is PER HOST. Reserve at least
-   # (ranks on this host x segment_size) / 2MB (+ headroom).
-   # e.g. 8 ranks x 25GB = 102400 pages; 200000 (~400GB) is the generic
-   # default used by the launch scripts below and covers a typical
+   # Host: the reservation is PER HOST, and with the switch on the pages
+   # also back the Mooncake client buffer. Reserve at least
+   # (ranks on this host x (global_segment_size + local_buffer_size
+   #  [+ offload/staging buffer, if enabled])) / 2MB (+ headroom).
+   # e.g. 8 ranks x 25GB segments = 102400 pages; 200000 (~400GB) is the
+   # generic default used by the launch scripts below and covers a typical
    # 8-rank A2 node with headroom.
    echo 200000 > /proc/sys/vm/nr_hugepages
 
@@ -665,13 +667,20 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
 
    Note: on memory-fragmented hosts the reservation may only partially succeed (writing 200000 may yield fewer); check `HugePages_Total` after the write.
 
-2. Enable the Mooncake switch in the vLLM startup script / container:
+2. Enable the Mooncake switch in every process that contributes a host segment — vLLM workers and standalone holders / `mooncake_client` clients alike (see the standalone holder guidance above):
 
    ```shell
    export MC_STORE_USE_HUGEPAGE=1
    ```
 
-   **Note:** the example launch scripts in this page reserve pages with `echo 200000 > /proc/sys/vm/nr_hugepages` **and** export `MC_STORE_USE_HUGEPAGE=1` in their A2 / A3-RoCE branch. Both steps are required: reserving pages alone is not enough — without `MC_STORE_USE_HUGEPAGE=1` Mooncake still allocates segments from regular 4KB pages and the reserved pages go unused.
+   **Note:** the example launch scripts in this page reserve pages with `echo 200000 > /proc/sys/vm/nr_hugepages` **and** export `MC_STORE_USE_HUGEPAGE=1` in their A2 / A3-RoCE branch. Both steps are required: reserving pages alone is not enough — without `MC_STORE_USE_HUGEPAGE=1` Mooncake still allocates segments from regular 4KB pages and the reserved pages go unused. The scripts' `echo` line runs inside the container, so it assumes a privileged container (or host execution); without privileges it fails with `Permission denied` and no pages are reserved.
+
+   **Caveats:**
+
+   - The SSD offload staging buffer only joins the HugeTLB path when `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` is also set (Mooncake [PR #5816](https://github.com/kvcache-ai/Mooncake/pull/5816)).
+   - `kvpool_envcheck` (A2 `MEM-001`) only verifies free 2MB huge pages, not whether `MC_STORE_USE_HUGEPAGE` is set — a passing envcheck does not guarantee huge pages are actually used.
+   - The store also honors `MC_STORE_HUGEPAGE_SIZE` (2MB / 512MB / 1GB page sizes; the cleanup guidance above also clears residual 1GB pages).
+   - THP (`enabled=always`) does not substitute for this switch: the host segment reports `THPeligible: 0` (observed in Mooncake [issue #6257](https://github.com/kvcache-ai/Mooncake/issues/6257)).
 
 3. If registration still fails, reduce `global_segment_size` (e.g. to `1GB`, or via `MOONCAKE_GLOBAL_SEGMENT_SIZE`) as a bisecting step to confirm the failure is segment-size/pressure related.
 

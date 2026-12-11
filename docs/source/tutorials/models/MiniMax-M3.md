@@ -1442,7 +1442,7 @@ Adjust both values to the workload and usable SSD space, allowing for all worker
 | Hardware | Dependencies | Required pooling exports | Notes |
 | -------- | ------------- | ------------------------ | ----- |
 | 800I/T A3 (HCCS, recommended) | HDK >= 26.0, or HDK >= 25.5 with mooncake >= v0.3.11; CANN >= 9.0.0 | `export ASCEND_ENABLE_USE_FABRIC_MEM=1` | Keep the Section 5.3.1 `HCCL_IF_IP` / socket IFNAME exports. |
-| 800I/T A3 (RoCE) or 800I/T A2 | A2: HDK >= 25.5 recommended | `export HCCL_INTRA_ROCE_ENABLE=1`, plus `HCCL_IF_IP` / socket IFNAME, and `nr_hugepages=200000` | Use the RoCE path from the KV Cache Pool guide. |
+| 800I/T A3 (RoCE) or 800I/T A2 | A2: HDK >= 25.5 recommended | `export HCCL_INTRA_ROCE_ENABLE=1`, plus `HCCL_IF_IP` / socket IFNAME, `nr_hugepages=200000`, and `export MC_STORE_USE_HUGEPAGE=1` | Use the RoCE path from the KV Cache Pool guide. Reserving pages without the export still leaves segments on 4KB pages — see [Mooncake Host Segment Registration with Huge Pages](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#mooncake-host-segment-registration-with-huge-pages-mc_store_use_hugepage). |
 | 950PR/DT (Device UB) | HDK >= 25.6 with mooncake >= v0.3.11; CANN >= 9.1.0 | `export ASCEND_LOCAL_COMM_RES_PATH=/etc/hixlep/` and `export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`; `unset ASCEND_GLOBAL_RESOURCE_CONFIG` | Mount `/etc/hixlep/`. For UBOE instead, use `ASCEND_GLOBAL_RESOURCE_CONFIG` as described in the KV Cache Pool guide. |
 
 ##### 5.3.2.3 Prefill / Decode Scripts
