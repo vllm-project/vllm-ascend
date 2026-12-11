@@ -188,13 +188,13 @@ presets:
           - '--additional-config'
           - '{"enable_flashcomm1":true}'
         remove_args:
-          # The tutorial prefill lane runs no compilation config and no
-          # balance scheduling; the variant's two flags are dropped in
-          # this role only (the decode role overrides theirs via its own
-          # args). Serving values differ per role and travel in role args —
-          # the last-wins dedupe keeps the role value over the variant's.
+          # The tutorial prefill lane runs no compilation config; the
+          # variant's flag is dropped in this role only. The variant's
+          # --additional-config (balance scheduling) is NOT removed here:
+          # this role provides its own value above, and the last-wins
+          # dedupe keeps the role value over the variant's. A flag may not
+          # be both added and removed within the same role.
           - '--compilation-config'
-          - '--additional-config'
         env:
           VLLM_RPC_TIMEOUT: '3600000'
           VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
