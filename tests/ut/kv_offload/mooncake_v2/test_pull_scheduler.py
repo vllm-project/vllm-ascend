@@ -40,6 +40,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
     MooncakeSchedulerRecvingThread,
     MooncakeSchedulerSendingThread,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill
 
 from .helpers import (
     make_blocks,
@@ -629,11 +630,14 @@ def test_pull_swa_tail_covers_all_windows_in_uniform_group(extra_retained_tokens
     ]
     blocks = (list(range(100, 120)), list(range(200, 220)))
     assert scheduler._get_transfer_block_ids(blocks, 256) == (list(range(first_block, 116)), list(range(200, 216)))
-    # The shared base helper still supplies complete positional tables to push.
+    # Push and Pull share the same SWA suffix publication contract.
     assert MooncakeBaseConnectorScheduler._get_transfer_block_ids(scheduler, blocks, 256) == (
-        list(range(100, 116)),
+        list(range(first_block, 116)),
         list(range(200, 216)),
     )
+    # Intermediate P chunks still publish every allocated page.
+    partial = tuple(group[:4] for group in blocks)
+    assert scheduler._get_transfer_block_ids(partial, 256) == partial
 
 
 def test_get_num_new_matched_tokens_records_local_prefix() -> None:
@@ -928,6 +932,43 @@ def test_base_scheduler_detects_state_and_compressed_prefill_truncation() -> Non
 
     set_layouts(make_full_spec(), make_circular_spec())
     assert scheduler._needs_prefill_token_truncation() is False
+
+
+def test_truncate_request_for_prefill_is_idempotent_for_token_ids() -> None:
+    request = make_request(
+        prompt_token_ids=[1, 2, 3],
+        num_prompt_tokens=3,
+        _all_token_ids=[1, 2, 3],
+        kv_transfer_params={},
+        max_tokens=8,
+    )
+
+    request.block_hashes = ["full-prompt-hash"]
+    truncate_request_for_prefill(request, hash_block_size=2)
+    truncate_request_for_prefill(request, hash_block_size=2)
+
+    assert request.prompt_token_ids == [1, 2]
+    assert request._all_token_ids == [1, 2]
+    assert request.num_prompt_tokens == 2
+    assert request.max_tokens == 1
+    assert request.kv_transfer_params["_p_side_truncated"] is True
+    request.truncate_block_hashes.assert_called_once_with(2, 0)
+
+
+def test_truncate_request_for_prefill_supports_prompt_embeddings() -> None:
+    prompt_embeds = torch.arange(12).reshape(3, 4)
+    request = make_request(
+        prompt_token_ids=None,
+        prompt_embeds=prompt_embeds,
+        num_prompt_tokens=3,
+        _all_token_ids=[1, 2, 3],
+        kv_transfer_params={},
+    )
+
+    truncate_request_for_prefill(request, hash_block_size=2)
+
+    assert torch.equal(request.prompt_embeds, prompt_embeds[:2])
+    assert request.num_prompt_tokens == 2
 
 
 def test_sending_busy_loop_serves_metadata_and_completion_ack() -> None:
@@ -1635,13 +1676,14 @@ def test_heartbeat_logs_batch_outcomes_outside_state_lock(monkeypatch) -> None:
 
     logger = MagicMock()
     logger.debug.side_effect = record
-    logger.error.side_effect = record
+    logger.warning.side_effect = record
     monkeypatch.setattr(pull_scheduler, "logger", logger)
     thread._handle_heartbeat(("extend", "unchanged", "expired", "missing"))
 
     assert messages == [
         "MooncakeHeartbeat event=process engine_id=engine-p received=4 extended=1 unchanged=1 expired=1 unknown=1",
         "Force freed expired Mooncake request expired after KV lease expired; "
+        "coordinator retries may also leave KV from an earlier attempt pending cleanup until lease expiry; "
         "MooncakeHeartbeat event=lease_finish engine_id=engine-p request_id=expired "
         "reason=expired expired_by_s=0.000 action=queued_for_release",
     ]
@@ -1649,7 +1691,8 @@ def test_heartbeat_logs_batch_outcomes_outside_state_lock(monkeypatch) -> None:
     assert thread.delayed_free_requests == {"unchanged": 40.0}
     assert thread.get_and_clear_finished_requests() == {"expired"}
     assert len(messages) == 2  # Reaping must not log the same expiry twice.
-    logger.warning.assert_not_called()  # An unknown heartbeat is not an error.
+    logger.warning.assert_called_once()  # Only expiry warns; an unknown heartbeat does not.
+    logger.error.assert_not_called()
     thread._handle_heartbeat(())
     assert messages[-1].endswith("received=0 extended=0 unchanged=0 expired=0 unknown=0")
 
@@ -1684,12 +1727,19 @@ def test_lease_finish_logs_once_outside_state_lock(monkeypatch, finish, renewed)
 
     ends = [message for message in messages if "event=lease_finish" in message]
     reason = "reason=done" if finish == "done" else "reason=expired expired_by_s=0.500"
-    prefix = "" if finish == "done" else "Force freed expired Mooncake request request after KV lease expired; "
+    prefix = (
+        ""
+        if finish == "done"
+        else "Force freed expired Mooncake request request after KV lease expired; "
+        "coordinator retries may also leave KV from an earlier attempt pending cleanup until lease expiry; "
+    )
     assert ends == [
         f"{prefix}MooncakeHeartbeat event=lease_finish engine_id=engine-p "
         f"request_id=request {reason} action=queued_for_release"
     ]
-    assert logger.error.call_count == (0 if finish == "done" else 1)
+    logger.error.assert_not_called()
+    # The duplicate DONE warns in every case; expiry adds one warning.
+    assert logger.warning.call_count == (1 if finish == "done" else 2)
 
 
 def test_heartbeat_logs_only_successfully_sent_batches(monkeypatch) -> None:

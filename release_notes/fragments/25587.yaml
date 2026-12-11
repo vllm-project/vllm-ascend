@@ -1,4 +1,0 @@
-pr: 25587
-entries:
-  - category: feature
-    text: Adds experimental FP16 Decode ACLGraph support for Qwen4-35B-A3B on Ascend 310P3.

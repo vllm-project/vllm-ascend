@@ -2,6 +2,7 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.logger import logger
+from vllm.model_executor.utils import refill_derived, replace_parameter
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
@@ -58,18 +59,17 @@ class AscendFAQuantAttentionMethod:
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         fa_k_scale = torch.squeeze(layer.fa_k.scale).unsqueeze(0)
-        layer.fak_descale_float = torch.nn.Parameter(fa_k_scale.to(torch.float), requires_grad=False)
-        layer.fak_descale = torch.nn.Parameter(fa_k_scale, requires_grad=False)
+        replace_parameter(layer, "fak_descale_float", fa_k_scale.to(torch.float).clone())
+        replace_parameter(layer, "fak_descale", fa_k_scale.clone())
         if get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
-            layer.fak_descale_reciprocal = 1.0 / torch.nn.Parameter(fa_k_scale.to(torch.float), requires_grad=False)
+            refill_derived(layer, "fak_descale_reciprocal", 1.0 / fa_k_scale.to(torch.float))
         else:
-            layer.fak_descale_reciprocal = 1.0 / torch.nn.Parameter(fa_k_scale, requires_grad=False)
+            refill_derived(layer, "fak_descale_reciprocal", 1.0 / fa_k_scale)
         fa_k_offset = torch.squeeze(layer.fa_k.offset).unsqueeze(0)
-        layer.fak_offset = torch.nn.Parameter(fa_k_offset.to(layer.fak_descale.dtype), requires_grad=False)
+        replace_parameter(layer, "fak_offset", fa_k_offset.to(layer.fak_descale.dtype).clone())
 
-        repeated_quant_kscale = fa_k_scale.repeat(self.kv_lora_rank)
-        layer.quant_kscale = repeated_quant_kscale.view(1, self.kv_lora_rank)
-        layer.quant_kscale = 1.0 / torch.nn.Parameter(layer.quant_kscale.to(torch.float), requires_grad=False)
+        repeated_quant_kscale = fa_k_scale.repeat(self.kv_lora_rank).view(1, self.kv_lora_rank)
+        refill_derived(layer, "quant_kscale", 1.0 / repeated_quant_kscale.to(torch.float))
 
 
 @register_scheme("INT8_DYNAMIC", "attention")
@@ -162,3 +162,75 @@ class AscendC8KVCacheAttentionMethod(AscendAttentionScheme):
             "attention backend."
         )
         raise RuntimeError(err_msg)
+
+
+def _qfa_v_scale_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor):
+    """Weight loader for the QFA per-head V cache scale (``fa_v.scale``).
+
+    The checkpoint carries the full-width ``[Hkv_total]`` scale; attention
+    parameters bypass the linear sharding, so slice here with the GQA TP
+    rule: plain narrow when ``Hkv_total >= tp_size``, replication groups
+    otherwise.
+    """
+    if loaded_weight.dim() != 1:
+        loaded_weight = loaded_weight.flatten()
+    if loaded_weight.numel() != param.numel():
+        tp_rank = get_tensor_model_parallel_rank()
+        tp_size = get_tensor_model_parallel_world_size()
+        per_rank = param.numel()
+        if loaded_weight.numel() % per_rank:
+            raise AssertionError(
+                "[vllm-ascend/QFA_INT8] fa_v.scale has "
+                f"{loaded_weight.numel()} elements, not divisible by this rank's "
+                f"head count {per_rank} (TP size {tp_size})."
+            )
+        num_heads_total = loaded_weight.numel() // per_rank
+        heads_per_group = max(1, tp_size // num_heads_total)
+        src_head = tp_rank // heads_per_group
+        loaded_weight = loaded_weight.narrow(0, src_head * per_rank, per_rank)
+    param.data.copy_(loaded_weight.to(param.dtype).view_as(param.data))
+
+
+@register_scheme("QK_INT8_DYNAMIC_V_INT8", "attention")
+class AscendQFAKVCacheAttentionMethod(AscendAttentionScheme):
+    """Static per-head V cache scale for the QFA INT8 KV cache.
+
+    Enabled with ``--kv-cache-dtype int8`` with the QFA quant_type (weight-driven, the mxfp8
+    precedent): the checkpoint's ``fa_v.scale`` keys (per-head FP32, full
+    width) map onto ``layer.v_cache_scale``; K stays dynamic per-token
+    descale inside the packet cache.
+    """
+
+    def create_weights(self, layer: torch.nn.Module) -> None:
+        # FP32 regardless of the model dtype: the scale is consumed as FP32 by
+        # the backend, and creating it in the model dtype (e.g. BF16) would
+        # round the FP32 calibration values on load (0.1 -> 0.10009765625)
+        # with no way to recover the bits.
+        weight_param = torch.nn.Parameter(
+            torch.ones(layer.num_kv_heads, dtype=torch.float32),
+            requires_grad=False,
+        )
+        layer.register_parameter("v_cache_scale", weight_param)
+        # When loading weights, slice the full-width scale according to TP.
+        weight_param.weight_loader = _qfa_v_scale_weight_loader
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        layer.v_cache_scale.data = layer.v_cache_scale.data.to(torch.float32).flatten()
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache,
+        attn_metadata,
+        attn_type,
+        scale,
+        output,
+    ) -> torch.Tensor:
+        raise RuntimeError(
+            "[vllm-ascend/QFA_INT8] AscendQFAKVCacheAttentionMethod.apply "
+            "should not be called. QFA INT8 KV cache quantization is handled "
+            "by the attention backend (AscendQFA3Int8Impl)."
+        )

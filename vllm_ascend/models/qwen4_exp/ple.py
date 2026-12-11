@@ -303,7 +303,7 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                 conv_state = conv_state[:, -state_capacity:, :]
             graph_inputs = getattr(layer_attn_metadata, "ple_310_graph_inputs", None)
             if graph_inputs is not None:
-                from .ple_310 import ple_graph_decode
+                from vllm_ascend._310p.models.qwen4_exp.ple import ple_graph_decode
 
                 ple_graph_decode(
                     inputs,
@@ -317,7 +317,7 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                 return None
             decode_offsets = getattr(layer_attn_metadata, "ple_310_decode_offsets", None)
             if decode_offsets is not None:
-                from .ple_310 import commit_decode_history
+                from vllm_ascend._310p.models.qwen4_exp.ple import commit_decode_history
 
                 commit_decode_history(
                     conv_state,
@@ -411,7 +411,7 @@ def _register_310p_ple_ops(upstream):
         return
     from vllm.forward_context import get_forward_context
 
-    from .ple_310 import ple_gate
+    from vllm_ascend._310p.models.qwen4_exp.ple import ple_gate
 
     def ngram_ids(input_ids, query_start_loc, ngram_context, output, layer_name):
         layer = get_forward_context().no_compile_layers[layer_name]
@@ -450,7 +450,7 @@ def patch_upstream_ple_short_conv() -> None:
     # The AMD PLE class binds this function at module import time.  Replace
     # only that model-local binding; other platforms keep the upstream kernel.
     if is_310p():
-        from .ple_310 import ple_conv
+        from vllm_ascend._310p.models.qwen4_exp.ple import ple_conv
 
         upstream_ple_layer.ple_conv = ple_conv
         _register_310p_ple_ops(upstream_ple_layer)

@@ -44,7 +44,6 @@ from vllm_ascend.ops.triton.qwen4_exp import hc as triton_hc
 
 from . import ops as torch_hc
 from . import (
-    ple_310,
     ple_embedding,  # noqa: F401 - register the OOT host embedding before model construction
 )
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
@@ -83,6 +82,8 @@ upstream_model.sp_all_gather = sp_all_gather
 upstream_model.sp_reduce_scatter = sp_reduce_scatter
 upstream_model.sp_shard = sp_shard
 if is_310p():
+    from vllm_ascend._310p.models.qwen4_exp import ple as ple_310
+
     upstream_ple.ple_ngram_ids = ple_310.ple_ngram_ids
     upstream_ple.ple_gate = ple_310.ple_gate
 
@@ -241,9 +242,13 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
 
     @staticmethod
     def get_model_state_cls():
-        from .model_state import AscendQwen4Exp310ModelState, AscendQwen4ExpModelState
+        if is_310p():
+            from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
 
-        return AscendQwen4Exp310ModelState if is_310p() else AscendQwen4ExpModelState
+            return AscendQwen4Exp310ModelState
+        from .model_state import AscendQwen4ExpModelState
+
+        return AscendQwen4ExpModelState
 
 
 @lru_cache(maxsize=8)
@@ -302,9 +307,13 @@ class AscendQwen4ExpForConditionalGeneration(
 
     @staticmethod
     def get_model_state_cls():
-        from .model_state import AscendQwen4Exp310ModelState, AscendQwen4ExpModelState
+        if is_310p():
+            from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
 
-        return AscendQwen4Exp310ModelState if is_310p() else AscendQwen4ExpModelState
+            return AscendQwen4Exp310ModelState
+        from .model_state import AscendQwen4ExpModelState
+
+        return AscendQwen4ExpModelState
 
 
 __all__ = [

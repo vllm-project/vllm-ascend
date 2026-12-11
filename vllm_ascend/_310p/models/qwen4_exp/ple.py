@@ -1,0 +1,208 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+
+"""Eager PLE hash and gate for the 310P Qwen4 backend."""
+
+import math
+
+import torch
+
+from vllm_ascend.models.qwen4_exp.ops import grouped_gemma_rmsnorm
+
+
+def ple_ngram_ids(
+    input_ids: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    ngram_context: torch.Tensor,
+    layer_multipliers: torch.Tensor,
+    ngram_heads_vocab_sizes: torch.Tensor,
+    ngram_heads_offsets: torch.Tensor,
+    eos_token_id: int,
+    heads_per_ngram: int,
+    output: torch.Tensor | None = None,
+    *,
+    return_cpu: bool = False,
+) -> torch.Tensor:
+    device = input_ids.device
+    tokens = input_ids.reshape(-1).to(device="cpu", dtype=torch.int64)
+    starts = query_start_loc.to(device="cpu", dtype=torch.int64)
+    context = ngram_context.to(device="cpu", dtype=torch.int64)
+    multipliers = layer_multipliers.cpu()
+    sizes = ngram_heads_vocab_sizes.cpu()
+    offsets = ngram_heads_offsets.cpu()
+    positions = torch.arange(tokens.numel())
+    if context.shape[0] == 0:
+        ids = torch.zeros((tokens.numel(), sizes.numel()), dtype=torch.int64)
+    else:
+        request = torch.searchsorted(starts[1:], positions, right=True).clamp_max(context.shape[0] - 1)
+        chunk_position = positions - starts[request]
+        context_length = context.shape[1]
+        orders = torch.arange(sizes.numel()) // heads_per_ngram + 2
+        hashes = (tokens * multipliers[0])[:, None].expand(-1, sizes.numel())
+        crossed_eos = torch.zeros_like(tokens, dtype=torch.bool)
+        for shift in range(1, context_length + 1):
+            history_column = (context_length - shift + chunk_position).clamp(0, context_length - 1)
+            candidate = torch.where(
+                chunk_position >= shift,
+                tokens[(positions - shift).clamp_min(0)],
+                context[request, history_column],
+            )
+            candidate = torch.where(crossed_eos, eos_token_id, candidate)
+            crossed_eos |= candidate == eos_token_id
+            term = candidate[:, None] * multipliers[shift]
+            hashes = hashes ^ torch.where(orders > shift, term, 0)
+        ids = hashes.remainder(sizes) + offsets
+    if output is not None:
+        output.copy_(ids)
+        return output
+    return ids if return_cpu else ids.to(device=device)
+
+
+def ple_gate(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    hidden: torch.Tensor,
+    norm_key_w: torch.Tensor,
+    norm_query_w: torch.Tensor,
+    norm_conv_w: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    width = value.shape[-1]
+    streams = hidden.shape[-1] // width
+    key_norm = grouped_gemma_rmsnorm(key, norm_key_w, eps, streams).unflatten(-1, (streams, width))
+    query_norm = grouped_gemma_rmsnorm(hidden, norm_query_w, eps, streams).unflatten(-1, (streams, width))
+    dtype = value.dtype
+    products = (key_norm.float() * query_norm.float()).to(dtype)
+    dot = products.float().sum(dim=-1).to(dtype).float() / math.sqrt(width)
+    dot = dot.to(dtype).float()
+    magnitude = dot.abs().clamp_min(1e-6).sqrt().to(dtype)
+    gate = torch.sigmoid(dot.sign() * magnitude.float()).to(dtype)
+    gated = (gate.float().unsqueeze(-1) * value.float().unsqueeze(-2)).to(dtype).flatten(-2)
+    return gated, grouped_gemma_rmsnorm(gated, norm_conv_w, eps, streams)
+
+
+def ple_conv(
+    *,
+    inputs: torch.Tensor,
+    residual: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weights: torch.Tensor,
+    state_indices: torch.Tensor,
+    outer_residual: torch.Tensor | None,
+    mode: str,
+    dilation: int,
+    query_start_loc: torch.Tensor | None = None,
+    has_initial_states: torch.Tensor | None = None,
+    token_indices: torch.Tensor | None = None,
+    num_accepted_tokens: torch.Tensor | None = None,
+    spec_query_len: int = 1,
+    **kwargs,
+) -> None:
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+    if mode not in ("prefill", "decode", "spec"):
+        raise ValueError(f"Unexpected 310P PLE convolution mode: {mode}")
+    speculative = mode == "spec"
+    if speculative and state_indices.ndim == 2:
+        state_indices = state_indices[:, 0]
+    slots = state_indices.cpu().reshape(-1).tolist()
+    if mode == "decode":
+        starts = list(range(len(slots) + 1))
+    else:
+        if query_start_loc is None:
+            raise ValueError("PLE prefill and spec decode require query boundaries")
+        starts = query_start_loc[: len(slots) + 1].cpu().tolist()
+    if mode == "prefill" and has_initial_states is None:
+        raise ValueError("PLE prefill requires state flags")
+    initialized = (
+        has_initial_states[: len(slots)].cpu().tolist() if has_initial_states is not None else [True] * len(slots)
+    )
+    if speculative:
+        if num_accepted_tokens is None:
+            raise ValueError("PLE spec decode requires accepted lengths")
+        accepted = num_accepted_tokens[: len(slots)].cpu().tolist()
+        offsets = [min(max(count - 1, 0), spec_query_len - 1) for count in accepted]
+    else:
+        offsets = [0] * len(slots)
+
+    channels, kernel = conv_weights.shape
+    history_size = (kernel - 1) * dilation
+    required_width = history_size + (spec_query_len - 1 if speculative else 0)
+    if conv_state.shape[1] < required_width or conv_state.shape[2] != channels:
+        raise ValueError("Unexpected 310P PLE convolution cache layout")
+    for slot, start, end, has_history, offset in zip(
+        slots,
+        starts[:-1],
+        starts[1:],
+        initialized,
+        offsets,
+        strict=True,
+    ):
+        if start == end:
+            continue
+        if speculative and end - start > spec_query_len:
+            raise ValueError("PLE speculative query exceeds its cache capacity")
+        rows = token_indices[start:end].long() if token_indices is not None else slice(start, end)
+        tokens = inputs[rows]
+        if slot == NULL_BLOCK_ID and not speculative:
+            activated = torch.zeros_like(tokens)
+        else:
+            if slot != NULL_BLOCK_ID and has_history:
+                history = conv_state[slot, offset : offset + history_size]
+            else:
+                history = tokens.new_zeros((history_size, channels))
+            sequence = torch.cat((history, tokens), dim=0)
+            windows = sequence.unfold(0, history_size + 1, 1)[..., ::dilation]
+            conv = (windows.float() * conv_weights.float()).sum(dim=-1).to(inputs.dtype)
+            activated = torch.nn.functional.silu(conv.float()).to(inputs.dtype)
+            if slot != NULL_BLOCK_ID and history_size:
+                if speculative:
+                    # Keep one rolling window per candidate acceptance length.
+                    width = history_size + end - start - 1
+                    conv_state[slot, :width].copy_(sequence[1 : 1 + width])
+                else:
+                    conv_state[slot, :history_size].copy_(sequence[-history_size:])
+        if outer_residual is not None:
+            activated = (residual[rows] + activated).to(residual.dtype) + outer_residual[rows]
+        residual[rows] = activated
+
+
+def commit_decode_history(state, state_indices, offsets, history_len):
+    """Select the accepted verify window before ordinary eager decode."""
+    if state_indices is None:
+        raise ValueError("310P PLE decode requires state indices")
+    slots = state_indices[: len(offsets)].reshape(len(offsets), -1)[:, 0].cpu().tolist()
+    for slot, offset in zip(slots, offsets, strict=True):
+        if slot > 0 and offset > 0:
+            if history_len + offset > state.shape[1]:
+                raise ValueError("310P PLE acceptance offset exceeds the state capacity")
+            state[slot, :history_len].copy_(state[slot, offset : offset + history_len].clone())
+
+
+def ple_graph_decode(inputs, residual, outer_residual, state, weights, dilation, metadata):
+    """Decode a fixed number of target rows per request, retaining rollback history."""
+    slots, initialized, offsets = metadata
+    requests = slots.numel()
+    tokens = inputs.reshape(requests, -1, inputs.shape[-1])
+    query_len = tokens.shape[1]
+    history_len = (weights.shape[1] - 1) * dilation
+    cached = state.index_select(0, slots)
+    if cached.shape[1] == history_len:
+        history = cached
+    else:
+        history_idx = torch.arange(history_len, dtype=torch.int64, device=state.device) + offsets[:, None]
+        history = cached.gather(1, history_idx[..., None].expand(-1, -1, cached.shape[-1]))
+    history = torch.where(initialized.view(-1, 1, 1), history, 0.0)
+    sequence = torch.cat((history, tokens), dim=1)
+    if query_len == 1:
+        taps = sequence[:, ::dilation, :].transpose(1, 2)
+        conv = (taps.float() * weights.float()).sum(dim=-1).to(inputs.dtype)
+    else:
+        windows = sequence.unfold(1, history_len + 1, 1)[..., ::dilation]
+        conv = (windows.float() * weights.float()).sum(dim=-1).to(inputs.dtype)
+    activated = torch.nn.functional.silu(conv.float()).to(inputs.dtype).reshape_as(residual)
+    new_state = sequence[:, 1 : 1 + history_len + query_len - 1]
+    state[:, : new_state.shape[1]].index_copy_(0, slots, new_state.contiguous())
+    if outer_residual is not None:
+        activated = (residual + activated).to(residual.dtype) + outer_residual
+    residual.copy_(activated)
