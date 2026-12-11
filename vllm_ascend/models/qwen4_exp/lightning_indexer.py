@@ -10,6 +10,8 @@ from __future__ import annotations
 from typing import Any, Protocol
 
 import torch
+from vllm.config import CUDAGraphMode
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -23,6 +25,17 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, qua
 from .c8_formats import QSAIndexerFormat, qsa_int8_c8_indexer_cache_views
 
 _HEAD_DIM = 128
+_QLI_METADATA_CACHE_KEY = "_qsa_int8_qli_v2_metadata_cache"
+
+
+def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[int, int, tuple[int, ...], tuple[int, ...], torch.dtype]:
+    return (
+        int(tensor.data_ptr()),
+        int(tensor.storage_offset()),
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+        tensor.dtype,
+    )
 
 
 def quantize_indexer_rows(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -102,29 +115,52 @@ def _select_paged_tokens_int8_per_row(
     key, key_scales = qsa_int8_c8_indexer_cache_views(compressed_key_cache)
     query_codes, query_scales, weights = prepare_qli_query(query)
     block_topk = token_topk // compress_ratio
-    cu_query, visible_groups, page_table = prepare_qli_metadata_inputs(
-        request_table, token_to_req, positions, lengths, compress_ratio
-    )
-    common: dict[str, Any] = dict(
-        cu_seqlens_q=cu_query,
-        seqused_k=visible_groups,
-        layout_q="TND",
-        layout_k="PA_BBND",
-        mask_mode=0,
-        cmp_ratio=1,
-    )
+    max_seqlen_k = request_table.shape[1] * key.shape[1]
     ops = torch.ops.cann_ops_transformer
-    metadata = ops.quant_lightning_indexer_metadata(
-        query_codes.shape[1],
-        1,
-        _HEAD_DIM,
+    cache_key = (
+        _tensor_storage_signature(request_table),
+        _tensor_storage_signature(token_to_req),
+        _tensor_storage_signature(positions),
+        _tensor_storage_signature(lengths),
+        int(query_codes.shape[1]),
         block_topk,
-        batch_size=page_table.shape[0],
-        quant_mode=2,
-        max_seqlen_q=1,
-        max_seqlen_k=request_table.shape[1] * key.shape[1],
-        **common,
+        max_seqlen_k,
     )
+    context = get_forward_context() if is_forward_context_available() else None
+    cache = None
+    if context is not None and context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE:
+        cache = context.additional_kwargs.setdefault(_QLI_METADATA_CACHE_KEY, {})
+    cached = cache.get(cache_key) if cache is not None else None
+    if cached is not None:
+        # All indexer layers in one forward share the same request tables and
+        # visible-group geometry, so build the (Triton + CANN metadata) inputs
+        # once per forward instead of once per layer.
+        common, page_table, metadata = cached
+    else:
+        cu_query, visible_groups, page_table = prepare_qli_metadata_inputs(
+            request_table, token_to_req, positions, lengths, compress_ratio
+        )
+        common = dict(
+            cu_seqlens_q=cu_query,
+            seqused_k=visible_groups,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=0,
+            cmp_ratio=1,
+        )
+        metadata = ops.quant_lightning_indexer_metadata(
+            query_codes.shape[1],
+            1,
+            _HEAD_DIM,
+            block_topk,
+            batch_size=page_table.shape[0],
+            quant_mode=2,
+            max_seqlen_q=1,
+            max_seqlen_k=max_seqlen_k,
+            **common,
+        )
+        if cache is not None:
+            cache[cache_key] = (common, page_table, metadata)
     groups, _ = ops.quant_lightning_indexer(
         query_codes,
         key,
