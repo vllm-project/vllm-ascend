@@ -20,8 +20,14 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch_npu
+from vllm.distributed import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+    tensor_model_parallel_reduce_scatter,
+)
 from vllm.distributed.parallel_state import (
     get_dp_group,
+    get_ep_group,
     get_pcp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -30,6 +36,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.dbo.hccl import hccl_begin, hccl_end
 from vllm_ascend.lora.fused_moe import prepare_lora_indices
 from vllm_ascend.ops.fused_moe.moe_runtime_args import MoEPrepareOutput
 from vllm_ascend.quantization.quant_type import QuantType
@@ -383,15 +390,47 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
                 round_mode="round",
             )
 
-        hidden_states = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(hidden_states, True, True)
-        router_logits = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(router_logits, True, True)
+        forward_context = get_forward_context()
+        if forward_context.dbo_enabled:
+            forward_context.dbo_template.dbo_moe_prepare_hook(is_record=True)
+            if get_forward_context().flash_comm_v1_enabled:
+                if get_forward_context().dp_metadata is None:
+                    _ctx_hs = hccl_begin("moe_prepare_all_gather", hidden_states, group="TP")
+                    hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
+                    hccl_end(_ctx_hs, x=hidden_states)
+                    _ctx_rl = hccl_begin("moe_prepare_all_gather", router_logits, group="TP")
+                    router_logits = tensor_model_parallel_all_gather(router_logits, 0)
+                    hccl_end(_ctx_rl, x=router_logits)
+                    if pertoken_scale is not None:
+                        _ctx_ps = hccl_begin("moe_prepare_all_gather", pertoken_scale, group="TP")
+                        pertoken_scale = tensor_model_parallel_all_gather(pertoken_scale, 0)
+                        hccl_end(_ctx_ps, x=pertoken_scale)
+                else:
+                    _ctx_hs = hccl_begin("moe_prepare_all_gather", hidden_states, group="EP")
+                    hidden_states = get_ep_group().all_gather(hidden_states, 0)
+                    hccl_end(_ctx_hs, x=hidden_states)
+                    _ctx_rl = hccl_begin("moe_prepare_all_gather", router_logits, group="EP")
+                    router_logits = get_ep_group().all_gather(router_logits, 0)
+                    hccl_end(_ctx_rl, x=router_logits)
+                    if pertoken_scale is not None:
+                        _ctx_ps = hccl_begin("moe_prepare_all_gather", pertoken_scale, group="EP")
+                        pertoken_scale = get_ep_group().all_gather(pertoken_scale, 0)
+                        hccl_end(_ctx_ps, x=pertoken_scale)
+                # A2 DBO for FC1/FC2, overlap the comm of o_proj + moe prepare
+                forward_context.dbo_template.dbo_moe_prepare_hook(is_record=False)
+            hidden_states = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(hidden_states, True, True, False)
+            router_logits = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(router_logits, True, True, False)
+            if pertoken_scale is not None:
+                pertoken_scale = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(pertoken_scale, True, True, False)
+        else:
+            hidden_states = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(hidden_states, True, True)
+            router_logits = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(router_logits, True, True)
+            if pertoken_scale is not None:
+                pertoken_scale = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(pertoken_scale, True, True)
 
         # TODO(fuzhihong): To adapt to self.num_token in the all_gather_input_id_with_dp_group method,
         #  when flashcomm1 is used and dp = N(N >=2).
         self.num_tokens = hidden_states.shape[0]
-
-        if pertoken_scale is not None:
-            pertoken_scale = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(pertoken_scale, True, True)
 
         if self.moe_config.pcp_size > 1:
             max_tokens_across_pcp = _EXTRA_CTX.max_tokens_across_pcp
@@ -520,8 +559,30 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             hidden_states = get_pcp_group().reduce_scatter(hidden_states, dim=0)
             hidden_states = hidden_states[: self.num_tokens_pcp]
 
-        hidden_states = torch.ops.vllm.maybe_pad_and_reduce(hidden_states, True)
 
+        # A2 DBO for FC1/FC2, overlap the moe finalize + mla allgather
+        forward_context = get_forward_context()
+        if forward_context.dbo_enabled:
+            hidden_states = torch.ops.vllm.maybe_pad_and_reduce(hidden_states, True, do_comm=False)
+            forward_context.dbo_template.dbo_moe_finalize_hook(is_record=True)
+            if get_forward_context().flash_comm_v1_enabled:
+                if get_forward_context().dp_metadata is None:
+                    _ctx_rs = hccl_begin("moe_finalize_reduce_scatter", hidden_states, group="TP")
+                    hidden_states = tensor_model_parallel_reduce_scatter(hidden_states, 0)
+                    hccl_end(_ctx_rs, x=hidden_states)
+                else:
+                    _ctx_rs = hccl_begin("moe_finalize_reduce_scatter", hidden_states, group="EP")
+                    hidden_states = get_ep_group().reduce_scatter(hidden_states, 0)
+                    hccl_end(_ctx_rs, x=hidden_states)
+            else:
+                _ctx_ar = hccl_begin("moe_finalize_all_reduce", hidden_states, group="TP")
+                hidden_states = tensor_model_parallel_all_reduce(hidden_states)
+                hccl_end(_ctx_ar, x=hidden_states)
+
+            forward_context.dbo_template.dbo_moe_finalize_hook(is_record=False)
+
+        else:
+            hidden_states = torch.ops.vllm.maybe_pad_and_reduce(hidden_states, True)
         return hidden_states
 
     def _finalize_with_dp_group(self, hidden_states: torch.Tensor, reduce_results: bool) -> torch.Tensor:
