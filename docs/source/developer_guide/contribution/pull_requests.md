@@ -63,8 +63,8 @@ Describe the change and its purpose. For a bug fix, state the symptom and when i
 
 Answer with one of these two lines:
 
-- `No — <what the change is and why users cannot observe it>`
-- `Yes — release_notes/fragments/<PR number>.yaml`
+- `No - <what the change is and why users cannot observe it>`
+- `Yes - release_notes/fragments/<PR number>.yaml`
 
 The answer decides the release note. See [Release note decision](#release-note-decision).
 
@@ -89,7 +89,7 @@ A release note fragment is written for users of the released wheel or Docker ima
 
 Decide by writing one sentence: "Users can now ...", "Users no longer ...", or "Users should be aware that ...". It must describe what changes for someone who installs the new version.
 
-- If you cannot write the sentence, or it only restates the diff ("refactored X", "prepared Y"), the pull request does not need a fragment. Say `No — <reason>` in the description.
+- If you cannot write the sentence, or it only restates the diff ("refactored X", "prepared Y"), the pull request does not need a fragment. Say `No - <reason>` in the description.
 - If you can, that sentence is the content of the fragment, followed by what the user needs in order to act: the exact switch, name, or migration step.
 
 Being unsure is not a reason to add a fragment. A missing entry is hard to recover at release time, and a vague extra entry has to be checked against the pull request before it can be dropped.

@@ -324,7 +324,7 @@ spec:
 EOF
 ```
 
-The key vLLM-Ascend launch arguments are summarized below.
+The key vLLM-Ascend launch arguments are summarized below:
 
 | Argument | Value in this example | Description |
 | --- | --- | --- |
@@ -491,6 +491,6 @@ kubectl delete modelserving deepseek-v2-lite -n dev
 
 ---
 
-## 5. Summary
+## 5. Next Steps
 
 For more advanced features, please refer to the [Kthena](https://kthena.volcano.sh/).
