@@ -16,7 +16,7 @@ Kimi K3.1 Pro is a multimodal Mixture-of-Experts (MoE) model developed by Moonsh
 
 This guide provides basic and 1M configurations with one four-node Prefill (P) instance and one four-node Decode (D) instance (1P1D) for Atlas 800I A3 and 950DT Products. Use the parallelism, cache types, and parsers specified by each platform's templates. [Section 5.3](#53-pooled-pd) provides the Atlas 800I A3 pooled reference and the 950DT Products pooled configuration.
 
-Kimi K3.1 Pro is supported in **vLLM-Ascend v0.30.0 and later**. This guide follows the deployment configurations on the vLLM-Ascend `releases/v0.34.0` branch for both Atlas 800I A3 and 950DT Products, using **vLLM v0.34.0** and the matching platform-specific 0.34.0 nightly images in [Section 4.1](#41-docker-image-installation). Supported scenarios, performance, and configuration interfaces may evolve in later releases.
+Kimi K3.1 Pro is supported in **vLLM-Ascend v0.30.0 and later**. This guide follows the deployment configurations on the vLLM-Ascend `releases/v0.34.0` branch for both Atlas 800I A3 and 950DT Products, using **vLLM v0.34.0** as a reference. See [Section 4.1](#41-docker-image-installation) for the platform-specific images. Supported scenarios, performance, and configuration interfaces may evolve in later releases.
 
 ## 2 Supported Features {: #2-supported-features}
 
@@ -71,6 +71,8 @@ Before multi-node deployment, follow the [multi-node communication verification 
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image for the deployment platform and host operating system, and start a container on every node. Refer to the [installation guide](../../getting_started/installation.md) for additional container options.
 
 === "A3 series"
@@ -82,7 +84,7 @@ Select an image for the deployment platform and host operating system, and start
     === "Ubuntu"
 
         ```bash
-        export IMAGE="quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3"
+        export IMAGE="quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3"
         docker run --rm \
             -e ASCEND_VISIBLE_DEVICES=0-15 \
             --name kimi-k31 \
@@ -96,7 +98,7 @@ Select an image for the deployment platform and host operating system, and start
     === "openEuler"
 
         ```bash
-        export IMAGE="quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3-openeuler"
+        export IMAGE="quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3-openeuler"
         docker run --rm \
             -e ASCEND_VISIBLE_DEVICES=0-15 \
             --name kimi-k31 \
@@ -114,7 +116,7 @@ Select an image for the deployment platform and host operating system, and start
     === "Ubuntu"
 
         ```bash
-        export IMAGE="quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5"
+        export IMAGE="quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5"
         docker run --rm \
             -e ASCEND_VISIBLE_DEVICES=0-7 \
             --name kimi-k31 \
@@ -128,7 +130,7 @@ Select an image for the deployment platform and host operating system, and start
     === "openEuler"
 
         ```bash
-        export IMAGE="quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5-openeuler"
+        export IMAGE="quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5-openeuler"
         docker run --rm \
             -e ASCEND_VISIBLE_DEVICES=0-7 \
             --name kimi-k31 \
@@ -147,7 +149,7 @@ The containers above use host networking and writable host mounts, and are inten
 
 If you do not use the Docker images above, you can build from source. Follow the [installation guide](../../getting_started/installation.md) to install vLLM-Ascend and prepare the same runtime environment on every deployment node.
 
-Kimi K3.1 Pro model configuration, multimodal processing, reasoning parsing, and tool-call parsing are registered by vLLM-Ascend. For both Atlas 800I A3 and 950DT Products, use **vLLM v0.34.0** and the **vLLM-Ascend `releases/v0.34.0` branch**, matching the platform-specific 0.34.0 nightly images in [Section 4.1](#41-docker-image-installation). Keep the same runtime versions on every node.
+Kimi K3.1 Pro model configuration, multimodal processing, reasoning parsing, and tool-call parsing are registered by vLLM-Ascend. For both Atlas 800I A3 and 950DT Products, use **vLLM v0.34.0** and the **vLLM-Ascend `releases/v0.34.0` branch** as the source installation reference. Keep the same runtime versions on every node.
 
 ## 5 Online Service Deployment {: #5-online-service-deployment}
 
@@ -2565,12 +2567,14 @@ The request should return HTTP 200, with generated content in the response's `ch
 
 The following accuracy results were reported for Kimi K3.1 Pro with PD separation.
 
-| dataset | version | metric | mode | vllm-api-general-chat | note |
+| Dataset | Version | Metric | Mode | Score (%) | Deployment |
 |---|---|---|---|---|---|
-| GPQA | - | accuracy | gen | 92.42 | Atlas 800I A3, PD separation, 64 cards |
-| MMMU PRO | - | accuracy | gen | 80.75 | Atlas 800I A3, PD separation, 64 cards |
-| GPQA | - | accuracy | gen | 94.44 | 950DT Products, PD separation, 64 cards |
-| MMMU PRO | - | accuracy | gen | 81.40 | 950DT Products, PD separation, 64 cards |
+| GPQA | - | accuracy | gen | 92.93 | 950DT Products, PD separation |
+| MMMU-PRO | - | accuracy | gen | 83.75 | 950DT Products, PD separation |
+| DeepSWE | - | accuracy | gen | 78.76 | 950DT Products, PD separation |
+| GPQA | - | accuracy | gen | 93.94 | Atlas 800I A3, PD separation |
+| MMMU-PRO | - | accuracy | gen | 83.06 | Atlas 800I A3, PD separation |
+| DeepSWE | - | accuracy | gen | 75.22 | Atlas 800I A3, PD separation |
 
 ### 7.1 Using AISBench {: #71-using-aisbench}
 
@@ -2635,3 +2639,7 @@ For common environment, installation, and parameter questions, refer to the [pub
 - **Q: How should TP size be selected?** A: The attention-head count in the checkpoint must be divisible by TP size. TP also changes the KDA state layout and expert placement; check memory requirements and communication performance together.
 
 - **Q: How is DSpark enabled in PD separation?** A: Prepare a DSpark draft checkpoint compatible with the target model on this platform and replace `<YOUR_DRAFT_MODEL_PATH>` in both templates with its local directory. Apply the role-specific `--speculative-config` from [Section 5.1](#51-pd-deployment), [Section 5.2](#52-long-context), or [Section 5.3](#53-pooled-pd). Keep the draft checkpoint and `num_speculative_tokens` identical on both sides, and retain `--enforce-eager` for the Prefill target model.
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
