@@ -98,3 +98,17 @@ def test_selected_token_rank_is_one_based():
     assert ranks[1] == 2, f"the runner-up must rank 2, got {ranks[1]}"
     assert ranks[2] == 2, f"each of a two-way top tie must report 2, got {ranks[2]}"
     assert all(rank >= 1 for rank in ranks), f"ranks must be 1-based, got {ranks}"
+
+
+def test_compute_topk_scores_empty_batch():
+    """Empty batches must return empty tensors without zero-division or 0-grid launches."""
+    init_device_properties_triton()
+    logits = torch.empty((0, 128), device="npu", dtype=torch.float32)
+    sampled = torch.empty((0,), device="npu", dtype=torch.int64)
+
+    output = compute_topk_scores(logits, 5, sampled)
+    torch.npu.synchronize()
+
+    assert output.logprob_token_ids.shape == (0, 6)
+    assert output.logprobs.shape == (0, 6)
+    assert output.selected_token_ranks.shape == (0,)

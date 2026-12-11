@@ -1133,6 +1133,24 @@ class NPUModelRunner(GPUModelRunner):
         mask[num_tokens:].fill_(True)
         return mask
 
+    def _get_idx_mapping_tensor(self, idx_mapping_np: np.ndarray) -> torch.Tensor:
+        """Return a cached immutable device tensor for identical active request slots."""
+        cached_idx_np = self.input_buffers._cached_idx_mapping_np
+        cached_idx_gpu = self.input_buffers._cached_idx_mapping_gpu
+        if (
+            cached_idx_np is not None
+            and cached_idx_gpu is not None
+            and cached_idx_gpu.device == self.device
+            and cached_idx_np.shape == idx_mapping_np.shape
+            and cached_idx_np.dtype == idx_mapping_np.dtype
+            and np.array_equal(cached_idx_np, idx_mapping_np)
+        ):
+            return cached_idx_gpu
+        idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+        self.input_buffers._cached_idx_mapping_np = idx_mapping_np.copy()
+        self.input_buffers._cached_idx_mapping_gpu = idx_mapping
+        return idx_mapping
+
     def _prepare_inputs_impl(
         self,
         scheduler_output: SchedulerOutput,
@@ -1162,7 +1180,7 @@ class NPUModelRunner(GPUModelRunner):
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+        idx_mapping = self._get_idx_mapping_tensor(idx_mapping_np)
         num_reqs = len(req_ids)
 
         # The batch state already assembled the per-request draft counts in
@@ -1184,10 +1202,10 @@ class NPUModelRunner(GPUModelRunner):
             # No draft token scheduled (common case).
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
-            cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
+            cu_num_logits_np = self.input_buffers.default_cu_num_logits_np[: num_reqs + 1]
+            cu_num_logits = self.input_buffers.default_cu_num_logits[: num_reqs + 1]
             expanded_idx_mapping = idx_mapping
-            expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
+            expanded_local_pos = self.input_buffers.default_expanded_local_pos[:num_reqs]
         else:
             num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
             total_num_draft_tokens = int(num_draft_tokens_per_req.sum())
