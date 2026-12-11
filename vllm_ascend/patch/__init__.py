@@ -1567,3 +1567,11 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# ** File: platform/patch_responses_min_tokens.py **
+#   Why: vLLM 0.34 accepts min_tokens as an extra Responses request field but
+#        drops it before sampling, allowing EOS before the requested minimum.
+#   How: Declare the integer request field and forward it to the sampling
+#        parameters. Use the native sampler validation for the output budget.
+#   Related PR: https://github.com/vllm-project/vllm/pull/71191
+#   Future Plan: Remove once the supported vLLM 0.34 release includes the fix.
