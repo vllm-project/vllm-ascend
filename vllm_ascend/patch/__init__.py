@@ -1516,6 +1516,11 @@
 #       PR #71659 natively.
 #
 
+# Mooncake EC progress: platform/patch_engine_core.py installs a gated
+# EngineCore._wait_for_output wrapper in the engine child. It polls EC on the
+# scheduler owner thread while preserving ordered model results. The upstream
+# wait has no EC progress hook; contribute such a hook upstream and remove this
+# wrapper once available. Disabled configurations retain the original wait.
 # platform/patch_engine_core.py selects the Ascend FT sentinel in EngineCoreProc
 # implemented in platform/patch_engine_core_sentinel.py to reset the affected DP
 # prefix cache before the distributed recovery vote, releasing cancelled-step

@@ -33,6 +33,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get i
     AscendECMooncakeWorkerMetadata,
 )
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.load_ack import LoadAckMailbox, LoadAckTransferTable
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.progress import MAX_PREFETCH_REQUESTS
 
 
 class _StoreGetState(Enum):
@@ -70,6 +71,8 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         self._load_ack_mailbox: LoadAckMailbox | None = None
         self._load_ack_transfers: LoadAckTransferTable | None = None
         self._text_prefix_window = 0
+        self._progress_while_waiting = False
+        self._preload_while_waiting = False
         scheduler_config = vllm_config.scheduler_config
         kv_config = vllm_config.kv_transfer_config
         if self._is_consumer and not self._is_producer and kv_config is not None and kv_config.kv_role == "kv_producer":
@@ -77,6 +80,14 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
             ascend_scheduler_config = init_ascend_config(vllm_config).scheduler_config
             if parallel_config.pipeline_parallel_size > 1 and ascend_scheduler_config.enable_ec_mooncake_early_load_ack:
                 self._initialize_load_acks(vllm_config)
+            self._progress_while_waiting = ascend_scheduler_config.enable_ec_mooncake_wait_progress
+            self._preload_while_waiting = ascend_scheduler_config.enable_ec_mooncake_wait_preload
+            if self._preload_while_waiting and not self._progress_while_waiting:
+                raise ValueError("Mooncake wait preload requires wait progress")
+            if self._progress_while_waiting:
+                if self._load_ack_mailbox is None or parallel_config.prefill_context_parallel_size != 1:
+                    raise ValueError("Mooncake wait progress requires PP>1, PCP=1 and an active early-load ACK mailbox")
+                logger.info("Mooncake EC wait progress enabled; wait preload=%s", self._preload_while_waiting)
             if (
                 scheduler_config.enable_chunked_prefill
                 and parallel_config.prefill_context_parallel_size == 1
@@ -123,6 +134,31 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         self._store_get_bytes -= self._store_get_sizes.pop(identifier)
         del self._store_get_states[identifier]
         self._store_get_waiters.pop(identifier, None)
+
+    def prepare_wait_loads(self, requests: Any) -> AscendECMooncakeConnectorMetadata | None:
+        """Queue only live-request EC loads, without allocating tokens or KV.
+
+        Use the same upstream admission and generation bookkeeping as a normal
+        schedule. Bound each pass and keep at most one auxiliary RPC in flight.
+        """
+        examined = 0
+        for request in requests:
+            if request.status.name not in ("WAITING", "RUNNING", "PREEMPTED") or not request.mm_features:
+                continue
+            self.ensure_cache_available(request, request.num_computed_tokens - request.num_output_placeholders)
+            examined += 1
+            if examined >= MAX_PREFETCH_REQUESTS:
+                break
+        loads = [record.spec for record in self._transfers.take_loads_to_dispatch()]
+        if not loads:
+            return None
+        assert self._load_ack_transfers is not None and self._load_ack_mailbox is not None
+        assert all(spec is not None for spec in loads)
+        return AscendECMooncakeConnectorMetadata(
+            loads=loads,
+            load_ack_address=self._load_ack_mailbox.address,
+            load_generations={spec.transfer_id: self._load_ack_transfers.register_load(spec) for spec in loads},
+        )
 
     def ensure_cache_available(self, request: Any, num_computed_tokens: int) -> bool:
         """Admit uncached images and gate requests until their GETs resolve."""

@@ -1,0 +1,89 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Host-only scheduling regressions; also runnable directly without an NPU."""
+
+import importlib.util
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+SOURCE = Path(__file__).resolve().parents[4] / "vllm_ascend/distributed/ec_transfer/ec_connector/mooncake/progress.py"
+SPEC = importlib.util.spec_from_file_location("ec_wait_progress_under_test", SOURCE)
+progress = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(progress)
+
+
+class WaitProgressTest(unittest.TestCase):
+    def setup_engine(self, preload=False):
+        consumer = SimpleNamespace(
+            _progress_while_waiting=True,
+            _preload_while_waiting=preload,
+            _drain_push_notifications=Mock(),
+            prepare_wait_loads=Mock(return_value=object()),
+        )
+        engine = SimpleNamespace(
+            scheduler=SimpleNamespace(get_ec_connector=lambda: SimpleNamespace(_scheduler=consumer), requests={}),
+            model_executor=SimpleNamespace(collective_rpc=Mock()),
+        )
+        return engine, consumer
+
+    def test_disabled_preserves_original_wait(self):
+        engine, consumer = self.setup_engine()
+        consumer._progress_while_waiting = False
+        original = Mock(return_value="original")
+        self.assertEqual(progress.wait_with_ec_progress(engine, object(), original), "original")
+        consumer._drain_push_notifications.assert_not_called()
+
+    def test_arrival_consumed_before_model_result(self):
+        engine, consumer = self.setup_engine()
+        future = SimpleNamespace(poll=Mock(side_effect=[False, False, True]), result=Mock(return_value=17))
+        with patch.object(progress.time, "sleep") as sleep:
+            self.assertEqual(progress.wait_with_ec_progress(engine, future, Mock()), 17)
+        self.assertEqual(consumer._drain_push_notifications.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        consumer.prepare_wait_loads.assert_not_called()
+
+    def test_preload_is_serial_rpc_and_bounded_to_one_inflight(self):
+        engine, consumer = self.setup_engine(preload=True)
+        pending = SimpleNamespace(done=lambda: False)
+        engine.model_executor.collective_rpc.return_value = pending
+        future = SimpleNamespace(poll=Mock(side_effect=[False, False, True]), result=lambda: 9)
+        with patch.object(progress.time, "sleep"):
+            self.assertEqual(progress.wait_with_ec_progress(engine, future, Mock()), 9)
+        engine.model_executor.collective_rpc.assert_called_once_with(
+            progress.load_encoder_caches, args=(consumer.prepare_wait_loads.return_value,), non_block=True
+        )
+        self.assertIs(engine._ec_preload_future, pending)
+
+    def test_completed_load_result_keeps_ordered_fallback(self):
+        engine, consumer = self.setup_engine()
+        engine._ec_preload_future = SimpleNamespace(done=lambda: True, result=lambda: ["ack"])
+        future = SimpleNamespace(poll=lambda: True, result=lambda: 0)
+        with patch.object(progress, "consume_load_results") as consume:
+            progress.wait_with_ec_progress(engine, future, Mock())
+        consume.assert_called_once_with(consumer, ["ack"])
+        self.assertIsNone(engine._ec_preload_future)
+
+    def test_model_failure_is_not_swallowed(self):
+        engine, _ = self.setup_engine()
+        future = SimpleNamespace(poll=lambda: True, result=Mock(side_effect=ValueError("model failed")))
+        with self.assertRaisesRegex(ValueError, "model failed"):
+            progress.wait_with_ec_progress(engine, future, Mock())
+
+    def test_load_failure_is_not_swallowed(self):
+        engine, _ = self.setup_engine()
+        engine._ec_preload_future = SimpleNamespace(
+            done=lambda: True, result=Mock(side_effect=RuntimeError("worker failed"))
+        )
+        with self.assertRaisesRegex(RuntimeError, "worker failed"):
+            progress.wait_with_ec_progress(engine, SimpleNamespace(poll=lambda: False), Mock())
+
+    def test_unsupported_executor_fails_explicitly(self):
+        engine, _ = self.setup_engine()
+        with self.assertRaisesRegex(RuntimeError, "polling MultiprocExecutor"):
+            progress.wait_with_ec_progress(engine, object(), Mock())
+
+
+if __name__ == "__main__":
+    unittest.main()
