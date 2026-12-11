@@ -182,6 +182,17 @@ class AscendHYV4FlashAttention(nn.Module):
             1, self.latent_dim + self.rope_dim + 128, vllm_config.cache_config, f"{prefix}.attn"
         )
         self.mla_attn.attn_backend = FlashBackend
+        self.cache_width = self.latent_dim + self.rope_dim + 128
+        self.kv_storage_width = self.latent_dim + self.rope_dim
+        self.topk_snapshot = None
+
+    @property
+    def layer_name(self):
+        return self.mla_attn.layer_name
+
+    @property
+    def kv_cache(self):
+        return self.mla_attn.kv_cache
 
     def forward(self, positions, hidden_states):
         q_c, kv = self.fused_qkv_a_proj(hidden_states)[0].split((self.q_rank, self.latent_dim + self.rope_dim), -1)
@@ -229,6 +240,10 @@ class AscendHYV4FlashAttention(nn.Module):
                         selected = self.indexer.select(
                             hidden_states[begin:end], q_c[begin:end], logical, rows[:, -128:]
                         )
+                        if self.topk_snapshot is not None:
+                            snapshot = self.topk_snapshot[begin:end]
+                            snapshot.fill_(-1)
+                            snapshot[:, : selected.shape[-1]].copy_(selected)
                     result[begin:end] = sparse_mla(
                         query[begin:end],
                         rows,

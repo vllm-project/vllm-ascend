@@ -222,6 +222,24 @@ class TestHYV4Flash(unittest.TestCase):
         torch.testing.assert_close(batched, torch.cat(expected))
         self.assertGreater(batched.abs().sum().item(), 0)
 
+        # Sparse target rows must be published at batch-global offsets and clear
+        # stale trailing candidates before the draft reuses them.
+        layer.indexer = SimpleNamespace(
+            token_key_norm=nn.Identity(),
+            token_key_projection=_TupleLinear(3, 128, bias=False),
+            select=lambda hidden, query, positions, keys: positions[:, None],
+        )
+        layer.topk_snapshot = torch.full((3, 4), 999, dtype=torch.int64)
+        cache.slots = torch.tensor([6, 4, 5])
+        with patch.object(
+            attention, "get_forward_context", return_value=SimpleNamespace(attn_metadata={cache.layer_name: meta})
+        ):
+            layer(torch.tensor([2, 0, 1]), hidden)
+        torch.testing.assert_close(layer.topk_snapshot[:, 0], torch.tensor([2, 0, 1]))
+        self.assertTrue(layer.topk_snapshot[:, 1:].eq(-1).all())
+        self.assertIs(layer.kv_cache, cache.kv_cache)
+        self.assertEqual(layer.layer_name, cache.layer_name)
+
     def test_fp8_scale_alias_keeps_exponent_storage_and_fp8_weights(self):
         model = AscendHYV4FlashForCausalLM.__new__(AscendHYV4FlashForCausalLM)
         nn.Module.__init__(model)
@@ -256,6 +274,8 @@ class TestHYV4Flash(unittest.TestCase):
             lora_config=None,
         )
         validate_runtime(config)
+        with patch.object(config, "speculative_config", SimpleNamespace(method="dfly")):
+            validate_runtime(config)
         for feature in ("speculative_config", "kv_transfer_config"):
             with self.subTest(feature=feature), patch.object(config, feature, object()), self.assertRaises(ValueError):
                 validate_runtime(config)

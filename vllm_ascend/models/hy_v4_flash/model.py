@@ -35,8 +35,10 @@ def validate_runtime(config):
     parallel = config.parallel_config
     if not model.enforce_eager:
         raise ValueError("The minimal HY4 Flash implementation requires --enforce-eager")
-    if config.speculative_config is not None or config.kv_transfer_config is not None:
-        raise ValueError("This HY4 Flash implementation supports colocated autoregressive serving only")
+    if config.kv_transfer_config is not None:
+        raise ValueError("This HY4 Flash implementation supports colocated serving only")
+    if config.speculative_config is not None and getattr(config.speculative_config, "method", None) != "dfly":
+        raise ValueError("HY4 Flash speculative decoding requires DFly")
     if get_ascend_config().enable_fused_mc2:
         raise ValueError("HY4 Flash minimal serving requires additional_config.enable_fused_mc2=0")
     if (
@@ -131,6 +133,7 @@ class AscendFlashModel(HYV4FlashModel):
     decoder_layer_cls = AscendFlashDecoderLayer
 
     def init_engram(self, vllm_config, prefix):
+        self.uses_dfly = vllm_config.speculative_config is not None
         self.loaded_parts = {}
         self.engram_hash = None
         self.local_engram_layer_ids = list(self.config.engram_layer_ids or ())
@@ -144,6 +147,10 @@ class AscendFlashModel(HYV4FlashModel):
                 layer = self.layers[layer_id - 1]
                 layer.engram_layer.metadata_layer_name = layer.self_attn.mla_attn.layer_name
         self.token_lookback_depth = self.config.engram_max_ngram_size - 1 if self.local_engram_layer_ids else 0
+
+    def embed_input_ids(self, input_ids):
+        # Async verification can put -1 in discarded speculative query slots.
+        return super().embed_input_ids(input_ids.clamp_min(0) if self.uses_dfly else input_ids)
 
 
 class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
