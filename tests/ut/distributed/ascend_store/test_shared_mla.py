@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.core.kv_cache_compat import LegacyMLAAttentionSpec as MLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
@@ -171,18 +172,17 @@ def test_target_keys_preserve_cache_group_across_tp(group_id):
 
 
 def test_draft_indexer_inherits_exact_main_owner_without_runner_changes():
-    from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendSFAIndexerCacheSpec
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 
     main = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float32, is_draft=True)
     indexer = AscendSFAIndexerCacheSpec(block_size=4, num_kv_heads=1, head_size=7, dtype=torch.int8)
-    tail = AscendIndexerKPoolTailSpec(
+    tail = CircularBufferSpec(
         block_size=4,
         num_kv_heads=1,
-        head_size=7,
+        head_size=14,
+        head_size_v=0,
         dtype=torch.float32,
-        sliding_window=4,
-        compress_ratio=4,
-        ring_capacity=4,
+        dcp_sharded=False,
     )
     groups = [
         SimpleNamespace(layer_names=["draft.layers.0.self_attn.attn"], kv_cache_spec=main),

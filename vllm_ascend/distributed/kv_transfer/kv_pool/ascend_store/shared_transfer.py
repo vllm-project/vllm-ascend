@@ -23,7 +23,12 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, get_group_layer_layouts, get_group_layout
+from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
+    FullAttentionSpec,
+    get_group_layer_layouts,
+    get_group_layout,
+)
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec, requires_padded_page_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import query_block_hits
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor
@@ -61,7 +66,7 @@ def shared_draft_names(cache_config, modules=None):
     as draft. Use the same main/indexer name relation as that runner instead
     of assuming the indexer flag is populated, or guessing from layer numbers.
     """
-    from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendSFAIndexerCacheSpec
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 
     all_specs = {
         name: spec for group in cache_config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
@@ -73,7 +78,7 @@ def shared_draft_names(cache_config, modules=None):
     for name, spec in all_specs.items():
         if isinstance(spec, AscendSFAIndexerCacheSpec):
             suffix = ".indexer.k_cache"
-        elif isinstance(spec, AscendIndexerKPoolTailSpec):
+        elif isinstance(spec, CircularBufferSpec):
             suffix = ".indexer.tail_cache"
         else:
             continue

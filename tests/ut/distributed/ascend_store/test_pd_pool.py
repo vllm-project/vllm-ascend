@@ -9,7 +9,7 @@ import pytest
 import torch
 from vllm.v1.request import RequestStatus
 
-from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, ReqMeta
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemCacheAllocationError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout
@@ -701,14 +701,13 @@ def test_pd_circular_state_copies_payload_without_padding(monkeypatch, layerwise
     for writing in (True, False):
         common, _ = transfer(backend, 2, 0, layerwise, writing)
         owner = "model.layers.0.indexer.tail_cache"
-        spec = AscendIndexerKPoolTailSpec(
+        spec = CircularBufferSpec(
             block_size=4,
             num_kv_heads=1,
-            head_size=3,
+            head_size=6,
+            head_size_v=0,
             dtype=torch.float32,
-            sliding_window=4,
-            compress_ratio=4,
-            ring_capacity=4,
+            dcp_sharded=False,
         )
         backing = torch.full((3, 40), -9.0)
         cache = backing.as_strided((3, 4, 6), (40, 6, 1))

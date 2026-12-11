@@ -5,9 +5,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
-from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
@@ -20,14 +19,13 @@ def test_actual_ascend_spec_builder_preserves_module_ownership(monkeypatch, kind
             block_size=640, shapes=((4, 8), (2, 4, 4)), dtypes=(torch.bfloat16, torch.float32), mamba_cache_mode="align"
         )
     elif kind == "ring":
-        source = AscendIndexerKPoolTailSpec(
-            block_size=4,
+        source = CircularBufferSpec(
+            block_size=5,
             num_kv_heads=1,
-            head_size=256,
+            head_size=512,
+            head_size_v=0,
             dtype=torch.float32,
-            sliding_window=4,
-            compress_ratio=4,
-            ring_capacity=5,
+            dcp_sharded=False,
         )
     else:
         source = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)

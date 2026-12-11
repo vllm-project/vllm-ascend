@@ -931,6 +931,11 @@
 #   `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers` (see entry 4 under
 #   `worker/patch_attn_utils.py`), and the 310P V2 Model Runner imports it
 #   directly.
+#   Layers can set `use_kv_cache_binding` to opt into their own binding hook.
+#   GLM tail owns its tensor-to-list conversion through that hook, so the
+#   shared binder needs no GLM-specific dispatch. Other materialized views
+#   stay as-is. Remove the opt-in gate when Ascend can use the upstream
+#   per-layer binding hooks for all materialized cache layouts.
 #
 # ** 17. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
