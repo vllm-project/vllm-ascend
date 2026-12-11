@@ -21,16 +21,13 @@ from __future__ import annotations
 import math
 import os
 from importlib import import_module, util
-from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import torch
 import vllm.envs as envs_vllm
-from packaging.version import InvalidVersion, Version
 from vllm.logger import logger
 from vllm.platforms import Platform, PlatformEnum
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
@@ -2256,34 +2253,6 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
     )
 
 
-def _validate_paged_gqa_fa3(config, selector) -> bool:
-    """Validate the Ascend 910 paged GQA kernel for the selected layer."""
-    if not _validate_fa3_common_constraints(config, selector):
-        return False
-
-    parallel = config.parallel_config
-    if getattr(selector, "use_pcp", False) or (
-        parallel.pipeline_parallel_size,
-        parallel.prefill_context_parallel_size,
-        parallel.decode_context_parallel_size,
-    ) != (1, 1, 1):
-        return False
-
-    # The Ascend 910 v3 GQA kernel accepts head sizes up to 256 and uses
-    # the same dtype for Q, K and V.
-    cache_dtype = kv_cache_dtype_str_to_dtype(selector.kv_cache_dtype or "auto", config.model_config)
-    if not 0 < selector.head_size <= 256 or cache_dtype != selector.dtype:
-        return False
-
-    # Ascend 910 FA3 submits scheduler metadata on the caller stream since
-    # 0.6.0. Source installs can still pick up older wheels.
-    # TODO: Drop the guard once the optional dependency requires 0.6.0 or later.
-    try:
-        return Version(version("flash-attn-npu")) >= Version("0.6.0")
-    except (PackageNotFoundError, InvalidVersion):
-        return False
-
-
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     """Select the optional FA3 backend for compatible target and draft layers."""
     profile = get_current_hardware_profile()
@@ -2305,10 +2274,10 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
     if (
         model_tag == "dspark_head"
-        and getattr(target_hf_config, "supports_dspark_device_length_flash_attn", False) is True
+        and getattr(target_hf_config, "model_type", None) == "kimi_k31"
         and profile.supports(HardwareCapability.PAGED_GQA_FLASH_ATTN_NPU_3)
     ):
-        return _validate_paged_gqa_fa3(config, selector)
+        return _validate_fa3_common_constraints(config, selector)
 
     local_glm_dflash = (
         spec.method == "dflash"
