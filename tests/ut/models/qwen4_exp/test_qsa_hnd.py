@@ -231,7 +231,10 @@ def test_reshape_kv_cache_v2_uses_connector_resolved_hnd_without_env_override(mo
     monkeypatch.setattr(attn_utils_v2, "is_c8_mxfp_kv_quant", lambda *_: False)
     monkeypatch.setattr(attn_utils_v2, "get_layerwise_reuse_layout", lambda *_: None)
 
-    raw = attn_utils_v2._allocate_kv_cache(kv_cache_config, {}, torch.device("cpu"))
+    worker_layout = cache_config.get_qwen4_worker_cache_layout(
+        kv_cache_config, attn_utils_v2._get_layer_kv_cache_specs(kv_cache_config)
+    )
+    raw = attn_utils_v2._allocate_kv_cache(kv_cache_config, {}, torch.device("cpu"), model_cache_layout=worker_layout)
     groups = [
         SimpleNamespace(
             kernel_block_size=None,
@@ -242,7 +245,9 @@ def test_reshape_kv_cache_v2_uses_connector_resolved_hnd_without_env_override(mo
         )
         for i, group in enumerate(kv_cache_config.kv_cache_groups)
     ]
-    caches = attn_utils_v2._reshape_kv_cache_v2(groups, raw, "auto", block_sizes, {}, kv_cache_config)
+    caches = attn_utils_v2._reshape_kv_cache_v2(
+        groups, raw, "auto", block_sizes, {}, kv_cache_config, model_cache_layout=worker_layout
+    )
 
     qsa_layer = "language_model.model.layers.3.self_attn.attn"
     key_cache, value_cache = caches[qsa_layer]
