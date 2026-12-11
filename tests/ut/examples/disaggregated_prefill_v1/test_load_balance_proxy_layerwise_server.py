@@ -20,6 +20,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import Mock
 from urllib.parse import urlsplit
 
 import httpx
@@ -29,6 +30,7 @@ import regex as re
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.requests import ClientDisconnect
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[4] / "examples" / "disaggregated_prefill_v1"
 sys.path.insert(0, str(EXAMPLES_DIR))
@@ -126,14 +128,14 @@ async def _run_proxy(chunks_per_attempt: list[list[bytes]], stream: bool = True)
     request = _FakeResponse(
         {
             "model": "test-model",
-            "messages": [{"role": "user", "content": "hi"}],
+            "prompt": "hi",
             "max_tokens": 20,
             "stream": stream,
         }
     )
 
     try:
-        response = await proxy._handle_completions("/v1/chat/completions", request)
+        response = await proxy._handle_completions("/completions", request)
         # Non-streaming replies are assembled into a single Response (with a
         # Content-Length) instead of a chunked StreamingResponse.
         if hasattr(response, "body_iterator"):
@@ -208,13 +210,47 @@ def test_retry_discards_old_attempt_tail():
 def test_json_response_retry_at_eof():
     def reply(content, stop=None):
         return json.dumps(
-            {"choices": [{"message": {"content": content}, "stop_reason": stop}], "usage": {"completion_tokens": 1}}
+            {"choices": [{"text": content, "stop_reason": stop}], "usage": {"completion_tokens": 1}}
         ).encode()
 
     raw = reply("first", "recomputed")
     chunks = asyncio.run(_run_proxy([[raw[:9], raw[9:]], [reply("second")]], stream=False))
     result = json.loads(b"".join(chunks))
-    assert result["choices"][0]["message"]["content"] == "firstsecond"
+    assert result["choices"][0]["text"] == "firstsecond"
+
+
+def test_stream_recompute_offsets_use_logprob_token_strings():
+    def frame(text, tokens, offsets, stop=None):
+        return proxy.encode_response(
+            {
+                "choices": [
+                    {
+                        "text": text,
+                        "stop_reason": stop,
+                        "logprobs": {"tokens": tokens, "text_offset": offsets},
+                    }
+                ]
+            },
+            True,
+        )
+
+    chunks = asyncio.run(
+        _run_proxy(
+            [
+                [
+                    frame("a", ["token_id:10"], [0]),
+                    frame("b", ["token_id:11"], [11]),
+                    frame("", [], [], "recomputed"),
+                    DONE,
+                ],
+                [frame("c", ["token_id:12"], [0]), frame("d", ["token_id:13"], [11]), DONE],
+            ]
+        )
+    )
+    assert chunks[-1] == DONE
+    choices = [choice for chunk in chunks[:-1] for choice in json.loads(chunk[6:])["choices"]]
+    assert "".join(choice["text"] for choice in choices) == "abcd"
+    assert [offset for choice in choices for offset in choice["logprobs"]["text_offset"]] == [0, 11, 22, 33]
 
 
 def test_embedded_parser_handles_split_utf8_and_malformed_frames():
@@ -716,6 +752,325 @@ def _serve_mock_backend(port):
         return result
 
     uvicorn.run(backend, host="127.0.0.1", port=port)
+
+
+def test_recompute_redispatches_updated_prompt(monkeypatch):
+    state = proxy.ProxyState([("127.0.0.1", 1)], [("127.0.0.1", 2)])
+    monkeypatch.setattr(proxy, "proxy_state", state)
+    monkeypatch.setattr(
+        proxy,
+        "global_args",
+        proxy.argparse.Namespace(host="127.0.0.1", port=9000, max_retries=1, retry_delay=0),
+        raising=False,
+    )
+    prefill_prompts, decode_prompts = [], []
+
+    async def prefill(client, idx, api, data, parent, **kwargs):
+        prefill_prompts.append(data["prompt"])
+
+    async def decode(client, api, data, request_id, **kwargs):
+        decode_prompts.append(data["prompt"])
+        await proxy.metaserver(_FakeResponse({"request_id": f"cmpl-{request_id}-0"}))
+        first = len(decode_prompts) == 1
+        content = "ab" if first else "c"
+        for text, stop in ((content, None), ("", "recomputed" if first else "stop")):
+            choice = dict(index=0, text=text, stop_reason=stop)
+            yield b"data: " + json.dumps({"choices": [choice]}).encode() + b"\n\n"
+        yield DONE
+
+    monkeypatch.setattr(proxy, "send_request_to_service", prefill)
+    monkeypatch.setattr(proxy, "stream_service_response_with_retry", decode)
+
+    async def run():
+        req = _FakeResponse(dict(model="model", prompt="hi", max_tokens=3, stream=True))
+        response = await proxy._handle_completions("/completions", req)
+        return b"".join([part async for part in response.body_iterator])
+
+    result = asyncio.run(run())
+    expected = ["hi", "hiab"]
+    assert decode_prompts == expected
+    assert prefill_prompts == expected
+    assert result.endswith(DONE)
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("chat", [True, False])
+@pytest.mark.parametrize("max_tokens", [None, 3])
+def test_text_recompute_budget_and_chat_recompute_error(monkeypatch, stream, chat, max_tokens):
+    state = proxy.ProxyState([("127.0.0.1", 1)], [("127.0.0.1", 2)])
+    monkeypatch.setattr(proxy, "proxy_state", state)
+    monkeypatch.setattr(
+        proxy,
+        "global_args",
+        proxy.argparse.Namespace(host="localhost", port=9000, max_retries=0, retry_delay=0),
+        raising=False,
+    )
+    p_requests, d_requests = [], []
+
+    def prompt(data):
+        return data["messages"][0]["content"] if chat else data["prompt"]
+
+    async def prefill(client, idx, api, data, parent, **kwargs):
+        p_requests.append((prompt(data), data["max_tokens"]))
+
+    async def decode(client, api, data, request_id, **kwargs):
+        d_requests.append((prompt(data), data["max_tokens"]))
+        await proxy.metaserver(_FakeResponse({"request_id": proxy.get_api_request_id(api, request_id)}))
+        first = len(d_requests) == 1
+
+        def event(text, stop=None):
+            choice = {"index": 0, "stop_reason": stop}
+            choice["message" if chat else "text"] = {"content": text} if chat else text
+            return {"choices": [choice], "usage": {"completion_tokens": 1}}
+
+        if stream:
+            yield proxy.encode_response(event("a" if first else "b"), True)
+            yield proxy.encode_response(event("", "recomputed" if first else "stop"), True)
+            yield DONE
+        else:
+            yield proxy.encode_response(event("a" if first else "b", "recomputed" if first else "stop"), False)
+
+    monkeypatch.setattr(proxy, "send_request_to_service", prefill)
+    monkeypatch.setattr(proxy, "stream_service_response_with_retry", decode)
+
+    async def run():
+        body = {"model": "m", "stream": stream, "max_tokens": max_tokens}
+        if chat:
+            body["messages"] = [
+                {"role": "system", "content": "Keep the system prompt unchanged."},
+                {"role": "user", "content": "hi"},
+            ]
+            body["max_completion_tokens"] = 3
+        else:
+            body["prompt"] = "hi"
+        response = await proxy._handle_completions("/chat/completions" if chat else "/completions", _FakeResponse(body))
+        result = b"".join([part async for part in response.body_iterator]) if stream else response.body
+        if chat:
+            assert response.status_code == (200 if stream else 503)
+            assert body["messages"][0]["content"] == "Keep the system prompt unchanged."
+            assert body["messages"][1]["content"] == "hi"
+            assert body["max_completion_tokens"] == 3
+        for backend in state.prefillers + state.decoders:
+            await backend.client.aclose()
+        return result
+
+    result = asyncio.run(run())
+    if chat:
+        assert p_requests == d_requests == [("Keep the system prompt unchanged.", max_tokens)]
+        if stream:
+            assert result.endswith(DONE)
+            events = [json.loads(frame[6:]) for frame in result.split(b"\n\n") if frame.startswith(b"data: {")]
+            assert events[-1]["error"]["code"] == "chat_recompute_unsupported"
+            assert events[0]["choices"][0]["message"]["content"] == "a"
+        else:
+            assert json.loads(result)["error"]["code"] == "chat_recompute_unsupported"
+        assert not state.req_data_dict
+        assert not state.metaserver_dispatch_tasks
+        assert not state.metaserver_expected_ids
+        assert all(load == [0, 0] for load in state.scheduler.worker_loads[state.worker_token].values())
+        return
+    budget = 16 if max_tokens is None else max_tokens
+    remaining = budget - 1 if stream else budget
+    assert p_requests == d_requests == [("hi", max_tokens), ("hia", remaining)]
+    if stream:
+        assert result.endswith(DONE)
+        assert b'"error"' not in result
+    else:
+        choice = json.loads(result)["choices"][0]
+        assert (choice["message"]["content"] if chat else choice["text"]) == "ab"
+    assert not state.req_data_dict
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    ("options", "error_code"),
+    [
+        ({"stop": "AB"}, "stop_recompute_unsupported"),
+        ({"stop": ["AB"]}, "stop_recompute_unsupported"),
+        ({"stop": []}, None),
+        ({"stop": None}, None),
+        ({"frequency_penalty": 1}, "recompute_unsupported"),
+        ({"presence_penalty": -0.5}, "recompute_unsupported"),
+        ({"frequency_penalty": 0, "presence_penalty": 0}, None),
+        ({"prompt": [11, 12]}, "recompute_unsupported"),
+        ({"prompt": [[11, 12]]}, "recompute_unsupported"),
+    ],
+)
+def test_recompute_guards_before_replay(monkeypatch, stream, options, error_code):
+    state = proxy.ProxyState([("127.0.0.1", 1)], [("127.0.0.1", 2)])
+    monkeypatch.setattr(proxy, "proxy_state", state)
+    monkeypatch.setattr(
+        proxy,
+        "global_args",
+        proxy.argparse.Namespace(host="localhost", port=9000, max_retries=1, retry_delay=0),
+        raising=False,
+    )
+    attempts: list[str] = []
+
+    async def decode(client, api, data, request_id, **kwargs):
+        attempts.append(request_id)
+        first = len(attempts) == 1
+        choice = {
+            "index": 0,
+            "text": "A" if first else "B",
+            "stop_reason": "recomputed" if first else "stop",
+            "finish_reason": "stop",
+        }
+        yield proxy.encode_response({"choices": [choice]}, stream)
+        if stream:
+            yield DONE
+
+    monkeypatch.setattr(proxy, "stream_service_response_with_retry", decode)
+
+    async def run():
+        prompt = options.get("prompt", "hi")
+        body = {"model": "m", "prompt": prompt, "max_tokens": 3, "stream": stream, **options}
+        try:
+            response = await proxy._handle_completions("/completions", _FakeResponse(body))
+            result = b"".join([part async for part in response.body_iterator]) if stream else response.body
+            assert response.status_code == (503 if error_code and not stream else 200)
+            if error_code:
+                assert body["prompt"] == prompt
+            return result
+        finally:
+            for backend in state.prefillers + state.decoders:
+                await backend.client.aclose()
+
+    result = asyncio.run(run())
+    if error_code:
+        assert len(attempts) == 1
+        payload = json.loads(result.split(b"\n\n")[0][6:]) if stream else json.loads(result)
+        assert payload["error"]["code"] == error_code
+        assert "choices" not in payload
+    else:
+        assert len(attempts) == 2
+        assert b'"error"' not in result
+    if stream:
+        assert result.endswith(DONE)
+    assert not state.req_data_dict
+    assert not state.metaserver_dispatch_tasks
+    assert all(load == [0, 0] for load in state.scheduler.worker_loads[state.worker_token].values())
+
+
+@pytest.mark.parametrize("failure", ["response", "selection"])
+def test_setup_failure_releases_decoder_and_request_state(monkeypatch, failure):
+    state = proxy.ProxyState([("127.0.0.1", 1)], [("127.0.0.1", 2)])
+    monkeypatch.setattr(proxy, "proxy_state", state)
+    monkeypatch.setattr(proxy, "global_args", proxy.argparse.Namespace(host="127.0.0.1", port=9000), raising=False)
+    release = Mock(wraps=state.release_decoder)
+    monkeypatch.setattr(state, "release_decoder", release)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected setup failure")
+
+    request = _FakeResponse({"messages": [{"content": "hi"}], "stream": True})
+    if failure == "response":
+        monkeypatch.setattr(proxy, "CompletionStreamingResponse", fail)
+    elif failure == "selection":
+        monkeypatch.setattr(state, "select_decoder", fail)
+
+    async def run():
+        with pytest.raises(RuntimeError, match="injected setup failure"):
+            await proxy._handle_completions("/chat/completions", request)
+        for backend in state.prefillers + state.decoders:
+            await backend.client.aclose()
+
+    asyncio.run(run())
+    assert release.call_count == (0 if failure == "selection" else 1)
+    assert all(load == [0, 0] for load in state.scheduler.worker_loads[state.worker_token].values())
+    assert not state.req_data_dict
+    assert not state.metaserver_expected_ids
+    assert not state.metaserver_params
+    assert not state.metaserver_ready_events
+    assert not state.metaserver_dispatch_tasks
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("failure", [False, True])
+def test_response_releases_decoder_exactly_once(monkeypatch, stream, failure):
+    state = proxy.ProxyState([("127.0.0.1", 1)], [("127.0.0.1", 2)])
+    monkeypatch.setattr(proxy, "proxy_state", state)
+    monkeypatch.setattr(
+        proxy,
+        "global_args",
+        proxy.argparse.Namespace(host="127.0.0.1", port=9000, max_retries=0, retry_delay=0),
+        raising=False,
+    )
+    release = Mock(wraps=state.release_decoder)
+    monkeypatch.setattr(state, "release_decoder", release)
+
+    async def decode(*args, **kwargs):
+        if failure:
+            raise RuntimeError("injected backend failure")
+        yield _frame("ok") + DONE
+
+    monkeypatch.setattr(proxy, "stream_service_response_with_retry", decode)
+
+    async def run():
+        req = _FakeResponse({"messages": [{"content": "hi"}], "stream": stream})
+        if failure and not stream:
+            with pytest.raises(RuntimeError, match="injected backend failure"):
+                await proxy._handle_completions("/chat/completions", req)
+        else:
+            response = await proxy._handle_completions("/chat/completions", req)
+            if stream:
+                assert release.call_count == 0
+                result = b"".join([part async for part in response.body_iterator])
+                assert result.endswith(DONE)
+                assert (b'"error"' in result) == failure
+        for backend in state.prefillers + state.decoders:
+            await backend.client.aclose()
+
+    asyncio.run(run())
+    release.assert_called_once()
+    assert all(load == [0, 0] for load in state.scheduler.worker_loads[state.worker_token].values())
+    assert not state.req_data_dict
+
+
+@pytest.mark.parametrize("message_type", ["http.response.start", "http.response.body"])
+def test_stream_send_failure_releases_decoder_and_request_state(monkeypatch, message_type):
+    state = proxy.ProxyState([("127.0.0.1", 1)], [("127.0.0.1", 2)])
+    monkeypatch.setattr(proxy, "proxy_state", state)
+    monkeypatch.setattr(
+        proxy,
+        "global_args",
+        proxy.argparse.Namespace(host="localhost", port=9000, max_retries=1, retry_delay=0),
+        raising=False,
+    )
+    release = Mock(wraps=state.release_decoder)
+    monkeypatch.setattr(state, "release_decoder", release)
+    decode_started = False
+
+    async def decode(*args, **kwargs):
+        nonlocal decode_started
+        decode_started = True
+        yield _frame("partial")
+        yield DONE
+
+    async def send(message):
+        if message["type"] == message_type:
+            raise OSError("client disconnected")
+
+    async def receive():
+        await asyncio.Future()
+
+    monkeypatch.setattr(proxy, "stream_service_response_with_retry", decode)
+
+    async def run():
+        try:
+            response = await proxy._handle_completions("/completions", _FakeResponse({"prompt": "hi", "stream": True}))
+            with pytest.raises((OSError, ClientDisconnect)):
+                await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+            assert decode_started == (message_type == "http.response.body")
+            release.assert_called_once()
+            assert not state.req_data_dict
+            assert not state.metaserver_expected_ids
+            assert all(load == [0, 0] for load in state.scheduler.worker_loads[state.worker_token].values())
+        finally:
+            for backend in state.prefillers + state.decoders:
+                await backend.client.aclose()
+
+    asyncio.run(run())
 
 
 if __name__ == "__main__":
