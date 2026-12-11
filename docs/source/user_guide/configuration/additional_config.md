@@ -566,6 +566,7 @@ Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
 
+
 ## Draft sampling
 
 `draft_sampling_config` controls experimental request-sharded draft sampling.
