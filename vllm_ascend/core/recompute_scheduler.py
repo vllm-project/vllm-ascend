@@ -47,7 +47,7 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     print_scheduler_summary,
 )
 from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
-from vllm_ascend.utils import get_ascend_config, scheduler_collects_stats, vllm_version_is
+from vllm_ascend.utils import get_ascend_config, vllm_version_is
 
 
 @dataclass
@@ -212,7 +212,7 @@ class RecomputeScheduler(Scheduler):
 
         iteration_details = None
         if (
-            scheduler_collects_stats(self) and self.observability_config.enable_logging_iteration_details
+            self.collect_stats and self.observability_config.enable_logging_iteration_details
         ) or self.vllm_config.profiler_config.profiler is not None:
             iteration_details = IterationDetails()
         self._recomputed_reqs: list[RecomputeReqInfo] = []
@@ -935,7 +935,7 @@ class RecomputeScheduler(Scheduler):
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
-                if scheduler_collects_stats(self):
+                if self.collect_stats:
                     request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
                 if request.status == RequestStatus.WAITING:
                     scheduled_new_reqs.append(request)

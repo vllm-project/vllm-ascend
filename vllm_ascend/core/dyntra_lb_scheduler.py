@@ -31,7 +31,7 @@ from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_ascend.ascend_config import DyntraLBConfig
 from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
-from vllm_ascend.utils import scheduler_collects_stats, vllm_version_is
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.scheduler import Scheduler as _SchedulerBase
@@ -322,7 +322,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
             )
             blocks = self.kv_cache_manager.create_kv_cache_blocks(computed)
             num_local = max(per_group_hits)
-            if scheduler_collects_stats(self.kv_cache_manager):
+            if self.kv_cache_manager.collect_stats:
                 assert self.kv_cache_manager.prefix_cache_stats is not None
                 self.kv_cache_manager.prefix_cache_stats.record(
                     num_tokens=request.num_tokens,
@@ -378,7 +378,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
         self._pending_lb_paused_req_ids.add(request.request_id)
         if self._enable_diagnostics:
             logger.info("DYNTRA_LB_PAUSE request_id=%s", request.request_id)
-        if scheduler_collects_stats(self):
+        if self.collect_stats:
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
         self.kv_holding_waiting.prepend_request(request)
 
@@ -433,7 +433,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
 
         iteration_details = None
         if (
-            scheduler_collects_stats(self) and self.observability_config.enable_logging_iteration_details
+            self.collect_stats and self.observability_config.enable_logging_iteration_details
         ) or self.vllm_config.profiler_config.profiler is not None:
             iteration_details = IterationDetails()
 
@@ -1154,7 +1154,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
-                if scheduler_collects_stats(self):
+                if self.collect_stats:
                     request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
                 if request.status == RequestStatus.WAITING:
                     scheduled_new_reqs.append(request)

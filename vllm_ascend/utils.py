@@ -936,11 +936,6 @@ def vllm_version_is(target_vllm_version: str):
         )
 
 
-def scheduler_collects_stats(scheduler: Any) -> bool:
-    """Read the stats flag shared by the scheduler and its KV cache manager."""
-    return bool(scheduler.collect_stats)
-
-
 def speculator_uses_target_hidden_states(config: SpeculativeConfig) -> bool:
     return config.uses_target_hidden_states
 
