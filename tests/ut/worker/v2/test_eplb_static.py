@@ -96,6 +96,7 @@ def _make_controller(path: str, *, log_balancedness: bool = False) -> AscendEPLB
             log_balancedness=log_balancedness,
             log_balancedness_interval=2,
             step_interval=10,
+            rebalance=True,
             _vllm_ascend_eplb_auto_selected=True,
         ),
     )

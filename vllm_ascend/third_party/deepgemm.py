@@ -63,7 +63,7 @@ def supports_deepgemm_mega_mhc() -> bool:
     if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
         return False
     properties = torch.npu.get_device_properties(torch.npu.current_device())
-    return getattr(properties, "cube_core_num", None) == 32 and _get_deepgemm() is not None
+    return getattr(properties, "cube_core_num", None) in (32, 36) and _get_deepgemm() is not None
 
 
 def load_deepgemm() -> ModuleType:
@@ -107,7 +107,7 @@ def load_deepgemm_for_flashmla() -> ModuleType:
 
 @cache
 def load_deepgemm_for_megamoe() -> ModuleType:
-    """Load a patched DeepGEMM-Ascend build with W8A8 MegaMoE support."""
+    """Load an external DeepGEMM wheel with Python and native W8A8 support."""
     import torch_npu  # noqa: F401 -- load NPU shared libraries before the extension
     from vllm import envs as vllm_envs
 
@@ -119,10 +119,21 @@ def load_deepgemm_for_megamoe() -> ModuleType:
             "DeepInfer MegaMoE requires an external DeepGEMM-Ascend installation with W8A8 support; "
             "install the matching DeepGEMM-Ascend wheel or unset kernel_config.moe_backend (default 'auto')."
         )
-    if not os.environ.get("DG_JIT_CACHE_DIR") and not os.environ.get("DJ_JIT_CACHE_DIR"):
+    cache_paths = os.environ.get("DG_JIT_CACHE_DIR") or os.environ.get("DJ_JIT_CACHE_DIR")
+    if not cache_paths:
         cache_dir = Path(vllm_envs.VLLM_CACHE_ROOT) / "deep_gemm" / "ascend"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        os.environ["DG_JIT_CACHE_DIR"] = str(cache_dir)
+        cache_paths = str(cache_dir)
+    try:
+        from deep_jit_cache_a5 import DG_JIT_DIR
+    except ModuleNotFoundError as exc:
+        if exc.name != "deep_jit_cache_a5":
+            raise
+    else:
+        # Keep the first path writable; the installed wheel supplies a read-only fallback.
+        if Path(DG_JIT_DIR).is_dir() and str(DG_JIT_DIR) not in cache_paths.split(os.pathsep):
+            cache_paths = f"{cache_paths}{os.pathsep}{DG_JIT_DIR}"
+    os.environ["DG_JIT_CACHE_DIR"] = cache_paths
     try:
         module = _import_deepgemm(name)
     except ModuleNotFoundError as exc:
@@ -138,7 +149,8 @@ def load_deepgemm_for_megamoe() -> ModuleType:
     ):
         raise RuntimeError(
             "Loaded DeepGEMM-Ascend lacks the W8A8 MegaMoE extension (cann_compatible); "
-            "install the matching DeepGEMM-Ascend wheel or unset kernel_config.moe_backend (default 'auto')."
+            "install deep-gemm-ascend 0.1.6.post1 or newer and its matching deep-jit-cache-a5 "
+            "wheel for this image's Torch/CANN, or unset kernel_config.moe_backend (default 'auto')."
         )
     logger.info(
         "Loaded NPU DeepGEMM %s for MegaMoE from %s",

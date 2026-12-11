@@ -96,7 +96,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend910b ]]; then
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
-        "qsa_union_inputs"
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"
         "grouped_matmul_swiglu_quant_weight_nz_tensor_list"
@@ -125,7 +124,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend910b ]]; then
         "grouped_matmul_swiglu_quant_v2"
         "attn_res_fwd"
         "chunk_fwd_o_vllm"
-        "k2q_csr"
         "hisparse_resolve_residency"
         "fused_sparse_attention_overlap"
         "fused_lightning_indexer_manage"
@@ -142,7 +140,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
-        "qsa_union_inputs"
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"
         "grouped_matmul_swiglu_quant_weight_nz_tensor_list"
@@ -174,8 +171,9 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "grouped_matmul_swiglu_quant"
         "grouped_matmul_swiglu_quant_v2"
         "attn_res_fwd"
+        "causal_conv1d_update_packed_qkv_beta"
+        "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
-        "k2q_csr"
         "hisparse_resolve_residency"
         "fused_sparse_attention_overlap"
         "fused_lightning_indexer_manage"
@@ -214,9 +212,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "grouped_matmul_situ_quant"
         "indexer_compress_epilog_v2"
         "attn_res_fwd"
+        "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
-        "k2q_csr"
-        "qsa_union_inputs"
         "hisparse_resolve_residency"
     )
 

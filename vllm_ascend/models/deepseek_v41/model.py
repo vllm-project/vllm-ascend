@@ -679,6 +679,7 @@ class DeepseekV41SharedAttentionState:
     """Per-forward handoff between index sources and their consumer layers."""
 
     def __init__(self, topk_indices, candidates, candidate_lengths=None, topk_lengths=None):
+        self.flashmla_c1_plan = None
         self.topk_indices = topk_indices
         self.candidates = candidates
         self.candidate_lengths = candidate_lengths
@@ -2565,9 +2566,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
 
         hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)
+        hidden_states = self.norm(hidden_states)
         if use_sequence_parallel and self._mtp_hidden_buffer is None:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-        hidden_states = self.norm(hidden_states)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states

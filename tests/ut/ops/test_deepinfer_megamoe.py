@@ -3,6 +3,8 @@
 
 import ast
 import importlib.util
+import os
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -137,6 +139,19 @@ class TestLoadDeepGemmForMegaMoE(unittest.TestCase):
         ):
             self.loader.load_deepgemm_for_megamoe()
 
+    def test_rejects_python_only_patch_with_old_native_extension(self):
+        python_only = SimpleNamespace(
+            fp8_fp4_mega_moe=lambda *args, cann_compatible=False: None,
+            _C=SimpleNamespace(fp8_fp4_mega_moe=SimpleNamespace(__doc__="fp8_fp4_mega_moe(output, w1, w2, buf)")),
+        )
+        with (
+            patch.dict("sys.modules", self.deps),
+            patch.object(self.loader, "_deepgemm_module_name", return_value="deep_gemm"),
+            patch.object(self.loader, "_import_deepgemm", return_value=python_only),
+            self.assertRaisesRegex(RuntimeError, "cann_compatible"),
+        ):
+            self.loader.load_deepgemm_for_megamoe()
+
     def test_loads_patched_deepgemm_with_cann_compatible(self):
         patched = SimpleNamespace(
             __version__="0.1+w8a8",
@@ -156,6 +171,30 @@ class TestLoadDeepGemmForMegaMoE(unittest.TestCase):
             loaded = self.loader.load_deepgemm_for_megamoe()
         self.assertIs(loaded, patched)
         mock_import.assert_called_once_with("deep_gemm")
+
+    def test_installed_cache_is_appended_without_replacing_writable_path(self):
+        module = SimpleNamespace(
+            __file__="/opt/deep_gemm/__init__.py",
+            fp8_fp4_mega_moe=lambda *args, cann_compatible=False: None,
+            _C=SimpleNamespace(fp8_fp4_mega_moe=SimpleNamespace(__doc__="cann_compatible: bool = False")),
+        )
+        with tempfile.TemporaryDirectory() as packaged_cache:
+            dependencies = {**self.deps, "deep_jit_cache_a5": SimpleNamespace(DG_JIT_DIR=Path(packaged_cache))}
+            for cache_variable in ("DG_JIT_CACHE_DIR", "DJ_JIT_CACHE_DIR"):
+                with (
+                    self.subTest(cache_variable=cache_variable),
+                    patch.dict("sys.modules", dependencies),
+                    patch.dict("os.environ", {cache_variable: "/tmp/writable"}, clear=True),
+                    patch.object(self.loader, "_deepgemm_module_name", return_value="deep_gemm"),
+                    patch.object(self.loader, "_import_deepgemm", return_value=module),
+                ):
+                    self.loader.load_deepgemm_for_megamoe.cache_clear()
+                    self.assertIs(self.loader.load_deepgemm_for_megamoe(), module)
+                    expected = f"/tmp/writable{os.pathsep}{packaged_cache}"
+                    self.assertEqual(os.environ["DG_JIT_CACHE_DIR"], expected)
+                    self.loader.load_deepgemm_for_megamoe.cache_clear()
+                    self.loader.load_deepgemm_for_megamoe()
+                    self.assertEqual(os.environ["DG_JIT_CACHE_DIR"], expected)
 
 
 class TestDeepInferWeightPreparationIntegration(unittest.TestCase):

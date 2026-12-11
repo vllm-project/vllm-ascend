@@ -34,13 +34,13 @@ Some operators replace a Triton kernel or host wrapper *defined in upstream vLLM
     - [ ] The key targets the module where the upstream object is *defined* (`func.__module__`), never a from-import copy site; the dispatcher's identity sweep rebinds every copy automatically. A class attribute mounts as module path plus class name, for example `vllm.v1.worker.gpu.sample.output.SamplingMaskTensors.from_logits`.
     - [ ] The value is either a plain callable (host implementation or launch adapter) or a raw `@triton.jit` kernel. Plain callables are wrapped in `KernelOverride`; raw kernels are swapped in directly, must mirror the original's parameter names and order, and are the only shape that works for Triton *device functions*.
     - [ ] The entry comment states why the override exists, which copy sites it covers, and its removal condition (`TODO: Remove when/after ...`).
-- [ ] Keep the signature contract that `tests/ut/test_triton_kernel_overrides.py` enforces:
+- [ ] Keep the signature contract that `tests/ut/ops/test_triton_kernel_overrides.py` enforces:
     - [ ] The impl carries every explicit parameter of the original by name; an impl-side `**kwargs` may only absorb extras that the original's own `**kwargs` accepts.
     - [ ] Parameters shared with the original keep the original's relative order; otherwise a keyword-only `[grid]` relaunch binds values to the wrong slots.
     - [ ] NPU-only parameters sit in the impl's tail and carry defaults, so upstream call sites that omit them still work.
     - [ ] No deviations: if the impl cannot carry the original's signature, wrap it in an upstream-signature entry that adapts internally (see `apply_top_k_top_p`); never rename or reorder an original parameter.
 - [ ] Update `EXPECTED_OVERRIDE_COUNT` in the test file to the new table size.
-- [ ] Run `TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/test_triton_kernel_overrides.py` and make it green.
+- [ ] Run `TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/ops/test_triton_kernel_overrides.py` and make it green.
 - [ ] Warmup: raw-kernel values keep compiling before graph capture; plain-callable values compile lazily on first launch. Register the impl's own warmup variants as described in [Triton JIT warmup on Ascend](../Design_Documents/triton_jit_warmup.md).
 - [ ] Keep table value modules import-side-effect free: no device calls and no imports that initialize the device at module top level. The worker hook imports the whole table before the device is selected, so a module-level import of an upstream module with import-time device queries (for example `vllm.third_party.flash_linear_attention.ops.utils`) wakes the NPU too early -- defer such imports into the function body. `tests/e2e/pull_request/one_card/test_kernel_override_table_import.py` fails if any table import wakes the NPU.
 - [ ] Host helpers that upstream kernels evaluate inside `@triton.jit` bodies at compile time (for example `triton.next_power_of_2`) cannot go through the table: `KernelOverride` is a runtime callable that the Triton compiler rejects. Keep such shims in `vllm_ascend/patch/worker/patch_triton.py` under its stated retirement plan.

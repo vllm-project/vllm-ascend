@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """W8A8 MegaMoE using DeepInfer's fused Ascend kernel.
 
-Requires the routed-FP8 and CANN-compatible epilogue extension in
-DeepInfer/vendor/DeepGEMM-Ascend. Both expert GEMMs use FP8 activations.
+Requires an external DeepGEMM-Ascend wheel with the routed-FP8 and
+CANN-compatible epilogue extension. Both expert GEMMs use FP8 activations.
 """
 
 import torch

@@ -1,0 +1,9 @@
+pr: 24450
+entries:
+  - category: feature
+    text: >-
+      Added an opt-in fused W8A8 MegaMoE prefill backend for supported GLM models
+      on Ascend 950. Enable it with
+      --kernel-config '{"moe_backend":"deep_gemm_mega_moe"}' using TP1 and expert
+      parallelism; the A5 images include the matching DeepGEMM wheel and kernel cache.
+    hardware: [A5]

@@ -26,6 +26,7 @@ import os
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import lru_cache
+from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -67,6 +68,11 @@ REGISTERED_ASCEND_OPS = {}
 
 ACL_FORMAT_FRACTAL_ND = 2
 ACL_FORMAT_FRACTAL_NZ = 29
+
+# Physical KV rows per page accepted by the bundled DeepGEMM paged MQA kernels.
+MQA_PAGE_ROWS = (64, 128)
+_SPARSE_MQA_MAX_TOKENS = 16384
+_C1_MAX_CANDIDATE_BLOCKS = 4096  # TileLang candidate_compact_lengths
 
 _CUSTOM_OP_ENABLED = None
 _DEVICE_PRINT_OP_REGISTERED = False
@@ -242,6 +248,108 @@ def normalize_deepseek_v41_config(hf_config: Any) -> Any:
     rotation = getattr(hf_config, "engram_rotation_config", None) or supported_rotation
     hf_config.engram_rotation_config = dict(rotation)
     return hf_config
+
+
+def supports_mqa_heads(heads: int, *, dense: bool) -> bool:
+    max_heads = 64 if dense else 32
+    return 4 <= heads <= max_heads and heads % 4 == 0
+
+
+def get_config_value(config: Any, name: str, default: Any = None) -> Any:
+    """Read one field from either an HF config object or a raw config dict."""
+    if isinstance(config, dict):
+        return config.get(name, default)
+    return getattr(config, name, default)
+
+
+@functools.cache
+def _supports_deepselect_outputs(index_topk: int, candidate_blocks: int) -> bool:
+    try:
+        from deep_select import get_stride_requirement, topk  # type: ignore[import-not-found]
+
+        if not callable(topk) or not callable(get_stride_requirement):
+            return False
+        _, alignment = get_stride_requirement()
+    except (ImportError, OSError, RuntimeError) as exc:
+        logger.warning("DeepSelect is unavailable. Using the QLI indexer. %s", exc)
+        return False
+
+    # Both shared outputs have contiguous int32 rows. DeepSelect specifies strides in bytes.
+    return all(width * torch.int32.itemsize % alignment == 0 for width in (index_topk, candidate_blocks))
+
+
+def _has_deepgemm_mqa() -> bool:
+    """Check for the dependencies and paged MQA APIs used by the V4.1 indexer."""
+    from vllm_ascend.ops.tilelang import HAS_TILELANG
+    from vllm_ascend.third_party.deepgemm import load_deepgemm
+
+    if not HAS_TILELANG or find_spec("tile_kernels") is None:
+        return False
+
+    try:
+        module = load_deepgemm()
+    except (ImportError, OSError, RuntimeError):
+        return False
+
+    # The C1 dense producer and sparse consumers share the same indexer path.
+    return all(
+        callable(getattr(module, op, None))
+        for op in (
+            "get_paged_mqa_logits_metadata",
+            "fp8_fp4_paged_mqa_logits",
+            "get_paged_sparse_mqa_logits_metadata",
+            "fp8_fp4_paged_sparse_mqa_logits",
+        )
+    )
+
+
+def use_deepselect_indexer(vllm_config: VllmConfig | None) -> bool:
+    """Select the V4.1 MQA backend for index selection and metadata preparation."""
+    # C1 candidate plans are local to a worker and are not carried by PP transport.
+    # Under CP, local SWA write slots can be absent or mark live queries as padding.
+    if (
+        vllm_config is None
+        or vllm_config.parallel_config.pipeline_parallel_size != 1
+        or vllm_config.parallel_config.prefill_context_parallel_size != 1
+        or vllm_config.parallel_config.decode_context_parallel_size != 1
+        or vllm_config.kernel_config.sparse_indexer_topk_backend != "deep_select"
+    ):
+        return False
+
+    model_config = vllm_config.model_config
+    text_config = model_config.hf_text_config
+    max_context = model_config.max_model_len
+    topk = int(get_config_value(text_config, "index_topk"))
+    ratios = get_config_value(text_config, "compress_ratios")[: get_config_value(text_config, "num_hidden_layers")]
+    sources = get_config_value(text_config, "index_source_layer_ids")
+    candidate_source = get_config_value(text_config, "candidate_source_layer_id")
+    index_layers = {i: ratios[i] for i in sources if 0 <= i < len(ratios) and ratios[i] in (1, 2)}
+    # Only the C1 candidate producer uses dense MQA. C2 always uses dense MQA.
+    uses_sparse_mqa = any(ratio == 1 and layer != candidate_source for layer, ratio in index_layers.items())
+    heads = int(get_config_value(text_config, "index_n_heads"))
+    if not index_layers or not supports_mqa_heads(heads, dense=not uses_sparse_mqa):
+        return False
+
+    page_tokens = vllm_config.cache_config.block_size
+    index_ratios = set(index_layers.values())
+    if any(page_tokens % ratio or page_tokens // ratio not in MQA_PAGE_ROWS for ratio in index_ratios):
+        return False
+    # Use the same backend for query metadata, the producer and all consumers.
+    blocks = 0
+    if 1 in index_ratios:
+        block_size = int(get_config_value(text_config, "candidate_block_size"))
+        blocks = int(get_config_value(text_config, "candidate_topk_blocks"))
+        candidate_tokens = blocks * block_size
+        if (
+            block_size not in (8, 16)
+            or not 0 < blocks <= _C1_MAX_CANDIDATE_BLOCKS
+            or not 0 < topk <= candidate_tokens <= max_context
+            or (uses_sparse_mqa and (candidate_tokens > _SPARSE_MQA_MAX_TOKENS or blocks % (page_tokens // block_size)))
+        ):
+            return False
+    if 2 in index_ratios and max_context // 2 < topk:
+        return False
+    return _has_deepgemm_mqa() and _supports_deepselect_outputs(topk, blocks)
 
 
 def model_uses_kimi_kda(model_config: Any | None) -> bool:
