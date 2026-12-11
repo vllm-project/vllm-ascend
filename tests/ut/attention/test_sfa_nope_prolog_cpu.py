@@ -52,6 +52,7 @@ def state(monkeypatch):
         "AscendW8A8DynamicLinearMethod": dynamic,
         "AscendW8A8MXFP8DynamicLinearMethod": mx,
         "OProjRowParallelOp": type("OProjRowParallelOp", (), {}),
+        "CustomLinearOp": type("CustomLinearOp", (), {}),
         "logger": Mock(),
         "get_current_hardware_profile": lambda: profile,
     }
