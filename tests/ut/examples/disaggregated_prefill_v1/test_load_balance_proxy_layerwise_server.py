@@ -894,6 +894,8 @@ def test_text_recompute_budget_and_chat_recompute_error(monkeypatch, stream, cha
         ({"frequency_penalty": 0, "presence_penalty": 0}, None),
         ({"prompt": [11, 12]}, "recompute_unsupported"),
         ({"prompt": [[11, 12]]}, "recompute_unsupported"),
+        ({"n": 2}, "recompute_unsupported"),
+        ({"prompt": ["hi", "bye"]}, "recompute_unsupported"),
     ],
 )
 def test_recompute_guards_before_replay(monkeypatch, stream, options, error_code):
@@ -1018,6 +1020,9 @@ def test_response_releases_decoder_exactly_once(monkeypatch, stream, failure):
                 result = b"".join([part async for part in response.body_iterator])
                 assert result.endswith(DONE)
                 assert (b'"error"' in result) == failure
+                if failure:
+                    payload = json.loads(result.split(b"\n\n", 1)[0][6:])
+                    assert payload["error"]["code"] == "500"
         for backend in state.prefillers + state.decoders:
             await backend.client.aclose()
 

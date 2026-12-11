@@ -914,11 +914,13 @@ async def _handle_completions(api: str, request: Request):
                                         "frequency_penalty or presence_penalty would lose generated token counts. "
                                         "Please resend the complete request."
                                     )
+                                if len(request_ids_api) > 1 or (req_data.get("n") or 1) != 1:
+                                    raise RecomputeUnsupportedError(
+                                        "Cannot replay a recomputed multi-choice or batched completion"
+                                    )
                                 retry = True
                                 retry_count += 1
                                 previous_max_tokens = req_data.get("max_tokens", origin_max_tokens)
-                                if len(request_ids_api) > 1 or (req_data.get("n") or 1) != 1:
-                                    raise ValueError("Cannot replay a recomputed multi-choice or batched completion")
                                 req_data["prompt"] = origin_prompt + generated_token
                                 req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
                                 logger.info(
@@ -999,7 +1001,7 @@ async def _handle_completions(api: str, request: Request):
                     # the error here would answer with a truncated JSON body, or
                     # an empty 200 when the response never started, so surface it.
                     raise
-                error_code = e.code if isinstance(e, RecomputeUnsupportedError) else 500
+                error_code = e.code if isinstance(e, RecomputeUnsupportedError) else "500"
                 yield encode_response({"error": {"message": str(e), "type": "server_error", "code": error_code}}, True)
                 yield b"data: [DONE]\n\n"
             finally:
