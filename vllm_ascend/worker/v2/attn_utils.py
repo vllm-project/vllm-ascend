@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -396,6 +397,7 @@ def build_attn_metadata(
     # extra attributes for ascend npus.
     parallel_config: ParallelConfig | None = None,
     seq_lens_np: np.ndarray | None = None,
+    dmtp_seq_lens_cpu: torch.Tensor | None = None,
     seq_lens_cpu_upper_bound: torch.Tensor | None = None,
     num_computed_tokens_cpu: torch.Tensor | None = None,
     positions: torch.Tensor | None = None,
@@ -536,6 +538,7 @@ def build_attn_metadata(
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens_cpu=seq_lens_cpu,
+            dmtp_seq_lens_cpu=None if for_cudagraph_capture else dmtp_seq_lens_cpu,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             seq_lens=seq_lens[:num_reqs],
             num_reqs=num_reqs,
@@ -2143,11 +2146,15 @@ _BUILD_ATTN_METADATA_MODULE = _speculator
 
 
 @contextmanager
-def build_attn_metadata_wrapper():
+def build_attn_metadata_wrapper(dmtp_seq_lens_cpu: torch.Tensor | None = None):
     """Context manager to override attention metadata building for Ascend NPUs."""
     original_func = _BUILD_ATTN_METADATA_MODULE.build_attn_metadata
     try:
-        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = build_attn_metadata
+        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = (
+            build_attn_metadata
+            if dmtp_seq_lens_cpu is None
+            else partial(build_attn_metadata, dmtp_seq_lens_cpu=dmtp_seq_lens_cpu)
+        )
         yield
     finally:
         _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = original_func

@@ -265,6 +265,35 @@ class TestAscendAttentionMetadataBuilder(TestBase):
                 # Group-local overrides must not mutate metadata shared with recurrent layers.
                 self.assertIs(common_attn_metadata.causal, input_causal)
 
+    def test_dmtp_fia_uses_host_list_and_preserves_device_lengths(self):
+        # A meta tensor has no storage, so any accidental device .tolist() fails.
+        self.builder.speculative_config = SimpleNamespace(
+            speculator_config=SimpleNamespace(parallel_drafting=True), use_dspark=lambda: False
+        )
+        live = torch.empty(3, device="meta", dtype=torch.int32)
+        common = AscendCommonAttentionMetadata(
+            query_start_loc=torch.tensor([0, 2, 4, 6]),
+            query_start_loc_cpu=torch.tensor([0, 2, 4, 6]),
+            seq_lens=live,
+            seq_lens_cpu=torch.tensor([30, 40, 0]),
+            seq_lens_cpu_upper_bound=torch.tensor([30, 40, 0]),
+            dmtp_seq_lens_cpu=torch.tensor([17, 28, 0, 99]),
+            num_reqs=3,
+            num_actual_tokens=6,
+            max_query_len=2,
+            max_seq_len=40,
+            slot_mapping=torch.arange(6),
+            block_table_tensor=torch.zeros(3, 1, dtype=torch.int32),
+            attn_state=AscendAttentionState.ChunkedPrefill,
+        )
+        with (
+            patch.object(self.builder, "_split_decodes_and_prefills", return_value=(3, 0, 6, 0)),
+            patch.object(self.builder.attn_mask_builder, "get_attention_mask", return_value=None),
+        ):
+            metadata = self.builder.build(0, common)
+        self.assertEqual(metadata.seq_lens_list, [17, 28, 0])
+        self.assertIs(metadata.seq_lens, live)
+
 
 def test_pcp_metadata_keeps_expanded_slot_mapping() -> None:
     builder = AscendAttentionMetadataBuilder.__new__(AscendAttentionMetadataBuilder)

@@ -429,6 +429,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # CPU tensor of sequence lengths for host-side operations.
     # E.g., tensor([128, 256, 64]) for 3 requests with different seq lengths.
     seq_lens_cpu: torch.Tensor = None
+    # Optional exact mirror for the FIA host list during DMTP target/T1 builds.
+    dmtp_seq_lens_cpu: torch.Tensor | None = field(default=None, kw_only=True)
 
     # Host mirror of this cache group's block table, including padded rows.
 
@@ -504,6 +506,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
             seq_lens=self.seq_lens[:num_actual_reqs],
             seq_lens_cpu=_slice_reqs(self.seq_lens_cpu),
+            dmtp_seq_lens_cpu=_slice_reqs(self.dmtp_seq_lens_cpu),
             num_computed_tokens_cpu=_slice_reqs(self.num_computed_tokens_cpu),
             num_reqs=num_actual_reqs,
             num_actual_tokens=num_actual_tokens,

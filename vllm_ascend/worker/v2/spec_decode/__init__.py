@@ -35,6 +35,9 @@ _SUFFIX_SPECULATOR_QUALNAME = "vllm.v1.worker.gpu.spec_decode.suffix.speculator.
 _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
     _SUFFIX_SPECULATOR_QUALNAME: "vllm_ascend.worker.v2.spec_decode.suffix.speculator.AscendSuffixSpeculator",
     _NGRAM_SPECULATOR_QUALNAME: _NGRAM_SPECULATOR_QUALNAME,
+    "vllm_ascend.worker.v2.spec_decode.dmtp2.speculator.AscendDMTP2Speculator": (
+        "vllm_ascend.worker.v2.spec_decode.dmtp2.speculator.AscendDMTP2Speculator"
+    ),
     "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator": (
         "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator"
     ),
@@ -79,13 +82,17 @@ def init_speculator(
     """Build the Ascend or upstream MRV2 speculator selected by vllm_config."""
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
-    if speculative_config.enforce_eager:
+    speculator_config = speculative_config.speculator_config
+    qualname = speculator_config.speculator_class
+    # DMTP captures the two decode phases explicitly. Its residual model
+    # inspects per-layer page tables in Python when recording the ACL graph.
+    if speculative_config.enforce_eager or qualname == (
+        "vllm_ascend.worker.v2.spec_decode.dmtp2.speculator.AscendDMTP2Speculator"
+    ):
         vllm_config = copy.copy(vllm_config)
         vllm_config.compilation_config = copy.copy(vllm_config.compilation_config)
         vllm_config.compilation_config.mode = CompilationMode.NONE
 
-    speculator_config = speculative_config.speculator_config
-    qualname = speculator_config.speculator_class
     if qualname is None:
         raise NotImplementedError(f"{speculative_config.method} is not supported yet.")
 

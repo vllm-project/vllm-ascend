@@ -122,6 +122,8 @@ def _prepare_dflash_inputs_with_block_stride(
 
 
 class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
+    # Older vLLM DFlash constructors do not set the prefill mode on the instance.
+    context_kv_only = False
     use_a3_mla_sink: bool = False
     _windowed_fia_layers: tuple[str, ...] = ()
     _windowed_flashmla_builders: tuple[FlashMLAMetadataBuilder, ...] = ()
@@ -194,6 +196,8 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         step: int,
         causal: bool | Mapping[int, bool] = True,
         dcp_local_seq_lens: torch.Tensor | None = None,
+        *,
+        dmtp_seq_lens_cpu: torch.Tensor | None = None,
     ) -> dict[str, Any] | None:
         """Build Ascend draft metadata through the upstream attention hook.
 
@@ -212,7 +216,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         use_band = self.attn_architecture == "MLA" and bool(self._windowed_flashmla_builders)
         valid_queries = None
         seq_lens_cpu = None
-        with build_attn_metadata_wrapper(), ExitStack() as stack:
+        with build_attn_metadata_wrapper(dmtp_seq_lens_cpu), ExitStack() as stack:
             if use_fia:
                 capped_fia = self._windowed_fia_layers and self.draft_max_seq_len == self.max_model_len
                 seq_lens_cpu, valid_queries = prepare_draft_fia_lengths(
