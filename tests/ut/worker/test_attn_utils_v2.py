@@ -123,9 +123,11 @@ def test_non_qwen_kv_sharing_skips_qwen4_layout(monkeypatch):
         num_blocks=1,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec([owner, borrower], UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs={owner: spec}))
+            KVCacheGroupSpec([owner], UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs={owner: spec}))
         ],
     )
+    # The borrower is registered after the physical cache config is built.
+    config.kv_cache_groups[0].layer_names.append(borrower)
     planner = MagicMock()
     monkeypatch.setattr(attn_utils, "build_qwen4_kv_cache_layout", planner)
 
