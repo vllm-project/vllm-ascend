@@ -516,7 +516,7 @@ def test_a5_smla_plans_from_reused_indices_for_the_target(monkeypatch):
     indices[1, 0, :2051] = torch.arange(2051, dtype=torch.int32)
     indices[2] = 0  # Padding can contain stale non-negative indices.
     addresses = persistent.smla_metadata.data_ptr(), persistent.smla_topk_length.data_ptr()
-    planned = []
+    planned: list[torch.Tensor] = []
 
     def plan(**kwargs):
         assert kwargs["ori_topk"] == indices.shape[-1]
