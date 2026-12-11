@@ -663,11 +663,6 @@ def test_nope_c8_output_returns_kernel_buffer_without_python_mask(monkeypatch):
     assert result is dispatch.return_value
 
 
-# ---------------------------------------------------------------------------
-# Packed FP4 (MXFP4 g16) CMP-only plan
-# ---------------------------------------------------------------------------
-
-
 def _fp4_plan_metadata(query_num_tokens=2, capacity=4):
     """Metadata for one FP4 request.
 
