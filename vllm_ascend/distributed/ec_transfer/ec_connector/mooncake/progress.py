@@ -12,6 +12,12 @@ POLL_INTERVAL_SECONDS = 0.001
 MAX_PREFETCH_REQUESTS = 32
 
 
+def get_wait_timeout() -> float:
+    from vllm import envs
+
+    return envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
+
+
 def load_encoder_caches(worker: Any, metadata: Any) -> Any:
     """Run through the existing serial Worker RPC loop, never a new thread.
 
@@ -52,7 +58,10 @@ def wait_with_ec_progress(engine: Any, future: Any, original: Any) -> Any:
     # preceding results in order and only reads queues whose responses are ready.
     if not callable(getattr(future, "poll", None)):
         raise RuntimeError("EC wait progress requires a polling MultiprocExecutor Future")
+    deadline = time.monotonic() + get_wait_timeout()
     while True:
+        if getattr(engine.model_executor, "is_failed", False):
+            raise RuntimeError("Executor failed during EC wait progress")
         pending = getattr(engine, "_ec_preload_future", None)
         if pending is not None and pending.done():
             consume_load_results(consumer, pending.result())
@@ -66,6 +75,8 @@ def wait_with_ec_progress(engine: Any, future: Any, original: Any) -> Any:
                 )
         if future.poll():
             return future.result()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Model output timed out during EC wait progress")
         # Bounded sleeping yields the CPU; no busy spin and no scheduler state
         # is changed from a background thread. The normal loop still owns aborts.
         time.sleep(POLL_INTERVAL_SECONDS)

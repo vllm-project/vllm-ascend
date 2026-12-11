@@ -15,6 +15,11 @@ SPEC.loader.exec_module(progress)
 
 
 class WaitProgressTest(unittest.TestCase):
+    def setUp(self):
+        self.timeout = patch.object(progress, "get_wait_timeout", return_value=3000)
+        self.timeout.start()
+        self.addCleanup(self.timeout.stop)
+
     def setup_engine(self, preload=False):
         consumer = SimpleNamespace(
             _progress_while_waiting=True,
@@ -83,6 +88,19 @@ class WaitProgressTest(unittest.TestCase):
         engine, _ = self.setup_engine()
         with self.assertRaisesRegex(RuntimeError, "polling MultiprocExecutor"):
             progress.wait_with_ec_progress(engine, object(), Mock())
+
+    def test_missing_model_response_still_times_out(self):
+        engine, _ = self.setup_engine()
+        future = SimpleNamespace(poll=lambda: False)
+        with patch.object(progress.time, "monotonic", side_effect=[0, 3001]):
+            with self.assertRaisesRegex(TimeoutError, "Model output timed out"):
+                progress.wait_with_ec_progress(engine, future, Mock())
+
+    def test_executor_failure_does_not_spin_forever(self):
+        engine, _ = self.setup_engine()
+        engine.model_executor.is_failed = True
+        with self.assertRaisesRegex(RuntimeError, "Executor failed"):
+            progress.wait_with_ec_progress(engine, SimpleNamespace(poll=lambda: False), Mock())
 
 
 if __name__ == "__main__":
