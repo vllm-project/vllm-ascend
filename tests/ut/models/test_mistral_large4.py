@@ -45,10 +45,12 @@ except NotImplementedError as exc:
         raise
     pytest.skip(str(exc), allow_module_level=True)
 
+from vllm.config import CompilationConfig, set_current_vllm_config  # noqa: E402
 from vllm.forward_context import ForwardContext, override_forward_context  # noqa: E402
 
 from vllm_ascend.models import mistral_large4 as ml4  # noqa: E402
 from vllm_ascend.ops import mla as ops_mla  # noqa: E402
+from vllm_ascend.ops.layernorm import AscendRMSNorm  # noqa: E402
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention  # noqa: E402
 
 
@@ -336,11 +338,29 @@ def test_flashcomm_constructor_selection_is_scoped(enabled):
 
     original_moe = upstream_model.MistralMoE
     original_attention = upstream_model.MistralMLAAttention
-    with ml4._use_ascend_mistral_layers(_vllm_config(use_sequence_parallel_moe=enabled)):
+    with ml4._use_ascend_mistral_layers(None, use_sequence_parallel_moe=enabled):
         assert upstream_model.MistralMoE is (ml4.AscendMistralSequenceParallelMoE if enabled else original_moe)
         assert upstream_model.MistralMLAAttention is ml4.AscendMistralMLAAttention
     assert upstream_model.MistralMoE is original_moe
     assert upstream_model.MistralMLAAttention is original_attention
+
+
+def test_mistral_rms_norm_bias_ignores_indexer_layernorm_bias():
+    quant_description = {
+        "layers.0.attention.indexer.k_norm.bias": "FLOAT",
+        "layers.0.attention.indexer.q_input_norm.bias": "FLOAT",
+    }
+    quant_config = SimpleNamespace(quant_description=quant_description)
+    config = SimpleNamespace(quant_config=quant_config, compilation_config=CompilationConfig(custom_ops=["all"]))
+
+    with set_current_vllm_config(config):
+        with ml4._use_ascend_mistral_layers(quant_config):
+            assert AscendRMSNorm(hidden_size=8).bias is None
+        assert AscendRMSNorm(hidden_size=8).bias is not None
+
+        quant_description["layers.0.attention_norm.bias"] = "FLOAT"
+        with ml4._use_ascend_mistral_layers(quant_config):
+            assert AscendRMSNorm(hidden_size=8).bias is not None
 
 
 def test_flashcomm_moe_preserves_routing_and_shared_expert_contract(monkeypatch):
@@ -984,6 +1004,7 @@ def test_dspark_constructor_enables_local_rope(monkeypatch):
 
     monkeypatch.setattr(ml4.MistralLarge4DSparkForCausalLM, "__init__", init_draft)
     config = SimpleNamespace(
+        quant_config=None,
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         speculative_config=SimpleNamespace(draft_model_config=SimpleNamespace(hf_config=SimpleNamespace())),
     )
@@ -1020,6 +1041,7 @@ def test_dspark_keeps_supported_window_and_dcp_combinations(monkeypatch, draft_d
 
     monkeypatch.setattr(ml4.MistralLarge4DSparkForCausalLM, "__init__", init_draft)
     config = SimpleNamespace(
+        quant_config=None,
         parallel_config=SimpleNamespace(decode_context_parallel_size=draft_dcp),
         speculative_config=SimpleNamespace(
             target_parallel_config=SimpleNamespace(decode_context_parallel_size=4),

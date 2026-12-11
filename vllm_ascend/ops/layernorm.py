@@ -29,21 +29,17 @@ from vllm_ascend.utils import enable_custom_op
 # cache it per quant_description object. The dict is kept in the entry so its
 # id cannot be recycled by a later allocation, and the identity check makes a
 # stale entry harmless either way.
-_NORM_BIAS_IN_QUANT_DESCRIPTION: dict[tuple[int, bool], tuple[dict, bool]] = {}
+_NORM_BIAS_IN_QUANT_DESCRIPTION: dict[int, tuple[dict, bool]] = {}
 
 
-def _quant_description_has_norm_bias(quant_description: dict, *, ignore_indexer_bias: bool = False) -> bool:
+def _quant_description_has_norm_bias(quant_description: dict) -> bool:
     if not quant_description:
         return False
-    cache_key = (id(quant_description), ignore_indexer_bias)
+    cache_key = id(quant_description)
     cached = _NORM_BIAS_IN_QUANT_DESCRIPTION.get(cache_key)
     if cached is not None and cached[0] is quant_description:
         return cached[1]
-    has_norm_bias = any(
-        "norm.bias" in name
-        and not (ignore_indexer_bias and name.endswith((".indexer.k_norm.bias", ".indexer.q_input_norm.bias")))
-        for name in quant_description
-    )
+    has_norm_bias = any("norm.bias" in name for name in quant_description)
     _NORM_BIAS_IN_QUANT_DESCRIPTION[cache_key] = (quant_description, has_norm_bias)
     return has_norm_bias
 
@@ -69,11 +65,12 @@ class AscendRMSNorm(RMSNorm):
         self.bias = None
         self.bias_loaded = False
 
-        # quantization with anti_method m4 will generate none-zero norm bias
-        quant_description = getattr(getattr(vllm_config, "quant_config", None), "quant_description", None) or {}
-        architecture = getattr(getattr(vllm_config, "model_config", None), "architecture", None)
-        ignore_indexer_bias = architecture in ("MistralLarge4ForCausalLM", "MistralLarge4DSparkModel")
-        if _quant_description_has_norm_bias(quant_description, ignore_indexer_bias=ignore_indexer_bias):
+        quant_config = getattr(vllm_config, "quant_config", None)
+        has_norm_bias = getattr(quant_config, "rms_norm_has_bias", None)
+        if not isinstance(has_norm_bias, bool):
+            quant_description = getattr(quant_config, "quant_description", None) or {}
+            has_norm_bias = _quant_description_has_norm_bias(quant_description)
+        if has_norm_bias:
             self.bias = torch.nn.Parameter(torch.zeros(hidden_size), requires_grad=False)
             self.bias.weight_loader = self._bias_weight_loader
 

@@ -48,10 +48,11 @@ vLLM-Ascend already ships. Backend selection needs no patch: a config with
 """
 
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from importlib.util import find_spec
 from itertools import islice
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -901,18 +902,36 @@ class AscendMistralPipelineModel(AscendMistralFlashCommModel):
 
 
 @contextmanager
-def _use_ascend_mistral_layers(vllm_config: VllmConfig | None = None) -> Iterator[None]:
+def _use_ascend_mistral_layers(
+    quant_config: QuantizationConfig | None, *, use_sequence_parallel_moe: bool = False
+) -> Iterator[None]:
     # Upstream hard-codes these constructors. Limit replacement to model
     # construction; remove the MoE replacement once upstream exposes SP hooks.
     from vllm.models.mistral.mistral_large4.amd import model as upstream_model
 
+    quant_description = getattr(quant_config, "quant_description", None)
+    # The indexer has its own LayerNorm bias parameters.
+    norm_bias = (
+        patch.object(
+            quant_config,
+            "rms_norm_has_bias",
+            any(
+                "norm.bias" in name and not name.endswith((".indexer.k_norm.bias", ".indexer.q_input_norm.bias"))
+                for name in quant_description
+            ),
+            create=True,
+        )
+        if quant_description
+        else nullcontext()
+    )
     original_attention = upstream_model.MistralMLAAttention
     original_moe = upstream_model.MistralMoE
     try:
         upstream_model.MistralMLAAttention = AscendMistralMLAAttention
-        if vllm_config is not None and vllm_config.parallel_config.use_sequence_parallel_moe:
+        if use_sequence_parallel_moe:
             upstream_model.MistralMoE = AscendMistralSequenceParallelMoE
-        yield
+        with norm_bias:
+            yield
     finally:
         upstream_model.MistralMLAAttention = original_attention
         upstream_model.MistralMoE = original_moe
@@ -1101,7 +1120,9 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         _reject_unsupported(vllm_config)
         validate_moe_parallelism(vllm_config)
-        with _use_ascend_mistral_layers(vllm_config):
+        with _use_ascend_mistral_layers(
+            vllm_config.quant_config, use_sequence_parallel_moe=vllm_config.parallel_config.use_sequence_parallel_moe
+        ):
             if vllm_config.parallel_config.pipeline_parallel_size == 1:
                 super().__init__(vllm_config=vllm_config, prefix=prefix)
             else:
@@ -1212,8 +1233,7 @@ class AscendMistralLarge4DSparkForCausalLM(MistralLarge4DSparkForCausalLM):
                 "Mistral Large 4 windowed DSpARK attention requires effective draft "
                 "decode_context_parallel_size=1 on Ascend. Draft DCP window masking is not supported."
             )
-        # The dense draft needs the attention substitution only.
-        with _use_ascend_mistral_layers():
+        with _use_ascend_mistral_layers(vllm_config.quant_config):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
 
         # Draft attention must rotate with the same plain YaRN table as its
