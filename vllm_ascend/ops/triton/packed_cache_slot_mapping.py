@@ -214,12 +214,30 @@ class PackedCacheSlotMapping:
         )
 
 
+def _outputs_may_overlap(entries: list[tuple[object, PackedCacheSlotMapping]]) -> bool:
+    intervals: dict[torch.device, list[tuple[int, int]]] = {}
+    for _, job in entries:
+        for tensor in (job.coordinates, job.flat_slots):
+            if not tensor.numel():
+                continue
+            if not tensor.is_contiguous():
+                return True
+            start = tensor.data_ptr()
+            end = start + tensor.numel() * tensor.element_size()
+            intervals.setdefault(tensor.device, []).append((start, end))
+
+    for ranges in intervals.values():
+        ranges.sort()
+        for previous, current in zip(ranges, ranges[1:]):
+            if current[0] < previous[1]:
+                return True
+    return False
+
+
 def flush_packed_cache_slot_mappings(entries: list[tuple[object, PackedCacheSlotMapping]]) -> None:
     """Publish deferred cache addresses before the first dependent metadata kernel."""
-    # Preserve the ordered single-group path for graph capture and repeated
-    # outputs, such as two metadata variants sharing a builder.
-    outputs = [tensor.data_ptr() for _, job in entries for tensor in (job.coordinates, job.flat_slots)]
-    if len(entries) < 2 or len(outputs) != len(set(outputs)) or torch.npu.is_current_stream_capturing():
+    # Grouping can reorder writes even across different dispatch buckets.
+    if len(entries) < 2 or torch.npu.is_current_stream_capturing() or _outputs_may_overlap(entries):
         for _, job in entries:
             job.run()
         entries.clear()

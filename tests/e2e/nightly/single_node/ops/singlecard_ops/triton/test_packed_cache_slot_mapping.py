@@ -188,6 +188,49 @@ def test_packed_cache_slots_keep_order_when_outputs_alias():
     assert torch.equal(flat.cpu(), expected_flat)
 
 
+@pytest.mark.parametrize("overlap", ["coordinates", "flat_slots"])
+def test_packed_cache_slots_keep_order_for_offset_views(monkeypatch, overlap):
+    tokens = 8
+    positions = torch.arange(tokens, dtype=torch.int64, device="npu")
+    ends = torch.tensor([0, tokens], dtype=torch.int32, device="npu")
+    coordinates = torch.empty((2 * tokens, 2), dtype=torch.int32, device="npu")
+    flat = torch.empty(2 * tokens, dtype=torch.int64, device="npu")
+    coord_offset = 1 if overlap == "coordinates" else tokens
+    flat_offset = 1 if overlap == "flat_slots" else tokens
+    first = PackedCacheSlotMapping(
+        positions, positions, ends, tokens, 1, tokens, 128, 1, False, coordinates[:tokens], flat[:tokens]
+    )
+    second = PackedCacheSlotMapping(
+        positions + 256,
+        positions,
+        ends,
+        tokens,
+        1,
+        tokens,
+        128,
+        1,
+        False,
+        coordinates[coord_offset : coord_offset + tokens],
+        flat[flat_offset : flat_offset + tokens],
+    )
+
+    coordinates.fill_(-77)
+    flat.fill_(-77)
+    first.run()
+    second.run()
+    expected_coordinates, expected_flat = coordinates.cpu(), flat.cpu()
+    coordinates.fill_(-77)
+    flat.fill_(-77)
+
+    # Any attempt to dispatch the batched Triton kernel fails at grid selection.
+    monkeypatch.setattr(packed_cache_slot_mapping, "_build_packed_cache_slot_mapping_batch_kernel", None)
+    entries = [(SimpleNamespace(), first), (SimpleNamespace(), second)]
+    flush_packed_cache_slot_mappings(entries)
+    assert not entries
+    assert torch.equal(coordinates.cpu(), expected_coordinates)
+    assert torch.equal(flat.cpu(), expected_flat)
+
+
 def test_packed_cache_slots_respect_replaced_device_backend():
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 

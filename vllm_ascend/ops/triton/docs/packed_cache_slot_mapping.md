@@ -27,12 +27,13 @@ from host addresses during metadata preparation.
 
 Prefill, PCP and graph capture bypass batching. Custom mapping backends keep
 their own dispatch. Unsupported groups and singleton batches use the
-single-group mapper. Repeated output addresses trigger ordered single-group
-execution for the entire queue.
+single-group mapper. Overlapping output byte ranges on the same device trigger ordered single-group
+execution for the entire queue, including views with different starting addresses.
+Non-contiguous outputs also take this ordered path.
 
 ## Validation
 
 The [A5 nightly tests](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_packed_cache_slot_mapping.py)
 compare the batched outputs with the single-group mapper and a PyTorch
-reference. They also cover mixed slot dtypes, persistent buffers and repeated
-output addresses.
+reference. They also cover mixed slot dtypes, persistent buffers and fully and partially
+overlapping outputs.
