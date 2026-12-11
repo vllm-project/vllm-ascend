@@ -52,7 +52,11 @@ def test_fla_kernel_contract_isolated_by_device_and_chunk_size(
 
     profile = get_hardware_profile(device_type)
     if not chunk32_enabled:
-        profile = replace(profile, capabilities=profile.capabilities - {HardwareCapability.FLA_GDN_PREFILL_CHUNK32})
+        profile = replace(
+            profile,
+            capabilities=profile.capabilities
+            - {HardwareCapability.FLA_GDN_PREFILL_CHUNK32, HardwareCapability.FLA_KDA_PREFILL_CHUNK32},
+        )
     # Empty segments exercise compacted descriptors and state restoration.
     cu = torch.tensor([0, 0, 33, 33, 98, 98], dtype=torch.int32)
     q = torch.arange(98 * 2 * 4).reshape(1, 98, 2, 4).to(torch.bfloat16)

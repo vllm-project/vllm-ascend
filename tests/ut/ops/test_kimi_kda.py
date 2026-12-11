@@ -115,10 +115,12 @@ def test_kda_output_norm_uses_checkpoint_epsilon():
     def fake_upstream_init(attention, _config, _vllm_config, _prefix):
         nn.Module.__init__(attention)
         attention.recoverssm_records = None
+        attention.head_dim = 2
+        attention.gate_lower_bound = -5.0
+        attention.model_config = SimpleNamespace(dtype=torch.bfloat16)
         attention.o_norm = SimpleNamespace(eps=1e-5)
         attention.conv_size = 4
         attention.local_projection_size = 2
-        attention.model_config = SimpleNamespace(dtype=torch.bfloat16)
         attention.conv1d = nn.Module()
         attention.conv1d.weight = nn.Parameter(torch.empty(6, 1, 4))
         attention.conv1d.quant_method = SimpleNamespace(process_weights_after_loading=lambda: None)
@@ -661,6 +663,7 @@ def test_kda_forward_preserves_live_rows_with_nan_padding(mode, source_layout):
 
     attention = SimpleNamespace(
         prefix="kda",
+        _use_chunk32=False,
         head_dim=2,
         num_spec=3,
         use_recoverssm=False,
@@ -745,6 +748,7 @@ def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed):
     native = MagicMock(side_effect=native_fn)
     attention = SimpleNamespace(
         prefix="kda",
+        _use_chunk32=False,
         head_dim=dim,
         num_spec=3,
         use_recoverssm=True,
@@ -815,6 +819,7 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
     norm.side_effect = norm_into
     attention = SimpleNamespace(
         prefix="kda",
+        _use_chunk32=False,
         use_recoverssm=recover,
         head_dim=dim,
         kv_cache=(torch.empty(1), torch.empty(1)),
@@ -993,6 +998,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         local_num_heads=2,
         head_dim=2,
         prefix="layer",
+        _use_chunk32=False,
         use_recoverssm=speculative,
         num_spec=1,
         kv_cache=(None, None),
@@ -1109,6 +1115,9 @@ def test_kimi_projection_checks_its_own_head_contract(qkv_size, gate_size, heads
     def init(attention, config, vllm_config, prefix):
         nn.Module.__init__(attention)
         attention.recoverssm_records = None
+        attention.head_dim = 2
+        attention.gate_lower_bound = -5.0
+        attention.model_config = SimpleNamespace(dtype=torch.bfloat16)
         attention.num_heads = heads
 
     config = SimpleNamespace(linear_attn_config={"use_full_rank_gate": full_rank})

@@ -341,7 +341,10 @@ def _build_non_spec_chunked_prefill_metadata(
     # Use the same index builder as chunk64, with the compacted sequence IDs
     # passed to the A5 kernel. Every GDN layer reuses this metadata instance.
     chunk_indices_chunk32_host = None
-    if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32):
+    if any(
+        get_current_hardware_profile().supports(capability)
+        for capability in (HardwareCapability.FLA_GDN_PREFILL_CHUNK32, HardwareCapability.FLA_KDA_PREFILL_CHUNK32)
+    ):
         chunk_cu_seqlens_cpu = cu_seqlens_cpu if cu_seqlens_kern is None else cu_seqlens_cpu.new_tensor(cu_seqlens_kern)
         if chunk_cu_seqlens_cpu.numel() > 1:
             chunk_indices_chunk32 = prepare_chunk_indices(chunk_cu_seqlens_cpu, _GDN_CHUNK32_SIZE)

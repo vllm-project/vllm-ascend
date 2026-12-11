@@ -24,6 +24,14 @@ Refer to [supported features](../../user_guide/support_matrix/supported_models.m
 
 Refer to the [feature guide](../../user_guide/feature_guide/index.md) for feature configuration.
 
+KDA prefill uses FLA's fused chunk size 32 on Ascend 950 when Q/K/V are BF16,
+the head dimension is 128, the gate lower bound is in `[-5, 0)`, and the packed
+initial state is FP32. The adapter passes raw beta and fuses Q/K normalization
+and beta sigmoid inside the operator. Request-indexed state gather/scatter,
+convolution, output normalization, and the model's public Python interface are
+unchanged. Other configurations retain chunk size 64. This path requires an
+FLA NPU package with the chunk32 V2 interface and its matching Ascend 950 OPP.
+
 ## 3 Prerequisites {: #3-prerequisites}
 
 ### 3.1 Model Weights {: #31-model-weights}

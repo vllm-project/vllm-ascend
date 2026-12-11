@@ -1,0 +1,11 @@
+pr: 25444
+entries:
+  - category: performance
+    text: >-
+      Users running eligible BF16 Kimi KDA prefill on Ascend 950 now use chunk
+      size 32 with Q/K normalization and beta sigmoid fused into the attention
+      operator, reducing separate preprocessing launches without changing the
+      model API. This requires an FLA NPU package with the chunk32 V2 interface
+      and matching Ascend 950 OPP; other configurations retain chunk size 64.
+    model: Kimi-K3.1-Pro
+    hardware: [A5]

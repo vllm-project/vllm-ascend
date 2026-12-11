@@ -45,7 +45,7 @@ from vllm_ascend.ops.head_parallel import (
     get_head_parallel_rank,
     get_head_parallel_size,
 )
-from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
+from vllm_ascend.ops.kda import KDA_CHUNK_SIZE, run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
@@ -67,6 +67,7 @@ else:
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _F_PROJ_SHARD_ID = 1
+_KDA_FUSED_CHUNK_SIZE = 32
 _KDA_BFG_STREAM: torch.npu.Stream | None = None
 
 
@@ -259,6 +260,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
     # Worker startup prepares this layer after KV-cache binding.
     _requires_kda_state_copy = True
     use_contiguous_conv_indices = True
+    _use_chunk32 = False
 
     def __init__(self, config, vllm_config, prefix: str = "") -> None:
         quant_config = getattr(vllm_config, "quant_config", None)
@@ -271,6 +273,13 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )(f"{prefix}.in_proj_qkvgfab")
         )
         super().__init__(config, vllm_config, prefix)
+        self._use_chunk32 = (
+            get_current_hardware_profile().supports(HardwareCapability.FLA_KDA_PREFILL_CHUNK32)
+            and self.model_config.dtype == torch.bfloat16
+            and self.head_dim == 128
+            and self.gate_lower_bound is not None
+            and -5.0 <= self.gate_lower_bound < 0.0
+        )
         parallel_config = getattr(vllm_config, "parallel_config", None)
         self.pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
         self.pcp_group = get_pcp_group() if self.pcp_size > 1 else None
@@ -589,7 +598,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 g2=g2,
                 beta=beta,
                 core_attn_out=core_attn_out,
-                beta_is_preprocessed=not self.use_recoverssm,
+                beta_is_preprocessed=not (self.use_recoverssm or self._use_chunk32),
             )
             core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
             return self.o_proj(core_attn_out)[0]
@@ -648,7 +657,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             self._fused_bfg_output_sizes,
             dim=-1,
         )
-        if not self.use_recoverssm:
+        if not (self.use_recoverssm or self._use_chunk32):
             beta = beta.float().sigmoid()
         beta = beta.unsqueeze(0)
         # Pack the raw gate on the auxiliary stream. This also
@@ -785,7 +794,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         state_indices: torch.Tensor,
         *,
         num_accepted_tokens: torch.Tensor | None = None,
+        beta_is_preprocessed: bool = True,
     ) -> torch.Tensor:
+        # Keep the recurrent contract unchanged when prefill defers sigmoid.
+        if not beta_is_preprocessed:
+            beta = beta.float().sigmoid()
         return run_recurrent_kda(
             q,
             k,
@@ -812,6 +825,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         state_indices: torch.Tensor,
         has_initial_state: torch.Tensor,
         prebuilt_metadata,
+        *,
+        beta_is_preprocessed: bool = True,
     ) -> torch.Tensor:
         cu_seqlens = (
             prebuilt_metadata.cu_seqlens_host
@@ -834,6 +849,21 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             raise RuntimeError("KDA state copy requires worker cache initialization before prefill")
         initial_state_vk = state_copy.gather(recurrent_state, state_indices, has_initial_state)
 
+        use_chunk32 = (
+            self._use_chunk32
+            and not beta_is_preprocessed
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16
+            and q.shape[-1] == k.shape[-1] == v.shape[-1] == 128
+            and initial_state_vk.dtype == torch.float32
+        )
+        chunk_indices = (
+            prebuilt_metadata.chunk_indices_chunk32_host
+            if use_chunk32
+            else prebuilt_metadata.chunk_indices_chunk64_host
+        )
+        if not use_chunk32 and not beta_is_preprocessed:
+            beta = beta.float().sigmoid()
+
         output, final_state = run_chunk_kda(
             q,
             k,
@@ -842,10 +872,13 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             beta,
             initial_state_vk,
             cu_seqlens,
-            prebuilt_metadata.chunk_indices_chunk64_host,
+            chunk_indices,
             self.A_log,
             self.dt_bias,
             lower_bound=self.gate_lower_bound,
+            chunk_size=_KDA_FUSED_CHUNK_SIZE if use_chunk32 else KDA_CHUNK_SIZE,
+            use_qk_l2norm_in_kernel=use_chunk32,
+            use_beta_sigmoid_in_kernel=use_chunk32,
         )
         state_copy.scatter(recurrent_state, final_state, state_indices)
         return output
@@ -896,7 +929,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         mixed_qkv = mixed_qkv[:num_actual_tokens]
         g1 = g1[:, :num_actual_tokens]
         use_recoverssm = self.use_recoverssm
-        if use_recoverssm:
+        if use_recoverssm or self._use_chunk32:
             beta = beta[:, :num_actual_tokens]
         else:
             beta = _prepare_beta(
@@ -904,6 +937,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 num_actual_tokens,
                 is_preprocessed=beta_is_preprocessed,
             )
+            beta_is_preprocessed = True
 
         conv_state, recurrent_state = self.kv_cache
         conv_weights_t = self.get_parameter(_PACKED_CONV_WEIGHT_NAME)
@@ -995,6 +1029,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     attn_metadata.spec_query_start_loc,
                     attn_metadata.spec_state_indices_tensor,
                     num_accepted_tokens=spec_conv_meta.num_accepted_tokens,
+                    beta_is_preprocessed=beta_is_preprocessed,
                 )
 
         core_non_spec = None
@@ -1030,8 +1065,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )
             assert raw_gate_non_spec is not None
             assert beta_non_spec is not None
-            if use_recoverssm:
+            if use_recoverssm and not self._use_chunk32:
                 beta_non_spec = beta_non_spec.float().sigmoid()
+                beta_is_preprocessed = True
 
             if launch_gate is not None:
                 launch_gate()
@@ -1051,6 +1087,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     recurrent_state,
                     attn_metadata.non_spec_query_start_loc[: attn_metadata.num_decodes + 1],
                     attn_metadata.non_spec_state_indices_tensor[: attn_metadata.num_decodes],
+                    beta_is_preprocessed=beta_is_preprocessed,
                 )
 
             if attn_metadata.num_prefills > 0:
@@ -1075,6 +1112,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     attn_metadata.prefill_state_indices,
                     attn_metadata.prefill_has_initial_state,
                     prefill_meta.chunk,
+                    beta_is_preprocessed=beta_is_preprocessed,
                 )
                 core_non_spec = (
                     torch.cat((core_decode, core_prefill), dim=1) if core_decode is not None else core_prefill
@@ -1091,6 +1129,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     recurrent_state,
                     attn_metadata.non_spec_query_start_loc[: attn_metadata.num_decodes + 1],
                     attn_metadata.non_spec_state_indices_tensor,
+                    beta_is_preprocessed=beta_is_preprocessed,
                 )
 
         if core_spec is None and core_non_spec is None:
