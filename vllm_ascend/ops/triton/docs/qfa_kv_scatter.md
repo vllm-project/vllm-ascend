@@ -23,7 +23,7 @@
 - **Algorithm flow**:
     1. Return without launching a kernel when the block-index tensor is empty.
     2. Reinterpret the payload as raw int8 bytes and make it contiguous. Read head/fragment counts and the destination strides from cache metadata. Validate the source element count before launching the kernel.
-    3. Launch one Triton program per (token, head) pair: the grid is `T * H` and exact, so no tail masking is needed.
+    3. Launch one Triton program per (token, head) pair up to the 65,535-program grid cap. The grid-stride loop handles the remaining pairs without a tail mask.
     4. Each program reads its token's block/pos indices (honoring their strides), then moves the head's `num_frags` rows of 32 bytes from the contiguous source to the destination computed from the supplied strides.
     5. Promote address coordinates to int64 and store the source bytes unchanged. No cache-wide temporary view or writeback is created.
 - **Supported modes**: Ascend NPU eager execution and ACL graph capture/replay with Triton-Ascend. Hardware validation was performed on Atlas A3 (Ascend 910_93) with CANN 9.2.0, plus a one-time full-suite pass on A5 (the kernels are byte-level and architecture-independent). Production use targets A2/A3 only — A5 serves its KV quantization through the mxfp8 path — so the nightly gate runs on A2/A3.
@@ -52,7 +52,7 @@ All three arguments are required. The Python function returns `None` and updates
 - Real tokens must not target the same destination element. Padded rows may target the reserved null slot, whose final value is ignored.
 - Source and index storage must not overlap the destination writes. Concurrent writers must address disjoint destination bytes.
 - Byte patterns are preserved exactly; payload validation and saturation are N/A.
-- Capture and replay keep buffer addresses, shapes, strides, and launch arguments fixed. Values in the captured source/index buffers may change before replay. `num_elements` is a runtime scalar excluded from JIT specialization, so varying token counts between eager calls or separate captures reuses the compiled kernel when other specialization attributes stay fixed.
+- Capture and replay keep buffer addresses, shapes, strides, and launch arguments fixed. Values in the captured source/index buffers may change before replay. `num_tokens` is a runtime scalar excluded from JIT specialization, so varying token counts between eager calls or separate captures reuses the compiled kernel when other specialization attributes stay fixed.
 - Address arithmetic uses int64.
 - Forward inference only; autograd backward support is N/A.
 
@@ -78,7 +78,7 @@ The suite covers:
 
 - Byte-exact parity against a strided index_put_ reference over the complete raw allocation (sentinel-filled, including the leading strip, per-page padding, and unrelated sections). The baseline matrix covers every head-count (1/2/4) x token-boundary (1/64/65/257) combination on the contiguous layout; page padding, storage offset, and noncontiguous sources appear as single-factor and combined representative cases plus a full-factor stress case, instead of the full Cartesian product (review feedback).
 - NPU graph capture and replay in each combination, changing the source values and slot indices in the captured buffers before replay.
-- Compilation reuse across varying token counts (a JIT hook verifies that changing only the token count does not recompile either kernel).
+- Compilation reuse across varying token counts (a JIT hook verifies reuse of the fused kernel on A3 and the two kernels on A2).
 - Empty source/index batches preserving the complete cache allocation.
 - Mismatched source sizes rejected with `ValueError` before kernel launch, leaving the cache unchanged.
 - Padded rows clamped to the null slot matching the clamped reference exactly, and back-to-back launches where the last write wins.
@@ -114,3 +114,18 @@ torch.npu.synchronize()
 actual = k_nz.cpu()[pages.cpu(), :, :, pos.cpu(), :]
 torch.testing.assert_close(actual.reshape(4, heads, dim), payload.cpu(), rtol=0, atol=0)
 ```
+
+## Fused `scatter_qfa_kv`
+
+The A3 backend uses `scatter_qfa_kv` to write both INT8 payloads and the FP32 K descale in one launch. A2 retains the payload and descale kernels above. Both paths use the same quantization, packet allocator, step-shared slot indices, and cache notification.
+
+| Parameter | Role | Shape and type |
+| --- | --- | --- |
+| `key`, `value` | Input | INT8 ND `[T, H, D]` |
+| `key_descale` | Input | FP32 ND `[T, H]` |
+| `kv_cache` | In-place output | Tuple `(K, K descale, V)` in physical packet order. INT8 PA_NZ K/V views each have shape `[num_blocks, H, D // 32, B, 32]` and matching strides. The FP32 descale view has shape `[num_blocks, H, B]` with an optional trailing singleton. |
+| `slot_index` | Input | Tuple `(block_ids, pos_ids)` of int32 or int64 vectors of length `T`. Each vector's stride is honored. |
+
+A program loads the page and position of one token/head pair and reuses the payload destination offset above for both K and V. It writes the same pair's descale at `[block, head, pos]` in the FP32 view. The grid uses the same cap and the program iterates over the remaining pairs. The wrapper validates dtype and geometry before launching and makes strided sources contiguous. A valid empty batch launches nothing. Source and destination overlap, slot bounds, the reserved null slot, and ACL Graph replay follow the constraints above.
+
+The nightly byte-parity suite selects the same path as the production hardware profile. CPU tests also cover wrapper validation and the A2/A3 dispatch, including a zero-length page vector paired with a nonempty position vector.

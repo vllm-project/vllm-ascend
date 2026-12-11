@@ -37,7 +37,12 @@ from vllm_ascend.attention.attention_v1 import (
 )
 from vllm_ascend.attention.utils import notify_kv_cache_written
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
+from vllm_ascend.ops.triton.qfa_kv_scatter import (
+    _is_pow2,
+    scatter_k_descale,
+    scatter_kv_payload,
+    scatter_qfa_kv,
+)
 from vllm_ascend.worker.utils import make_page_strided_cache_view
 
 if TYPE_CHECKING:
@@ -177,6 +182,9 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._validate_supported_config()
+        self._use_fused_kv_scatter = get_current_hardware_profile().supports(
+            HardwareCapability.QFA_INT8_FUSED_KV_SCATTER
+        )
         logger.info_once(
             "A3 QFA INT8 KV cache attention enabled (--kv-cache-dtype "
             "int8 with the QK_INT8_DYNAMIC_V_INT8 quant_type); one QFA "
@@ -373,18 +381,16 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         v_int8 = torch_npu.npu_quantize(value[:num_actual_tokens], v_scale, None, torch.int8, axis=1, div_mode=True)
 
         slot_mapping = attn_metadata.slot_mapping[:num_actual_tokens]
-        pages, pos = self._step_slot_index(attn_metadata, slot_mapping, k_nz.shape[3])
+        slot_index = self._step_slot_index(attn_metadata, slot_mapping, k_nz.shape[3])
 
         # Padded rows arrive clamped to slot 0 (null block), keeping shapes
         # static for aclgraph capture.
-        from vllm_ascend.ops.triton.qfa_kv_scatter import (
-            scatter_k_descale,
-            scatter_kv_payload,
-        )
-
-        scatter_kv_payload(k_int8, k_nz, (pages, pos))
-        scatter_kv_payload(v_int8, v_nz, (pages, pos))
-        scatter_k_descale(k_descale_tok, k_descale, (pages, pos))
+        if self._use_fused_kv_scatter:
+            scatter_qfa_kv(k_int8, v_int8, k_descale_tok, (k_nz, k_descale, v_nz), slot_index)
+        else:
+            scatter_kv_payload(k_int8, k_nz, slot_index)
+            scatter_kv_payload(v_int8, v_nz, slot_index)
+            scatter_k_descale(k_descale_tok, k_descale, slot_index)
 
         notify_kv_cache_written()
         return query, key, value, output

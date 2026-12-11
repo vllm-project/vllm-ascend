@@ -14,16 +14,20 @@ from vllm_ascend.attention.attention_int8_gqa import (
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.qfa_kv_scatter import (
     _scatter_k_descale_kernel,
     _scatter_kv_payload_kernel,
+    _scatter_qfa_kv_kernel,
     scatter_k_descale,
     scatter_kv_payload,
+    scatter_qfa_kv,
 )
 
 BLOCK_SIZE = 128
 DIM = 256
 FRAGS = DIM // 32
+USE_FUSED_SCATTER = get_current_hardware_profile().supports(HardwareCapability.QFA_INT8_FUSED_KV_SCATTER)
 ASCEND_ONLY = pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
     reason="The QFA INT8 KV cache targets A2/A3; A5 serves KV quantization through the mxfp8 path",
@@ -70,9 +74,12 @@ def _write_reference(views, slots, k, v, kd):
 
 
 def _scatter(views, k, v, kd, slot_index):
-    scatter_kv_payload(k, views[0], slot_index)
-    scatter_kv_payload(v, views[2], slot_index)
-    scatter_k_descale(kd, views[1], slot_index)
+    if USE_FUSED_SCATTER:
+        scatter_qfa_kv(k, v, kd, views, slot_index)
+    else:
+        scatter_kv_payload(k, views[0], slot_index)
+        scatter_kv_payload(v, views[2], slot_index)
+        scatter_k_descale(kd, views[1], slot_index)
 
 
 def _scatter_replay_cases():
@@ -183,10 +190,9 @@ def test_scatter_grid_stride_large_batch():
 def test_token_counts_reuse_compilation(heads, monkeypatch):
     """Changing token counts must preserve bytes and reuse the compiled kernels.
 
-    heads=8 deliberately sits outside the parity matrix (1/2/4), so both
-    kernels start cold and the first scatter must compile exactly the two of
-    them; the count then staying flat across token counts is a real reuse
-    claim rather than a vacuous 0 == 0.
+    heads=8 deliberately sits outside the parity matrix (1/2/4), so the
+    selected kernels start cold and the first scatter compiles them. The
+    compile count then stays flat across token counts.
     """
     blocks, max_tokens = 8, 257
     raw = torch.full((blocks * _pitch(heads),), 13, dtype=torch.int8, device="npu")
@@ -196,13 +202,12 @@ def test_token_counts_reuse_compilation(heads, monkeypatch):
     slots = torch.arange(max_tokens, dtype=torch.int64) * 37 % (blocks * BLOCK_SIZE)
     k, v, kd = _payloads(max_tokens, heads, 7)
     compile_events = []
-    originals = {
-        _scatter_kv_payload_kernel: _scatter_kv_payload_kernel._do_compile,
-        _scatter_k_descale_kernel: _scatter_k_descale_kernel._do_compile,
-    }
+    kernels = (
+        (_scatter_qfa_kv_kernel,) if USE_FUSED_SCATTER else (_scatter_kv_payload_kernel, _scatter_k_descale_kernel)
+    )
 
     def make_recorder(kernel):
-        original = originals[kernel]
+        original = kernel._do_compile
 
         def record(*args, **kwargs):
             compile_events.append(args[0])
@@ -210,8 +215,8 @@ def test_token_counts_reuse_compilation(heads, monkeypatch):
 
         return record
 
-    monkeypatch.setattr(_scatter_kv_payload_kernel, "_do_compile", make_recorder(_scatter_kv_payload_kernel))
-    monkeypatch.setattr(_scatter_k_descale_kernel, "_do_compile", make_recorder(_scatter_k_descale_kernel))
+    for kernel in kernels:
+        monkeypatch.setattr(kernel, "_do_compile", make_recorder(kernel))
     first_count = None
     for tokens in (1, 2, 31, 32, 33, 64, 65, 128, 129, 257):
         slot_index = tuple(index.npu() for index in (slots[:tokens] // BLOCK_SIZE, slots[:tokens] % BLOCK_SIZE))
@@ -221,8 +226,7 @@ def test_token_counts_reuse_compilation(heads, monkeypatch):
         torch.testing.assert_close(raw.cpu(), expected, rtol=0, atol=0)
         if first_count is None:
             first_count = len(compile_events)
-            # Cold cache: exactly one payload and one descale compile.
-            assert first_count == 2
+            assert first_count == len(kernels)
         assert len(compile_events) == first_count
 
 
