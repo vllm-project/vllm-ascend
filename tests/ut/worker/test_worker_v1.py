@@ -1666,7 +1666,7 @@ class TestNPUWorker(TestBase):
             patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized"),
         ):
             worker = NPUWorker()
-            worker.model_runner = MagicMock(speculator=None)
+            worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
             worker.vllm_config.speculative_config = None
             worker.vllm_config.model_config = MagicMock()
@@ -1767,7 +1767,7 @@ class TestNPUWorker(TestBase):
             patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized"),
         ):
             worker = NPUWorker()
-            worker.model_runner = MagicMock(speculator=None)
+            worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
             worker.vllm_config.speculative_config = None
             worker.vllm_config.model_config = MagicMock()

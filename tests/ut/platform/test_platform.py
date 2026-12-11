@@ -99,7 +99,6 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
     draft_parallel_config = deepcopy(worker.vllm_config.parallel_config)
     draft_parallel_config.decode_context_parallel_size = draft_dcp_size
     worker.model_runner = SimpleNamespace(
-        cp_interleave=1,
         speculator=SimpleNamespace(
             vllm_config=worker.vllm_config,
             draft_vllm_config=SimpleNamespace(parallel_config=draft_parallel_config),
@@ -129,7 +128,6 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
 
     worker.set_kv_cache_layout("LBNHC", config.parallel_config.cp_kv_cache_interleave_size)
     assert worker.vllm_config.parallel_config.cp_kv_cache_interleave_size == 384
-    assert worker.model_runner.cp_interleave == 384
     assert draft_parallel_config.cp_kv_cache_interleave_size == (384 if draft_dcp_size > 1 else 1)
     config.cache_config.block_size = 384
     VllmConfig.validate_block_size(config)

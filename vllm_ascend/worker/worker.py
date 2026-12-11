@@ -1452,25 +1452,15 @@ class NPUWorker(GPUWorker):
             return allocator.use_memory_pool(tag=tag)
         return nullcontext()
 
-    def _sync_dcp_kv_cache_interleave_size(self) -> None:
-        """Propagate EngineCore's resolved DCP interleave to runner and draft configs."""
-        model_runner = getattr(self, "model_runner", None)
-        if model_runner is None:
-            return
-        interleave_size = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
-        if hasattr(model_runner, "cp_interleave"):
-            model_runner.cp_interleave = interleave_size
-        speculator = getattr(model_runner, "speculator", None)
+    def set_kv_cache_layout(self, kv_cache_layout: str, cp_kv_cache_interleave_size: int) -> None:
+        """Apply the resolved interleave to draft configs before workspace profiling."""
+        super().set_kv_cache_layout(kv_cache_layout, cp_kv_cache_interleave_size)
+        speculator = getattr(self.model_runner, "speculator", None)
         if speculator is None:
             return
         for config in (getattr(speculator, "vllm_config", None), getattr(speculator, "draft_vllm_config", None)):
             if config is not None and config.parallel_config.decode_context_parallel_size > 1:
-                config.parallel_config.cp_kv_cache_interleave_size = interleave_size
-
-    def set_kv_cache_layout(self, kv_cache_layout: str, cp_kv_cache_interleave_size: int) -> None:
-        """Adopt EngineCore's resolved KV layout and CP interleave before profiling."""
-        super().set_kv_cache_layout(kv_cache_layout, cp_kv_cache_interleave_size)
-        self._sync_dcp_kv_cache_interleave_size()
+                config.parallel_config.cp_kv_cache_interleave_size = cp_kv_cache_interleave_size
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate NPU KV cache with the specified kv_cache_config."""
@@ -1479,7 +1469,6 @@ class NPUWorker(GPUWorker):
         self.cache_config.hash_block_size = kv_cache_config.hash_block_size
         self.cache_config.cache_hit_alignment_tokens = kv_cache_config.cache_hit_alignment_tokens
 
-        self._sync_dcp_kv_cache_interleave_size()
         speculator = getattr(self.model_runner, "speculator", None)
 
         speculative = self.vllm_config.speculative_config
