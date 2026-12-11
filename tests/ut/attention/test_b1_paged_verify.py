@@ -271,6 +271,23 @@ def _speculative_config(dynamic: bool = False, model_config=None):
     )
 
 
+def _b1_deployment(
+    *,
+    kv_role: str = "kv_consumer",
+    kv_connector: str = "MooncakeConnectorV2",
+    total_kv_heads: int = 8,
+    tensor_parallel_size: int = 8,
+    model_config=None,
+    dynamic: bool = False,
+):
+    """vLLM config for the narrow Mooncake decode-consumer contract."""
+    deployment = _speculative_config(dynamic=dynamic, model_config=model_config)
+    deployment.model_config.get_total_num_kv_heads = lambda: total_kv_heads
+    deployment.parallel_config = SimpleNamespace(tensor_parallel_size=tensor_parallel_size)
+    deployment.kv_transfer_config = SimpleNamespace(kv_role=kv_role, kv_connector=kv_connector)
+    return deployment
+
+
 @pytest.fixture
 def b1_enabled():
     from vllm_ascend import ascend_config
@@ -460,3 +477,101 @@ def test_want_b1_paged_verify_keeps_b1_for_the_declared_geometry(b1_enabled):
         assert platform._want_b1_paged_verify(_gemma4_selector()) is True
         # Same head size, but sliding layers are not part of the declaration.
         assert platform._want_b1_paged_verify(_gemma4_selector(has_sliding_window=True)) is False
+
+
+def test_want_b1_paged_verify_accepts_mooncake_decode_consumer(b1_enabled):
+    from vllm_ascend import platform
+
+    with (
+        patch("vllm.config.get_current_vllm_config_or_none", return_value=_b1_deployment()),
+        patch("vllm_ascend.utils.is_950", return_value=False),
+    ):
+        assert platform._want_b1_paged_verify(_gemma4_selector(use_kv_connector=True)) is True
+
+
+@pytest.mark.parametrize(
+    "deployment_overrides",
+    [
+        {"kv_role": "kv_producer"},
+        {"kv_connector": "MooncakeConnector"},
+        {"kv_connector": "MultiConnector"},
+        # Two KV heads per rank: the transfer slices the 512-dim cache per head.
+        {"total_kv_heads": 16, "tensor_parallel_size": 8},
+        {"total_kv_heads": 12, "tensor_parallel_size": 8},
+    ],
+)
+def test_want_b1_paged_verify_rejects_kv_connector_outside_the_contract(b1_enabled, deployment_overrides):
+    from vllm_ascend import platform
+
+    with (
+        patch(
+            "vllm.config.get_current_vllm_config_or_none",
+            return_value=_b1_deployment(**deployment_overrides),
+        ),
+        patch("vllm_ascend.utils.is_950", return_value=False),
+    ):
+        assert platform._want_b1_paged_verify(_gemma4_selector(use_kv_connector=True)) is False
+
+
+def test_want_b1_paged_verify_rejects_kv_connector_without_transfer_config(b1_enabled):
+    from vllm_ascend import platform
+
+    deployment = _b1_deployment()
+    deployment.kv_transfer_config = None
+    with (
+        patch("vllm.config.get_current_vllm_config_or_none", return_value=deployment),
+        patch("vllm_ascend.utils.is_950", return_value=False),
+    ):
+        assert platform._want_b1_paged_verify(_gemma4_selector(use_kv_connector=True)) is False
+
+
+def test_validate_b1_kv_connector_config_accepts_mooncake_decode_consumer(b1_enabled):
+    from vllm_ascend import platform
+
+    platform._validate_b1_kv_connector_config(_b1_deployment(), b1_enabled)
+
+
+@pytest.mark.parametrize(
+    "deployment_overrides",
+    [
+        {"kv_connector": "MooncakeConnector"},
+        {"kv_connector": "MultiConnector"},
+        {"total_kv_heads": 16, "tensor_parallel_size": 8},
+        {"total_kv_heads": 12, "tensor_parallel_size": 8},
+    ],
+)
+def test_validate_b1_kv_connector_config_rejects_unsupported_consumer_layout(b1_enabled, deployment_overrides):
+    from vllm_ascend import platform
+
+    with pytest.raises(ValueError, match="MooncakeConnectorV2"):
+        platform._validate_b1_kv_connector_config(_b1_deployment(**deployment_overrides), b1_enabled)
+
+
+def test_validate_b1_kv_connector_config_leaves_producer_nodes_alone(b1_enabled):
+    from vllm_ascend import platform
+
+    platform._validate_b1_kv_connector_config(
+        _b1_deployment(kv_role="kv_producer", kv_connector="MooncakeConnector"),
+        b1_enabled,
+    )
+
+
+def test_validate_b1_kv_connector_config_ignores_models_without_a_declaration(b1_enabled):
+    from vllm_ascend import platform
+
+    platform._validate_b1_kv_connector_config(
+        _b1_deployment(
+            kv_connector="MooncakeConnector",
+            model_config=_model_config(architecture="SomeOtherForCausalLM"),
+        ),
+        b1_enabled,
+    )
+
+
+def test_validate_b1_kv_connector_config_ignores_dynamic_speculative_decoding(b1_enabled):
+    from vllm_ascend import platform
+
+    platform._validate_b1_kv_connector_config(
+        _b1_deployment(kv_connector="MooncakeConnector", dynamic=True),
+        b1_enabled,
+    )

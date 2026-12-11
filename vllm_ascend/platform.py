@@ -922,6 +922,7 @@ class NPUPlatform(Platform):
         # engine must not inherit B1 from a sibling engine with a different
         # speculative mode. See _reset_b1_attn_backend_cache.
         _reset_b1_attn_backend_cache(ascend_config)
+        _validate_b1_kv_connector_config(vllm_config, ascend_config)
         _validate_deepseek_v4_tp_config(vllm_config)
         _validate_direct_reload_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)
@@ -2447,6 +2448,39 @@ def _b1_capability_declared(model_config, attn_selector_config) -> bool:
     return signature in _b1_declared_verify_signatures(model_config)
 
 
+def _b1_kv_heads_per_rank(vllm_config) -> int | None:
+    """Return the KV heads each rank owns, or None when the split is invalid."""
+    model_config = getattr(vllm_config, "model_config", None)
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if model_config is None or parallel_config is None:
+        return None
+    tp_size = getattr(parallel_config, "tensor_parallel_size", 0)
+    if not isinstance(tp_size, int) or tp_size <= 0:
+        return None
+    total_kv_heads = model_config.get_total_num_kv_heads()
+    if total_kv_heads <= 0 or total_kv_heads % tp_size:
+        return None
+    return total_kv_heads // tp_size
+
+
+def _b1_kv_connector_supported(vllm_config) -> bool:
+    """Whether a KV-transfer deployment fits the narrow B1 P/D contract.
+
+    B1 paged verify is only defined for a decode consumer that pulls KV
+    through ``MooncakeConnectorV2`` with exactly one KV head per rank: that
+    connector slices the 512-dim cache one head at a time. Producer nodes
+    never run the verify step and keep the default backend.
+    """
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_transfer_config is None:
+        return False
+    if getattr(kv_transfer_config, "kv_role", None) != "kv_consumer":
+        return False
+    if getattr(kv_transfer_config, "kv_connector", None) != "MooncakeConnectorV2":
+        return False
+    return _b1_kv_heads_per_rank(vllm_config) == 1
+
+
 def _want_b1_paged_verify(attn_selector_config) -> bool:
     """Select the B1 paged-verify backend for the exact geometry it serves.
 
@@ -2454,10 +2488,12 @@ def _want_b1_paged_verify(attn_selector_config) -> bool:
     Gemma4-style head_dim=512 MTP verify step cannot be captured by its
     TND/PA paths. Keep this narrowly scoped: static MTP, decoder
     self-attention, head_dim=512, no sliding window, no
-    MLA/sparse/compress/PCP/DCP/KV-connector/sinks, and not A5 (where the
-    stock PagedAttention capture works). Dynamic speculative decoding is
-    excluded because it captures verify widths below k+1. Otherwise keep the
-    default backend.
+    MLA/sparse/compress/PCP/DCP/sinks, and not A5 (where the stock
+    PagedAttention capture works). A KV connector is allowed only for the
+    narrow Mooncake decode-consumer contract in
+    ``_b1_kv_connector_supported``. Dynamic speculative decoding is excluded
+    because it captures verify widths below k+1. Otherwise keep the default
+    backend.
     """
     from vllm.config import get_current_vllm_config_or_none
     from vllm.v1.attention.backend import AttentionType
@@ -2508,7 +2544,7 @@ def _want_b1_paged_verify(attn_selector_config) -> bool:
         or attn_selector_config.use_sparse
         or attn_selector_config.use_pcp
         or attn_selector_config.use_dcp
-        or attn_selector_config.use_kv_connector
+        or (attn_selector_config.use_kv_connector and not _b1_kv_connector_supported(vllm_config))
         or attn_selector_config.has_sink
         or attn_selector_config.use_non_causal
         or attn_selector_config.use_per_head_quant_scales
@@ -2518,6 +2554,44 @@ def _want_b1_paged_verify(attn_selector_config) -> bool:
     ):
         return False
     return not is_950()
+
+
+def _validate_b1_kv_connector_config(vllm_config: VllmConfig, ascend_config) -> None:
+    """Reject B1 opt-ins whose KV-transfer layout the backend cannot serve.
+
+    The B1 paged-verify capture is defined only for a decode consumer that
+    pulls KV through ``MooncakeConnectorV2`` with one KV head per rank.
+    Falling back to the default backend would hide that mismatch until the
+    verify graph capture fails, so reject it while configuring. Producer
+    nodes are left alone: they never run the verify step.
+    """
+    if not ascend_config.b1_paged_verify_config.enabled:
+        return
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_transfer_config is None:
+        return
+    if getattr(kv_transfer_config, "kv_role", None) != "kv_consumer":
+        return
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is None:
+        return
+
+    from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
+
+    if (FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE, False) not in _b1_declared_verify_signatures(model_config):
+        return
+    spec_cfg = getattr(vllm_config, "speculative_config", None)
+    if spec_cfg is None or _uses_dynamic_speculative_decoding(spec_cfg):
+        return
+    if _b1_kv_connector_supported(vllm_config):
+        return
+    raise ValueError(
+        "b1_paged_verify_config.enabled with KV transfer is supported only on a decode "
+        "consumer (kv_role='kv_consumer') using kv_connector='MooncakeConnectorV2' with "
+        f"one KV head per rank; got kv_connector={getattr(kv_transfer_config, 'kv_connector', None)!r}, "
+        f"kv_role={getattr(kv_transfer_config, 'kv_role', None)!r}, "
+        f"kv_heads_per_rank={_b1_kv_heads_per_rank(vllm_config)}."
+    )
 
 
 def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
