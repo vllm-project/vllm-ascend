@@ -1527,13 +1527,7 @@ def test_pcp_manager_preserves_unpadded_restored_hidden_states() -> None:
     manager._global_batch = SimpleNamespace(num_tokens=6, num_tokens_after_padding=6)
     restored_hidden_states = torch.randn(6, 2)
 
-    with (
-        patch(
-            "vllm_ascend.worker.v2.pcp_manager.get_pp_group",
-            return_value=SimpleNamespace(is_last_rank=True),
-        ),
-        patch.object(PCPManager, "restore_hidden_states", return_value=restored_hidden_states),
-    ):
+    with patch.object(PCPManager, "restore_hidden_states", return_value=restored_hidden_states):
         result = manager.restore_hidden_states(torch.randn(3, 2))
 
     assert result is restored_hidden_states
@@ -1555,30 +1549,10 @@ def test_pcp_hidden_restore_preserves_values_and_collective_layout(strided):
             assert value.data_ptr() == hidden_states.data_ptr()
         return torch.cat([value, value + 100], dim=dim)
 
-    with (
-        patch("vllm_ascend.worker.v2.pcp_manager.get_pp_group", return_value=SimpleNamespace(is_last_rank=True)),
-        patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group", return_value=SimpleNamespace(all_gather=all_gather)),
-    ):
+    with patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group", return_value=SimpleNamespace(all_gather=all_gather)):
         restored = manager.restore_hidden_states(hidden_states)
     expected = torch.cat([hidden_states, hidden_states + 100])[manager._hidden_restore_idx]
     torch.testing.assert_close(restored, expected)
-
-
-def test_pcp_manager_skips_hidden_restore_before_last_pp_rank() -> None:
-    manager = AscendPCPManager.__new__(AscendPCPManager)
-    hidden_states = torch.randn(2, 4)
-
-    with (
-        patch(
-            "vllm_ascend.worker.v2.pcp_manager.get_pp_group",
-            return_value=SimpleNamespace(is_last_rank=False),
-        ),
-        patch.object(PCPManager, "restore_hidden_states") as parent_restore,
-    ):
-        restored_hidden_states = manager.restore_hidden_states(hidden_states)
-
-    assert restored_hidden_states is hidden_states
-    parent_restore.assert_not_called()
 
 
 @pytest.mark.parametrize("method", ["mtp", "eagle3", "dspark", "dflash"])
@@ -2153,7 +2127,6 @@ def test_sharded_draft_prefill_handoff_across_pcp_ranks() -> None:
         with (
             patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
             patch("vllm_ascend.worker.v2.pcp_manager.build_attn_state"),
-            patch("vllm_ascend.worker.v2.pcp_manager.get_pp_group", return_value=SimpleNamespace(is_last_rank=True)),
         ):
             local_batches.append(_partition_batch(manager, global_batch))
         managers.append(manager)
@@ -2169,10 +2142,7 @@ def test_sharded_draft_prefill_handoff_across_pcp_ranks() -> None:
         for batch in local_batches
     ]
     sampling_batches = []
-    with (
-        patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group", return_value=gather_from(target_hidden)),
-        patch("vllm_ascend.worker.v2.pcp_manager.get_pp_group", return_value=SimpleNamespace(is_last_rank=True)),
-    ):
+    with patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group", return_value=gather_from(target_hidden)):
         for manager, hidden in zip(managers, target_hidden):
             restored, _, batch = manager.restore_for_sampling(hidden, None)
             assert restored[:, 0].tolist() == list(range(18))
@@ -2204,10 +2174,7 @@ def test_sharded_draft_prefill_handoff_across_pcp_ranks() -> None:
         draft_outputs.append(staged.input_ids[:num_local_padded].float()[:, None].clone())
         staged_buffers.append((buffers, global_ids, global_positions, global_padding))
 
-    with (
-        patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group", return_value=gather_from(draft_outputs)),
-        patch("vllm_ascend.worker.v2.pcp_manager.get_pp_group", return_value=SimpleNamespace(is_last_rank=True)),
-    ):
+    with patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group", return_value=gather_from(draft_outputs)):
         for manager, output, (buffers, global_ids, global_positions, global_padding) in zip(
             managers, draft_outputs, staged_buffers
         ):

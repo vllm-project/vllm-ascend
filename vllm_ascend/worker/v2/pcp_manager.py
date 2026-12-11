@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed import get_pp_group
 
 # vLLM main (#56888) replaced buffer_utils.async_copy_to_gpu with
 # torch_utils.async_tensor_h2d (gaining out=/device=None support).
@@ -356,19 +355,6 @@ class AscendPCPManager(PCPManager):
         effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
         return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
 
-    @property
-    def global_batch(self) -> AscendInputBatch:
-        """Return the scheduled batch retained before PCP partitioning."""
-        global_batch = self._global_batch
-        if not isinstance(global_batch, AscendInputBatch):
-            raise RuntimeError("PCP global batch is unavailable before partition_batch().")
-        return global_batch
-
-    @property
-    def is_last_pp_rank(self) -> bool:
-        """Whether this PCP manager belongs to the last PP stage."""
-        return get_pp_group().is_last_rank
-
     @staticmethod
     def validate_config(
         vllm_config: VllmConfig,
@@ -654,9 +640,6 @@ class AscendPCPManager(PCPManager):
         speculative decode sharding restores to the unpadded global batch
         instead, returning the compact ``num_tokens`` rows.
         """
-        if not self.is_last_pp_rank:
-            return hidden_states
-
         # PP and draft states can be strided views; HCCL requires dense inputs.
         restored_hidden_states = super().restore_hidden_states(hidden_states.contiguous())
         if self._global_batch is None:
