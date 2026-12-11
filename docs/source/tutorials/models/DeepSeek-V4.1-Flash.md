@@ -117,6 +117,8 @@ separate images.
       --name deepseek-v41 \
       --net=host \
       --ipc=host \
+      --device /dev/loop0 \
+      -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
       -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
       -v /etc/hccn.conf:/etc/hccn.conf \
       -v "$MODEL_ROOT:$MODEL_ROOT" \
