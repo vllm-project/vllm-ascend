@@ -53,7 +53,7 @@ class Fp8DsMlaAscendHandler:
         return torch.float8_e4m3fn
 
     def quant_mode(self) -> KVQuantMode:
-        return KVQuantMode.FP8_PER_TENSOR
+        return KVQuantMode.CUSTOM
 
 
 @register_kv_cache_dtype("int8")
