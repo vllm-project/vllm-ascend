@@ -68,9 +68,13 @@ class _ReadOnlyRegistration:
 class ReadOnlyHostUvaBuffer(_ReadOnlyRegistration, HostUvaBuffer):
     """HY4 read-only registration with the inherited private-buffer lifetime."""
 
+    lib: Any
+
 
 class ReadOnlySharedUvaBuffer(_ReadOnlyRegistration, SharedUvaBuffer):
     """HY4 read-only registration with the inherited shared-buffer lifetime."""
+
+    lib: Any
 
 
 def decode_e4m3fn(bits: torch.Tensor) -> torch.Tensor:
@@ -517,8 +521,8 @@ class FlashEmbedding(nn.Module):
             if not map_weight:
                 buffer = PageableEngramBuffer(shape, dtype, self._shared_group)
             else:
-                buffer_cls = ReadOnlySharedUvaBuffer if read_only else SharedUvaBuffer
-                buffer = buffer_cls(
+                shared_buffer_cls = ReadOnlySharedUvaBuffer if read_only else SharedUvaBuffer
+                buffer = shared_buffer_cls(
                     shape,
                     dtype,
                     torch.device("npu", torch.npu.current_device()),
@@ -538,9 +542,9 @@ class FlashEmbedding(nn.Module):
             )
             return buffer.tensor
         if map_weight and shape[0]:
-            buffer_cls = ReadOnlyHostUvaBuffer if read_only else HostUvaBuffer
+            private_buffer_cls = ReadOnlyHostUvaBuffer if read_only else HostUvaBuffer
             try:
-                buffer = buffer_cls(
+                buffer = private_buffer_cls(
                     shape,
                     dtype,
                     torch.device("npu", torch.npu.current_device()),
