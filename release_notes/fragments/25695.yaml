@@ -1,0 +1,7 @@
+pr: 25695
+entries:
+  - category: bugfix
+    text: >-
+      The disaggregated encoder example proxy now preserves multibyte characters
+      in streaming chat responses and returns decoder 4xx errors before opening
+      an event stream.
