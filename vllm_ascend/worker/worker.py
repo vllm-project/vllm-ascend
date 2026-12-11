@@ -35,7 +35,7 @@ import torch_npu
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
 from vllm import envs
-from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.config import CUDAGraphMode, LoRAConfig, VllmConfig, set_current_vllm_config
 from vllm.config.profiler import validate_profile_prefix
 from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
 from vllm.distributed.ec_transfer import (
@@ -1123,6 +1123,14 @@ class NPUWorker(GPUWorker):
             )
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        # vLLM 0.34.0's generic V2 warmup samples dummy batches without setting
+        # up LoRA mappings; with LoRA enabled those steps fault on Ascend in the
+        # sampler/post_update kernels. The warmup is only a compile-time
+        # optimization, so leave those kernels to compile lazily on first use.
+        if vllm_version_is("0.34.0") and isinstance(self.vllm_config.lora_config, LoRAConfig):
+            kernel_config = getattr(self.vllm_config, "kernel_config", None)
+            if kernel_config is not None:
+                kernel_config.enable_jit_warmup = False
         # Note: need to adapt for graph mode.
         warmup_sizes = (self.vllm_config.compilation_config.compile_sizes or []).copy()
         if not self.model_config.enforce_eager:
