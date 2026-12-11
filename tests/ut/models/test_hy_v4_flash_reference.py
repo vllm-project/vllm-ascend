@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from importlib import import_module
 from importlib.util import find_spec
 from types import SimpleNamespace
 
@@ -14,7 +15,6 @@ from vllm.config import CUDAGraphMode
 from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION, SPARSE_ATTENTION, HYV4FlashConfig, HYV4FlashVLConfig
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm_ascend.models.hy_v4_flash.engram import decode_e4m3fn, hash_ngrams
-from vllm_ascend.worker.v2.spec_decode.dfly.speculator import build_reuse_indices
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
 from vllm_ascend.models.hy_v4_flash import attention_backend
@@ -105,8 +105,11 @@ def test_flash_decode_graph_dispatch_pads_uniform_decode_batches_only():
 
 
 def test_dfly_reuses_anchor_topk_and_masks_discarded_target_and_future_draft_tokens():
+    if find_spec("vllm_ascend.worker.v2.spec_decode.dfly") is None:
+        pytest.skip("requires the DFly runtime PR #25715")
+    speculator = import_module("vllm_ascend.worker.v2.spec_decode.dfly.speculator")
     target_rows = torch.tensor([[1, 4, 6, 7, 8, -1], [0, 1, 2, 3, -1, -1]])
-    selected = build_reuse_indices(
+    selected = speculator.build_reuse_indices(
         target_rows, torch.tensor([7, 4]), width=3, window=2, active=torch.tensor([True, False])
     )
     assert selected[0].tolist() == [
