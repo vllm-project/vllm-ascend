@@ -905,9 +905,9 @@ def _print_round_hit(
 
 
 def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
-    """Phase 2: pool hit quality 鈥?R2/R3 exact hits, token identity, R4 isolation."""
+    """Phase 2: pool hit quality: R2/R3 exact hits, R4 isolation."""
     _touch_progress()
-    prompt_a, prompt_b, cold = state["prompt_a"], state["prompt_b"], state["cold"]
+    prompt_a, prompt_b = state["prompt_a"], state["prompt_b"]
     block_size, lcm = state["shapes"]
     expected = expected_hit_token_count(len(prompt_a), block_size, lcm)
     assert expected > 0, (
@@ -936,14 +936,13 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
 
     before = snapshot_metrics(runner)
     r2_samples: list[float] = []
-    r2_outputs: list[list[int]] = []
     round_log: list[str] = []
     previous = before
     for _ in range(HIT_LATENCY_REPEATS):
         # Time the request alone: the metrics snapshot is an RPC and must not be
         # charged to the hit latency.
         began = time.perf_counter()
-        r2_outputs.append(_generate(runner, prompt_a, POOL_MAX_TOKENS))
+        _generate(runner, prompt_a, POOL_MAX_TOKENS)
         r2_samples.append(time.perf_counter() - began)
         current = snapshot_metrics(runner)
         _print_round_hit(
