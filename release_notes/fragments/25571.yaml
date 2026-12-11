@@ -1,0 +1,9 @@
+pr: 25571
+entries:
+  - category: feature
+    text: >-
+      Ascend 950 users can opt into fused ordinary GLM-5.3-Flash
+      RecoverSSM Verify with additional_config.kda_verify_backend="fla"
+      and a compatible FLA NPU build. Eligible pure speculative batches
+      use BF16 projections, five speculative tokens, 64 local heads and
+      PCP=1, with FP32 or BF16 recurrent state. Triton remains the default.

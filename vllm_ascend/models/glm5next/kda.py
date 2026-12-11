@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash KDA layer with a fused convolution and a bounded safe gate."""
 
+import inspect
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -33,6 +34,7 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
@@ -357,6 +359,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     num_heads: int
     conv_size: int
     _merged_conv_weight: torch.Tensor | None
+    _verify_conv_weight: torch.Tensor | None = None
+    _verify_norm_weight: torch.Tensor | None = None
 
     def get_state_dtype(
         self,
@@ -552,6 +556,16 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )
 
         compilation_config = get_current_vllm_config().compilation_config
+        self._use_fla_verify = (
+            self.use_recoverssm
+            and get_ascend_config().kda_verify_backend == "fla"
+            and is_950()
+            and self.local_num_heads == 64
+            and self.conv_size == 4
+            and num_spec == 5
+            and self.pcp_size == 1
+            and vllm_config.lora_config is None
+        )
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
@@ -588,6 +602,130 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
+
+        if getattr(self, "_use_fla_verify", False):
+            from fla_npu.ops.ascendc import npu_glm_kda_pd_verify
+
+            required = (
+                "qkv",
+                "g1",
+                "beta",
+                "g2",
+                "conv_taps",
+                "conv_history",
+                "a_log",
+                "dt_bias",
+                "norm_weight",
+                "checkpoint",
+                "query_start_loc",
+                "state_indices",
+                "conv_num_accepted",
+                "correction",
+                "key_gate",
+                "decay_cache",
+                "normalized_key_cache",
+            )
+            if tuple(inspect.signature(npu_glm_kda_pd_verify).parameters)[:17] != required:
+                raise RuntimeError("kda_verify_backend='fla' requires the ordinary 17-tensor PD Verify API")
+            self._fla_verify_op = npu_glm_kda_pd_verify
+            self._verify_conv_weight = self._merged_conv_weight
+            norm = self.o_norm.weight.float().contiguous()
+            if self._verify_norm_weight is None:
+                self._verify_norm_weight = norm.clone()
+            else:
+                self._verify_norm_weight.copy_(norm)
+
+    def _can_pd_verify(self, qkv, g1, beta, g2, metadata) -> bool:
+        records = self.recoverssm_records
+        if (
+            self._verify_conv_weight is None
+            or self._verify_norm_weight is None
+            or metadata is None
+            or metadata.num_spec_decodes <= 0
+            or metadata.num_decodes != 0
+            or metadata.num_prefills != 0
+            or metadata.spec_decode_metadata is None
+            or records is None
+            or records.decay_cache is None
+            or records.normalized_key_cache is None
+        ):
+            return False
+        conv, state = self.kv_cache
+        if self._conv_state_dim_first:
+            conv = conv.transpose(-1, -2)
+        c = qkv.shape[0]
+        conv_meta = metadata.spec_decode_metadata.spec_causal_conv1d
+        starts, pages, accepted = (
+            metadata.spec_query_start_loc,
+            metadata.spec_state_indices_tensor,
+            conv_meta.num_accepted_tokens,
+        )
+        if starts is None or pages is None or accepted is None:
+            return False
+        b = starts.numel() - 1
+        if (
+            qkv.shape != (c, 24576)
+            or g1.shape != (1, c, 64, 128)
+            or beta.shape != (1, c, 64)
+            or g2.shape != (c, 64, 128)
+            or metadata.num_actual_tokens > c
+            or conv.ndim != 3
+            or state.ndim != 4
+            or conv.shape[1:] != (8, 24576)
+            or state.shape[1:] != (64, 128, 128)
+            or state.shape[0] != conv.shape[0]
+            or pages.ndim != 2
+            or pages.shape[0] < b
+            or accepted.numel() != b
+            or records.correction.shape[0] < b
+            or records.correction.shape[1:] != (64, 6, 128)
+        ):
+            return False
+        hp, hr, hc = conv.stride()
+        sp, sh, sv, sk = state.stride()
+        return (
+            all(x.dtype == torch.bfloat16 for x in (qkv, g1, beta, g2, conv))
+            and state.dtype in (torch.bfloat16, torch.float32)
+            and hc == 1
+            and hr >= 24576
+            and hp >= 7 * hr + 24576
+            and (sv, sk) == (128, 1)
+            and sh >= 16384
+            and sp >= 63 * sh + 16384
+            and all(x % 16 == 0 for x in (hp, hr, sp, sh))
+        )
+
+    def _pd_verify(self, qkv, g1, beta, g2, metadata) -> torch.Tensor:
+        records = self.recoverssm_records
+        conv, state = self.kv_cache
+        if self._conv_state_dim_first:
+            conv = conv.transpose(-1, -2)
+        conv_meta = metadata.spec_decode_metadata.spec_causal_conv1d
+        batch = metadata.spec_query_start_loc.numel() - 1
+        wait_for_kv_layer_from_connector(self.prefix)
+        gated = self._fla_verify_op(
+            qkv.contiguous(),
+            g1.contiguous(),
+            beta.contiguous(),
+            g2.contiguous(),
+            self._verify_conv_weight,
+            conv,
+            self.A_log.reshape(-1),
+            self.dt_bias,
+            self._verify_norm_weight,
+            state,
+            metadata.spec_query_start_loc,
+            metadata.spec_state_indices_tensor[:batch, 0],
+            conv_meta.num_accepted_tokens,
+            records.correction,
+            records.key_gate,
+            records.decay_cache,
+            records.normalized_key_cache,
+            lower_bound=self.kda_lower_bound,
+            norm_eps=self.o_norm.eps,
+        )
+        maybe_save_kv_layer_to_connector(self.prefix, [])
+        return gated
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
         shard_size = param.shape[0]
@@ -643,9 +781,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     return torch.empty_like(hidden_states)
                 return None
             qkv, g1, beta, g2 = projections
-            core_attn_out = hidden_states.new_zeros((1, qkv.shape[0], self.local_num_heads, self.head_dim))
         else:
-            num_tokens = hidden_states.size(0)
             # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
             projected = self.in_proj_qkvbfg_a(hidden_states)[0]
             qkv, beta_raw, f_a, g_a = projected.split(
@@ -671,20 +807,17 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
             g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
 
-            core_attn_out = torch.empty(
-                (1, num_tokens, self.local_num_heads, self.head_dim),
-                dtype=hidden_states.dtype,
-                device=hidden_states.device,
+        # Ordinary Verify consumes complete request-local projections and returns gated values.
+        if self._can_pd_verify(qkv, g1, beta, g2, attn_metadata):
+            core_attn_out = self._pd_verify(qkv, g1, beta, g2, attn_metadata).flatten(1)
+        else:
+            shape = (1, qkv.shape[0], self.local_num_heads, self.head_dim)
+            core_attn_out = (
+                hidden_states.new_zeros(shape) if self.projection_tp is not None else hidden_states.new_empty(shape)
             )
-        # Keep the layer's dispatch outside piecewise graph compilation.
-        self._forward_core(
-            qkv_proj_states=qkv,
-            g1=g1,
-            beta=beta,
-            core_attn_out=core_attn_out,
-        )
-        core_attn_out = self.o_norm(core_attn_out, g2)
-        core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
+            self._forward_core(qkv_proj_states=qkv, g1=g1, beta=beta, core_attn_out=core_attn_out)
+            core_attn_out = self.o_norm(core_attn_out, g2)
+            core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
         use_pcp_reduce_scatter = False
         if gather_pcp_tokens:
             assert pcp_context is not None

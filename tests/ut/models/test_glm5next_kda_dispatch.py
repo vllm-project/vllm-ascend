@@ -17,6 +17,7 @@ def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, 
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.prefix = "projection_tp"
+    layer.recoverssm_records = None
     layer._needs_output_buffer = needs_output_buffer
     layer.local_num_heads, layer.head_dim = 1, 4
     context = SimpleNamespace(attn_metadata=None, no_compile_layers={layer.prefix: layer})
@@ -221,6 +222,7 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     torch.nn.Module.__init__(layer)
     layer.prefix = "layer"
     layer.is_pcp_decode_sharded = True
+    layer.recoverssm_records = None
     layer.pcp_size, layer.pcp_rank = 2, rank
     layer.projection_tp = None
     layer.local_projection_size, layer.local_num_heads, layer.head_dim = 2, 1, 2

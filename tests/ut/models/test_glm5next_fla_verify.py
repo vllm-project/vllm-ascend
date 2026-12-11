@@ -1,0 +1,258 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import sys
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+import vllm_ascend.models.glm5next.kda as model_kda
+
+HEADS, DIM, WINDOW = 64, 128, 6
+CHANNELS = HEADS * DIM
+
+
+def pd_operator(
+    qkv,
+    g1,
+    beta,
+    g2,
+    conv_taps,
+    conv_history,
+    a_log,
+    dt_bias,
+    norm_weight,
+    checkpoint,
+    query_start_loc,
+    state_indices,
+    conv_num_accepted,
+    correction,
+    key_gate,
+    decay_cache,
+    normalized_key_cache,
+    *,
+    lower_bound=-5.0,
+    norm_eps=1e-6,
+):
+    return g2 + 2
+
+
+def make_layer(capacity=6, dtype=torch.float32):
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.prefix, layer.tp_size = "kda", 1
+    layer.local_num_heads, layer.head_dim = HEADS, DIM
+    layer.local_projection_size = CHANNELS
+    layer.is_pcp_decode_sharded = layer._conv_state_dim_first = False
+    layer._use_fla_verify, layer._merged_conv_weight = True, None
+    layer.kda_lower_bound = -5.0
+    layer.A_log, layer.dt_bias = torch.zeros(1, 1, HEADS, 1), torch.zeros(CHANNELS)
+    layer.o_norm = Mock(side_effect=lambda core, gate: core)
+    layer.o_norm.weight, layer.o_norm.eps = torch.ones(DIM), 1e-6
+    layer.conv1d = SimpleNamespace(weight=torch.full((3 * CHANNELS, 1, 4), 1.003))
+    layer.kv_cache = (
+        torch.empty(5, WINDOW + 2, 3 * CHANNELS, dtype=torch.bfloat16),
+        torch.empty(5, HEADS, DIM, DIM, dtype=dtype),
+    )
+    layer.recoverssm_records = SimpleNamespace(
+        correction=torch.empty(2, HEADS, WINDOW, DIM),
+        key_gate=torch.empty(2, HEADS, WINDOW, 2 * DIM, dtype=torch.bfloat16),
+        decay_cache=torch.empty(2, HEADS, WINDOW, DIM, dtype=torch.bfloat16),
+        normalized_key_cache=torch.empty(2, HEADS, WINDOW, DIM, dtype=torch.bfloat16),
+    )
+    projections = (
+        torch.zeros(capacity, 3 * CHANNELS, dtype=torch.bfloat16),
+        torch.zeros(1, capacity, HEADS, DIM, dtype=torch.bfloat16),
+        torch.zeros(1, capacity, HEADS, dtype=torch.bfloat16),
+        torch.ones(capacity, HEADS, DIM, dtype=torch.bfloat16),
+    )
+    layer._verify_conv_weight = torch.zeros(4, 3 * CHANNELS, dtype=torch.bfloat16)
+    layer._verify_norm_weight = layer.o_norm.weight.clone()
+    layer._fla_verify_op = pd_operator
+    layer.projection_tp = SimpleNamespace(project=lambda *_: projections)
+    layer.o_proj = Mock(side_effect=lambda x: (x + 3,))
+    meta = SimpleNamespace(
+        num_spec_decodes=2,
+        num_decodes=0,
+        num_prefills=0,
+        num_actual_tokens=6,
+        spec_query_start_loc=torch.tensor([0, 1, 6], dtype=torch.int32),
+        spec_state_indices_tensor=torch.tensor([[3, 0], [1, 0]], dtype=torch.int32),
+        spec_decode_metadata=SimpleNamespace(
+            spec_causal_conv1d=SimpleNamespace(num_accepted_tokens=torch.tensor([1, 2], dtype=torch.int32))
+        ),
+    )
+    return layer, meta, projections
+
+
+def context(monkeypatch, layer, meta, events):
+    monkeypatch.setattr(model_kda, "get_forward_context", lambda: SimpleNamespace(attn_metadata={layer.prefix: meta}))
+    monkeypatch.setattr(model_kda, "wait_for_kv_layer_from_connector", lambda _: events.append("wait"))
+    monkeypatch.setattr(model_kda, "maybe_save_kv_layer_to_connector", lambda *_: events.append("save"))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("capacity,buffered", [(6, False), (192, True)])
+def test_17_arguments_aliases_order_and_output_buffer(monkeypatch, dtype, capacity, buffered):
+    layer, meta, projections = make_layer(capacity, dtype)
+    events = []
+    context(monkeypatch, layer, meta, events)
+    layer.projection_tp.project = lambda *_: (events.append("projection") or projections)
+    records = layer.recoverssm_records
+    expected = (
+        *projections,
+        layer._verify_conv_weight,
+        layer.kv_cache[0],
+        layer.A_log.reshape(-1),
+        layer.dt_bias,
+        layer._verify_norm_weight,
+        layer.kv_cache[1],
+        meta.spec_query_start_loc,
+        meta.spec_state_indices_tensor[:, 0],
+        meta.spec_decode_metadata.spec_causal_conv1d.num_accepted_tokens,
+        records.correction,
+        records.key_gate,
+        records.decay_cache,
+        records.normalized_key_cache,
+    )
+
+    def verify(*args, **kwargs):
+        events.append("verify")
+        assert len(args) == 17
+        for actual, wanted in zip(args, expected):
+            assert actual.data_ptr() == wanted.data_ptr()
+            assert actual.shape == wanted.shape and actual.stride() == wanted.stride()
+        assert kwargs == {"lower_bound": -5.0, "norm_eps": 1e-6}
+        return pd_operator(*args, **kwargs)
+
+    layer._fla_verify_op = verify
+    layer.o_proj = Mock(side_effect=lambda x: (events.append("o_projection") or x + 3,))
+    hidden = torch.zeros(6, CHANNELS, dtype=torch.bfloat16)
+    out = torch.empty_like(hidden) if buffered else None
+    result = layer._forward(hidden, out)
+    assert events == ["projection", "wait", "verify", "save", "o_projection"]
+    assert layer.o_norm.call_count == 0 and (result is None) == buffered
+    torch.testing.assert_close(out if buffered else result, torch.full_like(hidden, 6))
+    assert layer.o_proj.call_args.args[0].shape == (capacity, CHANNELS)
+
+
+def test_regular_projections_still_precede_verify(monkeypatch):
+    layer, meta, projections = make_layer()
+    context(monkeypatch, layer, meta, [])
+    layer.projection_tp = None
+    combined = torch.cat(
+        (projections[0], projections[2].reshape(6, HEADS), torch.zeros(6, 2 * DIM, dtype=torch.bfloat16)), dim=-1
+    )
+    layer.in_proj_qkvbfg_a = Mock(return_value=(combined,))
+    layer.f_b_proj = Mock(return_value=(projections[1].reshape(6, CHANNELS),))
+    layer.g_b_proj = Mock(return_value=(projections[3].reshape(6, CHANNELS),))
+    result = layer._forward(torch.zeros(6, CHANNELS, dtype=torch.bfloat16), None)
+    assert layer.in_proj_qkvbfg_a.call_count == layer.f_b_proj.call_count == layer.g_b_proj.call_count == 1
+    torch.testing.assert_close(result, torch.full_like(result, 6))
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "prefill",
+        "decode",
+        "disabled",
+        "norm_missing",
+        "records_missing",
+        "decay_missing",
+        "key_missing",
+        "starts_missing",
+        "pages_missing",
+        "accepted_missing",
+        "state_dtype",
+        "history_dtype",
+        "ds_layout",
+        "insufficient_rows",
+        "too_many_tokens",
+        "no_metadata",
+    ],
+)
+def test_ineligible_batch_uses_original_core(monkeypatch, reason):
+    layer, meta, _ = make_layer()
+    if reason in ("prefill", "decode"):
+        setattr(meta, "num_prefills" if reason == "prefill" else "num_decodes", 1)
+    elif reason in ("disabled", "norm_missing"):
+        setattr(layer, "_verify_conv_weight" if reason == "disabled" else "_verify_norm_weight", None)
+    elif reason == "records_missing":
+        layer.recoverssm_records = None
+    elif reason in ("decay_missing", "key_missing"):
+        setattr(layer.recoverssm_records, "decay_cache" if reason == "decay_missing" else "normalized_key_cache", None)
+    elif reason in ("starts_missing", "pages_missing"):
+        setattr(meta, "spec_query_start_loc" if reason == "starts_missing" else "spec_state_indices_tensor", None)
+    elif reason == "accepted_missing":
+        meta.spec_decode_metadata.spec_causal_conv1d.num_accepted_tokens = None
+    elif reason == "state_dtype":
+        layer.kv_cache = (layer.kv_cache[0], layer.kv_cache[1].half())
+    elif reason == "history_dtype":
+        layer.kv_cache = (layer.kv_cache[0].float(), layer.kv_cache[1])
+    elif reason == "ds_layout":
+        history, state = layer.kv_cache
+        layer.kv_cache = (history.transpose(1, 2).contiguous(), state)
+        layer._conv_state_dim_first = True
+    elif reason == "insufficient_rows":
+        layer.recoverssm_records.correction = layer.recoverssm_records.correction[:1]
+    elif reason == "too_many_tokens":
+        meta.num_actual_tokens = 7
+    elif reason == "no_metadata":
+        meta = None
+    context(monkeypatch, layer, meta, [])
+    layer._fla_verify_op = Mock(side_effect=AssertionError("ineligible FLA launch"))
+    layer._forward_core = Mock(side_effect=lambda **kw: kw["core_attn_out"].zero_())
+    result = layer._forward(torch.zeros(6, CHANNELS, dtype=torch.bfloat16), None)
+    assert layer._forward_core.call_count == layer.o_norm.call_count == layer.o_proj.call_count == 1
+    layer._fla_verify_op.assert_not_called()
+    torch.testing.assert_close(result, torch.full_like(result, 3))
+
+
+def test_dim_first_view_preserves_sd_physical_history():
+    layer, meta, projections = make_layer()
+    history, state = layer.kv_cache
+    layer.kv_cache = (history.transpose(1, 2), state)
+    layer._conv_state_dim_first = True
+    assert layer._can_pd_verify(*projections, meta)
+
+
+def install_operator(monkeypatch, function):
+    extension = ModuleType("fla_npu.ops.ascendc")
+    extension.npu_glm_kda_pd_verify = function
+    monkeypatch.setitem(sys.modules, extension.__name__, extension)
+
+
+def test_tap_rounding_and_norm_weight_refit_preserve_addresses(monkeypatch):
+    layer, _, _ = make_layer()
+    layer._verify_norm_weight = None
+    install_operator(monkeypatch, pd_operator)
+    layer.process_weights_after_loading(torch.bfloat16)
+    taps, norm = layer._verify_conv_weight, layer._verify_norm_weight
+    assert taps is layer._merged_conv_weight
+    assert taps.dtype == torch.bfloat16 and norm.dtype == torch.float32
+    torch.testing.assert_close(taps, layer.conv1d.weight.squeeze(1).T.bfloat16())
+    assert not torch.equal(taps.float(), layer.conv1d.weight.squeeze(1).T)
+    layer.conv1d.weight.add_(1)
+    layer.o_norm.weight.add_(2)
+    layer.process_weights_after_loading(torch.bfloat16)
+    assert layer._verify_conv_weight is taps and layer._verify_norm_weight is norm
+    torch.testing.assert_close(taps, layer.conv1d.weight.squeeze(1).T.bfloat16())
+    torch.testing.assert_close(norm, layer.o_norm.weight)
+
+
+def test_incompatible_operator_signature_is_rejected(monkeypatch):
+    install_operator(monkeypatch, lambda: None)
+    with pytest.raises(RuntimeError, match="17-tensor PD Verify API"):
+        make_layer()[0].process_weights_after_loading(torch.bfloat16)
+
+
+def test_default_backend_does_not_import_fla(monkeypatch):
+    layer, _, _ = make_layer()
+    layer._use_fla_verify = False
+    layer._verify_conv_weight = layer._verify_norm_weight = None
+    monkeypatch.setitem(sys.modules, "fla_npu.ops.ascendc", None)
+    layer.process_weights_after_loading(torch.bfloat16)
+    assert layer._verify_conv_weight is None and layer._verify_norm_weight is None
