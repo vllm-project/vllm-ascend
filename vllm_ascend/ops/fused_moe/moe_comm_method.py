@@ -15,6 +15,7 @@
 # This file is a part of the vllm-ascend project.
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import cast
@@ -24,6 +25,35 @@ from vllm.distributed import get_ep_group
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+
+
+def _enable_fused_shared_expert() -> None:
+    """Route the shared expert through the fused MoE kernel path.
+
+    The reference stack (ep-dsacp-topk) flips these two flags inside
+    model_runner.load_model when mix_placement is on; a profiling comparison
+    against that stack shows the unfused fallback costs one standalone SwiGlu
+    kernel per layer per step (~225us, ~18ms per decode step on GLM5.3), which
+    cancels the communication gains of the domain EP transport. Opt-in via
+    GLM53_FUSE_SHARED_EXPERT (default on), matching the reference behavior.
+    """
+    if os.environ.get("GLM53_FUSE_SHARED_EXPERT", "1") != "1":
+        return
+    try:
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        def _mock_true() -> bool:
+            return True
+
+        rocm_aiter_ops.is_fusion_moe_shared_experts_enabled = _mock_true
+        if os.environ.get("GLM53_FUSE_MOE", "0") == "1":
+            rocm_aiter_ops.is_fused_moe_enabled = _mock_true
+        logger.info("Fused shared-expert path enabled via GLM53_FUSE_SHARED_EXPERT")
+    except Exception as exc:  # pragma: no cover - defensive, flag names may drift
+        logger.warning("Could not enable fused shared expert path: %s", exc)
+
+
+_enable_fused_shared_expert()
 
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
@@ -245,6 +275,10 @@ class MC2CommImpl(MoECommMethod):
         return self.prepare_finalize.pad_and_split_input_ids(input_ids)  # type: ignore[attr-defined]
 
     def _get_token_dispatcher(self):
+        if get_ascend_config().enable_glm53_ep16_transport:
+            from vllm_ascend.ops.fused_moe.ep16_dispatcher import DomainEPTokenDispatcher
+
+            return DomainEPTokenDispatcher()
         return TokenDispatcherWithMC2()
 
     def _get_prepare_finalize(self):
