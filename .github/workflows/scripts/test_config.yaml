@@ -51,7 +51,7 @@ curated_tests:
     - tests/e2e/pull_request/four_card/test_engram_registration_performance.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py
-    - tests/e2e/pull_request/four_card/test_deepseek_v41_pd_a5.py
+    - tests/e2e/pull_request/four_card/test_deepseek_v41_mixed_a5.py
     - tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5.py
     - tests/e2e/pull_request/one_card/test_flash_attn_precision.py
     - tests/e2e/pull_request/one_card/test_swiglu_mx_quant.py
@@ -122,8 +122,8 @@ accuracy_tests:
 # for files whose name contains ``_310p``.
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
-  # V4.1 FP4/FP8 and HIXL resources require four Ascend 950 devices.
-  tests/e2e/pull_request/four_card/test_deepseek_v41_pd_a5\.py$:
+  # V4.1 mixed serving uses native FP4/FP8 on four Ascend 950 devices.
+  tests/e2e/pull_request/four_card/test_deepseek_v41_mixed_a5\.py$:
     default: a5-4
   # Step5's IndexerRegionScore implementation requires Ascend 950.
   # TP2 uses two devices on the smallest available A5 runner.
