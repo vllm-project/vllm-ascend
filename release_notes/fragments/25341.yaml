@@ -1,0 +1,5 @@
+pr: 25341
+entries:
+  - category: performance
+    text: Reduced Kimi K3.1 speculative decode work by fusing the receive-side QKV and beta reorder with KDA Conv1d. Supports local TP8 and TP16 on A3.
+    hardware: [A3]
