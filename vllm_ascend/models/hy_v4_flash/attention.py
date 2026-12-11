@@ -32,7 +32,7 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows, pack_c8_components
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
 from vllm_ascend.models.hy_v4_flash.config import (
@@ -60,6 +60,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
 from vllm_ascend.ops.triton.hy_v4_flash.cache import (
     PackedC8KV,
     cache_slots,
+    dequantize_c8_rows,
     gather_paged_field,
     supports_paged_cache_copy,
     write_packed_cache_rows,

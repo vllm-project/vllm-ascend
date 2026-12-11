@@ -8,13 +8,13 @@ pytest.importorskip("torch_npu")
 pytest.importorskip("cann_ops_transformer")
 
 from vllm_ascend.device.device_config import is_950  # noqa: E402
-from vllm_ascend.hisparse.c8 import dequantize_c8_rows  # noqa: E402
 from vllm_ascend.models.hy_v4_flash.compressed_indexer import (  # noqa: E402
     pack_c8_li_rows,
     prepare_tail,
     select_many_c8,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8  # noqa: E402
+from vllm_ascend.ops.triton.hy_v4_flash.cache import dequantize_c8_rows  # noqa: E402
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import (  # noqa: E402
     copy_pool_keys,
     refresh_pages,

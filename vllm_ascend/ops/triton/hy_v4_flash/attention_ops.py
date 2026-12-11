@@ -14,9 +14,9 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.ops.triton.hy_v4_flash import cache, indexpool_ops
-from vllm_ascend.ops.triton.hy_v4_flash.cache import PackedC8KV
+from vllm_ascend.ops.triton.hy_v4_flash.cache import PackedC8KV, dequantize_c8_rows
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 if TYPE_CHECKING:
