@@ -1,0 +1,9 @@
+pr: 25294
+entries:
+  - category: bugfix
+    text: >-
+      Fixed static-kernel compilation silently skipping captured speculative
+      decode ACLGraph shapes and compiling unused rounded shapes when
+      `enable_static_kernel=True` is combined with `FULL_AND_PIECEWISE` or
+      `FULL_DECODE_ONLY` speculative decoding (including adaptive verification).
+      Users do not need to change any configuration flags.
