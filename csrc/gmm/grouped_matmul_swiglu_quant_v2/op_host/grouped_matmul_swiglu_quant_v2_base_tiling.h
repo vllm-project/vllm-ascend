@@ -66,6 +66,7 @@ private:
     int64_t tuningConfig_ = 0;
     float swigluLimtPtr_ = 0.0f;
     bool isA8W4MSD_ = false;
+    bool useA8W4PreNz_ = false;
     bool isA4W4_ = false;
     bool isNz_ = false;
     bool isWeightTrans_ = false;
