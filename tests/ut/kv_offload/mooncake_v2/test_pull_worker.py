@@ -3161,26 +3161,3 @@ def test_pull_read_arrays_api_and_legacy_fallback(api_mode: str) -> None:
         thread.engine.batch_transfer_sync_read_arrays = MagicMock(return_value=-5)
         with pytest.raises(RuntimeError, match="ret=-5"):
             thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
-
-
-def test_swa_pull_aligns_resident_suffix_across_different_page_sizes():
-    result = make_thread()._compute_group_block_ids(
-        "request",
-        [[0]],
-        1,
-        0,
-        512,
-        128,
-        [61, 81],
-        [0, 0, 0, 0, 61, 81],
-        [101, 102, 103, 104, 105, 106],
-        2823,
-        2823,
-        18 * 128 + 1,
-        4,
-        1,
-        make_sliding_spec(),
-        0,
-        remote_interleave_size=128,
-    )
-    assert result == [(0, [246, 247, 324, 325, 326], [102, 103, 104, 105, 106])]

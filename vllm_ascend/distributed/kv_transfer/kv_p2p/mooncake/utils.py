@@ -21,6 +21,7 @@ import torch
 import zmq
 from vllm import envs
 from vllm.logger import logger
+from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_socket
 
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
@@ -49,34 +50,30 @@ def align_swa_blocks(
     remote_scale: int,
     start_token: int,
     end_token: int,
-) -> tuple[list[int], list[int]]:
-    """Intersect resident SWA suffixes in absolute kernel blocks, not scheduler pages."""
-    if min(local_scale, remote_scale, local_page_size, remote_page_size) <= 0:
-        raise ValueError("Mooncake SWA requires positive block sizes and scales")
-    kernel_size, remainder = divmod(local_page_size, local_scale)
-    if remainder or remote_page_size != remote_scale * kernel_size:
+) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
+    """Map the shared sliding-window interval to physical blocks on both workers."""
+    block_size, remainder = divmod(local_page_size, local_scale)
+    if remainder or remote_page_size != remote_scale * block_size:
         raise ValueError("Mooncake SWA requires the same P/D kernel block size")
-    if end_token <= start_token:
-        return [], []
-    first = max(local_origin * local_scale, remote_origin * remote_scale, start_token // kernel_size)
+    first = max(local_origin * local_scale, remote_origin * remote_scale, start_token // block_size)
     stop = min(
         (local_origin + len(local_blocks)) * local_scale,
         (remote_origin + len(remote_blocks)) * remote_scale,
-        (end_token + kernel_size - 1) // kernel_size,
+        cdiv(end_token, block_size),
     )
-    local_ids, remote_ids = [], []
-    for pos in range(first, stop):
-        lp, lo = divmod(pos, local_scale)
-        rp, ro = divmod(pos, remote_scale)
-        local = local_blocks[lp - local_origin]
-        remote = remote_blocks[rp - remote_origin]
-        # A clipped window may still contain leading null padding. Never copy
-        # from or into the shared null page, including its nonzero offsets.
-        if not local or not remote:
-            continue
-        local_ids.append(local * local_scale + lo)
-        remote_ids.append(remote * remote_scale + ro)
-    return local_ids, remote_ids
+    count = max(0, stop - first) if start_token < end_token else 0
+
+    def expand(blocks, origin, scale):
+        page, offset = divmod(first, scale)
+        begin = page - origin
+        pages = np.asarray(blocks[begin : begin + cdiv(offset + count, scale)], dtype=np.uint64)
+        return (pages[:, None] * scale + np.arange(scale, dtype=np.uint64)).ravel()[offset : offset + count]
+
+    local = expand(local_blocks, local_origin, local_scale)
+    remote = expand(remote_blocks, remote_origin, remote_scale)
+    # All offsets of logical page zero are padding.
+    resident = (local >= local_scale) & (remote >= remote_scale)
+    return local[resident], remote[resident]
 
 
 def truncate_request_for_prefill(request, *, hash_block_size: int | None = None, lookahead: int = 0) -> None:

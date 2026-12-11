@@ -812,7 +812,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     local_ids = (local_ids[:, None] * np.uint64(local_scale) + offsets).reshape(-1)
                     remote_ids = (remote_ids[:, None] * np.uint64(remote_scale) + offsets).reshape(-1)
             else:
-                local_kernel_ids, remote_kernel_ids = align_swa_blocks(
+                local_ids, remote_ids = align_swa_blocks(
                     local_blocks,
                     remote_blocks,
                     local_origin,
@@ -824,8 +824,6 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     max(start, remote_end - spec.num_retained_tokens),
                     end,
                 )
-                local_ids = np.asarray(local_kernel_ids, dtype=np.uint64)
-                remote_ids = np.asarray(remote_kernel_ids, dtype=np.uint64)
         else:
             local_scale = self.transfer_metadata.block_size_scales[local_index][0]
             remote_scale = pp.block_size_scales[remote_index][0]

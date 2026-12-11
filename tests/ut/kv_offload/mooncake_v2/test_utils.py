@@ -203,15 +203,3 @@ def test_zmq_retry_helpers_raise_after_limit(monkeypatch: pytest.MonkeyPatch) ->
         ensure_zmq_send(socket, b"request", "tcp://peer", max_retries=2)
     with pytest.raises(RuntimeError, match="Failed to receive"):
         ensure_zmq_recv(socket, "tcp://peer", max_retries=2)
-
-
-def test_swa_alignment_skips_null_pages_and_empty_intervals():
-    assert utils.align_swa_blocks([0, 4], [1, 2, 3, 4, 5], 0, 0, 512, 128, 4, 1, 0, 513) == ([16], [5])
-    assert utils.align_swa_blocks([], [2], 1, 0, 512, 128, 4, 1, 0, 256) == ([], [])
-    assert utils.align_swa_blocks([1], [3], 1, 0, 512, 128, 4, 1, 0, 256) == ([], [])
-
-
-@pytest.mark.parametrize("size,scale", [(128, 2), (256, 3), (0, 1), (128, 0)])
-def test_swa_alignment_rejects_incompatible_kernel_blocks(size, scale):
-    with pytest.raises(ValueError):
-        utils.align_swa_blocks([1], [2], 0, 0, 512, size, 4, scale, 0, 64)

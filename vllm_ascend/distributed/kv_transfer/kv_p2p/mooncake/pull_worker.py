@@ -936,7 +936,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     remote_group_block_ids[start_idx - remote_start_idx :], remote_block_size_scale
                 )
             else:
-                local_kernel_block_ids, remote_kernel_block_ids = align_swa_blocks(
+                local_ids, remote_ids = align_swa_blocks(
                     local_group_block_ids,
                     remote_group_block_ids,
                     local_unhashed_start_idx,
@@ -948,6 +948,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     num_computed_tokens,
                     remote_num_prompt_tokens,
                 )
+                local_kernel_block_ids, remote_kernel_block_ids = local_ids.tolist(), remote_ids.tolist()
         elif full_attention:
             if is_dcp_transfer:
                 local_kernel_block_size = local_block_size // local_block_size_scale
