@@ -89,9 +89,13 @@ is BF16. The INT8 option requires PP=1 and DCP=1 with KV transfer, KVPP and spar
 
 Each attention layer gathers its selected G64 rows in mode 1 for every batch size.
 Build and install the G64 kernel and OPP from the same checkout as the Python worker.
-Run `PYTHONPATH=.:${PYTHONPATH:-} python benchmarks/check_dsv41_h8_int8.py` from the repository root
-on A2 to compare the outputs of all 38 attention layers in the two-slot pool
-against independent CPU dequantization and attention.
+On one A2 or A3 device, compare the outputs of all 38 attention layers in the
+two-slot pool against independent CPU dequantization and attention.
+
+```bash
+python -m pytest -q \
+    tests/e2e/nightly/single_node/ops/singlecard_ops/test_sparse_flash_mla.py::test_g64_attention_matches_cpu_reference
+```
 
 With INT8 enabled, all cache groups allocate block IDs from one pool. The four long KV sources
 and their indexers occupy two physical slots. With 128-token blocks, each
