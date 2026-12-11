@@ -89,32 +89,20 @@ public:
     }
 
 private:
-    __aicore__ inline void LoadStateToL1(AscendC::LocalTensor<bfloat16_t>& dst, int64_t start_row)
+    __aicore__ inline void LoadToL1(AscendC::LocalTensor<bfloat16_t>& dst,
+                                    const AscendC::GlobalTensor<bfloat16_t>& src,
+                                    uint16_t rows, uint16_t c0_stride)
     {
         AscendC::Nd2NzParams params;
         params.ndNum = 1;
-        params.nValue = kStateN;
+        params.nValue = rows;
         params.dValue = 128;
         params.srcNdMatrixStride = 0;
         params.srcDValue = 128;
-        params.dstNzC0Stride = kStateN;
+        params.dstNzC0Stride = c0_stride;
         params.dstNzNStride = 1;
         params.dstNzMatrixStride = 0;
-        AscendC::DataCopy(dst, state_[start_row * 128], params);
-    }
-
-    __aicore__ inline void LoadQkToL1(AscendC::LocalTensor<bfloat16_t>& dst, int64_t job)
-    {
-        AscendC::Nd2NzParams params;
-        params.ndNum = 1;
-        params.nValue = 8;
-        params.dValue = 128;
-        params.srcNdMatrixStride = 0;
-        params.srcDValue = 128;
-        params.dstNzC0Stride = 16;
-        params.dstNzNStride = 1;
-        params.dstNzMatrixStride = 0;
-        AscendC::DataCopy(dst, packed_[job * 1024], params);
+        AscendC::DataCopy(dst, src, params);
     }
 
     __aicore__ inline void ProcessCube()
@@ -146,7 +134,7 @@ private:
             const int32_t base = slots_.GetValue((1 + core_row) * 4 + 1);
             if (raw > 0 && raw < pages_) {
                 auto dst = state_l1[0];
-                LoadStateToL1(dst, static_cast<int64_t>(base) + head_start);
+                LoadToL1(dst, state_[(static_cast<int64_t>(base) + head_start) * 128], kStateN, kStateN);
             }
         }
 
@@ -164,9 +152,9 @@ private:
                 if (!prefetch_state_) {
                     const int32_t base = slots_.GetValue((1 + row) * 4 + 1);
                     auto dst = state_l1[0];
-                    LoadStateToL1(dst, static_cast<int64_t>(base) + (job % num_k_heads_) * kStateN);
+                    LoadToL1(dst, state_[(static_cast<int64_t>(base) + (job % num_k_heads_) * kStateN) * 128], kStateN, kStateN);
                 }
-                LoadQkToL1(qk_l1, job);
+                LoadToL1(qk_l1, packed_[job * 1024], 8, 16);
             }
             SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID5);
             WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID5);
@@ -179,7 +167,7 @@ private:
                 const int32_t next_base = slots_.GetValue((1 + next_row) * 4 + 1);
                 if (next_raw > 0 && next_raw < pages_) {
                     auto next_dst = state_l1[((wave + 1) & 1) * kStateElems];
-                    LoadStateToL1(next_dst, static_cast<int64_t>(next_base) + next_head * kStateN);
+                    LoadToL1(next_dst, state_[(static_cast<int64_t>(next_base) + next_head * kStateN) * 128], kStateN, kStateN);
                 }
             }
 
@@ -227,23 +215,18 @@ private:
             }
             if (active) {
                 const int32_t ws = core * kCubeDepth + (wave % kCubeDepth);
-                FixpipeParamsV220 fp_proj;
-                fp_proj.nSize = kStateN;
-                fp_proj.mSize = 16;
-                fp_proj.srcStride = 16;
-                fp_proj.dstStride = kStateN;
-                fp_proj.ndNum = 1;
-                fp_proj.quantPre = QuantMode_t::NoQuant;
-                Fixpipe(yws_[static_cast<int64_t>(ws) * kProjWsElems], proj_l0c, fp_proj);
+                FixpipeParamsV220 fp;
+                fp.nSize = kStateN;
+                fp.mSize = 16;
+                fp.srcStride = 16;
+                fp.dstStride = kStateN;
+                fp.ndNum = 1;
+                fp.quantPre = QuantMode_t::NoQuant;
+                Fixpipe(yws_[static_cast<int64_t>(ws) * kProjWsElems], proj_l0c, fp);
 
-                FixpipeParamsV220 fp_gram;
-                fp_gram.nSize = 16;
-                fp_gram.mSize = 16;
-                fp_gram.srcStride = 16;
-                fp_gram.dstStride = 16;
-                fp_gram.ndNum = 1;
-                fp_gram.quantPre = QuantMode_t::NoQuant;
-                Fixpipe(gws_[static_cast<int64_t>(ws) * 256], gram_l0c, fp_gram);
+                fp.nSize = 16;
+                fp.dstStride = 16;
+                Fixpipe(gws_[static_cast<int64_t>(ws) * 256], gram_l0c, fp);
             }
             CrossCoreSetFlag<2, PIPE_FIX>(5);
             PipeBarrier<PIPE_ALL>();
@@ -257,29 +240,22 @@ private:
         PipeBarrier<PIPE_ALL>();
     }
 
-    template <typename T>
-    __aicore__ inline AscendC::LocalTensor<T> AllocUb(uint32_t count, uint32_t& off)
-    {
-        auto t = ub_.GetWithOffset<T>(count, off);
-        off = (off + count * static_cast<uint32_t>(sizeof(T)) + 31u) & ~31u;
-        return t;
-    }
-
     __aicore__ inline void ProcessVec()
     {
         using namespace AscendC;
+        using gdn_recoverssm::AllocUb;
 
         uint32_t off = 0;
-        auto proj = AllocUb<float>(8 * 256, off);
-        auto gram = AllocUb<float>(256, off);
-        auto gates = AllocUb<float>(48, off);
-        auto keys = AllocUb<bfloat16_t>(512, off);
-        auto values_bf16 = AllocUb<bfloat16_t>(4 * 256, off);
-        auto values = AllocUb<float>(4 * 256, off);
-        auto pred = AllocUb<float>(128, off);
-        auto result = AllocUb<float>(128, off);
-        auto outputs = AllocUb<bfloat16_t>(4 * 256, off);
-        auto records = AllocUb<float>(2 * 4 * 264, off);
+        auto proj = AllocUb<float>(ub_, 8 * 256, off);
+        auto gram = AllocUb<float>(ub_, 256, off);
+        auto gates = AllocUb<float>(ub_, 48, off);
+        auto keys = AllocUb<bfloat16_t>(ub_, 512, off);
+        auto values_bf16 = AllocUb<bfloat16_t>(ub_, 4 * 256, off);
+        auto values = AllocUb<float>(ub_, 4 * 256, off);
+        auto pred = AllocUb<float>(ub_, 128, off);
+        auto result = AllocUb<float>(ub_, 128, off);
+        auto outputs = AllocUb<bfloat16_t>(ub_, 4 * 256, off);
+        auto records = AllocUb<float>(ub_, 2 * 4 * 264, off);
 
         LocalTensor<bfloat16_t> norm_z, norm_weight_bf;
         LocalTensor<float> norm_weight_fp, norm_x, norm_gate, norm_exp, norm_square, norm_reductions,
@@ -291,18 +267,18 @@ private:
         GlobalTensor<float> norm_w_fp_gm;
 
         if (norm_mode_ != 0) {
-            norm_z = AllocUb<bfloat16_t>(4 * 256, off);
-            norm_weight_bf = AllocUb<bfloat16_t>(128, off);
-            norm_weight_fp = AllocUb<float>(128, off);
-            norm_x = AllocUb<float>(4 * 256, off);
-            norm_gate = AllocUb<float>(4 * 256, off);
-            norm_exp = AllocUb<float>(4 * 256, off);
-            norm_square = AllocUb<float>(4 * 256, off);
-            norm_reductions = AllocUb<float>(64, off);
-            norm_rstd_offsets = AllocUb<uint32_t>(8, off);
-            norm_rstd_values = AllocUb<float>(8, off);
-            norm_rstd_blocks = AllocUb<float>(64, off);
-            reduce_tmp = AllocUb<float>(128, off);
+            norm_z = AllocUb<bfloat16_t>(ub_, 4 * 256, off);
+            norm_weight_bf = AllocUb<bfloat16_t>(ub_, 128, off);
+            norm_weight_fp = AllocUb<float>(ub_, 128, off);
+            norm_x = AllocUb<float>(ub_, 4 * 256, off);
+            norm_gate = AllocUb<float>(ub_, 4 * 256, off);
+            norm_exp = AllocUb<float>(ub_, 4 * 256, off);
+            norm_square = AllocUb<float>(ub_, 4 * 256, off);
+            norm_reductions = AllocUb<float>(ub_, 64, off);
+            norm_rstd_offsets = AllocUb<uint32_t>(ub_, 8, off);
+            norm_rstd_values = AllocUb<float>(ub_, 8, off);
+            norm_rstd_blocks = AllocUb<float>(ub_, 64, off);
+            reduce_tmp = AllocUb<float>(ub_, 128, off);
 
             norm_z_gm.SetGlobalBuffer(norm_z_raw_);
             if (norm_weight_fp32_) {

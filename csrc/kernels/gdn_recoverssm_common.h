@@ -7,11 +7,8 @@
 
 namespace gdn_recoverssm {
 
-constexpr int32_t kHeadDim = 128;
-constexpr int32_t kWindow = 4;
 constexpr int32_t kRecordGmPitch = 257;
 constexpr int32_t kRecordUbPitch = 264;
-constexpr float kInvSqrt128 = 0.08838834764831845f;
 
 #if !defined(ASCEND_PLATFORM_310P) && (!defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220))
 
