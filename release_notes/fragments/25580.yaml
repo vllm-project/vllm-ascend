@@ -1,0 +1,4 @@
+pr: 25580
+entries:
+  - category: performance
+    text: GLM-5.3-Flash users can enable TileLang quantized sparse flash attention for eager, disaggregated FP8 prefill on Ascend 950 with ascend_fusion_config.fusion_ops_tilelang_qsfa.
