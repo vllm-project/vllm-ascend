@@ -21,14 +21,9 @@ def validate_replicated_indexer_dcp_topology(tp_size: int, pcp_size: int, dcp_si
         )
 
 
-def dcp_interleave_divides_block_size(interleave: int, block_size: int) -> bool:
-    """Return whether a positive DCP interleave evenly divides a cache block."""
-    return interleave > 0 and block_size % interleave == 0
-
-
 def validate_local_dcp_kernel_interleave(interleave: int, block_size: int, kernel_block_size: int) -> None:
-    """Validate alignment to the resolved Mooncake kernel block size."""
-    if interleave % kernel_block_size:
+    """Validate the DCP interleave against the Mooncake cache and kernel blocks."""
+    if interleave <= 0 or block_size % interleave or interleave % kernel_block_size:
         raise ValueError(
             "Mooncake DCP requires the interleave size to divide the KV cache block size "
             "and be a positive multiple of the kernel block size. "

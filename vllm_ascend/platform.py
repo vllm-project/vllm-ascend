@@ -34,7 +34,6 @@ os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.context_parallel.topology import (
-    dcp_interleave_divides_block_size,
     validate_dcp_kv_transfer_interleave,
     validate_local_dcp_kernel_interleave,
     validate_replicated_indexer_dcp_topology,
@@ -1995,9 +1994,7 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
     # Mooncake pulls attention KV in kernel blocks, so the DCP interleave
     # may be smaller than the manager block. It must divide the manager
     # block size and be a multiple of the kernel block size.
-    hybrid_kernel_interleave = _uses_kimi_fp8_mooncake(vllm_config) and dcp_interleave_divides_block_size(
-        cp_kv_cache_interleave_size, block_size
-    )
+    hybrid_kernel_interleave = _uses_kimi_fp8_mooncake(vllm_config)
     if use_dcp and hybrid_kernel_interleave:
         from vllm.v1.worker.utils import select_common_block_size
 
@@ -2005,7 +2002,7 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
 
         kernel_block_size = select_common_block_size(block_size, [AscendSFABackend])
         validate_local_dcp_kernel_interleave(cp_kv_cache_interleave_size, block_size, kernel_block_size)
-    if kv_transfer_config is not None and use_dcp and not hybrid_kernel_interleave:
+    elif kv_transfer_config is not None and use_dcp:
         validate_dcp_kv_transfer_interleave(cp_kv_cache_interleave_size, block_size)
 
     if use_sparse and use_dcp and cp_kv_cache_interleave_size != block_size and not hybrid_kernel_interleave:

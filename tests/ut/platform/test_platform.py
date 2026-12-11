@@ -232,9 +232,17 @@ def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
 
 
 @pytest.mark.parametrize(
-    "connector,interleave", [("MooncakeConnectorV2", 64), ("MooncakePullConnector", 192), ("MooncakePullConnector", 1)]
+    "connector,interleave",
+    [
+        ("MooncakeConnectorV2", 64),
+        ("MooncakePullConnector", 192),
+        ("MooncakePullConnector", 1),
+        ("MooncakeConnectorV2", 0),
+        ("MooncakePullConnector", -128),
+        ("MooncakeConnectorV2", 512),
+    ],
 )
-def test_kimi_hybrid_pd_rejects_sub_kernel_interleave(connector, interleave):
+def test_kimi_hybrid_pd_rejects_invalid_interleave(connector, interleave):
     config = SimpleNamespace(
         model_config=SimpleNamespace(architecture="KimiK31ForConditionalGeneration"),
         cache_config=SimpleNamespace(block_size=768, cache_dtype="fp8"),
@@ -248,7 +256,7 @@ def test_kimi_hybrid_pd_rejects_sub_kernel_interleave(connector, interleave):
     )
     with (
         patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
-        pytest.raises(ValueError, match="interleave.*kernel block size"),
+        pytest.raises(ValueError, match="Mooncake DCP requires .*kernel block size"),
     ):
         _validate_initial_dcp_kv_interleave(config)
 
