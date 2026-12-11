@@ -3405,6 +3405,18 @@ and endpoints.
 --prefiller-ports {7100..7115} \
 ```
 
+### 9.3 DeepSelect for C1/C2 decode indexing
+
+On Ascend 950, use `--sparse-indexer-topk-backend deep_select`
+to select the optional C1/C2 MQA path. Install the `deep-select-ascend` wheel
+from [deep-build](https://github.com/vllm-ascend/deep-build) in the A5 image. The
+MQA path also requires the matching Ascend DeepGEMM runtime and PP=PCP=DCP=1.
+With multiple pipeline stages or context parallelism enabled, the indexer uses QLI/QSLI.
+
+vLLM Ascend includes the C1 candidate-block kernels from
+[DeepInfer a679bb86](https://github.com/deepseek-ai/DeepInfer/tree/a679bb86ce36e883a98a97733492b686e5b9a08e).
+Install the Ascend builds of TileLang and TileKernels on each C1 worker.
+
 ## 10 FAQ
 
 ### 10.1 How do I enable tool calling and reasoning parsing?

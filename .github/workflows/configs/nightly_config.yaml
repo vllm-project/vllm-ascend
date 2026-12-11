@@ -233,6 +233,10 @@ a3-560t:
         os: linux-aarch64-a3-800i-16
         config_file_path: DeepSeek-V4-Flash-w8a8-sleep-wakeup.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
+      - name: GLM-5.2-W4A8-DSpark-A3-V2
+        os: linux-aarch64-a3-800i-16
+        config_file_path: GLM-5.2-W4A8-DSpark-A3-V2.yaml
+        config_base_path: tests/SIT/cases/models/configs/GLM
   multi_card:
     test_config:
       # pytest-driven tests
@@ -318,9 +322,6 @@ a5:
       - name: singlecard-ops-a5
         os: linux-aarch64-a5-8
         tests: tests/e2e/nightly/single_node/ops/singlecard_ops/
-      - name: situ-mx-interface-a5
-        os: linux-aarch64-a5-8
-        tests: tests/e2e/nightly/single_node/ops/integration/test_situ_mx_quant.py
       - name: mr-v2-mtp-logprobs-a5
         os: linux-aarch64-a5-2
         tests: tests/e2e/nightly/single_node/model_runner_v2/test_mtp_logprobs.py

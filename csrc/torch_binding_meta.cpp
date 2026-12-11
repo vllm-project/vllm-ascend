@@ -6,7 +6,6 @@
 #include <torch_npu/csrc/npu/Module.h>
 #include "acl/acl_base_rt.h"
 #include "utils.h"
-#include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
 
 /*
  * How to write a meta implementation for a custom operator (meta kernel):
@@ -509,26 +508,6 @@ std::tuple<at::Tensor, at::Tensor> npu_rms_norm_cast_meta(
     at::Tensor y_fp32 = at::empty_symint(
         x.sym_sizes(), x.options().dtype(at::kFloat));
     return {y, y_fp32};
-}
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor> qsa_union_inputs_meta(
-    const at::Tensor& compact_indices,
-    const at::Tensor& visible_lengths,
-    const at::Tensor& group_row_map)
-{
-    // dynamic union group count is preserved with sym_size(0).
-    // symbolic-meta-ok: candidate width is fixed by the model's top-k configuration.
-    const int64_t width = checked_qsa_union_width(compact_indices, visible_lengths, group_row_map);
-    const c10::SymInt groups = group_row_map.sym_size(0);
-    at::Tensor union_idx = at::empty_symint(
-        {c10::SymInt(1), groups, c10::SymInt(width)},
-        compact_indices.options());
-    at::Tensor union_count = at::empty_symint(
-        {c10::SymInt(1), groups}, compact_indices.options());
-    at::Tensor exact_mask = at::empty_symint(
-        {c10::SymInt(1), groups, c10::SymInt(width * 4)},
-        compact_indices.options());
-    return {union_idx, union_count, exact_mask};
 }
 
 std::tuple<at::Tensor, at::Tensor> npu_gemma_rms_norm_meta(
@@ -1330,67 +1309,6 @@ std::tuple<at::Tensor, at::Tensor> npu_dequant_swiglu_quant_meta(
     return {y, scale};
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_k2q_csr_meta(
-    const at::Tensor &q2k,
-    const at::Tensor &cu_seqlens,
-    const at::Tensor &cu_block_lens,
-    int64_t order_method,
-    int64_t total_rows,
-    int64_t max_kv,
-    int64_t use_simt,
-    int64_t q_global_offset = 0)
-{
-    (void)cu_seqlens;
-    (void)cu_block_lens;
-    (void)order_method;
-    (void)max_kv;
-    (void)use_simt;
-    (void)q_global_offset;
-
-    TORCH_CHECK(q2k.dim() == 3, "q2k must be 3-D [H, T, topk]");
-    const c10::SymInt H = q2k.sym_size(0);
-    const c10::SymInt T = q2k.sym_size(1);
-    const c10::SymInt topk = q2k.sym_size(2);
-    // ACLGraph capture should pass total_rows explicitly; fallback keeps shape valid.
-    const c10::SymInt tr = total_rows >= 0 ? c10::SymInt(total_rows) : c10::SymInt(1);
-    auto opts = q2k.options().dtype(at::kInt);
-    at::Tensor row_ptr = at::empty_symint(c10::SymDimVector{H, tr + 1}, opts);
-    at::Tensor q_ind = at::empty_symint(c10::SymDimVector{H, T * topk}, opts);
-    at::Tensor slot = at::empty_symint(c10::SymDimVector{H, T * topk}, opts);
-    return std::tuple<at::Tensor, at::Tensor, at::Tensor>(row_ptr, q_ind, slot);
-}
-
-at::Tensor npu_sparse_attention_score_prefill_meta(
-    const at::Tensor &query, const at::Tensor &key, const at::Tensor &value,
-    const at::Tensor &block_table,
-    const at::Tensor &k2q_row_ptr,
-    const at::Tensor &k2q_q_indices,
-    const at::Tensor &k2q_slot_indices,
-    int64_t num_key_value_heads, double scale_value, int64_t block_size,
-    int64_t top_k, int64_t inner_precise,
-    const c10::optional<at::Tensor> &actual_seq_lengths,
-    const c10::optional<at::Tensor> &actual_seq_lengths_kv)
-{
-    (void)key;
-    (void)value;
-    (void)block_table;
-    (void)k2q_row_ptr;
-    (void)k2q_q_indices;
-    (void)k2q_slot_indices;
-    (void)num_key_value_heads;
-    (void)scale_value;
-    (void)block_size;
-    (void)top_k;
-    (void)inner_precise;
-    (void)actual_seq_lengths;
-    (void)actual_seq_lengths_kv;
-    at::ScalarType out_dtype = query.scalar_type();
-    if (query.scalar_type() == at::kFloat8_e4m3fn) {
-        out_dtype = at::kBFloat16;
-    }
-    return at::empty_symint(query.sym_sizes(), query.options().dtype(out_dtype).device(c10::kMeta));
-}
-
 void npu_scatter_nd_update_sk_meta(
     at::Tensor& var,
     const at::Tensor& indices,
@@ -1777,9 +1695,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
              &vllm_ascend::meta::npu_generic_block_sparse_attention_metadata_meta);
     ops.impl("npu_sparse_flash_mla_metadata", &vllm_ascend::meta::npu_sparse_flash_mla_metadata_meta);
     ops.impl("npu_sparse_flash_mla", &vllm_ascend::meta::npu_sparse_flash_mla_meta);
-    ops.impl("npu_k2q_csr", &vllm_ascend::meta::npu_k2q_csr_meta);
-    ops.impl("npu_sparse_attention_score_prefill",
-             &vllm_ascend::meta::npu_sparse_attention_score_prefill_meta);
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm",
              &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_vllm_meta);
     // Fused sparse attention overlap
@@ -1795,7 +1710,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // Add_Rms_Norm_Bias
     ops.impl("npu_add_rms_norm_bias", &vllm_ascend::meta::npu_add_rms_norm_bias_meta);
     ops.impl("npu_rms_norm_cast", &vllm_ascend::meta::npu_rms_norm_cast_meta);
-    ops.impl("qsa_union_inputs", &vllm_ascend::meta::qsa_union_inputs_meta);
     // transpose_kv_cache_by_block
     ops.impl("transpose_kv_cache_by_block", &vllm_ascend::meta::transpose_kv_cache_by_block_meta);
     ops.impl("moe_gating_top_k_hash", &vllm_ascend::meta::moe_gating_top_k_hash_meta);
