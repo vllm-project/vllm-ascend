@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -45,13 +46,33 @@ def test_glm_tail_binding_keeps_registered_tensor_and_wraps_model_cache():
     assert layer.kv_cache[0] is tensor
 
 
-def test_bind_kv_cache_preserves_materialized_attention_tuple() -> None:
-    """Tuple K/V views must not enter tensor-only upstream attention hooks."""
+@pytest.mark.parametrize("use_binding", [False, True])
+def test_bind_kv_cache_to_layers_honors_layer_opt_in(use_binding) -> None:
+    layer_name = "model.layers.0.self_attn"
+    layer = _TensorOnlyAttentionLayer()
+    layer.binds_materialized_kv_cache = use_binding
+    allocated = torch.zeros(2, 1, 4)
+    registered = {layer_name: allocated}
+
+    patch_bind_kv_cache.bind_kv_cache_to_layers(registered, {layer_name: layer})
+
+    assert registered[layer_name] is allocated
+    assert layer.bind_called is use_binding
+    if use_binding:
+        assert layer.kv_cache.shape == (2, 4)
+        assert layer.kv_cache.data_ptr() == allocated.data_ptr()
+    else:
+        assert layer.kv_cache is allocated
+
+
+@pytest.mark.parametrize("container_type", [list, tuple])
+def test_bind_kv_cache_preserves_materialized_attention_views(container_type) -> None:
+    """K/V views must not enter tensor-only hooks without opting in."""
     layer_name = "model.layers.0.self_attn"
     layer = _TensorOnlyAttentionLayer()
     key_cache = torch.zeros(2, 16, 1, 8)
     value_cache = torch.zeros(2, 16, 1, 8)
-    allocated = (key_cache, value_cache)
+    allocated = container_type((key_cache, value_cache))
 
     patch_bind_kv_cache.bind_kv_cache_to_layers(
         {layer_name: allocated},
@@ -60,6 +81,16 @@ def test_bind_kv_cache_preserves_materialized_attention_tuple() -> None:
 
     assert layer.bind_called is False
     assert layer.kv_cache is allocated
+
+
+def test_layer_binding_takes_precedence_over_adapter() -> None:
+    layer = SimpleNamespace(binds_materialized_kv_cache=True, bind_kv_cache=Mock(), kv_cache_adapter=Mock())
+    cache = (torch.empty(0), torch.empty(0))
+
+    patch_bind_kv_cache.bind_kv_cache_to_layers({"attn": cache}, {"attn": layer})
+
+    layer.bind_kv_cache.assert_called_once_with(cache)
+    layer.kv_cache_adapter.assert_not_called()
 
 
 @pytest.mark.parametrize("container_type", [list, tuple])
@@ -85,7 +116,10 @@ def test_bind_kv_cache_accepts_materialized_mamba_states(
 
 
 def test_bind_kv_cache_to_layers_dispatches_unpacking_layers(monkeypatch) -> None:
-    vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
     unpacking_layer = DeepseekV41CacheLayer(vllm_config, "model.layers.0.self_attn", object())
     recorded: list[object] = []
     monkeypatch.setattr(unpacking_layer, "bind_kv_cache", recorded.append)
@@ -107,6 +141,21 @@ def test_bind_kv_cache_to_layers_dispatches_unpacking_layers(monkeypatch) -> Non
     assert recorded == [unpacking_cache]
     assert plain_layer.bind_called is False
     assert plain_layer.kv_cache is plain_cache
+
+
+def test_bind_kv_cache_to_layers_unpacks_hy4_attention() -> None:
+    from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
+
+    layer = AscendHYV4FlashAttention.__new__(AscendHYV4FlashAttention)
+    cache = torch.zeros(2, 1, 4, 8)
+    layer_name = "model.layers.0.self_attn"
+
+    patch_bind_kv_cache.bind_kv_cache_to_layers(
+        {layer_name: (cache,)},
+        {layer_name: layer},
+    )
+
+    assert layer.kv_cache is cache
 
 
 def test_patch_bind_kv_cache_does_not_expose_legacy_bind_kv_cache() -> None:

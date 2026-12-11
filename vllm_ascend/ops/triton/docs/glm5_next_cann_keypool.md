@@ -9,9 +9,9 @@
 - **Algorithm flow**:
     1. `build_tail_slot_mapping` reconstructs circular slots because the generic `CircularBufferSpec` does not provide framework slot mapping. `_tail_slot_mapping_kernel` uses one program per request, looping over fixed 256-token tiles, plus one program that serially fills padding with -1. `AscendIndexerKPoolTailMetadataBuilder` calls the wrapper for ordinary metadata and, when needed, PCP write metadata; target, graph-capture and drafting paths reuse it.
     2. `_build_keypool_metadata_kernel` has two modes, exposed by `build_keypool_metadata` and `build_tail_inputs`. They build compressed request boundaries/slots and raw-tail read/write addresses once per metadata build. The resulting buffers are reused across layers. Completed pools retain their compact output row even when their cache slot is evicted.
-    3. After CANN `KeyPool` has consumed the old tail, `_write_keypool_caches_kernel` writes the raw FP32 tail and completed pooled keys in one launch. FP8 keys are quantized in the kernel; INT8 keys and FP16 scales are prepared by the backend. Non-MTP reads updated CANN state; MTP writes retained projected key/gate rows so rejected candidates can be overwritten after logical rollback.
+    3. After CANN `KeyPool` has consumed the old tail, `_write_keypool_caches_kernel` writes the raw FP32 tail and completed pooled keys in one launch. FP8 keys are quantized in the kernel; INT8 keys and FP16 scales are prepared by the backend. Non-MTP reads updated CANN state; MTP writes retained projected key/gate rows so rejected candidates can be overwritten after logical rollback. Both projections may live in one fused buffer; the write follows their row strides instead of requiring two contiguous halves.
     4. BF16 and FP8 use the shared `pool_key_indexer_nonempty` adapter to append one sentinel request and clamp empty pooled histories before CANN selection. The GLM backend quantizes FP8 queries after padding. INT8 calls the CANN operator directly and requires a build that supports empty completed-pool history.
-    5. `_pack_indices_kernel` preserves the selected history, appends the causal tail and clears padded rows/alignment columns in one launch. It can write directly into the SFA output buffer.
+    5. `_pack_indices_kernel` copies selected token IDs or expands selected pool IDs into token IDs, appends each query's causal tail and clears padded rows and alignment columns in one launch. It can write directly into the SFA output buffer.
 - **Supported modes**: Eager execution and fixed-shape NPU graph capture/replay.
 
 ## Parameters
@@ -76,7 +76,7 @@ The 256-token tile is a fixed power of two for `tl.arange` and bounds the per-pr
 | --- | --- | --- | --- | --- |
 | `tail` | Input/output | Request-owned raw key/gate ring, `[Ntail,C,2D]` | FP32 | ND; padded page stride supported |
 | `cache` | Input/output | Completed pooled keys, `[Ncache,B,1,D]` | BF16, FP8 E4M3FN or INT8 | ND; padded block stride supported |
-| `key`, `gate` | Input | MTP retained projections, each `[R*W,D]`; both `None` for non-MTP | FP32 or `None` | Contiguous ND |
+| `key`, `gate` | Input | MTP retained key/gate projections; both `None` for non-MTP. Accepts either one fused `[R*W,2D]` FP32 buffer (key = columns `[0,D)`, gate = columns `[D,2D)`, both row stride `2D`) or a contiguous `[R*W,D]` layer-normed key with a gate view whose row stride is `2D` | FP32 or `None` | ND; key/gate row stride supported |
 | `scale_cache` | Optional output | Managed per-pool descales, `[Ncache,B,1]`; absent for BF16 | FP32 for FP8; FP16 for INT8 | ND; padded block stride supported |
 | `pooled` | Input | Completed-pool vectors, `[Q,D]`; already quantized for INT8 | BF16 or INT8 | ND; row stride supported |
 | `pooled_scales` | Optional input | One FP16 scale per INT8 completed pooled row, `[Q]` | FP16 or `None` | ND, contiguous |
@@ -89,12 +89,15 @@ The 256-token tile is a fixed power of two for `tl.arange` and bounds the per-pr
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `indices` | Input/output | CANN token indices, `[T,I]`; reused in place when `output_buffer=None` | int32 | ND; padded row stride, contiguous columns |
+| `indices` | Input/output | Selected history IDs, `[T,I]`. Each entry is a token ID by default or a global pool ID when `pooled_indices=True`. | int32 | ND; padded row stride, contiguous columns |
 | `metadata` | Input | `positions[T]`, `cum_query_lens[R]` | int64 | Contiguous ND |
 | `topk` | Attribute | Maximum selected history tokens, a positive multiple of `P` | int | Scalar |
 | `pool_size` | Attribute | `P` | int | Scalar |
-| `output_buffer` | Optional output | Existing `[capacity,O]` SFA buffer; defaults to `indices` | int32 or `None` | ND; padded row stride, contiguous columns |
+| `output_buffer` | Optional output | Existing `[capacity,O]` SFA buffer. When omitted, token-ID mode writes into `indices` and pool-ID mode allocates a separate `[T,topk+P-1]` buffer. | int32 or `None` | ND; padded row stride, contiguous columns |
+| `pooled_indices` | Keyword-only attribute | Defaults to `False`. The DCP indexer sets this to `True` after merging the selected pool IDs across ranks. Pool ID `g` expands to token IDs `g*P` through `g*P+P-1`. A negative pool ID yields `P` entries of `-1`. | bool | Scalar |
 | Return value | Output | Logical token indices, `[T,1,topk+P-1]`; unused entries are -1 | int32 | View into the output buffer |
+
+For example, with `pooled_indices=True`, `P=4` and `topk=8`, a query at position 18 with selected pool IDs `[3, -1]` produces `[12, 13, 14, 15, -1, -1, -1, -1, 16, 17, 18]`. The final three tokens belong to that query's incomplete pool. At position 19 the pool is complete, so the same selection has no tail and the last three entries are `-1`.
 
 ## Constraints
 
@@ -103,10 +106,10 @@ The 256-token tile is a fixed power of two for `tl.arange` and bounds the per-pr
 - BF16 remains the default. INT8 requires Ascend A3, matching managed FP16 scale storage, and a CANN `PoolKeyIndexer` build that accepts an empty completed-pool history without a dummy request.
 - Queries are contiguous within each request and packed in request order. Normalize a negative query boundary to `A`, clamp boundaries to `A`, then require nondecreasing boundaries beginning at 0 and ending at `A`. Raw sequence lengths must cover the request's query length; actual positions are nonnegative and consistent with those lengths.
 - Tail blocks are request-local. With `S=num_speculative_tokens`, `get_kpool_tail_ring_capacity` selects `C=P*next_power_of_2(ceil((P+S)/P))`: one power-of-two number of pools covering the open pool plus lookahead. Non-MTP uses `C=P`; for `P=4,S=3`, the ring capacity is 8, not 7. `0<retained_width<=C` when MTP is enabled. `page_rows>=C` and `page_rows*2D==tail.stride(0)` preserve shared page padding.
-- `tail` rows, `cache` tokens and vector columns must be contiguous. Only tail page, compressed block and pooled-vector row strides may include padding. `cache` has exactly one KV head. Metadata output buffers must not overlap unrelated tensors.
+- `tail` rows, `cache` tokens and vector columns must be contiguous. Only tail page, compressed block, pooled-vector and key/gate row strides may include padding. `cache` has exactly one KV head. Metadata output buffers must not overlap unrelated tensors.
 - INT8 `scale_cache` must have shape `cache.shape[:-1]`, and `pooled_scales` must have one value per pooled row. Both must be supplied together; the FP16 scales use the managed cache page stride, so a P/D cache transfer carries keys and scales together. The kernel copies already quantized values and does not compute scales.
 - Invalid tail/pooled destinations are skipped. Valid destinations must be unique within their respective write set; duplicate destinations can race. CANN state and projections must be ready before cache writes. Reads of historical tail rows must finish before any overwrite.
-- Packing requires `R>0` for a nonempty launch, `I>=topk`, output capacity at least `T`, and `O>=topk+P-1`. In-place packing also requires `I>=topk+P-1`. Do not use partially overlapping input/output views. Raw positions and cache addresses use int64; final SFA token indices must fit int32.
+- Packing requires `R>0` for a nonempty launch. To cover the full history selection, the input needs `I>=topk` columns in token-ID mode or `I>=topk/P` columns in pool-ID mode. The output needs at least `T` rows and `topk+P-1` columns, including when the input is reused in place. Do not use partially overlapping input/output views. Raw positions and cache addresses use int64; final SFA token indices must fit int32.
 - Packing clears all output columns for rows beyond the final query end, and clears alignment columns beyond `topk+P-1`. Output rows beyond `T` and unselected cache bytes remain untouched.
 - Metadata handles padded requests, evicted slots and empty source vectors. A fully empty model forward is handled by the caller before index packing. Padding storage must still have the declared capacity.
 - Graph replay requires stable shapes, strides, addresses and scalar attributes. Request lengths, positions, slots and page contents can change in the existing buffers. Metadata is refreshed in capture/replay; cache writes and packing use those refreshed values.
@@ -115,7 +118,7 @@ The 256-token tile is a fixed power of two for `tl.arange` and bounds the per-pr
 ## Origin and Differences
 
 - **Origin**: Developed for the CANN GLM-5.3-Flash pooled-indexer integration, with the same logical slot and tail contract as the existing GLM KPool path. The circular slot formula matches upstream vLLM's `_kpool_tail_slot_mapping_kernel` in `vllm/v1/attention/backends/mla/indexer.py`.
-- **Differences**: Replaces separate boundary conversions, compact-slot construction, tail/cache scatter and output padding operations with fused adapters. The metadata kernel runs in two modes per metadata build. BF16 and FP8 use a trailing sentinel request; INT8 calls CANN directly. Key pooling and TopK scoring remain CANN operations. Tail state remains FP32; completed keys can be BF16, FP8 with FP32 descales, or INT8 with FP16 descales.
+- **Differences**: Replaces separate boundary conversions, compact-slot construction, tail/cache scatter and output padding operations with fused adapters. The metadata kernel runs in two modes per metadata build. BF16 and FP8 use a trailing sentinel request; INT8 calls CANN directly. Key pooling and TopK scoring remain CANN operations. The MTP tail key and gate are projected by one N-concatenated GEMM and written through their row strides. Tail state remains FP32; completed keys can be BF16, FP8 with FP32 descales, or INT8 with FP16 descales.
 - **Circular mapping differences**: Ascend keeps a position nonnegativity predicate and normalizes/clamps each query boundary for graph dummy requests. It fills padding with -1 using a single program. The compared upstream kernel instead forces the last request end to the actual count and copies input padding in independent 256-token programs. The padding results agree when upstream input padding is -1; Ascend does not preserve arbitrary input padding values. The Ascend wrapper uses a caller-owned output buffer and reconstructs actual-token circular slots without relying on generic actual-token slot values.
 
 ## Warmup

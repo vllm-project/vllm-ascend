@@ -13,6 +13,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.engram_gate import fused_engram_gate
 from vllm_ascend.ops.triton.engram_gate_a3 import fused_engram_gate_a3
 
@@ -84,7 +85,7 @@ def test_engram_gate_matches_unfused(tokens, dim, strided, rotated, dtype):
         assert (actual[mask].float() - wrong_basis[mask].float()).abs().max() > 0.05
 
 
-@pytest.mark.skipif(INTERPRET, reason="ACL graphs require NPU execution")
+@pytest.mark.skipif(INTERPRET or not is_950(), reason="MXFP8 ACL graph replay requires Ascend 950 (A5)")
 @torch.inference_mode()
 def test_engram_packed_fetch_masks_dead_heads_and_clears_replayed_padding():
     from vllm_ascend.models.deepseek_v41.engram.edp_buffer import allocate_mxfp8_lookup, stage_mxfp8_lookup

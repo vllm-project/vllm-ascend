@@ -93,7 +93,17 @@ def build_tail_slot_mapping(common, capacity: int, output: torch.Tensor) -> torc
     return slots
 
 
-@triton.jit(do_not_specialize=["tail_rows", "tail_blocks", "cache_blocks", "INPUT_STRIDE", "INPUT_WIDTH"])
+@triton.jit(
+    do_not_specialize=[
+        "tail_rows",
+        "tail_blocks",
+        "cache_blocks",
+        "INPUT_STRIDE",
+        "INPUT_WIDTH",
+        "KEY_STRIDE",
+        "GATE_STRIDE",
+    ]
+)
 def _write_keypool_caches_kernel(
     tail,
     cache,
@@ -122,6 +132,12 @@ def _write_keypool_caches_kernel(
     FP8: tl.constexpr,
     INT8: tl.constexpr,
     BLOCK: tl.constexpr,
+    # Row strides of the key / gate buffers. The tail projection emits either
+    # one fused [N, 2 * HEAD_DIM] buffer serving both halves (stride ==
+    # 2 * HEAD_DIM) or a contiguous layer-normed key plus a strided gate view;
+    # without a tail projection both strides are unused.
+    KEY_STRIDE,
+    GATE_STRIDE,
 ):
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK)
@@ -130,9 +146,9 @@ def _write_keypool_caches_kernel(
         dest = tl.load(writes + input_row).to(tl.int64)
         valid = (dest >= 0) & (dest // PAGE_ROWS < tail_blocks) & (dest % PAGE_ROWS < CAPACITY)
         if SPECULATIVE:
-            k = tl.load(key + row * HEAD_DIM + cols, valid & (cols < HEAD_DIM), other=0)
+            k = tl.load(key + row * KEY_STRIDE + cols, valid & (cols < HEAD_DIM), other=0)
             g = tl.load(
-                gate + row * HEAD_DIM + cols - HEAD_DIM, valid & (cols >= HEAD_DIM) & (cols < 2 * HEAD_DIM), other=0
+                gate + row * GATE_STRIDE + cols - HEAD_DIM, valid & (cols >= HEAD_DIM) & (cols < 2 * HEAD_DIM), other=0
             )
             tail_value = tl.where(cols < HEAD_DIM, k, g)
         else:
@@ -202,6 +218,8 @@ def write_keypool_caches(
         fp8,
         int8,
         triton.next_power_of_2(2 * cache.shape[-1]),
+        key.stride(0) if key is not None else cache.shape[-1],
+        gate.stride(0) if gate is not None else cache.shape[-1],
     )
 
 
@@ -217,6 +235,7 @@ def _pack_indices_kernel(
     POOL_SIZE: tl.constexpr,
     num_reqs,
     OUTPUT_COLS: tl.constexpr,
+    POOLED_INDICES: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -225,7 +244,10 @@ def _pack_indices_kernel(
     position = tl.load(positions + row, valid_row, other=0).to(tl.int64)
     tail_start = (position + 1) // POOL_SIZE * POOL_SIZE
     history = tl.minimum(tail_start, TOPK).to(tl.int32)
-    value = tl.load(indices + row * INPUT_STRIDE + cols, valid_row & (cols < history), other=-1)
+    index_col = cols // POOL_SIZE if POOLED_INDICES else cols
+    value = tl.load(indices + row * INPUT_STRIDE + index_col, valid_row & (cols < history), other=-1)
+    if POOLED_INDICES:
+        value = tl.where(value >= 0, value * POOL_SIZE + cols % POOL_SIZE, -1)
     tail_columns = cols - history
     tail_count = (position + 1 - tail_start).to(tl.int32)
     # Keep wide index vectors in int32: Ascend scalarizes int64 vector
@@ -239,9 +261,14 @@ def _pack_indices_kernel(
     tl.store(output + row * OUTPUT_STRIDE + cols, value, cols < OUTPUT_COLS)
 
 
-def pack_keypool_indices(indices, metadata, topk, pool_size, output_buffer=None):
+def pack_keypool_indices(indices, metadata, topk, pool_size, output_buffer=None, *, pooled_indices=False):
     positions, cumulative = metadata.positions, metadata.cum_query_lens
-    output = indices if output_buffer is None else output_buffer[: indices.shape[0]]
+    if output_buffer is not None:
+        output = output_buffer[: indices.shape[0]]
+    elif pooled_indices:
+        output = indices.new_empty((indices.shape[0], topk + pool_size - 1))
+    else:
+        output = indices
     _pack_indices_kernel[(indices.shape[0],)](
         indices,
         positions,
@@ -253,6 +280,7 @@ def pack_keypool_indices(indices, metadata, topk, pool_size, output_buffer=None)
         pool_size,
         cumulative.numel(),
         output.shape[1],
+        pooled_indices,
         triton.next_power_of_2(output.shape[1]),
     )
     return output[:, : topk + pool_size - 1].unsqueeze(1)

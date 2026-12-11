@@ -1,0 +1,8 @@
+pr: 27408
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 Flash with DeepSelect on Ascend 950 reuses paged MQA
+      row kernels across prefill chunk sizes and request counts. With JIT
+      warmup enabled, workers precompile the supported layouts at startup.
+      With warmup disabled, Triton compiles missing variants on first use.

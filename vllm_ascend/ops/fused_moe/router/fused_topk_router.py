@@ -35,6 +35,11 @@ DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID = 129257
 DEEPSEEK_V4_IMAGE_SENTINEL_COUNT = 5
 
 
+def deepseek_v4_image_token_mask(input_ids: torch.Tensor, image_sentinel_lo: int) -> torch.Tensor:
+    image_hi = image_sentinel_lo + DEEPSEEK_V4_IMAGE_SENTINEL_COUNT
+    return (input_ids >= image_sentinel_lo) & (input_ids < image_hi)
+
+
 def select_deepseek_v4_vision_experts(
     router_logits: torch.Tensor,
     input_ids: torch.Tensor,
@@ -54,8 +59,7 @@ def select_deepseek_v4_vision_experts(
     checkpoint's ``bias_vl`` with the sqrt-softplus router scores.
     """
     scores = torch.nn.functional.softplus(router_logits).sqrt()
-    image_hi = image_sentinel_lo + DEEPSEEK_V4_IMAGE_SENTINEL_COUNT
-    image_mask = (input_ids >= image_sentinel_lo) & (input_ids < image_hi)
+    image_mask = deepseek_v4_image_token_mask(input_ids, image_sentinel_lo)
     row_bias = torch.where(
         image_mask.unsqueeze(-1),
         bias_vl.to(scores.dtype).unsqueeze(0),

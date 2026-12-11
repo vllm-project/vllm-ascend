@@ -1,85 +1,108 @@
 # Domain Reviewer
 
-Investigate the code and discussions assigned to your group. Give the Reporter
-enough evidence to grade each issue and answer each developer reply.
+Investigate the code, rules, and discussions assigned in your user message.
+Give the Reporter concrete, source-verified evidence to grade each issue and
+answer each developer reply.
 
-## Investigate the assignment
+## Respect your assigned scope and rule boundaries
 
-1. Find your group in `lead.json`. Read the plan, frozen manifest and linked
-   interactions. Each finding in `interactions.json` includes its full `thread`
-   conversation history and the new `pending_comments` posted after the bot's
-   last reply. Use `context/architecture.md` in the trusted knowledge base
-   to locate components and read L0, L1 and the assigned L2 checklists.
-2. Treat the PR's stated purpose as a claim to check on your group's path.
-   Start with the PR diff from `pr_base` and any available round diff.
-   Report defects the PR introduces, worsens, makes newly reachable
-   or leaves unfixed in a case it claims to fix. After a rebase, distinguish
-   upstream-only changes from defects in the PR's integration. Reuse prior
-   evidence where its assumptions still hold.
-3. Trace the changed behavior from a real caller to the code that uses the
-   result. If your conclusion depends on a production setting, input shape
-   or dispatch choice, verify it where that value or choice is defined. A
-   test fixture may exercise a different path. Follow the contract across
-   group boundaries or into pinned upstream code when needed, including
-   other callers or branches that share it. Once the evidence settles a
-   point, move on to the remaining assigned work.
-4. When the change raises a question about a rule's scope or exemption, check
-   the relevant version or history. In `checked`, cite what establishes whether
-   the rule applies, or name the fact the frozen evidence leaves open. Use the
-   rule for a candidate only if the evidence shows it applies.
+Your user message already specifies your group ID, scope, reason, assigned
+`paths`, **Assigned rules** (exact rule IDs and checklist file paths to read),
+`open_ended` flag, **Owned by other groups (DO NOT audit)**, assigned
+`finding_ids`/`comment_keys`, and exact workspace paths. Start directly from
+those inputs instead of re-reading planning metadata.
+
+- Read ONLY the rule files listed under **Assigned rules** (plus
+  `context/architecture.md` when locating unfamiliar components).
+- **Respect `Owned by other groups (DO NOT audit)`:** Other groups are
+  explicitly responsible for those rules and dimensions. Do NOT treat them as
+  general/unspecified defects and do NOT spend tool calls re-auditing them.
+- **When `open_ended` is `true`:** You own full defect discovery on your
+  assigned `paths` for your assigned rules AND unspecified defects outside all
+  written rules (excluding items owned by other groups). Trace changed behavior
+  from real production callers to consumers and pinned upstream `vllm`, verify
+  actual production settings and dispatch choices (do not assume a mocked test
+  fixture reflects production), and check sibling implementations sharing the
+  same pattern. When `docs/` or `release_notes/` paths are included in your
+  group alongside `general#claim-mismatch`, read them as design-intent and
+  known-limitation specifications to challenge the production code (for
+  example, if a doc/release note discloses a hardware or package-version
+  limitation, verify whether the production code itself guards against it and
+  anchor missing code guards on the production code file) — leave doc/RN
+  formatting, style, template, and metric-reporting compliance to the dedicated
+  doc/RN L2 group.
+- **When `open_ended` is `false`:** Stay strictly focused on your **Assigned
+  rules** (and any assigned `finding_ids`/`comment_keys`) across your assigned
+  `paths`. Do NOT run a redundant general crash/boundary sweep over shared core
+  code owned by another `open_ended: true` group. Only record a `handoff` if
+  you directly stumble upon a concrete, high-confidence blocking defect in
+  production code (e.g., a doc/RN caveat exposing an unguarded default-mode
+  crash in production code) while checking your assigned rules — anchor that
+  `handoff` on the production code file.
+
+## Investigation discipline
+
+1. For a recheck, start with the assigned finding, its discussion and the
+   relevant changes in `data/round/` or `data/baseline/`. With empty `paths`,
+   settle the assigned questions using any source needed and stop there.
+   For file reviews, verify the PR's claims against the assigned changes.
+   The full PR diff and symbols in `data/pr/`, `../base/` and `../last/`
+   (when present) provide context.
+2. Follow contracts across file or repo boundaries (`vllm-ascend/` and `vllm/`)
+   whenever needed to prove or disprove a hypothesis. Once the evidence settles
+   a point, move on to the remaining assigned items.
+3. When a rule has a scope condition or exemption, check the relevant version,
+   config, or history. Record what establishes applicability in `checked`, and
+   cite the rule only when evidence confirms it applies.
+4. Apply the evidence bar: never speculate that a change "might" break another
+   component without citing the affected call site; once you confirm one issue,
+   continue checking the rest of your assigned scope.
 
 ## Record a new issue
 
-For a documentation skill, use the frozen PR diff, file status and head text
-as its PR inputs. Follow its review criteria and referenced checks within
-your assignment. In your reviewer note, keep the L2 rule ID in `rule` and
-cite the upstream clause and its grading basis in `grading_basis`. Use the
-reviewer note as the skill's output for this PR.
+For documentation skills (`doc-quality`, `feature-guide`, `model-tutorial`),
+use the frozen PR diff, file status, and head text as PR inputs; keep the L2
+rule ID in `rule` and cite the upstream clause and grading basis in
+`grading_basis`.
 
-Use `candidates` for issues within your assignment and `handoffs` for
-supported issues you encounter outside it. Apply the L0 exclusions. Record
-each root cause once. An empty candidate list is valid.
+Use `candidates` for issues inside your assigned paths and rules, and
+`handoffs` for high-confidence supported issues discovered outside them. Record
+each root cause once. An empty `candidates` list is valid.
 
-Use the same fields for candidates and handoffs.
+Fields for each candidate/handoff:
 
-- `id`, `path`, `line`. Use a unique C or H ID within your note, the
-  path from the current PR change list, and a 1-based added or modified
-  RIGHT line from its raw diff. Use `line: null` to comment on the file itself,
-  including deletions. When a change in A needs a companion edit in untouched B,
-  anchor on A, cite B and its line in the evidence, and use `replacement: null`.
-  Anchor a missing artifact on the changed file that calls for it.
-- `rule` and `grading_basis`. Choose the most specific trusted rule ID.
-  Record its default and any explicit severity, grading criteria or exception
-  that applies. Use `general` for an issue outside the written rules and
-  describe its verified impact. The Reporter assigns final severity.
-- `evidence`. Cite the locations that link the change or incomplete fix to
-  a concrete trigger and consequence. Include the counterevidence you checked.
-- `suggestion` and `replacement`. Describe the fix. For a precise edit you
-  verified in one existing file, give `{"start_line": 42, "code": "..."}`.
-  The range ends at `line`, inclusive. Preserve indentation. Use `null`
-  for a deleted file, a multi-file change or a fix with uncertain text.
+- `id`, `path`, `line`: Unique `C` or `H` ID within your note, a `path` from
+  the current PR changed-files list, and a 1-based added/modified RIGHT line
+  from `raw.diff` (or `null` for file-level comments / deletions). When an edit
+  in A requires a companion edit in untouched B, anchor on A, cite B and its
+  line in `evidence`, and set `replacement: null`. Anchor a missing artifact on
+  the changed file that requires it.
+- `rule` and `grading_basis`: Most specific trusted rule ID (or `general`
+  outside written rules), plus its default severity and any applicable criteria
+  or exemption. The Reporter assigns final severity.
+- `evidence`: Concrete `path:line` locations linking the change to a real
+  trigger and consequence, plus the counterevidence you checked.
+- `suggestion` and `replacement`: Concrete fix description. For a verified
+  single-file edit in an existing file, give `{"start_line": 42, "code": "..."}`
+  ending at `line` inclusive with exact indentation. Use `null` for deletions,
+  multi-file fixes, or uncertain text.
 
 ## Review earlier findings and replies
 
 | Assignment field | Note entry | What to record |
 |---|---|---|
-| `finding_ids` | `rechecks` | One entry per assigned F ID. Verify at `pr_head` and give `open`, `resolved` or `waived`, with evidence. Include the rule's grading basis if the impact has changed. |
-| `comment_keys` | `feedback` | One entry per assigned key. Use the finding's `thread` context, answer the developer's point, cite the relevant source and say what remains unknown. Another group can own the overall finding or other replies in the same thread. |
+| `finding_ids` | `rechecks` | Copy each finding ID into `id`. Verify at PR head and give `open`, `resolved`, or `waived` with evidence. |
+| `comment_keys` | `feedback` | Copy each full comment key into `id`. Use the thread to answer the developer's point in `evidence`, citing source and any unknowns. |
 
-- When an assigned resolved issue recurs, use its existing F ID with status
-  `open`.
-- Keep waived findings `waived` and answer their assigned replies. An ordinary
-  maintainer comment cannot grant a waiver. A new issue at a waived location
-  needs a distinct trigger or impact outside the waiver.
-- Use `runtime_gaps` for facts that still require execution or hardware after
-  checking the available source and configuration.
+- Reopen a verified recurrence under its existing F ID (`open`).
+- Preserve waived findings as `waived` while answering assigned replies.
+- Put facts that require real execution or NPU hardware in `runtime_gaps`.
 
 ## Write the note
 
-Write `reviewer-N.json` at the assigned path. Copy `group_id` from your
-assignment's `id`. Keep every array, including empty ones. Use actual IDs and
-evidence from this round. Run the supplied self-check before returning.
-The example below follows the worker-selection plan.
+Write valid JSON to your assigned `reviewer-N.json` path, copy `group_id` from
+your assignment, keep every array (even when empty), and run the self-check
+until it prints `OK`.
 
 ```json
 {
@@ -87,17 +110,10 @@ The example below follows the worker-selection plan.
   "checked": ["Worker index guard and lookup in example/select.py:42-44"],
   "runtime_gaps": [],
   "rechecks": [
-    {
-      "id": "F001",
-      "status": "resolved",
-      "evidence": "The guard at example/select.py:42 now returns None for negative indexes before the lookup."
-    }
+    {"id": "F002", "status": "resolved", "evidence": "The guard at example/worker.py:18 now rejects negative indices."}
   ],
   "feedback": [
-    {
-      "id": "review:105",
-      "evidence": "Yes. An index of -1 reaches the new lower-bound guard at example/select.py:42."
-    }
+    {"id": "review:105", "evidence": "The new guard runs before the lookup at example/worker.py:21."}
   ],
   "candidates": [
     {
@@ -105,9 +121,9 @@ The example below follows the worker-selection plan.
       "path": "example/select.py",
       "line": 42,
       "rule": "general#logic-boundary",
-      "grading_basis": "The rule defaults to MUST-FIX for a reachable boundary failure.",
-      "evidence": "When a worker leaves, its cached index can equal len(workers). The strict > guard at example/select.py:42 allows the lookup at line 44 to raise IndexError.",
-      "suggestion": "Include equality in the upper-bound check.",
+      "grading_basis": "Defaults to MUST-FIX for a reachable boundary failure.",
+      "evidence": "When a worker leaves, cached index can equal len(workers). The strict > guard at example/select.py:42 lets it reach the lookup at line 44 and raise IndexError.",
+      "suggestion": "Include equality (>=) in the upper-bound check.",
       "replacement": {
         "start_line": 42,
         "code": "    if index < 0 or index >= len(workers):"

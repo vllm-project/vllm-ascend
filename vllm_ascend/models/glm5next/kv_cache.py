@@ -7,16 +7,11 @@ from torch import nn
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.math_utils import cdiv, next_power_of_2
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
-from vllm_ascend.core.kv_cache_interface import (
-    AscendMLAAttentionSpec,
-)
-from vllm_ascend.utils import vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
+from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolSpec
 
 
 def is_glm5_next_cache_spec(spec: KVCacheSpec) -> bool:
@@ -67,10 +62,6 @@ def format_indexer_kpool_slot_mapping(
 class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
     """Independently allocated compressed-K cache for the GLM-Next indexer."""
 
-    # Auxiliary caches use the GLM-specific small-page class instead of the
-    # generic attention/Mamba page-size class.
-    align_kv_cache_with_mamba = False
-
     def __init__(
         self,
         *,
@@ -103,15 +94,13 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
 
-    if not vllm_version_is("0.34.0"):
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        spec = self.get_kv_cache_spec(vllm_config)
+        return FullAttentionManager.layer_config(spec)
 
-        def get_kv_cache_config(self, vllm_config: VllmConfig):
-            spec = self.get_kv_cache_spec(vllm_config)
-            return FullAttentionManager.layer_config(spec)
-
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_spec(self, vllm_config: VllmConfig | None) -> KVCacheSpec:
         del vllm_config
-        return AscendMLAAttentionSpec(
+        return AscendIndexerKPoolSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.head_dim,
@@ -137,7 +126,8 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
 class Glm5NextTailCache(nn.Module, AttentionLayerBase):
     """Fixed per-request FP32 ring containing raw keys and gate scores."""
 
-    align_kv_cache_with_mamba = False
+    # Let the Ascend binder delegate container conversion to this layer.
+    binds_materialized_kv_cache = True
 
     def __init__(
         self,
@@ -167,11 +157,9 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
 
-    if not vllm_version_is("0.34.0"):
-
-        def get_kv_cache_config(self, vllm_config: VllmConfig):
-            spec = self.get_kv_cache_spec(vllm_config)
-            return CircularBufferManager.layer_config(spec)
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        spec = self.get_kv_cache_spec(vllm_config)
+        return CircularBufferManager.layer_config(spec)
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         """Keep the model's engine container separate from the registered view."""

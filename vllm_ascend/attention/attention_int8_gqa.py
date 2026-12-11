@@ -35,13 +35,20 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
-from vllm_ascend.attention.utils import notify_kv_cache_written
+from vllm_ascend.attention.utils import (
+    KVCacheRuntimeShapes,
+    is_pcp_enabled,
+    notify_kv_cache_written,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
+    attention_transfer_window,
+)
 from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
 from vllm_ascend.worker.utils import make_page_strided_cache_view
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
 QFA_INT8_GQA_QUANT_MODE = 12
 QFA_INT8_SCALE_LEVEL = 127.0
@@ -74,7 +81,7 @@ def qfa_int8_page_size_bytes(num_kv_heads: int, block_size: int, head_dim: int) 
     return k_elems + v_elems + 4 * kd_elems
 
 
-def qfa_int8_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
+def qfa_int8_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
     """Budget the K descale into the page so the planner sizes the pool.
 
     Mirrors mxfp_cache_spec: keep the real D and the scheduler block size,
@@ -99,6 +106,14 @@ def qfa_int8_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
     packet_bytes = qfa_int8_page_size_bytes(spec.num_kv_heads, spec.block_size, spec.head_size)
     content_bytes = packet_bytes // (spec.block_size * spec.num_kv_heads)
     return replace(spec, dtype=torch.int8, state_content_bytes=content_bytes)
+
+
+def qfa_int8_packet_shapes(
+    num_kernel_blocks: int, num_kv_heads: int, head_dim: int, block_size: int
+) -> KVCacheRuntimeShapes:
+    nz_shape = (num_kernel_blocks, num_kv_heads, head_dim // QFA_INT8_NZ_DIM_FRAG, block_size, QFA_INT8_NZ_DIM_FRAG)
+    descale_shape = (num_kernel_blocks, num_kv_heads, block_size, 1)
+    return nz_shape, descale_shape, nz_shape
 
 
 def qfa_int8_paged_cache_views(
@@ -138,18 +153,11 @@ def qfa_int8_paged_cache_views(
     if base_offset % 4:
         raise ValueError("QFA INT8 raw cache base offset must be 4-byte aligned for the FP32 descale view.")
 
-    nz_shape = (
-        num_kernel_blocks,
-        num_kv_heads,
-        head_dim // QFA_INT8_NZ_DIM_FRAG,
-        block_size,
-        QFA_INT8_NZ_DIM_FRAG,
-    )
-    kd_shape = (num_kernel_blocks, num_kv_heads, block_size, 1)
+    k_shape, kd_shape, v_shape = qfa_int8_packet_shapes(num_kernel_blocks, num_kv_heads, head_dim, block_size)
     return (
-        make_page_strided_cache_view(raw_tensor, nz_shape, torch.int8, pitch, 0),
+        make_page_strided_cache_view(raw_tensor, k_shape, torch.int8, pitch, 0),
         make_page_strided_cache_view(raw_tensor, kd_shape, torch.float32, pitch, k_elems),
-        make_page_strided_cache_view(raw_tensor, nz_shape, torch.int8, pitch, k_elems + 4 * kd_elems),
+        make_page_strided_cache_view(raw_tensor, v_shape, torch.int8, pitch, k_elems + 4 * kd_elems),
     )
 
 
@@ -197,7 +205,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         actionable startup error instead of a cryptic operator or numerics
         failure later in the serve path.
         """
-        if self.vllm_config.parallel_config.prefill_context_parallel_size > 1:
+        if is_pcp_enabled(self.vllm_config):
             raise NotImplementedError(
                 "A3 QFA INT8 does not support prefill context parallelism: the "
                 "packed write path scatters only the local rank's K/V, while the "
@@ -435,7 +443,12 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
 
         num_tokens = attn_metadata.num_actual_tokens
         if num_tokens <= 0:
-            return output
+            # The window contract holds on an idle step too: a layer that
+            # returns without recording its load gate leaves the layerwise
+            # pool waiting for it. attention_v1.forward_impl() enters the
+            # window before its own zero-token return for the same reason.
+            with attention_transfer_window():
+                return output
 
         k_nz, k_descale_4d, v_nz = kv_cache
         # The operator expects the 3-D (Bn, N, Bs) descale; the trailing
@@ -465,28 +478,29 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         batch_size = cu_seqlens_q.shape[0] - 1
         cu_seqlens_q = cu_seqlens_q[: batch_size + 1]
         seqused_kv = seqused_kv[:batch_size]
-        # The metadata op and the main call must see the same geometry
-        # (lengths, heads, mask, layouts); both consume these slices.
-        paged_metadata = self._step_paged_metadata(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
+        with attention_transfer_window():
+            # The metadata op and the main call must see the same geometry
+            # (lengths, heads, mask, layouts); both consume these slices.
+            paged_metadata = self._step_paged_metadata(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
 
-        options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
-        attn_out, _ = flashinfer.quant_flash_attn(
-            q_int8,
-            k_nz,
-            v_nz,
-            q_descale_nt,
-            k_descale,
-            v_scale,
-            block_table=self._qfa_block_table(attn_metadata, batch_size),
-            p_scale=p_scale,
-            metadata=paged_metadata,
-            softmax_scale=self.scale,
-            win_left=-1,
-            win_right=-1,
-            **options,
-        )
-        output[:num_tokens] = attn_out.view(num_tokens, self.num_heads, self.head_size)
-        return output
+            options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
+            attn_out, _ = flashinfer.quant_flash_attn(
+                q_int8,
+                k_nz,
+                v_nz,
+                q_descale_nt,
+                k_descale,
+                v_scale,
+                block_table=self._qfa_block_table(attn_metadata, batch_size),
+                p_scale=p_scale,
+                metadata=paged_metadata,
+                softmax_scale=self.scale,
+                win_left=-1,
+                win_right=-1,
+                **options,
+            )
+            output[:num_tokens] = attn_out.view(num_tokens, self.num_heads, self.head_size)
+            return output
 
     def _qfa_block_table(self, attn_metadata, batch_size: int) -> torch.Tensor:
         """block_table at kernel-block granularity, passed through.
