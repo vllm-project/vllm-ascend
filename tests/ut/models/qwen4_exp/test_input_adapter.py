@@ -145,18 +145,15 @@ def test_qli_read64_table_is_shared_within_step_and_updated_for_replay(monkeypat
 
     monkeypatch.setattr(torch, "div", count_div)
     step = {}
-    adapter._prepare_qli_read_table(layer, main, metadata, step)
-    adapter._prepare_qli_read_table(layer, main, same_table, step)
-    prepared = metadata.qsa_qli_read_block_table
-    assert same_table.qsa_qli_read_block_table is prepared
+    prepared = adapter._prepare_qli_read_table(layer, main, metadata, step)
+    assert adapter._prepare_qli_read_table(layer, main, same_table, step) is prepared
     assert len(calls) == 1
     expected_offsets = torch.arange(7, dtype=torch.int32)
     torch.testing.assert_close(prepared, (manager_ids.unsqueeze(-1) * 7 + expected_offsets).flatten(1))
 
     manager_ids[0, 1] = 1
     original.copy_((manager_ids.unsqueeze(-1) * 14 + torch.arange(14, dtype=torch.int32)).flatten(1))
-    adapter._prepare_qli_read_table(layer, main, metadata, {})
-    assert metadata.qsa_qli_read_block_table is prepared
+    assert adapter._prepare_qli_read_table(layer, main, metadata, {}) is prepared
     assert len(calls) == 2
     torch.testing.assert_close(prepared, (manager_ids.unsqueeze(-1) * 7 + expected_offsets).flatten(1))
     assert metadata.block_table is original
@@ -166,9 +163,7 @@ def test_qli_read64_table_is_shared_within_step_and_updated_for_replay(monkeypat
         SimpleNamespace(max_query_len=4, qsa_qli_decode=True, qsa_request_plan=True),
         SimpleNamespace(max_query_len=4, qsa_qli_decode=False),
     ):
-        fallback = SimpleNamespace(block_table=original)
-        adapter._prepare_qli_read_table(layer, unsupported, fallback, {})
-        assert not hasattr(fallback, "qsa_qli_read_block_table")
+        assert adapter._prepare_qli_read_table(layer, unsupported, metadata, {}) is None
     assert len(calls) == 2
 
 

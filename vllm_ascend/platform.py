@@ -1562,6 +1562,10 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
             async_scheduling = vllm_config.scheduler_config.async_scheduling
             recompute_scheduler_config = RecomputeSchedulerConfig.initialize_from_config(vllm_config)
             recompute_scheduler_config.scheduler_cls = _get_recompute_scheduler_cls(
+                qsa_mxfp4=(
+                    vllm_config.cache_config.cache_dtype == "mxfp4"
+                    and getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "qwen4_exp_text"
+                ),
                 async_scheduling=async_scheduling,
                 dyntra_lb_enabled=dyntra_lb_config.enabled,
             )
@@ -2467,16 +2471,13 @@ def _config_deprecated_logging():
 
 def _get_recompute_scheduler_cls(
     *,
+    qsa_mxfp4: bool = False,
     async_scheduling: bool,
     dyntra_lb_enabled: bool,
 ) -> str:
-    if dyntra_lb_enabled:
-        if async_scheduling:
-            return "vllm_ascend.core.recompute_scheduler.AsyncDyntraLBRecomputeScheduler"
-        return "vllm_ascend.core.recompute_scheduler.DyntraLBRecomputeScheduler"
-    if async_scheduling:
-        return "vllm_ascend.core.recompute_scheduler.AsyncRecomputeScheduler"
-    return "vllm_ascend.core.recompute_scheduler.RecomputeScheduler"
+    module = "vllm_ascend.models.qwen4_exp.pd_scheduler" if qsa_mxfp4 else "vllm_ascend.core.recompute_scheduler"
+    name = "DyntraLBRecomputeScheduler" if dyntra_lb_enabled else "RecomputeScheduler"
+    return f"{module}.{'Async' if async_scheduling else ''}{name}"
 
 
 def _get_dyntra_lb_scheduler_cls(*, async_scheduling: bool) -> str:

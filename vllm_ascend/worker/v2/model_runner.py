@@ -1125,30 +1125,16 @@ class NPUModelRunner(GPUModelRunner):
                         single_token_prompt if tail_mask is None else tail_mask | single_token_prompt
                     ),
                 )
-        if (
-            batch_state is not None
-            and getattr(self.model_state, "requires_separate_prefill", False) is True
-            and batch_state.has_prefill
-        ):
-            remote_tails = getattr(scheduler_output, "pd_remote_prompt_tail_req_ids", None)
-            # A successful PD handoff leaves one real token plus any MTP
-            # placeholders. Run that extension with the same cache precision
-            # and recurrent rollback as ordinary decode. Local/chunked prefill
-            # still needs its original BF16 Union path.
-            graphable_remote_tails = (
-                remote_tails
-                and self.pcp_manager is None
-                and batch_state.decode_graph_eligible
-                and uniform_token_count == self.decode_query_len
-                and all(
-                    req_id in remote_tails
-                    for req_id, is_prefilling in zip(batch_state.req_ids, batch_state.is_prefilling_np)
-                    if is_prefilling
+        if batch_state is not None and batch_state.has_prefill:
+            prepare_prefill = getattr(self.model_state, "prepare_prefill_dispatch", None)
+            if prepare_prefill is not None:
+                batch_state, uniform_token_count = prepare_prefill(
+                    batch_state,
+                    uniform_token_count,
+                    scheduler_output,
+                    self.decode_query_len,
+                    self.pcp_manager is not None,
                 )
-            )
-            if not graphable_remote_tails:
-                batch_state = batch_state._replace(prefill_runs_as_decode_np=None, decode_graph_eligible=False)
-                uniform_token_count = None
         if self._target_uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)

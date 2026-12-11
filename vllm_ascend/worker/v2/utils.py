@@ -60,7 +60,10 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 layer_obj = static_forward_context[layer_name]
                 kv_cache = layer_obj.kv_cache
                 layer_dtype = getattr(layer_obj, "kv_cache_dtype", None) or cache_dtype
-                if layer_dtype in ("mxfp8", "mxfp4") and isinstance(kv_cache, tuple) and len(kv_cache) == 4:
+                has_static_v_scale = layer_dtype == "mxfp8" or (
+                    layer_dtype == "mxfp4" and callable(getattr(layer_obj, "get_mxfp_v_scale_cache_entry", None))
+                )
+                if has_static_v_scale and isinstance(kv_cache, tuple) and len(kv_cache) == 4:
                     kv_cache = kv_cache[:3]
                 layer_caches[layer_name] = kv_cache
         component_count = 1

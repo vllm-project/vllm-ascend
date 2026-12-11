@@ -60,13 +60,15 @@ def test_all_empty_components_are_noop(zeroer_factory, container):
     zeroer.warmup(4)
 
 
-def test_mixed_cache_zeroing_skips_only_mxfp8_static_v_scales(zeroer_factory):
+@pytest.mark.parametrize("dtype", ["mxfp8", "mxfp4"])
+def test_mixed_cache_zeroing_skips_only_static_v_scales(zeroer_factory, dtype):
     cls, parent = zeroer_factory
     context = {
         name: SimpleNamespace(kv_cache_dtype=dtype, kv_cache=tuple(torch.ones(4) for _ in range(4)))
-        for name, dtype in (("target", "mxfp8"), ("other", "auto"))
+        for name, dtype in (("target", dtype), ("other", "mxfp4" if dtype == "mxfp4" else "auto"))
     }
-    cls(torch.device("cpu"), [_group(list(context))], [1], context, 4, cache_dtype="mxfp8")
+    context["target"].get_mxfp_v_scale_cache_entry = lambda: None
+    cls(torch.device("cpu"), [_group(list(context))], [1], context, 4, cache_dtype=dtype)
     components = [call.kwargs["static_forward_context"] for call in parent.call_args_list]
     assert [set(component) for component in components] == [{"target", "other"}] * 3 + [{"other"}]
     assert components[3]["other"].kv_cache is context["other"].kv_cache[3]

@@ -309,7 +309,10 @@ def test_flashmla_target_graph_gate_preserves_batch_semantics(group_specs, expec
 def test_separate_prefill_keeps_cached_prompt_tail_out_of_decode_graph(pcp, has_prefill):
     runner = _make_runner()
     runner._target_uses_flashmla = False
-    runner.model_state.requires_separate_prefill = True
+    from vllm_ascend.models.qwen4_exp.model_state import prepare_c4_prefill_dispatch
+
+    runner.model_state.prepare_prefill_dispatch = prepare_c4_prefill_dispatch
+    runner.decode_query_len = 1
     state = _make_batch_state([127 if has_prefill else 128, 128], [1, 1], [128, 128])
     runner.pcp_manager = Mock() if pcp else None
     if pcp:
@@ -337,7 +340,9 @@ def test_separate_prefill_keeps_cached_prompt_tail_out_of_decode_graph(pcp, has_
 )
 def test_c4_keeps_uniform_remote_prompt_handoff_on_decode_graph(widths, local_tail, marked, expected_graph):
     runner = _make_runner()
-    runner.model_state.requires_separate_prefill = True
+    from vllm_ascend.models.qwen4_exp.model_state import prepare_c4_prefill_dispatch
+
+    runner.model_state.prepare_prefill_dispatch = prepare_c4_prefill_dispatch
     runner._target_uses_flashmla = False
     runner.decode_query_len = 4
     state = _make_batch_state([127, 127 if local_tail else 128], widths, [128, 128], draft_tokens=3)

@@ -21,7 +21,6 @@ import time
 from collections import deque
 from dataclasses import dataclass, fields
 from typing import Any
-from weakref import WeakSet
 
 from vllm.config import SchedulerConfig, VllmConfig
 from vllm.logger import logger
@@ -85,7 +84,6 @@ class RecomputeReqInfo:
 @dataclass
 class RecomputeSchedulerOutput(SchedulerOutput):
     recomputed_reqs: list[RecomputeReqInfo] | None = None
-    pd_remote_prompt_tail_req_ids: set[str] | None = None
 
 
 class RecomputeScheduler(Scheduler):
@@ -97,66 +95,8 @@ class RecomputeScheduler(Scheduler):
     prefill, or is aborted under o_proj TP.
     """
 
+    output_cls = RecomputeSchedulerOutput
     prefill_capacity_bound: bool
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        # Keep promoted requests through admission deferrals without retaining canceled requests.
-        self._pd_remote_prompt_tails: WeakSet[Request] = WeakSet()
-
-    def _update_waiting_for_remote_kv(self, request: Request) -> None:
-        # Observe the receive before the upstream handler removes its result.
-        # Requiring N-1 on both sides excludes stateless full-prompt loads.
-        transfer = self.vllm_config.kv_transfer_config
-        req_id = request.request_id
-        params = request.sampling_params
-        tail_position = request.num_prompt_tokens - 1
-        candidate = (
-            transfer is not None
-            and transfer.is_kv_consumer
-            and not transfer.is_kv_producer
-            and self.cache_config.cache_dtype == "mxfp4"
-            and self.has_mamba_layers
-            and request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-            and req_id in self.finished_recving_kv_req_ids
-            and req_id not in self.failed_recving_kv_req_ids
-            and tail_position > 0
-            and request.num_computed_tokens == tail_position
-            and request.num_preemptions == 0
-            and request.num_output_tokens == 0
-            and request.prompt_token_ids is not None
-            and request.prompt_embeds is None
-            and not request.resumable
-            and params is not None
-            and params.prompt_logprobs is None
-            and getattr(params, "prompt_logprob_token_ids", None) is None
-        )
-        super()._update_waiting_for_remote_kv(request)
-        if candidate and request.num_computed_tokens == tail_position:
-            self._pd_remote_prompt_tails.add(request)
-
-    def _take_pd_remote_prompt_tails(
-        self,
-        new_requests: list[Request],
-        scheduled_tokens: dict[str, int],
-        scheduled_drafts: dict[str, list[int]],
-    ) -> set[str] | None:
-        if not self._pd_remote_prompt_tails:
-            return None
-        tail_req_ids: set[str] = set()
-        for request in new_requests:
-            if request not in self._pd_remote_prompt_tails:
-                continue
-            self._pd_remote_prompt_tails.discard(request)
-            req_id = request.request_id
-            if (
-                request.num_preemptions == 0
-                and request.num_output_tokens == 0
-                and request.num_computed_tokens == request.num_prompt_tokens - 1
-                and scheduled_tokens[req_id] - len(scheduled_drafts.get(req_id, ())) == 1
-            ):
-                tail_req_ids.add(req_id)
-        return tail_req_ids or None
 
     def _apply_load_balance_modifications(self) -> None:
         """Hook for DyntraLB to apply cross-rank scheduling decisions."""
@@ -1162,7 +1102,7 @@ class RecomputeScheduler(Scheduler):
                 scheduled_encoder_input_stats = self._make_scheduled_encoder_input_stats(scheduled_encoder_inputs)
             schedule_metadata["scheduled_encoder_input_stats"] = scheduled_encoder_input_stats
 
-        scheduler_output = RecomputeSchedulerOutput(
+        scheduler_output = self.output_cls(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
             num_scheduled_tokens=num_scheduled_tokens,
@@ -1185,9 +1125,6 @@ class RecomputeScheduler(Scheduler):
             recomputed_reqs=self._recomputed_reqs or None,
             has_sync_kv_loads=has_sync_kv_loads,
             kv_connector_block_state=kv_connector_block_state,
-            pd_remote_prompt_tail_req_ids=self._take_pd_remote_prompt_tails(
-                scheduled_new_reqs, num_scheduled_tokens, scheduled_spec_decode_tokens
-            ),
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:

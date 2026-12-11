@@ -245,7 +245,10 @@ class Qwen4ExpPreparedInputAdapter:
             compressed = metadata.get(layer.indexer.compressed_key_cache.prefix)
             if main is None or raw is None or compressed is None:
                 continue
-            self._prepare_qli_read_table(layer, main, compressed, prepared_this_step)
+            if getattr(layer.indexer, "use_qli_read64", False):
+                compressed.qsa_qli_read_block_table = self._prepare_qli_read_table(
+                    layer, main, compressed, prepared_this_step
+                )
             self._prepare_lightning(
                 layer,
                 compressed,
@@ -267,11 +270,10 @@ class Qwen4ExpPreparedInputAdapter:
 
     def _prepare_qli_read_table(
         self, layer: Any, main: Any, compressed: Any, prepared_this_step: dict[tuple[object, ...], Any]
-    ) -> None:
+    ) -> torch.Tensor | None:
         indexer = layer.indexer
         if (
-            not getattr(indexer, "use_qli_read64", False)
-            or not getattr(main, "qsa_qli_decode", False)
+            not getattr(main, "qsa_qli_decode", False)
             or getattr(main, "qsa_request_plan", None) is not None
             or main.max_query_len not in (1, 4)
             or indexer.index_n_heads != 4
@@ -308,7 +310,7 @@ class Qwen4ExpPreparedInputAdapter:
                 self._qli_read_tables[signature] = prepared
             torch.div(paired_columns, 2, rounding_mode="floor", out=prepared)
             prepared_this_step[signature] = prepared
-        compressed.qsa_qli_read_block_table = prepared
+        return prepared
 
     def _persistent_metadata(
         self,
