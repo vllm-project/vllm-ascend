@@ -8,11 +8,13 @@ before any destination is overwritten, including source/destination aliasing.
 Non-contiguous channels retain a scalar SIMT path for correctness.
 """
 
-import tilelang.ascend.language as T
-from tilelang.ascend.language.kernel import get_thread_binding
+from dataclasses import dataclass
+from typing import Any
+
+from ._jit import _CommitTableJitKernel
 
 
-def compact_geometry(channels, hist, conv_dtype, align, threads=256):
+def compact_geometry(channels: int, hist: int, conv_dtype: str, align: bool, threads: int = 256) -> tuple[int, int]:
     """Budget at most 128 KiB UB; use a whole channel row when it fits.
 
     Two rotating slots each hold final and, for align, boundary history.
@@ -29,117 +31,138 @@ def compact_geometry(channels, hist, conv_dtype, align, threads=256):
     return tile, tile * bytes_per_channel
 
 
-def compact_kernel(
-    batch,
-    layers,
-    pages,
-    hv,
-    window,
-    channels,
-    hist,
-    capacity,
-    index_layout,
-    state_dtype,
-    conv_dtype,
-    ss,
-    rs,
-    align,
-    conv,
-    value_tile=128,
-    threads=256,
-    cap=64,
-    channel_tile=None,
-    shared_dim_stride=None,
-):
-    if channel_tile is None:
-        channel_tile, _ = compact_geometry(channels, hist, conv_dtype, align, threads)
-    size, index_stride, index_dtype = index_layout
-    chunks = (channels + channel_tile - 1) // channel_tile
-    tasks = batch * layers * chunks
-    blocks = min(cap, tasks)
+@dataclass(frozen=True)
+class CompactKey:
+    layers: int
+    hv: int
+    window: int
+    channels: int
+    hist: int
+    capacity: int
+    index_stride: tuple[int, ...]
+    index_dtype: str
+    conv_dtype: str
+    align: bool
+    block_cap: int
+    shared_dim_stride: int | None
+    threads: int = 256
+    channel_tile: int | None = None
 
-    @T.prim_func
-    def compact(
-        ST: T.Tensor((4 * layers,), "int64"),
-        CT: T.Tensor((4 * layers,), "int64"),
-        PageIds: T.Tensor((size,), index_dtype),
-        P: T.Tensor((6 * capacity,), "int32"),
-    ):
-        with T.Kernel(blocks) as block:  # noqa: SIM117 - TileLang scopes
+
+def _make_compact_jit() -> Any:
+    import tilelang
+    import tilelang.ascend.language as T
+    from tilelang.ascend.language.kernel import get_thread_binding
+
+    @tilelang.jit(
+        target="ascend",
+        execution_backend="tvm_ffi",
+        pass_configs={"tl.enable_auto_schedule": False},
+    )
+    def compact_dma(ST, CT, PageIds, P, batch: T.int32, pages: T.int32, *, key: CompactKey):
+        channel_tile = key.channel_tile
+        if channel_tile is None:
+            channel_tile, _ = compact_geometry(key.channels, key.hist, key.conv_dtype, key.align, key.threads)
+        layers = key.layers
+        window = key.window
+        channels = key.channels
+        hist = key.hist
+        capacity = key.capacity
+        index_stride = key.index_stride
+        conv_dtype = key.conv_dtype
+        align = key.align
+        block_cap = key.block_cap
+        shared_dim_stride = key.shared_dim_stride
+        threads = key.threads
+        chunks = (channels + channel_tile - 1) // channel_tile
+        ni = T.dynamic("ni")
+
+        ST: T.Tensor((4 * layers,), "int64")
+        CT: T.Tensor((4 * layers,), "int64")
+        PageIds: T.Tensor((ni,), key.index_dtype)
+        P: T.Tensor((6 * capacity,), "int32")
+
+        tasks = batch * (layers * chunks)
+        with T.Kernel(block_cap) as block:  # noqa: SIM117 - TileLang scopes
             final_ub = T.alloc_shared((2, hist, channel_tile), conv_dtype)
             boundary_ub = T.alloc_shared((2, hist, channel_tile), conv_dtype)
             for slot in T.unroll(2):
                 T.ascend_set_flag("MTE3_MTE2", slot)
-            for wave in T.serial((tasks - 1 - block) // blocks + 1):
+            for wave in T.serial((tasks + block_cap - 1) // block_cap):
                 slot = wave % 2
-                task = wave * blocks + block
-                row = task // (layers * chunks)
-                layer = (task // chunks) % layers
-                cbase = (task % chunks) * channel_tile
+                task = wave * block_cap + block
+                safe_task = T.min(task, T.max(tasks - 1, 0))
+                row = safe_task // (layers * chunks)
+                layer = (safe_task // chunks) % layers
+                cbase = (safe_task % chunks) * channel_tile
                 width = T.min(channel_tile, channels - cbase)
-                count = P[row]
-                if count > 0:
-                    src = T.cast(PageIds[row * index_stride[0]], "int64")
-                    dst = T.cast(P[3 * capacity + row], "int64")
-                    mid = T.cast(P[4 * capacity + row], "int64") if align else T.int64(0)
-                    cut = P[5 * capacity + row] if align else 0
-                    boundary = align and mid > 0 and mid < pages and cut > 0 and cut <= count and mid != dst
-                    if src > 0 and src < pages and dst > 0 and dst < pages:
-                        if CT[2 * layers + layer] == 1 if shared_dim_stride is None else shared_dim_stride == 1:
-                            # Reinterpret the metadata as [page, token, channel],
-                            # with contiguous channel runs; no GM layout changes.
-                            cache = T.make_tensor_from_addr(
-                                CT[layer],
-                                (pages, hist + window - 1, channels),
-                                conv_dtype,
-                                strides=(CT[layers + layer], CT[3 * layers + layer], 1),
-                            )
-                            T.ascend_wait_flag("MTE3_MTE2", slot)
-                            T.copy(
-                                cache[src, count - 1 : count - 1 + hist, cbase : cbase + width],
-                                final_ub[slot, :, 0:width],
-                            )
-                            if boundary and cut < count:
-                                T.copy(
-                                    cache[src, cut - 1 : cut - 1 + hist, cbase : cbase + width],
-                                    boundary_ub[slot, :, 0:width],
+                if task < tasks:
+                    count = P[row]
+                    if count > 0:
+                        src = T.cast(PageIds[row * index_stride[0]], "int64")
+                        dst = T.cast(P[3 * capacity + row], "int64")
+                        mid = T.cast(P[4 * capacity + row], "int64") if align else T.int64(0)
+                        cut = P[5 * capacity + row] if align else 0
+                        boundary = align and mid > 0 and mid < pages and cut > 0 and cut <= count and mid != dst
+                        if src > 0 and src < pages and dst > 0 and dst < pages:
+                            if CT[2 * layers + layer] == 1 if shared_dim_stride is None else shared_dim_stride == 1:
+                                cache = T.make_tensor_from_addr(
+                                    CT[layer],
+                                    (pages, hist + window - 1, channels),
+                                    conv_dtype,
+                                    strides=(CT[layers + layer], CT[3 * layers + layer], 1),
                                 )
-                            T.ascend_set_flag("MTE2_MTE3", slot)
-                            T.ascend_wait_flag("MTE2_MTE3", slot)
-                            if boundary:
-                                if cut == count:
-                                    T.copy(final_ub[slot, :, 0:width], cache[mid, 0:hist, cbase : cbase + width])
-                                else:
-                                    T.copy(boundary_ub[slot, :, 0:width], cache[mid, 0:hist, cbase : cbase + width])
-                            T.copy(final_ub[slot, :, 0:width], cache[dst, 0:hist, cbase : cbase + width])
-                            T.ascend_set_flag("MTE3_MTE2", slot)
-                        else:
-                            cache_fallback = T.make_tensor_from_addr(
-                                CT[layer],
-                                (pages, channels, hist + window - 1),
-                                conv_dtype,
-                                strides=(CT[layers + layer], CT[2 * layers + layer], CT[3 * layers + layer]),
-                            )
-                            with T.SimtVF(threads=threads):
-                                tid = get_thread_binding(0)
-                                for ci in T.unroll(channel_tile // threads):
-                                    channel = cbase + tid + ci * threads
-                                    if channel < channels:
-                                        final = T.alloc_local((hist,), conv_dtype)
-                                        saved = T.alloc_local((hist,), conv_dtype)
-                                        for j in T.unroll(hist):
-                                            final[j] = cache_fallback[src, channel, count - 1 + j]
-                                            if boundary:
-                                                saved[j] = cache_fallback[src, channel, cut - 1 + j]
-                                        if boundary:
+                                T.ascend_wait_flag("MTE3_MTE2", slot)
+                                T.copy(
+                                    cache[src, count - 1 : count - 1 + hist, cbase : cbase + width],
+                                    final_ub[slot, :, 0:width],
+                                )
+                                if boundary and cut < count:
+                                    T.copy(
+                                        cache[src, cut - 1 : cut - 1 + hist, cbase : cbase + width],
+                                        boundary_ub[slot, :, 0:width],
+                                    )
+                                T.ascend_set_flag("MTE2_MTE3", slot)
+                                T.ascend_wait_flag("MTE2_MTE3", slot)
+                                if boundary:
+                                    if cut == count:
+                                        T.copy(final_ub[slot, :, 0:width], cache[mid, 0:hist, cbase : cbase + width])
+                                    else:
+                                        T.copy(boundary_ub[slot, :, 0:width], cache[mid, 0:hist, cbase : cbase + width])
+                                T.copy(final_ub[slot, :, 0:width], cache[dst, 0:hist, cbase : cbase + width])
+                                T.ascend_set_flag("MTE3_MTE2", slot)
+                            else:
+                                cache_fallback = T.make_tensor_from_addr(
+                                    CT[layer],
+                                    (pages, channels, hist + window - 1),
+                                    conv_dtype,
+                                    strides=(CT[layers + layer], CT[2 * layers + layer], CT[3 * layers + layer]),
+                                )
+                                with T.SimtVF(threads=threads):
+                                    tid = get_thread_binding(0)
+                                    for ci in T.unroll(channel_tile // threads):
+                                        channel = cbase + tid + ci * threads
+                                        if channel < channels:
+                                            final = T.alloc_local((hist,), conv_dtype)
+                                            saved = T.alloc_local((hist,), conv_dtype)
                                             for j in T.unroll(hist):
-                                                cache_fallback[mid, channel, j] = saved[j]
-                                        for j in T.unroll(hist):
-                                            cache_fallback[dst, channel, j] = final[j]
-                            T.ascend_pipe_barrier("PIPE_ALL")
+                                                final[j] = cache_fallback[src, channel, count - 1 + j]
+                                                if boundary:
+                                                    saved[j] = cache_fallback[src, channel, cut - 1 + j]
+                                            if boundary:
+                                                for j in T.unroll(hist):
+                                                    cache_fallback[mid, channel, j] = saved[j]
+                                            for j in T.unroll(hist):
+                                                cache_fallback[dst, channel, j] = final[j]
+                                T.ascend_pipe_barrier("PIPE_ALL")
             for slot in T.unroll(2):
                 T.ascend_wait_flag("MTE3_MTE2", slot)
 
-    return compact.with_attr(
-        "global_symbol", "compact_dma_c" + str(channel_tile) + ("_contig" if shared_dim_stride == 1 else "_generic")
-    )
+    return compact_dma
+
+
+class CompactJitKernel(_CommitTableJitKernel[CompactKey]):
+    """AscendTileLangJitKernel wrapper for convolution history DMA compaction."""
+
+    def _build_jit(self) -> Any:
+        return _make_compact_jit()
