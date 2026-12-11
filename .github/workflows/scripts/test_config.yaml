@@ -57,6 +57,8 @@ curated_tests:
     - tests/e2e/pull_request/one_card/test_hisparse_attention.py
     - tests/e2e/pull_request/one_card/test_hisparse_integration.py
     - tests/e2e/pull_request/one_card/test_hisparse_prefill_staging.py
+  pr-single-node-ops:
+    - tests/e2e/nightly/single_node/ops/singlecard_ops/
 
 # === Skipped Tests ===
 # Removed from any selection after directory scanning, so they are never
@@ -168,6 +170,10 @@ runner_mapping:
   tests/e2e/pull_request/four_card:
     default: a3-4
     310p: 310p-4
+  # A5 single-node ops nightly suite, pulled into PR CI via the
+  # pr-single-node-ops curated suite.
+  tests/e2e/nightly/single_node/ops/singlecard_ops:
+    default: a5-4
 
 # === Partition Configuration ===
 # Maps logical test buckets to exact labels from runner_label.json and controls
