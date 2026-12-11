@@ -396,6 +396,8 @@ class NPUModelRunner(GPUModelRunner):
         # (rejected when fine-grained TP requires captured graphs).
         return not lmhead_tp_enable() and not self._finegrained_tp_requires_graph
 
+    _V2_TRITON_WARMUP_MAX_REQS: int = 16
+
     @contextmanager
     def kernel_warmup_context(self):
         # Warmup steps are real forwards over synthetic requests: keep their
@@ -403,13 +405,25 @@ class NPUModelRunner(GPUModelRunner):
         # guard, whose sample waves upstream warmup never retires. The guard
         # hooks run the bare step when the runner has no guard; every rank
         # warms up together, so the skipped guard collectives stay in lockstep.
+        # TODO(vllm#73317): Remove max_num_tokens capping once upstream caps
+        # non-extensible JIT warmup requests instead of running max_num_seqs.
         prev_warmup = self._in_kernel_warmup
         prev_guard = getattr(self, "runtime_guard", None)
+        prev_max_tokens = getattr(self, "max_num_tokens", None)
         self._in_kernel_warmup = True
         self.runtime_guard = None
+        if isinstance(prev_max_tokens, int):
+            decode_q = getattr(self, "decode_query_len", 1)
+            draft_slots = getattr(getattr(self, "speculative_config", None), "max_num_new_slots_for_drafting", 0)
+            self.max_num_tokens = min(
+                prev_max_tokens,
+                self._V2_TRITON_WARMUP_MAX_REQS * (decode_q + 1 + draft_slots),
+            )
         try:
             yield
         finally:
+            if isinstance(prev_max_tokens, int):
+                self.max_num_tokens = prev_max_tokens
             self.runtime_guard = prev_guard
             self._in_kernel_warmup = prev_warmup
 

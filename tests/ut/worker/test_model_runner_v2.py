@@ -828,6 +828,35 @@ def test_kernel_warmup_context_detaches_guard_and_restores_on_error():
     assert runner.runtime_guard is guard
 
 
+@pytest.mark.parametrize(
+    ("orig_tokens", "decode_q", "draft_slots", "expected_tokens"),
+    [
+        (8192, 1, 0, 32),
+        (8192, 8, 0, 144),
+        (8192, 4, 1, 96),
+        (12, 1, 0, 12),
+    ],
+    ids=[
+        "caps-non-spec-to-16-reqs",
+        "caps-dflash-k7-to-16-reqs",
+        "includes-standalone-ar-draft-slot",
+        "preserves-smaller-budget",
+    ],
+)
+def test_kernel_warmup_context_caps_and_restores_max_num_tokens(orig_tokens, decode_q, draft_slots, expected_tokens):
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.runtime_guard = None
+    runner.max_num_tokens = orig_tokens
+    runner.decode_query_len = decode_q
+    runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=draft_slots) if draft_slots else None
+
+    with pytest.raises(RuntimeError, match="boom"), runner.kernel_warmup_context():
+        assert runner.max_num_tokens == expected_tokens
+        raise RuntimeError("boom")
+
+    assert runner.max_num_tokens == orig_tokens
+
+
 def test_finalize_dump_data_skips_write_during_kernel_warmup():
     # Graph dumping is active from load_model(), so warmup's sample_tokens()
     # reaches the graph dumper and must flush without writing a step.
