@@ -41,6 +41,7 @@ def test_flash_attn_graph_replay_uses_device_metadata_without_host_updates(monke
     replay = MagicMock(return_value=object())
     monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=24, num_reqs=3)
+    manager.graphs = {desc: SimpleNamespace(tasks=[])}
 
     assert manager.run_fullgraph(desc) is replay.return_value
     replay.assert_called_once_with(desc)
@@ -312,6 +313,7 @@ def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeyp
     result, stream = object(), object()
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=14, num_reqs=2)
     graph = MagicMock(spec=UpdatableGraph)
+    graph.tasks = [object()]
     manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
     manager.speculator = SimpleNamespace(
         use_flashmla=flashmla,

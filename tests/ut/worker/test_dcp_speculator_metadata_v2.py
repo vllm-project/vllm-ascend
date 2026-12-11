@@ -506,6 +506,7 @@ def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, flas
     monkeypatch.setattr(upstream_dflash, "dispatch_cg_and_sync_dp", lambda *args, **kwargs: (desc, None))
     monkeypatch.setattr(spec, "_prepare_graph_replay", Mock())
     monkeypatch.setattr(spec, "_prepare_eplb_forward", Mock())
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()])}
     monkeypatch.setattr(manager, "_updatable_graph_replay", replay)
     monkeypatch.setattr(dflash_graph.DFlashCudaGraphManager, "run_fullgraph", direct_replay)
 
