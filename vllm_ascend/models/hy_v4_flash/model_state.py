@@ -335,6 +335,16 @@ NUM_LAYERS = 4
 METADATA_FIELDS = 4
 
 
+def has_decode_engram_mapping(embedding):
+    """Retain BF16 routing and accept the target adapter's mapped INT8 tables."""
+    if embedding.has_decode_bf16_mapping:
+        return True
+    if not getattr(embedding, "int8", False) or not getattr(embedding, "map_decode_bf16", False):
+        return False
+    buffers = embedding._host_buffers
+    return all(getattr(buffers.get(leaf), "ptrs", None) is not None for leaf in ("weight", "scale"))
+
+
 class _RowWorkspace:
     def __init__(self, hashes, rows, embeddings, capacity, signature):
         self.signature = signature
@@ -696,7 +706,7 @@ class FlashModelState(AscendModelState):
             self._graph_decode
             and not input_batch.is_dummy
             and self._decode_optimizations
-            and all(embedding.has_decode_bf16_mapping for embedding in self._engram_embeddings)
+            and all(has_decode_engram_mapping(embedding) for embedding in self._engram_embeddings)
         )
         if (
             self._graph_decode
@@ -796,7 +806,10 @@ class FlashModelState(AscendModelState):
             if (
                 len(embeddings) == NUM_LAYERS
                 and all(
-                    e.tp_size == 1 and e.head_start == e.vocab_start == 0 and e.head_end == hashes.shape[2]
+                    not getattr(e, "int8", False)
+                    and e.tp_size == 1
+                    and e.head_start == e.vocab_start == 0
+                    and e.head_end == hashes.shape[2]
                     for e in embeddings
                 )
                 and try_gather_decode_engram_rows(
@@ -810,7 +823,7 @@ class FlashModelState(AscendModelState):
                 return
             for embedding, layer_hashes, output in zip(embeddings, hashes, rows, strict=True):
                 embedding.prefetch_rows(layer_hashes, out=output)
-            logger.info_once("HYV4 Decode uses mapped NPU BF16 Engram lookup")
+            logger.info_once("HYV4 Decode uses mapped NPU Engram lookup")
             return
         if self._decode_optimizations and try_prepare_engram_rows(self, hashes, rows, packed_hashes):
             return

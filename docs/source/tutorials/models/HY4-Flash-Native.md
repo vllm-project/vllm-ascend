@@ -26,6 +26,13 @@ implementation remains independently reviewable and testable. Existing native
 operator shape/dtype eligibility checks and unsupported-input behavior are
 preserved from #24524; this split does not widen the C8 batch-selection policy.
 
+The native graph input hook also accepts the prerequisite's INT8 Engram mapping
+when both weight and group-scale tables are mapped. It reuses the prerequisite's
+per-layer mapped gather/dequantization, and excludes INT8 from the BF16-only
+four-layer gather. Missing mappings keep the existing CPU preparation route.
+The original BF16 route is unchanged. Full-model INT8 qualification is separate
+from the BF16 RTG16 deployment below.
+
 ## Source and layout
 
 Source: #24524 at `a006d90aaf4895c44d41609d31c1710e2959164a`.
