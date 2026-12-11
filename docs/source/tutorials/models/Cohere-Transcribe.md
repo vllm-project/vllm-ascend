@@ -212,7 +212,7 @@ The 07-2026 Arabic fine-tuned model significantly outperforms the 03-2026 base m
 
 Measure ASR serving performance with audio samples that represent the production workload. Record at least the audio duration, request concurrency, end-to-end latency, real-time factor, and throughput. This ensures that audio preprocessing, request construction, API communication, inference, and response parsing are included in the result.
 
-Both models were evaluated on the same 100 Common Voice Arabic samples (440 s total audio) with the same inference stack (vLLM 0.23.0 + vllm-ascend). 
+Both models were evaluated on the same 100 Common Voice Arabic samples (440 s total audio) with the same inference stack (vLLM 0.23.0 + vllm-ascend).
 Results:
 
 | Metric | 07-2026 Arabic | 03-2026 (base) |
