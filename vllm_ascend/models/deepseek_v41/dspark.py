@@ -454,6 +454,18 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
 
         self.moe_comm_methods = {kind: get_moe_comm_method(kind) for kind in MoECommType}
 
+    def _map_checkpoint_weight_name(self, name: str) -> str | None:
+        if name == "embed.weight" and not self.rotation_path:
+            return "model.embed_tokens.weight"
+        if name == "head.weight" and not self.rotation_path:
+            return "lm_head.weight"
+        if name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
+            return f"model.{name}"
+        return self._remap_dspark_name(name)
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return self._map_checkpoint_weight_name(name) is None
+
     def _remap_dspark_name(self, name: str) -> str | None:
         if name.startswith("context_wkv_proj."):
             return f"model.{name}"
@@ -577,17 +589,10 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
         weights = _duplicate_context_wkv_weights(weights, self.model.num_dspark_layers)
 
         for name, loaded_weight in weights:
-            if name == "embed.weight" and not self.rotation_path:
-                name = "model.embed_tokens.weight"
-            elif name == "head.weight" and not self.rotation_path:
-                name = "lm_head.weight"
-            elif name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
-                name = f"model.{name}"
-            else:
-                mapped_name = self._remap_dspark_name(name)
-                if mapped_name is None:
-                    continue
-                name = mapped_name
+            mapped_name = DSparkDeepseekV41ForCausalLM._map_checkpoint_weight_name(self, name)
+            if mapped_name is None:
+                continue
+            name = mapped_name
 
             # Detect whether the checkpoint ships its own embed_tokens / lm_head
             # for the draft model.

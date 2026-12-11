@@ -703,3 +703,78 @@ def test_context_kv_uses_one_stacked_wkv_projection(monkeypatch):
     assert [call[3] for call in projected] == [rope, rope]
     assert stored[0][1] is slot_mappings[0]
     assert stored[1][1] is slot_mappings[2]
+
+
+@pytest.mark.parametrize("rotation_path", [None, "/path/to/rotation.safetensors"])
+def test_dspark_is_unused_checkpoint_weight_parity(rotation_path):
+    from vllm_ascend.models.deepseek_v4.dspark import DSparkDeepseekV4ForCausalLM
+
+    for model_cls in (DSparkDeepseekV4ForCausalLM, DSparkDeepseekV41ForCausalLM):
+        draft = model_cls.__new__(model_cls)
+        torch.nn.Module.__init__(draft)
+        draft.config = SimpleNamespace(num_hidden_layers=61)
+        draft.model = SimpleNamespace(num_dspark_layers=3)
+        draft.rotation_path = rotation_path
+
+        # Must stay False so patch_external_weight_filter does not block
+        # multithreaded or eager safetensors loading.
+        assert not getattr(draft, "filter_unused_checkpoint_weights", False)
+
+        used_always = [
+            "hc_head_fn",
+            "hc_head_base",
+            "hc_head_scale",
+            "context_wkv_proj.weight",
+            "mtp.0.embed.weight",
+            "mtp.0.main_proj.weight",
+            "mtp.0.attn.wkv.weight",
+            "mtp.1.ffn.experts.0.w1.weight",
+            "mtp.2.head.weight",
+            "mtp.2.confidence_head.weight",
+            "mtp.2.markov_head.embed.weight",
+        ]
+        for key in used_always:
+            assert not draft.is_unused_checkpoint_weight(key), (model_cls.__name__, key)
+
+        for key in ("embed.weight", "head.weight"):
+            assert draft.is_unused_checkpoint_weight(key) is bool(rotation_path), (
+                model_cls.__name__,
+                key,
+                rotation_path,
+            )
+
+        unused_always = [
+            "model.layers.0.self_attn.wq_a.weight",
+            "model.layers.1.engram.embed.weight",
+            "model.layers.14.engram.embed.scale",
+            "model.layers.30.mlp.experts.5.w2.weight",
+            "model.norm.weight",
+            "vision_model.encoder.layers.0.attn.qkv.weight",
+        ]
+        for key in unused_always:
+            assert draft.is_unused_checkpoint_weight(key), (model_cls.__name__, key)
+
+
+@pytest.mark.parametrize("rotation_path", [None, "/path/to/rotation.safetensors"])
+def test_dspark_filters_target_only_safetensors_shards(tmp_path, rotation_path):
+    from safetensors.torch import save_file
+    from vllm.model_executor.model_loader.weight_utils import filter_safetensors_files_by_weight_name
+
+    target_shard = tmp_path / "model-00001-of-00003.safetensors"
+    head_shard = tmp_path / "model-00002-of-00003.safetensors"
+    mtp_shard = tmp_path / "model-00003-of-00003.safetensors"
+
+    save_file({"model.layers.0.self_attn.wq_a.weight": torch.zeros(4)}, target_shard)
+    save_file({"embed.weight": torch.zeros(4), "head.weight": torch.zeros(4)}, head_shard)
+    save_file({"mtp.0.attn.wkv.weight": torch.zeros(4)}, mtp_shard)
+
+    draft = DSparkDeepseekV41ForCausalLM.__new__(DSparkDeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(num_hidden_layers=61)
+    draft.model = SimpleNamespace(num_dspark_layers=3)
+    draft.rotation_path = rotation_path
+
+    all_shards = [str(target_shard), str(head_shard), str(mtp_shard)]
+    retained = filter_safetensors_files_by_weight_name(all_shards, draft.is_unused_checkpoint_weight)
+    expected = [str(mtp_shard)] if rotation_path else [str(head_shard), str(mtp_shard)]
+    assert retained == expected
