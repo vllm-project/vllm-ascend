@@ -2614,17 +2614,12 @@ def _validate_producer_dcp_config(vllm_config: VllmConfig, model_config: ModelCo
     if validate_layout is None:
         return False
     parallel = vllm_config.parallel_config
-    transfer = getattr(vllm_config, "kv_transfer_config", None)
-    if not (
-        parallel.pipeline_parallel_size == 1
-        and transfer is not None
-        and not transfer.is_kv_consumer
-        and model_config.enforce_eager
-        and vllm_config.speculative_config is None
+    if (
+        parallel.pipeline_parallel_size != 1
+        or not model_config.enforce_eager
+        or vllm_config.speculative_config is not None
     ):
-        raise ValueError(
-            "Producer DCP requires eager MRV2, a producer-only role, PP=1 and no speculation. Otherwise use DCP=1."
-        )
+        raise ValueError("Producer DCP requires eager MRV2, PP=1 and no speculation. Otherwise use DCP=1.")
     validate_layout(vllm_config)
     return True
 

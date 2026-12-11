@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 import torch
 import vllm.distributed as vllm_distributed
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.attention import dsa_v41
@@ -437,7 +437,7 @@ def builders(monkeypatch):
     for module in (dsa_v41, dsa_v41_cp):
         monkeypatch.setattr(module, "get_full_cos_and_sin_dsa_for_layer", lambda name: (full_cos, full_sin))
 
-    def make(world=2, rank=0, *, max_seqs=2, graph_sizes=(12, 24), dcp=1, decode_sharded=False, producer=True):
+    def make(world=2, rank=0, *, max_seqs=2, graph_sizes=(12, 24), dcp=1, decode_sharded=False, role="kv_producer"):
         config = SimpleNamespace(
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=1,
@@ -446,7 +446,7 @@ def builders(monkeypatch):
                 pcp_shard_decode_requests=decode_sharded,
             ),
             scheduler_config=SimpleNamespace(max_num_seqs=max_seqs, max_num_batched_tokens=64),
-            kv_transfer_config=SimpleNamespace(is_kv_producer=producer, is_kv_consumer=not producer),
+            kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role) if role else None,
             speculative_config=None if decode_sharded else SimpleNamespace(num_speculative_tokens=5),
             compilation_config=SimpleNamespace(
                 cudagraph_capture_sizes=graph_sizes,
@@ -939,9 +939,10 @@ class TestPCPMetadata:
             assert layout.local_page_ids is global_layout.local_page_ids
             torch.testing.assert_close(layout.block_table, global_layout.block_table[list(rows)])
 
-    def test_replicated_pcp_still_rejects_nonproducer_dcp(self, builders):
+    @pytest.mark.parametrize("role", [None, "kv_consumer", "kv_both"])
+    def test_replicated_pcp_still_requires_dcp_one(self, builders, role):
         with pytest.raises(NotImplementedError, match="DCP=1"):
-            builders(dcp=2, producer=False)
+            builders(dcp=2, role=role)
 
     @pytest.mark.parametrize("producer", [False, True])
     def test_dcp_without_pcp_uses_producer_read_layout_only_on_producer(self, builders, producer):

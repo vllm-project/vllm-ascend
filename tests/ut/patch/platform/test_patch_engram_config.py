@@ -109,7 +109,7 @@ def test_ascend_engram_limits(engram_config, section, field, value, error):
         _validate_engram_config(engram_config)
 
 
-@pytest.mark.parametrize("role", [None, "kv_consumer", "kv_producer"])
+@pytest.mark.parametrize("role", [None, "kv_consumer", "kv_both", "kv_producer"])
 def test_engram_dcp_exception_is_producer_only(engram_config, role, monkeypatch):
     from vllm.config import KVTransferConfig
 

@@ -19,15 +19,12 @@ def _producer_layout_path(config: VllmConfig, model_config: ModelConfig | None =
     if path is None or config.parallel_config.decode_context_parallel_size <= 1:
         return None
     transfer = getattr(config, "kv_transfer_config", None)
-    return path if transfer is not None and transfer.is_kv_producer else None
+    return path if transfer is not None and transfer.is_kv_producer and not transfer.is_kv_consumer else None
 
 
 def uses_producer_dcp(config: VllmConfig) -> bool:
     """Use the producer read path only for registered, producer-only models."""
-    if _producer_layout_path(config) is None:
-        return False
-    transfer = config.kv_transfer_config
-    return transfer is not None and not transfer.is_kv_consumer
+    return _producer_layout_path(config) is not None
 
 
 def get_producer_dcp_layout_validator(

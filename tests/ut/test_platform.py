@@ -448,15 +448,10 @@ def test_producer_dcp_dispatch_uses_registered_target_adapter(monkeypatch):
     resolve.assert_called_once_with("test.adapter")
     adapter.assert_called_once_with(config)
 
-    config.kv_transfer_config.is_kv_consumer = True
-    with pytest.raises(ValueError, match="producer-only role"):
-        _validate_target_dcp_config(config, target_model_config=target)
-    adapter.assert_called_once()
 
-
-@pytest.mark.parametrize("role", [None, "kv_consumer"])
+@pytest.mark.parametrize("role", [None, "kv_consumer", "kv_both"])
 @pytest.mark.parametrize("use_mla", [False, True])
-def test_v41_nonproducer_keeps_model_dcp_validation(role, use_mla, monkeypatch):
+def test_v41_roles_outside_pure_producer_keep_model_dcp_validation(role, use_mla, monkeypatch):
     from vllm_ascend.models import producer_dcp
 
     resolve = Mock(side_effect=AssertionError("producer adapter loaded for a non-producer"))
