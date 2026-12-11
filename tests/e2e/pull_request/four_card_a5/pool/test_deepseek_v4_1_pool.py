@@ -117,9 +117,10 @@ def _leg(use_pool: bool, case_name: str):
             disable_log_stats=False,
             # Bound pool-side hangs: workers start sequentially, and a hung
             # generate should surface as ENV_BLOCKED instead of the job timeout.
-            # A cold DP8 load reads the full checkpoint per rank and sat right
-            # on 1800s on the 8-die pod, so keep an hour of headroom.
-            dp_start_timeout=3600,
+            # A cold DP8 load reads the full checkpoint per rank, and on the CI
+            # a5-8 pods the first Mooncake transfer-engine initialisation took
+            # about 51 minutes, so 3600s expired before all ranks had started.
+            dp_start_timeout=4800,
             dp_request_timeout=3600,
             speculative_config={
                 "method": "dspark",
