@@ -1,0 +1,10 @@
+pr: 25711
+entries:
+  - category: feature
+    text: >-
+      Add experimental HY4 Flash text execution on Ascend with block-FP8 weights,
+      BF16 KV cache and Model Runner V2. Use eager execution and disable image
+      and video inputs; speculative decoding and PD disaggregation are not
+      included in this minimal implementation.
+    model: hy4-flash
+    hardware: [950DT]
