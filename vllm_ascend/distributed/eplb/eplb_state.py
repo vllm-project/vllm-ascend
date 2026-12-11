@@ -731,6 +731,22 @@ class AscendEplbState(_eplb_state.EplbState):
                         is_dummy = False
             if not is_dummy and should_collect:
                 self._has_fresh_recorded_load = True
+        elif is_dummy and allgather_record is None and self._should_record_value:
+            # Operator-counted paths (MC2, FusedMC2 and All2All) have no
+            # gathered decision, and a dummy forward never passes through the
+            # controller, so ``should_collect`` holds the cleared value here.
+            # An idle DP rank still dispatches the tokens the other ranks
+            # sent, and its experts execute them: the execute_dummy_batch
+            # forward keeps the record gate alive, so the counts sit in
+            # ``expert_load_pass`` while the host mirror holds the very gate
+            # they were recorded under. Passing the dummy step upstream would
+            # zero the pass and drop that load; keep it and mark the slot
+            # complete instead. The fresh-load flag stays off, so a group
+            # where no rank executed real tokens never rearranges on this
+            # data.
+            is_dummy = False
+            is_sampling = True
+            should_collect = True
         is_sampling = is_sampling and not is_dummy
         self._is_load_sampling_step = False
         self._should_collect_local_load = False

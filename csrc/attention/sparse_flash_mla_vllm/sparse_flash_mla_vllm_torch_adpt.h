@@ -79,7 +79,7 @@ at::Tensor npu_sparse_flash_mla_metadata(
         if constexpr (UseCann) {
             EXEC_NPU_CMD(aclnnSparseFlashMlaMetadata, args...);
         } else {
-            EXEC_NPU_CMD(aclnnSparseFlashMlaVllmMetadata, args...);
+            EXEC_NPU_CMD(aclnnSparseFlashMlaMetadataVllm, args...);
         }
     };
     launch(cuSeqlensQVal, cuSeqlensOriKvVal, cuSeqlensCmpKvVal, sequsedQVal,

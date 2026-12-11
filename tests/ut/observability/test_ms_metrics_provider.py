@@ -96,8 +96,11 @@ def test_get_metric_provider_returns_packaged_yaml(monkeypatch):
         assert _load_all_provider_configs([config_path]), f"Empty metric config: {config_path}"
     assert all(item["symbol"].startswith("vllm_ascend.") for item in config)
     assert all("id" not in item for item in config)
+    # An entry without a handler uses the framework's default handler; an
+    # entry with one has to name a provider built-in or an Ascend handler.
     assert all(
-        item.get("handler", "").startswith(
+        "handler" not in item
+        or item["handler"].startswith(
             (
                 "ms_service_metric.provider_handlers:",
                 "vllm_ascend.observability.ms_metrics.handlers:",
@@ -141,6 +144,52 @@ def test_provider_entry_point_loads_without_metric_core(monkeypatch):
     assert callable(entry_point.load())
 
 
+def test_feature_handlers_import_without_metric_core(monkeypatch):
+    """Every feature handler stays importable when the provider is absent.
+
+    ``handlers/common.py`` is the only module that imports ms_service_metric,
+    and a per-step call site reaches feature handlers through it. If that
+    import raised, CPython would retry it -- and re-walk sys.meta_path -- on
+    every step, because failed imports are never cached. Degrading instead
+    keeps the import a single sys.modules hit and the recording dark.
+    """
+    monkeypatch.delitem(sys.modules, "ms_service_metric", raising=False)
+    monkeypatch.delitem(sys.modules, "ms_service_metric.provider_api", raising=False)
+
+    common = _load_source("no_core_common", "handlers/common.py")
+    assert common.PROVIDER_AVAILABLE is False
+    assert common.get_metric_recorder() is None
+    # Feature modules read these members while building their module-level
+    # specs, so a stand-in without them turns ImportError into AttributeError.
+    assert (common.MetricType.COUNTER, common.MetricType.GAUGE, common.MetricType.HISTOGRAM) == (
+        "counter",
+        "gauge",
+        "histogram",
+    )
+    monkeypatch.setitem(sys.modules, _COMMON_MODULE, common)
+
+    # Feature modules must load with no provider at all: they touch
+    # MetricType members while building their module-level specs.
+    async_scheduling = _load_source("no_core_async_scheduling", "handlers/async_scheduling.py")
+    assert common.metric_enabled(async_scheduling._SEQ_LENS_SPEC) is False
+    assert common.metric_enabled(async_scheduling._D2H_SYNC_SPEC) is False
+    assert _load_source("no_core_schedule_execute", "handlers/schedule_execute.py") is not None
+    assert _load_source("no_core_kv_transfer", "handlers/kv_transfer.py") is not None
+
+    # The wrapped call must still run the original and return its result.
+    sync_calls = []
+
+    def fake_sync(runner):
+        sync_calls.append("sync")
+        return "value"
+
+    assert async_scheduling.async_scheduling_d2h_sync_handler(fake_sync, object()) == "value"
+    assert sync_calls == ["sync"]
+
+    runner = Mock()
+    assert async_scheduling.async_scheduling_seq_lens_update_handler(lambda runner, seqs: "ok", runner, 3) == "ok"
+
+
 def test_provider_yaml_custom_handlers_resolve(monkeypatch):
     """Every configured custom handler resolves to a callable in the package.
 
@@ -182,6 +231,16 @@ def test_provider_yaml_custom_handlers_resolve(monkeypatch):
 
 
 def test_provider_yaml_symbols_exist_in_current_vllm_ascend_source():
+    """Every configured symbol must resolve in the current source tree.
+
+    This is the maintenance contract for symbol hooks: the ms framework
+    mounts handlers by qualified name, so renaming or refactoring a hooked
+    callable -- including private methods such as
+    ``NPUModelRunner._sync_num_computed_tokens`` -- silently drops the
+    metric unless the yaml entry travels with the rename. This test fails
+    first; a failure here means "update the yaml entry, or drop it
+    deliberately", never "rename the method and hope".
+    """
     config_paths = sorted((_PACKAGE_ROOT / "config").glob("*.yaml"))
     assert config_paths
     config = _load_all_provider_configs(config_paths)
@@ -533,6 +592,17 @@ def test_custom_handlers_are_not_factory_created_from_yaml_metrics():
     ``vllm_ascend.*`` custom entry must declare only ``symbol`` and
     ``handler``; provider built-ins that follow the factory convention are
     the only entries allowed to keep a ``metrics`` block.
+
+    An entry without a handler is the framework's default handler, which
+    follows the factory convention as well, so it has to declare a
+    ``metrics`` block. It must not declare a ``labels`` block: a label asks
+    the default handler for the locals of the hooked function, and the
+    framework captures those by injecting bytecode into the function. The
+    injection inserts its exit hook before ``RETURN_VALUE``; Python 3.12 -
+    the version of the deployment images - emits ``RETURN_CONST`` instead, so
+    the exit hook is never inserted and the counter stays at zero. Use
+    ``ms_service_metric.provider_handlers:phase_all_handler`` for an entry
+    that needs a label.
     """
     provider_handler_prefix = "ms_service_metric.provider_handlers:"
     custom_handler_prefix = "vllm_ascend.observability.ms_metrics.handlers:"
@@ -553,6 +623,15 @@ def test_custom_handlers_are_not_factory_created_from_yaml_metrics():
             # Provider built-ins follow the factory convention; nothing to
             # assert here beyond the prefix check already done above.
             pass
+        else:
+            assert item.get("metrics"), (
+                f"entry without a handler uses the framework default handler, which needs a metrics block: {item}"
+            )
+            assert not any("labels" in metric for metric in item["metrics"]), (
+                f"entry without a handler declares a label and would be recorded "
+                f"through the locals-capturing path, which does not close the "
+                f"sample on Python 3.12: {item}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1051,52 +1130,56 @@ def test_kv_pool_layerwise_handlers_stay_dark_at_basic_level(monkeypatch):
     metrics.record_metric.assert_not_called()
 
 
-def test_sp_padding_handler_records_ratio(monkeypatch):
+def test_async_seq_lens_update_handler_records_duration(monkeypatch):
     metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
     metrics = Mock()
-    _install_provider_api(
-        monkeypatch,
-        MetricType=metric_type,
-        get_metric_recorder=lambda: metrics,
-    )
-    handlers = _load_feature_handlers(monkeypatch, "test_sp_padding_ratio", "parallel")
-    sys.modules[_COMMON_MODULE].set_metric_level("detail")
-    monkeypatch.setattr(handlers, "_tp_size", lambda: 4)
-    hidden_states = type("HiddenStates", (), {"shape": (10, 8)})()
+    _install_provider_api(monkeypatch, MetricType=metric_type, get_metric_recorder=lambda: metrics)
+    async_scheduling = _load_feature_handlers(monkeypatch, "test_async_seq_lens_handler", "async_scheduling")
+    calls = []
 
-    result = handlers.sp_padding_handler(lambda mask, states: "out", None, hidden_states)
+    def fake_update(runner, scheduler_output, num_seqs):
+        calls.append((scheduler_output, num_seqs))
+        return "ok"
 
-    assert result == "out"
-    metrics.record_metric.assert_called_once_with(
-        "parallel:sp_padding_ratio",
-        value=0.2,
-        labels={},
-    )
-
-    metrics.reset_mock()
-    monkeypatch.setattr(handlers, "_tp_size", lambda: 1)
-    handlers.sp_padding_handler(lambda mask, states: "out", None, hidden_states)
-    metrics.record_metric.assert_not_called()
-
-
-def test_sp_padding_handler_skips_computation_when_level_disabled(monkeypatch):
-    """The level gate runs before the token math and the TP size lookup."""
-    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
-    metrics = Mock()
-    _install_provider_api(
-        monkeypatch,
-        MetricType=metric_type,
-        get_metric_recorder=lambda: metrics,
-    )
-    handlers = _load_feature_handlers(monkeypatch, "test_sp_padding_gate_first", "parallel")
+    # basic: passthrough, the update runs but nothing is recorded.
     sys.modules[_COMMON_MODULE].set_metric_level("basic")
-    tp_size = Mock()
-    monkeypatch.setattr(handlers, "_tp_size", tp_size)
-    hidden_states = type("HiddenStates", (), {"shape": (10, 8)})()
-
-    assert handlers.sp_padding_handler(lambda mask, states: "out", None, hidden_states) == "out"
-    tp_size.assert_not_called()
+    assert async_scheduling.async_scheduling_seq_lens_update_handler(fake_update, Mock(), "sched", 2) == "ok"
+    assert calls == [("sched", 2)]
     metrics.record_metric.assert_not_called()
+
+    # detail: the update runs and a duration observation is recorded.
+    sys.modules[_COMMON_MODULE].set_metric_level("detail")
+    assert async_scheduling.async_scheduling_seq_lens_update_handler(fake_update, Mock(), "sched", 2) == "ok"
+    assert calls == [("sched", 2), ("sched", 2)]
+    assert metrics.record_metric.call_args.args[0] == "async_scheduling:seq_lens_update_ms"
+    assert metrics.record_metric.call_args.kwargs["value"] >= 0
+    assert metrics.record_metric.call_args.kwargs["labels"] == {}
+
+
+def test_async_d2h_sync_handler_gates_by_level(monkeypatch):
+    metric_type = type("MetricType", (), {"GAUGE": "gauge", "HISTOGRAM": "histogram", "COUNTER": "counter"})
+    metrics = Mock()
+    _install_provider_api(monkeypatch, MetricType=metric_type, get_metric_recorder=lambda: metrics)
+    async_scheduling = _load_feature_handlers(monkeypatch, "test_async_d2h_handler", "async_scheduling")
+    calls = []
+
+    def fake_sync(runner):
+        calls.append("sync")
+        return "ok"
+
+    # basic (default): passthrough, the wait runs but nothing is recorded.
+    assert async_scheduling.async_scheduling_d2h_sync_handler(fake_sync, Mock()) == "ok"
+    assert calls == ["sync"]
+    metrics.get_or_create_metric.assert_not_called()
+    metrics.record_metric.assert_not_called()
+
+    # detail: the wait runs and a duration observation is recorded.
+    sys.modules[_COMMON_MODULE].set_metric_level("detail")
+    assert async_scheduling.async_scheduling_d2h_sync_handler(fake_sync, Mock()) == "ok"
+    assert calls == ["sync", "sync"]
+    assert metrics.record_metric.call_args.args[0] == "async_scheduling:d2h_sync_ms"
+    assert metrics.record_metric.call_args.kwargs["value"] >= 0
+    assert metrics.record_metric.call_args.kwargs["labels"] == {}
 
 
 def test_moe_comm_selection_handler_labels_comm_type(monkeypatch):
@@ -1123,3 +1206,93 @@ def test_moe_comm_selection_handler_labels_comm_type(monkeypatch):
     metrics.reset_mock()
     handlers.moe_comm_selection_handler(lambda *args, **kwargs: {"moe_comm_type": None})
     metrics.record_metric.assert_not_called()
+
+
+def _scheduler_preempt_config() -> list[dict]:
+    """The scheduler preemption entries, as configured."""
+    config = yaml.safe_load((_PACKAGE_ROOT / "config" / "scheduler_metrics.yaml").read_text(encoding="utf-8"))
+    return config
+
+
+def test_scheduler_preempt_entries_declare_one_series_with_a_reason_per_outcome():
+    """Every hooked outcome declares the same series with its own reason.
+
+    The reason is a label of the entry, so the configuration states the
+    mapping between the outcome and its label - and it is the only place the
+    mapping exists, so the code and the configuration cannot drift apart.
+    """
+    config = _scheduler_preempt_config()
+
+    assert len(config) == 3
+    reasons = {}
+    for item in config:
+        assert len(item["metrics"]) == 1
+        metric = item["metrics"][0]
+        assert metric["name"] == "scheduler:ascend_preempt_outcome_total"
+        assert metric["type"] == "counter"
+        assert len(metric["labels"]) == 1
+        label = metric["labels"][0]
+        assert label["name"] == "reason"
+        reasons[item["symbol"].split(":", 1)[1]] = label["expr"]
+
+    assert reasons == {
+        "RecomputeScheduler._finish_recomputed_request": "'recompute'",
+        "RecomputeScheduler._abort_request_for_fine_grained_tp": "'aborted'",
+        "DyntraLBPolicyMixin._lb_pause_request": "'lb_pause'",
+    }
+
+
+def test_scheduler_preempt_reasons_are_distinct():
+    """The three outcomes cannot collapse into one label."""
+    reasons = [item["metrics"][0]["labels"][0]["expr"] for item in _scheduler_preempt_config()]
+
+    assert len(set(reasons)) == len(reasons)
+
+
+def test_scheduler_preempt_entries_use_a_handler_that_keeps_the_wrap_path():
+    """The entries must not fall back to the framework's default handler.
+
+    The default handler asks for the locals of the hooked function as soon as
+    the entry declares a label, and the framework captures the locals by
+    injecting bytecode into the function. The injection inserts its exit hook
+    before ``RETURN_VALUE``; Python 3.12 - the version of the deployment
+    images - emits ``RETURN_CONST`` instead, so the exit hook is never
+    inserted and the counter stays at zero without a word in the logs.
+
+    ``phase_all_handler`` is a provider built-in that evaluates the label
+    expression against the return value of the hooked function, so it stays on
+    the plain wrap path and the label is recorded.
+    """
+    for item in _scheduler_preempt_config():
+        assert item["handler"] == "ms_service_metric.provider_handlers:phase_all_handler", (
+            f"the entry needs a handler that records the label on the wrap path: {item}"
+        )
+
+
+def test_scheduler_preempt_reason_labels_are_constant_expressions():
+    """The reason must be a literal the framework can evaluate on its own.
+
+    The label expression is evaluated by the framework without the locals of
+    the hooked function, so it has to be a constant - anything else would
+    raise inside the expression evaluator and the label would be dropped
+    silently.
+    """
+    for item in _scheduler_preempt_config():
+        for label in item["metrics"][0]["labels"]:
+            assert ast.literal_eval(label["expr"]) in {
+                "recompute",
+                "aborted",
+                "lb_pause",
+            }, f"the reason must be a constant: {item}"
+
+
+def test_scheduler_preempt_series_does_not_count_the_ordinary_preemption():
+    """The ordinary preemption must not land in this series.
+
+    The framework counts it on ``Scheduler._preempt_request``; a hook on the
+    Ascend path that leads there would count the same event twice.
+    """
+    symbols = [item["symbol"] for item in _scheduler_preempt_config()]
+
+    assert not any("._preempt_request" in symbol for symbol in symbols)
+    assert not any("._preempt_or_recompute" in symbol for symbol in symbols)

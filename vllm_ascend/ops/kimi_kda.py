@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ascend Kimi K3 delta attention with TP x PCP head-sharded state."""
 
-from functools import wraps
 from os import getenv
 
 import torch
@@ -49,7 +48,7 @@ from vllm_ascend.ops.head_parallel import (
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
-from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
 )
@@ -59,6 +58,12 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import npu_stream_switch
+
+if HAS_TILELANG:
+    from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import kda_recoverssm_verify
+else:
+    from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _F_PROJ_SHARD_ID = 1
@@ -394,15 +399,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 requires_grad=False,
             ),
         )
-        original_process_weights = self.conv1d.quant_method.process_weights_after_loading
-
-        @wraps(original_process_weights)
-        def process_weights_and_pack(*args, **kwargs):
-            result = original_process_weights(*args, **kwargs)
-            self._pack_conv_weights()
-            return result
-
-        self.conv1d.quant_method.process_weights_after_loading = process_weights_and_pack
 
     def _init_pcp_projections(self, vllm_config, prefix: str) -> None:
         """Bind every KDA head parameter and cache to the same TP x PCP shard."""
@@ -465,6 +461,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         # A_log checkpoints may use [1, 1, H, 1] or [H].
         loaded_weight = loaded_weight.reshape(-1)
         default_weight_loader(param, loaded_weight.narrow(0, self.tp_rank * param.numel(), param.numel()))
+
+    def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
+        # Rebuild the derived conv weight after reload since checkpoints omit it.
+        # Some vLLM versions call this hook without a dtype.
+        self._pack_conv_weights()
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         if self.use_recoverssm:
@@ -982,7 +983,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     self.num_spec + 1,
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
-                    store_raw_gate=records.decay_cache is None,
                 )
             else:
                 core_spec = self._run_recurrent(
