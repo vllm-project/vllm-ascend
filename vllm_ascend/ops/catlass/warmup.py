@@ -23,6 +23,7 @@ QSFA, and MLA Prolog specializations and executes a lock-free two-pass schedule:
 
 from __future__ import annotations
 
+import glob
 import os
 import time
 from collections.abc import Callable, Iterable
@@ -897,23 +898,36 @@ def _resolve_local_shard_topology(worker: NPUWorker) -> tuple[int, int]:
     par_cfg = worker.vllm_config.parallel_config
     world_size = max(1, int(getattr(par_cfg, "world_size", 1) or 1))
     dp_local = max(1, int(getattr(par_cfg, "data_parallel_size_local", 1) or 1))
+    dp_size = max(dp_local, int(getattr(par_cfg, "data_parallel_size", 1) or 1))
     try:
         dev_count = max(1, int(torch.npu.device_count()))
     except Exception:
         dev_count = 1
-    num_shards = max(1, min(dev_count, world_size * dp_local))
+    # External DP launchers set ASCEND_RT_VISIBLE_DEVICES=<single_card> per
+    # process (making torch.npu.device_count() == 1 and dp_local == 1) while 8
+    # processes still share one host and one CATLASS cache directory.
+    if dp_size > 1 and dp_local == 1 and dev_count == 1:
+        host_devs = len(glob.glob("/dev/davinci[0-9]*"))
+        if host_devs > 1:
+            dev_count = host_devs
+    num_shards = max(1, min(dev_count, world_size * dp_size))
     local_rank = max(0, int(getattr(worker, "local_rank", 0) or 0))
-    # DP engines with assigned physical devices can each expose local_rank=0.
-    # Include the local DP index while also accepting workers whose local_rank
-    # has already been shifted by the DP engine's device offset.
-    dp_rank_local = getattr(par_cfg, "data_parallel_rank_local", None)
-    if dp_rank_local is None:
-        dp_rank_local = getattr(par_cfg, "data_parallel_index", None)
-    if dp_rank_local is None:
-        dp_rank_local = getattr(par_cfg, "data_parallel_rank", None)
-    if dp_local > 1 and dp_rank_local is not None:
-        workers_per_dp = max(1, num_shards // dp_local)
-        local_rank = (int(dp_rank_local) % dp_local) * workers_per_dp + local_rank % workers_per_dp
+    # Internal or external DP engines with assigned physical devices can each
+    # expose local_rank=0; derive the host-local shard from DP rank or visible
+    # physical device ID.
+    dp_rank = getattr(par_cfg, "data_parallel_rank_local", None)
+    if dp_rank is None or (dp_local == 1 and dp_size > 1):
+        for attr in ("data_parallel_rank", "data_parallel_index", "data_parallel_rank_local"):
+            val = getattr(par_cfg, attr, None)
+            if val is not None:
+                dp_rank = val
+                break
+    if dp_size > 1 and dp_rank is not None:
+        local_rank = int(dp_rank) * world_size + (local_rank % world_size)
+    elif dp_size > 1:
+        vis = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").split(",")[0].strip()
+        if vis.isdigit():
+            local_rank = int(vis)
     return local_rank % num_shards, num_shards
 
 

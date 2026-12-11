@@ -226,6 +226,26 @@ def test_resolve_local_shard_topology(monkeypatch):
         )
         assert _resolve_local_shard_topology(dp_engine_worker) == (dp_idx, 8)
 
+    # External DP launcher (e.g. 2D dp_size=16, ASCEND_RT_VISIBLE_DEVICES=<single_card>, dp_rank=8..15)
+    import glob as glob_mod
+
+    monkeypatch.setattr(torch.npu, "device_count", lambda: 1)
+    monkeypatch.setattr(glob_mod, "glob", lambda pat: [f"/dev/davinci{i}" for i in range(8)])
+    for dp_rank in range(8, 16):
+        ext_dp_worker = SimpleNamespace(
+            local_rank=0,
+            vllm_config=SimpleNamespace(
+                parallel_config=SimpleNamespace(
+                    world_size=1,
+                    data_parallel_size=16,
+                    data_parallel_size_local=1,
+                    data_parallel_rank=dp_rank,
+                    data_parallel_rank_local=0,
+                )
+            ),
+        )
+        assert _resolve_local_shard_topology(ext_dp_worker) == (dp_rank % 8, 8)
+
 
 def test_is_catlass_warmup_enabled_handles_enforce_eager_and_env(monkeypatch):
     from vllm_ascend.ops.catlass.warmup import _is_catlass_warmup_enabled
