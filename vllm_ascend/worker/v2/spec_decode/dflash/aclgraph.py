@@ -14,7 +14,6 @@ from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManag
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-from vllm_ascend.compilation.acl_graph import set_draft_graph_params
 from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
