@@ -446,6 +446,7 @@ def test_adaptive_verification_budget(cpu_manager_resources, monkeypatch):
     monkeypatch.setattr(adaptive, "get_tp_group", lambda: tp_group)
     # Supply a deterministic profile through the real cost-table builder.
     manager.set_cost_curves([(1, 1.0), (2, 1.0)], [(n, float(n)) for n in range(1, 17)])
+    budget_inputs: tuple[dict[str, int], dict[str, list[int]]] | tuple[np.ndarray, np.ndarray, np.ndarray]
     if vllm_version_is("0.34.0"):
         budget_inputs = ({"a": 4, "b": 4}, {"a": [1, 2, 3], "b": [4, 5, 6]})
     else:
