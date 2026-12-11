@@ -1,19 +1,241 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from types import SimpleNamespace
+"""Engram hashing, projection packing, shared storage and checkpoint reload."""
 
+import gc
+import weakref
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
 import pytest
 import torch
 
 from vllm_ascend.models.deepseek_v41.engram import npu
 from vllm_ascend.models.deepseek_v41.engram.npu import SharedUvaBuffer
 from vllm_ascend.models.hy_v4_flash import engram
+from vllm_ascend.models.hy_v4_flash.engram import FlashEngram, batched_hashes
+
+
+class NpuOutput:
+    """Only model the device/address contract for cache dispatch checks."""
+
+    device = SimpleNamespace(type="npu")
+
+    def __init__(self, layers):
+        self.shape = (layers, 1, 4)
+
+    def data_ptr(self):
+        return id(self)
+
+    def stride(self):
+        return (4, 4, 1)
+
+
+@pytest.fixture(params=[2, 4])
+def hash_state(request):
+    return SimpleNamespace(
+        layout=SimpleNamespace(lookup_table=[0], pad_token_id=31),
+        lookback_depth=2,
+        token_map=torch.arange(32).flip(0),
+        multipliers=torch.tensor([[1000000007, 1000000009, 1000000033]]).expand(request.param, -1),
+        primes=torch.tensor([[[13, 17], [19, 23]]]).expand(request.param, -1, -1),
+        offsets=torch.tensor([0, 13, 30, 49]).expand(request.param, -1),
+        pad_id=0,
+        visual_token_ids=(30,),
+    )
+
+
+def test_dynamic_npu_outputs_are_not_retained(hash_state, monkeypatch):
+    calls = 0
+
+    def eager_hashes(*args):
+        nonlocal calls
+        calls += 1
+        return args[-1]
+
+    monkeypatch.setattr(engram, "batched_hashes", eager_hashes)
+    # As in production, each graph would keep a strong reference to its output.
+    monkeypatch.setattr(engram, "DecodeHashGraph", lambda *args: SimpleNamespace(run=lambda *unused: args[-1]))
+    ids = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.int32)
+    history = torch.zeros((1, 2), dtype=torch.int32)
+    references = []
+    for _ in range(256):
+        output = NpuOutput(hash_state.offsets.shape[0])
+        references.append(weakref.ref(output))
+        assert engram.FlashNgramHashState.prepare_batch_hashes(hash_state, ids, history, [0, 1], output) is output
+        del output
+    gc.collect()
+    assert all(reference() is None for reference in references)
+    assert calls == 256
+    assert not getattr(hash_state, "_decode_hash_graphs", {})
+
+
+def test_executor_owned_output_reuses_graph(hash_state, monkeypatch):
+    graph_factory = Mock(side_effect=lambda *args: SimpleNamespace(run=Mock(return_value=args[-1])))
+    monkeypatch.setattr(engram, "DecodeHashGraph", graph_factory)
+    ids = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.int32)
+    history = torch.zeros((1, 2), dtype=torch.int32)
+    output = NpuOutput(hash_state.offsets.shape[0])
+    for _ in range(16):
+        assert (
+            engram.FlashNgramHashState.prepare_batch_hashes(hash_state, ids, history, [0, 1], output, use_graph=True)
+            is output
+        )
+    assert graph_factory.call_count == 1
+    assert len(hash_state._decode_hash_graphs) == 1
+
+
+@pytest.mark.parametrize("lengths", [[0, 0], [1], [1, 6, 0, 3], [6] * 8, [7, 0, 2]])
+@pytest.mark.parametrize("padding", [0, 4])
+def test_hash_results_match_request_local_reference(hash_state, lengths, padding):
+    count = sum(lengths)
+    generator = torch.Generator().manual_seed(1024)
+    ids = torch.randint(-2, 34, (count + padding,), generator=generator)
+    history = torch.randint(-2, 34, (len(lengths), 2), generator=generator)
+    starts = np.cumsum([0, *lengths]).tolist()
+    output = torch.full((hash_state.offsets.shape[0], count + padding, 4), 999, dtype=torch.int32)
+    expected = torch.full_like(output, -1)
+    for request, (start, stop) in enumerate(zip(starts, starts[1:])):
+        if start != stop:
+            expected[:, start:stop] = engram.hash_ngrams(
+                ids[start:stop],
+                history[request],
+                hash_state.token_map,
+                hash_state.multipliers,
+                hash_state.primes,
+                hash_state.offsets,
+                hash_state.pad_id,
+                hash_state.layout.pad_token_id,
+                hash_state.visual_token_ids,
+            )
+    engram.FlashNgramHashState.prepare_batch_hashes(hash_state, ids, history, starts, output)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("missing_map", [False, True])
+def test_invalid_hash_state_is_rejected(hash_state, missing_map):
+    if missing_map:
+        hash_state.layout.lookup_table = None
+    with pytest.raises(ValueError, match="Missing checkpoint|per-request lookback"):
+        engram.FlashNgramHashState.prepare_batch_hashes(hash_state, None, None, [0, 1], None)
+
+
+def test_captured_hash_layout_masks_inactive_rows_without_losing_history():
+    from vllm_ascend.models.hy_v4_flash.engram import _write_ngram_hashes
+
+    ids = torch.tensor([3, 4, 6, 15, 2])
+    history = torch.tensor([[1], [7]])
+    token_map = torch.arange(16)
+    multipliers = torch.tensor([[11, 17]])
+    primes, offsets = torch.tensor([[[23]]]), torch.tensor([[5]])
+    expected = torch.empty(1, 5, 1, dtype=torch.int32)
+    batched_hashes(ids, history, [0, 2, 3], token_map, multipliers, primes, offsets, 0, 15, [], expected)
+    actual = torch.empty_like(expected)
+    position = torch.arange(5)
+    _write_ngram_hashes(
+        ids,
+        history,
+        torch.tensor([0, 0, 1, 0, 0]),
+        torch.tensor([0, 1, 0, 0, 0]),
+        position,
+        token_map,
+        multipliers,
+        primes,
+        offsets,
+        0,
+        15,
+        [],
+        actual,
+        live=position < 3,
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def make_engram(tp=1, dtype=torch.bfloat16):
+    layer = FlashEngram.__new__(FlashEngram)
+    torch.nn.Module.__init__(layer)
+    layer.hidden_size, layer.total_width, layer.hc_mult = 8, 16, 4
+    layer.start, layer.stop, layer.rank = 0, 16, 0
+    layer.multi_head_embedding = SimpleNamespace(tp_size=tp)
+    layer.use_packed_decode_projection = True
+    layer.register_buffer("_decode_kv_weight", None, persistent=False)
+    layer.register_buffer("_decode_kv_bias", None, persistent=False)
+    layer._decode_pack_constants = None
+    layer.key_projs = torch.nn.ModuleList([torch.nn.Linear(16, 8, dtype=dtype) for _ in range(layer.hc_mult)])
+    layer.value_proj = torch.nn.Linear(16, 8, dtype=dtype)
+    with torch.no_grad():
+        for channel, projection in enumerate((*layer.key_projs, layer.value_proj)):
+            # Exact, bounded arithmetic isolates packing/layout from GEMM rounding.
+            projection.weight.copy_(torch.arange(128).reshape(8, 16).remainder(3) - 1)
+            projection.bias.fill_(channel)
+    return layer
+
+
+@pytest.mark.parametrize("rows", [1, 2, 6, 18, 192, 768])
+def test_packed_projection_preserves_key_value_order_and_strided_views(rows):
+    layer = make_engram()
+    parameter_ids = [id(p) for p in layer.parameters()]
+    layer.pack_decode_weights()
+    x = torch.arange(rows * 16).reshape(rows, 16).remainder(3).bfloat16()
+    parts = layer._project_decode_kv(x)
+    assert len(parts) == layer.hc_mult + 1
+    for actual, projection in zip(parts, (*layer.key_projs, layer.value_proj), strict=True):
+        torch.testing.assert_close(actual, projection(x), rtol=0, atol=0)
+        assert actual.stride() == ((layer.hc_mult + 1) * layer.hidden_size, 1)
+    assert [id(p) for p in layer.parameters()] == parameter_ids
+    assert not any("_decode_kv" in name for name in layer.state_dict())
+
+
+@pytest.mark.parametrize(
+    "tp,dtype,enabled", [(2, torch.bfloat16, True), (1, torch.float32, True), (1, torch.bfloat16, False)]
+)
+def test_unsupported_or_disabled_packing_preserves_fallback(tp, dtype, enabled):
+    layer = make_engram(tp=tp, dtype=dtype)
+    layer.use_packed_decode_projection = enabled
+    layer.pack_decode_weights()
+    assert layer._decode_kv_weight is None
+    assert layer._project_decode_kv(torch.zeros(6, 16, dtype=dtype)) is None
+
+
+@pytest.mark.parametrize("case", ["empty", "dtype", "strided", "disabled"])
+def test_runtime_input_guards(case):
+    layer = make_engram()
+    layer.pack_decode_weights()
+    x = torch.zeros(6, 16, dtype=torch.bfloat16)
+    if case == "empty":
+        x = x[:0]
+    elif case == "dtype":
+        x = x.float()
+    elif case == "strided":
+        x = torch.zeros(6, 32, dtype=torch.bfloat16)[:, ::2]
+    else:
+        layer.use_packed_decode_projection = False
+    assert layer._project_decode_kv(x) is None
+
+
+@pytest.mark.parametrize("reload_bias", [False, True])
+def test_weight_reload_invalidates_pack_and_repacking_uses_new_values(reload_bias):
+    layer = make_engram()
+    layer.pack_decode_weights()
+    layer._decode_pack_constants = object()
+    projection = layer.key_projs[0]
+    with torch.no_grad():
+        if reload_bias:
+            layer._load_bias(projection.bias, torch.full_like(projection.bias, 7))
+        else:
+            layer._load_projection(projection.weight, torch.zeros_like(projection.weight))
+    assert layer._decode_kv_weight is None
+    assert layer._decode_kv_bias is None
+    assert layer._decode_pack_constants is None
+    layer.pack_decode_weights()
+    x = torch.ones(6, 16, dtype=torch.bfloat16)
+    torch.testing.assert_close(layer._project_decode_kv(x)[0], projection(x), rtol=0, atol=0)
 
 
 @pytest.fixture
 def shared_embedding(monkeypatch):
     group = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group=object())
-    buffers = {}
+    buffers: dict[tuple, torch.Tensor] = {}
 
     class SharedBuffer:
         def __init__(self, shape, dtype, *args, read_only=False):
@@ -207,8 +429,12 @@ def test_shared_storage_follows_mapping_requirements(
         out._obj.value = host.value
         return 0
 
+    def register_host(ptr, size, flag):
+        flags.append(flag)
+        return 0
+
     library = SimpleNamespace(
-        aclrtHostRegisterV2=lambda ptr, size, flag: flags.append(flag) or 0,
+        aclrtHostRegisterV2=register_host,
         aclrtHostGetDevicePointer=device_pointer,
         aclrtHostUnregister=lambda *args: 0,
     )

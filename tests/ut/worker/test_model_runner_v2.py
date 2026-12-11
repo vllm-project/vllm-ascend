@@ -1522,7 +1522,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         offload_config=OffloadConfig(),
     )
     ascend_config = SimpleNamespace(eplb_config=SimpleNamespace(load_collection_phase="all"), dump_config_path=None)
-    input_buffers = "buf"
+    input_buffers: Any = "buf"
     if hy4_prefill:
         vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_producer")
         vllm_config.model_config = SimpleNamespace(
@@ -3408,7 +3408,7 @@ def test_device_length_rejected_position_sweep(rejected):
 )
 def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, device, expected_sync):
     num_reqs = len(host) - 1
-    host_queries = np.full(num_reqs + 3, -1, dtype=np.int32)
+    host_queries: np.ndarray = np.full(num_reqs + 3, -1, dtype=np.int32)
     host_queries[: num_reqs + 1] = host
     device_queries = MagicMock()
     transfer = device_queries.__getitem__.return_value.cpu

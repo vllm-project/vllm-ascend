@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.models.hy_v4.nvidia.vl_model import HYV4VLForConditionalGeneration
+from vllm.models.hy_v4.common.vl_model import HYV4VLForConditionalGeneration
 from vllm.v1.worker.gpu.mm.rope import RopeState
 
 from vllm_ascend.device.device_config import is_950

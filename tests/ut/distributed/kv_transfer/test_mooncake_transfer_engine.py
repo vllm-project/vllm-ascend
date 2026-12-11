@@ -54,7 +54,12 @@ class TestGlobalTE(unittest.TestCase):
         engine = MagicMock()
         engine.initialize.return_value = 0
         events = []
-        engine.initialize.side_effect = lambda *args: events.append("initialize") or 0
+
+        def initialize(*args):
+            events.append("initialize")
+            return 0
+
+        engine.initialize.side_effect = initialize
         with (
             patch.object(self.module, "_configure_local_comm_res", side_effect=lambda path: events.append(path)),
             patch("mooncake.engine.TransferEngine", return_value=engine),
@@ -394,7 +399,7 @@ class TestGlobalTE(unittest.TestCase):
         src = np.array([0xFF00000000100000, 0xFF00000000200000], dtype=np.uint64)
         dst = np.array([0xFF00000000300000, 0xFF00000000400000], dtype=np.uint64)
         lens = np.array([256, 512], dtype=np.uint64)
-        empty = np.empty(0, dtype=np.uint64)
+        empty: np.ndarray = np.empty(0, dtype=np.uint64)
 
         cases = (
             ("callable", True, True),

@@ -1821,6 +1821,9 @@ def test_flash_hidden_cache_tp4_to_tp1_preserves_complete_packed_rows() -> None:
         remote_dcp_size=1,
     )
     assert groups == [[0, 1, 2, 3]]
+    src: list[npt.NDArray[np.uint64]]
+    dst: list[npt.NDArray[np.uint64]]
+    lengths: list[npt.NDArray[np.uint64]]
     for remote_rank in groups[0]:
         consumer.zero_()
         src, dst, lengths = [], [], []

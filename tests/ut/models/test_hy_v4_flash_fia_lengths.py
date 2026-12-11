@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+from collections.abc import Sequence
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,7 @@ def metadata(lengths, queries=6):
 def test_lengths_match_candidate_sets(seq_len, window):
     provider = FIALengthProvider("attn", 0, 6, 2048, window)
     expected = []
+    selected: Sequence[int]
     for visible in range(seq_len - 6, seq_len):
         if window is not None:
             selected = range(max(0, visible - window + 1), visible + 1)

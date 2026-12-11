@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""MegaMHC eligibility, graph-constant lifetime and numerical contracts."""
+
+import gc
+import weakref
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from vllm_ascend.models.hy_v4_flash import model
+from vllm_ascend.models.hy_v4_flash.model import _mega_mhc_identity
 
 
 @pytest.mark.parametrize("tokens", [0, 1, 6, 48, 192, 2048])
@@ -58,3 +62,48 @@ def test_native_clamped_silu_role(role, expected, family, monkeypatch):
     monkeypatch.setattr(config, "is_950", lambda: True)
     method = quant.AscendW4A8MXFPDynamicFusedMoEMethod()
     assert method.fused_clamped_silu == (expected and family == "hy_v4_flash")
+
+
+@pytest.mark.parametrize(
+    "prefill,decode_enabled,prefill_enabled,expected",
+    [
+        (False, True, False, True),
+        (True, True, False, False),
+        (True, False, True, False),
+        (False, False, True, False),
+    ],
+)
+def test_mega_mhc_mixed_batch_selection(monkeypatch, prefill, decode_enabled, prefill_enabled, expected):
+    cls = model.AscendHYV4FlashDecoderLayer
+    layer = SimpleNamespace(
+        sequence_parallel=False,
+        _mega_mhc_params=object(),
+        _use_mega_mhc_decode=decode_enabled,
+        _use_mega_mhc_prefill=prefill_enabled,
+        self_attn=SimpleNamespace(layer_name="attention"),
+    )
+    monkeypatch.setattr(model, "get_flash_attention_metadata", lambda _: SimpleNamespace(decode_seq_lens=object()))
+    monkeypatch.setattr(model, "is_prefill_batch", lambda _: prefill)
+    assert cls._has_mega_mhc_batch(layer) is expected
+
+
+def test_identity_storage_survives_all_decode_capture_buckets():
+    # Default HY4 capture order: largest first, six verification rows/request.
+    requests = (128, 64, 32, 16, 8, 7, 6, 5, 4, 3, 2, 1)
+    device = torch.device("cpu")
+    references = []
+    _mega_mhc_identity.cache_clear()
+    try:
+        for batch in requests:
+            value = _mega_mhc_identity(device, 0, batch * 6)
+            references.append((weakref.ref(value), value.data_ptr()))
+        del value
+        gc.collect()
+        for batch, (reference, pointer) in zip(requests, references):
+            # A graph keeps an address, which does not own the tensor's storage.
+            assert reference() is not None, f"constant evicted for batch {batch}"
+            actual = _mega_mhc_identity(device, 0, batch * 6)
+            assert actual.data_ptr() == pointer
+            torch.testing.assert_close(actual, torch.eye(4).expand_as(actual), rtol=0, atol=0)
+    finally:
+        _mega_mhc_identity.cache_clear()
