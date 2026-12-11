@@ -1,5 +1,3 @@
-# 🕒 v1 · 2026-12-08 20:14 · dsh-agent ｜ 变更：r32：split_attn_metadata 记 metadata 身份（id/索引/切片/actual）+ DBO-C003；删 _diag.set_meta
-
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any

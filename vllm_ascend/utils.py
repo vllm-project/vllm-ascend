@@ -515,7 +515,6 @@ def dbo_set_stream(stream: torch.npu.Stream) -> None:
     prev_set_stream(stream)
 
 
-
 def global_stream() -> torch.npu.Stream:
     global _GLOBAL_STREAM
     if _GLOBAL_STREAM is None:

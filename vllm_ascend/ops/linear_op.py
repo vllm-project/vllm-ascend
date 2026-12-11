@@ -350,7 +350,6 @@ class SequenceRowParallelOp(CustomRowParallelOp):
         if self.tp_size == 1 or not self.reduce_results:
             output = self.quant_method.apply(self.layer, input_parallel, bias=bias_)
         else:
-
             # for dbo + fc2 , we combine the alltoall with the next
             # reduce scatter to achieve better overlap performance
             forward_context = get_forward_context()
@@ -389,6 +388,7 @@ class SequenceRowParallelOp(CustomRowParallelOp):
         hcom_name = get_tp_group().device_group._get_backend(torch.device("npu")).get_hccl_comm_name(self.layer.tp_rank)
 
         from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
         forward_context = get_forward_context()
         if forward_context.dbo_enabled:
             forward_context.dbo_template.dbo_linear_row_hook(is_record=False)

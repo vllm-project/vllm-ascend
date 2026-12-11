@@ -358,7 +358,6 @@ def _require_prefill_metadata(metadata: AscendDSAMetadata) -> AscendDSAPrefillMe
     return metadata.prefill
 
 
-
 def _dbo_ub_slice(fc):
     """Absolute token slice of the current micro-batch inside the step (None if not dual-batch)."""
     try:

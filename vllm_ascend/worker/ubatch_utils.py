@@ -1,5 +1,3 @@
-# 🕒 v1 · 2026-12-08 14:12 · dsh-agent ｜ 变更：tiny padded< nub 视为空、拒绝切分（split_point=0 切出空 UBatch，node30 1-token prefill 崩）
-
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 

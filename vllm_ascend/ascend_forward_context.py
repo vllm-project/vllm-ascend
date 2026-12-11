@@ -1,5 +1,3 @@
-# 🕒 v3 · 2026-12-08 22:07 · dsh-agent ｜ 变更：r36：C003 只在 dict 层比对（传 attn_dict_id/attn_dict_type，不再跨类型比 metadata id） ｜ 上一版：v2 · 2026-12-08 20:12
-
 import importlib.util
 import math
 from contextlib import contextmanager
@@ -12,8 +10,8 @@ import vllm.envs as envs_vllm
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import BatchDescriptor, DPMetadata, ForwardContext, get_forward_context, set_forward_context
-from vllm.v1.worker.ubatch_utils import UBatchSlices
 from vllm.logger import logger
+from vllm.v1.worker.ubatch_utils import UBatchSlices
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.utils import (
@@ -213,8 +211,7 @@ def set_ascend_forward_context(
             from vllm_ascend.dbo import recorder as _dbo_fr
 
             if _dbo_fr.enabled():
-                _dbo_fr.event("FLASHCOMM", enabled=bool(flash_comm_v1_enabled),
-                              num_tokens=num_tokens, ts=time.time())
+                _dbo_fr.event("FLASHCOMM", enabled=bool(flash_comm_v1_enabled), num_tokens=num_tokens, ts=time.time())
         except Exception:  # noqa: BLE001 - 诊断绝不能抛
             pass
         # 2026-12-07 D3：create_ascend_forward_context() 会读 cur_forward_context.flashcomm_v2_enabled
@@ -346,9 +343,7 @@ def create_ascend_forward_context(
     new_forward_context.dbo_ubatch_num = int(ubatch_num)
     new_forward_context.dbo_num_ubatches = len(ubatch_slices) if ubatch_slices else 0
     new_forward_context.dbo_slices = (
-        [(int(s.token_slice.start), int(s.token_slice.stop)) for s in ubatch_slices]
-        if ubatch_slices
-        else None
+        [(int(s.token_slice.start), int(s.token_slice.stop)) for s in ubatch_slices] if ubatch_slices else None
     )
     new_forward_context.dbo_step_id = getattr(cur_forward_context, "dbo_step_id", None)
 
@@ -434,12 +429,8 @@ def create_ascend_forward_context(
                     token_slice=(int(token_slice.start), int(token_slice.stop)),
                     span=int(new_forward_context.num_tokens),
                     positions_len=int(positions.shape[0]),
-                    cos_cols=int(new_forward_context.cos.shape[1])
-                    if new_forward_context.cos is not None
-                    else -1,
-                    sin_cols=int(new_forward_context.sin.shape[1])
-                    if new_forward_context.sin is not None
-                    else -1,
+                    cos_cols=int(new_forward_context.cos.shape[1]) if new_forward_context.cos is not None else -1,
+                    sin_cols=int(new_forward_context.sin.shape[1]) if new_forward_context.sin is not None else -1,
                     # r36：C003 只在 dict 层比对（创建点见 npu_ubatch_wrapper._make_ubatch_metadata
                     # 的 ub_dict 注册）；类型名一并记录，避免再把 dict 与 metadata 两种对象比在一起。
                     meta_id=None,

@@ -1,5 +1,3 @@
-# 🕒 v2 · 2026-12-08 20:12 · dsh-agent ｜ 变更：r32：BRANCH 打点改 Flight Recorder（begin_step/slices/end_step，C001/C002）｜ 上一版：v1 · 2026-12-08 16:03
-
 #
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 # Copyright 2025 The vLLM team.

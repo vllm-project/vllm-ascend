@@ -92,7 +92,6 @@ from vllm_ascend.utils import (
     get_dsv4_compress_ratio,
 )
 
-
 logger = init_logger(__name__)
 
 
@@ -1171,8 +1170,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         n_actual = int(getattr(forward_ctx, "num_actual_tokens", 0) or 0) if forward_ctx is not None else 0
         if 0 < n_actual < n_ctx and n < n_actual:
             raise RuntimeError(
-                "[DBO-MTP] refuse to truncate real tokens: n=%d actual=%d src=%d ctx=%d buffer=%d"
-                % (n, n_actual, n_src, n_ctx, n_buf)
+                "[DBO-MTP] refuse to truncate real tokens: "
+                f"n={n} actual={n_actual} src={n_src} ctx={n_ctx} buffer={n_buf}"
             )
         if n < n_src and not getattr(self, "_mtp_truncation_logged", False):
             logger.warning(

@@ -559,7 +559,6 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             hidden_states = get_pcp_group().reduce_scatter(hidden_states, dim=0)
             hidden_states = hidden_states[: self.num_tokens_pcp]
 
-
         # A2 DBO for FC1/FC2, overlap the moe finalize + mla allgather
         forward_context = get_forward_context()
         if forward_context.dbo_enabled:

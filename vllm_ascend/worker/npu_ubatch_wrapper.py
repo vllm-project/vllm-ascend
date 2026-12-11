@@ -1,8 +1,7 @@
-# 🕒 v3 · 2026-12-08 22:07 · dsh-agent ｜ 变更：r36：创建点注册每 UB per-layer dict 身份（ub_dict），供 C003 同层级比对 ｜ 上一版：v2 · 2026-12-08 20:12
-
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import contextlib
 import os
 import threading
 import traceback
@@ -47,8 +46,13 @@ def _dbo_graph_probe(mode, num_tokens):
 
         import torch
 
-        fr.event("GRAPH_MODE", mode=str(mode), num_tokens=num_tokens,
-                 capturing=bool(torch.npu.is_current_stream_capturing()), ts=time.time())
+        fr.event(
+            "GRAPH_MODE",
+            mode=str(mode),
+            num_tokens=num_tokens,
+            capturing=bool(torch.npu.is_current_stream_capturing()),
+            ts=time.time(),
+        )
     except Exception:  # noqa: BLE001 - 诊断绝不能抛
         pass
 
@@ -219,14 +223,10 @@ class AscendUBatchWrapper(UBatchWrapper):
             abort_event.set()
             # Wake the peer thread if it is blocked on a CPU event, then break
             # the barrier so the main thread cannot hang in ready_barrier.wait().
-            try:
+            with contextlib.suppress(Exception):
                 ubatch_metadata_by_id[ubatch_id].context.cpu_signal_event.set()
-            except Exception:
-                pass
-            try:
+            with contextlib.suppress(Exception):
                 self.ready_barrier.abort()
-            except Exception:
-                pass
 
         def _first_thread_error() -> tuple[BaseException | None, str | None]:
             with thread_errors_lock:
@@ -251,9 +251,7 @@ class AscendUBatchWrapper(UBatchWrapper):
                 # in the thread if this torch_npu build does not expose it.
                 current_blas_handle = getattr(torch.npu, "current_blas_handle", None)
                 if current_blas_handle is None:
-                    raise RuntimeError(
-                        "torch.npu.current_blas_handle is not available in this torch_npu build"
-                    )
+                    raise RuntimeError("torch.npu.current_blas_handle is not available in this torch_npu build")
                 with torch.npu.stream(ubatch_context.compute_stream):
                     _ = current_blas_handle()
                 with torch.npu.stream(ubatch_context.comm_stream):
@@ -305,23 +303,17 @@ class AscendUBatchWrapper(UBatchWrapper):
                 logger.error("[DBO-CAP] main: ready_barrier timeout/abort; failure is not recoverable")
                 self._capture_unrecoverable = True
                 abort_event.set()
-                try:
+                with contextlib.suppress(Exception):
                     self.ready_barrier.abort()
-                except Exception:
-                    pass
                 for metadata in ubatch_metadata:
-                    try:
+                    with contextlib.suppress(Exception):
                         metadata.context.cpu_signal_event.set()
-                    except Exception:
-                        pass
                 for thread in ubatch_threads:
                     thread.join(timeout=10)
                 alive = [thread.name for thread in ubatch_threads if thread.is_alive()]
                 logger.error("[DBO-CAP] main: alive after barrier abort: %s", alive)
                 root_exc, _ = _first_thread_error()
-                raise RuntimeError(
-                    "UBatch capture aborted before graph capture; see thread traceback"
-                ) from root_exc
+                raise RuntimeError("UBatch capture aborted before graph capture; see thread traceback") from root_exc
 
             logger.info("[DBO-CAP] main: barrier passed")
 
@@ -329,9 +321,7 @@ class AscendUBatchWrapper(UBatchWrapper):
                 self._capture_unrecoverable = True
                 logger.error("[DBO-CAP] main: abort_event set after barrier; failure is not recoverable")
                 root_exc, _ = _first_thread_error()
-                raise RuntimeError(
-                    "UBatch capture aborted before graph capture; see thread traceback"
-                ) from root_exc
+                raise RuntimeError("UBatch capture aborted before graph capture; see thread traceback") from root_exc
 
             # Capture the cudagraph
             cudagraph_metadata = AscendNPUGraphMetaData(
@@ -369,22 +359,16 @@ class AscendUBatchWrapper(UBatchWrapper):
                         capture_error = root_exc
                     elif alive:
                         abort_event.set()
-                        try:
+                        with contextlib.suppress(Exception):
                             self.ready_barrier.abort()
-                        except Exception:
-                            pass
                         for metadata in ubatch_metadata:
-                            try:
+                            with contextlib.suppress(Exception):
                                 metadata.context.cpu_signal_event.set()
-                            except Exception:
-                                pass
                         logger.error(
                             "[DBO-CAP] main: join timeout with alive threads=%s; failure is not recoverable",
                             alive,
                         )
-                        capture_error = RuntimeError(
-                            "UBatch capture thread(s) still alive after join timeout"
-                        )
+                        capture_error = RuntimeError("UBatch capture thread(s) still alive after join timeout")
                     else:
                         sorted_results = [value for position, value in sorted(results)]
                         result = _cat_ubatch_outputs(sorted_results)
@@ -392,7 +376,7 @@ class AscendUBatchWrapper(UBatchWrapper):
                             # 取证：EndCapture 前把 UB1 的流 join 回 capture 流
                             compute_stream.wait_stream(self.comm_stream)
                         cudagraph_metadata.outputs = result
-            except BaseException as exc:  # noqa: BLE001 - preserve thread root cause
+            except BaseException:  # noqa: BLE001 - preserve thread root cause
                 logger.error(
                     "[DBO-CAP] capture failed; capture=%s comm=%s join=%s",
                     _sid(compute_stream),
@@ -434,21 +418,15 @@ class AscendUBatchWrapper(UBatchWrapper):
         errors_lock = threading.Lock()
 
         def _abort_peers(failed_id):
-            try:
+            with contextlib.suppress(Exception):
                 abort_event.set()
-            except Exception:  # noqa: BLE001
-                pass
-            try:
+            with contextlib.suppress(Exception):
                 self.ready_barrier.abort()
-            except Exception:  # noqa: BLE001
-                pass
             for metadata in ubatch_metadata:
                 if metadata.context.id == failed_id:
                     continue
-                try:
+                with contextlib.suppress(Exception):
                     metadata.context.cpu_signal_event.set()
-                except Exception:  # noqa: BLE001
-                    pass
 
         @torch.inference_mode()
         def _ubatch_thread(results, model, ubatch_metadata):
@@ -465,11 +443,7 @@ class AscendUBatchWrapper(UBatchWrapper):
                             _pos = ubatch_metadata.positions
                             _pos_len = None
                             if _pos is not None:
-                                _pos_len = (
-                                    int(_pos.shape[-1])
-                                    if getattr(_pos, "ndim", 1) == 2
-                                    else int(_pos.shape[0])
-                                )
+                                _pos_len = int(_pos.shape[-1]) if getattr(_pos, "ndim", 1) == 2 else int(_pos.shape[0])
                             _ids = ubatch_metadata.input_ids
                             _fr.check(
                                 "DBO-C013",
@@ -526,10 +500,8 @@ class AscendUBatchWrapper(UBatchWrapper):
                 )
                 ubatch_threads.append(thread)
                 thread.start()
-            try:
+            with contextlib.suppress(Exception):
                 self.ready_barrier.wait()  # Wait for both threads to be ready
-            except Exception:  # noqa: BLE001 - 线程在 barrier 前就死了（契约违反）
-                pass
             ubatch_metadata[0].context.cpu_wait_event.set()
             join_timeout = float(os.getenv("DBO_DIAG_JOIN_TIMEOUT_S", "300") or 300)
             for thread in ubatch_threads:
@@ -546,18 +518,14 @@ class AscendUBatchWrapper(UBatchWrapper):
                     pending=[i for i, _ in errors],
                     alive=alive,
                 )
-            raise RuntimeError(
-                f"UBatch forward failed in ub={failed_id} (see DBO-FAILURE-REPORT)"
-            ) from root_exc
+            raise RuntimeError(f"UBatch forward failed in ub={failed_id} (see DBO-FAILURE-REPORT)") from root_exc
         if alive:
             if _fr is not None:
                 _fr.check("DBO-C009", pending=[], alive=alive)
             raise RuntimeError(f"UBatch thread(s) still alive after {join_timeout}s: {alive}")
         if len(results) != len(ubatch_metadata):
             # 理论不可达（没有异常且都 join 了）；留一条硬错误，绝不半批静默丢失
-            raise RuntimeError(
-                f"UBatch results incomplete: got {len(results)}/{len(ubatch_metadata)}"
-            )
+            raise RuntimeError(f"UBatch results incomplete: got {len(results)}/{len(ubatch_metadata)}")
 
         sorted_results = [value for position, value in sorted(results)]
         # If FC1 pads/TP-shards the hidden states, each microbatch output must be
@@ -836,9 +804,7 @@ class AscendUBatchWrapper(UBatchWrapper):
         assert len(intermediate_tensor_list) >= 2, "need at least 2 ubatches to merge"
         result = {}
         for key in intermediate_tensor_list[0].tensors:
-            result[key] = torch.cat(
-                [item.tensors[key] for item in intermediate_tensor_list], dim=0
-            )
+            result[key] = torch.cat([item.tensors[key] for item in intermediate_tensor_list], dim=0)
 
         res = IntermediateTensors(result)
         return res
