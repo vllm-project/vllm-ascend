@@ -60,20 +60,18 @@ Test files that the pull request adds or changes are always selected, even befor
 
 ## Which runner a test runs on
 
-The rules live in the `runner_mapping` section of [`test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/test_config.yaml). This is the only copy of them in the documentation. `select_tests.py` applies them in this order:
+`select_tests.py` first routes files listed in [`a5_tests.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/a5_tests.yaml) to `a5-4`. These files also join the curated A5 suite. For other files, the longest matching `runner_mapping` pattern in [`test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/test_config.yaml) wins. Individual overrides take precedence over directory defaults.
 
-1. The most specific pattern wins. Patterns are sorted longest first.
-2. A few individual files are pinned to a partition by a pattern of their own, for example A5-only tests to the `a5-4` partition.
-3. The directory decides the default partition. Unit tests do not go through these rules: every file under `tests/ut/` is collected into one group that runs in the `cpu-ut` job on a CPU runner.
+Unit tests do not go through these rules: every file under `tests/ut/` is collected into one group that runs in the `cpu-ut` job on a CPU runner.
 
 | Test path | Partition | Hardware |
 | --- | --- | --- |
 | `tests/e2e/pull_request/one_card/` | `a2-1` | A2, one card |
 | `tests/e2e/pull_request/two_card/` | `a3-2` | A3, two cards |
 | `tests/e2e/pull_request/four_card/` | `a3-4` | A3, four cards |
-| A pinned A5 test | `a5-4` | A5, four cards |
+| An A5-only allowlist entry | `a5-4` | A5, four cards |
 
-4. A file whose name contains `_310p` uses the `310p` entry of the directory it is in, when that entry exists:
+A file whose name contains `_310p` uses the `310p` entry of the matched pattern, when that entry exists:
 
 | Test path | Partition | Hardware |
 | --- | --- | --- |

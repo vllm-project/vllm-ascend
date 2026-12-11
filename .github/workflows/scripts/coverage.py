@@ -7,6 +7,7 @@ from pathlib import Path
 
 import regex as re
 import yaml
+from select_tests import A5_PARTITION, load_a5_tests
 
 _parser = argparse.ArgumentParser()
 _parser.add_argument(
@@ -30,6 +31,13 @@ with open(TEST_CONFIG) as f:
     meta = yaml.safe_load(f) or {}
 with open(ESTIMATED_TIMES) as f:
     _et_meta = yaml.safe_load(f) or {}
+
+a5_config_errors: list[str] = []
+try:
+    a5_tests = load_a5_tests(Path(TEST_CONFIG))
+except (OSError, ValueError, yaml.YAMLError) as exc:
+    a5_config_errors.append(f"{exc}. Fix: update the A5-only file list in a5_tests.yaml.")
+    a5_tests = []
 
 
 def pytest_node_file_path(path: str) -> str:
@@ -106,9 +114,11 @@ rm_broken = len(rm_errors) > 0
 # 4. partition validity
 # ============================================================
 part_errors: list[str] = []
-# Collect actual runner keys used in routing
-actual_runner_keys: set[str] = set()
+# Collect actual runner keys used in routing, including exact A5 routes.
+actual_runner_keys = {A5_PARTITION} if a5_tests else set()
 for p in all_expanded_files:
+    if p in a5_tests:
+        continue
     for pat_str, rc in _rm.items():
         if re.compile(pat_str).search(p):
             for rk in rc.values():
@@ -171,10 +181,10 @@ print("=" * 70)
 print("REVIEW RESULT")
 print("=" * 70)
 
-print(f"\n[1] BROKEN PATHS in yaml (referenced but don't exist): {len(broken)}")
-if broken:
-    for p in broken:
-        print(f"    ✗ {p}")
+print(f"\n[1] Invalid test entries in YAML: {len(broken) + len(a5_config_errors)}")
+if broken or a5_config_errors:
+    for item in [*broken, *a5_config_errors]:
+        print(f"    ✗ {item}")
 else:
     print("    ✓ None — all referenced paths exist")
 
@@ -231,6 +241,7 @@ print("\n" + "=" * 70)
 # from tests/e2e/coverage_taxonomy.py. Unmarked tests remain WARNING-only
 # during the migration period.
 errors = [
+    *a5_config_errors,
     *(
         f"{p}: referenced in {TEST_CONFIG} but the path does not exist. "
         f"Fix: update or remove the entry in {TEST_CONFIG}."
