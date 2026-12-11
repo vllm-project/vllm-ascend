@@ -189,3 +189,22 @@ def test_modelslim_static_v_mapper_sharding_and_validation():
         bad_module.load_scale(bad_module.scale, torch.zeros((4, 1)))
     with pytest.raises(ValueError, match="zero offset"):
         bad_module.load_offset(bad_module.offset, torch.ones(4, 1, dtype=torch.int8))
+
+
+def test_c8_triton_kernels_keep_inner_unit_strides_specialized():
+    import ast
+    from pathlib import Path
+
+    triton_dir = Path(__file__).resolve().parents[4] / "vllm_ascend" / "ops" / "triton" / "qwen4_exp"
+    expected = {
+        ("c8.py", "_store_c8_kv_rows"): ({"num_rows", "capacity"}, {"k_dim_stride", "v_dim_stride"}),
+        ("c8.py", "_store_c8_rows"): ({"num_rows", "capacity"}, {"dim_stride"}),
+        ("union_cache.py", "_scatter_current"): ({"num_rows", "max_dest"}, {"kc", "vc"}),
+    }
+    for (filename, func_name), (required_dynamic, forbidden_unit_strides) in expected.items():
+        tree = ast.parse((triton_dir / filename).read_text(encoding="utf-8"))
+        fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == func_name)
+        jit_call = next(dec for dec in fn.decorator_list if isinstance(dec, ast.Call))
+        dns = set(next(ast.literal_eval(kw.value) for kw in jit_call.keywords if kw.arg == "do_not_specialize"))
+        assert required_dynamic <= dns
+        assert dns.isdisjoint(forbidden_unit_strides)

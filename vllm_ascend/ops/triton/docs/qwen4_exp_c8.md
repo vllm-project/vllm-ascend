@@ -48,9 +48,10 @@ per-token TND QLI fallback.
 
 ## JIT specialization and compilation counts
 
-Dynamic batch counts, pool capacities, and tensor strides in the new C8 kernels
-are annotated with `do_not_specialize=(...)`, avoiding Triton's `== 1` and
-`% 16 == 0` value-specialization variants across batch sizes while keeping
+Dynamic batch counts, pool capacities, and outer tensor strides in the new C8
+kernels are annotated with `do_not_specialize=(...)`, avoiding Triton's `== 1`
+and `% 16 == 0` value-specialization variants across batch sizes while keeping
+unit inner-dimension strides specialized for contiguous vector DMA and keeping
 `tl.constexpr` axes tied to static model geometry:
 
 | Kernel | `tl.constexpr` specialization axes | Compilations (cold start + all serving batch sizes) |
@@ -61,6 +62,7 @@ are annotated with `do_not_specialize=(...)`, avoiding Triton's `== 1` and
 | `_store_c8_rows` | `PAGE`, `DIM`, `BLOCK`, `EVEN_DIM`, `QUANT_MAX`, `SCALE_MIN` | `0` when fused into `_compress_qsa_groups_kernel`, `1` (`PAGE=32, DIM=128`) otherwise |
 | `_compress_qsa_groups_kernel` (`qsa.py`, `FUSE_C8_STORE=True`) | `COMPRESSOR_STATE_SIZE`, `COMPRESS_RATIO`, `HEAD_DIM`, `BLOCK_D`, `LOAD_ROPE_POSITIONS`, `FUSE_NORM_STORE`, `FUSE_C8_STORE`, rotary/cache geometry | `<= 9` combined variants (`num_rows` and `num_requests` each independently specialize on `{1, %16, generic}`, i.e. up to `3 x 3` per pool geometry, plus BF16 variant if draft MTP layer is skipped) |
 | `_restore_int8_pages` (`union_cache.py`) | `HEADS`, `DIM`, `COL_BLOCK`, `EVEN_DIM`, `PAGE_SIZE`, `ROWS`, `USE_RESTORE_INDICES` | `<= 2` (`USE_RESTORE_INDICES` in `{False, True}` on prefill producer; `0` on decode) |
+| `_scatter_current` (`union_cache.py`) | `HEADS`, `HND`, `PAGE_SIZE`, `DIM`, `COL_BLOCK`, `EVEN_DIM` | `1` on prefill producer (`0` on decode) |
 | `_prepare_qli_metadata_inputs_kernel` | `TABLE_BLOCK`, `COMPRESS_RATIO` | `0` on A3 (`mask_mode=3`); `1` on A2 (`TABLE_BLOCK = next_pow2(max_pages)`) |
 
 ## Constraints

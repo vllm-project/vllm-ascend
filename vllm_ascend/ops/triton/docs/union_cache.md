@@ -66,10 +66,10 @@ by multiplying the INT8 payload by the calibrated per-channel FP32 `v_scale`
 `[H, D]` in FP32 before converting to BF16, processing 64-token tiles per KV
 head (`_RESTORE_INT8_ROWS = 64`).
 
-In both formats, `_scatter_current` then copies each current BF16 row to its
-nonnegative destination within `[0, max(M, 1) * 128)`, overwriting any restored
-value there. Only visible rows can be consumed. An empty page list returns a
-single zero page for each output.
+In both formats, `_scatter_current` runs a vector-core-bounded persistent loop
+that copies each current BF16 row to its nonnegative destination within
+`[0, max(M, 1) * 128)`, overwriting any restored value there. Only visible rows
+can be consumed. An empty page list returns a single zero page for each output.
 
 ## Constraints
 

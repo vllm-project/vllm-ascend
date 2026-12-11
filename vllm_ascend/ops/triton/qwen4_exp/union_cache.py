@@ -184,7 +184,16 @@ def _restore_mxfp8_pages(
     tl.store(out_v + dst, value * value_scale[None, :], mask)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=(
+        "kr",
+        "vr",
+        "kh",
+        "vh",
+        "num_rows",
+        "max_dest",
+    )
+)
 def _scatter_current(
     destinations,
     k,
@@ -197,25 +206,36 @@ def _scatter_current(
     vh,
     kc,
     vc,
+    num_rows,
     max_dest,
     HEADS: tl.constexpr,
     HND: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     DIM: tl.constexpr,
-    WIDTH: tl.constexpr,
+    COL_BLOCK: tl.constexpr,
+    EVEN_DIM: tl.constexpr,
 ):
-    head = tl.program_id(0) % HEADS
-    row = tl.program_id(0).to(tl.int64) // HEADS
-    slot = tl.load(destinations + row).to(tl.int64)
-    valid_slot = (slot >= 0) & (slot < max_dest)
-    safe_slot = tl.where(valid_slot, slot, 0)
-    dest = (
-        (safe_slot // PAGE_SIZE * HEADS + head) * PAGE_SIZE + safe_slot % PAGE_SIZE if HND else safe_slot * HEADS + head
-    )
-    col = tl.arange(0, WIDTH)
-    mask = valid_slot & (col < DIM)
-    tl.store(out_k + dest * DIM + col, tl.load(k + row * kr + head * kh + col * kc, mask, other=0), mask)
-    tl.store(out_v + dest * DIM + col, tl.load(v + row * vr + head * vh + col * vc, mask, other=0), mask)
+    col_tiles: tl.constexpr = (DIM + COL_BLOCK - 1) // COL_BLOCK
+    col_arange = tl.arange(0, COL_BLOCK)
+    total = num_rows * HEADS
+    for idx in range(tl.program_id(0), total, tl.num_programs(0)):
+        head = idx % HEADS
+        row = idx // HEADS
+        slot = tl.load(destinations + row).to(tl.int64)
+        if (slot >= 0) & (slot < max_dest):
+            dest = (slot // PAGE_SIZE * HEADS + head) * PAGE_SIZE + slot % PAGE_SIZE if HND else slot * HEADS + head
+            d_base = dest * DIM
+            rk_base = row.to(tl.int64) * kr + head * kh
+            rv_base = row.to(tl.int64) * vr + head * vh
+            for ct in range(col_tiles):
+                cols = ct * COL_BLOCK + col_arange
+                if EVEN_DIM:
+                    tl.store(out_k + d_base + cols, tl.load(k + rk_base + cols * kc))
+                    tl.store(out_v + d_base + cols, tl.load(v + rv_base + cols * vc))
+                else:
+                    cmask = cols < DIM
+                    tl.store(out_k + d_base + cols, tl.load(k + rk_base + cols * kc, mask=cmask, other=0), mask=cmask)
+                    tl.store(out_v + d_base + cols, tl.load(v + rv_base + cols * vc, mask=cmask, other=0), mask=cmask)
 
 
 @triton.jit(
@@ -509,7 +529,8 @@ def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scal
             )
         rows = min(destinations.numel(), current_k.shape[0], current_v.shape[0])
         if rows:
-            _scatter_current[(rows * heads,)](
+            col_block = _pick_col_block(dim)
+            _scatter_current[(min(rows * heads, _vector_core_count()),)](
                 destinations,
                 current_k,
                 current_v,
@@ -521,12 +542,14 @@ def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scal
                 current_v.stride(1),
                 current_k.stride(-1),
                 current_v.stride(-1),
+                rows,
                 n * GBSA_PAGE_SIZE,
                 HEADS=heads,
                 HND=layout == "PA_BNBD",
                 PAGE_SIZE=GBSA_PAGE_SIZE,
                 DIM=dim,
-                WIDTH=width,
+                COL_BLOCK=col_block,
+                EVEN_DIM=dim % col_block == 0,
             )
     else:
         out_k = current_k.new_zeros(shape)
@@ -611,7 +634,8 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
             USE_RESTORE_INDICES=restore_indices is not None,
         )
     if fresh_rows:
-        _scatter_current[(fresh_rows * heads,)](
+        col_block = _pick_col_block(dim)
+        _scatter_current[(min(fresh_rows * heads, cores),)](
             destinations,
             current_k,
             current_v,
@@ -623,11 +647,13 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
             current_v.stride(1),
             current_k.stride(-1),
             current_v.stride(-1),
+            fresh_rows,
             num_pages * page_size,
             HEADS=heads,
             HND=False,
             PAGE_SIZE=page_size,
             DIM=dim,
-            WIDTH=triton.next_power_of_2(dim),
+            COL_BLOCK=col_block,
+            EVEN_DIM=dim % col_block == 0,
         )
     return out_k, out_v

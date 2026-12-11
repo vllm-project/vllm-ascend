@@ -84,10 +84,6 @@ def quantize_qsa_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
         "num_requests",
         "table_width",
         "table_row_stride",
-        "table_column_stride",
-        "request_stride",
-        "position_stride",
-        "length_stride",
     )
 )
 def _prepare_qli_metadata_inputs_kernel(
@@ -287,7 +283,6 @@ def prepare_qli_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, 
 @triton.jit(
     do_not_specialize=(
         "row_stride",
-        "dim_stride",
         "code_page_stride",
         "code_token_stride",
         "scale_page_stride",
@@ -347,10 +342,8 @@ def _store_c8_rows(
     do_not_specialize=(
         "k_row_stride",
         "k_head_stride",
-        "k_dim_stride",
         "v_row_stride",
         "v_head_stride",
-        "v_dim_stride",
         "kc_page_stride",
         "kc_token_stride",
         "kc_head_stride",
