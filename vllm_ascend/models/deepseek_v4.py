@@ -43,6 +43,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import FusedMoE, fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -90,6 +91,9 @@ from vllm_ascend.utils import (
     get_ascend_device_type,
     get_dsv4_compress_ratio,
 )
+
+
+logger = init_logger(__name__)
 
 
 def _get_ascend_dsa_backend():
@@ -450,7 +454,6 @@ class DeepseekV4MoE(nn.Module):
             # DeepSeek V4: normalize top-k weights, then scale routed output.
             # AITER applies routed_scaling_factor internally.
             routed_scaling_factor=self.routed_scaling_factor,
-            swiglu_limit=self.swiglu_limit,
             e_score_correction_bias=self.gate.e_score_correction_bias,
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
@@ -1154,11 +1157,34 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             pad_size = forward_ctx.pad_size
             if pad_size > 0:
                 h_states_flat = h_states_flat[:-pad_size]
-            num_tokens = h_states_flat.shape[0]
-            self._mtp_hidden_buffer[:num_tokens].copy_(h_states_flat)
         else:
-            num_tokens = hidden_states.shape[0]
-            self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
+            h_states_flat = hidden_states.flatten(1)
+        # r45c：长度仍取 src/ctx/buffer 的最小值，保证 dst/src 同长；
+        # 截断保护分两级：
+        # - 只有 context 明确 actual < padded（真实请求带 padding）时，n < actual 才硬失败；
+        #   _dummy_run（预热/图捕获）把 actual 设为 padded，不能据此判真实截断。
+        # - 其余 n < src 的情况只告警一次并打印全部长度，便于在日志里定位。
+        n_src = int(h_states_flat.shape[0])
+        n_ctx = int(getattr(forward_ctx, "num_tokens", 0) or 0) if forward_ctx is not None else 0
+        n_buf = int(self._mtp_hidden_buffer.shape[0])
+        n = min(n_src, n_ctx or n_src, n_buf)
+        n_actual = int(getattr(forward_ctx, "num_actual_tokens", 0) or 0) if forward_ctx is not None else 0
+        if 0 < n_actual < n_ctx and n < n_actual:
+            raise RuntimeError(
+                "[DBO-MTP] refuse to truncate real tokens: n=%d actual=%d src=%d ctx=%d buffer=%d"
+                % (n, n_actual, n_src, n_ctx, n_buf)
+            )
+        if n < n_src and not getattr(self, "_mtp_truncation_logged", False):
+            logger.warning(
+                "[DBO-MTP] n < src: n=%d src=%d ctx=%d actual=%d buffer=%d; tail rows not copied",
+                n,
+                n_src,
+                n_ctx,
+                n_actual,
+                n_buf,
+            )
+            self._mtp_truncation_logged = True
+        self._mtp_hidden_buffer[:n].copy_(h_states_flat[:n])
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(

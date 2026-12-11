@@ -371,6 +371,7 @@ def _dbo_ub_slice(fc):
     except Exception:  # noqa: BLE001
         return None
 
+
 def _require_decode_metadata(metadata: AscendDSAMetadata) -> AscendDSADecodeMetadata:
     assert metadata.decode is not None
     return metadata.decode
