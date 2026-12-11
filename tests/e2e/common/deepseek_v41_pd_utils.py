@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared four-device A5 P/D startup and HIXL discovery from PR #22314."""
+"""V4.1 A5 P/D startup and HIXL fixtures, based on PR #22314."""
 
 import os
 import tempfile
@@ -123,7 +123,7 @@ def resolve_pd_resources_fixture(tmp_path_factory):
     return resolve
 
 
-class A5PDServer(RemotePDServer):
+class DeepSeekV41PDServer(RemotePDServer):
     def __init__(self, *args, **kwargs):
         try:
             super().__init__(*args, **kwargs)

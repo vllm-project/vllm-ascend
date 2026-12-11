@@ -15,9 +15,9 @@ import requests
 from prometheus_client.parser import text_string_to_metric_families
 from vllm.utils.network_utils import get_open_port
 
-from tests.e2e.common.a5_pd_utils import A5PDServer, rpc, serving_env
-from tests.e2e.common.a5_pd_utils import hixl_log_envs_fixture as hixl_log_envs_fixture
-from tests.e2e.common.a5_pd_utils import resolve_pd_resources_fixture as resolve_pd_resources_fixture
+from tests.e2e.common.deepseek_v41_pd_utils import DeepSeekV41PDServer, rpc, serving_env
+from tests.e2e.common.deepseek_v41_pd_utils import hixl_log_envs_fixture as hixl_log_envs_fixture
+from tests.e2e.common.deepseek_v41_pd_utils import resolve_pd_resources_fixture as resolve_pd_resources_fixture
 from tests.e2e.common.glm53flash_pd_checks import check_completion
 from tests.e2e.conftest import wait_until_npu_memory_free
 
@@ -216,7 +216,7 @@ def test_deepseek_v41_flash_pd(eager, prefix_caching, hixl_log_envs, resolve_pd_
         serve_args(p_port, 26770, True, eager, prefix_caching, resources),
         serve_args(d_port, 26970, False, eager, prefix_caching, resources),
     ]
-    with A5PDServer(servers, env_dict=environment, env_dicts=hixl_log_envs, max_wait_seconds=2800):
+    with DeepSeekV41PDServer(servers, env_dict=environment, env_dicts=hixl_log_envs, max_wait_seconds=2800):
         for url, start in ((p_url, 0), (d_url, 2)):
             check_workers(url, start, discovery, resources, eager, prefix_caching)
         rpc(d_url, "v41_pd_probe")
