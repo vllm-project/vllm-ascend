@@ -15,7 +15,7 @@ By default, update every file listed for a component in the same change.
 | torch-npu | `requirements.txt`, the `[build-system]` section of `pyproject.toml` | |
 | triton-ascend | `requirements.txt`, the `[build-system]` section of `pyproject.toml`, `.github/workflows/_selected_tests.yaml`, `.github/workflows/schedule_main2main.yaml` | |
 | memfabric-hybrid, memcache-hybrid, mindie-motor-coord | `requirements.txt`, the `[build-system]` section of `pyproject.toml` | |
-| flashinfer_ascend_a3 | `requirements.txt` | Linux aarch64 wheel from the Ascend nightly mirror. A3 only. |
+| flashinfer-ascend-a2, flashinfer-ascend-a3 | `ARG FLASHINFER_ASCEND_VERSION` in `Dockerfile`, `Dockerfile.openEuler`, `Dockerfile.a3`, `Dockerfile.a3.openEuler` | Linux aarch64 wheel from the Ascend nightly mirror. |
 | flash-linear-attention-npu (FLA) | `ARG FLA_VERSION` in the six `Dockerfile*` files for A2, A3, and A5; `.github/workflows/_selected_tests.yaml`, `_selected_tests_upstream.yaml`, `schedule_e2e_upstream_test.yaml`, `schedule_main2main.yaml` | One package per chip: `flash-linear-attention-npu-a2`, `-a3`, and `-a5`. Each has its own pin. |
 | flash_attn_npu | `ARG FLASH_ATTN_NPU_VERSION` in the six `Dockerfile*` files for A2, A3, and A5 | |
 | mooncake-transfer-engine-npu | `ARG MOONCAKE_VERSION` in the `Dockerfile*` files for A2 and A3, and a literal in the two A5 files; `.github/workflows/_selected_tests.yaml`, `schedule_main2main.yaml` | It is never added to `requirements.txt`, because its wheels require glibc 2.35. |
