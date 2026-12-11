@@ -7,7 +7,7 @@ import pytest
 import torch
 from vllm.config import VllmConfig
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
-from vllm.v1.worker.gpu.sample.output import SamplingMaskTensors
+from vllm.v1.worker.gpu.sample.output import MAX_COMPACT_SUPPORT, SamplingMaskTensors
 
 from vllm_ascend.ascend_config import clear_ascend_config, init_ascend_config
 from vllm_ascend.device.device_config import get_ascend_device_type
@@ -28,10 +28,20 @@ def _from_logits(logits, num_sampled_tokens, max_num_kept=512, cu_num_logits=Non
     )
 
 
-def _to_nested_list(tensors, num_sampled_tokens):
+def _assert_compact_ids(cpu_tensors, expected_rows):
+    width = cpu_tensors.token_ids.shape[1]
+    for row, expected in enumerate(expected_rows):
+        if len(expected) <= width:
+            assert cpu_tensors.token_ids[row, : len(expected)].tolist() == expected
+
+
+def _to_nested_list(tensors, num_sampled_tokens, max_num_kept, expected_rows=None):
     cpu_tensors = tensors.to_cpu_nonblocking()
     torch.npu.synchronize()
-    assert tensors.token_ids.shape == (len(num_sampled_tokens) * tensors.rows_per_request, 0)
+    width = min(max_num_kept, tensors.vocab_size, MAX_COMPACT_SUPPORT)
+    assert tensors.token_ids.shape == (len(num_sampled_tokens) * tensors.rows_per_request, width)
+    if expected_rows is not None:
+        _assert_compact_ids(cpu_tensors, expected_rows)
     return cpu_tensors.tolists(num_sampled_tokens.cpu().numpy()).to_nested_list()
 
 
@@ -76,7 +86,10 @@ def test_sampling_mask_matches_finite_support(max_num_kept):
         atol=0,
     )
 
-    result = _to_nested_list(tensors, num_sampled)
+    width = min(max_num_kept, vocab_size, MAX_COMPACT_SUPPORT)
+    assert any(0 < len(row) <= width for row in expected)
+    assert any(len(row) > width for row in expected)
+    result = _to_nested_list(tensors, num_sampled, max_num_kept, expected)
     assert result == expected
 
 
@@ -101,7 +114,7 @@ def _ragged_logits(vocab_size, rows_per_request, strided=False):
     return logits, cpu, cu, sampled
 
 
-def _assert_request_major(tensors, cpu_logits, cu, sampled):
+def _assert_request_major(tensors, cpu_logits, cu, sampled, max_num_kept=512):
     rows_per_request = tensors.rows_per_request
     expected_rows = []
     for req in range(len(sampled)):
@@ -113,8 +126,10 @@ def _assert_request_major(tensors, cpu_logits, cu, sampled):
                 expected_rows.append([])
     cpu = tensors.to_cpu_nonblocking()
     torch.npu.synchronize()
-    assert cpu.token_ids.shape == (len(sampled) * rows_per_request, 0)
+    width = min(max_num_kept, cpu.vocab_size, MAX_COMPACT_SUPPORT)
+    assert cpu.token_ids.shape == (len(sampled) * rows_per_request, width)
     assert cpu.counts.tolist() == [len(row) for row in expected_rows]
+    _assert_compact_ids(cpu, expected_rows)
     bits = np.unpackbits(cpu.packed_mask.numpy(), axis=1, count=cpu.vocab_size, bitorder="little")
     assert [np.flatnonzero(row).tolist() for row in bits] == expected_rows
     csr = cpu.tolists(sampled)
@@ -156,7 +171,7 @@ def test_sampling_mask_request_major_ragged_rows(rows_per_request, vocab_size, s
         rows_per_request=rows_per_request,
     )
     assert tensors.rows_per_request == rows_per_request
-    _assert_request_major(tensors, cpu, cu, sampled)
+    _assert_request_major(tensors, cpu, cu, sampled, max_num_kept=8)
 
 
 @pytest.mark.skipif(
@@ -194,7 +209,7 @@ def test_sampling_mask_empty_request_batch():
     assert tensors.packed_mask.shape == (0, 2)
     assert tensors.counts.shape == (0,)
     assert tensors.rows_per_request == 3
-    assert _to_nested_list(tensors, torch.empty(0, dtype=torch.int32, device="npu")) == []
+    assert _to_nested_list(tensors, torch.empty(0, dtype=torch.int32, device="npu"), max_num_kept=512) == []
 
 
 @pytest.mark.skipif(
@@ -247,7 +262,7 @@ def test_sampling_mask_matches_processed_top_k_top_p_support():
         num_sampled = torch.tensor([1], dtype=torch.int32, device="npu")
         tensors = _from_logits(processed_logits, num_sampled, max_num_kept=3)
 
-        assert _to_nested_list(tensors, num_sampled) == [expected_ids]
+        assert _to_nested_list(tensors, num_sampled, max_num_kept=3, expected_rows=[expected_ids]) == [expected_ids]
     finally:
         clear_ascend_config()
 
@@ -292,7 +307,7 @@ def test_sampling_mask_non_contiguous_vocab_dimension():
         atol=0,
     )
     expected_ids = list(range(64))
-    result = _to_nested_list(tensors, num_sampled)
+    result = _to_nested_list(tensors, num_sampled, max_num_kept=32)
     expected = [expected_ids, [], expected_ids, []]
 
     assert result == expected
