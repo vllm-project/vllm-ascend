@@ -1,0 +1,4 @@
+pr: 25684
+entries:
+  - category: dependency
+    text: A2, A3 and A5 Docker images now include flash-linear-attention-npu 26.11.0.dev20261210 (previously 26.11.0.dev20261126).
