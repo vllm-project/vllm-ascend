@@ -727,6 +727,14 @@ class BaseDeviceAdaptor:
         return 2
 
     @staticmethod
+    def dsa_quant_lightning_indexer(**kwargs):
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(**kwargs)
+
+    @staticmethod
+    def dsa_quant_lightning_indexer_metadata(*, device, **kwargs):
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(device=device, **kwargs)
+
+    @staticmethod
     def prepare_dsa_indexer_weights(weights):
         """Non-A5: cast indexer weights to float16."""
         return weights.to(torch.float16)
@@ -1047,6 +1055,16 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def _load_cann_quant_lightning_indexer_ops():
         ops = import_module("cann_ops_transformer.ops")
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
+
+    @staticmethod
+    def dsa_quant_lightning_indexer(**kwargs):
+        _, indexer = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+        return indexer(**kwargs)
+
+    @staticmethod
+    def dsa_quant_lightning_indexer_metadata(*, device, **kwargs):
+        metadata, _ = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+        return metadata(**kwargs)
 
     @staticmethod
     def host_register_flags() -> int:
