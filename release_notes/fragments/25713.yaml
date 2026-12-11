@@ -1,0 +1,17 @@
+pr: 25713
+entries:
+  - category: performance
+    text: >-
+      Accelerated LoRA shrink inference (`bgmv_shrink` and `sgmv_shrink`) on
+      Atlas A2 and A3 across both decode and prefill workloads. Cold-L2 kernel
+      latency drops by 2.3x-80x on A3 (15.3x geomean) and 2.4x-76.6x on A2
+      (15.0x geomean) across 18 benchmark shapes, enabled automatically with no
+      configuration changes required.
+    hardware: [A2, A3]
+  - category: bugfix
+    text: >-
+      Fixed LoRA shrink/expand host bindings that previously queried device 0
+      instead of the input tensor's NPU device, failed to return early on empty
+      batches, and missed `torch.compile` meta registrations for `bgmv_shrink`
+      and `sgmv_shrink` when `VLLM_ENABLE_LORA_DIRECT_KERNELS` is enabled on
+      Atlas 310P.
