@@ -6,6 +6,7 @@ from copy import copy
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -82,6 +83,46 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
     def build(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
         metadata = super().build(common_prefix_len, common_attn_metadata, *args, **kwargs)
         return self._attach_pcp(metadata, getattr(common_attn_metadata, "pcp_context", None))
+
+
+def pcp_sp_gather_tokens(hidden_states: torch.Tensor, group, pcp_size: int, metadata) -> torch.Tensor:
+    """Gather [PCP, TP, local rows] once and restore the recurrent sequence."""
+    gathered = group.all_gather(hidden_states.contiguous(), dim=0)
+    if metadata is None:
+        return gathered
+    local_tokens = metadata.pcp_local_idx.numel()
+    if gathered.shape[0] != pcp_size * local_tokens:
+        # Each PCP owner has its own trailing TP padding. A single slice of
+        # all gathered rows would shift every owner after the first.
+        gathered = gathered.unflatten(0, (pcp_size, -1))[:, :local_tokens].flatten(0, 1)
+    output = gathered.index_select(0, metadata.pcp_restore_idx)
+    return output.masked_fill_(~metadata.pcp_restore_mask[:, None], 0)
+
+
+def pcp_sp_reduce_scatter(output: torch.Tensor, group, pcp_size: int, metadata) -> torch.Tensor:
+    """Sum head partials and return exactly the rows owned by this HC shard."""
+    if metadata is None:
+        return group.reduce_scatter(output, dim=0)
+    local_tokens = metadata.pcp_local_idx.numel()
+    tp_size = group.world_size // pcp_size
+    indices = metadata.pcp_output_idx
+    if indices is not None:
+        if indices.numel() != pcp_size * local_tokens:
+            raise ValueError("GDN PCP output permutation does not match the padded token count")
+        output = output.index_select(0, indices)
+    elif not metadata.pcp_is_dummy:
+        raise ValueError("GDN PCP/SP fusion requires the full PCP output permutation")
+    elif metadata.pcp_replicated:
+        output = output[:local_tokens].repeat(pcp_size, 1)
+
+    mask = metadata.pcp_local_mask
+    pad = -local_tokens % tp_size
+    if pad:
+        output = F.pad(output.unflatten(0, (pcp_size, local_tokens)), (0, 0, 0, pad)).flatten(0, 1)
+        mask = F.pad(mask, (0, pad), value=False)
+    shard = group.reduce_scatter(output, dim=0)
+    local_mask = mask.unflatten(0, (tp_size, -1))[group.rank_in_group % tp_size]
+    return shard.masked_fill_(~local_mask[:, None], 0)
 
 
 def pcp_gather_tokens(hidden_states: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:

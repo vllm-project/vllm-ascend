@@ -20,12 +20,13 @@ from typing import TYPE_CHECKING
 import torch
 from typing_extensions import Self
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_ep_group, get_pp_group
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -98,6 +99,37 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
 upstream_model.Qwen4ExpPLELayer = _build_ascend_ple
 
 
+def _configure_gdn_pcp_sp(layer, vllm_config: VllmConfig) -> None:
+    """Let GDN own the two SP collectives normally issued by the decoder."""
+    parallel = vllm_config.parallel_config
+    if (
+        parallel.tensor_parallel_size == 1
+        or parallel.data_parallel_size != 1
+        or not parallel.enable_expert_parallel
+        or parallel.use_ubatching
+        or not vllm_config.model_config.enforce_eager
+        or vllm_config.lora_config is not None
+        or not layer.use_hc_sequence_parallel
+        or not layer.use_sequence_parallel
+        or not get_ascend_config().enable_pcp_sp_fusion
+    ):
+        return
+
+    # With DP=1 the existing stage-local EP group is exactly [PCP, TP].
+    # Token ownership uses this order, independently of the TP-major head IDs.
+    group = get_ep_group()
+    proj = layer.linear_attn.out_proj
+    tp, pcp = proj.tp_group, proj.pcp_group
+    if group.world_size != pcp.world_size * tp.world_size or group.rank_in_group != (
+        pcp.rank_in_group * tp.world_size + tp.rank_in_group
+    ):
+        raise ValueError("GDN PCP/SP fusion requires a PCP-major, TP-minor EP group")
+    # Change only the decoder's attention boundary after PLE and the projection
+    # have been constructed. SP MoE independently consumes already-sharded rows.
+    layer.linear_attn.pcp_sp_group = group
+    layer.use_hc_sequence_parallel = False
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
     """Qwen4Exp backbone with Ascend-safe graph shape annotations."""
 
@@ -124,6 +156,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
             for layer in self.layers[self.start_layer : self.end_layer]:
                 if hasattr(layer, "linear_attn"):
                     shard_gdn_heads_over_pcp(layer.linear_attn, parallel)
+                    _configure_gdn_pcp_sp(layer, vllm_config)
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static
         # specialization used by PLE during FULL_DECODE_ONLY graph capture.

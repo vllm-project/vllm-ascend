@@ -1,0 +1,9 @@
+pr: 25582
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp users running eager prefill with TP and PCP greater than one,
+      DP=1, expert parallelism and FlashComm1 can set `enable_pcp_sp_fusion`
+      to `true` in `--additional-config` to combine four token collectives per
+      GDN layer into two while keeping the same head sharding.
+      The option is disabled by default.

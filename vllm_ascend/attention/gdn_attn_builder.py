@@ -1637,7 +1637,15 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
 
 
 class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
-    pass
+    def _attach_pcp(self, metadata, context):
+        metadata = super()._attach_pcp(metadata, context)
+        if context is not None:
+            # The eager joint reduce-scatter needs every owner's rows. Inverting
+            # hidden_restore_idx would lose all but one copy of replicated tokens.
+            metadata.pcp_output_idx = getattr(context, "padded_gather_idx", None)
+            metadata.pcp_is_dummy = context.local_token_indices is None
+            metadata.pcp_replicated = context.global_batch.num_tokens <= context.local_num_tokens
+        return metadata
 
 
 class AscendGDNPCPBackend(AscendGDNAttentionBackend):

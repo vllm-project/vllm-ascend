@@ -2377,11 +2377,13 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         vc = VllmConfig()
         vc.additional_config = {
             "enable_pcp_o_proj_weight_sharding": "true",
+            "enable_pcp_sp_fusion": "false",
         }
 
         config = init_ascend_config(vc)
 
         self.assertTrue(config.enable_pcp_o_proj_weight_sharding)
+        self.assertFalse(config.enable_pcp_sp_fusion)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
