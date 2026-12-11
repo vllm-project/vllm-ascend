@@ -446,6 +446,8 @@ def test_compute_full_attention_blocks_skips_remote_prefix_and_balances_replica(
         pytest.param([92], [10, 11], 2, 4, 96, [184, 185], [44, 45], id="different-page-scales"),
         pytest.param([92, 14], [100, 101, 102], 1, 1, 48, [92], [102], id="lookahead-page"),
         pytest.param([38, 92, 14], [10], 1, 4, 40, [38, 92], [41, 42], id="lookahead-in-producer-page"),
+        pytest.param([14, 38], [100, 101, 102], 1, 1, 48, [38], [101], id="out-of-order-empty-slice"),
+        pytest.param([92, 38], [10, 11], 2, 4, 80, [184, 76, 77], [44, 42, 43], id="out-of-order-partial-slice"),
         pytest.param([], [33, 31, 15, 47], 1, 1, 64, [], [], id="fully-cached-group"),
     ],
 )
