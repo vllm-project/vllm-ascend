@@ -46,7 +46,7 @@ For models with multiple cache groups, see
 cache layout and deployment requirements.
 For MemCache, follow the [MemCache setup](kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
 for your hardware. This example uses Device UB on 950PR and 950DT Products.
-If you combine Prefill offload with sparse Decode offload on A3 as described
+If you combine layerwise Prefill offload with sparse Decode offload on A3 as described
 in section 3, use the A3 MemCache settings from that guide.
 
 === "950PR and 950DT Products (Device UB)"
@@ -271,7 +271,7 @@ demand. Keep the pool large enough for the full main KV cache.
 For sparse Decode offload using Mooncake V2 in pull mode, see
 [Mooncake V2 with SFA KV Offload](mooncake_sfa_v2.md).
 
-## 4. Start the P/D Proxy {: #4-start-the-pd-proxy }
+## 4. Start the PD Proxy {: #4-start-the-pd-proxy }
 
 <span id="4-pd"></span>
 

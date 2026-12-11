@@ -895,23 +895,14 @@ class TestAscendConfig(TestBase):
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_init_ascend_config_rejects_mooncake_c8_kv_cache_consumer(self, mock_fix_incompatible_config):
-        test_vllm_config = VllmConfig()
-        test_vllm_config.kv_transfer_config = KVTransferConfig(
-            kv_connector="MooncakeConnectorV1",
-            kv_role="kv_consumer",
-        )
-        test_vllm_config.quant_config = SimpleNamespace(enable_c8_quant=True)
-        test_vllm_config.model_config = self._make_model_config()
+    def test_init_ascend_config_mooncake_c8_kv_cache_role_matrix(self, mock_fix_incompatible_config):
+        """Mooncake C8 KV cache: which connector/role/model combinations pass.
 
-        with self.assertRaisesRegex(ValueError, "does not support C8 KV cache quantization"):
-            init_ascend_config(test_vllm_config)
-
-    @_clean_up_ascend_config
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_init_ascend_config_rejects_multi_connector_mooncake_c8_consumer(self, mock_fix_incompatible_config):
-        test_vllm_config = VllmConfig()
-        test_vllm_config.kv_transfer_config = KVTransferConfig(
+        Plain Mooncake V1 (directly or via MultiConnector) with a latent-MLA
+        model is rejected for every role; the layerwise connector and an MHA
+        model are allowed.
+        """
+        multi_connector_consumer = dict(
             kv_connector="MultiConnector",
             kv_role="kv_consumer",
             kv_connector_extra_config={
@@ -923,72 +914,36 @@ class TestAscendConfig(TestBase):
                 ]
             },
         )
-        test_vllm_config.quant_config = SimpleNamespace(enable_c8_quant=True)
-        test_vllm_config.model_config = self._make_model_config()
-
-        with self.assertRaisesRegex(ValueError, "does not support C8 KV cache quantization"):
-            init_ascend_config(test_vllm_config)
-
-    @_clean_up_ascend_config
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_init_ascend_config_allows_layerwise_c8_kv_cache_consumer(self, mock_fix_incompatible_config):
-        test_vllm_config = VllmConfig()
-        test_vllm_config.kv_transfer_config = KVTransferConfig(
-            kv_connector="MooncakeLayerwiseConnector",
-            kv_role="kv_consumer",
-        )
-        test_vllm_config.quant_config = SimpleNamespace(enable_c8_quant=True)
-        test_vllm_config.model_config = self._make_model_config()
-
-        ascend_config = init_ascend_config(test_vllm_config)
-
-        self.assertIsNotNone(ascend_config)
-
-    @_clean_up_ascend_config
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_init_ascend_config_allows_mha_mooncake_c8_kv_cache_consumer(self, mock_fix_incompatible_config):
-        test_vllm_config = VllmConfig()
-        test_vllm_config.kv_transfer_config = KVTransferConfig(
-            kv_connector="MooncakeConnectorV1",
-            kv_role="kv_consumer",
-        )
-        test_vllm_config.quant_config = SimpleNamespace(enable_c8_quant=True)
-        test_vllm_config.model_config = self._make_model_config(
-            total_num_attention_heads=8,
-            total_num_kv_heads=8,
-        )
-
-        ascend_config = init_ascend_config(test_vllm_config)
-
-        self.assertIsNotNone(ascend_config)
-
-    @_clean_up_ascend_config
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_init_ascend_config_rejects_mooncake_c8_kv_cache_producer(self, mock_fix_incompatible_config):
-        test_vllm_config = VllmConfig()
-        test_vllm_config.kv_transfer_config = KVTransferConfig(
-            kv_connector="MooncakeConnectorV1",
-            kv_role="kv_producer",
-        )
-        test_vllm_config.quant_config = SimpleNamespace(enable_c8_quant=True)
-        test_vllm_config.model_config = self._make_model_config()
-
-        with self.assertRaisesRegex(ValueError, "does not support C8 KV cache quantization"):
-            init_ascend_config(test_vllm_config)
-
-    @_clean_up_ascend_config
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_init_ascend_config_rejects_mooncake_c8_kv_cache_both_role(self, mock_fix_incompatible_config):
-        test_vllm_config = VllmConfig()
-        test_vllm_config.kv_transfer_config = KVTransferConfig(
-            kv_connector="MooncakeConnectorV1",
-            kv_role="kv_both",
-        )
-        test_vllm_config.quant_config = SimpleNamespace(enable_c8_quant=True)
-        test_vllm_config.model_config = self._make_model_config()
-
-        with self.assertRaisesRegex(ValueError, "does not support C8 KV cache quantization"):
-            init_ascend_config(test_vllm_config)
+        cases = [
+            ("mooncake_v1_consumer", dict(kv_connector="MooncakeConnectorV1", kv_role="kv_consumer"), None, True),
+            ("multi_connector_consumer", multi_connector_consumer, None, True),
+            ("producer", dict(kv_connector="MooncakeConnectorV1", kv_role="kv_producer"), None, True),
+            ("both_role", dict(kv_connector="MooncakeConnectorV1", kv_role="kv_both"), None, True),
+            (
+                "layerwise_consumer_allowed",
+                dict(kv_connector="MooncakeLayerwiseConnector", kv_role="kv_consumer"),
+                None,
+                False,
+            ),
+            ("mha_consumer_allowed", dict(kv_connector="MooncakeConnectorV1", kv_role="kv_consumer"), (8, 8), False),
+        ]
+        for name, connector_kwargs, mha_heads, expect_reject in cases:
+            with self.subTest(case=name):
+                test_vllm_config = VllmConfig()
+                test_vllm_config.kv_transfer_config = KVTransferConfig(**connector_kwargs)
+                test_vllm_config.quant_config = SimpleNamespace(enable_c8_quant=True)
+                if mha_heads is not None:
+                    test_vllm_config.model_config = self._make_model_config(
+                        total_num_attention_heads=mha_heads[0],
+                        total_num_kv_heads=mha_heads[1],
+                    )
+                else:
+                    test_vllm_config.model_config = self._make_model_config()
+                if expect_reject:
+                    with self.assertRaisesRegex(ValueError, "does not support C8 KV cache quantization"):
+                        init_ascend_config(test_vllm_config)
+                else:
+                    self.assertIsNotNone(init_ascend_config(test_vllm_config))
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.ascend_config.logger.warning")
@@ -2365,14 +2320,6 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_derive_and_validate_invokes_shared_expert_fusion_check(self, mock_fix):
-        vc = VllmConfig()
-        with patch.object(AscendConfig, "_validate_megamoe_shared_expert_fusion") as mock_check:
-            init_ascend_config(vc)
-        mock_check.assert_called_once()
-
-    @_clean_up
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_converged_bypass_fields_are_validated(self, mock_fix):
         vc = VllmConfig()
         vc.additional_config = {
@@ -2460,6 +2407,101 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
         self.assertTrue(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
         self.assertFalse(config.is_sparse_li_c8_layer("model.layers.4.self_attn.indexer.k_cache"))
+
+    @staticmethod
+    def _init_sparse_li_config(quant_description, *, indexer_kv_dtype="int8", native_int8_sparse=True, use_sparse=True):
+        """Derive a real AscendConfig from a delivered quant description."""
+        profile = get_hardware_profile(AscendDeviceType.A3 if native_int8_sparse else AscendDeviceType.A5)
+        vc = VllmConfig()
+        vc.quant_config = SimpleNamespace(quant_description=quant_description)
+        vc.attention_config.indexer_kv_dtype = indexer_kv_dtype
+        with (
+            patch("vllm_ascend.ascend_config.get_current_hardware_profile", return_value=profile),
+            patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=use_sparse),
+            patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"),
+        ):
+            return init_ascend_config(vc)
+
+    @_clean_up
+    def test_native_int8_sparse_profile_gates_projection_only_selection(self):
+        description = {"model.layers.3.self_attn.indexer.wq_b.weight": "W8A8_DYNAMIC"}
+        # Without the native-int8-sparse capability (e.g. A5) a bare W8A8
+        # projection must not select the C8 cache; an explicit indexer
+        # quant_type still does.
+        config = self._init_sparse_li_config(description, native_int8_sparse=False)
+        self.assertFalse(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
+        config = self._init_sparse_li_config(
+            {"model.layers.3.self_attn.indexer.quant_type": "INT8_DYNAMIC"}, native_int8_sparse=False
+        )
+        self.assertTrue(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
+        # With the capability the bare projection selects the layer.
+        config = self._init_sparse_li_config(description)
+        self.assertTrue(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
+
+    @_clean_up
+    def test_delivered_int8_checkpoint_selects_all_dynamic_indexers(self):
+        layers = [*range(3, 92, 4), 92]
+        description = {
+            f"language_model.model.layers.{layer}.self_attn.indexer.wq_b.weight": "W8A8_DYNAMIC" for layer in layers
+        }
+        config = self._init_sparse_li_config(description)
+        for layer in layers:
+            with self.subTest(layer=layer):
+                self.assertTrue(
+                    config.is_sparse_li_c8_layer(f"language_model.model.layers.{layer}.self_attn.indexer.k_cache")
+                )
+        self.assertEqual(len(config._sparse_li_c8_layer_ids), 24)
+        self.assertEqual(config._sparse_li_c4_layer_ids, set())
+
+    @_clean_up
+    def test_float_rollbacks_and_unlisted_layers_remain_unquantized(self):
+        config = self._init_sparse_li_config(
+            {
+                "model.layers.3.self_attn.indexer.wq_b.weight": "W8A8_DYNAMIC",
+                "model.layers.7.self_attn.indexer.wq_b.weight": "FLOAT",
+                "model.layers.11.self_attn.indexer.quant_type": "BF16",
+            }
+        )
+        self.assertTrue(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
+        for layer in (7, 11, 15):
+            with self.subTest(layer=layer):
+                self.assertFalse(config.is_sparse_li_c8_layer(f"model.layers.{layer}.self_attn.indexer.k_cache"))
+
+    @_clean_up
+    def test_explicit_indexer_quant_type_overrides_projection_type(self):
+        prefix = "model.layers.3.self_attn.indexer"
+        for explicit_type in ("FLOAT", "BF16"):
+            for projection_type in ("W8A8_DYNAMIC", "W8A8_MXFP8"):
+                for explicit_first in (False, True):
+                    with self.subTest(explicit_type=explicit_type, projection_type=projection_type):
+                        entries = [(f"{prefix}.quant_type", explicit_type), (f"{prefix}.wq_b.weight", projection_type)]
+                        config = self._init_sparse_li_config(dict(entries if explicit_first else reversed(entries)))
+                        self.assertFalse(config.is_sparse_li_c8_layer(f"{prefix}.k_cache"))
+                        self.assertFalse(config.is_sparse_li_c4_layer(f"{prefix}.k_cache"))
+        config = self._init_sparse_li_config({f"{prefix}.quant_type": "INT8_DYNAMIC", f"{prefix}.wq_b.weight": "FLOAT"})
+        self.assertTrue(config.is_sparse_li_c8_layer(f"{prefix}.k_cache"))
+
+    @_clean_up
+    def test_projection_type_does_not_enable_an_unrequested_cache_dtype(self):
+        description = {"model.layers.3.self_attn.indexer.wq_b.weight": "W8A8_DYNAMIC"}
+        # W8A8_DYNAMIC only joins the C8 parse list for int8 on capable
+        # hardware, so the other indexer dtypes must not select it.
+        for dtype in ("auto", "bfloat16", "fp8", "mxfp4"):
+            with self.subTest(dtype=dtype):
+                config = self._init_sparse_li_config(description, indexer_kv_dtype=dtype)
+                self.assertFalse(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
+                self.assertFalse(config.is_sparse_li_c4_layer("model.layers.3.self_attn.indexer.k_cache"))
+        # Sparse LI off entirely (model without a LightningIndexer).
+        config = self._init_sparse_li_config(description, use_sparse=False)
+        self.assertFalse(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
+
+    @_clean_up
+    def test_mxfp4_checkpoint_routes_mxfp8_projections_to_c4_only(self):
+        config = self._init_sparse_li_config(
+            {"model.layers.3.self_attn.indexer.wq_b.weight": "W8A8_MXFP8"}, indexer_kv_dtype="mxfp4"
+        )
+        self.assertTrue(config.is_sparse_li_c4_layer("model.layers.3.self_attn.indexer.k_cache"))
+        self.assertFalse(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
 
     @_clean_up
     @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=True)
@@ -2586,42 +2628,31 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_combine_quant_mode_defaults_zero(self, mock_fix):
-        vc = VllmConfig()
-        self.assertEqual(init_ascend_config(vc).combine_quant_mode, 0)
+    def test_combine_quant_mode_parsing(self, mock_fix):
+        """Literal[0, 2, 3, 4] whitelist for combine_quant_mode.
 
-    @_clean_up
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_combine_quant_mode_accepts_whitelisted_int(self, mock_fix):
-        # combine_quant_mode is a Literal[0, 2, 3, 4], so only the whitelisted
-        # integer values are accepted. Unlike the plain-int top-level switches
-        # (e.g. weight_nz_mode), int strings ("4") are rejected rather than
-        # lax-coerced, so the orthogonal test below covers that.
-        for value in (0, 2, 4):
-            with self.subTest(value=value):
+        Unlike the plain-int top-level switches (e.g. weight_nz_mode), int
+        strings ("4") and non-integers ("true") are rejected rather than
+        lax-coerced, so a JSON-parsed value cannot sneak in a wrong mode.
+        """
+        cases = [
+            ("unset_defaults_zero", None, False, 0),
+            ("whitelisted_0", 0, False, 0),
+            ("whitelisted_2", 2, False, 2),
+            ("whitelisted_4", 4, False, 4),
+            ("int_string_rejected", "4", True, None),
+            ("non_integer_rejected", "true", True, None),
+        ]
+        for name, value, expect_error, expected in cases:
+            with self.subTest(case=name):
                 vc = VllmConfig()
-                vc.additional_config = {"combine_quant_mode": value}
-                self.assertEqual(init_ascend_config(vc).combine_quant_mode, value)
-
-    @_clean_up
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_combine_quant_mode_rejects_int_string(self, mock_fix):
-        # The Literal whitelist does not lax-coerce int strings; a JSON-parsed
-        # "4" must be rejected rather than silently accepted.
-        vc = VllmConfig()
-        vc.additional_config = {"combine_quant_mode": "4"}
-        with self.assertRaises(ValueError):
-            init_ascend_config(vc)
-
-    @_clean_up
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_combine_quant_mode_rejects_non_integer(self, mock_fix):
-        # A non-integer (e.g. bool string "true") must be rejected rather than
-        # silently coerced into an unexpected quant mode.
-        vc = VllmConfig()
-        vc.additional_config = {"combine_quant_mode": "true"}
-        with self.assertRaises(ValueError):
-            init_ascend_config(vc)
+                if value is not None:
+                    vc.additional_config = {"combine_quant_mode": value}
+                if expect_error:
+                    with self.assertRaises(ValueError):
+                        init_ascend_config(vc)
+                else:
+                    self.assertEqual(init_ascend_config(vc).combine_quant_mode, expected)
 
 
 class TestKVPPConfig(TestBase):

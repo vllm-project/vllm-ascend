@@ -9,10 +9,8 @@ import sys
 from copy import deepcopy
 from pathlib import Path
 
+import ai_review as ai  # noqa: E402  (path set in conftest.py)
 import pytest
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ai_review as ai
 
 BOT_ID = 9001
 BASE_SHA = "1" * 40

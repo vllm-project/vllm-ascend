@@ -55,7 +55,7 @@ Priorities: **P0** every PR / smoke; **P1** full suite; **P2** env-dependent.
 | Experiment | In this repo UT? | How |
 |------------|------------------|-----|
 | **A2** Empty `block_ids` never full-cache D2H | **Yes** | `test_detectors_and_kv.py` |
-| **A3** Soft-fail bad JSON | **Yes** | `tests/ut/runtime_config/test_runtime_config_core.py` |
+| **A3** Soft-fail bad JSON | **Yes** | `tests/ut/observability/runtime_config/test_runtime_config_core.py` |
 | Hot-path gate / idle sync correctness | **Yes** | `test_hot_path_overhead.py` (no wall-clock) |
 | Guard decorator wiring (v1/v2 step sync, v2 sample-phase hooks, worker idle sync, inference-mode inner placement) | **Yes** | `test_hooks.py` |
 | Merged due-bus async (`DueBitsBusWorker`: TP0 `broadcast_due_bits_from_src` on **cpu_group**/Gloo submit@wave-head, drain@end-of-wave, depth-1, rate-limited warn-if-wait, bounded shutdown drain, submit-fail/timeout refund, `wave_idx` misalignment, no HCCL fallback) | **Yes** | `test_bus_worker.py`; `test_dist.py` (`broadcast_due_bits_from_src`, requires `cpu_group`); V18f/g + V28d in `test_review_regressions.py` |
@@ -114,5 +114,5 @@ runtime_guard loggers stay on the stdlib tree.
 | L4 | caplog | `test_v12_logits_finite_unattributable_row_warns_not_misattributes` | caplog / leaf handler captures warning |
 | L5 | Per-module levels | `apply_ascend_log_level(module_levels=...)` | Override applies (was a silent no-op under UCM) |
 
-UT command: `pytest tests/ut/runtime_guard/ tests/ut/runtime_config/ -q`.
+UT command: `pytest tests/ut/observability/runtime_guard/ tests/ut/observability/runtime_config/ -q`.
 Live-NPU log-level smoke (`ascend_log` → DEBUG / SamplingMeta) is manual when needed.

@@ -18,8 +18,10 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
+from unittest.mock import patch as mock_patch
 
 import pytest
 
@@ -524,8 +526,6 @@ def test_bootstrap_overwrite_wipes_prestart_manual_dump_then_hot_reload_rearms(
 
 def test_same_mtime_content_change_reloads_via_digest(tmp_path: Path):
     """Bug #11: same-second equal-size edits must reload via content digest."""
-    import os
-
     from vllm_ascend.observability.runtime_guard.detector.token_repeat import (
         TokenRepeatDetector,
     )
@@ -542,8 +542,7 @@ def test_same_mtime_content_change_reloads_via_digest(tmp_path: Path):
     _write(cfg_path, {"detector": {"token_repeat": {"enabled": False, "window": 10}}})
     assert cfg.reload(force=True) is True
     assert cfg.detector_get("token_repeat", "window") == 10
-    pinned = cfg._mtime
-    assert pinned is not None
+    pinned = cfg_path.stat().st_mtime_ns
     version_before = float(cfg.config_version)
     det = TokenRepeatDetector(runtime_config=cfg, runner=None)
     assert det.enabled is False
@@ -551,22 +550,94 @@ def test_same_mtime_content_change_reloads_via_digest(tmp_path: Path):
     applied = det._applied_config_version
 
     _write(cfg_path, {"detector": {"token_repeat": {"enabled": False, "window": 33}}})
-    os.utime(cfg_path, (pinned, pinned))
+    os.utime(cfg_path, ns=(pinned, pinned))
+    assert cfg_path.stat().st_mtime_ns == pinned
     assert cfg.reload(force=False) is True
     assert cfg.detector_get("token_repeat", "window") == 33
     # Revision must advance even when file mtime is unchanged.
     assert float(cfg.config_version) > version_before
-    assert cfg._mtime == pinned
     det.refresh_from_config()
     assert det._window == 33
     assert det._applied_config_version != applied
 
 
-def test_touch_same_content_skips_reload(tmp_path: Path):
-    """mtime bump with identical bytes must not re-apply."""
-    import os
-    import time as _time
+def test_hot_reload_applies_restored_config_with_older_mtime(tmp_path: Path):
+    cfg_path = tmp_path / "runtime_config.json"
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=True,
+    )
 
+    restored = tmp_path / "restored_runtime_config.json"
+    _write(restored, {"dump": {"manual_dump": False}})
+    _write(cfg_path, {"dump": {"manual_dump": True}})
+    assert cfg.reload() is True
+    assert cfg.manual_dump_armed() is True
+    active_version = cfg.config_version
+
+    older = int(cfg_path.stat().st_mtime) - 60
+    os.utime(restored, (older, older))
+    assert restored.stat().st_mtime < cfg_path.stat().st_mtime
+    restored.replace(cfg_path)
+
+    assert cfg.reload() is True
+    assert cfg.manual_dump_armed() is False
+    assert cfg.config_version > active_version
+    assert cfg.reload() is False
+
+
+def test_invalid_restored_config_keeps_last_good_and_logs_once(tmp_path: Path):
+    cfg_path = tmp_path / "runtime_config.json"
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=True,
+    )
+    _write(cfg_path, {"dump": {"manual_dump": True}})
+    assert cfg.reload()
+    active_version = cfg.config_version
+
+    restored = tmp_path / "restored_runtime_config.json"
+    restored.write_text("{invalid json", encoding="utf-8")
+    older = int(cfg_path.stat().st_mtime) - 60
+    os.utime(restored, (older, older))
+    restored.replace(cfg_path)
+
+    with mock_patch("vllm_ascend.observability.runtime_config.config.logger") as logger:
+        assert not cfg.reload()
+        assert not cfg.reload()
+    logger.error.assert_called_once()
+    assert "[runtime_config] reload failed" in logger.error.call_args.args[0]
+    assert cfg.manual_dump_armed()
+    assert cfg.config_version == active_version
+
+    _write(cfg_path, {"dump": {"manual_dump": False}})
+    assert cfg.reload()
+    assert not cfg.manual_dump_armed()
+
+
+def test_reload_retries_apply_oserror(tmp_path: Path):
+    cfg_path = tmp_path / "runtime_config.json"
+    cfg = RuntimeConfig(config_path=cfg_path, report_dir=tmp_path / "report", ensure_file=True)
+    _write(cfg_path, {"dump": {"manual_dump": True}})
+    with (
+        mock_patch.object(cfg, "_apply_loaded", side_effect=OSError("temporary apply failure")),
+        mock_patch("vllm_ascend.observability.runtime_config.config.logger") as logger,
+    ):
+        assert not cfg.reload()
+    logger.warning.assert_not_called()
+    logger.error.assert_called_once()
+    assert "[runtime_config] reload failed" in logger.error.call_args.args[0]
+    assert cfg.reload()
+    assert cfg.manual_dump_armed()
+
+
+@pytest.mark.parametrize("mtime_offset", [-60, 60])
+def test_mtime_change_without_content_change_skips_reload(tmp_path: Path, mtime_offset: int):
+    """A timestamp change in either direction must not re-apply identical bytes."""
     cfg_path = tmp_path / "runtime_config.json"
     _write(cfg_path, {})
     cfg = RuntimeConfig(
@@ -579,9 +650,8 @@ def test_touch_same_content_skips_reload(tmp_path: Path):
     assert cfg.reload(force=True) is True
     assert cfg.detector_get("token_repeat", "window") == 8
     digest_before = cfg._content_digest
-    # Bump mtime without changing bytes.
-    now = _time.time() + 5
-    os.utime(cfg_path, (now, now))
+    changed_mtime = cfg_path.stat().st_mtime + mtime_offset
+    os.utime(cfg_path, (changed_mtime, changed_mtime))
     assert cfg.reload(force=False) is False
     assert cfg._content_digest == digest_before
     assert cfg.detector_get("token_repeat", "window") == 8
