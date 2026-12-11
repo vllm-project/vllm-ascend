@@ -292,7 +292,7 @@ PD_PREFILL_EXTRA_ARGS = [
     "--speculative-config",
     '{"num_speculative_tokens": 5, "method": "dspark", "enforce_eager": true}',
     "--additional-config",
-    '{"enable_cpu_binding": true, "enable_fused_mc2": 1}',
+    '{"enable_cpu_binding": true, "enable_fused_mc2": 0}',
 ]
 
 PD_DECODE_ARGS = [
