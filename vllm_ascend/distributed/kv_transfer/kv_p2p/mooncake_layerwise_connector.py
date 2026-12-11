@@ -1427,8 +1427,7 @@ class MooncakeLayerwiseConnectorWorker:
             is_mla = isinstance(layer_kv_cache_spec, MLAAttentionSpec)
             sparse_sfa_c8 = is_mla and bool(getattr(layer_kv_cache_spec, "cache_sparse_sfa_c8", False))
             sparse_sfa_turboquant = is_mla and bool(getattr(layer_kv_cache_spec, "cache_sparse_sfa_turboquant", False))
-            sparse_sfa_fp4 = is_mla and bool(getattr(layer_kv_cache_spec, "cache_sparse_sfa_fp4", False))
-            if sparse_sfa_turboquant or sparse_sfa_fp4:
+            if sparse_sfa_turboquant:
                 raise NotImplementedError(
                     "Mooncake layerwise connector does not support packed SFA main KV caches other than C8."
                 )
