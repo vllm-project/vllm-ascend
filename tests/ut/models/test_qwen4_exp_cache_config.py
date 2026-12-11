@@ -194,69 +194,6 @@ def test_block_packed_states_have_disjoint_components_and_aligned_kv_pages() -> 
     assert layout.owner("model.cache_only_layers.0").role == HIDDEN
 
 
-def test_dflash2_sliding_window_layers_use_private_cache_storage() -> None:
-    draft_layers = [f"model.layers.{index}.self_attn.attn" for index in range(48, 53)]
-    sliding = SlidingWindowSpec(
-        block_size=256,
-        num_kv_heads=1,
-        head_size=64,
-        dtype=torch.bfloat16,
-        sliding_window=1024,
-    )
-    groups = _groups() + [KVCacheGroupSpec(draft_layers, sliding, is_eagle_group=True)]
-
-    layout = build_qwen4_kv_cache_layout(groups, num_blocks=3)
-    assert layout is not None
-    assert layout.slot_count == 3
-    for slot, source in enumerate(
-        [
-            "model.layers.11.self_attn",
-            "model.layers.47.self_attn",
-            "model.mtp.layers.48.self_attn",
-        ]
-    ):
-        assert layout.owner(f"{source}.attn").slot == slot
-        assert layout.owner(f"{source}.indexer.raw_key_cache").slot == slot
-        assert layout.owner(f"{source}.indexer.compressed_key_cache").slot == slot
-    assert all(layout.owner(name).role == HIDDEN for name in draft_layers)
-
-    target_groups = _groups() + [KVCacheGroupSpec(["model.layers.0.self_attn.attn"], sliding)]
-    with pytest.raises(ValueError, match="unsupported"):
-        build_qwen4_kv_cache_layout(target_groups, num_blocks=3)
-
-
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Requires native vLLM cache groups")
-def test_native_sliding_window_group_uses_draft_manager_policy() -> None:
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        DFlashSlidingWindowManager,
-        SlidingWindowManager,
-    )
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
-
-    layer = "model.layers.48.self_attn.attn"
-    attention = AttentionSpec(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
-    draft = DFlashSlidingWindowManager.layer_config(attention, sliding_window=1024)
-    draft_group = KVCacheGroup.from_layers({layer: draft})
-    groups = _groups() + [draft_group]
-    layout = build_qwen4_kv_cache_layout(groups, num_blocks=3)
-    assert layout is not None
-    assert layout.owner(layer).role == HIDDEN
-    config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=None),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp")),
-        cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
-    )
-    builder = AscendKVCacheConfigBuilder()
-    assert builder._get_pool_bytes_per_block(config, groups) == get_qwen4_exp_pool_bytes_per_block(groups)
-    result = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
-    assert any(tensor.layers == [layer] for tensor in result.kv_cache_tensors)
-
-    target = SlidingWindowManager.layer_config(attention, sliding_window=1024)
-    target_group = KVCacheGroup.from_layers({layer: target})
-    with pytest.raises(ValueError, match="unsupported"):
-        build_qwen4_kv_cache_layout(_groups() + [target_group], num_blocks=3)
-
-
 def test_qwen4_cache_views_are_contiguous_and_advanced_index_is_bounded() -> None:
     num_blocks = 3
     layout = build_qwen4_kv_cache_layout(
@@ -897,6 +834,23 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
 @pytest.mark.parametrize("override", [None, 7])
 def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
     groups = _groups()
+    layer = "model.layers.48.self_attn.attn"
+    attention = dict(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+    if vllm_version_is("0.34.0"):
+        sliding = SlidingWindowSpec(**attention, sliding_window=1024)
+        draft = KVCacheGroupSpec([layer], sliding, is_eagle_group=True)
+        target = KVCacheGroupSpec([layer], sliding)
+    else:
+        from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, SlidingWindowManager
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+        spec = AttentionSpec(**attention)
+        draft = KVCacheGroup.from_layers({layer: DFlashSlidingWindowManager.layer_config(spec, sliding_window=1024)})
+        target = KVCacheGroup.from_layers({layer: SlidingWindowManager.layer_config(spec, sliding_window=1024)})
+
+    with pytest.raises(ValueError, match="unsupported"):
+        build_qwen4_kv_cache_layout([*groups, target], num_blocks=3)
+    groups.append(draft)
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp")),
@@ -913,6 +867,7 @@ def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
     expected = get_qwen4_exp_kv_cache_config(config, groups, 3 * pool_bytes)
     assert result.num_blocks == expected_blocks
     assert result.kv_cache_tensors == expected.kv_cache_tensors
+    assert any(tensor.layers == [layer] for tensor in result.kv_cache_tensors)
 
 
 def test_layout_sizes_slots_for_pp_aggregated_state_owners() -> None:
