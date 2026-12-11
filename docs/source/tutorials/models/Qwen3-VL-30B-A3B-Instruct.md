@@ -51,7 +51,6 @@ Select an image based on your machine type and start the Docker image on your no
       --net=host \
       --shm-size=1g \
       -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
       -v /etc/hixlep/:/etc/hixlep/ \
       -v /root/.cache:/root/.cache \
       -v /usr/local/sbin:/usr/local/sbin \

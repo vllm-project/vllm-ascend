@@ -84,7 +84,6 @@ docker run \
     -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
     -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
     -v /etc/hixlep:/etc/hixlep:ro \
-    -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
     -v "$MODEL_DIR":/models/Hy4-Flash-FP8:ro \
     -v "$WORK_DIR":/workspace \
     -w /workspace \

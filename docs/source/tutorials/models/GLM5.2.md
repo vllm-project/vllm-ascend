@@ -85,7 +85,6 @@ For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL confi
     --net=host \
     --shm-size=1g \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-    -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
     -v /etc/hixlep/:/etc/hixlep/ \
     -v /root/.cache:/root/.cache \
     -v /usr/local/sbin:/usr/local/sbin \
