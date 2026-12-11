@@ -15,6 +15,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -63,10 +64,10 @@ class AscendTreeMambaHybridAttnMetadata(MambaHybridAttnMetadata):
 
     tree_parents: torch.Tensor | None = None
     tree_num_nodes: torch.Tensor | None = None
-    # Accepted draft nodes of the *previous* step and its sampled token count,
-    # both ``[num_reqs]``-sized batches. The short conv needs them to rebuild the
-    # committed history from the node the sampler accepted; ``None`` (or
-    # ``num_sampled == 0``) keeps the history the previous op left behind.
+    # Previous step's accepted nodes and sampled count; the short conv
+    # rebuilds its history from the sampler-accepted node.  None keeps the
+    # history the previous op left behind.
+
     tree_prev_path: torch.Tensor | None = None
     tree_prev_num_sampled: torch.Tensor | None = None
     tree_depths: torch.Tensor | None = None
@@ -86,17 +87,24 @@ class AscendTreeMambaHybridAttnMetadata(MambaHybridAttnMetadata):
         if not isinstance(attn_metadata_builder, AscendGDNAttentionMetadataBuilder):
             # Mamba2 / short-conv have no draft-tree state rollback.
             return kwargs
-        # The runner copies the tree layout of the requests it verified; a FULL
-        # graph replays with padded rows, which the builder selects by batch row
-        # as well, so the tables have to cover the padded batch. A padded row
-        # reads as a linear row (``tree_num_nodes == 0``) and owns no token, so
-        # the extra entries are never used as a node.
+        # Tables cover the padded batch a FULL graph replays with; padded
+        # rows read as linear rows and are never used as tree nodes.
         kwargs["tree_parents"] = _pad_batch_rows(self.tree_parents, num_reqs)
         if self.tree_num_nodes is not None:
             kwargs["tree_num_nodes"] = _pad_batch_rows(self.tree_num_nodes, num_reqs)
         if self.tree_prev_path is not None and self.tree_prev_num_sampled is not None:
             kwargs["prev_path_node_ids"] = self.tree_prev_path[:num_reqs]
             kwargs["prev_num_sampled"] = self.tree_prev_num_sampled[:num_reqs]
+        # A step-scoped stamp on this per-step metadata lets cache groups
+        # share one visit-order computation (first launches, rest copy) even
+        # on mixed steps that never get a shared tree.  RecoverSSM-only.
+        if getattr(attn_metadata_builder, "tree_recoverssm", False):
+            stamp = getattr(self, "_recoverssm_order_stamp", None)
+            if stamp is None:
+                from vllm_ascend.attention.gdn_attn_builder import _StepOrderStamp
+
+                stamp = self._recoverssm_order_stamp = _StepOrderStamp()
+            kwargs["tree_order_stamp"] = stamp
         tree = self.shared_gdn_tree
         if (
             tree is not None
@@ -380,6 +388,61 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         if self._tree_prev_path is not None:
             self._tree_prev_path[req_index] = 0
 
+    def commit_tree_recoverssm(self, acceptance: "TreeAcceptance") -> None:
+        # Commit replay records before advancing the recurrent-state
+        # cursor: dedupe per-group specs, fold every layer's committer into
+        # one launch with per-layer table addresses.
+
+        metadata = getattr(self, "attn_metadata", None)
+        values = metadata.values() if isinstance(metadata, dict) else (metadata,)
+        seen_specs: set[int] = set()
+        layers: list[Any] = []
+        layer_specs: list[Any] = []
+
+        from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
+            _int64_address_table,
+            tree_recoverssm_commit,
+        )
+
+        for attn in values:
+            spec = getattr(attn, "spec_decode_metadata", None)
+            if spec is None or not getattr(spec, "tree_recoverssm", False):
+                continue
+            if id(spec) in seen_specs:
+                continue
+            seen_specs.add(id(spec))
+            for layer in tuple(getattr(spec, "tree_recover_committers", ()) or ()):
+                if layer not in layers:
+                    layers.append(layer)
+                    layer_specs.append(spec)
+        if not layers:
+            return
+
+        first_spec = layer_specs[0]
+        checkpoints = [layer.kv_cache[1] for layer in layers]
+        replay_caches = [layer._tree_recover_replay_cache for layer in layers]
+        tree_state_pages = [spec.tree_state_pages for spec in layer_specs]
+        tree_root_indices = [spec.tree_root_state_indices for spec in layer_specs]
+        tree_row_masks = [spec.tree_row_mask for spec in layer_specs]
+        tree_recoverssm_commit(
+            checkpoint_state=checkpoints[0],
+            replay_cache=replay_caches[0],
+            state_pages=first_spec.tree_state_pages,
+            root_state_indices=first_spec.tree_root_state_indices,
+            path_node_ids=acceptance.path_node_ids,
+            # num_sampled = matched children + the final bonus/replacement
+            # token, and the recurrent records are root + matched children:
+            # the bonus token becomes next step's root, so the counts coincide.
+            accepted_records=acceptance.num_sampled.to(torch.int32),
+            tree_rows=first_spec.tree_row_mask,
+            state_base_addrs=_int64_address_table(checkpoints),
+            state_block_strides=_int64_address_table(checkpoints, stride0=True),
+            replay_base_addrs=_int64_address_table(replay_caches),
+            state_page_base_addrs=_int64_address_table(tree_state_pages),
+            root_index_base_addrs=_int64_address_table(tree_root_indices),
+            tree_row_base_addrs=_int64_address_table(tree_row_masks),
+        )
+
     def _tree_buffers(self, device) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-request storage of the previous step's accepted draft path.
 
@@ -443,6 +506,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
         from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_pages import GDNTreePageBatch, GDNTreePagePointers
         from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import SharedGDNTreeMetadata
+        from vllm_ascend.ascend_config import get_tree_spec_config
 
         conv_width = None
         for cache_group in attn_groups:
@@ -468,6 +532,16 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             if self._gdn_page_pointers is None:
                 self._gdn_page_pointers = GDNTreePagePointers()
             page_batch = GDNTreePageBatch(self._gdn_page_pointers)
+        # Only the RecoverSSM record path consumes the row mask, so it is
+        # computed lazily once per step.
+
+        with_row_mask = getattr(self, "_tree_recoverssm_row_mask", None)
+        if with_row_mask is None:
+            from vllm_ascend.ascend_config import gdn_recoverssm_enabled
+
+            with_row_mask = self._tree_recoverssm_row_mask = gdn_recoverssm_enabled(
+                self.vllm_config
+            )
         metadata.shared_gdn_tree = SharedGDNTreeMetadata.create(
             metadata.tree_parents,
             metadata.tree_num_nodes,
@@ -479,4 +553,5 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             request_id=request_id,
             use_fused_topology=not self.vllm_config.scheduler_config.async_scheduling,
             page_batch=page_batch,
+            with_row_mask=with_row_mask,
         )
