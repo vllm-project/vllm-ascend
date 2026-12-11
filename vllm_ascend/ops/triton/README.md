@@ -122,6 +122,7 @@ configuration rather than the runner input or sampling interface.
 | [pad_rows.py](pad_rows.py) | [Row padding and cropping](docs/pad_rows.md) |
 | [glm5_next_lightning_indexer.py](glm5_next_lightning_indexer.py) | Model/attention primitive or shared utility |
 | [kda/chunk_delta_h.py](kda/chunk_delta_h.py) | KDA computation |
+| [kda/chunked_verify.py](kda/chunked_verify.py) | GLM KDA RecoverSSM chunked verification. [Operator documentation](docs/kda_chunked_verify.md) |
 | [kda/conv_state.py](kda/conv_state.py) | KDA computation |
 | [kda/cumsum.py](kda/cumsum.py) | KDA computation |
 | [kda/fused_recurrent_kda.py](kda/fused_recurrent_kda.py) | KDA computation |

@@ -53,6 +53,8 @@ if not _npu_available:
     torch_npu.npu_fusion_attention = MagicMock()  # type: ignore[attr-defined]
     torch_npu.npu_format_cast = MagicMock(side_effect=lambda weight, fmt, **kwargs: weight)  # type: ignore[attr-defined]
     torch_npu.npu_top_k_top_p = MagicMock()  # type: ignore[attr-defined]
+    # Plain tensors report ACL_FORMAT_FRACTAL_ND.
+    torch_npu.get_npu_format = MagicMock(return_value=2)  # type: ignore[attr-defined]
     torch_npu._C = MagicMock()  # type: ignore[attr-defined]
     torch_npu._C._NPUTaskGroupHandle = MagicMock
     # Note: Assign missing attributes with values from real scenarios
