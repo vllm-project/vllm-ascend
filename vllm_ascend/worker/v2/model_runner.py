@@ -535,7 +535,7 @@ class NPUModelRunner(GPUModelRunner):
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
-        self._cow_page_views.clear()
+        self._cow_page_views = {}
         # Match V1's physical buffer plan without mutating the scheduler's
         # logical cache configuration. Allocation must honor zero-stride aliases.
         kv_cache_config = deepcopy(kv_cache_config)
@@ -702,7 +702,9 @@ class NPUModelRunner(GPUModelRunner):
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 
         expert_offload.shutdown(self)
-        self._cow_page_views.clear()
+        cow_page_views = getattr(self, "_cow_page_views", None)
+        if cow_page_views is not None:
+            cow_page_views.clear()
 
         model = getattr(self, "model", None)
         # Include private/shared UVA owners, which have no MemFabric client.
