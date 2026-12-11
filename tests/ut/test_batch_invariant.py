@@ -146,12 +146,24 @@ class TestBatchInvariant:
     @patch("vllm_ascend.batch_invariant.get_current_hardware_profile")
     @patch("vllm_ascend.batch_invariant.torch_npu")
     @patch("vllm_ascend.batch_invariant.torch")
-    def test_registers_native_bf16_addmm_on_supported_hardware(self, mock_torch, mock_torch_npu, profile):
-        profile.return_value.supports.return_value = True
-        batch_invariant.enable_batch_invariant_mode()
-        mock_torch.library.Library.return_value.impl.assert_any_call(
-            "aten::addmm", batch_invariant.addmm_with_native_bf16_bias, "NPU"
-        )
+    @pytest.mark.parametrize("supports_native_bias", [False, True])
+    def test_registers_bf16_addmm_for_hardware_capability(
+        self, mock_torch, mock_torch_npu, profile, supports_native_bias
+    ):
+        profile.return_value.supports.return_value = supports_native_bias
+        # CPU-only imports do not bind the optional Triton operators.
+        triton_addmm = MagicMock()
+        with patch.multiple(
+            batch_invariant,
+            addmm_batch_invariant=triton_addmm,
+            bmm_batch_invariant=MagicMock(),
+            softmax_batch_invariant=MagicMock(),
+            _batch_invariant_LIB=None,
+            create=True,
+        ):
+            batch_invariant.enable_batch_invariant_mode()
+        expected_addmm = batch_invariant.addmm_with_native_bf16_bias if supports_native_bias else triton_addmm
+        mock_torch.library.Library.return_value.impl.assert_any_call("aten::addmm", expected_addmm, "NPU")
         profile.return_value.supports.assert_called_once_with(
             batch_invariant.HardwareCapability.NATIVE_BATCH_INVARIANT_BF16_LINEAR
         )
