@@ -274,7 +274,7 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
             load_spec=LoadSpec(0, 16, can_load=True),
         )
 
-        worker._data_plane._prepare_single_put_session(request, {})
+        worker._data_plane._prepare_single_put_session(request)
 
         worker.m_store.batch_put_start.assert_called_once_with(["model@6831@0"], [60])
         self.assertEqual(request.transfer.save_key_block_offset, 1)
@@ -296,7 +296,7 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
             can_save=True,
         )
 
-        worker._data_plane._prepare_single_put_session(request, {})
+        worker._data_plane._prepare_single_put_session(request)
 
         worker.m_store.batch_put_start.assert_called_once_with(["model@6831@0", "model@6832@0"], [60, 60])
         self.assertEqual(request.transfer.save_block_keys, [None, "model@6831@0", "model@6832@0"])

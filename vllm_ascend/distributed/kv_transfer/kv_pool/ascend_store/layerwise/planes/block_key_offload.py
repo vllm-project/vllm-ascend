@@ -112,7 +112,7 @@ def _load_entries(worker, request, group, hashes, mask):
     return entries
 
 
-def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scope, save_owners):
+def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scope):
     if not request.can_save:
         return []
     size = worker.grouped_block_size[group]
@@ -181,7 +181,7 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
         entries.append((snapshot.key, None))
     if not worker._is_layerwise_save_owner(group):
         return []
-    save_mask = worker._layerwise_save_mask((key for key, _ in entries), save_owners, group)
+    save_mask = worker._layerwise_save_mask((key for key, _ in entries), group)
     if save_mask is not None:
         return [entry for entry, owned in zip(entries, save_mask, strict=True) if owned]
     return entries
@@ -235,7 +235,6 @@ def prepare_offload_sessions(
     get_slots = []
     put_slots: list[tuple[ReqMeta, str, int | None, int]] = []
     next_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
-    save_owners: dict[str, int] = {}
     for request_index, request in enumerate(requests):
         assert snapshot_batch_id is not None
         snapshot_scope = f"{snapshot_batch_id}:{request_index}"
@@ -267,7 +266,7 @@ def prepare_offload_sessions(
                 view.transfer.load_block_keys[index] = key
                 get_slots.append((view, key, request.block_ids_by_group[group][index], index))
             group_snapshots = snapshots.setdefault(group, previous.get(group, {}).copy())
-            saves = _save_entries(worker, request, view, group, hashes, group_snapshots, snapshot_scope, save_owners)
+            saves = _save_entries(worker, request, view, group, hashes, group_snapshots, snapshot_scope)
             put_slots.extend((view, key, slot, sum(worker.group_block_len[group])) for key, slot in saves)
             groups[group].append(view)
     try:

@@ -15,7 +15,7 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore, cpu_cache
-from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
+from tests.ut.distributed.ascend_store.test_pool_worker import make_worker, start_patch
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVTransferThread
@@ -66,6 +66,9 @@ class TestMooncakeOffload(unittest.TestCase):
             draft_entry_names=frozenset(names[4:]),
         )
         config.kv_transfer_config = SimpleNamespace(kv_connector_extra_config={"_layerwise_reuse_layout": layout})
+        start_patch(
+            self, "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.get_pcp_group"
+        )
         worker = make_worker(
             self,
             num_layers=4,
@@ -202,21 +205,12 @@ class TestMooncakeOffload(unittest.TestCase):
             worker.m_store = worker.kv_send_thread.m_store = worker.kv_recv_thread.m_store = store
         for end, previous in ((20, 0), (32, 20), (48, 32)):
             snapshot_batch_id = uuid4().hex
-            for rank, (worker, arrays, errors) in enumerate(workers):
+            for worker, arrays, errors in workers:
                 request = self.request(end, previous=previous, last=end == 48)
                 metadata = self.make_metadata()
                 metadata.snapshot_batch_id = snapshot_batch_id
                 metadata.add_request(request)
-                before = set(store.objects)
                 worker.prepare_layerwise_step(metadata)
-                # The first chunk has a full block followed by a private tail.
-                if end == 20:
-                    added = set(store.objects) - before
-                    self.assertEqual(len(added), 1)
-                    if rank == 0:
-                        self.assertEqual(added, {worker._make_layerwise_full_key(0, b"hash-0".hex())})
-                    else:
-                        self.assertEqual(added, {worker._block_key_snapshots[request.req_id][0][1].key})
                 for layer in range(worker.num_layers):
                     worker.wait_for_layer_load()
                     rows = arrays[0][1:5].reshape(-1)
@@ -226,6 +220,10 @@ class TestMooncakeOffload(unittest.TestCase):
                         rows[previous * 2 : end * 2] = layer + 11
                     worker.save_kv_layer(metadata)
                 self.assertFalse(errors)
+            if end == 20:
+                full_key = worker._make_layerwise_full_key(0, b"hash-0".hex())
+                tail_key = worker._block_key_snapshots[request.req_id][0][1].key
+                self.assertEqual(store.complete, {full_key, tail_key})
         self.assertFalse(store.open_reads)
 
     def test_pcp_shared_prefix_with_different_save_offsets_opens_each_key_once(self):
@@ -239,16 +237,12 @@ class TestMooncakeOffload(unittest.TestCase):
             metadata = self.make_metadata()
             metadata.add_request(first)
             metadata.add_request(second)
-            before = set(store.objects)
-
             # Prepare both writers before any payload can become readable.
             worker.prepare_layerwise_step(metadata)
-
-            self.assertEqual(
-                set(store.objects) - before,
-                {worker._make_layerwise_full_key(0, f"hash-{index}".encode().hex()) for index in range(rank, 3, 2)},
-            )
-        self.assertEqual(len(store.objects), 3)
+            self.assertFalse(worker._save_disabled.is_set())
+        self.assertEqual(
+            set(store.objects), {worker._make_layerwise_full_key(0, f"hash-{i}".encode().hex()) for i in range(3)}
+        )
         self.assertFalse(store.complete)
 
     def test_hybrid_reuses_attention_and_recurrent_groups(self):
@@ -703,7 +697,7 @@ def test_transfer_suffix_snapshots_match_next_step_keys(endpoint, size, hash_lag
     )
     snapshots: dict[int, block_key_offload.BlockKeySnapshot] = {}
     saved = block_key_offload._save_entries(
-        worker, request, SimpleNamespace(transfer=SimpleNamespace()), 0, hashes, snapshots, "incarnation", {}
+        worker, request, SimpleNamespace(transfer=SimpleNamespace()), 0, hashes, snapshots, "incarnation"
     )
     worker._block_key_snapshots = {request.req_id: {0: snapshots}}
     expected = [(key, total - 1 if slot is None else slot) for key, slot in saved]

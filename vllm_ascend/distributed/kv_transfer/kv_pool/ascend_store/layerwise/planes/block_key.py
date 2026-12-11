@@ -110,11 +110,10 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 (request, key, block_id, slot) for key, block_id, slot in self._prepare_single_get_session(request)
             )
         worker._open_layerwise_get_sessions(get_key_slots)
-        save_owners: dict[str, int] = {}
         for request in requests:
-            self._prepare_single_put_session(request, save_owners)
+            self._prepare_single_put_session(request)
 
-    def _prepare_single_put_session(self, request: ReqMeta, save_owners: dict[str, int]) -> None:
+    def _prepare_single_put_session(self, request: ReqMeta) -> None:
         worker = self._worker
         request.transfer.save_block_keys = []
         request.transfer.save_last_block_key = None
@@ -138,7 +137,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 (worker._make_layerwise_full_key(0, f"{request.req_id}_lastblock"), None, request.partial_block_index)
             )
 
-        save_mask = worker._layerwise_save_mask((key for key, _, _ in key_slots), save_owners)
+        save_mask = worker._layerwise_save_mask(key for key, _, _ in key_slots)
         if save_mask is not None:
             key_slots = [entry for entry, owned in zip(key_slots, save_mask, strict=True) if owned]
         requested_keys = list(dict.fromkeys(key for key, _, _ in key_slots))
@@ -258,7 +257,6 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         worker = self._worker
         result: dict[int, list[ReqMeta]] = {group: [] for group in range(worker.num_kv_cache_groups)}
         get_slots: list[tuple[ReqMeta, str, int, int | None]] = []
-        save_owners: dict[str, int] = {}
         tracker = worker._layerwise_session_tracker
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
         worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
@@ -329,7 +327,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 if not request.can_save or not worker._is_layerwise_save_owner(group):
                     continue
                 key_indices = [(key(index), index) for index in range(start, end) if selected(store_mask, index)]
-                save_mask = worker._layerwise_save_mask((name for name, _ in key_indices), save_owners, group)
+                save_mask = worker._layerwise_save_mask((name for name, _ in key_indices), group)
                 if save_mask is not None:
                     key_indices = [entry for entry, owned in zip(key_indices, save_mask, strict=True) if owned]
                 names = [name for name, _ in key_indices]

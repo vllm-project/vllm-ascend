@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import zlib
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
@@ -34,7 +35,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tr
     LayerwiseSessionTracker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
-    get_block_write_sharding,
     get_group_block_size,
     infer_dcp_mismatch_info,
     is_kv_save_role,
@@ -742,25 +742,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
         return self._is_layerwise_save_leader() or self.group_uses_align_state[group_id]
 
-    def _layerwise_save_mask(
-        self, keys: Iterable[str], save_owners: dict[str, int], group_id: int = 0
-    ) -> list[bool] | None:
-        # KVPP layers and Mamba state are owner-specific, not PCP replicas.
-        if self.pcp_size == 1 or self.use_kvpp or group_id in self.sharded_mamba_group_ids:
+    def _layerwise_save_mask(self, keys: Iterable[str], group_id: int = 0) -> list[bool] | None:
+        if self.pcp_size == 1 or self.dcp_size > 1 or self.use_kvpp or group_id in self.sharded_mamba_group_ids:
             return None
-        shard_rank, shard_size = get_block_write_sharding(
-            self.pcp_rank,
-            self.pcp_size,
-            self.tp_rank,
-            self.put_step,
-            self.dcp_size,
-            align_state=self.group_uses_align_state[group_id],
-        )
-        if shard_size == 1:
-            return None
-        # Shared prefixes can have different candidate offsets across requests.
-        # Keep the first writer within this preparation; no ownership survives the step.
-        return [save_owners.setdefault(key, index % shard_size) == shard_rank for index, key in enumerate(keys)]
+        tp_replicas = 1 if self.group_uses_align_state[group_id] else self.put_step
+        writer_count = self.pcp_size * tp_replicas
+        writer_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
+        # A shared key must stay on the same writer while other ranks advance to the next step.
+        return [zlib.crc32(key.encode("utf-8")) % writer_count == writer_rank for key in keys]
 
     def _groups_for_layerwise_transfer(self, local_layer: int) -> list[tuple[int, int]]:
         if self.use_block_key_layerwise:
