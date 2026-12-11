@@ -314,6 +314,8 @@ def test_sfa_indexer_metadata_builder_preserves_pcp_decode_boundary(
 
     # Preserve the boundary for PCP gathering and native DCP fused stores.
     assert metadata.num_decode_tokens == expected_decode_tokens
+    if dcp_size > 1:
+        assert metadata.num_prefills == 1
     if pcp_size == 2 and dcp_size == 2:
         # The replicated decode appears once, followed by both PCP prefill slices.
         torch.testing.assert_close(metadata.cache_scatter_indices[:, 1], torch.tensor([0, 1, 2, 3, 5, 6, 7]))
@@ -352,6 +354,7 @@ def test_sfa_indexer_metadata_builder_preserves_rescheduled_prefill_boundary(
     # Short rescheduled prefills remain prefills unless the PD decode
     # recompute scheduler intentionally treats them as decode requests.
     assert metadata.num_decode_tokens == expected_decode_tokens
+    assert metadata.num_prefills == (0 if pd_decode_recompute else 2)
 
 
 @patch("vllm_ascend.attention.indexer.get_ascend_config")

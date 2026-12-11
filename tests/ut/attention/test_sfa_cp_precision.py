@@ -459,7 +459,7 @@ def test_a5_nope_quantized_attention_accepts_absent_rope(return_lse):
     assert execute.call_args.kwargs["return_lse"] is return_lse
 
 
-def test_turboquant_sharded_dcp_prefill_consumes_query_gather():
+def test_turboquant_sharded_dcp_decode_consumes_query_gather():
     from vllm_ascend.attention.context_parallel import sfa_cp
 
     impl = _make_impl(rank=0)
@@ -473,7 +473,7 @@ def test_turboquant_sharded_dcp_prefill_consumes_query_gather():
     cache = torch.zeros(1, 128, 1, 4, dtype=torch.uint8)
     indices = torch.tensor([[[0, 2]], [[1, 3]]], dtype=torch.int32)
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    metadata.num_prefills = 1
+    metadata.num_prefills = 0
     metadata.pcp_has_global_prefill = False
     metadata.dcp_context = SimpleNamespace(
         gather_context=None,

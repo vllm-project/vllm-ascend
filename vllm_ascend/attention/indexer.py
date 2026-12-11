@@ -244,6 +244,7 @@ class AscendSFAIndexerMetadata:
     qli_inputs: QLIMetadata | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
     kv_gather_block_ids: torch.Tensor | None = None
+    num_prefills: int = 0
 
 
 class AscendSFAIndexerCache(DeepseekV32IndexerCache):
@@ -1295,7 +1296,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 get_dcp_group(),
                 self.topk_tokens,
                 self._parallel_config.cp_kv_cache_interleave_size,
-                return_local=self._local_topk,
+                # A prefill or mixed batch addresses gathered main KV with global token IDs.
+                return_local=self._local_topk and indexer_metadata.num_prefills == 0,
                 visible_lengths=pack_visible_lengths,
             )
         return DeviceOperator.indexer_select_post_process(
@@ -1745,10 +1747,10 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 buffer_key,
             )
 
-        num_decode_tokens = 0
+        num_prefills = num_decode_tokens = 0
         if is_pcp_sharded or self.use_sharded_dcp:
             # PCP's gather and native DCP's fused store need the decode boundary.
-            _, _, num_decode_tokens, _ = split_decodes_and_prefills(
+            _, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
                 treat_short_extends_as_decodes=(
@@ -1776,6 +1778,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             actual_seq_lengths_query=actual_seq_lengths_query,
             actual_seq_lengths_key=actual_seq_lengths_key,
             num_decode_tokens=num_decode_tokens,
+            num_prefills=num_prefills,
             uses_pcp_sharded_layout=is_pcp_sharded,
             local_visible_lengths=local_visible,
             qli_dcp_args=qli_dcp_args,

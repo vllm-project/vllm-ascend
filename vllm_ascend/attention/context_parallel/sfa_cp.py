@@ -335,9 +335,7 @@ class AscendSFADCPMetadataBuilder(
         )
         kv_gather_block_ids = None
         kv_gather_block_table = None
-        if metadata.pcp_has_global_prefill or (
-            num_prefills > 0 and not enable_sfa_dcp_sharded_indexer(self.vllm_config)
-        ):
+        if metadata.pcp_has_global_prefill or num_prefills > 0:
             kv_gather_block_ids, kv_gather_block_table = self._build_compact_kv_gather_metadata(
                 dcp_block_table,
                 global_dcp_block_table=global_dcp_block_table,
@@ -823,7 +821,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         dcp_context = attn_metadata.dcp_context
 
         if dcp_context.kv_gather_block_ids is not None:
-            # PCP prefill keeps Q local and attends over the gathered KV.
+            # Prefill keeps Q local and attends over the gathered KV.
             gathered_kv_cache = self._finish_dcp_kv_gather(kv_cache, attn_metadata)
             block_table = dcp_context.kv_gather_block_table
             assert block_table is not None
@@ -840,8 +838,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             output = self.turboquant.inverse(attn_out)
             return self._mask_nope_dcp_padding(output, actual_seq_lengths_query)[0]
 
-        # Both decode and DCP-only sharded prefill attend over local KV.
-        # Merge their partial outputs using the LSE.
+        # Decode attends over local KV and merges partial outputs using the LSE.
         gather_context = dcp_context.gather_context
         dcp_context.gather_context = None
         if gather_context is None:

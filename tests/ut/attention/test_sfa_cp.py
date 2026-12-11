@@ -89,27 +89,22 @@ def test_k31_prolog_v3_route_preserves_other_backends(impl_cls, is_kimi_k31, pcp
     assert prepare.called is (expected == PreprocessType.PROLOG_V3)
 
 
-@pytest.mark.parametrize("sharded_indexer", [False, True])
 @pytest.mark.parametrize("prefill", [False, True])
-@pytest.mark.parametrize("pcp", [False, True])
-def test_dcp_hooks_preserve_sharded_indexer_route(sharded_indexer, prefill, pcp):
+def test_dcp_hooks_gather_kv_for_prefill_and_query_for_decode(prefill):
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
-    impl._sharded_indexer = False
-    impl._local_topk = False
-    impl._sharded_indexer = sharded_indexer
     query = torch.empty(2, 8)
     cache = (torch.empty(2, 128, 1, 656),)
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.num_prefills = int(prefill)
     metadata.pcp_has_global_prefill = False
     metadata.dcp_context = SimpleNamespace(
-        gather_context=None, kv_gather_block_ids=torch.arange(2) if prefill and (pcp or not sharded_indexer) else None
+        gather_context=None, kv_gather_block_ids=torch.arange(2) if prefill else None
     )
     impl._start_dcp_query_gather = Mock(return_value=object())
     impl._record_dcp_kv_gather_context = Mock()
     impl._on_query_ready(query, None, metadata)
     impl._on_kv_cache_written(cache, metadata)
-    if not prefill or (sharded_indexer and not pcp):
+    if not prefill:
         impl._start_dcp_query_gather.assert_called_once_with(query, None)
         impl._record_dcp_kv_gather_context.assert_not_called()
     else:
@@ -1692,7 +1687,7 @@ def test_sfa_dcp_split_uses_builder_config_without_current_context(
     assert result.num_decodes == num_decodes
     assert result.num_prefills == 2 - num_decodes
     assert result.num_decode_tokens == sum(query_lens[:num_decodes])
-    needs_gather = result.num_prefills > 0 and not sharded_indexer
+    needs_gather = result.num_prefills > 0
     assert gather.call_count == int(needs_gather)
     if needs_gather:
         assert result.dcp_context.kv_gather_block_table is blocks

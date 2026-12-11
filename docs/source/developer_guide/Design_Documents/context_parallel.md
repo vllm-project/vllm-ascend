@@ -150,7 +150,7 @@ With DCP=PCP, Q heads are already identical within the group. The shared merge p
 
 With DCP enabled, each rank stores LightningIndexer keys and scales for the same tokens as its SFA KV shard. For a fixed context length, the indexer history is distributed across the DCP group. Each rank's share depends on block allocation and the interleave size.
 
-- With PCP=1, each DCP rank selects candidates from its own token history. Distributed Top-K merges the candidates across ranks. SFA gathers query heads, attends over local KV, and merges partial outputs.
+- With PCP=1, each DCP rank selects candidates from its own token history. Distributed Top-K merges the candidates across ranks. For batches containing prefill, SFA gathers the main KV blocks and uses global Top-K indices with local query heads. For decode-only batches, SFA gathers query heads, attends over local KV, and merges partial outputs.
 - With PCP+DCP prefill, PCP ranks can own different query rows. They temporarily gather the required KV history and select Top-K for their own rows. The persistent indexer cache remains sharded.
 
 For GLM-5.2 on Atlas A2 or A3, select an INT8 indexer cache and use a checkpoint that supports it for every LightningIndexer layer. Keep the KV-cache interleave size equal to the block size. Set TP and DCP to the number of devices used by the deployment:
