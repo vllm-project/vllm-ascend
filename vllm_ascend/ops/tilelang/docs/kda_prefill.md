@@ -47,9 +47,13 @@ caller-provided output buffer.
 
 When `requests * local_heads` reaches the device's Cube core count, recurrence uses a 128-wide value tile so
 each request and head uses one Cube job. This avoids repeating the W, KG, QG
-and AQK reads across value tiles. Below that threshold, the default tile is
-32 for up to 8 heads, 64 for 16 heads, and 128 for 32 or 64 heads. If the
-128-wide launcher is unavailable, dispatch tries the default tile.
+and AQK reads across value tiles. Below that threshold, 2 or 4 heads use
+32-wide tiles. On 32-Cube devices, 8 heads use 32-wide tiles and 16 heads
+use 64-wide tiles. Both configurations need 32 jobs for one request.
+On 28-Cube devices, these tile widths double so a single request fits in
+one wave of 16 jobs. The default width for 32 or 64 heads is 128.
+If the 128-wide launcher is unavailable, dispatch tries the default tile
+when it is narrower.
 
 ## Startup and testing
 
@@ -61,9 +65,9 @@ no placeholder tensors. Serving calls a compiled handle only after a key
 lookup succeeds. A miss falls through to CANN without entering TileLang JIT.
 The recurrence key contains local head count, value tiling and the FP32
 page stride for direct state. For up to 16 local heads, warmup compiles the
-default tile and the 128-wide tile concurrently. At 32 or 64 local heads,
-warmup compiles only the 128-wide tile. Token counts, request counts and
-tensor addresses are runtime values.
+default tile and the 128-wide tile concurrently when they differ.
+When the default width is 128, warmup compiles only that tile. Token counts,
+request counts and tensor addresses are runtime values.
 
 Run the CPU policy, dispatch, and registry tests and the A5 operator
 integration test in the corresponding environment. The dispatch tests cover
@@ -78,7 +82,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q \
   tests/ut/models/test_glm5next_kda_dispatch.py \
   tests/ut/models/test_glm5next_kda_contracts.py \
   tests/ut/models/test_glm5next_recoverssm_metadata.py
-pytest -q tests/e2e/pull_request/one_card/test_tilelang_a5.py -k kda_prefill
+pytest -q tests/e2e/pull_request/one_card/test_tilelang_integration.py -k kda_prefill
 ```
 
 The A5 test compares the actual model operator boundary with the native

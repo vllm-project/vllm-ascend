@@ -546,8 +546,7 @@ For eager prefill with TileLang, keep `kernel_config.enable_jit_warmup` enabled 
 `--compilation-config '{"mode": 0, "cudagraph_mode": "NONE", "compile_sizes": [1]}'`.
 The single-token startup probe fits the PCP O-projection decode buffer. The `--enforce-eager`
 flag disables JIT warmup in upstream vLLM and therefore selects AscendC for this operator.
-See the [operator design and tests](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/tilelang/docs/kda_prefill.md)
-for the compile keys and state contract.
+The compile keys and state contract are documented in `vllm_ascend/ops/tilelang/docs/kda_prefill.md`.
 
 The backend supports BF16 chunk64 prefill on Ascend A5 devices with a KDA head dimension of 128
 and 2, 4, 8, 16, 32, or 64 local heads, scaling automatically to the device's Cube core count. Requests must have

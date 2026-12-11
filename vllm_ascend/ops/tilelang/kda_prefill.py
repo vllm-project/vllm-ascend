@@ -40,12 +40,17 @@ class _RecurrenceKey(NamedTuple):
     state_stride: int
 
 
-def _direct_value_tile(heads: int) -> int:
+def _direct_value_tile(heads: int, cores: int) -> int:
     if heads <= _SMALL_HEAD_THRESHOLD:
-        return _VALUE_TILE
-    if heads == _MEDIUM_HEAD_COUNT:
-        return _MEDIUM_VALUE_TILE
-    return _HEAD_DIM
+        value_tile = _VALUE_TILE
+    elif heads == _MEDIUM_HEAD_COUNT:
+        value_tile = _MEDIUM_VALUE_TILE
+    else:
+        return _HEAD_DIM
+    jobs = heads * (_HEAD_DIM // value_tile)
+    if jobs // 2 <= cores < jobs:
+        return value_tile * 2
+    return value_tile
 
 
 def _program(heads, cores, value_tile, *, state_stride):
@@ -440,10 +445,12 @@ def register_kda_prefill_warmup(device, heads, head_dim, state_stride, projected
         or heads not in KDA_PREFILL_HEADS
         or state_stride is None
         or projected_dtype != torch.bfloat16
-        or _cube_core_count(device) <= 0
     ):
         return False
-    value_tile = _direct_value_tile(heads)
+    cores = _cube_core_count(device)
+    if cores <= 0:
+        return False
+    value_tile = _direct_value_tile(heads, cores)
     keys = (_RecurrenceKey(heads, value_tile, state_stride),)
     if value_tile < _HEAD_DIM:
         keys += (_RecurrenceKey(heads, _HEAD_DIM, state_stride),)
@@ -532,7 +539,7 @@ def chunk_kda_prefill_direct_state(
     sequences = len(cu_seqlens_host) - 1
     owner = _kernel_for_device(q.device)
     state_stride = cache.stride(0)
-    direct_tile = _direct_value_tile(heads)
+    direct_tile = _direct_value_tile(heads, cores)
     value_tile = _HEAD_DIM if sequences * heads >= cores else direct_tile
     recurrence = owner.kernel(_RecurrenceKey(heads, value_tile, state_stride))
     if recurrence is None and value_tile != direct_tile:

@@ -117,33 +117,49 @@ def test_registration_covers_supported_heads(kda_prefill, monkeypatch, heads, ti
     owner.compile.assert_not_called()
 
 
-@pytest.mark.parametrize(("cores", "expected"), [(28, True), (32, True), (0, False)])
-def test_registration_scales_with_device_cube_cores(kda_prefill, monkeypatch, cores, expected):
+@pytest.mark.parametrize(
+    ("cores", "heads", "tiles"),
+    [(28, 8, (64, 128)), (28, 16, (128,)), (32, 8, (32, 128)), (32, 16, (64, 128)), (0, 8, ())],
+)
+def test_registration_scales_with_device_cube_cores(kda_prefill, monkeypatch, cores, heads, tiles):
     device = Mock(type="npu")
     owner = Mock()
     monkeypatch.setattr(kda_prefill, "_cube_core_count", lambda _: cores)
     monkeypatch.setattr(kda_prefill, "_kernel_for_device", lambda _: owner)
-    assert kda_prefill.register_kda_prefill_warmup(device, 16, 128, 16 * 128 * 128, torch.bfloat16) is expected
+    state_stride = heads * 128 * 128
+    assert kda_prefill.register_kda_prefill_warmup(device, heads, 128, state_stride, torch.bfloat16) is bool(tiles)
+    if tiles:
+        keys = tuple(kda_prefill._RecurrenceKey(heads, tile, state_stride) for tile in tiles)
+        owner.register_warmup.assert_called_once_with(keys)
+    else:
+        owner.register_warmup.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    ("heads", "lengths", "warmed_tiles", "expected_tiles", "has_chunk_indices", "strided"),
+    ("cores", "heads", "lengths", "warmed_tiles", "expected_tiles", "has_chunk_indices", "strided"),
     [
-        (8, (64, 31, 129), (32, 128), (32,), True, True),
-        (8, (64, 31, 129, 17), (32, 128), (128,), True, False),
-        (8, (64, 31, 129, 17), (32,), (128, 32), True, True),
-        (16, (65,), (64, 128), (64,), False, True),
-        (16, (65, 64), (64, 128), (128,), False, False),
-        (16, (65, 64), (), (128, 64), True, True),
-        (32, (64,), (128,), (128,), False, False),
-        (32, (64,), (), (128,), False, False),
-        (16, (1151,), (64,), (64,), True, False),
-        (16, (4096, 4096), (128,), (128,), True, False),
-        (16, (4095, 4097), (128,), (128,), True, True),
+        (32, 8, (64, 31, 129), (32, 128), (32,), True, True),
+        (32, 8, (64, 31, 129, 17), (32, 128), (128,), True, False),
+        (32, 8, (64, 31, 129, 17), (32,), (128, 32), True, True),
+        (28, 8, (4096,), (64, 128), (64,), False, False),
+        (28, 8, (65, 96, 97), (64, 128), (64,), True, False),
+        (28, 8, (64, 31, 129, 17), (64, 128), (128,), True, False),
+        (28, 8, (64, 31, 129, 17), (64,), (128, 64), True, True),
+        (28, 16, (4096,), (128,), (128,), False, False),
+        (28, 16, (65, 64), (128,), (128,), False, True),
+        (28, 16, (65,), (), (128,), False, True),
+        (32, 16, (65,), (64, 128), (64,), False, True),
+        (32, 16, (65, 64), (64, 128), (128,), False, False),
+        (32, 16, (65, 64), (), (128, 64), True, True),
+        (32, 32, (64,), (128,), (128,), False, False),
+        (32, 32, (64,), (), (128,), False, False),
+        (32, 16, (1151,), (64,), (64,), True, False),
+        (32, 16, (4096, 4096), (128,), (128,), True, False),
+        (32, 16, (4095, 4097), (128,), (128,), True, True),
     ],
 )
 def test_direct_state_selects_warmed_recurrence(
-    kda_prefill, monkeypatch, heads, lengths, warmed_tiles, expected_tiles, has_chunk_indices, strided
+    kda_prefill, monkeypatch, cores, heads, lengths, warmed_tiles, expected_tiles, has_chunk_indices, strided
 ):
     device = SimpleNamespace(type="npu")
     offsets = (0, *accumulate(lengths))
@@ -184,7 +200,7 @@ def test_direct_state_selects_warmed_recurrence(
     recurrence = Mock()
     owner = Mock(kernel=Mock(side_effect=lambda key: recurrence if key.value_tile in warmed_tiles else None))
     cann_prepare = Mock(return_value=(g, aqk, None, w, u, None, kg, qg, *([None] * 5)))
-    monkeypatch.setattr(kda_prefill, "_cube_core_count", lambda _: 32)
+    monkeypatch.setattr(kda_prefill, "_cube_core_count", lambda _: cores)
     monkeypatch.setattr(kda_prefill, "_kernel_for_device", lambda _: owner)
     monkeypatch.setattr(kda_prefill, "npu_chunk_kda_fwd_prepare", cann_prepare)
 

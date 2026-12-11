@@ -247,7 +247,8 @@ def kda_prefill():
                 assert register_kda_prefill_warmup(device, heads, dim, width * dim + dim, torch.bfloat16)
     with patch.object(tilelang, "compile", wraps=tilelang.compile) as compile_kernel:
         registry.warmup()
-    assert compile_kernel.call_count == 5
+    cores = torch.npu.get_device_properties(device).cube_core_num
+    assert compile_kernel.call_count == (4 if cores == 28 else 5)
     return chunk_kda_prefill
 
 
@@ -278,6 +279,8 @@ def test_kda_prefill_output_state_and_decode(heads, lengths, value_tile, contigu
     from vllm_ascend.ops.tilelang import kda_prefill as tilelang_kda
 
     device = torch.device("npu:0")
+    if value_tile in (32, 64) and torch.npu.get_device_properties(device).cube_core_num == 28:
+        value_tile *= 2
     dim = 128
     width = heads * dim
     dtype = torch.bfloat16
