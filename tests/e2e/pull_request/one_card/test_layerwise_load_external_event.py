@@ -24,6 +24,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.load_com
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBatchReqMeta,
     LayerLoadTask,
+    LayerRangeReqMeta,
     LayerTransferTask,
     SharedBlockData,
 )
@@ -78,6 +79,95 @@ def test_two_pending_layer_load_events() -> None:
         process.join()
         pytest.fail("two pending layer load events did not complete")
 
+    assert process.exitcode == 0
+    assert result_queue.get(timeout=5) == [[1, 2], [3, 4], [5, 6]]
+
+
+def _run_range_event_pipeline(result_queue: multiprocessing.Queue, kvpp: bool) -> None:
+    torch.npu.set_device(0)
+    num_layers = 2
+    compute_stream = torch.npu.current_stream()
+    get_stream, signal_stream = torch.npu.Stream(), torch.npu.Stream()
+    signals = [torch.npu.ExternalEvent() for _ in range(num_layers)]
+    host_events = [threading.Event() for _ in range(num_layers)] if kvpp else None
+    kv = torch.zeros(num_layers, device="npu", dtype=torch.int32)
+    observed = torch.empty_like(kv)
+    torch.npu.synchronize()
+
+    def build_addrs(shared, layer):
+        return LayerRangeReqMeta(
+            req_ids=["request"],
+            layer_id=layer,
+            block_ids=[layer],
+            keys=[str(layer)],
+            all_buffers=[[kv[layer].data_ptr()]],
+            all_sizes=[[kv.element_size()]],
+            all_offsets=[[layer * kv.element_size()]],
+        )
+
+    def get(keys, _buffers, sizes, _offsets):
+        layer = int(keys[0])
+        with torch.npu.stream(get_stream):
+            kv[layer].fill_(step * num_layers + layer + 1)
+        get_stream.synchronize()
+        return [sum(row) for row in sizes]
+
+    store = SimpleNamespace(set_device=lambda: torch.npu.set_device(0), batch_copy_get=get)
+    receiver = KVCacheStoreLayerRecvingThread(
+        store,
+        SimpleNamespace(group_block_len=[[kv.element_size()] * num_layers]),
+        16,
+        0,
+        1,
+        kv.element_size(),
+        threading.Event(),
+        host_events,
+        [],
+        [],
+        num_layers,
+        group_builders=[SimpleNamespace(build_addrs=build_addrs)],
+        abort_on_load_failure=True,
+    )
+    results = []
+    receiver.start()
+    try:
+        for step in range(3):
+            if host_events is not None:
+                for event in host_events:
+                    event.clear()
+            for layer in range(num_layers):
+                gate = AttentionLoadGate()
+                completion = LayerLoadCompletion(signals[layer], signal_stream, gate)
+                completion.wait()
+                observed[layer].copy_(kv[layer])
+                shared = SharedBlockData(np.array([layer]), None, ["request"], [True])
+                transfer = LayerTransferTask(layer, [], shared_block_data=shared, use_key_major_ranges=True)
+                receiver.add_request(LayerLoadTask((), [transfer], layer, load_gate=gate, completion=completion))
+            compute_stream.synchronize()
+            receiver.request_queue.join()
+            receiver.raise_if_failed()
+            if host_events is not None:
+                assert all(event.is_set() for event in host_events)
+            results.append(observed.cpu().tolist())
+    finally:
+        receiver.stop()
+        receiver.join(timeout=5)
+    result_queue.put(results)
+
+
+@pytest.mark.parametrize("kvpp", [False, True])
+def test_range_load_event_pipeline(kvpp: bool) -> None:
+    if not torch.npu.is_available():
+        pytest.skip("requires an NPU")
+    context = multiprocessing.get_context("spawn")
+    result_queue = context.Queue()
+    process = context.Process(target=_run_range_event_pipeline, args=(result_queue, kvpp))
+    process.start()
+    process.join(timeout=120)
+    if process.is_alive():
+        process.terminate()
+        process.join()
+        pytest.fail("range GET completion or acknowledgement did not complete")
     assert process.exitcode == 0
     assert result_queue.get(timeout=5) == [[1, 2], [3, 4], [5, 6]]
 
@@ -259,7 +349,7 @@ def test_reused_buffer_loads_do_not_block_model_dispatch() -> None:
     ]
 
 
-def _run_reuse_get_failure(raises: bool, get_started) -> None:
+def _run_reuse_get_failure(raises: bool, get_started, block_key: bool) -> None:
     torch.npu.set_device(0)
     signal_stream = torch.npu.Stream()
     output = torch.empty(1, device="npu")
@@ -281,16 +371,30 @@ def _run_reuse_get_failure(raises: bool, get_started) -> None:
         abort_on_load_failure=True,
     )
 
-    def fail(_task):
+    def fail(*_args):
         get_started.set()
         if raises:
             raise RuntimeError("injected reused-buffer GET failure")
-        return False
+        return [-1] if block_key else False
 
     receiver._copy_gva_layers = fail
+    transfers = []
+    if block_key:
+        receiver.group_builders[0].build_addrs = lambda _shared, _layer: LayerRangeReqMeta(
+            req_ids=[],
+            layer_id=0,
+            block_ids=[7],
+            keys=["key"],
+            all_buffers=[[output.data_ptr()]],
+            all_sizes=[[output.element_size()]],
+            all_offsets=[[0]],
+        )
+        receiver.m_store.batch_copy_get = fail
+        shared = SharedBlockData(np.array([7]), None, [], [])
+        transfers = [LayerTransferTask(0, [], shared_block_data=shared, use_key_major_ranges=True)]
     completion.wait()
     output.fill_(1)
-    receiver.add_request(LayerLoadTask((), [], 0, load_gate=gate, completion=completion))
+    receiver.add_request(LayerLoadTask((), transfers, 0, load_gate=gate, completion=completion))
     receiver.start()
     # Failure must terminate the process while compute is still gated. If a
     # false success signal releases it, this function returns with exit code 0.
@@ -300,12 +404,13 @@ def _run_reuse_get_failure(raises: bool, get_started) -> None:
 
 
 @pytest.mark.parametrize("raises", [False, True])
-def test_reuse_get_failure_exits_without_releasing_device_wait(raises) -> None:
+@pytest.mark.parametrize("block_key", [False, True])
+def test_reuse_get_failure_exits_without_releasing_device_wait(raises, block_key) -> None:
     if not torch.npu.is_available():
         pytest.skip("requires an NPU")
     context = multiprocessing.get_context("spawn")
     get_started = context.Event()
-    process = context.Process(target=_run_reuse_get_failure, args=(raises, get_started))
+    process = context.Process(target=_run_reuse_get_failure, args=(raises, get_started, block_key))
     process.start()
     process.join(timeout=120)
     if process.is_alive():

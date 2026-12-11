@@ -334,6 +334,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.prefetch_layer_map = self._remap_layout_to_stage_local(
                 reuse_layout.prefetch_layer_map, self._global_to_local_layer
             )
+            draft_start = self._dflash_draft_start_layer
+            if draft_start is not None and any(
+                source >= draft_start for sources in self.prefetch_layer_map.values() for source in sources
+            ):
+                raise ValueError("DFlash draft layers cannot be reuse sources before the speculator saves them")
             self.layerwise_offload = reuse_layout.has_layer_reuse
             self.num_prefetch_layers = reuse_layout.num_prefetch_layers
             for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups):
@@ -534,7 +539,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             # GET is synchronous, but the completion signal must be issued on
             # a separate stream: the compute stream may already wait for it.
             self._load_done_stream = torch.npu.Stream()
-            self.layer_load_finished_events = None
+            # KVPP's broadcast runs on a separate host thread. It still needs
+            # a host signal before reading the owner layer's loaded cache.
+            self.layer_load_finished_events = (
+                [threading.Event() for _ in range(self.num_layers)] if self.use_kvpp else None
+            )
         else:
             self.layer_load_finished_events = [threading.Event() for i in range(self.num_layers)]
         self.layer_save_finished_events = [threading.Event() for i in range(self.num_layers)]
@@ -583,7 +592,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             invalid_block_ids_lock=self._invalid_block_ids_lock,
             load_abort_event=self._layer_load_aborted,
             load_session_lock=self._load_session_lock,
-            abort_on_load_failure=(self.layerwise_offload or self.has_shared_kv) and self._load_done_events is not None,
+            abort_on_load_failure=(
+                self.use_block_key_layerwise
+                or self.layerwise_offload
+                or self.has_shared_kv
+                or bool(self._recurrent_layers)
+                or bool(self.dflash_draft_layer_names)
+                or self.use_kvpp
+            )
+            and self._load_done_events is not None,
         )
         self.kv_recv_thread.save_disabled = self._save_disabled
         if self.kv_send_thread is not None:
@@ -593,18 +610,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._transfer_threads_started = True
 
     def _can_use_npu_load_wait(self) -> bool:
-        # Reused GVA buffers require fail-before-compute: the receiver must
-        # terminate on a failed transfer instead of signaling incomplete KV.
-        # Hybrid state/KVPP have other consumers; graph replay skips these hooks.
+        # Reused GVA buffers and recurrent state require fail-before-compute:
+        # the receiver must not signal incomplete KV/state to the model stream.
+        # Graph replay skips these hooks. DSpark
+        # companion draft caches do not participate in target layer loads.
         return (
-            self.use_layerwise_transfer
+            (self.use_layerwise_transfer or self.use_block_key_layerwise)
             and self.vllm_config.model_config.enforce_eager is True
             and self.num_kv_cache_groups == 1
-            and not self.use_hybrid
-            and not self.use_kvpp
-            and not self._recurrent_layers
-            and not self.dflash_draft_layer_names
-            and not self._dspark_draft_layer_names
         )
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
@@ -1597,14 +1610,21 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 queue.all_tasks_done.wait(timeout=0.1)
         recv_thread.raise_if_failed()
         recv_thread.raise_if_async_load_failed()
+        if getattr(self, "use_block_key_layerwise", False):
+            self._check_hybrid_load_errors()
+            self._data_plane.finish_sessions()
+            for req_id in self._current_layerwise_last_chunk_req_ids:
+                recv_thread.set_finished_request(req_id)
 
     def _check_npu_reuse_forward_complete(self) -> None:
         """Do not drain device waits whose required save hooks never ran."""
-        if (
-            getattr(self, "layerwise_offload", False)
-            and getattr(self, "_layer_load_completions", None)
-            and self.current_layer < self._get_num_local_layers()
-        ):
+        if not getattr(self, "layerwise_offload", False) or not getattr(self, "_layer_load_completions", None):
+            return
+        # DFlash draft layers have no model load/save hooks. Their GETs are
+        # drained at finish_forward, before the speculator consumes the cache.
+        draft_start = getattr(self, "_dflash_draft_start_layer", None)
+        required_layer_end = draft_start if draft_start is not None else self._get_num_local_layers()
+        if self.current_layer < required_layer_end:
             # A prefetched GET can wait for a source save that an interrupted
             # forward never submitted. Neither queue draining nor NPU teardown
             # can service that wait; do not release inference with stale KV.
@@ -1805,7 +1825,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if submit_layer_load(layer_id, compute_boundary):
                 compute_boundary = None
 
-    def wait_for_layer_load_ready(self, layer_name: str) -> None:
+    def wait_for_kvpp_layer_load_ready(self, layer_name: str) -> None:
         physical_layer = self._extract_physical_layer_index(layer_name)
         layer_id = self._global_to_local_layer.get(physical_layer)
         if layer_id is None:
@@ -1840,6 +1860,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         for layer_id in range(first_draft_layer, self.num_layers):
             self.current_layer = layer_id
             self.wait_for_layer_load()
+        if self._load_done_events is not None:
+            # Draft layers have no attention hook after finish_forward. Drain
+            # their GETs before the speculator reads them or leases are freed.
+            self._finish_npu_layer_loads()
         self.current_layer = first_draft_layer
         self._dflash_save_pending = self.can_put
 
@@ -1909,13 +1933,25 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self.kv_recv_thread.raise_if_failed()
             elif self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(self.current_layer)
-            if getattr(self, "layerwise_offload", False) or getattr(self, "block_key_hybrid", False):
+            if (
+                getattr(self, "layerwise_offload", False)
+                or getattr(self, "block_key_hybrid", False)
+                or (
+                    getattr(self, "use_block_key_layerwise", False)
+                    and getattr(self, "_load_done_events", None) is not None
+                )
+            ):
                 self._check_hybrid_load_errors()
         except Exception:
-            if (getattr(self, "layerwise_offload", False) or getattr(self, "has_shared_kv", False)) and getattr(
-                self, "_load_done_events", None
-            ) is not None:
-                abort_npu_load_protocol(f"shared-KV load hook at layer {self.current_layer}")
+            if (
+                getattr(self, "use_block_key_layerwise", False)
+                or getattr(self, "layerwise_offload", False)
+                or getattr(self, "has_shared_kv", False)
+                or getattr(self, "_recurrent_layers", None)
+                or getattr(self, "dflash_draft_layer_names", None)
+                or getattr(self, "use_kvpp", False)
+            ) and getattr(self, "_load_done_events", None) is not None:
+                abort_npu_load_protocol(f"KV/state load hook at layer {self.current_layer}")
             if hasattr(self, "_layer_load_aborted"):
                 self._layer_load_aborted.set()
             if getattr(self, "block_key_hybrid", False):
@@ -1930,14 +1966,18 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if not self.use_kvpp and self.layer_load_finished_events is not None:
             self.layer_load_finished_events[self.current_layer].clear()
         if (
-            getattr(self, "block_key_hybrid", False) or (self.use_kvpp and self.use_block_key_layerwise)
-        ) and self.current_layer == self.num_layers - 1:
+            not getattr(self, "_layer_load_completions", None)
+            and (getattr(self, "block_key_hybrid", False) or (self.use_kvpp and self.use_block_key_layerwise))
+            and self.current_layer == self.num_layers - 1
+        ):
             # The final model layer can have no reachable load rows. Completion
             # belongs to the whole request, not whichever group happens to end here.
             for req_id in self._current_layerwise_last_chunk_req_ids:
                 self.kv_recv_thread.set_finished_request(req_id)
-        if getattr(self, "use_block_key_layerwise", False) and (
-            self._layer_load_aborted.is_set() or self.current_layer == self.num_layers - 1
+        if (
+            getattr(self, "use_block_key_layerwise", False)
+            and not getattr(self, "_layer_load_completions", None)
+            and (self._layer_load_aborted.is_set() or self.current_layer == self.num_layers - 1)
         ):
             self._data_plane.finish_sessions()
         if hasattr(self, "kv_role") and not is_kv_save_role(self.kv_role, getattr(self, "save_decode_cache", False)):
@@ -1957,9 +1997,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self.block_key_hybrid:
             # Apply the send backlog policy after this layer's put is enqueued.
             self._finish_attention_window()
-        if layer_id == num_local - 1 and self.use_block_key_layerwise and self.layerwise_offload:
-            self._wait_for_final_layer_save(num_local)
         self.current_layer += 1
+        if layer_id == num_local - 1 and self.use_block_key_layerwise and self.layerwise_offload:
+            self._finish_npu_layer_loads()
+            self._wait_for_final_layer_save(num_local)
 
     def _wait_for_final_layer_save(self, num_local: int) -> None:
         """Drain step saves before rearming completion events for the next step."""

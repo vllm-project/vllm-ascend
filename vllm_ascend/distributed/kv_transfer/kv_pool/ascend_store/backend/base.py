@@ -200,6 +200,7 @@ class Backend(ABC):
         all_sizes: list[list[int]],
         all_src_offsets: list[list[int]],
     ) -> list[int]:
+        """Copy ranges into local buffers, completing writes before returning."""
         raise NotImplementedError(f"{type(self).__name__} does not support batch_copy_get")
 
     def batch_get_end(self, keys: list[str]) -> int:

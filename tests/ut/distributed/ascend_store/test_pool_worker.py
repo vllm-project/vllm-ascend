@@ -616,7 +616,14 @@ class TestPCPPoolWorker(unittest.TestCase):
 
 class TestDFlashLayerwiseKV(unittest.TestCase):
     def make_worker(
-        self, kv_role="kv_both", reuse=False, dspark=False, separate_groups=False, backend="memcache", draft_names=None
+        self,
+        kv_role="kv_both",
+        reuse=False,
+        dspark=False,
+        separate_groups=False,
+        backend="memcache",
+        draft_names=None,
+        reuse_dependencies=None,
     ):
         target_names = [f"model.layers.{layer}.attn" for layer in range(4)]
         if draft_names is None:
@@ -633,7 +640,7 @@ class TestDFlashLayerwiseKV(unittest.TestCase):
         setattr(plan, "dspark_draft_layer_names" if dspark else "dflash_draft_layer_names", tuple(draft_names))
         if reuse:
             layout = SimpleNamespace(
-                prefetch_layer_map={2: (1,), 3: (2,)},
+                prefetch_layer_map=reuse_dependencies if reuse_dependencies is not None else {2: (1,), 3: (2,)},
                 has_layer_reuse=True,
                 num_prefetch_layers=1,
                 cache_layer_indices={name: layer for layer, name in enumerate(target_names + draft_names)},
@@ -673,6 +680,10 @@ class TestDFlashLayerwiseKV(unittest.TestCase):
         worker.current_layer = 4
         worker._submit_ready_layer_loads()
         self.assertEqual([call.args[0].layer_id for call in worker.kv_recv_thread.add_request.call_args_list], [3, 4])
+
+    def test_draft_layer_cannot_be_reuse_source(self):
+        with self.assertRaisesRegex(ValueError, "DFlash draft layers cannot be reuse sources"):
+            self.make_worker(reuse=True, reuse_dependencies={3: (4,)})
 
     def test_draft_restore_and_save_follow_target_then_speculator(self):
         worker = self.make_worker()
@@ -919,6 +930,10 @@ class TestDFlashLayerwiseKV(unittest.TestCase):
         self.assertIsNone(worker._dflash_draft_start_layer)
         self.assertFalse(worker.dflash_draft_layer_indices)
         self.assertEqual(worker.num_layers, 4)
+        self.assertTrue(worker._dspark_draft_layer_names)
+        self.assertEqual(worker.num_kv_cache_groups, 1)
+        worker.vllm_config.model_config.enforce_eager = True
+        self.assertTrue(worker._can_use_npu_load_wait())
 
 
 class TestLayerwiseAttentionSave(unittest.TestCase):
@@ -1352,12 +1367,12 @@ class TestKVPPPoolWorker(unittest.TestCase):
         worker._data_plane.finish_sessions = MagicMock()
         worker.wait_for_layer_load()
         # Both observers can see the same completion, in either order.
-        worker.wait_for_layer_load_ready("model.layers.9.self_attn.attn")
-        worker.wait_for_layer_load_ready("model.layers.9.self_attn.attn")
+        worker.wait_for_kvpp_layer_load_ready("model.layers.9.self_attn.attn")
+        worker.wait_for_kvpp_layer_load_ready("model.layers.9.self_attn.attn")
         self.assertTrue(worker.layer_load_finished_events[0].is_set())
         self.assertEqual(worker.current_layer, 0)
         # Non-owners have no tasks or signal to wait on.
-        worker.wait_for_layer_load_ready("model.layers.10.self_attn.attn")
+        worker.wait_for_kvpp_layer_load_ready("model.layers.10.self_attn.attn")
         worker.current_layer = 1
         worker._current_layerwise_last_chunk_req_ids = {"loaded-request"}
         worker.wait_for_layer_load()
@@ -1374,7 +1389,7 @@ class TestKVPPPoolWorker(unittest.TestCase):
         worker.kv_recv_thread = MagicMock()
         worker.kv_recv_thread.raise_if_failed.side_effect = RuntimeError("receive failed")
         with self.assertRaisesRegex(RuntimeError, "receive failed"):
-            worker.wait_for_layer_load_ready("model.layers.0.self_attn.attn")
+            worker.wait_for_kvpp_layer_load_ready("model.layers.0.self_attn.attn")
 
     def test_load_observer_resolves_local_layer(self):
         cases: tuple[tuple[dict[int, int], int, bool], ...] = (
@@ -1395,7 +1410,7 @@ class TestKVPPPoolWorker(unittest.TestCase):
                 worker.kv_recv_thread = MagicMock()
                 if not local:
                     worker.kv_recv_thread.raise_if_failed.side_effect = RuntimeError("unexpected receive check")
-                worker.wait_for_layer_load_ready(f"model.layers.{physical_layer}.self_attn.attn")
+                worker.wait_for_kvpp_layer_load_ready(f"model.layers.{physical_layer}.self_attn.attn")
                 if local:
                     worker.kv_recv_thread.raise_if_failed.assert_called()
                     self.assertTrue(worker.layer_load_finished_events[1].is_set())
@@ -1411,7 +1426,7 @@ class TestKVPPPoolWorker(unittest.TestCase):
                 worker.kv_recv_thread = MagicMock()
                 setattr(worker, missing, None)
                 with self.assertRaisesRegex(RuntimeError, f"{missing} is not initialized"):
-                    worker.wait_for_layer_load_ready("model.layers.9.self_attn.attn")
+                    worker.wait_for_kvpp_layer_load_ready("model.layers.9.self_attn.attn")
 
     def test_pcp_registers_persistent_owner_layers_and_mtp(self):
         import torch

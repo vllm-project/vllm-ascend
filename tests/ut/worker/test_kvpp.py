@@ -199,7 +199,7 @@ def test_layerwise_prefetch_waits_for_load_before_every_broadcast(monkeypatch, s
         assert load_ready.wait(timeout=5)
         events.append(("load_ready", name))
 
-    connector.wait_for_layer_load_ready.side_effect = wait_for_load
+    connector.wait_for_kvpp_layer_load_ready.side_effect = wait_for_load
     monkeypatch.setattr(kvpp, "get_kv_transfer_group", lambda: connector)
     monkeypatch.setattr(kvpp, "ThreadPoolExecutor", ThreadPoolExecutor)
     transport = Mock()
@@ -237,7 +237,7 @@ def test_layerwise_prefetch_waits_for_load_before_every_broadcast(monkeypatch, s
 
 def test_layerwise_load_failure_prevents_broadcast(monkeypatch, scheduler_device):
     connector = Mock()
-    connector.wait_for_layer_load_ready.side_effect = RuntimeError("external load failed")
+    connector.wait_for_kvpp_layer_load_ready.side_effect = RuntimeError("external load failed")
     monkeypatch.setattr(kvpp, "get_kv_transfer_group", lambda: connector)
     transport = Mock()
     scheduler = kvpp.KVPPScheduler(transport, (layer_name(0),), layerwise=True)

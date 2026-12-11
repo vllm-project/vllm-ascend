@@ -119,7 +119,7 @@ class KVPPScheduler:
     def run_layer_prefetch(self, layer_name: str, cache_ready: Any) -> None:
         torch.npu.set_device(self._npu_device_id)
         if self.layerwise:
-            get_kv_transfer_group().wait_for_layer_load_ready(layer_name)
+            get_kv_transfer_group().wait_for_kvpp_layer_load_ready(layer_name)
         self.transport.prefetch(layer_name, cache_ready, self._kv_transfer_stream)
 
     def wait_for_layer(self, layer_name: str) -> None:

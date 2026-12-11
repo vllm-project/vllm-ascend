@@ -455,12 +455,12 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         )
         self.connector_worker.start_load_kv(metadata)
 
-    def wait_for_layer_load_ready(self, layer_name: str) -> None:
+    def wait_for_kvpp_layer_load_ready(self, layer_name: str) -> None:
         """Let KVPP observe a layer's loads without advancing attention hooks."""
         if not self.use_layerwise:
             return
         assert self.connector_worker is not None
-        cast(LayerwiseKVPoolWorker, self.connector_worker).wait_for_layer_load_ready(layer_name)
+        cast(LayerwiseKVPoolWorker, self.connector_worker).wait_for_kvpp_layer_load_ready(layer_name)
 
     def finish_forward(self) -> None:
         if self.use_layerwise and self.has_connector_metadata():

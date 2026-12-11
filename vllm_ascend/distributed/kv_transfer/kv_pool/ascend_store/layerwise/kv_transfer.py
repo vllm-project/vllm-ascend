@@ -885,7 +885,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         with self._invalid_block_ids_lock:
             self._invalid_block_ids.update(req_meta.block_ids[index] for index in indices)
 
-    def _handle_range_request(self, req_meta: LayerRangeReqMeta, shared: SharedBlockData) -> None:
+    def _handle_range_request(self, req_meta: LayerRangeReqMeta, shared: SharedBlockData) -> bool:
         layer_id = req_meta.layer_id
         if self._active_load_indices is None or layer_id == 0:
             self._active_load_indices = set(range(len(req_meta.keys)))
@@ -910,6 +910,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             active_buffers = [req_meta.all_buffers[index] for index in active_indices]
             active_sizes = [req_meta.all_sizes[index] for index in active_indices]
             active_offsets = [req_meta.all_offsets[index] for index in active_indices]
+        failed_indices: list[int] = []
         if active_keys:
             buffers, sizes, offsets = self._normalize_transfer_ranges(
                 active_keys, active_buffers, active_sizes, active_offsets
@@ -919,7 +920,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             # a queued batch cannot start after cleanup closed the session.
             with self._load_session_lock:
                 if self._load_abort_event.is_set():
-                    return
+                    return False
                 batch_results = self.m_store.batch_copy_get(active_keys, buffers, sizes, offsets)
             results = require_aligned_batch_results("batch_copy_get", active_keys, batch_results)
             _emit_range_debug_event("load", layer_id, active_sizes, active_offsets, results)
@@ -933,6 +934,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 if is_last_chunk:
                     self.set_finished_request(req_id)
             self._active_load_indices = None
+        return not failed_indices and not self._load_abort_event.is_set()
 
     def _wait_for_reuse_saves(self, data: LayerLoadTask) -> bool:
         for source in data.wait_for_save_layers:
@@ -954,33 +956,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         assert self.layer_load_finished_events is not None
         layer_id = data.layer_id
         try:
-            if data.compute_boundary is not None:
-                data.compute_boundary.synchronize()
-            if not self._wait_for_reuse_saves(data):
-                return
-
-            if data.load_gate is not None:
-                if not self._wait_for_event(data.load_gate):
-                    return
-            if self.external_slot_release_waiter is not None:
-                self.external_slot_release_waiter(layer_id)
-            for task in data.transfer_tasks:
-                shared = task.shared_block_data
-                if shared is None:
-                    raise RuntimeError("Layerwise range load requires shared block metadata")
-                builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
-                req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
-                if not isinstance(req_meta, LayerRangeReqMeta):
-                    raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
-                req_meta.layer_id = layer_id
-                # Resident and shared layers can select different requests within one group.
-                previous = self._group_load_indices.get(task.group_id)
-                self._active_load_indices = previous[1] if previous is not None and previous[0] is shared else None
-                self._handle_range_request(req_meta, shared)
-                if task.final_group_layer:
-                    self._group_load_indices.pop(task.group_id, None)
-                else:
-                    self._group_load_indices[task.group_id] = (shared, self._active_load_indices)
+            self._copy_range_layers(data)
         except Exception as exc:
             self._fatal_error = exc
             if self._active_load_indices is not None:
@@ -992,6 +968,35 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             if not self.layer_load_finished_events[layer_id].is_set():
                 self.layer_load_finished_events[layer_id].set()
             self.request_queue.task_done()
+
+    def _copy_range_layers(self, data: LayerLoadTask) -> bool:
+        if data.compute_boundary is not None:
+            data.compute_boundary.synchronize()
+        if not self._wait_for_reuse_saves(data):
+            return False
+        if data.load_gate is not None and data.completion is None:
+            if not self._wait_for_event(data.load_gate):
+                return False
+        if self.external_slot_release_waiter is not None:
+            self.external_slot_release_waiter(data.layer_id)
+        loaded = True
+        for task in data.transfer_tasks:
+            shared = task.shared_block_data
+            if shared is None:
+                raise RuntimeError("Layerwise range load requires shared block metadata")
+            builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
+            req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
+            if not isinstance(req_meta, LayerRangeReqMeta):
+                raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
+            req_meta.layer_id = data.layer_id
+            previous = self._group_load_indices.get(task.group_id)
+            self._active_load_indices = previous[1] if previous is not None and previous[0] is shared else None
+            loaded = self._handle_range_request(req_meta, shared) and loaded
+            if task.final_group_layer:
+                self._group_load_indices.pop(task.group_id, None)
+            else:
+                self._group_load_indices[task.group_id] = (shared, self._active_load_indices)
+        return loaded
 
     def _handle_request(  # type: ignore[override]
         self, data: LayerLoadTask
@@ -1015,28 +1020,34 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             self.request_queue.task_done()
 
     def _handle_npu_load_request(self, data: LayerLoadTask) -> None:
-        """Complete a dense GVA load without a model-thread completion wait.
+        """Complete a layer load without a model-thread completion wait.
 
-        Ordinary GET failures use the existing invalid-block/recompute policy.
+        Independent GVA GET failures use the invalid-block/recompute policy.
         Unexpected GET exceptions are surfaced at the step fence, after
         releasing every queued consumer. Keep this thread alive to service
         their waits. Event protocol errors instead terminate the worker.
-        Reused buffers and shared sources terminate the worker on PUT/GET
-        failure before recording completion: their consumers cannot safely
-        proceed with incomplete KV.
+        Range loads, reused buffers, shared sources, recurrent state and draft
+        KV terminate on PUT/GET failure before recording completion.
         """
         try:
             assert data.completion is not None
             assert data.load_gate is not None
             try:
-                loaded = self._copy_gva_layers(data)
-                if self.abort_on_load_failure and (
-                    not loaded
-                    or self.save_disabled.is_set()
-                    or self.load_disabled.is_set()
-                    or self._load_abort_event.is_set()
-                ):
-                    raise RuntimeError("Layerwise transfer failed while restoring shared KV")
+                if data.transfer_tasks and data.transfer_tasks[0].use_key_major_ranges:
+                    loaded = self._copy_range_layers(data)
+                else:
+                    loaded = self._copy_gva_layers(data)
+                if self.abort_on_load_failure:
+                    with self._invalid_block_ids_lock:
+                        invalid_blocks = bool(self._invalid_block_ids)
+                    if (
+                        not loaded
+                        or invalid_blocks
+                        or self.save_disabled.is_set()
+                        or self.load_disabled.is_set()
+                        or self._load_abort_event.is_set()
+                    ):
+                        raise RuntimeError("Layerwise transfer failed while restoring KV/state")
                 if not loaded:
                     self.load_disabled.set()
                     self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
@@ -1045,7 +1056,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                     self.load_disabled.set()
                     self.save_disabled.set()
                     self._load_abort_event.set()
-                    abort_npu_load_protocol(f"buffer-reuse PUT/GET at layer {data.layer_id}")
+                    abort_npu_load_protocol(f"layerwise PUT/GET at layer {data.layer_id}")
                 self._async_load_error = self._async_load_error or exc
                 self.load_disabled.set()
                 self.save_disabled.set()
@@ -1053,6 +1064,10 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
                 logger.exception("Layerwise GET failed; releasing dense consumers before reporting the step error")
             data.completion.record()
+            if self.layer_load_finished_events is not None:
+                # KVPP's prefetch thread observes this independently of the
+                # model stream's device wait and acknowledgement.
+                self.layer_load_finished_events[data.layer_id].set()
             # ExternalEvent is a reusable signal, not a completion counter.
             # Do not let the next record overtake this wait's automatic reset.
             if not self._wait_for_event(data.load_gate):

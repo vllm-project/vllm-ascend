@@ -254,11 +254,11 @@ def test_pcp_uses_only_the_exact_hisparse_store_pair(order):
 
 def test_load_ready_observer_does_not_advance_child_attention_hooks():
     observer = MagicMock()
-    child = SimpleNamespace(wait_for_layer_load_ready=observer, wait_for_layer_load=MagicMock())
+    child = SimpleNamespace(wait_for_kvpp_layer_load_ready=observer, wait_for_layer_load=MagicMock())
     other = SimpleNamespace(wait_for_layer_load=MagicMock())
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._connectors = [child, other]
-    connector.wait_for_layer_load_ready("model.layers.9.self_attn.attn")
+    connector.wait_for_kvpp_layer_load_ready("model.layers.9.self_attn.attn")
     observer.assert_called_once_with("model.layers.9.self_attn.attn")
     child.wait_for_layer_load.assert_not_called()
     other.wait_for_layer_load.assert_not_called()
