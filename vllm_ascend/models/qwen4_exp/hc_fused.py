@@ -7,11 +7,14 @@ checkpoint names/layouts inherited from upstream; only replace HC execution.
 Injection tensors in this class are final weights, unlike upstream logits.
 """
 
+from dataclasses import replace
+
 import torch
 from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
+from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
 
 
@@ -20,9 +23,11 @@ class AscendTextGatedResidual(GatedResidual):
 
     _textgr_gamma: torch.Tensor | None
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
+    def __init__(self, config, *args, **kwargs):
+        if is_310p() and config.params_dtype == torch.bfloat16:
+            config = replace(config, params_dtype=torch.float16)
+        super().__init__(config, *args, **kwargs)
+        self._textgr_enabled = not is_310p() and bool(getattr(self.config, "hc_per_branch_norm", True))
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.

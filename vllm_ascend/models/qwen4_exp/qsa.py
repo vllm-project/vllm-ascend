@@ -39,6 +39,7 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, Atte
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
@@ -55,6 +56,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
+from .qsa_310 import dense_paged_qsa, graph_paged_qsa
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
 from .topk_buffer import share_topk_buffer
 
@@ -234,6 +236,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         positions: torch.Tensor,
         compressed_cache: torch.Tensor | None = None,
     ) -> bool:
+        if is_310p():
+            return False
         # Compression fusion uses the operator's tensor contract; the standalone
         # Norm/RoPE path also supports multiple heads and strided norm weights.
         if compressed_cache is not None:
@@ -359,6 +363,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if is_310p() or hidden_states.dtype != torch.bfloat16:
+            return super().project_qk(hidden_states, positions)
         qk, _ = self.index_qk_proj(hidden_states)
         q_raw, token_k = qk.split(
             (
@@ -641,6 +647,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         prepared_metadata_ids: set[int],
     ) -> None:
         """Prepare shared QSA inputs after all cache metadata has been built."""
+        if is_310p():
+            return
         from vllm_ascend.models.qwen4_exp.attention_dispatch import prepare_qsa_union_batches
         from vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton import prepare_qsa_visible_lengths
 
@@ -962,8 +970,69 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     """Qwen4Exp QSA owner bound to the Ascend implementation."""
 
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
+        if is_310p():
+            import vllm_ascend.patch.platform.patch_qwen4_310_metadata  # noqa: F401
+
+            # Limit the shared gather path to single-sequence deployments.
+            self._qsa_share_request_kv = vllm_config.scheduler_config.max_num_seqs == 1
+            self._dense_qsa_budget = vllm_config.model_config.hf_text_config.indexer_budget
+            speculative = vllm_config.speculative_config
+            self._long_qsa_310 = vllm_config.model_config.max_model_len > self._dense_qsa_budget
+            if self._long_qsa_310 and (
+                vllm_config.model_config.max_model_len > 4096
+                or vllm_config.model_config.dtype != torch.float16
+                or speculative is not None
+                or vllm_config.scheduler_config.max_num_seqs != 1
+                or vllm_config.parallel_config.tensor_parallel_size != 2
+                or vllm_config.parallel_config.data_parallel_size != 1
+                or vllm_config.parallel_config.pipeline_parallel_size != 1
+            ):
+                raise ValueError("310P long QSA supports up to 4096 tokens with FP16, TP2, one sequence, and MTP disabled.")
+            from vllm.config.compilation import CUDAGraphMode
+
+            compilation = vllm_config.compilation_config
+            graph_decode = (
+                compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+                and vllm_config.scheduler_config.max_num_seqs <= 2
+                and (speculative is None or (
+                    speculative.method == "mtp" and speculative.num_speculative_tokens == 1
+                ))
+                and vllm_config.parallel_config.data_parallel_size == 1
+                and vllm_config.parallel_config.pipeline_parallel_size == 1
+            )
+            supported_spec = speculative is None or (
+                speculative.method == "mtp" and speculative.num_speculative_tokens == 1
+            )
+            if (
+                vllm_config.cache_config.cache_dtype not in ("auto", "float16")
+                or vllm_config.parallel_config.prefill_context_parallel_size != 1
+                or vllm_config.parallel_config.decode_context_parallel_size != 1
+                or not supported_spec
+                or (not vllm_config.model_config.enforce_eager and not graph_decode)
+                or vllm_config.cache_config.enable_prefix_caching
+                or vllm_config.kv_transfer_config is not None
+            ):
+                raise ValueError(
+                    "310P Qwen4 requires local KV without prefix cache. Long QSA requires MTP disabled. "
+                    "Use eager with at most one MTP draft, or up to two requests with FULL_DECODE_ONLY and at most one MTP draft."
+                )
         if vllm_config.parallel_config.prefill_context_parallel_size == 1:
-            super().__init__(vllm_config=vllm_config, **kwargs)
+            model_config = vllm_config.model_config
+            if is_310p() and model_config.dtype == torch.float16:
+                # The upstream constructor also builds the indexer, which
+                # is BF16-only and unused by 310P short-context attention.
+                # Keep the shared config and parameter initialization untouched.
+                constructor_config = copy(vllm_config)
+                constructor_config.model_config = copy(model_config)
+                constructor_config.model_config.dtype = torch.bfloat16
+                super().__init__(vllm_config=constructor_config, **kwargs)
+                self.kv_cache_torch_dtype = torch.float16
+                if self._long_qsa_310:
+                    self.indexer.indexer_dtype = torch.float16
+                    self.indexer.raw_key_cache.dtype = torch.float16
+                    self.indexer.compressed_key_cache.dtype = torch.float16
+            else:
+                super().__init__(vllm_config=vllm_config, **kwargs)
             # Rebind as each layer is constructed to limit live allocations.
             share_topk_buffer(self)
             return
@@ -976,6 +1045,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         # The raw/compressed cache owners were built by the same local constructor.
         self.indexer.configure_pcp_cache_backends(vllm_config)
 
+    def process_weights_after_loading(self) -> None:
+        if is_310p():
+            # The eager FP16 path uses the cache directly and does not dequantize it.
+            self._k_scale_float = 1.0
+            self._v_scale_float = 1.0
+            return
+        super().process_weights_after_loading()
+
     def _main_fused_norm_rope_eligible(
         self,
         qkv: torch.Tensor,
@@ -983,7 +1060,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     ) -> bool:
         section = getattr(self.rotary_emb, "mrope_section", None)
         return bool(
-            self.attn_output_gate
+            not is_310p()
+            and self.attn_output_gate
             and qkv.is_contiguous()
             and qkv.dtype == torch.bfloat16
             and qkv.ndim == 2
@@ -1011,7 +1089,21 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         # ForwardContext has no draft-model flag. The layer name is fixed when
         # the target or MTP model is built and remains stable during graph replay.
         if self.layer_name.startswith("mtp."):
-            return super()._project_qkv_gate(qkv, positions)
+            if not is_310p():
+                return super()._project_qkv_gate(qkv, positions)
+            # 310P draft runs outside target position preparation. Gather
+            # the draft layer's own rotary cache instead of target cos/sin.
+            q_width = self.q_size * (2 if self.attn_output_gate else 1)
+            q, k, v = qkv.split((q_width, self.kv_size, self.kv_size), dim=-1)
+            q = q.reshape(-1, self.num_heads, q_width // self.num_heads)
+            gate = None
+            if self.attn_output_gate:
+                q, gate = q.chunk(2, dim=-1)
+                gate = gate.flatten(-2)
+            q = apply_qsa_rope(self.rotary_emb, positions, self.q_norm(q))
+            k = k.reshape(-1, self.num_kv_heads, self.head_dim)
+            k = apply_qsa_rope(self.rotary_emb, positions, self.k_norm(k))
+            return q.flatten(-2), k.flatten(-2), v, gate
         if not self._main_fused_norm_rope_eligible(qkv, positions):
             # Graph warmup and high-TP execution can use padded or locally
             # sharded projection geometry outside the fused kernel ABI.
@@ -1082,6 +1174,39 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             if gate is None or projected_gate is None:
                 raise RuntimeError("Fused QSA preparation requires an output gate")
             gate.copy_(projected_gate.view_as(gate))
+
+        if is_310p():
+            if query is None or key is None or value is None:
+                raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
+            long_inputs = getattr(main_metadata, "qsa_310_long_graph_inputs", None)
+            if long_inputs is not None:
+                from .qsa_long_310 import graph_sparse_paged_qsa
+
+                graph_sparse_paged_qsa(
+                    self.indexer, hidden_states, positions, query, key, value,
+                    self.kv_cache, output, long_inputs, self.impl.scale, self._dense_qsa_budget,
+                )
+                return
+            graph_inputs = getattr(main_metadata, "qsa_310_graph_inputs", None)
+            if graph_inputs is not None:
+                graph_paged_qsa(query, key, value, self.kv_cache, output, graph_inputs, self.impl.scale)
+                return
+            if self._long_qsa_310:
+                from .qsa_long_310 import sparse_paged_qsa
+
+                compressed_metadata = metadata[self.indexer.compressed_key_cache.prefix]
+                sparse_paged_qsa(
+                    self.indexer, hidden_states, positions, query, key, value, self.kv_cache,
+                    output, main_metadata, side_metadata, compressed_metadata,
+                    self.impl.scale, self._dense_qsa_budget,
+                )
+                return
+            dense_paged_qsa(
+                query, key, value, self.kv_cache, output, main_metadata,
+                side_metadata, self.impl.scale, self._dense_qsa_budget,
+                share_request_kv=self._qsa_share_request_kv,
+            )
+            return
 
         # Main's indexer returns (selection, prepared main outputs); Ascend
         # fuses its own Q/K/V preparation, so the second element stays None.

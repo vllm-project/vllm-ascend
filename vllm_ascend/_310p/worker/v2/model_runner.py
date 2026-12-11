@@ -36,7 +36,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.kv_connector import get_kv_connector
 from vllm.v1.worker.gpu.model_runner import BatchReqState, sort_batch_req_ids
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
-from vllm.v1.worker.utils import bind_kv_cache, copy_kv_cache_blocks_inplace
+from vllm.v1.worker.utils import bind_kv_cache, bind_kv_cache_to_layers, copy_kv_cache_blocks_inplace
 
 from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
 from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
@@ -886,11 +886,21 @@ class NPUModelRunner310V2(NPUModelRunner):
         with allocation_context:
             kv_caches_dict = self._allocate_kv_cache_tensors(kv_cache_config, shared_layers)
         self.kv_caches: list[Any] = []
-        bind_kv_cache(
-            kv_caches_dict,
-            self.compilation_config.static_forward_context,
-            self.kv_caches,
-        )
+        if any(
+            group.backend.get_name().startswith("QWEN4_EXP_QSA")
+            for groups in self.attn_groups
+            for group in groups
+        ):
+            # QSA has independently managed main, raw-index and compressed-index
+            # caches at the same decoder-layer index. Bind by full layer name.
+            self.kv_caches.extend(kv_caches_dict.values())
+            bind_kv_cache_to_layers(kv_caches_dict, self.compilation_config.static_forward_context)
+        else:
+            bind_kv_cache(
+                kv_caches_dict,
+                self.compilation_config.static_forward_context,
+                self.kv_caches,
+            )
         if kv_cache_config.needs_kv_cache_zeroing:
             self._init_kv_zero_meta()
             self.kv_block_zeroer.enabled = self._needs_kv_cache_zeroing_310p(kv_cache_config)
@@ -917,6 +927,14 @@ class NPUModelRunner310V2(NPUModelRunner):
             attention_specs = [spec for spec in specs if isinstance(spec, AttentionSpec)]
             # Hybrid groups may be pure MambaSpec; skip kernel-block sizing.
             if not attention_specs:
+                continue
+            group_backends = [group.backend for group in self.attn_groups[group_id]]
+            if group_backends and all(backend.get_name().startswith("QWEN4_EXP_QSA") for backend in group_backends):
+                # Eager QSA uses logical manager pages, without the NZ paged-attention block limit.
+                sizes = {spec.block_size for spec in attention_specs}
+                if len(sizes) != 1:
+                    raise ValueError("310P QSA cache group requires a common manager page size")
+                self.kernel_block_sizes[group_id] = sizes.pop()
                 continue
             max_head_size = max(spec.head_size for spec in attention_specs)
             if max_head_size > 256:
@@ -1011,6 +1029,18 @@ class NPUModelRunner310V2(NPUModelRunner):
                 if isinstance(kv_cache_spec, AttentionSpec):
                     backend = cache_key[1]
                     kernel_block_size = cache_key[2]
+                    if getattr(backend, "uses_qsa_page_major_kv_view", False):
+                        shape = (num_blocks, kv_cache_spec.block_size, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size)
+                        for name in cache_layer_names:
+                            kv_caches[name] = tuple(
+                                torch.empty(shape, dtype=kv_cache_spec.dtype, device=self.device) for _ in range(2)
+                            )
+                        continue
+                    if backend.get_name().startswith("QWEN4_EXP_QSA"):
+                        shape = (num_blocks, 1, kv_cache_spec.num_states, kv_cache_spec.head_size)
+                        for name in cache_layer_names:
+                            kv_caches[name] = torch.empty(shape, dtype=kv_cache_spec.dtype, device=self.device)
+                        continue
                     if not issubclass(backend, AscendAttentionBackend310):
                         raise TypeError(f"310P selected unexpected attention backend {backend}.")
                     blocks_per_kv_block = kv_cache_spec.block_size // kernel_block_size

@@ -28,6 +28,7 @@ from vllm_ascend.models.deepseek_v41.engram.shared_pool import ple_checkpoint_in
 from vllm_ascend.models.deepseek_v41.engram.shared_rdma import _reader_operation
 from vllm_ascend.models.host_offload import register_host_offload_owner
 from vllm_ascend.models.qwen4_exp.ple_quant import AscendPLEQuantizedEmbeddingMethod
+from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.ops.triton.qwen4_exp import ple_lookup, ple_lookup_quantized
 
 GIB = 1 << 30
@@ -61,6 +62,7 @@ class PLECheckpoint:
         if [item[1] for item in matches] != list(range(parts)):
             raise ValueError("PLE checkpoint shard indexes do not match split_ngram_parts")
         self.shards = []
+        self._cpu_shard_files = {}
         self.width = 0
         self.rows = 0
         first_rows = 0
@@ -88,6 +90,23 @@ class PLECheckpoint:
             digest.update(path.read_bytes())
         digest.update(self.prefix.encode())
         self.identity = digest.hexdigest()
+
+    def lookup_cpu(self, ids, vocab_start, vocab_end, dtype):
+        """Read only the rows owned by this ETP rank from the mapped checkpoint."""
+        flat = ids.to(device="cpu", dtype=torch.int64).reshape(-1)
+        output = torch.zeros((flat.numel(), self.width), device="cpu", dtype=dtype)
+        owned = (flat >= vocab_start) & (flat < vocab_end)
+        for path, key, left, right in self.shards:
+            positions = (owned & (flat >= left) & (flat < right)).nonzero().flatten()
+            if positions.numel() == 0:
+                continue
+            handle = self._cpu_shard_files.get(path)
+            if handle is None:
+                handle = safe_open(path, framework="pt", device="cpu")
+                self._cpu_shard_files[path] = handle
+            rows = handle.get_tensor(key).index_select(0, flat[positions] - left)
+            output.index_copy_(0, positions, rows.to(dtype))
+        return output.view(*ids.shape, self.width)
 
     def copy_rows(self, destination, start):
         if destination.device.type != "cpu" or destination.dtype != torch.bfloat16 or destination.ndim != 2:
@@ -239,7 +258,15 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         self._preparation_bound = False
         self._closing = False
         vllm_config = get_current_vllm_config()
+        self._cpu_checkpoint = None
+        self._cpu_lookup_dtype = kwargs.get("params_dtype", torch.float16)
         self._shared = shared_ple_config(vllm_config)
+        if is_310p():
+            if self._shared is not None or self._quantized:
+                raise ValueError("310P PLE requires a local BF16 safetensors table")
+            self._cpu_checkpoint = PLECheckpoint(vllm_config.model_config.model)
+            self.ple_external_checkpoint_names = self._cpu_checkpoint.weight_names
+
         if self._shared is not None and self._quantized:
             raise ValueError("Shared PLE requires BF16 weights")
         self._tracked_host_owner = register_host_offload_owner(self)
@@ -264,6 +291,12 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             Qwen4ExpPLEEmbedding.__init__(self, *args, **kwargs)
             if self._shared is not None:
                 self._attach_shared(vllm_config, kwargs)
+            if self._cpu_checkpoint is not None:
+                if self._cpu_checkpoint.width != self.embedding_dim:
+                    raise ValueError("310P PLE checkpoint does not match embedding width")
+                weight = self._parameters.pop("weight")
+                self.register_buffer("weight", weight.detach(), persistent=False)
+
         except HostUvaBufferCleanupError as exc:
             # The buffer constructor could not finish assigning _host_table.
             # Preserve its owner without hiding the original cleanup failure.
@@ -340,6 +373,23 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         self.register_buffer("weight", weight.detach(), persistent=False)
         self.ple_external_checkpoint_names = checkpoint.weight_names
 
+    def init_310p_graph_rows(self, capacity: int, heads: int, device: torch.device) -> None:
+        if self._cpu_checkpoint is None:
+            raise ValueError("310P Qwen4 ACLGraph requires CPU PLE offload")
+        self.use_310p_graph_rows = False
+        self.register_buffer(
+            "graph_rows_310p",
+            torch.zeros((capacity, heads, self.embedding_dim), dtype=self._cpu_lookup_dtype, device=device),
+            persistent=False,
+        )
+
+    def stage_310p_graph_rows(self, ids: torch.Tensor) -> None:
+        rows = self._cpu_checkpoint.lookup_cpu(
+            ids, self.shard_indices.org_vocab_start_index,
+            self.shard_indices.org_vocab_end_index, self._cpu_lookup_dtype,
+        )
+        self.graph_rows_310p[:rows.shape[0]].copy_(rows)
+
     def bind_preparation(self):
         self._preparation_bound = True
 
@@ -368,6 +418,8 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
     def close_host_offload(self) -> None:
         """Release after graph teardown; failed unregister remains retryable."""
         self._closing = True
+        if self._cpu_checkpoint is not None:
+            self._cpu_checkpoint._cpu_shard_files.clear()
         client = getattr(self, "_shared_client", None)
         if client is not None:
             client.close()
@@ -387,6 +439,8 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         logger.info("PLE registered host table released")
 
     def allocate_embedding_weight(self, num_embeddings: int, embedding_dim: int, dtype: torch.dtype) -> torch.Tensor:
+        if self._cpu_checkpoint is not None:
+            return torch.empty((num_embeddings, embedding_dim), dtype=dtype, device="meta")
         allowed = (self._weight_dtype, self._scale_dtype) if self._quantized else (torch.bfloat16,)
         if dtype not in allowed:
             raise ValueError(f"Unsupported PLE host storage dtype: {dtype}")
@@ -446,6 +500,21 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         return self.sync_lookup(ngram_ids)
 
     def _lookup(self, input_ids: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
+        if self._cpu_checkpoint is not None:
+            if getattr(self, "use_310p_graph_rows", False):
+                return self.graph_rows_310p[:input_ids.shape[0]]
+            if self._closing:
+                raise RuntimeError("310P PLE checkpoint reader has been closed")
+            rows = self._cpu_checkpoint.lookup_cpu(
+                input_ids,
+                self.shard_indices.org_vocab_start_index,
+                self.shard_indices.org_vocab_end_index,
+                self._cpu_lookup_dtype,
+            )
+            if output is None:
+                return rows.to(device=input_ids.device)
+            output.copy_(rows)
+            return output
         shared = getattr(self, "_shared", None)
         if shared is not None and shared.backend in ("a2", "a5"):
             if not self._preparation_bound or self._closing:
