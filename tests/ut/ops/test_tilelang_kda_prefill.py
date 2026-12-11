@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 
 from vllm_ascend.ops.tilelang.kda_prefill_policy import use_tilelang_kda_direct_state
 
@@ -45,7 +46,7 @@ def kda_prefill():
 
 def test_compile_many_overlaps_recurrence_keys(kda_prefill, monkeypatch):
     device = torch.device("privateuseone:0")
-    warmup = kda_prefill._warmup_for_device(device)
+    prefill = kda_prefill.ChunkKdaPrefill(device)
     keys = tuple(kda_prefill._RecurrenceKey(8, tile, 131200) for tile in (32, 128))
     barrier = Barrier(2, timeout=5)
 
@@ -58,10 +59,13 @@ def test_compile_many_overlaps_recurrence_keys(kda_prefill, monkeypatch):
     monkeypatch.setattr(kda_prefill, "_program", lambda heads, cores, value_tile, state_stride: value_tile)
     compile_kernel = Mock(side_effect=compile_program)
     monkeypatch.setattr(kda_prefill, "_compile_program", compile_kernel)
-    warmup.warmup((*keys, keys[0]))
-    warmup.warmup(keys)
+    registry = JitWarmupRegistry(None)
+    with registry.activate():
+        prefill.register_warmup((*keys, keys[0]))
+    registry.warmup()
+    prefill.warmup(keys)
     assert compile_kernel.call_count == 2
-    compiled = kda_prefill._compiled_recurrences(device)
+    compiled = prefill._compiled_cache
     assert compiled[keys[0]] != compiled[keys[1]]
 
 
@@ -73,10 +77,11 @@ def test_registration_scales_with_device_cube_cores(kda_prefill, monkeypatch, co
     device = Mock(type="npu")
     owner = Mock()
     monkeypatch.setattr(kda_prefill, "_cube_core_count", lambda _: cores)
-    monkeypatch.setattr(kda_prefill, "_warmup_for_device", lambda _: owner)
+    monkeypatch.setattr(kda_prefill, "_prefill_for_device", lambda _: owner)
     state_stride = (heads * 128 + 1) * 128
-    assert not kda_prefill.register_kda_prefill_warmup(device, heads, 128, None, torch.bfloat16)
-    assert kda_prefill.register_kda_prefill_warmup(device, heads, 128, state_stride, torch.bfloat16) is bool(tiles)
+    assert kda_prefill.register_kda_prefill_warmup(device, heads, 128, None, torch.bfloat16) is None
+    prefill = kda_prefill.register_kda_prefill_warmup(device, heads, 128, state_stride, torch.bfloat16)
+    assert prefill is (owner if tiles else None)
     if tiles:
         keys = tuple(kda_prefill._RecurrenceKey(heads, tile, state_stride) for tile in tiles)
         owner.register_warmup.assert_called_once_with(keys)
@@ -134,12 +139,13 @@ def test_direct_state_selects_warmed_recurrence(
     aqk = npu_tensor((1, heads, offsets[-1], 64), torch.bfloat16)
     recurrence = Mock()
     compiled = Mock(get=Mock(side_effect=lambda key: recurrence if key.value_tile in warmed_tiles else None))
+    prefill = kda_prefill.ChunkKdaPrefill(device)
+    prefill._compiled_cache = compiled
     cann_prepare = Mock(return_value=(g, aqk, None, w, u, None, kg, qg, *([None] * 5)))
     monkeypatch.setattr(kda_prefill, "_cube_core_count", lambda _: cores)
-    monkeypatch.setattr(kda_prefill, "_compiled_recurrences", lambda _: compiled)
     monkeypatch.setattr(kda_prefill, "npu_chunk_kda_fwd_prepare", cann_prepare)
 
-    result = kda_prefill.chunk_kda_prefill(
+    result = prefill(
         q,
         q,
         q,

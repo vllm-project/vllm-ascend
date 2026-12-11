@@ -62,8 +62,8 @@ when it is narrower.
 ## Startup and testing
 
 Each GLM KDA layer registers keys through `JitWarmupRegistry` when it binds its
-recurrent cache. The shared `AscendTileLangJitKernel` wrapper runs the device's
-PrimFunc compilation callback at startup.
+recurrent cache. The prefill operator implements the existing
+`AscendTileLangJitKernel` interface and compiles its PrimFuncs at startup.
 Their tensor signatures carry the dynamic dimensions, so registration needs
 no placeholder tensors. Serving calls a compiled handle only after a key
 lookup succeeds. A miss falls through to CANN without entering TileLang JIT.

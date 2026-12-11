@@ -36,14 +36,14 @@ def test_glm_cache_binding_registers_only_the_serving_layout(monkeypatch):
     def register(device, heads, head_dim, state_stride, dtype):
         assert layer.kv_cache is cache
         JitWarmupRegistry.register(kernel, state_stride)
-        return True
+        return launch
 
     register_warmup = MagicMock(side_effect=register)
     monkeypatch.setattr(model_kda, "_supports_tilelang_kda_prefill", lambda: True)
     monkeypatch.setitem(
         sys.modules,
         "vllm_ascend.ops.tilelang.kda_prefill",
-        SimpleNamespace(chunk_kda_prefill=launch, register_kda_prefill_warmup=register_warmup),
+        SimpleNamespace(register_kda_prefill_warmup=register_warmup),
     )
     layers = {"kda": layer}
     bind_kv_cache_to_layers({"kda": cache}, layers)

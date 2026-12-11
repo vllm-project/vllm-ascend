@@ -612,13 +612,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             return
 
         try:
-            from vllm_ascend.ops.tilelang.kda_prefill import chunk_kda_prefill, register_kda_prefill_warmup
+            from vllm_ascend.ops.tilelang.kda_prefill import register_kda_prefill_warmup
         except (ImportError, OSError) as exc:
             logger.warning_once("Using CANN for GLM KDA prefill because TileLang could not load (%s).", str(exc))
             return
 
-        if register_kda_prefill_warmup(state.device, self.local_num_heads, dim, state_stride, dtype):
-            self.tilelang_kda_prefill = chunk_kda_prefill
+        self.tilelang_kda_prefill = register_kda_prefill_warmup(
+            state.device, self.local_num_heads, dim, state_stride, dtype
+        )
 
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:

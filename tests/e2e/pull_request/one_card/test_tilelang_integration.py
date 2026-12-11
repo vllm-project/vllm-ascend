@@ -236,7 +236,7 @@ def test_kda_prefill_matches_cann_for_ragged_batch(monkeypatch):
     from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
     from vllm_ascend.models.glm5next.gdn_metadata import prepare_glm_kda_prefill_metadata
     from vllm_ascend.models.glm5next.ops import kda
-    from vllm_ascend.ops.tilelang.kda_prefill import chunk_kda_prefill, register_kda_prefill_warmup
+    from vllm_ascend.ops.tilelang.kda_prefill import register_kda_prefill_warmup
 
     device = torch.device("npu:0")
     torch.npu.set_device(device)
@@ -273,7 +273,8 @@ def test_kda_prefill_matches_cann_for_ragged_batch(monkeypatch):
 
     registry = JitWarmupRegistry(None)
     with registry.activate():
-        assert register_kda_prefill_warmup(device, heads, dim, stride, dtype)
+        prefill = register_kda_prefill_warmup(device, heads, dim, stride, dtype)
+    assert prefill is not None
     registry.warmup()
 
     def run(tilelang_prefill):
@@ -306,6 +307,6 @@ def test_kda_prefill_matches_cann_for_ragged_batch(monkeypatch):
         patch.object(kda, "run_chunk_kda", side_effect=AssertionError("TileLang fell back to CANN")),
         patch.object(tilelang, "compile", side_effect=AssertionError("TileLang compiled after startup")),
     ):
-        actual_output, actual_state = run(chunk_kda_prefill)
+        actual_output, actual_state = run(prefill)
     torch.testing.assert_close(actual_output, expected_output, rtol=0, atol=0)
     torch.testing.assert_close(actual_state, expected_state, rtol=0, atol=0)

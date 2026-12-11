@@ -6,7 +6,7 @@ import fcntl
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
-from functools import cache, lru_cache, partial
+from functools import cache, lru_cache
 from hashlib import sha256
 from math import log
 from pathlib import Path
@@ -369,11 +369,6 @@ def _program(heads, cores, value_tile, *, state_stride):
     return kda_chunk64_prefill_recurrence
 
 
-@cache
-def _compiled_recurrences(device: torch.device) -> dict[_RecurrenceKey, Callable]:
-    return {}
-
-
 def _compile_program(device: torch.device, program) -> Callable:
     with torch.npu.device(device), ExitStack() as resources:
         if tilelang_env.is_cache_enabled():
@@ -391,31 +386,6 @@ def _compile_program(device: torch.device, program) -> Callable:
         )
 
 
-def _compile_recurrences(device: torch.device, compile_keys: Iterable[_RecurrenceKey]) -> None:
-    compiled = _compiled_recurrences(device)
-    keys = tuple(dict.fromkeys(key for key in compile_keys if key not in compiled))
-    if not keys:
-        return
-    cores = _cube_core_count(device)
-    programs = {key: _program(key.heads, cores, key.value_tile, state_stride=key.state_stride) for key in keys}
-    if len(keys) == 1:
-        key = keys[0]
-        compiled[key] = _compile_program(device, programs[key])
-        return
-
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        futures = {key: executor.submit(_compile_program, device, programs[key]) for key in keys[1::2]}
-        for key in keys[::2]:
-            compiled[key] = _compile_program(device, programs[key])
-        for key, future in futures.items():
-            compiled[key] = future.result()
-
-
-@cache
-def _warmup_for_device(device: torch.device) -> AscendTileLangJitKernel[_RecurrenceKey]:
-    return AscendTileLangJitKernel(compile_keys=partial(_compile_recurrences, device))
-
-
 @lru_cache(maxsize=16)
 def _cube_core_count(device: torch.device) -> int:
     npu = getattr(torch, "npu", None)
@@ -424,26 +394,6 @@ def _cube_core_count(device: torch.device) -> int:
     if not callable(is_available) or not callable(get_props) or not is_available():
         return 0
     return int(get_props(device).cube_core_num)
-
-
-def register_kda_prefill_warmup(device, heads, head_dim, state_stride, projected_dtype):
-    if (
-        device.type != "npu"
-        or head_dim != _HEAD_DIM
-        or heads not in KDA_PREFILL_HEADS
-        or state_stride is None
-        or projected_dtype != torch.bfloat16
-    ):
-        return False
-    cores = _cube_core_count(device)
-    if cores <= 0:
-        return False
-    value_tile = _direct_value_tile(heads, cores)
-    keys = (_RecurrenceKey(heads, value_tile, state_stride),)
-    if value_tile < _HEAD_DIM:
-        keys += (_RecurrenceKey(heads, _HEAD_DIM, state_stride),)
-    _warmup_for_device(device).register_warmup(keys)
-    return True
 
 
 def _is_device_vector(tensor, *, device, dtype, size):
@@ -482,93 +432,158 @@ def _prepare_with_cann(q, k, v, raw_gate, beta, a_log, dt_bias, lower_bound, cu_
     return w, u, kg, qg_scaled, g, aqk
 
 
-def chunk_kda_prefill_direct_state(
-    q,
-    k,
-    v,
-    raw_gate,
-    beta,
-    cache,
-    state_indices,
-    has_initial_state,
-    a_log,
-    dt_bias,
-    lower_bound,
-    output_buffer=None,
-    *,
-    cu_seqlens_host,
-    cu_tokens,
-    chunk_indices_host=None,
-):
-    """Prepare operands for warmed direct-state recurrence, or return ``None`` on a miss."""
-    batch, tokens, heads, dim = q.shape
-    cores = _cube_core_count(q.device) if q.device.type == "npu" else 0
-    if (
-        batch != 1
-        or not use_tilelang_kda_direct_state(tokens, heads, dim, cu_seqlens_host)
-        or cores <= 0
-        or q.dtype != k.dtype
-        or q.dtype != v.dtype
-        or q.dtype != torch.bfloat16
-        or q.shape != k.shape
-        or q.shape != v.shape
-        or raw_gate.shape != q.shape
-        or beta.shape != q.shape[:-1]
-        or any(x.device != q.device for x in (k, v, raw_gate, beta, cache))
-        or cache.dtype != torch.float32
-        or cache.dim() != 4
-        or cache.shape[1:] != (heads, dim, dim)
-        or cache.stride()[1:] != (dim * dim, dim, 1)
-        or cache.stride(0) % _STATE_STRIDE_ALIGNMENT
-        or lower_bound is None
-    ):
-        return None
+class ChunkKdaPrefill(AscendTileLangJitKernel[_RecurrenceKey]):
+    """Run the CANN prepare and the precompiled TileLang KDA recurrence."""
 
-    sequences = len(cu_seqlens_host) - 1
-    compiled = _compiled_recurrences(q.device)
-    state_stride = cache.stride(0)
-    direct_tile = _direct_value_tile(heads, cores)
-    value_tile = _HEAD_DIM if sequences * heads >= cores else direct_tile
-    recurrence = compiled.get(_RecurrenceKey(heads, value_tile, state_stride))
-    if recurrence is None and value_tile != direct_tile:
-        recurrence = compiled.get(_RecurrenceKey(heads, direct_tile, state_stride))
-    if recurrence is None:
-        return None
+    def __init__(self, device: torch.device):
+        super().__init__()
+        self.device = device
 
-    if not (
-        _is_device_vector(cu_tokens, device=q.device, dtype=torch.int32, size=sequences + 1)
-        and _is_device_vector(state_indices, device=q.device, dtype=torch.int32, size=sequences)
-        and _is_device_vector(has_initial_state, device=q.device, dtype=torch.bool, size=sequences)
-    ):
-        return None
+    def get_warmup_keys(self, keys: Iterable[_RecurrenceKey]) -> list[_RecurrenceKey]:
+        return list(keys)
 
-    if sequences > 1 and chunk_indices_host is None:
-        chunk_indices_host = tuple(
-            index
-            for sequence, (start, end) in enumerate(zip(cu_seqlens_host, cu_seqlens_host[1:]))
-            for chunk, _ in enumerate(range(start, end, KDA_CHUNK_SIZE))
-            for index in (sequence, chunk)
-        )
-    w, u, kg, qg, g, aqk = _prepare_with_cann(
-        q, k, v, raw_gate, beta, a_log, dt_bias, lower_bound, cu_seqlens_host, chunk_indices_host
-    )
-    out = output_buffer
-    if out is None or out.shape != v.shape or out.dtype != v.dtype or out.device != v.device or not out.is_contiguous():
-        out = v.new_empty(v.shape)
-    recurrence(
-        w,
-        u,
-        kg,
-        qg,
-        g,
-        aqk,
-        cache.view(-1, heads * dim, dim),
-        cu_tokens,
+    def warmup_inputs(self, compile_key):
+        # Explicit PrimFuncs describe their tensors without warmup inputs.
+        return {}
+
+    def compile(self, compile_key: _RecurrenceKey) -> None:
+        self.compile_many((compile_key,))
+
+    def compile_many(self, compile_keys: Iterable[_RecurrenceKey]) -> None:
+        compiled = self._compiled_cache
+        keys = tuple(dict.fromkeys(key for key in compile_keys if key not in compiled))
+        if not keys:
+            return
+        cores = _cube_core_count(self.device)
+        programs = {key: _program(key.heads, cores, key.value_tile, state_stride=key.state_stride) for key in keys}
+        if len(keys) == 1:
+            key = keys[0]
+            compiled[key] = _compile_program(self.device, programs[key])
+            return
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            futures = {key: executor.submit(_compile_program, self.device, programs[key]) for key in keys[1::2]}
+            for key in keys[::2]:
+                compiled[key] = _compile_program(self.device, programs[key])
+            for key, future in futures.items():
+                compiled[key] = future.result()
+
+    def __call__(
+        self,
+        q,
+        k,
+        v,
+        raw_gate,
+        beta,
+        cache,
         state_indices,
         has_initial_state,
-        out,
-    )
-    return out
+        a_log,
+        dt_bias,
+        lower_bound,
+        output_buffer=None,
+        *,
+        cu_seqlens_host,
+        cu_tokens,
+        chunk_indices_host=None,
+    ):
+        """Prepare operands for warmed direct-state recurrence, or return ``None`` on a miss."""
+        batch, tokens, heads, dim = q.shape
+        cores = _cube_core_count(self.device) if q.device == self.device and self.device.type == "npu" else 0
+        if (
+            batch != 1
+            or not use_tilelang_kda_direct_state(tokens, heads, dim, cu_seqlens_host)
+            or cores <= 0
+            or q.dtype != k.dtype
+            or q.dtype != v.dtype
+            or q.dtype != torch.bfloat16
+            or q.shape != k.shape
+            or q.shape != v.shape
+            or raw_gate.shape != q.shape
+            or beta.shape != q.shape[:-1]
+            or any(x.device != q.device for x in (k, v, raw_gate, beta, cache))
+            or cache.dtype != torch.float32
+            or cache.dim() != 4
+            or cache.shape[1:] != (heads, dim, dim)
+            or cache.stride()[1:] != (dim * dim, dim, 1)
+            or cache.stride(0) % _STATE_STRIDE_ALIGNMENT
+            or lower_bound is None
+        ):
+            return None
+
+        sequences = len(cu_seqlens_host) - 1
+        state_stride = cache.stride(0)
+        direct_tile = _direct_value_tile(heads, cores)
+        value_tile = _HEAD_DIM if sequences * heads >= cores else direct_tile
+        recurrence = self._compiled_cache.get(_RecurrenceKey(heads, value_tile, state_stride))
+        if recurrence is None and value_tile != direct_tile:
+            recurrence = self._compiled_cache.get(_RecurrenceKey(heads, direct_tile, state_stride))
+        if recurrence is None:
+            return None
+
+        if not (
+            _is_device_vector(cu_tokens, device=q.device, dtype=torch.int32, size=sequences + 1)
+            and _is_device_vector(state_indices, device=q.device, dtype=torch.int32, size=sequences)
+            and _is_device_vector(has_initial_state, device=q.device, dtype=torch.bool, size=sequences)
+        ):
+            return None
+
+        if sequences > 1 and chunk_indices_host is None:
+            chunk_indices_host = tuple(
+                index
+                for sequence, (start, end) in enumerate(zip(cu_seqlens_host, cu_seqlens_host[1:]))
+                for chunk, _ in enumerate(range(start, end, KDA_CHUNK_SIZE))
+                for index in (sequence, chunk)
+            )
+        w, u, kg, qg, g, aqk = _prepare_with_cann(
+            q, k, v, raw_gate, beta, a_log, dt_bias, lower_bound, cu_seqlens_host, chunk_indices_host
+        )
+        out = output_buffer
+        if (
+            out is None
+            or out.shape != v.shape
+            or out.dtype != v.dtype
+            or out.device != v.device
+            or not out.is_contiguous()
+        ):
+            out = v.new_empty(v.shape)
+        recurrence(
+            w,
+            u,
+            kg,
+            qg,
+            g,
+            aqk,
+            cache.view(-1, heads * dim, dim),
+            cu_tokens,
+            state_indices,
+            has_initial_state,
+            out,
+        )
+        return out
 
 
-chunk_kda_prefill = chunk_kda_prefill_direct_state
+@cache
+def _prefill_for_device(device: torch.device) -> ChunkKdaPrefill:
+    return ChunkKdaPrefill(device)
+
+
+def register_kda_prefill_warmup(device, heads, head_dim, state_stride, projected_dtype) -> ChunkKdaPrefill | None:
+    if (
+        device.type != "npu"
+        or head_dim != _HEAD_DIM
+        or heads not in KDA_PREFILL_HEADS
+        or state_stride is None
+        or projected_dtype != torch.bfloat16
+    ):
+        return None
+    cores = _cube_core_count(device)
+    if cores <= 0:
+        return None
+    value_tile = _direct_value_tile(heads, cores)
+    keys = (_RecurrenceKey(heads, value_tile, state_stride),)
+    if value_tile < _HEAD_DIM:
+        keys += (_RecurrenceKey(heads, _HEAD_DIM, state_stride),)
+    prefill = _prefill_for_device(device)
+    prefill.register_warmup(keys)
+    return prefill
