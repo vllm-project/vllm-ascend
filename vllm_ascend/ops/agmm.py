@@ -22,20 +22,19 @@ def _agmm_with_residual_fake(
     return x.new_empty((positions.shape[0], output_size)), residual.new_empty(residual.shape)
 
 
-def register_agmm_with_residual(op_func: _AGMMWithResidual) -> _AGMMWithResidual:
-    """Register a non-mutating projection under its function name.
+def register_agmm_with_residual(op_name: str, op_func: _AGMMWithResidual) -> None:
+    """Register a non-mutating projection with a local residual.
 
     The projection returns one row per unpadded position in the input dtype.
     The residual keeps its local padded shape and dtype.
     """
     direct_register_custom_op(
-        op_name=op_func.__name__,
-        op_func=op_func,
+        op_name,
+        op_func,
         mutates_args=[],
         fake_impl=_agmm_with_residual_fake,
         dispatch_key="PrivateUse1",
     )
-    return op_func
 
 
 def is_agmm_supported(layer) -> bool:

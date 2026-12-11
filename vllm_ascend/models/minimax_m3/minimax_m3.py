@@ -1021,7 +1021,6 @@ class MiniMaxM3Attention(nn.Module):
         return output
 
 
-@register_agmm_with_residual
 def minimax_m3_rms_norm_quant_agmm(
     x: torch.Tensor, residual: torch.Tensor, positions: torch.Tensor, layer_name: str, output_size: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1039,6 +1038,12 @@ def minimax_m3_rms_norm_quant_agmm(
     # The shared helper may have already normalized the shard without quantizing it.
     qkv, _ = proj(sp_all_gather(normalized)[:full_num_tokens])
     return qkv, residual
+
+
+register_agmm_with_residual(
+    op_name="minimax_m3_rms_norm_quant_agmm",
+    op_func=minimax_m3_rms_norm_quant_agmm,
+)
 
 
 class MiniMaxM3DecoderLayer(nn.Module):
