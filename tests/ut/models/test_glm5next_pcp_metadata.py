@@ -166,21 +166,29 @@ def test_glm_follower_compacts_state_after_block_table_update():
     slots = torch.tensor([11, 12, 13], dtype=torch.int32)
     flags = torch.tensor([True, False, True])
     chunk = SimpleNamespace(cu_seqlens_host=(0, 64, 64, 129), cu_seqlens_kern=(0, 64, 129))
-    metadata = Glm5NextKDAPrefillBuffers(3, device).prepare(
+    batch = SimpleNamespace(
+        gdn_num_reqs=3,
+        num_prefills=2,
+        num_decodes=0,
+        prefill_query_start_loc=starts,
+        non_spec_query_start_loc=starts,
+        prefill_state_indices=slots,
+        prefill_has_initial_state=flags,
+        spec_sequence_masks=None,
+        spec_decode_metadata=None,
+        non_spec_decode_metadata=None,
+        non_spec_prefill_metadata=GDNPrefillMetadata(GDNCausalConv1dMetadata(starts, slots[:, None], flags), chunk),
+    )
+    capture_chunk = SimpleNamespace(cu_seqlens_host=(0, 65, 129, 129), cu_seqlens_kern=(0, 65, 129))
+    captured = builder._kda_prefill_buffers.prepare(
         SimpleNamespace(
-            gdn_num_reqs=3,
-            num_prefills=2,
-            num_decodes=0,
-            prefill_query_start_loc=starts,
-            non_spec_query_start_loc=starts,
-            prefill_state_indices=slots,
-            prefill_has_initial_state=flags,
-            spec_sequence_masks=None,
-            spec_decode_metadata=None,
-            non_spec_decode_metadata=None,
-            non_spec_prefill_metadata=GDNPrefillMetadata(GDNCausalConv1dMetadata(starts, slots[:, None], flags), chunk),
+            **(
+                vars(batch)
+                | {"non_spec_prefill_metadata": replace(batch.non_spec_prefill_metadata, chunk=capture_chunk)}
+            )
         )
     )
+    metadata = Glm5NextKDAPrefillBuffers(3, device).prepare(batch)
     block_table = torch.tensor([[21], [22], [23]], dtype=torch.int32)
     with (
         patch.object(builder, "_ensure_conv_index_buffers"),
@@ -189,10 +197,13 @@ def test_glm_follower_compacts_state_after_block_table_update():
         follower = builder.update_block_table(metadata, block_table, graph_state_updates=[])
         refreshed = builder.update_block_table(metadata, block_table + 10, graph_state_updates=[])
 
-    assert follower.kda_prefill_query_start_loc is metadata.kda_prefill_query_start_loc
-    assert follower.kda_prefill_rows is metadata.kda_prefill_rows
-    assert follower.kda_prefill_state_indices.data_ptr() == refreshed.kda_prefill_state_indices.data_ptr()
-    assert follower.kda_prefill_has_initial_state.data_ptr() == refreshed.kda_prefill_has_initial_state.data_ptr()
+    for field in ("query_start_loc", "rows", "state_indices", "has_initial_state"):
+        name = f"kda_prefill_{field}"
+        address = getattr(captured, name).data_ptr()
+        assert getattr(metadata, name).data_ptr() != address
+        assert getattr(follower, name).data_ptr() == getattr(refreshed, name).data_ptr() == address
+    assert refreshed.kda_prefill_query_start_loc.tolist() == [0, 64, 129]
+    assert refreshed.kda_prefill_rows.tolist() == [0, 2]
     assert refreshed.kda_prefill_state_indices.tolist() == [31, 33]
     assert refreshed.kda_prefill_has_initial_state.tolist() == [True, True]
     assert metadata.kda_prefill_state_indices.tolist() == [11, 13]

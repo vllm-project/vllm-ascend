@@ -21,10 +21,11 @@ The shared policy in `kda_prefill_policy.py` admits batches with 2, 4, 8, 16,
 32 or 64 local heads and positive request lengths. It uses the sequence bounds
 after any PCP gather and compaction of empty sequences. The GLM KDA layer
 selects TileLang and reuses the prefill token offsets and host chunk indices
-from batch metadata. GLM builders refresh persistent offsets, active rows,
-state indices and initial-state flags. Compatible cache groups share the
-offsets and row map, then write their own state views after binding their
-block tables. All admitted batches use precompiled
+from batch metadata. Each GLM builder refreshes its persistent offsets,
+active rows, state indices and initial-state flags. Cache groups that reuse
+batch metadata copy the offsets and row map and stage the state views after
+binding their block tables. The compiled PIECEWISE split runs KDA on each
+invocation with the current batch metadata. All admitted batches use precompiled
 `npu_chunk_kda_fwd_prepare`.
 Single requests use the fixed-length interface. Multi-request batches supply
 host sequence boundaries and chunk indices, including for ragged requests.
@@ -64,9 +65,10 @@ when it is narrower.
 
 Each GLM KDA layer registers keys through `JitWarmupRegistry` when it binds its
 recurrent cache. The prefill operator implements the existing
-`AscendTileLangJitKernel` interface with one lazy TileLang JIT. The inherited
-warmup compiles the default tile and the 128-wide tile in sequence when they
-differ, then stores them in the TileLang call cache. The PrimFunc signature
+`AscendTileLangJitKernel` interface with one lazy TileLang JIT. Warmup traces
+the runtime dispatch to select the default tile and the 128-wide tile. The
+inherited warmup compiles the distinct keys in sequence and stores the handles
+in the TileLang call cache. The PrimFunc signature
 uses dynamic dimensions for token counts, request counts and cache pages.
 Local head count, cube core count, value tiling and FP32 page stride select
 the specialization. Serving uses the standard device and graph checks to

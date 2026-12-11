@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CANN prepare and direct-state chunk64 KDA recurrence on Ascend A5."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from functools import cache, lru_cache
 from math import log
 from typing import NamedTuple
@@ -419,13 +419,25 @@ def _prepare_with_cann(q, k, v, raw_gate, beta, a_log, dt_bias, lower_bound, cu_
 class ChunkKdaPrefill(AscendTileLangJitKernel[_RecurrenceKey]):
     """Run the CANN prepare and the precompiled TileLang KDA recurrence."""
 
+    CompileKey = _RecurrenceKey
+
     def __init__(self, device: torch.device):
         super().__init__()
         self.device = device
         self._device_index = device.index
 
-    def get_warmup_keys(self, keys: Iterable[_RecurrenceKey]) -> list[_RecurrenceKey]:
-        return list(keys)
+    def dispatch(self, *, heads: int, cores: int, state_stride: int, prefer_full_tile: bool) -> _RecurrenceKey:
+        return self.CompileKey(
+            heads=heads,
+            cores=cores,
+            value_tile=_HEAD_DIM if prefer_full_tile else _direct_value_tile(heads, cores),
+            state_stride=state_stride,
+        )
+
+    def get_warmup_keys(self, *, heads: int, cores: int, state_stride: int) -> list[_RecurrenceKey]:
+        return self._trace_dispatch(self.dispatch)(
+            heads=heads, cores=cores, state_stride=state_stride, prefer_full_tile=(False, True)
+        )
 
     def warmup_inputs(self, compile_key: _RecurrenceKey) -> dict[str, _RecurrenceKey]:
         return {"key": compile_key}
@@ -489,12 +501,14 @@ class ChunkKdaPrefill(AscendTileLangJitKernel[_RecurrenceKey]):
             return None
 
         sequences = len(cu_seqlens_host) - 1
-        state_stride = cache.stride(0)
-        direct_tile = _direct_value_tile(heads, cores)
-        value_tile = _HEAD_DIM if sequences * heads >= cores else direct_tile
-        recurrence = self._warmed_recurrence(_RecurrenceKey(heads, cores, value_tile, state_stride))
-        if recurrence is None and value_tile != direct_tile:
-            recurrence = self._warmed_recurrence(_RecurrenceKey(heads, cores, direct_tile, state_stride))
+        dispatch_inputs = dict(heads=heads, cores=cores, state_stride=cache.stride(0))
+        prefer_full_tile = sequences * heads >= cores
+        key = self.dispatch(**dispatch_inputs, prefer_full_tile=prefer_full_tile)
+        recurrence = self._warmed_recurrence(key)
+        if recurrence is None and prefer_full_tile:
+            default_key = self.dispatch(**dispatch_inputs, prefer_full_tile=False)
+            if default_key != key:
+                recurrence = self._warmed_recurrence(default_key)
         if recurrence is None:
             return None
 
@@ -557,10 +571,6 @@ def register_kda_prefill_warmup(device, heads, head_dim, state_stride, projected
     cores = _cube_core_count(device)
     if cores <= 0:
         return None
-    value_tile = _direct_value_tile(heads, cores)
-    keys = (_RecurrenceKey(heads, cores, value_tile, state_stride),)
-    if value_tile < _HEAD_DIM:
-        keys += (_RecurrenceKey(heads, cores, _HEAD_DIM, state_stride),)
     prefill = _prefill_for_device(device)
-    prefill.register_warmup(keys)
+    prefill.register_warmup(heads=heads, cores=cores, state_stride=state_stride)
     return prefill.prefill

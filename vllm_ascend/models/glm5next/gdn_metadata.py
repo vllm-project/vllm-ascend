@@ -16,6 +16,12 @@ class Glm5NextKDAPrefillBuffers:
         self.state_indices = torch.empty(max_num_seqs, dtype=torch.int32, device=device)
         self.has_initial_state = torch.empty(max_num_seqs, dtype=torch.bool, device=device)
 
+    @staticmethod
+    def _copy_prefix(buffer: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
+        view = buffer.narrow(0, 0, source.numel())
+        view.copy_(source, non_blocking=True)
+        return view
+
     def prepare(self, metadata):
         prefill = metadata.non_spec_prefill_metadata
         if prefill is None:
@@ -25,9 +31,7 @@ class Glm5NextKDAPrefillBuffers:
         compact_offsets = chunk.cu_seqlens_kern
         rows = None
         if compact_offsets is None:
-            source = metadata.prefill_query_start_loc
-            offsets = self.offsets.narrow(0, 0, source.numel())
-            offsets.copy_(source, non_blocking=True)
+            offsets = self._copy_prefix(self.offsets, metadata.prefill_query_start_loc)
         else:
             active_rows = tuple(
                 row
@@ -35,24 +39,30 @@ class Glm5NextKDAPrefillBuffers:
                 if end > start
             )
             offset_count = len(compact_offsets)
-            offsets = self.offsets.narrow(0, 0, offset_count)
-            rows = self.active_rows.narrow(0, 0, len(active_rows))
             packed = torch.tensor(
                 (*compact_offsets, *active_rows),
                 dtype=torch.int32,
                 device="cpu",
                 pin_memory=self.offsets.device.type != "cpu",
             )
-            offsets.copy_(packed[:offset_count], non_blocking=True)
-            rows.copy_(packed[offset_count:], non_blocking=True)
+            offsets = self._copy_prefix(self.offsets, packed[:offset_count])
+            rows = self._copy_prefix(self.active_rows, packed[offset_count:])
         metadata.kda_prefill_query_start_loc = offsets
         metadata.kda_prefill_rows = rows
-        return self.bind_state(metadata)
+        return self._bind_state(metadata)
 
-    def bind_state(self, metadata):
+    def rebind(self, metadata):
         if metadata.non_spec_prefill_metadata is None:
             return metadata
 
+        # A group can build its own metadata at capture and reuse another group's
+        # build at replay. Both paths must publish this group's device addresses.
+        metadata.kda_prefill_query_start_loc = self._copy_prefix(self.offsets, metadata.kda_prefill_query_start_loc)
+        if metadata.kda_prefill_rows is not None:
+            metadata.kda_prefill_rows = self._copy_prefix(self.active_rows, metadata.kda_prefill_rows)
+        return self._bind_state(metadata)
+
+    def _bind_state(self, metadata):
         indices = metadata.prefill_state_indices
         has_initial_state = metadata.prefill_has_initial_state
         rows = metadata.kda_prefill_rows
@@ -83,7 +93,7 @@ class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMeta
 
     def update_block_table(self, metadata, blk_table, slot_mapping=None, graph_state_updates=None):
         metadata = super().update_block_table(metadata, blk_table, slot_mapping, graph_state_updates)
-        return self._kda_prefill_buffers.bind_state(metadata)
+        return self._kda_prefill_buffers.rebind(metadata)
 
 
 class Glm5NextGDNHostMetadataBackend(AscendGDNHostMetadataBackend):

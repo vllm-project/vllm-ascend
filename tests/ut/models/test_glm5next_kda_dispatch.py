@@ -49,6 +49,14 @@ def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, 
     layer._forward_core, layer.o_norm, layer.o_proj = core, norm, output_projection
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
     name = "glm5next_kda_forward_with_output" if needs_output_buffer else "glm5next_kda_forward"
+
+    def split_backend(graph, example_inputs):
+        from vllm.compilation.backends import split_graph
+
+        graph, parts = split_graph(graph, [f"vllm::{name}"])
+        assert sum(part.is_splitting_graph for part in parts) == 1
+        return graph
+
     library = torch.library.Library("vllm", "IMPL", "CPU")
     hidden = torch.arange(8, dtype=torch.float32).view(2, 4)
     try:
@@ -56,7 +64,7 @@ def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, 
         if not torch._C._dispatch_has_kernel_for_dispatch_key(f"vllm::{name}", "CPU"):
             library.impl(name, getattr(model_kda, name))
         with torch.inference_mode():
-            compiled = torch.compile(layer, backend="eager", fullgraph=True)
+            compiled = torch.compile(layer, backend=split_backend if needs_output_buffer else "eager", fullgraph=True)
             torch.testing.assert_close(compiled(hidden, torch.arange(2)), torch.zeros_like(hidden))
             context.attn_metadata = {"live": True}
             torch.testing.assert_close(compiled(hidden, torch.arange(2)), hidden * 6)

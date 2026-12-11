@@ -58,8 +58,7 @@ def test_warmup_and_runtime_share_native_recurrence_cache(kda_prefill, jit_runti
     npu, jit = jit_runtime
     device = torch.device("privateuseone:0")
     prefill = kda_prefill.ChunkKdaPrefill(device)
-    compiled_args = [(8, 32, 32, 131200), (8, 32, 128, 131200), (8, 28, 128, 131200)]
-    keys = tuple(kda_prefill._RecurrenceKey(*args) for args in compiled_args)
+    compiled_args = [(8, 32, 32, 131200), (8, 32, 128, 131200), (8, 28, 64, 131200), (8, 28, 128, 131200)]
     caller = get_ident()
 
     def compile_kernel(*args):
@@ -69,19 +68,21 @@ def test_warmup_and_runtime_share_native_recurrence_cache(kda_prefill, jit_runti
     jit.compile.side_effect = compile_kernel
     registry = JitWarmupRegistry(None)
     with registry.activate():
-        prefill.register_warmup((*keys, keys[0]))
+        for cores in (32, 28, 32):
+            prefill.register_warmup(heads=8, cores=cores, state_stride=131200)
     registry.warmup()
     assert [call.args for call in jit.compile.call_args_list] == compiled_args
     assert list(jit._kernel_cache) == compiled_args
     jit.assert_not_called()
 
     npu.is_current_stream_capturing.return_value = True
-    assert prefill._warmed_recurrence(keys[0]) is jit._kernel_cache[compiled_args[0]]
-    assert prefill._warmed_recurrence(keys[0]._replace(state_stride=131328)) is None
-    assert prefill._warmed_recurrence(keys[1]._replace(cores=30)) is None
+    key = prefill.dispatch(heads=8, cores=32, state_stride=131200, prefer_full_tile=False)
+    assert prefill._warmed_recurrence(key) is jit._kernel_cache[compiled_args[0]]
+    assert prefill._warmed_recurrence(key._replace(state_stride=131328)) is None
+    assert prefill._warmed_recurrence(key._replace(cores=30)) is None
     npu.current_device.return_value = 1
     with pytest.raises(RuntimeError, match="each NPU worker device"):
-        prefill._warmed_recurrence(keys[0])
+        prefill._warmed_recurrence(key)
     jit.assert_called_once_with(*compiled_args[0])
     assert jit.compile.call_count == len(compiled_args)
 
@@ -91,17 +92,19 @@ def test_warmup_and_runtime_share_native_recurrence_cache(kda_prefill, jit_runti
     [(28, 8, (64, 128)), (32, 8, (32, 128)), (28, 16, (128,)), (0, 8, ())],
 )
 def test_registration_scales_with_device_cube_cores(kda_prefill, monkeypatch, cores, heads, tiles):
-    device = Mock(type="npu")
-    owner = Mock()
+    device = Mock(type="npu", index=0)
+    owner = kda_prefill.ChunkKdaPrefill(device)
+    monkeypatch.setattr(owner, "register_warmup", Mock())
     monkeypatch.setattr(kda_prefill, "_cube_core_count", lambda _: cores)
     monkeypatch.setattr(kda_prefill, "_prefill_for_device", lambda _: owner)
     state_stride = (heads * 128 + 1) * 128
     assert kda_prefill.register_kda_prefill_warmup(device, heads, 128, None, torch.bfloat16) is None
     prefill = kda_prefill.register_kda_prefill_warmup(device, heads, 128, state_stride, torch.bfloat16)
-    assert prefill is (owner.prefill if tiles else None)
+    assert prefill == (owner.prefill if tiles else None)
     if tiles:
-        keys = tuple(kda_prefill._RecurrenceKey(heads, cores, tile, state_stride) for tile in tiles)
-        owner.register_warmup.assert_called_once_with(keys)
+        owner.register_warmup.assert_called_once_with(heads=heads, cores=cores, state_stride=state_stride)
+        keys = owner.get_warmup_keys(**owner.register_warmup.call_args.kwargs)
+        assert keys == [kda_prefill._RecurrenceKey(heads, cores, tile, state_stride) for tile in tiles]
     else:
         owner.register_warmup.assert_not_called()
 
