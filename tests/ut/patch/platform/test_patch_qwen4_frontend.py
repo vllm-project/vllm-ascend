@@ -456,3 +456,190 @@ def test_render_delegates_normalize_for_jinja_when_supported_upstream(monkeypatc
         }
     )
     assert captured == [(True, False), (False, False)]
+
+
+def _make_qwen4_tiktoken_encoding():
+    tiktoken = pytest.importorskip("tiktoken")
+    mergeable_ranks = {bytes([b]): b for b in range(256)}
+    # Add multi-byte and ASCII merges so BPE merges span characters inside tokens.
+    next_id = 256
+    for piece in (
+        b" the",
+        b" and",
+        b"Hello",
+        b" world",
+        b"Qwen",
+        b"don",
+        b"'t",
+        b"\n\n",
+        "中文".encode(),
+        "测试".encode(),
+    ):
+        mergeable_ranks[piece] = next_id
+        next_id += 1
+    special_tokens = {
+        "<|im_start|>": next_id,
+        "<|im_end|>": next_id + 1,
+        "<|endoftext|>": next_id + 2,
+    }
+    return tiktoken.Encoding(
+        name="qwen4_test",
+        pat_str=patch_qwen4_renderer._QWEN4_PAT_STR,
+        mergeable_ranks=mergeable_ranks,
+        special_tokens=special_tokens,
+    )
+
+
+class _TiktokenStubTokenizer:
+    max_chars_per_token = 64
+
+    def __init__(self, enc: Any, *, add_bos: bool = False, pat_str: str | None = None) -> None:
+        self.model = enc
+        self.pat_str = patch_qwen4_renderer._QWEN4_PAT_STR if pat_str is None else pat_str
+        self._add_bos = add_bos
+        self.fallback_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def build_inputs_with_special_tokens(self, token_ids: list[int]) -> list[int]:
+        return [999, *token_ids] if self._add_bos else list(token_ids)
+
+    def __call__(self, text: str, **kwargs: Any) -> dict[str, Any]:
+        self.fallback_calls.append((text, dict(kwargs)))
+        ids = self.model.encode(text, allowed_special="all", disallowed_special=())
+        if kwargs.get("add_special_tokens", True):
+            ids = self.build_inputs_with_special_tokens(ids)
+        return {"input_ids": ids}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "Hello world! don't split <|im_end|>",
+        ("Hello world, Qwen4 doesn't drop tokens! 12345.\nParagraph two with <|im_start|>user\n中文测试。\n\n" * 600),
+        ("Hello world and the Qwen4 tokenizer don't merge across words " * 900),
+        ("中文测试混合 English cafe\u0301 2026!\n下一段开始 Hello world.\n" * 700),
+    ],
+    ids=["empty", "short", "long-multiline-special", "long-singleline-spaces", "long-unicode-cjk"],
+)
+@pytest.mark.parametrize("allow_special_tokens", [True, False])
+def test_qwen4_fast_tiktoken_matches_serial_bit_for_bit(text: str, allow_special_tokens: bool) -> None:
+    enc = _make_qwen4_tiktoken_encoding()
+    tok = _TiktokenStubTokenizer(enc)
+    allowed: Any = "all" if allow_special_tokens else set()
+    expected = enc.encode(text, allowed_special=allowed, disallowed_special=()) if text else []
+
+    actual = patch_qwen4_renderer._try_fast_qwen4_tiktoken_encode(
+        tok,
+        text,
+        {"add_special_tokens": False, "allow_special_tokens": allow_special_tokens},
+    )
+    assert actual == expected
+    assert tok.fallback_calls == []
+
+
+def test_qwen4_renderer_tokenize_prompt_sync_and_async_use_fast_path() -> None:
+    from vllm.renderers.params import TokenizeParams
+
+    enc = _make_qwen4_tiktoken_encoding()
+    tok = _TiktokenStubTokenizer(enc)
+    renderer = _make_renderer(tok)
+    long_text = "Hello world and the Qwen4 model.\nNext paragraph starts here.\n" * 600
+    expected = enc.encode(long_text, allowed_special="all", disallowed_special=())
+
+    params = TokenizeParams(max_total_tokens=131072, add_special_tokens=False)
+    sync_res = renderer.tokenize_prompt({"prompt": long_text}, params)
+    async_res = asyncio.run(renderer.tokenize_prompt_async({"prompt": long_text}, params))
+
+    assert sync_res["prompt_token_ids"] == expected
+    assert async_res["prompt_token_ids"] == expected
+    assert tok.fallback_calls == []
+
+
+def test_qwen4_fast_tiktoken_fallbacks_preserve_semantics() -> None:
+    from vllm.renderers.params import TokenizeParams
+
+    enc = _make_qwen4_tiktoken_encoding()
+
+    # BOS-injecting tokenizer must fall back when add_special_tokens=True.
+    bos_tok = _TiktokenStubTokenizer(enc, add_bos=True)
+    assert patch_qwen4_renderer._try_fast_qwen4_tiktoken_encode(bos_tok, "Hello", {"add_special_tokens": True}) is None
+    assert patch_qwen4_renderer._try_fast_qwen4_tiktoken_encode(
+        bos_tok, "Hello", {"add_special_tokens": False}
+    ) == enc.encode("Hello", allowed_special="all", disallowed_special=())
+
+    # Padding / return_offsets_mapping / return_tensors / invalid truncation / unknown kwargs must fall back.
+    tok = _TiktokenStubTokenizer(enc)
+    for bad_kwargs in (
+        {"truncation": True},
+        {"truncation": True, "max_length": True},
+        {"truncation": "only_second", "max_length": 4},
+        {"padding": True},
+        {"max_length": 16},
+        {"return_tensors": "pt"},
+        {"return_offsets_mapping": True},
+        {"unexpected_flag": 1},
+    ):
+        assert patch_qwen4_renderer._try_fast_qwen4_tiktoken_encode(tok, "Hello", bad_kwargs) is None
+
+    # split_special_tokens=True and dynamic added tokens outside tiktoken special_tokens_set must fall back.
+    tok.split_special_tokens = True
+    assert patch_qwen4_renderer._try_fast_qwen4_tiktoken_encode(tok, "Hello", {"add_special_tokens": False}) is None
+    tok.split_special_tokens = False
+    tok.added_tokens_encoder = {"<|dynamic_custom|>": 9999}
+    assert patch_qwen4_renderer._try_fast_qwen4_tiktoken_encode(tok, "Hello", {"add_special_tokens": False}) is None
+    tok.added_tokens_encoder = {"<|im_start|>": 100}
+    assert patch_qwen4_renderer._try_fast_qwen4_tiktoken_encode(tok, "Hello", {"add_special_tokens": False}) is not None
+    del tok.added_tokens_encoder
+
+    # Valid right/left truncation with max_length matches exact slicing.
+    full = enc.encode("Hello world and the Qwen", allowed_special="all", disallowed_special=())
+    assert len(full) > 3
+    assert (
+        patch_qwen4_renderer._try_fast_qwen4_tiktoken_encode(
+            tok, "Hello world and the Qwen", {"add_special_tokens": False, "truncation": True, "max_length": 3}
+        )
+        == full[:3]
+    )
+    tok.truncation_side = "left"
+    assert (
+        patch_qwen4_renderer._try_fast_qwen4_tiktoken_encode(
+            tok, "Hello world and the Qwen", {"add_special_tokens": False, "truncation": True, "max_length": 3}
+        )
+        == full[-3:]
+    )
+    assert (
+        patch_qwen4_renderer._try_fast_qwen4_tiktoken_encode(
+            tok, "Hello world and the Qwen", {"add_special_tokens": False, "truncation": True, "max_length": 0}
+        )
+        == []
+    )
+
+    # Renderer falls back cleanly for BOS tokenizer with add_special_tokens=True.
+    renderer = _make_renderer(bos_tok)
+    res = renderer.tokenize_prompt({"prompt": "Hello"}, TokenizeParams(max_total_tokens=128, add_special_tokens=True))
+    assert res["prompt_token_ids"][0] == 999
+    assert len(bos_tok.fallback_calls) == 1
+
+    # Special token containing a newline must skip parallel split and still match single-call encode.
+    class _SpaceSpecialEnc:
+        special_tokens_set = frozenset({"<|bad\ntok|>"})
+
+        def __init__(self) -> None:
+            self.single_calls = 0
+            self.batch_calls = 0
+
+        def encode(self, text: str, **kwargs: Any) -> list[int]:
+            self.single_calls += 1
+            return [len(text)]
+
+        def encode_batch(self, chunks: list[str], **kwargs: Any) -> list[list[int]]:
+            self.batch_calls += 1
+            return [[len(c)] for c in chunks]
+
+    special_enc = _SpaceSpecialEnc()
+    special_tok = _TiktokenStubTokenizer(special_enc)
+    long_text = "Alpha\nBeta\n" * 3000
+    assert patch_qwen4_renderer._try_fast_qwen4_tiktoken_encode(
+        special_tok, long_text, {"add_special_tokens": False}
+    ) == [len(long_text)]
+    assert special_enc.single_calls == 1 and special_enc.batch_calls == 0
