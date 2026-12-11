@@ -1273,6 +1273,10 @@ this example. Keep these unauthenticated example endpoints on a trusted network.
 
 ## 7. Example Proxy for Deployment
 
+For `MooncakeConnectorV2` with `use_layerwise=true` on both P and D, use
+`load_balance_proxy_layerwise_server_example.py`. With pull mode, use
+`load_balance_proxy_server_example.py`.
+
 The layerwise proxy runs independently of vLLM. Copy
 `load_balance_proxy_layerwise_server_example.py` and install `fastapi`, `httpx`,
 `regex`, and `uvicorn` on the proxy host.
