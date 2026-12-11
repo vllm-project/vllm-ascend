@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""DeepSeek TP2 draft IPC coverage, pending native validation."""
+"""DeepSeek TP2 draft IPC weight-transfer coverage."""
 
 import pytest
 
 from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V4_DSPARK_CASE, DEEPSEEK_V4_MTP_CASE
 from tests.e2e.common.rlhf.weight_transfer.npu_ipc import run_draft_npu_ipc_weight_transfer
 
-# #23930 validates TP1 HCCL with a separate trainer, not TP2 same-device IPC.
-# Enable both MTP/DSpark cases after native IPC validation.
-pytestmark = pytest.mark.skip(reason="DeepSeek-V4 MTP/DSpark TP2 NPU IPC draft weight updates await native validation")
+# Keep the same temporary DeepSeek draft gate as the HCCL suite.
+pytestmark = pytest.mark.skip(
+    reason="Temporarily disabled due to CI failures after #20205; re-enable after the tests are fixed"
+)
 
 
 @pytest.mark.parametrize(
