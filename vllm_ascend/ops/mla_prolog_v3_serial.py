@@ -114,8 +114,6 @@ def npu_mla_prolog_v3_serial(
     heads, head_dim, _ = weight_uk.shape
     full_quant = weight_quant_mode == WEIGHT_QUANT_INT8
     if full_quant:
-        if down_scale is None or dequant_scale_w_uq_qr is None or dequant_scale_x is None:
-            raise ValueError("W8A8 MLA Prolog requires down_scale, dequant_scale_w_uq_qr, and dequant_scale_x")
         down_w_scale = down_scale.flatten()
         up_w_scale = dequant_scale_w_uq_qr.flatten()
     else:
