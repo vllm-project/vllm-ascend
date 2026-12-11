@@ -19,6 +19,7 @@ as the model does) and the gated commit — and require:
     5. a merely absent slot to keep its pending count
     6. a prefilled slot to clear its deferred accounting
     7. the batch threshold to pick the commit mode
+    8. a row reorder to keep each request's pending count
 
 The deferred pipeline routes records through non-identity request slots
 and feeds its commit a slot-indexed acceptance buffer, as serving does.
@@ -27,6 +28,8 @@ checkpoints agree: a deferred step's accepted tokens sit in the pending
 lens until the next step's verify folds them.
 """
 
+import gc
+import weakref
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -354,6 +357,98 @@ def test_owner_mismatch_drops_stale_pending():
 
 @pytest.mark.skip_global_cleanup
 @torch.inference_mode()
+def test_row_reorder_preserves_pending():
+    """A continuing request that moves to another batch row between the
+    deferring commit and the next verify still folds its pending tokens.
+
+    Pure speculative steps carry no request mapping, so the batch row used to
+    be the record slot: once the rows shifted, the lookup read another row's
+    slot and the owner check dropped the count instead of finding the
+    original one."""
+    _npuskip()
+    batch = 2
+    query_start_loc = torch.tensor(
+        [0, SPEC_QUERY_LEN, 2 * SPEC_QUERY_LEN], dtype=torch.int32, device="npu"
+    )
+    state_indices = torch.tensor([1, 2], dtype=torch.int32, device="npu")
+    request_indices = torch.tensor([0, 1], dtype=torch.int32, device="npu")
+    accepted = torch.tensor([2, 1], dtype=torch.int32, device="npu")
+    context, layer = _make_context(seed=600)
+    context_ref, layer_ref = _make_context(seed=600)
+
+    # Step 1: both rows defer, so the counts land on record slots 0 and 1.
+    inputs = _verify_inputs(seed=51, batch=batch)
+    context.stage_replay(batch, request_indices, state_indices, None)
+    output = _verify(layer, *inputs, state_indices, query_start_loc).clone()
+    with _deferred_mode(True):
+        context.commit(
+            num_accepted_tokens=_slot_buffer(accepted.tolist(), request_indices.tolist()),
+            state_indices=state_indices,
+            query_start_loc=query_start_loc,
+            request_indices=request_indices,
+        )
+    output_ref = _verify(layer_ref, *inputs, state_indices, query_start_loc).clone()
+    context_ref.commit(
+        num_accepted_tokens=accepted,
+        state_indices=state_indices,
+        query_start_loc=query_start_loc,
+    )
+    torch.testing.assert_close(output.float(), output_ref.float(), rtol=1e-5, atol=1e-5)
+
+    # Step 2: the request on checkpoint 2 moves to row 0. A pure speculative
+    # step has no request mapping, so the row-keyed lookup would have read
+    # slot 0 for row 0 and dropped the count that belongs to checkpoint 2.
+    moved_states = torch.tensor([2, 1], dtype=torch.int32, device="npu")
+    context.stage_replay(batch, None, moved_states, None)
+    assert context.replay_rows[:batch].tolist() == [1, 0]
+    assert context.replay_lens[:batch].tolist() == [1, 2]
+
+    inputs = _verify_inputs(seed=52, batch=batch)
+    output = _verify(layer, *inputs, moved_states, query_start_loc).clone()
+    with _deferred_mode(True):
+        context.commit(
+            num_accepted_tokens=accepted,
+            state_indices=moved_states,
+            query_start_loc=query_start_loc,
+        )
+    output_ref = _verify(layer_ref, *inputs, moved_states, query_start_loc).clone()
+    context_ref.commit(
+        num_accepted_tokens=accepted,
+        state_indices=moved_states,
+        query_start_loc=query_start_loc,
+    )
+    torch.testing.assert_close(output.float(), output_ref.float(), rtol=1e-5, atol=1e-5)
+
+    # Step 2 deferred again: its records went to the replayed rows [1, 0],
+    # so the new pending counts must be keyed by those rows. Keying them by
+    # the requests' own slots would pair a count with another row's records.
+    assert context.replay_pending[:batch].tolist() == [1, 2]
+
+    # Step 3: another pure speculative step folds step 2's tokens through the
+    # same moved rows, and the state catches up with the reference.
+    context.stage_replay(batch, None, moved_states, None)
+    assert context.replay_rows[:batch].tolist() == [1, 0]
+    assert context.replay_lens[:batch].tolist() == [2, 1]
+    inputs = _verify_inputs(seed=53, batch=batch)
+    output = _verify(layer, *inputs, moved_states, query_start_loc).clone()
+    with _deferred_mode(False):
+        context.commit(
+            num_accepted_tokens=accepted,
+            state_indices=moved_states,
+            query_start_loc=query_start_loc,
+        )
+    output_ref = _verify(layer_ref, *inputs, moved_states, query_start_loc).clone()
+    context_ref.commit(
+        num_accepted_tokens=accepted,
+        state_indices=moved_states,
+        query_start_loc=query_start_loc,
+    )
+    torch.testing.assert_close(output.float(), output_ref.float(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(layer.kv_cache[1], layer_ref.kv_cache[1], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
 def test_absent_slot_keeps_pending():
     """A slot absent from one step's spec rows may belong to a request that
     merely did not speculatively decode this step: the pending count must
@@ -395,9 +490,9 @@ def test_prefill_clears_recycled_slot():
     """A slot whose request prefills again (a newcomer, a resume or a
     recompute — the builder clears these rows) starts from a committed
     state: the departed owner's pending count and owner are reset, closing
-    the hole where a new request repeats the departed owner's request-slot
-    and state-slot pair and would otherwise fold the owner's leftover
-    records into its fresh checkpoint."""
+    the hole where a newcomer reuses the departed owner's checkpoint slot
+    and would otherwise fold the owner's leftover records into its fresh
+    checkpoint."""
     _npuskip()
     context, _ = _make_context()
     state_indices = torch.tensor([1], dtype=torch.int32, device="npu")
@@ -416,18 +511,23 @@ def test_prefill_clears_recycled_slot():
     assert context.replay_pending[0].item() == 2
 
     assert any(registered is context for registered in recoverssm_module._deferred_replay_contexts)
-    context.clear_request_slots(torch.tensor([0], dtype=torch.int64, device="npu"))
+    context.clear_request_slots(torch.tensor([1], dtype=torch.int64, device="npu"))
     assert context.replay_pending[0].item() == 0
     assert context.replay_owner[0].item() == NULL_BLOCK_ID
     # A reused (slot, state) pair stages no replay lens after the prefill.
     context.stage_replay(1, request_indices, state_indices, None)
     assert context.replay_lens[0].item() == 0
 
-    # A rebuilt context for the same layers supersedes the old registration.
+    # A rebuilt context supersedes the old registration even when the layer's
+    # caches were replaced: the old context must leave the registry, or it
+    # keeps the retired device tensors alive for the rest of the run.
     layer = _make_layer(seed=400)
     context_a = KDARecoverSSMCommitContext.create(
         [layer], spec_query_len=SPEC_QUERY_LEN, max_num_reqs=MAX_REQS
     )
+    retired_checkpoint = layer.kv_cache[1]
+    retired_ref = weakref.ref(retired_checkpoint)
+    layer.kv_cache = (layer.kv_cache[0].clone(), layer.kv_cache[1].clone())
     context_b = KDARecoverSSMCommitContext.create(
         [layer], spec_query_len=SPEC_QUERY_LEN, max_num_reqs=MAX_REQS
     )
@@ -436,6 +536,9 @@ def test_prefill_clears_recycled_slot():
     # field, so `in`/`count` across distinct contexts would be ambiguous.
     assert not any(registered is context_a for registered in registry)
     assert any(registered is context_b for registered in registry)
+    del context_a, retired_checkpoint
+    gc.collect()
+    assert retired_ref() is None
 
 
 @pytest.mark.skip_global_cleanup
@@ -483,7 +586,9 @@ def test_batch_threshold_boundary_is_inclusive():
     """The gate is inclusive at the shipped constant: a decode batch of
     exactly _DEFERRED_REPLAY_BATCH_THRESHOLD rows defers its fold, one row
     short of it commits immediately. Unlike the pinned-threshold test above,
-    this exercises the production boundary value itself."""
+    this exercises the production boundary value itself. Every row the commit
+    covers is staged, and the last active row's accepted state is compared
+    with a reference that folded the same tokens immediately."""
     _npuskip()
     threshold = recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD
     assert threshold >= 2, "the boundary cases below must stay meaningful"
@@ -492,12 +597,18 @@ def test_batch_threshold_boundary_is_inclusive():
     layer = _make_layer(
         seed=500, num_records=threshold + 1, num_blocks=threshold + 1
     )
+    layer_ref = _make_layer(
+        seed=500, num_records=threshold + 1, num_blocks=threshold + 1
+    )
     for batch_size, expect_pending in ((threshold, True), (threshold - 1, False)):
         # The shared MAX_REQS-sized contexts cannot hold the threshold; the
         # boundary needs a context allocated for it. Both iterations reuse
-        # the layer, so the second create supersedes the first registration.
+        # the layers, so the second create supersedes the first registration.
         context = KDARecoverSSMCommitContext.create(
             [layer], spec_query_len=SPEC_QUERY_LEN, max_num_reqs=threshold + 1
+        )
+        context_ref = KDARecoverSSMCommitContext.create(
+            [layer_ref], spec_query_len=SPEC_QUERY_LEN, max_num_reqs=threshold + 1
         )
         state_indices = torch.arange(
             1, batch_size + 1, dtype=torch.int32, device="npu"
@@ -514,18 +625,51 @@ def test_batch_threshold_boundary_is_inclusive():
         )
         accepted = torch.ones(batch_size, dtype=torch.int32, device="npu")
 
-        context.stage_replay(2, request_indices, state_indices, None)
+        # Both pipelines verify the same window into their own records.
+        inputs = _verify_inputs(seed=510, batch=batch_size)
+        _verify(layer, *inputs, state_indices, query_start_loc)
+        _verify(layer_ref, *inputs, state_indices, query_start_loc)
+        context.stage_replay(batch_size, request_indices, state_indices, None)
+        context_ref.stage_replay(batch_size, request_indices, state_indices, None)
         context.commit(
             num_accepted_tokens=accepted,
             state_indices=state_indices,
             query_start_loc=query_start_loc,
             request_indices=request_indices,
         )
+        with _deferred_mode(False):
+            context_ref.commit(
+                num_accepted_tokens=accepted,
+                state_indices=state_indices,
+                query_start_loc=query_start_loc,
+                request_indices=request_indices,
+            )
         pending = context.replay_pending[:batch_size]
+        # state_indices is arange(1, batch_size + 1), so the last active row
+        # owns checkpoint page batch_size.
+        last_state = batch_size
         if expect_pending:
             # Every request row deferred exactly its one accepted token.
             assert bool((pending == 1).all().item())
+            # Nothing is folded yet, so the last active row still differs
+            # from the reference that committed immediately.
+            assert not torch.equal(
+                layer.kv_cache[1][last_state], layer_ref.kv_cache[1][last_state]
+            )
         else:
             # One row short of the threshold: the stock commit folded in
             # place and left the pending replay empty.
             assert pending.max().item() == 0
+        # The deferred fold lands on the next verify, the immediate one is
+        # already in place; either way the last active row must end in the
+        # same accepted state as the reference.
+        context.stage_replay(batch_size, request_indices, state_indices, None)
+        context_ref.stage_replay(batch_size, request_indices, state_indices, None)
+        _verify(layer, *inputs, state_indices, query_start_loc)
+        _verify(layer_ref, *inputs, state_indices, query_start_loc)
+        torch.testing.assert_close(
+            layer.kv_cache[1][last_state],
+            layer_ref.kv_cache[1][last_state],
+            rtol=1e-5,
+            atol=1e-5,
+        )

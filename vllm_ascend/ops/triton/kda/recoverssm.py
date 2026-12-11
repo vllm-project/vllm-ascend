@@ -9,6 +9,7 @@ verify/commit contracts. Nonzero Q/K vectors are normalized to unit L2 norm.
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
+import weakref
 
 import torch
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
@@ -925,11 +926,18 @@ class KDARecoverSSMCommitContext:
     spec_query_len: int
     conv_dim_stride: int | None
     cache_bindings: tuple[tuple[torch.Tensor, ...], ...]
+    # Weak refs to the bound layers: a rebuilt context supersedes the previous
+    # one for the same layer objects, and a context whose layers are gone is
+    # dropped instead of pinning their retired device tensors.
+    layer_refs: tuple["weakref.ref[Any]", ...]
     # Fused-replay deferral state, staged in place: ``replay_pending`` holds
     # each record slot's accepted count awaiting the next verify's fold; the
     # owner check drops counts a departed request left on a reused slot.
     replay_pending: torch.Tensor
     replay_owner: torch.Tensor
+    # Reverse map keyed by checkpoint slot: the record slot that holds the
+    # pending count, so a request that changes batch row still finds it.
+    replay_owner_slot: torch.Tensor
     replay_rows: torch.Tensor
     replay_lens: torch.Tensor
     replay_eager: torch.Tensor
@@ -953,6 +961,19 @@ class KDARecoverSSMCommitContext:
             ):
                 return False
         return True
+
+    def superseded_by(self, new_refs: Sequence["weakref.ref[Any]"]) -> bool:
+        """True when a context built for ``new_refs`` replaces this one: the
+        bound layers are gone, or they are exactly the same objects.
+
+        ``is_bound_to`` cannot answer this. It compares tensor identity, so a
+        rebuilt context whose caches were replaced does not match the old one
+        and the old one would stay registered, holding the retired tensors.
+        """
+        bound = [ref() for ref in self.layer_refs]
+        if any(layer is None for layer in bound):
+            return True
+        return len(bound) == len(new_refs) and all(old is ref() for old, ref in zip(bound, new_refs))
 
     @classmethod
     def create(
@@ -1078,6 +1099,9 @@ class KDARecoverSSMCommitContext:
         replay_buffers = dict(
             replay_pending=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
             replay_owner=torch.full((max_num_reqs,), NULL_BLOCK_ID, dtype=torch.int32, device=device),
+            # Keyed by checkpoint slot, whose range is the mamba page count,
+            # not the request capacity.
+            replay_owner_slot=torch.full((state_ref.shape[0],), NULL_BLOCK_ID, dtype=torch.int32, device=device),
             replay_rows=torch.arange(max_num_reqs, dtype=torch.int32, device=device),
             replay_lens=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
             replay_eager=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
@@ -1121,14 +1145,18 @@ class KDARecoverSSMCommitContext:
                 conv_ref.stride(1) if all(state.stride(1) == conv_ref.stride(1) for state in conv_states) else None
             ),
             cache_bindings=tuple(tuple(layer.kv_cache) for layer in layers),
+            layer_refs=tuple(weakref.ref(layer) for layer in layers),
             **replay_buffers,
         )
-        # A context rebuilt for the same layers supersedes the previous one.
+        # A context rebuilt for the same layer objects supersedes the previous
+        # one whether or not its caches were replaced; a context whose layers
+        # are gone is dropped too.
         layers_seq = list(layers)
+        new_refs = tuple(weakref.ref(layer) for layer in layers_seq)
         _deferred_replay_contexts[:] = [
             context
             for context in _deferred_replay_contexts
-            if not context.is_bound_to(layers_seq)
+            if not context.superseded_by(new_refs)
         ]
         _deferred_replay_contexts.append(context)
         return context
@@ -1145,8 +1173,8 @@ class KDARecoverSSMCommitContext:
         Args:
             num_spec_decodes: this step's speculative rows.
             request_indices: each spec row's request index, used as its record
-                slot; None on pure speculative steps (batch rows are the
-                slots).
+                slot when it has no pending replay; None on pure speculative
+                steps (batch rows are the slots).
             state_indices: each spec row's checkpoint slot; a pending count
                 only replays while the same slot still owns it.
             eager: per row (1: fold now, e.g. near a mamba block boundary;
@@ -1157,25 +1185,45 @@ class KDARecoverSSMCommitContext:
         self.replay_rows.fill_(-1)
         self.replay_lens.zero_()
         if num_spec_decodes > 0:
-            slots = request_indices[:num_spec_decodes].to(torch.int64)
-            self.replay_rows[:num_spec_decodes] = slots
-            owner_ok = self.replay_owner[slots].to(torch.int64) == state_indices[:num_spec_decodes].to(torch.int64)
+            states = state_indices[:num_spec_decodes].to(torch.int64)
+            # The pending count lives on the record slot that wrote it. A
+            # request that moved to another batch row still owns the same
+            # checkpoint slot, so the reverse map finds that record slot
+            # wherever the row sits now.
+            slots = self.replay_owner_slot[states].to(torch.int64)
+            valid = slots != NULL_BLOCK_ID
+            safe_slots = slots.clamp(min=0)
+            owner_ok = valid & (self.replay_owner[safe_slots].to(torch.int64) == states)
+            # Rows without a pending replay keep writing records to their own
+            # slot; -1 would address the record buffers out of bounds.
+            fallback = request_indices[:num_spec_decodes].to(torch.int64)
+            self.replay_rows[:num_spec_decodes] = torch.where(owner_ok, safe_slots, fallback).to(torch.int32)
             self.replay_lens[:num_spec_decodes] = torch.where(
-                owner_ok, self.replay_pending[slots], torch.zeros_like(self.replay_lens[:num_spec_decodes])
+                owner_ok, self.replay_pending[safe_slots], torch.zeros_like(self.replay_lens[:num_spec_decodes])
             )
             # Consumed by this step's verify, so no later commit folds them twice.
-            self.replay_pending[slots] = 0
+            self.replay_pending[safe_slots[owner_ok]] = 0
+            self.replay_owner_slot[states] = NULL_BLOCK_ID
         self.replay_eager.zero_()
         if eager is not None:
             self.replay_eager[:num_spec_decodes].copy_(eager, non_blocking=True)
         self.replay_staged = True
 
-    def clear_request_slots(self, req_indices: torch.Tensor) -> None:
-        """Reset slots' deferred-replay accounting when their requests
-        prefill again (a newcomer, resume or recompute): the departed owner's
-        pending count must never fold into the fresh state's first verify."""
-        self.replay_pending[req_indices] = 0
-        self.replay_owner[req_indices] = NULL_BLOCK_ID
+    def clear_request_slots(self, state_indices: torch.Tensor) -> None:
+        """Reset the deferred-replay accounting of checkpoints that prefill
+        again (a newcomer, resume or recompute): the departed owner's pending
+        count must never fold into the fresh state's first verify.
+
+        Keyed by checkpoint slot, because a rebuilt state keeps its slot
+        while the request that owned the pending count may be gone.
+        """
+        states = state_indices.to(torch.int64).clamp(min=0)
+        record_slots = self.replay_owner_slot[states].to(torch.int64)
+        valid = record_slots != NULL_BLOCK_ID
+        safe_slots = record_slots.clamp(min=0)
+        self.replay_pending[safe_slots[valid]] = 0
+        self.replay_owner[safe_slots[valid]] = NULL_BLOCK_ID
+        self.replay_owner_slot[states] = NULL_BLOCK_ID
 
     def _gate_deferred_commit(
         self,
@@ -1195,11 +1243,23 @@ class KDARecoverSSMCommitContext:
         # Eager rows (near a mamba block boundary) keep the commit path: the
         # fused replay's in-place writes miss the boundary snapshots.
         deferred = self.replay_eager[:batch] == 0
-        slots = request_indices[:batch].to(torch.int64)
+        # The verify wrote this step's records to the staged rows, so the
+        # pending count is keyed by that row: a request that replays an older
+        # record slot keeps writing there, not to its own request slot.
+        if self.replay_staged:
+            slots = self.replay_rows[:batch].to(torch.int64)
+        else:
+            slots = request_indices[:batch].to(torch.int64)
+        states = state_indices[:batch].to(torch.int64)
         self.replay_pending[slots] = torch.where(
             deferred, self.commit_lens[:batch], torch.zeros_like(self.commit_lens[:batch])
         )
         self.replay_owner[slots] = state_indices[:batch]
+        self.replay_owner_slot[states] = torch.where(
+            deferred,
+            slots.to(torch.int32),
+            torch.full_like(slots.to(torch.int32), NULL_BLOCK_ID),
+        )
         if align_mode:
             self.state_commit_lens[:batch].masked_fill_(deferred, 0)
             self.boundary_commit_lens[:batch].masked_fill_(deferred, 0)

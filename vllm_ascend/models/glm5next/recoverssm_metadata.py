@@ -94,9 +94,19 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         a merely starved request keeps its pending count.
         """
         context = self._get_recoverssm_context()
-        if m.is_prefilling is not None and m.req_idx is not None and bool(m.is_prefilling.any()):
-            slots = torch.as_tensor(m.req_idx)[m.is_prefilling].unique()
-            context.clear_request_slots(slots.to(context.replay_pending.device))
+        if m.is_prefilling is not None and bool(m.is_prefilling.any()):
+            # A rebuilt state keeps its checkpoint slot, so the accounting is
+            # cleared by that slot: the request that left the pending count
+            # may already be gone, and a newcomer must not inherit it.
+            if get_mamba_cache_mode(self.vllm_config.cache_config) == "align":
+                state_table = self.mamba_aligned_state_indices
+            else:
+                state_table = getattr(m, "block_table_tensor", None)
+            if state_table is None:
+                raise ValueError("KDA RecoverSSM deferral needs the block table to clear prefilling checkpoints")
+            prefill_rows = m.is_prefilling.nonzero(as_tuple=True)[0]
+            state_slots = state_table[prefill_rows.to(state_table.device), 0]
+            context.clear_request_slots(state_slots)
         commit = metadata.recoverssm_commit
         if commit is None:
             return
