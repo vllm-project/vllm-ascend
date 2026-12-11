@@ -90,6 +90,5 @@ so TP-sharded 4-head and 8-head indexers avoid redundant Cube/Vector work.
 ## Test cases
 
 ```bash
-pytest -q tests/ut/models/qwen4_exp/test_c8_quantization.py tests/ut/models/qwen4_exp/test_c8_attention.py
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_c8.py
 ```
