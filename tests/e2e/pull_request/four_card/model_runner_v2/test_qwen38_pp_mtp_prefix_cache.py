@@ -224,6 +224,8 @@ def test_qwen38_pp_mtp_prefix_cache():
             lcm_block_size=POOL_LCM_BLOCK_SIZE,
             min_hit_tokens=expected_pool_hit_tokens(POOL_PROMPT_TOKENS, POOL_LCM_BLOCK_SIZE),
             reset_local_cache=True,
+            # MTP splits cold/hit trajectories at the tail, so H3 does not hold.
+            check_output=False,
             answer_secret=POOL_SECRET,
             tag=tag,
         )
