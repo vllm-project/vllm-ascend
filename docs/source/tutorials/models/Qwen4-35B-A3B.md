@@ -946,3 +946,10 @@ vllm serve <Qwen4-35B-A3B> \
 3. Check `/v1/models`: it lists both `qwen4-35b-a3b` and `qwen4-smoke-lora`. A completion request with `"model": "qwen4-smoke-lora"` returned normally (`finish_reason=stop`).
 
 **Coverage caveat:** Qwen4-35B-A3B interleaves Gated DeltaNet (GDN) layers (`layers.i.linear_attn`) with full-attention layers (`layers.i.self_attn`); in this checkpoint 30 of 40 decoder layers are GDN. The common `target_modules` suffixes above only match `self_attn.{q,k,v,o}_proj` and `mlp.shared_expert.{gate,up,down}_proj`. In the smoke, 0 of the 240 `linear_attn` modules received a LoRA tensor, because the GDN projections are named `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b` and `out_proj`. If you intend to adapt the GDN layers, inspect `named_modules()` and add those names explicitly. A GDN-inclusive adapter has not been validated on Ascend here, and narrow GDN projections can hit LoRA kernel alignment limits (see #24816).
+
+The two configurations can be read as tiers:
+
+| Tier | `target_modules` | What it adapts |
+| --- | --- | --- |
+| 1 (low memory) | `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` | full-attention and shared-expert projections only; this is the smoke above (320 tensors, 0 of 240 `linear_attn`) |
+| 2 (GDN included) | tier 1 plus `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`, `out_proj` | also the GDN / linear-attention projections; not validated on Ascend here |
