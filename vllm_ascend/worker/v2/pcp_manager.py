@@ -37,6 +37,7 @@ from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
+from vllm_ascend.models.producer_dcp import uses_producer_dcp
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import get_max_replicated_pcp_prefill
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
@@ -130,6 +131,7 @@ class AscendPCPManager(PCPManager):
     global_input_buffers: AscendInputBuffers | None = None
     # Draft-only attention layers; metadata built only for them runs replicated.
     _draft_layer_names: frozenset[str] = frozenset()
+    _producer_dcp: bool = False
     # Whether the speculator shards draft prefill with the target, i.e. the
     # draft runs with the target's PCP topology (upstream MTP/Eagle3) rather
     # than replicated with PCP=1 (upstream DFlash/DSpark).
@@ -233,6 +235,7 @@ class AscendPCPManager(PCPManager):
 
     def bind_config(self, vllm_config: VllmConfig) -> None:
         self.vllm_config = vllm_config
+        self._producer_dcp = uses_producer_dcp(vllm_config)
         self.shard_decode_requests: bool = self.shard_decode_requests and self.is_decode_sharded
 
     # TODO(vllm-project/vllm#69512): Remove the local short-prefill
@@ -856,7 +859,7 @@ class AscendPCPManager(PCPManager):
             global_block_table_num_blocks = torch.from_numpy(
                 self._block_tables.num_blocks.np[:, global_batch.idx_mapping_np[: global_batch.num_reqs]]
             ).to(device=self.device, non_blocking=True)
-        if self.dcp_world_size > 1 and (global_block_table_num_blocks is not None or self.is_decode_sharded):
+        if global_block_table_num_blocks is not None or (self._producer_dcp and self.is_decode_sharded):
             global_rows = {
                 int(state): row for row, state in enumerate(global_batch.idx_mapping_np[: global_batch.num_reqs])
             }

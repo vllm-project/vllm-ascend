@@ -34,6 +34,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
+from vllm_ascend.models.producer_dcp import uses_producer_dcp
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -264,6 +265,8 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
     _request_capacity_factor: ClassVar[int] = 2
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        if vllm_config.parallel_config.decode_context_parallel_size > 1 and not uses_producer_dcp(vllm_config):
+            raise NotImplementedError("V4.1 PCP requires DCP=1 for replicated caches.")
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, build_local_compressor_metadata=True)
         self._pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.use_pcp = self._pcp_world_size > 1

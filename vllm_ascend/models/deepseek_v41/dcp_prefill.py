@@ -54,6 +54,7 @@ class DCPReadLayout:
 
     def gather(self, cache: torch.Tensor, group: DCPGroup) -> torch.Tensor:
         local = cache.index_select(0, self.local_page_ids)
+        # Global sequence lengths give every rank the same page count, even for an empty local query view.
         if not local.size(0):
             return local
         return group.all_gather(local, dim=0)

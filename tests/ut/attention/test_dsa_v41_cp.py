@@ -437,7 +437,7 @@ def builders(monkeypatch):
     for module in (dsa_v41, dsa_v41_cp):
         monkeypatch.setattr(module, "get_full_cos_and_sin_dsa_for_layer", lambda name: (full_cos, full_sin))
 
-    def make(world=2, rank=0, *, max_seqs=2, graph_sizes=(12, 24), dcp=1, decode_sharded=False):
+    def make(world=2, rank=0, *, max_seqs=2, graph_sizes=(12, 24), dcp=1, decode_sharded=False, producer=True):
         config = SimpleNamespace(
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=1,
@@ -446,6 +446,7 @@ def builders(monkeypatch):
                 pcp_shard_decode_requests=decode_sharded,
             ),
             scheduler_config=SimpleNamespace(max_num_seqs=max_seqs, max_num_batched_tokens=64),
+            kv_transfer_config=SimpleNamespace(is_kv_producer=producer, is_kv_consumer=not producer),
             speculative_config=None if decode_sharded else SimpleNamespace(num_speculative_tokens=5),
             compilation_config=SimpleNamespace(
                 cudagraph_capture_sizes=graph_sizes,
@@ -453,13 +454,14 @@ def builders(monkeypatch):
             ),
             cache_config=SimpleNamespace(block_size=8),
             model_config=SimpleNamespace(
+                architecture="DeepseekV41ForCausalLM",
                 hf_text_config=SimpleNamespace(
                     sliding_window=4,
                     num_attention_heads=2,
                     head_dim=2,
                     qk_rope_head_dim=2,
                     index_topk=3,
-                )
+                ),
             ),
         )
         common = dict(block_size=8, num_kv_heads=1, head_size=2, dtype=torch.float32)
@@ -937,12 +939,24 @@ class TestPCPMetadata:
             assert layout.local_page_ids is global_layout.local_page_ids
             torch.testing.assert_close(layout.block_table, global_layout.block_table[list(rows)])
 
-    def test_dcp_without_pcp_keeps_its_read_layout(self, builders):
+    def test_replicated_pcp_still_rejects_nonproducer_dcp(self, builders):
+        with pytest.raises(NotImplementedError, match="DCP=1"):
+            builders(dcp=2, producer=False)
+
+    @pytest.mark.parametrize("producer", [False, True])
+    def test_dcp_without_pcp_uses_producer_read_layout_only_on_producer(self, builders, producer):
         common = _batch(2, 0, "decode").local
         common = common.replace(slot_mapping=common.slot_mapping[: common.num_input_tokens])
-        for kind, builder in builders(world=1, dcp=2).items():
-            metadata = builder._global_builder.build(0, common)
-            assert (metadata.dcp_read_layout is not None) == (kind in {"long_kv", "index_k"})
+        for kind, owner in builders(world=1, max_seqs=common.num_reqs).items():
+            config = owner.vllm_config
+            config.parallel_config.decode_context_parallel_size = 2
+            config.kv_transfer_config = SimpleNamespace(is_kv_producer=producer, is_kv_consumer=not producer)
+            builder = dsa_v41.AscendDSAV41MetadataBuilder(
+                owner.kv_cache_spec, owner.layer_names, config, torch.device("cpu")
+            )
+            builder.prepare_source_rope()
+            metadata = builder.build(0, common)
+            assert (metadata.dcp_read_layout is not None) == (producer and kind in {"long_kv", "index_k"})
 
     def test_builds_ordinary_metadata_without_pcp_context(self, builders):
         # A replicated draft decode builds through PCP builders without a

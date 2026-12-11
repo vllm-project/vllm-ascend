@@ -10,7 +10,7 @@ moving cache or scheduler knowledge back into the model.
 
 from collections.abc import Callable, Hashable
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -53,6 +53,7 @@ from vllm_ascend.core.kv_cache_interface import (
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.models.deepseek_v41.dcp_prefill import DCPReadLayout
+from vllm_ascend.models.producer_dcp import uses_producer_dcp
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -215,7 +216,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     storage_block_size: int
     is_compressor_state: bool
     flat_slot_mapping: torch.Tensor | None = None
-    dcp_read_layout: DCPReadLayout | None = None
+    dcp_read_layout: DCPReadLayout | None = field(default=None, kw_only=True)
     cache_kind: str = "unknown"
     # MRV2 producer ownership follows this forward's metadata, including capture.
     device_metadata_executor: Any = None
@@ -974,8 +975,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 self._cache_kind = "index_k" if kv_cache_spec.scale_dim else "long_kv"
         else:
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
-        parallel_config = getattr(vllm_config, "parallel_config", None)
-        self.dcp_size = getattr(parallel_config, "decode_context_parallel_size", 1)
+        self.dcp_size = (
+            vllm_config.parallel_config.decode_context_parallel_size if uses_producer_dcp(vllm_config) else 1
+        )
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
         self._uses_a5_packed_cache = self._device_backend is not None
         text_config = vllm_config.model_config.hf_text_config
@@ -2063,7 +2065,7 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
     def __init__(self, vllm_config, prefix, spec):
         super().__init__()
         self.prefix = prefix
-        if getattr(getattr(vllm_config, "parallel_config", None), "decode_context_parallel_size", 1) > 1:
+        if uses_producer_dcp(vllm_config):
             self.supports_dcp = isinstance(spec, AscendMLAAttentionSpec) and not isinstance(
                 spec, AscendSlidingWindowMLASpec
             )

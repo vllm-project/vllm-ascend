@@ -2566,7 +2566,10 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
             raise ValueError("Engram embedding_across_dp is supported on Ascend 950.")
     if parallel_config.enable_elastic_ep or parallel_config.tensor_parallel_size not in (1, 2, 4, 8):
         raise ValueError("Ascend Engram requires TP=1/2/4/8.")
-    _validate_target_dcp_config(vllm_config, target_model_config=model_config)
+    if parallel_config.decode_context_parallel_size > 1 and not _validate_producer_dcp_config(
+        vllm_config, model_config
+    ):
+        raise ValueError("Ascend Engram requires DCP=1 outside supported producer configurations.")
     load_format = vllm_config.load_config.load_format
     if load_format not in ("auto", "safetensors", "rfork", "dummy"):
         raise ValueError("Ascend Engram requires indexed safetensors (auto/safetensors/rfork), or dummy weights.")
@@ -2604,13 +2607,17 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
             )
 
 
-def _validate_producer_dcp_config(vllm_config: VllmConfig, model_config: ModelConfig) -> None:
+def _validate_producer_dcp_config(vllm_config: VllmConfig, model_config: ModelConfig) -> bool:
+    from vllm_ascend.models.producer_dcp import get_producer_dcp_layout_validator
+
+    validate_layout = get_producer_dcp_layout_validator(vllm_config, model_config)
+    if validate_layout is None:
+        return False
     parallel = vllm_config.parallel_config
     transfer = getattr(vllm_config, "kv_transfer_config", None)
     if not (
         parallel.pipeline_parallel_size == 1
         and transfer is not None
-        and transfer.is_kv_producer
         and not transfer.is_kv_consumer
         and model_config.enforce_eager
         and vllm_config.speculative_config is None
@@ -2618,6 +2625,8 @@ def _validate_producer_dcp_config(vllm_config: VllmConfig, model_config: ModelCo
         raise ValueError(
             "Producer DCP requires eager MRV2, a producer-only role, PP=1 and no speculation. Otherwise use DCP=1."
         )
+    validate_layout(vllm_config)
+    return True
 
 
 def _validate_target_dcp_config(vllm_config: VllmConfig, *, target_model_config: ModelConfig | None = None) -> None:
@@ -2625,14 +2634,9 @@ def _validate_target_dcp_config(vllm_config: VllmConfig, *, target_model_config:
     if vllm_config.parallel_config.decode_context_parallel_size <= 1:
         return
 
-    from vllm_ascend.models.producer_dcp import get_producer_dcp_layout_validator
-
     if target_model_config is None:
         target_model_config = vllm_config.model_config
-    validate_layout = get_producer_dcp_layout_validator(target_model_config)
-    if validate_layout is not None:
-        _validate_producer_dcp_config(vllm_config, target_model_config)
-        validate_layout(vllm_config)
+    if _validate_producer_dcp_config(vllm_config, target_model_config):
         return
     if not model_supports_dcp(target_model_config):
         raise ValueError(

@@ -11,6 +11,7 @@ from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.models.producer_dcp import uses_producer_dcp
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
@@ -38,8 +39,7 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
 
 
 def _cp_validation_config(config):
-    transfer = config.kv_transfer_config
-    if config.parallel_config.decode_context_parallel_size == 1 or not transfer or not transfer.is_kv_producer:
+    if not uses_producer_dcp(config):
         return config
     context = config.compilation_config.static_forward_context
     executing = {k: v for k, v in context.items() if not getattr(v, "projection_only_in_dcp_prefill", False)}

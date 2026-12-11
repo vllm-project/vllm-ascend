@@ -404,7 +404,12 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
     config = SimpleNamespace(
         model_config=SimpleNamespace(architecture="DeepseekV41ForCausalLM", enforce_eager=eager),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=2, pipeline_parallel_size=pp),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            prefill_context_parallel_size=2,
+            decode_context_parallel_size=2,
+            pipeline_parallel_size=pp,
+        ),
         kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
         attention_config=SimpleNamespace(backend=None),
         speculative_config=SimpleNamespace() if speculation else None,
@@ -449,6 +454,61 @@ def test_producer_dcp_dispatch_uses_registered_target_adapter(monkeypatch):
     adapter.assert_called_once()
 
 
+@pytest.mark.parametrize("role", [None, "kv_consumer"])
+@pytest.mark.parametrize("use_mla", [False, True])
+def test_v41_nonproducer_keeps_model_dcp_validation(role, use_mla, monkeypatch):
+    from vllm_ascend.models import producer_dcp
+
+    resolve = Mock(side_effect=AssertionError("producer adapter loaded for a non-producer"))
+    monkeypatch.setattr(producer_dcp, "resolve_obj_by_qualname", resolve)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="DeepseekV41ForCausalLM", use_mla=use_mla, enforce_eager=False),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2),
+        kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role) if role else None,
+    )
+    if use_mla:
+        _validate_target_dcp_config(config)
+    else:
+        with pytest.raises(ValueError, match="GQA/MQA"):
+            _validate_target_dcp_config(config)
+    resolve.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "tp,pcp,dcp,valid",
+    [
+        (4, 1, 2, True),
+        (2, 1, 4, False),
+        (4, 1, 3, False),
+        (1, 2, 2, True),
+        (2, 2, 4, True),
+        (4, 2, 4, False),
+        (1, 4, 2, False),
+    ],
+)
+def test_v41_producer_topology(tp, pcp, dcp, valid, monkeypatch):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="DeepseekV41ForCausalLM", enforce_eager=True),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp,
+            prefill_context_parallel_size=pcp,
+            decode_context_parallel_size=dcp,
+            pipeline_parallel_size=1,
+        ),
+        kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_producer"),
+        attention_config=SimpleNamespace(backend=None),
+        speculative_config=None,
+    )
+    if valid:
+        _validate_target_dcp_config(config)
+    else:
+        with pytest.raises(ValueError, match=f"TP={tp}, PCP={pcp}, DCP={dcp}"):
+            _validate_target_dcp_config(config)
+
+
 def test_v41_producer_dcp_requires_packed_cache(monkeypatch):
     from vllm_ascend.models.deepseek_v41 import cache_config
 
@@ -470,6 +530,8 @@ def test_v41_dcp_interleave_checked_after_block_size_refresh(monkeypatch, interl
     config.attention_config.backend = None
     config.scheduler_config.enable_chunked_prefill = True
     config.speculative_config = None
+    config.parallel_config.tensor_parallel_size = 8
+    config.parallel_config.prefill_context_parallel_size = 1
     assert config.cache_config.block_size == 64
     cache_config.validate_producer_dcp_cache_layout(config)
     refresh_block_size(config)
