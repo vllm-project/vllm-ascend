@@ -546,7 +546,7 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 
 <a id="case-invalid-log-path"></a>
 
-#### Q3: Invalid key <ock.mmc.log_path> in mmc-local.conf
+#### Q3: `Invalid key <ock.mmc.log_path>` in `mmc-local.conf`
 
 - **Log source**: `vllm serve` stderr or MemCache `LocalService` log.
 - **Symptom**: `Invalid key <ock.mmc.log_path>` followed by `LoadAndValidateConfig Failed to setup config`.

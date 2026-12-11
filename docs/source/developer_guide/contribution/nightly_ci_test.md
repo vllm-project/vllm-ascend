@@ -346,7 +346,7 @@ starting vLLM or attaching an NPU:
 docker run --rm --entrypoint cat <image> /usr/share/vllm-ascend/build-info.json
 ```
 
-The snapshot includes CANN, PyTorch, TorchNPU, vLLM,
+The snapshot includes CANN, PyTorch, TorchNPU (`framework_pt_adapter`), vLLM,
 vLLM Ascend, Triton Ascend, Mooncake, memfabric, memcache, and FLA NPU. A2,
 A3, and A5 images also report the `flash_attn_npu` version. vLLM and vLLM
 Ascend include their source commit SHA alongside the installed version.

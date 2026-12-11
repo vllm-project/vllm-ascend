@@ -63,8 +63,8 @@ Describe the change and its purpose. For a bug fix, state the symptom and when i
 
 Answer with one of these two lines:
 
-- `No - <what the change is and why users cannot observe it>`
-- `Yes - release_notes/fragments/<PR number>.yaml`
+- `No — <what the change is and why users cannot observe it>`
+- `Yes — release_notes/fragments/<PR number>.yaml`
 
 The answer decides the release note. See [Release note decision](#release-note-decision).
 

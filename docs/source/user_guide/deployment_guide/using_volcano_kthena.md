@@ -1,6 +1,6 @@
 # Using Volcano Kthena
 
-This guide shows how to run **prefill–decode (PD) disaggregation** on Ascend NPUs using **vLLM-Ascend**, with [**Kthena**](https://kthena.volcano.sh/) handling orchestration on Kubernetes. About vLLM support with Kthena, please refer to [Deploy vLLM with Kthena](https://docs.vllm.ai/en/latest/deployment/integrations/kthena/).
+This guide shows how to run **prefill–decode (PD) disaggregation** on Ascend NPUs using **vLLM Ascend**, with [**Kthena**](https://kthena.volcano.sh/) handling orchestration on Kubernetes. About vLLM support with Kthena, please refer to [Deploy vLLM with Kthena](https://docs.vllm.ai/en/latest/deployment/integrations/kthena/).
 
 ---
 
@@ -27,7 +27,7 @@ From the client's perspective, this still looks like a single Chat / Completions
 - `ModelServer` — manages PD groupings and internal routing.
 - `ModelRoute` — exposes a stable model endpoint.
 
-This section uses the `deepseek-ai/DeepSeek-V2-Lite` example, but you can swap in any model supported by vLLM-Ascend.
+This section uses the `deepseek-ai/DeepSeek-V2-Lite` example, but you can swap in any model supported by vLLM Ascend.
 
 ### 2.1 Prerequisites
 
@@ -324,7 +324,7 @@ spec:
 EOF
 ```
 
-The key vLLM-Ascend launch arguments are summarized below:
+The key vLLM Ascend launch arguments are summarized below:
 
 | Argument | Value in this example | Description |
 | --- | --- | --- |
@@ -342,7 +342,7 @@ The fields of `--kv-transfer-config` are:
 
 | Field | Value in this example | Description |
 | --- | --- | --- |
-| `kv_connector` | `MooncakeConnectorV1` | Connector implementation provided by vLLM-Ascend. In Kthena the `mooncake` and `nixl` router types share the same implementation, so either works; this example uses `mooncake` to mirror the name configured here. |
+| `kv_connector` | `MooncakeConnectorV1` | Connector implementation provided by vLLM Ascend. In Kthena the `mooncake` and `nixl` router types share the same implementation, so either works; this example uses `mooncake` to mirror the name configured here. |
 | `kv_buffer_device` | `npu` | Device on which the KV cache buffers are allocated (`npu` for Ascend). |
 | `kv_role` | `kv_producer` (prefill) / `kv_consumer` (decode) | Role in a PD pair: the prefill instance produces and sends KV cache, while the decode instance consumes it. |
 | `kv_rank` | `0` (prefill) / `1` (decode) | Rank identifying each instance of the PD group, so that both sides can be distinguished. |
@@ -385,7 +385,7 @@ spec:
   kvConnector:
     # In Kthena the `mooncake` and `nixl` router types share the same
     # implementation; `mooncake` is used here to mirror the `MooncakeConnectorV1`
-    # configured on the vLLM-Ascend side above.
+    # configured on the vLLM Ascend side above.
     type: mooncake
   workloadSelector:
     matchLabels:
@@ -470,7 +470,7 @@ A successful JSON response confirms that:
 
 - The prefill and decode services are both running on Ascend NPUs.
 - KV transfer between them is working.
-- The Kthena routing layer is correctly fronting the vLLM-Ascend plugin.
+- The Kthena routing layer is correctly fronting the vLLM Ascend plugin.
 
 ---
 
