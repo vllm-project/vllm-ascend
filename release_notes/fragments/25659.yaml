@@ -1,0 +1,6 @@
+pr: 25659
+entries:
+  - category: performance
+    text: Eligible MiniMax-M3.1-Flash DSpark decode configurations on Atlas A3 use less graph memory for the fine-grained draft language-model head.
+    model: MiniMax-M3.1-Flash
+    hardware: [A3]
