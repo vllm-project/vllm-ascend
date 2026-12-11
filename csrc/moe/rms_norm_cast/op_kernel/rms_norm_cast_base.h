@@ -15,6 +15,7 @@ using namespace AscendC;
 #endif
 
 constexpr int32_t NUM_PER_REP_FP32 = 64;
+constexpr int32_t NUM_PER_BLK_FP32 = 8;
 
 template <typename T>
 __aicore__ inline T Min(T left, T right)
@@ -33,47 +34,87 @@ struct IsSame : public FalseType {};
 template <typename Tp>
 struct IsSame<Tp, Tp> : public TrueType {};
 
-__aicore__ inline void ReduceSumCustom(
+// Hazard-free multi-stage vector sum reduction via BlockReduceSum, avoiding
+// dstRepStride=0 RAW stalls on every repeat. `MAX_FOLD_ELEMS` equals
+// (reduce_scratch_floats / 8) * 64:
+//   - 8192  (1024 floats = 4 KiB) for DoubleBuf up to H = 8192
+//   - 16384 (2048 floats = 8 KiB) for Compact up to H = 15360
+//   - 2048  (256  floats = 1 KiB) for Compact extreme H up to 16288
+// `src` may be modified in-place; the scalar sum lands in `dst[0]`.
+template <int32_t MAX_FOLD_ELEMS>
+__aicore__ inline void ReduceSumFast(
     const LocalTensor<float>& dst, const LocalTensor<float>& src,
-    const LocalTensor<float>& work, int32_t count)
+    const LocalTensor<float>& reduce, int32_t count)
 {
-    constexpr uint64_t mask = NUM_PER_REP_FP32;
+    if (count > MAX_FOLD_ELEMS) {
+        for (int32_t off = MAX_FOLD_ELEMS; off < count; off += MAX_FOLD_ELEMS) {
+            const int32_t len = Min(count - off, MAX_FOLD_ELEMS);
+            Add(src, src, src[off], len);
+            PipeBarrier<PIPE_V>();
+        }
+        count = MAX_FOLD_ELEMS;
+    }
+
+    if (count <= NUM_PER_REP_FP32) {
+        WholeReduceSum<float>(dst, src, count, 1, 1, 1, 8);
+        PipeBarrier<PIPE_V>();
+        return;
+    }
+
     const int32_t repeat_times = count / NUM_PER_REP_FP32;
     const int32_t tail_count = count % NUM_PER_REP_FP32;
-    const int32_t body_count = repeat_times * NUM_PER_REP_FP32;
-    BinaryRepeatParams params;
-    params.src0RepStride = ONE_REPEAT_BYTE_SIZE / ONE_BLK_SIZE;
-    params.src0BlkStride = 1;
-    params.src1RepStride = 0;
-    params.src1BlkStride = 1;
-    params.dstRepStride = 0;
-    params.dstBlkStride = 1;
-    Duplicate(work, 0.0f, NUM_PER_REP_FP32);
-    PipeBarrier<PIPE_V>();
-    if (repeat_times > 0) {
-        Add(work, src, work, mask, repeat_times, params);
+    if (tail_count > 0) {
+        Add(src, src, src[repeat_times * NUM_PER_REP_FP32], tail_count, 1, {1, 1, 1, 8, 8, 8});
         PipeBarrier<PIPE_V>();
     }
-    if (tail_count != 0) {
-        Add(work, src[body_count], work, tail_count, 1, params);
+
+    BlockReduceSum<float>(reduce, src, repeat_times, NUM_PER_REP_FP32, 1, 1, 8);
+    PipeBarrier<PIPE_V>();
+    int32_t reduced_elems = repeat_times * NUM_PER_BLK_FP32;
+
+    if (reduced_elems > NUM_PER_REP_FP32) {
+        const int32_t r2 = reduced_elems / NUM_PER_REP_FP32;
+        const int32_t t2 = reduced_elems % NUM_PER_REP_FP32;
+        if (t2 > 0) {
+            Add(reduce, reduce, reduce[r2 * NUM_PER_REP_FP32], t2, 1, {1, 1, 1, 8, 8, 8});
+            PipeBarrier<PIPE_V>();
+        }
+        BlockReduceSum<float>(src, reduce, r2, NUM_PER_REP_FP32, 1, 1, 8);
+        PipeBarrier<PIPE_V>();
+        reduced_elems = r2 * NUM_PER_BLK_FP32;
+
+        if constexpr (MAX_FOLD_ELEMS > 4096) {
+            if (reduced_elems > NUM_PER_REP_FP32) {
+                const int32_t r3 = reduced_elems / NUM_PER_REP_FP32;
+                const int32_t t3 = reduced_elems % NUM_PER_REP_FP32;
+                if (t3 > 0) {
+                    Add(src, src, src[r3 * NUM_PER_REP_FP32], t3, 1, {1, 1, 1, 8, 8, 8});
+                    PipeBarrier<PIPE_V>();
+                }
+                WholeReduceSum<float>(reduce, src, NUM_PER_REP_FP32, r3, 1, 1, 8);
+                PipeBarrier<PIPE_V>();
+                WholeReduceSum<float>(dst, reduce, r3, 1, 1, 1, 8);
+                PipeBarrier<PIPE_V>();
+                return;
+            }
+        }
+        WholeReduceSum<float>(dst, src, reduced_elems, 1, 1, 1, 8);
+        PipeBarrier<PIPE_V>();
+    } else {
+        WholeReduceSum<float>(dst, reduce, reduced_elems, 1, 1, 1, 8);
         PipeBarrier<PIPE_V>();
     }
-    AscendCUtils::SetMask<float>(NUM_PER_REP_FP32);
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
-    if (g_coreType == AIV) {
-        WholeReduceSum<float, false>(dst, work, MASK_PLACEHOLDER, 1, 0, 1, 0);
-    }
-#elif !(defined(__NPU_ARCH__) && __NPU_ARCH__ == 3003)
-    WholeReduceSum<float, false>(dst, work, MASK_PLACEHOLDER, 1, 1, 1,
-                                 DEFAULT_REPEAT_STRIDE);
-#endif
-    PipeBarrier<PIPE_V>();
 }
 
 template <typename T, typename U, typename R>
 __aicore__ inline void DataCopyCustom(
     const U& dst, const R& src, uint32_t count)
 {
+    constexpr uint32_t values_per_block = ONE_BLK_SIZE / sizeof(T);
+    if ((count & (values_per_block - 1u)) == 0u) {
+        DataCopy(dst, src, count);
+        return;
+    }
 #if (defined(__CCE_AICORE__) && __CCE_AICORE__ == 220) || \
     (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3003)
     DataCopyParams params;
@@ -86,10 +127,7 @@ __aicore__ inline void DataCopyCustom(
         DataCopyPad(dst, src, params);
     }
 #else
-    const int32_t values_per_block = ONE_BLK_SIZE / sizeof(T);
-    if (count % values_per_block == 0) {
-        DataCopy(dst, src, count);
-    } else if constexpr (IsSame<U, LocalTensor<T>>::value) {
+    if constexpr (IsSame<U, LocalTensor<T>>::value) {
         DataCopy(dst, src, AlignUp(count, values_per_block));
     } else {
         if (count < values_per_block) {
@@ -99,7 +137,7 @@ __aicore__ inline void DataCopyCustom(
             DataCopy(dst, src, aligned_count);
             SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
-            for (int32_t i = 0; i < values_per_block; ++i) {
+            for (int32_t i = 0; i < static_cast<int32_t>(values_per_block); ++i) {
                 const T value = src.GetValue(count - values_per_block + i);
                 src.SetValue(i, value);
             }

@@ -20,7 +20,7 @@ def _tolerances(dtype: torch.dtype) -> tuple[float, float]:
     reason="RmsNormCast is configured for Ascend A2/A3",
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("num_tokens", [1, 16, 128])
+@pytest.mark.parametrize("num_tokens", [1, 16, 41, 128, 512])
 def test_rms_norm_cast(dtype: torch.dtype, num_tokens: int):
     torch.manual_seed(7)
     hidden_size = 7168
@@ -42,9 +42,45 @@ def test_rms_norm_cast(dtype: torch.dtype, num_tokens: int):
     reason="RmsNormCast is configured for Ascend A2/A3",
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_rms_norm_cast_npu_graph(dtype: torch.dtype):
+@pytest.mark.parametrize(
+    ("num_tokens", "hidden_size"),
+    [
+        (17, 63),
+        (64, 4096),
+        (128, 7170),
+        (128, 8192),
+        (8, 12288),
+        (8, 16288),
+    ],
+)
+def test_rms_norm_cast_edge_shapes(
+    dtype: torch.dtype,
+    num_tokens: int,
+    hidden_size: int,
+):
+    torch.manual_seed(19)
+    epsilon = 1e-6
+    x = torch.randn(num_tokens, hidden_size, dtype=dtype, device="npu")
+    x[0].zero_()
+    gamma = torch.randn(hidden_size, dtype=dtype, device="npu")
+
+    expected, _ = torch_npu.npu_rms_norm(x, gamma, epsilon)
+    actual, actual_fp32 = torch.ops._C_ascend.npu_rms_norm_cast(x, gamma, epsilon)
+
+    rtol, atol = _tolerances(dtype)
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+    torch.testing.assert_close(actual_fp32, actual.float(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="RmsNormCast is configured for Ascend A2/A3",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("num_tokens", [16, 128])
+def test_rms_norm_cast_npu_graph(dtype: torch.dtype, num_tokens: int):
     torch.manual_seed(11)
-    x = torch.randn(16, 7168, dtype=dtype, device="npu")
+    x = torch.randn(num_tokens, 7168, dtype=dtype, device="npu")
     gamma = torch.randn(7168, dtype=dtype, device="npu")
     expected, _ = torch_npu.npu_rms_norm(x, gamma, 1e-6)
 
