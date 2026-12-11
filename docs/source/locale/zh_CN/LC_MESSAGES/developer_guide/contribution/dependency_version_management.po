@@ -88,10 +88,10 @@ msgstr ""
 "`requirements.txt`、`pyproject.toml` 的 `[build-system]` 部分 | |"
 
 msgid ""
-"| flashinfer_ascend_a3 | `requirements.txt` | Linux aarch64 wheel from the "
+"| flashinfer-ascend-a3 | `Dockerfile`, `Dockerfile.openEuler`, `Dockerfile.a3`, `Dockerfile.a3.openEuler` | Linux aarch64 wheel from the "
 "Ascend nightly mirror. A3 only. |"
 msgstr ""
-"| flashinfer_ascend_a3 | `requirements.txt` | 来自昇腾 nightly 镜像源的 Linux "
+"| flashinfer-ascend-a3 | `Dockerfile`, `Dockerfile.openEuler`, `Dockerfile.a3`, `Dockerfile.a3.openEuler` | 来自昇腾 nightly 镜像源的 Linux "
 "aarch64 wheel。仅限 A3。 |"
 
 msgid ""
