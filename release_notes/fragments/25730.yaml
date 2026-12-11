@@ -1,0 +1,8 @@
+pr: 25730
+entries:
+  - category: feature
+    text: >-
+      Users with the HY4 Flash target and DFly adapters can run native Ascend
+      950 prefill/decode separation with packed FP8 KV cache and captured
+      target/draft execution. Existing prefix caching, W4A8 decode and W4A4
+      prefill configurations are supported without new switches.
