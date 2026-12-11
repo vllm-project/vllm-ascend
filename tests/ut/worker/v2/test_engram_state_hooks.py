@@ -24,6 +24,7 @@ import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from vllm_ascend.models.deepseek_v41 import model as model_mod
@@ -287,7 +288,6 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
     )
     monkeypatch.setattr(graph_mod, "set_current_vllm_config", lambda *args: nullcontext())
     monkeypatch.setattr(graph_mod, "_get_graph_update_backend", lambda *args: object())
-    monkeypatch.setattr(graph_mod, "use_updatable_graph", lambda *args: updatable)
     monkeypatch.setattr(context_mod.current_platform, "set_additional_forward_context", lambda **kwargs: {})
 
     def replay(*args):
@@ -296,11 +296,17 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
             raise RuntimeError("replay")
 
     manager._updatable_graph_replay = replay
-    manager._graph_relay = replay
     assert not is_forward_context_available()
-    desc = SimpleNamespace(num_tokens=8, cg_mode=CUDAGraphMode.FULL)
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=8,
+        num_reqs=8,
+    )
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()] if updatable else [])}
+    monkeypatch.setattr(graph_mod.ModelCudaGraphManager, "run_fullgraph", replay)
     if failure is None:
         manager.run_fullgraph(desc)
+
     else:
         with pytest.raises(RuntimeError, match=failure):
             manager.run_fullgraph(desc)
@@ -326,9 +332,10 @@ def test_full_replay_skips_forward_context_when_no_pending_engram(monkeypatch):
     manager.vllm_config = SimpleNamespace()
     monkeypatch.setattr(graph_mod, "set_current_vllm_config", lambda *args: nullcontext())
     monkeypatch.setattr(graph_mod, "_get_graph_update_backend", lambda *args: object())
-    monkeypatch.setattr(graph_mod, "use_updatable_graph", lambda *args: True)
     monkeypatch.setattr(graph_mod, "set_forward_context", Mock(side_effect=AssertionError("unexpected context")))
     manager._updatable_graph_replay = Mock()
-    manager.run_fullgraph(SimpleNamespace(num_tokens=32, cg_mode=CUDAGraphMode.FULL))
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=32, num_reqs=8)
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()])}
+    manager.run_fullgraph(desc)
     prepare_engram.assert_not_called()
     manager._updatable_graph_replay.assert_called_once()

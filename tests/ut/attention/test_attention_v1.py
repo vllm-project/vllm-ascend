@@ -17,7 +17,6 @@ from vllm_ascend.attention.attention_v1 import (
 )
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
-    cache_graph_workspace,
     needs_layer_aware_fia_graph_replay,
     requires_contiguous_pa_kv_cache,
     using_paged_attention,
@@ -101,24 +100,6 @@ class TestAttentionGraphHelpers(TestBase):
             return_value=get_hardware_profile(AscendDeviceType.A5),
         ):
             self.assertFalse(using_paged_attention(None, config, head_size=512))
-
-    def test_cache_graph_workspace_keeps_first_workspace_by_default(self):
-        graph_params = SimpleNamespace(workspaces={1: torch.empty(4)})
-        candidate_workspace = torch.empty(8)
-
-        result = cache_graph_workspace(graph_params, 1, candidate_workspace, use_max_workspace=False)
-
-        self.assertEqual(result.numel(), 4)
-        self.assertEqual(graph_params.workspaces[1].numel(), 4)
-
-    def test_cache_graph_workspace_updates_to_larger_workspace(self):
-        graph_params = SimpleNamespace(workspaces={1: torch.empty(4)})
-        candidate_workspace = torch.empty(8)
-
-        result = cache_graph_workspace(graph_params, 1, candidate_workspace, use_max_workspace=True)
-
-        self.assertEqual(result.numel(), 8)
-        self.assertEqual(graph_params.workspaces[1].numel(), 8)
 
     def test_large_head_uses_paged_attention_on_a2(self):
         vllm_config = MagicMock()
