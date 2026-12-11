@@ -654,11 +654,10 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
    ```shell
    # Host: the reservation is PER HOST, and with the switch on the pages
    # also back the Mooncake client buffer. Reserve at least
-   # (ranks on this host x (global_segment_size + local_buffer_size
-   #  [+ offload/staging buffer, if enabled])) / 2MB (+ headroom).
-   # e.g. 8 ranks x 25GB segments = 102400 pages; 200000 (~400GB) is the
-   # generic default used by the Mooncake launch scripts above and covers a typical
-   # 8-rank A2 node with headroom.
+   # (ranks on this host x (global_segment_size + local_buffer_size)) / 2MB
+   # (+ headroom). e.g. 8 ranks x 25GB segments = 102400 pages; 200000 (~400GB)
+   # is the generic default used by the Mooncake launch scripts above and
+   # covers a typical 8-rank A2 node with headroom.
    echo 200000 > /proc/sys/vm/nr_hugepages
 
    # Verify: HugePages_Total x Hugepagesize must cover the total segment budget
@@ -678,7 +677,7 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
    **Caveats:**
 
    - This whole mechanism requires a Mooncake build with hugepage store support (upstream `v0.3.14` or later; `2MB` / `512MB` / `1GB` page sizes are all available there). Earlier upstream releases do not recognize `MC_STORE_USE_HUGEPAGE` at all: the variable is silently ignored, segments stay on 4KB pages, and the reserved pages go unused — the #21406-style registration instability returns.
-   - The SSD offload staging buffer only joins the HugeTLB path when `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` is also set (Mooncake [PR #5816](https://github.com/kvcache-ai/Mooncake/pull/5816)).
+   - The SSD offload staging buffer does **not** consume reserved huge pages under the `ascend` protocol this guide requires: `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` is ignored for protocol-allocated buffers (the store logs a warning in `CreateStagingBufferAllocator`) and the staging buffer is allocated via `aclrtMallocHost`. Do not size the reservation for the staging buffer; that variable only matters for non-Ascend protocols (Mooncake [PR #5816](https://github.com/kvcache-ai/Mooncake/pull/5816)).
    - `kvpool_envcheck` (A2 `MEM-001`) only verifies free 2MB huge pages, not whether `MC_STORE_USE_HUGEPAGE` is set — a passing envcheck does not guarantee huge pages are actually used.
    - The store also honors `MC_STORE_HUGEPAGE_SIZE` (2MB / 512MB / 1GB page sizes; the cleanup guidance above also clears residual 1GB pages).
    - THP (`enabled=always`) does not substitute for this switch: the host segment reports `THPeligible: 0` (observed in Mooncake [issue #6257](https://github.com/kvcache-ai/Mooncake/issues/6257)).
