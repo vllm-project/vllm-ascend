@@ -798,16 +798,17 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
     ]
 
     # Default (unset env, no connector) keeps LBNHC first.
+    layout_inputs = tuple((specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)).values())
     monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None)
     default_runtime = _make_glm_runtime()
-    assert resolve_kv_cache_layout(default_runtime, worker_layouts, specs.values()) is KVCacheLayout.LBNHC
+    assert resolve_kv_cache_layout(default_runtime, worker_layouts, layout_inputs) is KVCacheLayout.LBNHC
     assert default_runtime.cache_config.kv_cache_layout == "LBNHC"
 
     # Explicit VLLM_KV_CACHE_LAYOUT=HND (used by GLM5.2/GLM5.3 configs) resolves
     # to LBHNC and materializes the same contiguous [B, N, 1, D] views.
     monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", "HND")
     hnd_runtime = _make_glm_runtime(layout=KVCacheLayout.LBHNC)
-    resolved = resolve_kv_cache_layout(hnd_runtime, worker_layouts, specs.values())
+    resolved = resolve_kv_cache_layout(hnd_runtime, worker_layouts, layout_inputs)
     assert resolved is KVCacheLayout.LBHNC
     assert hnd_runtime.cache_config.kv_cache_layout == "LBHNC"
 

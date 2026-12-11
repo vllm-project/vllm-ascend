@@ -1687,15 +1687,7 @@ def _can_use_unified_kv_cache(
         return False
     if not layout.is_block_compact or layout.is_block_outermost:
         return False
-    if any(
-        getattr(spec, "store_on_host", False)
-        for group in kv_cache_config.kv_cache_groups
-        for spec in (
-            group.kv_cache_spec.kv_cache_specs.values()
-            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-            else (group.kv_cache_spec,)
-        )
-    ):
+    if any(getattr(spec, "store_on_host", False) for spec in _get_layer_kv_cache_specs(kv_cache_config).values()):
         return False
     if model_type == "glm_moe_dsa":
         # Multi-group layerwise cache reuse (e.g. GLM-5.2/5.3 with a DSpark/DFlash2
