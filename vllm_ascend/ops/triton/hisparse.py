@@ -106,6 +106,7 @@ def scatter_min_representatives(
     return representatives
 
 
+# Suppress size and alignment specialization so prefill staging sizes share one variant.
 @triton.jit(do_not_specialize=["prefill_hot_rows", "prefill_plan_width"])
 def gather_rows_kernel(
     host_address,
