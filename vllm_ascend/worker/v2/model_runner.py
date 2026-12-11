@@ -23,6 +23,7 @@ from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -78,6 +79,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -184,6 +186,7 @@ class NPUModelRunner(GPUModelRunner):
     max_num_reqs: int
     max_num_tokens: int
     _draft_swa_null_pages_dirty: bool = False
+    _draft_swa_null_zeroer: AscendV2KVBlockZeroer | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
@@ -596,8 +599,8 @@ class NPUModelRunner(GPUModelRunner):
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
         with graph_manager_wrapper(self):
+            self.invalidate_draft_swa_null_pages()
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
-            self._draft_swa_null_pages_dirty = True
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
             max_metadata_reqs = (
@@ -833,7 +836,7 @@ class NPUModelRunner(GPUModelRunner):
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         """Capture decoder and multimodal encoder graphs on Ascend."""
-        self._draft_swa_null_pages_dirty = True
+        self.invalidate_draft_swa_null_pages()
         if hasattr(self, "model_state") and self.model_state.supports_mm_inputs:
             encoder_runner = getattr(self.model_state, "encoder_runner", None)
             encoder_manager = getattr(encoder_runner, "cudagraph_manager", None)
@@ -843,50 +846,109 @@ class NPUModelRunner(GPUModelRunner):
         # EncoderRunner uses vLLM's generic graph_capture(), whose communicator
         # type check expects the CUDA symbol. Temporarily bind that symbol to
         # NPUCommunicator, as is already done for decoder ACL graph capture.
-        with torch_cuda_wrapper(), communicator_switch():
-            if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
-                if profile_only:
-                    raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
-                return super().capture_model()
-            return super().capture_model(profile_only=profile_only)
+        try:
+            with torch_cuda_wrapper(), communicator_switch():
+                if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
+                    if profile_only:
+                        raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
+                    return super().capture_model()
+                return super().capture_model(profile_only=profile_only)
+        finally:
+            # An internal forward may have cleared the flag before a later
+            # capture write. Failed/partial captures invalidate it as well.
+            self.invalidate_draft_swa_null_pages()
 
-    def _clear_draft_swa_null_pages(self) -> None:
-        # Dummy GDN forwards can overwrite reserved block zero in the shared
-        # hybrid cache. Paged attention can load NaNs from masked tiles even though
-        # those tokens cannot contribute to attention.
-        block_tables = getattr(self, "block_tables", None)
-        sliding_window_reach = getattr(block_tables, "_sliding_window_reach", None)
-        block_sizes = getattr(block_tables, "block_sizes", None)
+    def invalidate_draft_swa_null_pages(self) -> None:
+        """Invalidate after cache replacement/remapping or scratch writes.
+
+        Callers must finish writing before the next real forward. This is not
+        a guard against a writer racing with a reader in the same forward.
+        Drop absolute-address metadata too: a new binding may use new storage.
+        """
+        self._draft_swa_null_pages_dirty = True
+        self._draft_swa_null_zeroer = None
+
+    def _clear_draft_swa_null_pages(self) -> bool:
+        """Restore draft null pages; return False if bindings are not ready.
+
+        Reuse the tuple-aware upstream zeroer with a separate, restricted
+        registry. Do not expand the scheduler's recycled-block zeroing scope.
+        Only manager block 0 is reserved. A partially visible ordinary page can
+        hold live K/V for another query and must be left intact.
+        """
+        if not self._draft_swa_null_pages_dirty:
+            return True
+        speculator = getattr(self, "speculator", None)
+        if speculator is None:
+            self._draft_swa_null_pages_dirty = False
+            return True
+        attn_groups = getattr(speculator, "attn_groups", None)
+        if attn_groups is None:
+            return False
+        groups = [
+            group
+            for group_list in attn_groups
+            for group in group_list
+            if isinstance(group.kv_cache_spec, SlidingWindowSpec)
+            and (
+                group.backend is AscendAttentionBackend
+                or group.backend.full_cls_name()
+                == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+            )
+        ]
+        if not groups:
+            self._draft_swa_null_pages_dirty = False
+            return True
+
         kernel_block_sizes = getattr(self, "kernel_block_sizes", None)
         kv_caches = getattr(self, "kv_caches_by_layer", None)
-        if not sliding_window_reach or not block_sizes or not kernel_block_sizes or kv_caches is None:
-            return
+        num_blocks = getattr(getattr(self, "kv_cache_config", None), "num_blocks", 0)
+        if not kernel_block_sizes or kv_caches is None or num_blocks <= 0:
+            return False
 
-        group_count = min(len(sliding_window_reach), len(block_sizes), len(kernel_block_sizes))
-        speculator = getattr(self, "speculator", None)
-        for groups in getattr(speculator, "attn_groups", ()):
-            for group in groups:
-                group_id = group.kv_cache_group_id
-                if (
-                    not 0 <= group_id < group_count
-                    or not sliding_window_reach[group_id]
-                    or kernel_block_sizes[group_id] <= 0
-                    or (
-                        group.backend is not AscendAttentionBackend
-                        and group.backend.full_cls_name()
-                        != ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
-                    )
-                ):
-                    continue
-                # One manager block can span several physical kernel pages.
-                page_count = block_sizes[group_id] // kernel_block_sizes[group_id]
-                for layer_name in group.layer_names:
-                    cache = kv_caches.get(layer_name)
-                    if isinstance(cache, (tuple, list)):
-                        for component in cache[:2]:
-                            if component.is_floating_point():
-                                component[:page_count].zero_()
+        context: dict[str, Any] = {}
+        floating_groups = []
+        # Validate all required layers before launching any clearing. Missing
+        # metadata is not evidence that a sliding-window group is unaffected.
+        for group in groups:
+            group_id = group.kv_cache_group_id
+            if not 0 <= group_id < len(kernel_block_sizes):
+                return False
+            kernel_bs = kernel_block_sizes[group_id]
+            if kernel_bs <= 0 or group.kv_cache_spec.block_size % kernel_bs:
+                return False
+            layer_names = []
+            for layer_name in group.layer_names:
+                cache = kv_caches.get(layer_name)
+                if not isinstance(cache, (tuple, list)) or len(cache) < 2:
+                    return False
+                if any(not isinstance(component, torch.Tensor) or component.numel() == 0 for component in cache[:2]):
+                    return False
+                # Extra components may be checkpoint scales. Only floating
+                # K/V participate in the NaN fix; preserve integers and scales.
+                components = tuple(component if component.is_floating_point() else None for component in cache[:2])
+                if any(component is not None for component in components):
+                    if any(
+                        component is not None and component.device.type != self.device.type for component in components
+                    ):
+                        return False
+                    layer_names.append(layer_name)
+                    context[layer_name] = SimpleNamespace(kv_cache=components)
+            if layer_names:
+                floating_groups.append(replace(group, layer_names=layer_names))
+
+        if floating_groups:
+            self._draft_swa_null_zeroer = AscendV2KVBlockZeroer(
+                self.device,
+                attn_groups_iter=floating_groups,
+                kernel_block_sizes=kernel_block_sizes,
+                static_forward_context=context,
+                num_blocks=num_blocks,
+            )
+            self._draft_swa_null_zeroer.zero_block_ids([0])
+        # Keep dirty on missing bindings or any constructor/launch exception.
         self._draft_swa_null_pages_dirty = False
+        return True
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
     # wave sync keeps running inside the inference-mode context.
@@ -914,10 +976,12 @@ class NPUModelRunner(GPUModelRunner):
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
         dump_forward = dummy_run or scheduler_output.total_num_scheduled_tokens > 0
-        if dummy_run and not skip_attn_for_dummy_run:
-            self._draft_swa_null_pages_dirty = True
-        elif not dummy_run and dump_forward and self._draft_swa_null_pages_dirty:
-            self._clear_draft_swa_null_pages()
+        scratch_forward = (dummy_run or is_profile) and not skip_attn_for_dummy_run
+        if scratch_forward:
+            self.invalidate_draft_swa_null_pages()
+        elif not dummy_run and not is_profile and dump_forward and self._draft_swa_null_pages_dirty:
+            if not self._clear_draft_swa_null_pages():
+                raise RuntimeError("Draft sliding-window null pages cannot be cleared: KV cache bindings are not ready.")
         # Eager PrecisionDebugger is started only for real scheduler steps.
         # Graph dumping is already active from load_model(), so dummy forwards
         # only need to flush the graph dumper below without writing a step.
@@ -951,6 +1015,8 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                if scratch_forward:
+                    self.invalidate_draft_swa_null_pages()
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)

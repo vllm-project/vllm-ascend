@@ -67,3 +67,32 @@ def test_level_two_passes_discardable_storages(worker):
     worker.sleep(level=2)
 
     worker.sleep_mode_backend.suspend.assert_called_once_with(expected)
+
+
+@pytest.mark.parametrize("tags, invalidated", [(None, True), (["kv_cache"], True), (["weights"], False)])
+@pytest.mark.parametrize("fail", [False, True])
+def test_v2_wake_invalidates_only_kv_cache(worker, monkeypatch, tags, invalidated, fail):
+    from vllm_ascend.worker import worker as worker_module
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner._draft_swa_null_pages_dirty = False
+    runner._draft_swa_null_zeroer = object()
+    runner.restore_c8_mxfp_v_scale_caches = MagicMock()
+    worker.model_runner = runner
+    monkeypatch.setattr(worker_module, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(worker_module.global_te, "reregister_buffer", MagicMock())
+
+    def resume(tags):
+        assert runner._draft_swa_null_pages_dirty is invalidated
+        if fail:
+            raise RuntimeError("partial remap")
+
+    worker.sleep_mode_backend.resume.side_effect = resume
+    if fail:
+        with pytest.raises(RuntimeError, match="partial remap"):
+            worker.wake_up(tags)
+    else:
+        worker.wake_up(tags)
+    assert runner._draft_swa_null_pages_dirty is invalidated
+    assert (runner._draft_swa_null_zeroer is None) is invalidated

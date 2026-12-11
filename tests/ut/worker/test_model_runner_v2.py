@@ -117,6 +117,7 @@ def test_metadata_and_dp_skip_scopes_coexist_and_retire(
     monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip
 ):
     runner = _make_runner(need_timing=False)
+    runner._draft_swa_null_pages_dirty = False
     runner.dcp_size = dcp_size
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     active = set()
@@ -163,6 +164,7 @@ def test_metadata_and_dp_skip_scopes_coexist_and_retire(
         assert runner.execute_model(scheduler_output, dummy_run=dummy, is_profile=profile) == "output"
     assert active == set()
     runner.model_state.finish_execution.assert_called_once_with(failed=fail)
+    assert runner._draft_swa_null_pages_dirty is (dummy or profile)
 
     expected = ["forward", ("finish", fail)]
     if not (fail or dummy or profile):

@@ -432,6 +432,13 @@ class NPUWorker(GPUWorker):
         wake_weights = tags is None or "weights" in tags
         if wake_weights:
             self._check_nz_disabled()
+        if tags is None or "kv_cache" in tags:
+            from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+            if isinstance(self.model_runner, NPUModelRunner):
+                # Discarded KV storage can be remapped without a saved copy.
+                # Its previous clean state and address metadata are invalid.
+                self.model_runner.invalidate_draft_swa_null_pages()
         self.sleep_mode_backend.resume(tags)
         if tags is None or "kv_cache" in tags:
             from vllm_ascend.worker.v2.model_runner import NPUModelRunner
