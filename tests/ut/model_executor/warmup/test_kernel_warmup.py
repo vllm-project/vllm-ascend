@@ -18,7 +18,6 @@ from tests.ut.model_executor.warmup.helpers import (
 )
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.ops import tilelang
 from vllm_ascend.ops.triton import rms_norm
 from vllm_ascend.ops.triton.dcp import dcp_a2a, dcp_warmup
 from vllm_ascend.ops.triton.dcp.dcp_jit import DcpJitKernel
@@ -64,25 +63,24 @@ def test_skips_when_jit_warmup_disabled():
 
 @patch.object(kw, "HAS_TRITON", False)
 @pytest.mark.parametrize(
-    ("enabled", "heads", "has_tilelang", "device_type"),
+    ("enabled", "heads", "has_tilelang", "layer_opted_in"),
     [
-        (False, 16, True, AscendDeviceType.A5),
-        (True, 2, True, AscendDeviceType.A5),
-        (True, 4, True, AscendDeviceType.A5),
-        (True, 8, True, AscendDeviceType.A5),
-        (True, 16, True, AscendDeviceType.A5),
-        (True, 32, True, AscendDeviceType.A5),
-        (True, 64, True, AscendDeviceType.A5),
-        (True, 16, False, AscendDeviceType.A5),
-        (True, 16, True, AscendDeviceType.A3),
+        (False, 16, True, True),
+        (True, 2, True, True),
+        (True, 4, True, True),
+        (True, 8, True, True),
+        (True, 16, True, True),
+        (True, 32, True, True),
+        (True, 64, True, True),
+        (True, 16, False, True),
+        (True, 16, True, False),
     ],
 )
-def test_prefill_registers_in_worker_warmup_window(monkeypatch, enabled, heads, has_tilelang, device_type):
+def test_prefill_registers_in_worker_warmup_window(monkeypatch, enabled, heads, has_tilelang, layer_opted_in):
     from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
     from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
 
-    monkeypatch.setattr(tilelang, "HAS_TILELANG", has_tilelang)
-    monkeypatch.setattr(tilelang, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    monkeypatch.setattr(kw, "HAS_TILELANG", has_tilelang)
     worker, registry = _make_worker(enable_jit_warmup=enabled)
     kernel = MagicMock(spec=AscendTileLangJitKernel)
     dim = 128
@@ -93,15 +91,13 @@ def test_prefill_registers_in_worker_warmup_window(monkeypatch, enabled, heads, 
     strides = (state_stride, dim * dim, dim, 1)
     state.stride.side_effect = lambda axis=None: strides if axis is None else strides[axis]
     layer = SimpleNamespace(
-        use_tilelang_kda_prefill=True,
+        use_tilelang_kda_prefill=layer_opted_in,
         tilelang_kda_prefill=None,
         kv_cache=(None, state),
         head_dim=dim,
         local_num_heads=heads,
     )
-    layer.register_tilelang_kda_prefill_warmup = (
-        lambda dtype: Glm5NextLinearAttention.register_tilelang_kda_prefill_warmup(layer, dtype)
-    )
+    layer.register_tilelang_warmup = lambda dtype: Glm5NextLinearAttention.register_tilelang_warmup(layer, dtype)
 
     def register_keys(*args):
         registry.register(kernel, (heads,))
@@ -117,7 +113,7 @@ def test_prefill_registers_in_worker_warmup_window(monkeypatch, enabled, heads, 
     worker.vllm_config.compilation_config.static_forward_context = {"kda": layer}
     registry.warmup = MagicMock()
     kw.kernel_warmup(worker)
-    should_register = enabled and has_tilelang and device_type == AscendDeviceType.A5
+    should_register = enabled and has_tilelang and layer_opted_in
     assert register.call_count == int(should_register)
     assert registry.warmup.call_count == int(should_register)
     if should_register:

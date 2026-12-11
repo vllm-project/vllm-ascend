@@ -569,7 +569,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
         self._project_outside_kda = self.pcp_size == 1 and self.projection_tp is None
 
-    def register_tilelang_kda_prefill_warmup(self, dtype: torch.dtype) -> None:
+    def register_tilelang_warmup(self, dtype: torch.dtype) -> None:
         kv_cache = getattr(self, "kv_cache", None)
         if not self.use_tilelang_kda_prefill or not isinstance(kv_cache, (tuple, list)) or len(kv_cache) != 2:
             return

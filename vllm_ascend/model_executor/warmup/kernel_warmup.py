@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any
 from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend.ops.tilelang import supports_tilelang
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.worker import NPUWorker
@@ -171,7 +171,7 @@ def _register_dcp_warmup(worker: NPUWorker) -> None:
             )
 
 
-def _prune_unlaunchable_registrations(registry, *, tilelang_supported: bool) -> int:
+def _prune_unlaunchable_registrations(registry) -> int:
     """Drop registrations whose kernels cannot compile on NPU.
 
     The upstream base RejectionSampler registers CUDA-only kernels during
@@ -185,7 +185,7 @@ def _prune_unlaunchable_registrations(registry, *, tilelang_supported: bool) -> 
 
         supported_types += (AscendTritonJitKernel,)
 
-    if tilelang_supported:
+    if HAS_TILELANG:
         from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
 
         supported_types += (AscendTileLangJitKernel,)
@@ -207,11 +207,10 @@ def kernel_warmup(worker: NPUWorker) -> None:
     start = time.perf_counter()
     registry = worker.model_runner.jit_warmup_registry
 
-    tilelang_supported = supports_tilelang()
-    if tilelang_supported:
+    if HAS_TILELANG:
         with registry.activate():
             for layer in worker.vllm_config.compilation_config.static_forward_context.values():
-                register = getattr(layer, "register_tilelang_kda_prefill_warmup", None)
+                register = getattr(layer, "register_tilelang_warmup", None)
                 if callable(register):
                     register(worker.vllm_config.model_config.dtype)
 
@@ -228,7 +227,7 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
-    pruned = _prune_unlaunchable_registrations(registry, tilelang_supported=tilelang_supported)
+    pruned = _prune_unlaunchable_registrations(registry)
     if dspark_registered or pruned:
         logger.info(
             "JIT warmup registrations adjusted: %d dspark group(s) added, %d non-Ascend registration(s) pruned.",
