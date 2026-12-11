@@ -40,17 +40,15 @@
 /.github/workflows/ai_review.yml @wangxiyuan
 /.github/workflows/_schedule_ai_review_image_build.yaml @wangxiyuan
 /.github/workflows/dockerfiles/Dockerfile.ai-review @wangxiyuan
-/.github/workflows/scripts/ai_review.py @wangxiyuan
-/.github/workflows/scripts/tests/test_ai_review.py @wangxiyuan
-/.github/agent-review/L1/ @wangxiyuan
-/.github/agent-review/L2/ci/ @zhangxinyuehfad
-/.github/agent-review/L2/doc-quality/ @liqian79
-/.github/agent-review/L2/model-tutorial/ @liqian79
-/.github/agent-review/L2/feature-guide/ @liqian79
-/.github/agent-review/L2/release-note/ @wangxiyuan
-/.github/agent-review/L2/speculative-decoding/ @drslark @slippersss
-/.github/agent-review/L2/triton/ @ShyRa1n
-/.github/agent-review/L2/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
+/.github/agent-review/knowledge/L1/ @wangxiyuan
+/.github/agent-review/knowledge/L2/ci/ @zhangxinyuehfad
+/.github/agent-review/knowledge/L2/doc-quality/ @liqian79
+/.github/agent-review/knowledge/L2/model-tutorial/ @liqian79
+/.github/agent-review/knowledge/L2/feature-guide/ @liqian79
+/.github/agent-review/knowledge/L2/release-note/ @wangxiyuan
+/.github/agent-review/knowledge/L2/speculative-decoding/ @drslark @slippersss
+/.github/agent-review/knowledge/L2/triton/ @ShyRa1n
+/.github/agent-review/knowledge/L2/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
 
 # Dockerfiles
 /Dockerfile* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove

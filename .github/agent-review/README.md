@@ -9,18 +9,21 @@ rules.
 ```text
 .github/agent-review/
 ├── allowlist.txt          # Operators allowed to enable, restart, and clean reviews
-├── domains.yaml           # Maps file path globs to L2 review domains
-├── L0/general.md          # Universal defect checks and do-not-report exclusions
-├── L1/checklist.md        # Project-wide rules distilled from AGENTS.md
-├── L2/<domain>/
-│   ├── checklist.md       # Domain-specific review rules (gated by CODEOWNERS)
-│   └── lessons/*.md       # Optional experience cards (auto-indexed if entries have rule IDs)
-├── context/
-│   └── architecture.md    # Repo module map and upstream inheritance surfaces
-│                          # (at runtime, repo-root AGENTS.md is copied to context/AGENTS.md)
-├── prompts/               # Shared instructions (common_rules.md) and four role contracts
-│                          # (preprocessor.md, lead.md, reviewer.md, reporter.md)
-└── badges/                # Severity badge SVGs shown in PR summaries and findings
+├── config.yaml            # Runtime limits, DSH/Pyright/Serena settings, and doc-rule pins
+├── badges/                # Severity badge SVGs shown in PR summaries and findings
+├── prompts/               # Shared instructions (common_rules.md), PR guide (guide.md),
+│                          # and paired system/user templates (<stage>_{system,user}.md)
+├── knowledge/             # Frozen knowledge base copied to data/knowledge_base/ at runtime
+│   ├── domains.yaml       # Maps file path globs to L2 review domains
+│   ├── L0/general.md      # Universal defect checks and do-not-report exclusions
+│   ├── L1/checklist.md    # Project-wide rules distilled from AGENTS.md
+│   ├── L2/<domain>/
+│   │   ├── checklist.md   # Domain-specific review rules (gated by CODEOWNERS)
+│   │   └── lessons/*.md   # Optional experience cards (auto-indexed if entries have rule IDs)
+│   └── context/
+│       └── architecture.md # Repo module map and upstream inheritance surfaces
+│                           # (at runtime, repo-root AGENTS.md is copied to context/AGENTS.md)
+└── scripts/               # Runner entry point (cli.py), flat modules (config/github_client/auth/validation/runtime/agents/pipeline/publish), and unit tests
 ```
 
 The three documentation domains (`doc-quality`, `model-tutorial`, and
@@ -28,8 +31,9 @@ The three documentation domains (`doc-quality`, `model-tutorial`, and
 private internal repository and are fetched into `L2/<domain>/upstream/` at CI
 runtime.
 
-The workflow and runner script that consume this directory live in
-`.github/workflows/ai_review.yml` and `.github/workflows/scripts/ai_review.py`.
+The workflow that triggers this directory lives in
+`.github/workflows/ai_review.yml`, invoking
+`.github/agent-review/scripts/cli.py`.
 
 ## Requesting a review
 
@@ -61,23 +65,22 @@ Operators are listed in `allowlist.txt`.
 
 Each run goes through three stages using the `dsh` agent CLI:
 
-1. **Preprocessing (low effort):** Freezes the PR (`pr_head`, `pr_base`,
-   `repo_base`), the pinned upstream `vllm` commit, the trusted knowledge base,
-   and all finding threads. It saves the Git patch, Difftastic structural diff,
-   and changed Python symbols, then writes `preprocessor/plan.json` to group
-   related files, findings, and replies. `domains.yaml` suggests L2 checklists
-   by path, and the preprocessor can also pull in other indexed L2 checklists
-   (such as `release-note`) or lesson cards when relevant. If nothing needs a
-   fresh look, CI reuses the previous summary and skips the next two stages.
-2. **Static review (high effort):** Checks the assigned source, tests,
-   workflows, prior findings, and developer replies against L0, L1, and assigned
-   L2 rules. A single group runs directly; multiple groups are dispatched by the
-   lead as native DSH subagents up to `AI_REVIEW_MAX_REVIEWERS` (1–5, default
-   `5`).
-3. **Reporting (low effort):** Combines reviewer notes, assigns final
+1. **Preprocessing (high effort):** Freezes `head/`, `base/`, and (on follow-up)
+   `last/` snapshots of `vllm-ascend` and pinned upstream `vllm`, the trusted
+   knowledge base, and all finding threads. It saves the Git patch, Difftastic
+   structural diff, and changed Python symbols, then writes
+   `agents/preprocessor/plan.json` to group related files, rules, findings, and
+   replies (up to 5 groups). If nothing needs a fresh look, CI reuses the
+   previous summary and skips the next two stages.
+2. **Static review (high effort, PTC + Serena):** Checks the assigned source,
+   tests, workflows, prior findings, and developer replies against assigned L0,
+   L1, and L2 rules using DSH PTC (`run_code`) and read-only Serena MCP
+   navigation. A single group runs directly; multiple groups are dispatched by
+   the lead as native DSH subagents (up to 5 concurrent).
+3. **Reporting (low effort):** Reconciles reviewer notes, assigns final
    severities, and writes status updates and thread replies. Each stage runs
-   `ai_review.py validate` to check its JSON output before finishing. Python
-   then posts the findings or replies and updates the PR summary.
+   `cli.py validate` to self-check its JSON output before finishing.
+   Python then posts the findings or replies and updates the PR summary.
 
 - **Incremental rounds:** Round 1 covers the full PR. Follow-up rounds compare
   against the last published snapshot—using an exact diff when `pr_base` is
@@ -92,11 +95,11 @@ days):
 
 - **Frozen inputs:** PR metadata, prior state, thread history, diffs, Python
   symbol indexes, and the snapshotted knowledge base.
-- **Stage outputs and logs:** `preprocessor/plan.json`, `lead/reviewer-N.json`,
-  `result.json`, publication records, and the full console log (`review.log`).
-  Each stage also saves its rendered prompt, config, `events.jsonl` (including
-  reasoning and tool calls), stderr, final answer, and native DSH session logs
-  (such as `lead/sessions/`).
+- **Stage outputs and logs:** `agents/preprocessor/plan.json`,
+  `agents/lead/reviewer-N.json`, `result.json`, publication records, and the
+  full console log (`review.log`). Each stage also saves its rendered prompt,
+  config, `events.jsonl` (including reasoning and tool calls), stderr, final
+  answer, and native DSH session logs (such as `agents/lead/sessions/`).
 - **Redaction and failure diagnostics:** Before upload, CI masks the literal
   gateway API key in all output files and drops symlinks pointing outside the
   run directory. Both redaction and upload still run when a review fails so
@@ -126,18 +129,19 @@ callers to check, what counts as a violation, and any valid exceptions:
 ## Maintenance rules
 
 - **Owner-gated via CODEOWNERS:** To add rules for a module, create
-  `L2/<domain>/checklist.md`, add a `domains:` entry in `domains.yaml`, and
-  append `/.github/agent-review/L2/<domain>/ @<owners>` to `.github/CODEOWNERS`
-  (later entries win). Editing that domain's rules then requires the same
-  owners' approval as editing the code.
+  `knowledge/L2/<domain>/checklist.md`, add a `domains:` entry in
+  `knowledge/domains.yaml`, and append
+  `/.github/agent-review/knowledge/L2/<domain>/ @<owners>` to
+  `.github/CODEOWNERS` (later entries win). Editing that domain's rules then
+  requires the same owners' approval as editing the code.
 - **Keep rule IDs stable:** Findings cite IDs like `general#slug`, `L1#slug`,
   and `L2-<domain>#slug`. Renaming an ID breaks references from past reviews.
 - **Keep rules statically checkable:** Only add rules the agent can verify by
   reading the PR diff and source code; put runtime-only checks in human review
   docs instead.
 - **Keep domains coarse:** Do not create per-file L2 directories; update the
-  globs in `domains.yaml` instead.
-- **Keep context and lessons tidy:** Update `context/architecture.md` when
-  top-level module boundaries or inheritance contracts change. Optional lesson
-  cards under `L2/<domain>/lessons/*.md` are picked up automatically by the rule
-  index as long as entries follow the rule ID format.
+  globs in `knowledge/domains.yaml` instead.
+- **Keep context and lessons tidy:** Update `knowledge/context/architecture.md`
+  when top-level module boundaries or inheritance contracts change. Optional
+  lesson cards under `knowledge/L2/<domain>/lessons/*.md` are picked up
+  automatically by the rule index as long as entries follow the rule ID format.

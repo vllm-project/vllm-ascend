@@ -27,7 +27,7 @@ jobs:
       )
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: ${{ vars.AI_REVIEW_IMAGE || 'quay.io/ascend-ci/vllm-ascend:ai-review' }}
+      image: quay.io/ascend-ci/vllm-ascend:ai-review
     outputs:
       request: ${{ steps.authorize.outputs.request }}
     steps:
@@ -36,8 +36,7 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: |
-            .github/workflows/scripts/ai_review.py
-            .github/agent-review/allowlist.txt
+            .github/agent-review/
           sparse-checkout-cone-mode: false
 
       - name: Authorize the event before it can affect a running review
@@ -45,14 +44,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
           GH_REPO: ${{ github.repository }}
-        run: python3 .github/workflows/scripts/ai_review.py authorize
+        run: python3 .github/agent-review/scripts/cli.py authorize
 
   review:
     needs: authorize
     if: needs.authorize.outputs.request != ''
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: ${{ vars.AI_REVIEW_IMAGE || 'quay.io/ascend-ci/vllm-ascend:ai-review' }}
+      image: quay.io/ascend-ci/vllm-ascend:ai-review
     # Lightweight actions (push, unlabel, quota reset, waive, clean) finish in authorize.
     # AI review runs execute one at a time per PR.
     # Keep one pending job; a later queued job replaces it without canceling the running job.
@@ -76,7 +75,6 @@ jobs:
           AI_REVIEW_KEY: ${{ secrets.AI_REVIEW_KEY }}
           AI_REVIEW_API: ${{ secrets.AI_REVIEW_API }}
           AI_REVIEW_MODEL: deepseek-v4.1-flash
-          AI_REVIEW_MAX_REVIEWERS: ${{ vars.AI_REVIEW_MAX_REVIEWERS || '5' }}
           DOC_QUALITY_USERNAME: ${{ vars.DOC_QUALITY_USERNAME }}
           DOC_QUALITY_TOKEN: ${{ secrets.DOC_QUALITY_TOKEN }}
         run: |
@@ -84,14 +82,14 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           output="$RUNNER_TEMP/ai-review/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$output"
-          python3 -u .github/workflows/scripts/ai_review.py review 2>&1 | tee "$output/review.log"
+          python3 -u .github/agent-review/scripts/cli.py review 2>&1 | tee "$output/review.log"
 
       - name: Mask the gateway key in the review artifact
         id: redact
         if: always()
         env:
           AI_REVIEW_KEY: ${{ secrets.AI_REVIEW_KEY }}
-        run: python3 .github/workflows/scripts/ai_review.py redact-artifact "$RUNNER_TEMP/ai-review/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        run: python3 .github/agent-review/scripts/cli.py redact-artifact "$RUNNER_TEMP/ai-review/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 
       - name: Upload all review outputs and DSH sessions
         if: always() && steps.redact.outcome == 'success'
