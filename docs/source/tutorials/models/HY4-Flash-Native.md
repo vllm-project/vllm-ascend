@@ -36,9 +36,8 @@ Paired vLLM: `9d86a6a39254f81fc16a0d45b6c1c4c6162f9d27`.
 points without overwriting the minimal adapter's `model.py`/`attention.py`.
 Engram and draft implementations are reused from the two prerequisites. Kernels
 remain in `ops/triton/hy_v4_flash` and `ops/catlass/hy_v4_flash`.
-No setup script, CODEOWNERS, DeepSeek model or common HiSparse C8 implementation
-is changed. Fastokens is aligned to 0.3.6, the paired vLLM's minimum for
-`VLLM_USE_FASTOKENS=1`; no kernel toolchain dependency is added.
+No setup script, dependency declarations, CODEOWNERS, DeepSeek model or common
+HiSparse C8 implementation is changed. Fastokens is disabled for qualification.
 Public changes are the existing guarded cache/graph
 extension hooks, packed-cache budgeting/grouping, model-opted vocabulary/MoE
 hooks, prepared linear inputs and quantization fusion support.
@@ -46,7 +45,7 @@ hooks, prepared linear inputs and quantization fusion support.
 ## Deployment and qualification
 
 Use the current model-specific deployment environment, including CANN 9.3 and a
-compatible Ascend CATLASS 2.3 runtime and Fastokens 0.3.6. This draft requires both preceding PRs;
+compatible Ascend CATLASS 2.3 runtime. This draft requires both preceding PRs;
 installing this split alone does not provide a complete target model.
 
 For the joint validation, use eight 950DT devices: P TP1/DP4 on 0–3 with
@@ -57,8 +56,8 @@ max model length 262144, max sequences 128, batched tokens 16384, memory
 utilization 0.85, expert parallelism, seed 1024 and prefix caching.
 
 P is eager with private Engram storage. D shares Engram tables, uses
-`FULL_DECODE_ONLY` and the existing five-token DFly configuration. Fastokens,
-read-only Decode Engram mapping, native attention and draft graph eligibility
+`FULL_DECODE_ONLY` and the existing five-token DFly configuration. Fastokens is
+disabled (`VLLM_USE_FASTOKENS=0`). Read-only Decode Engram mapping, native attention and draft graph eligibility
 follow the established deployment. Enable no profiler during formal measurement.
 The public Mooncake connector needs the actual per-device communication descriptor
 exported before each rank starts. Keep deployment paths and host EIDs local to

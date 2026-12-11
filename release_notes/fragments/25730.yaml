@@ -6,4 +6,3 @@ entries:
       950 prefill/decode separation with packed FP8 KV cache and captured
       target/draft execution. Existing prefix caching, W4A8 decode and W4A4
       prefill configurations are supported without new switches.
-      Fastokens is aligned to 0.3.6 for the paired vLLM's optional fast tokenizer.
