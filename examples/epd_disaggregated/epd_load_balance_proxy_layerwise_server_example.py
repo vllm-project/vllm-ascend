@@ -104,9 +104,10 @@ import ipaddress
 import math
 import os
 import uuid
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from contextlib import aclosing, asynccontextmanager
+from dataclasses import dataclass, field
 
+import anyio
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -126,6 +127,7 @@ except ImportError:
 
 # These failures occur before HTTPX can send the POST to the model server.
 _BEFORE_DISPATCH_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+_DEFAULT_PREFILL_TIMEOUT_SECONDS = 300.0
 
 
 @dataclass
@@ -135,6 +137,87 @@ class PendingPrefill:
     api: str
     transfer_params: dict | None = None
     dispatch: asyncio.Task[None] | None = None
+    failed: asyncio.Event = field(default_factory=asyncio.Event)
+    error: Exception | None = None
+
+    def record_result(self, task: asyncio.Task[None]) -> None:
+        if not task.cancelled():
+            self.error = task.exception()
+            if self.error is not None:
+                self.failed.set()
+
+
+def _upstream_http_error(stage: str, exc: Exception) -> HTTPException:
+    if isinstance(exc, HTTPException):
+        return exc
+    if isinstance(exc, httpx.TimeoutException):
+        return HTTPException(status_code=504, detail=f"Timed out waiting for the {stage} stage")
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return HTTPException(
+            status_code=status if 400 <= status < 600 else 502,
+            detail=f"The {stage} stage rejected the request",
+        )
+    if isinstance(exc, httpx.RequestError):
+        return HTTPException(status_code=502, detail=f"Could not complete the {stage} request")
+    return HTTPException(status_code=500, detail=f"The {stage} stage failed")
+
+
+class _UpstreamStreamingResponse(StreamingResponse):
+    """Check the first upstream bytes before committing status, and always close the stream."""
+
+    async def stream_response(self, send) -> None:
+        try:
+            first = await anext(self.body_iterator, b"")
+        except (HTTPException, httpx.HTTPError) as exc:
+            failure = _upstream_http_error("decode", exc)
+            response = JSONResponse(
+                {"detail": failure.detail}, status_code=failure.status_code, headers=failure.headers
+            )
+            await send({"type": "http.response.start", "status": response.status_code, "headers": response.raw_headers})
+            await send({"type": "http.response.body", "body": response.body})
+            return
+        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+        if first:
+            await send({"type": "http.response.body", "body": first, "more_body": True})
+        async for chunk in self.body_iterator:
+            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Starlette can stop while the generator is suspended at a yield.
+            # Shield cleanup from its disconnect cancellation scope.
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+
+async def _watch_prefill_failure(chunks, pending: PendingPrefill | None):
+    """Stop D's HTTP request as soon as its associated P dispatch fails."""
+    failed = asyncio.create_task(pending.failed.wait()) if pending is not None else None
+    next_chunk = None
+    try:
+        while True:
+            next_chunk = asyncio.create_task(anext(chunks))
+            tasks = (next_chunk, failed) if failed is not None else (next_chunk,)
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if failed in done:
+                assert pending is not None and pending.error is not None
+                raise _upstream_http_error("prefill", pending.error)
+            try:
+                chunk = next_chunk.result()
+            except StopAsyncIteration:
+                return
+            yield chunk
+    finally:
+        with anyio.CancelScope(shield=True):
+            tasks = [task for task in (next_chunk, failed) if task is not None]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await chunks.aclose()
 
 
 class ServerState:
@@ -310,9 +393,17 @@ def parse_args():
     parser.add_argument(
         "--retry-delay", type=float, default=0.001, help="Base delay (seconds) for exponential backoff retries"
     )
+    parser.add_argument(
+        "--prefill-timeout-seconds",
+        type=float,
+        default=_DEFAULT_PREFILL_TIMEOUT_SECONDS,
+        help="Positive total timeout for a prefill dispatch, including retries (seconds)",
+    )
     args = parser.parse_args()
     if args.max_retries < 1:
         parser.error("--max-retries must be at least 1")
+    if not math.isfinite(args.prefill_timeout_seconds) or args.prefill_timeout_seconds <= 0:
+        parser.error("--prefill-timeout-seconds must be finite and greater than 0")
     if len(args.pd_hosts) != len(args.pd_ports):
         raise ValueError("Number of pd hosts must match number of pd ports")
     if len(args.prefiller_hosts) != len(args.prefiller_ports):
@@ -615,10 +706,13 @@ async def _handle_completions(api: str, request: Request):
                 max_retries=global_args.max_retries,
                 base_delay=global_args.retry_delay,
             )
+        except httpx.HTTPError as exc:
+            raise _upstream_http_error("encode", exc) from exc
         finally:
             proxy_state.release_encoder(encoder_idx, encoder_score)
 
     async def generate_stream():
+        pending = None
         if proxy_state.pds:
             idx = proxy_state.select_pd(token_score)
             client = proxy_state.pds[idx].client
@@ -628,7 +722,8 @@ async def _handle_completions(api: str, request: Request):
             idx = proxy_state.select_decoder(decoder_score)
             client = proxy_state.decoders[idx].client
             request_id_api = get_api_request_id(api, request_id)
-            proxy_state.req_data_dict[request_id_api] = PendingPrefill(req_data, token_score, api)
+            pending = PendingPrefill(req_data, token_score, api)
+            proxy_state.req_data_dict[request_id_api] = pending
             payload = {
                 **req_data,
                 "kv_transfer_params": {
@@ -638,7 +733,7 @@ async def _handle_completions(api: str, request: Request):
                 },
             }
         try:
-            async for chunk in stream_service_response_with_retry(
+            chunks = stream_service_response_with_retry(
                 client,
                 api,
                 payload,
@@ -646,8 +741,10 @@ async def _handle_completions(api: str, request: Request):
                 global_args.max_retries,
                 global_args.retry_delay,
                 consumes_cache=not proxy_state.pds or bool(encoder_score and proxy_state.encoders),
-            ):
-                yield chunk
+            )
+            async with aclosing(_watch_prefill_failure(chunks, pending)) as watched:
+                async for chunk in watched:
+                    yield chunk
         finally:
             if proxy_state.pds:
                 proxy_state.release_pd(idx, token_score)
@@ -656,9 +753,10 @@ async def _handle_completions(api: str, request: Request):
                 proxy_state.release_decoder(idx, decoder_score)
                 if pending.dispatch is not None:
                     pending.dispatch.cancel()
-                    await asyncio.gather(pending.dispatch, return_exceptions=True)
+                    with anyio.CancelScope(shield=True):
+                        await asyncio.gather(pending.dispatch, return_exceptions=True)
 
-    return StreamingResponse(
+    return _UpstreamStreamingResponse(
         generate_stream(), media_type="text/event-stream" if req_data.get("stream") else "application/json"
     )
 
@@ -722,22 +820,20 @@ async def send_request_to_service(
 async def _dispatch_prefill(pending: PendingPrefill, params: dict) -> None:
     prefiller_idx = proxy_state.select_prefiller(pending.token_score)
     try:
-        await send_request_to_service(
-            proxy_state.prefillers[prefiller_idx].client,
-            prefiller_idx,
-            pending.api,
-            {**pending.payload, "kv_transfer_params": params},
-            get_origin_request_id(pending.api, params["request_id"]),
-            max_retries=global_args.max_retries,
-            base_delay=global_args.retry_delay,
-        )
-    except httpx.TimeoutException as exc:
+        with anyio.fail_after(getattr(global_args, "prefill_timeout_seconds", _DEFAULT_PREFILL_TIMEOUT_SECONDS)):
+            await send_request_to_service(
+                proxy_state.prefillers[prefiller_idx].client,
+                prefiller_idx,
+                pending.api,
+                {**pending.payload, "kv_transfer_params": params},
+                get_origin_request_id(pending.api, params["request_id"]),
+                max_retries=global_args.max_retries,
+                base_delay=global_args.retry_delay,
+            )
+    except TimeoutError as exc:
         raise HTTPException(status_code=504, detail="Timed out waiting for the prefill stage") from exc
-    except httpx.HTTPStatusError as exc:
-        status = exc.response.status_code if exc.response.is_client_error else 502
-        raise HTTPException(status_code=status, detail="Prefill stage rejected the handoff") from exc
-    except httpx.RequestError as exc:
-        raise HTTPException(status_code=502, detail="Could not complete the prefill handoff") from exc
+    except httpx.HTTPError as exc:
+        raise _upstream_http_error("prefill", exc) from exc
     finally:
         proxy_state.release_prefiller(prefiller_idx, pending.token_score)
         proxy_state.release_prefiller_kv(prefiller_idx, pending.token_score)
@@ -753,6 +849,7 @@ async def metaserver(request: Request):
     if pending.dispatch is None:
         pending.transfer_params = params
         pending.dispatch = asyncio.create_task(_dispatch_prefill(pending, params))
+        pending.dispatch.add_done_callback(pending.record_result)
     elif pending.transfer_params != params:
         raise HTTPException(status_code=409, detail="Conflicting KV transfer parameters for the active decode request")
     await asyncio.shield(pending.dispatch)

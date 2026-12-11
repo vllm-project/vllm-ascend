@@ -325,6 +325,49 @@ remaining tasks when the deadline expires. Zero preserves Uvicorn's default
 graceful shutdown. The ASGI response releases the in-flight gauge on
 completion or disconnect.
 
+The EPD test infrastructure records the complete discovered process tree,
+exit codes where available, forced kills, and surviving processes. The
+graceful-shutdown test rejects a worker that required SIGKILL even if its API
+server returned zero, including force-kill diagnostics from the API's own
+process manager. Set vLLM `--shutdown-timeout 30` to give its engine process
+time to finish; the upstream default of zero can immediately escalate to a
+kill. An unavailable descendant exit code is recorded as
+unknown, rather than treated as proof of a graceful exit.
+
+### Layerwise failure containment
+
+The layerwise proxy has a separate `--prefill-timeout-seconds` option with a
+positive finite default of 300 seconds. Its original D response watches the P
+dispatch, so a failed or timed-out callback terminates the client request and
+releases proxy routing state. It waits for the first backend response byte
+before sending HTTP 200, for both streaming and non-streaming requests.
+
+`MooncakeLayerwiseConnector` checks metaserver HTTP status and retries only
+connection-establishment failures. Its typed additional configuration
+`kv_transfer_timeout_seconds` defaults to 360 seconds and bounds pending D
+receives as well as metaserver calls. The existing one-second side-channel
+timeout only bounds individual messages; it cannot cover a transfer that
+never starts, which is why the separate receive deadline is needed.
+
+An HTTP failure does not establish that remote writes have drained. On a
+callback failure, producer failure notification or receive deadline, the D engine stops and must be restarted;
+it does not mark the allocation complete or reuse its blocks. Other requests
+on that instance are interrupted. This deliberately requires instance recovery
+until the protocol can acknowledge cancellation and fence late remote writes.
+A failure notification from one P rank does not prove that other P ranks have
+stopped writing. It therefore follows the same instance-recovery path instead
+of asking D to recompute into the possibly active allocation.
+Choose a receive deadline above the proxy deadline and the maximum expected
+queue plus prefill time. The failure tests must verify engine termination and
+resource cleanup, not merely an HTTP error.
+
+During worker shutdown, layerwise send/receive threads stop before memory is
+unregistered. The worker waits for both KV and EC connector shutdown before
+releasing layerwise KV registrations and staging buffers, because those
+connectors can share the transfer engine. Model cache release follows this
+step. A failed thread join or memory unregistration prevents model memory
+release; the shared transfer engine is not independently destroyed by KV.
+
 ### Logging
 
 The proxy logs a request ID for every client request and each stage transition,
@@ -340,6 +383,14 @@ report. Install `regex` to parse a saved run or use `--help` on a CPU-only machi
   stdout file with `--bench-output` without running anything. Stage metrics
   come from the reference proxy `/metrics` (`--proxy-metrics-url`) or from a
   JSON list of `{stage, seconds}` rows (`--stage-metrics-json`).
+- **Time window**: live stage histograms are sampled before and after the
+  benchmark command. Counts, sums and cumulative buckets are subtracted before
+  calculating latency. The interval includes benchmark readiness/warmup and
+  requires a dedicated proxy. Missing, decreasing or inconsistent counters
+  suppress the affected measurement with an explanatory note. A restart whose
+  new counters already exceed the old snapshot cannot be detected without an
+  instance identifier. Saved stdout and dry-run do not scrape live stage
+  metrics; provide matching saved samples with `--stage-metrics-json` instead.
 - **Reporting rules**: a value that was not measured renders as `未采集`. A
   missing histogram, a missing `+Inf` bucket or an unparsable field is never
   replaced by a mean. P50/P99 read from `/metrics` are Prometheus histogram

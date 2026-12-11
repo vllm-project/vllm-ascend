@@ -22,6 +22,9 @@ Reporting rules:
   note, so readers must check this field instead of the presence of a command.
 - P50/P99 parsed from a Prometheus endpoint are histogram bucket upper bounds,
   not exact quantiles, and the report states that next to the table.
+- Online proxy stage metrics are differences between snapshots surrounding the
+  benchmark command. Missing or reset counters leave them unmeasured. A live
+  endpoint cannot supply stage metrics for a saved --bench-output or --dry-run.
 - ec_transfer_bytes collected from --ec-shared-storage-path is the sum of the
   *.safetensors file sizes at report time, not the bytes moved by this run.
 
@@ -48,6 +51,7 @@ import math
 import os
 import subprocess
 import urllib.parse
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
@@ -63,6 +67,8 @@ ERROR_EXIT_CODE = 2
 REGRESSION_EXIT_CODE = 1
 STAGE_PERCENTILE_EXACT = "exact"
 STAGE_PERCENTILE_BUCKET = "prometheus_bucket_upper_bound"
+STAGE_SCOPE_INTERVAL = "benchmark_command_interval"
+STAGE_SCOPE_PROVIDED = "provided_rows"
 BENCHMARK_OUTCOME_COMPLETED = "completed"
 BENCHMARK_OUTCOME_FAILED = "failed"
 BENCHMARK_OUTCOME_TIMEOUT = "timeout"
@@ -235,30 +241,41 @@ def _bucket_percentile(
     return None
 
 
-def parse_proxy_metrics(text: str) -> dict[str, dict[str, float | int | None]]:
-    """Summarize EPD proxy stage histograms (epd_stage_seconds_* metrics)."""
-    counts: dict[str, int] = {}
-    sums: dict[str, float] = {}
-    buckets: dict[str, list[tuple[float | None, int]]] = {}
+@dataclass
+class _StageHistogram:
+    count: float | None = None
+    total: float | None = None
+    buckets: dict[float, float] = field(default_factory=dict)
+
+
+def _parse_proxy_histograms(text: str) -> dict[str, _StageHistogram]:
+    histograms: dict[str, _StageHistogram] = {}
     for match in _STAGE_TOTAL_PATTERN.finditer(text):
         kind, stage, raw_value = match.groups()
+        histogram = histograms.setdefault(stage, _StageHistogram())
         if kind == "count":
-            counts[stage] = int(float(raw_value))
+            histogram.count = float(raw_value)
         else:
-            sums[stage] = float(raw_value)
+            histogram.total = float(raw_value)
     for match in _STAGE_BUCKET_PATTERN.finditer(text):
         stage, raw_bound, raw_count = match.groups()
-        bound = None if raw_bound == "+Inf" else float(raw_bound)
-        # Prometheus writes integer counters, but exporters/rewriters may emit 4.0.
-        buckets.setdefault(stage, []).append((bound, int(float(raw_count))))
+        histogram = histograms.setdefault(stage, _StageHistogram())
+        histogram.buckets[float(raw_bound)] = float(raw_count)
+    return histograms
+
+
+def _summarize_proxy_histograms(
+    histograms: dict[str, _StageHistogram],
+) -> dict[str, dict[str, float | int | None]]:
     stages: dict[str, dict[str, float | int | None]] = {}
-    for stage in sorted(set(counts) | set(buckets)):
-        ordered_buckets = sorted(buckets.get(stage, []), key=lambda item: math.inf if item[0] is None else item[0])
-        bucket_total = next((cumulative for bound, cumulative in ordered_buckets if bound is None), None)
-        count = counts.get(stage, bucket_total)
-        stage_sum = sums.get(stage)
+    for stage, histogram in sorted(histograms.items()):
+        ordered_buckets = [
+            (None if bound == math.inf else bound, int(count)) for bound, count in sorted(histogram.buckets.items())
+        ]
+        count = histogram.count if histogram.count is not None else histogram.buckets.get(math.inf)
+        stage_sum = histogram.total
         stages[stage] = {
-            "count": count,
+            "count": int(count) if count is not None else None,
             # The exporter may expose only part of the histogram; a missing sum
             # stays unmeasured instead of turning into 0.0.
             "mean_ms": stage_sum / count * MILLISECONDS_PER_SECOND if count and stage_sum is not None else None,
@@ -266,6 +283,66 @@ def parse_proxy_metrics(text: str) -> dict[str, dict[str, float | int | None]]:
             "p99_ms": _bucket_percentile(ordered_buckets, P99_QUANTILE),
         }
     return stages
+
+
+def parse_proxy_metrics(text: str) -> dict[str, dict[str, float | int | None]]:
+    """Summarize one cumulative snapshot; it is not scoped to a benchmark run."""
+    return _summarize_proxy_histograms(_parse_proxy_histograms(text))
+
+
+def _validate_histogram(histogram: _StageHistogram, stage: str) -> None:
+    """Reject incomplete, reset or inconsistent counters before computing deltas."""
+    if histogram.count is None or histogram.total is None or math.inf not in histogram.buckets:
+        raise ValueError(f"{stage}: incomplete histogram (count, sum and +Inf bucket are required)")
+    counters = [histogram.count, *histogram.buckets.values()]
+    if any(not math.isfinite(value) or value < 0 or not value.is_integer() for value in counters):
+        raise ValueError(f"{stage}: invalid or reset histogram counters")
+    if not math.isfinite(histogram.total) or histogram.total < 0:
+        raise ValueError(f"{stage}: invalid or reset histogram sum")
+    if any(math.isnan(bound) or bound < 0 for bound in histogram.buckets):
+        raise ValueError(f"{stage}: invalid histogram bucket boundary")
+    counts = [value for _, value in sorted(histogram.buckets.items())]
+    if counts != sorted(counts) or counts[-1] != histogram.count:
+        raise ValueError(f"{stage}: inconsistent cumulative histogram buckets")
+    if histogram.count == 0 and histogram.total != 0:
+        raise ValueError(f"{stage}: nonzero histogram sum without observations")
+
+
+def parse_proxy_metrics_delta(before: str, after: str) -> dict[str, dict[str, float | int | None]]:
+    """Summarize only observations between two complete proxy snapshots.
+
+    The reference proxy creates stages lazily. A valid empty histogram family
+    before the command therefore means zero observations, whereas an empty or
+    unavailable HTTP response cannot establish that baseline.
+    """
+    snapshots = [_parse_proxy_histograms(text) for text in (before, after)]
+    for label, text, snapshot in zip(("before", "after"), (before, after), snapshots):
+        if not snapshot and "# TYPE epd_stage_seconds histogram" not in text.splitlines():
+            raise ValueError(f"{label} snapshot has no EPD histogram family")
+        for stage, histogram in snapshot.items():
+            _validate_histogram(histogram, f"{label} {stage}")
+    previous, current = snapshots
+    disappeared = previous.keys() - current.keys()
+    if disappeared:
+        raise ValueError(f"after snapshot lost stages (counter reset or incomplete scrape): {sorted(disappeared)}")
+    deltas: dict[str, _StageHistogram] = {}
+    for stage, histogram in current.items():
+        initial = previous.get(stage)
+        if initial is None:
+            initial = _StageHistogram(0.0, 0.0, dict.fromkeys(histogram.buckets, 0.0))
+        if initial.buckets.keys() != histogram.buckets.keys():
+            raise ValueError(f"{stage}: histogram bucket boundaries changed between snapshots")
+        # Both snapshots have been validated, so their totals are present.
+        assert histogram.count is not None and initial.count is not None
+        assert histogram.total is not None and initial.total is not None
+        delta = _StageHistogram(
+            histogram.count - initial.count,
+            histogram.total - initial.total,
+            {bound: value - initial.buckets[bound] for bound, value in histogram.buckets.items()},
+        )
+        _validate_histogram(delta, f"{stage} delta")
+        deltas[stage] = delta
+    return _summarize_proxy_histograms(deltas)
 
 
 def _numeric(value: Any) -> float | None:
@@ -411,6 +488,14 @@ def render_markdown(report: dict[str, Any]) -> str:
         "## Stage metrics (encode / prefill / decode)",
         "",
     ]
+    if report.get("stage_metrics_scope") == STAGE_SCOPE_INTERVAL:
+        lines += [
+            "Scope: the benchmark command interval (after minus before), including readiness/warmup "
+            "requests and any other traffic during that interval.",
+            "",
+        ]
+    elif report.get("stage_metrics_scope") == STAGE_SCOPE_PROVIDED:
+        lines += ["Scope: user-supplied stage rows; their time window is defined by the input file.", ""]
     if stages:
         lines += [
             "| Stage | Count | Mean (ms) | P50 (ms) | P99 (ms) | Status |",
@@ -536,7 +621,9 @@ def _build_bench_command(args: argparse.Namespace) -> list[str]:
     return command
 
 
-def _load_stage_metrics(args: argparse.Namespace) -> tuple[dict[str, Any], str | None]:
+def _load_stage_metrics(
+    args: argparse.Namespace, before_proxy_metrics: str | None = None
+) -> tuple[dict[str, Any], str | None]:
     """Return the stage summary and how its percentiles were obtained."""
     if args.stage_metrics_json:
         rows = json.loads(Path(args.stage_metrics_json).read_text(encoding="utf-8"))
@@ -544,7 +631,10 @@ def _load_stage_metrics(args: argparse.Namespace) -> tuple[dict[str, Any], str |
             raise ValueError("--stage-metrics-json must contain a JSON list of {stage, seconds} rows")
         return aggregate_stage_metrics(rows), STAGE_PERCENTILE_EXACT
     if args.proxy_metrics_url:
-        return parse_proxy_metrics(_fetch_text(args.proxy_metrics_url)), STAGE_PERCENTILE_BUCKET
+        if before_proxy_metrics is None:
+            raise ValueError("before proxy snapshot unavailable; cumulative metrics cannot represent this run")
+        after = _fetch_text(args.proxy_metrics_url)
+        return parse_proxy_metrics_delta(before_proxy_metrics, after), STAGE_PERCENTILE_BUCKET
     return {}, None
 
 
@@ -652,8 +742,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_BENCH_TIMEOUT_SECONDS,
         help="Kill the benchmark and exit 2 after this many seconds (default: 7200)",
     )
-    parser.add_argument("--proxy-metrics-url", default=None, help="EPD proxy /metrics URL for stage metrics")
-    parser.add_argument("--stage-metrics-json", default=None, help="JSON list of {stage, seconds} rows")
+    parser.add_argument(
+        "--proxy-metrics-url",
+        default=None,
+        help="EPD proxy /metrics URL; take before/after deltas for an executed benchmark (not saved output/dry-run)",
+    )
+    parser.add_argument(
+        "--stage-metrics-json",
+        default=None,
+        help="JSON list of {stage, seconds} rows, with a caller-defined time window",
+    )
     parser.add_argument("--ec-shared-storage-path", default=None, help="ExampleConnector shared dir for EC bytes")
     parser.add_argument("--ec-transfer-bytes", type=int, default=None, help="Manually measured EC transfer bytes")
     parser.add_argument("--hbm-peak-gb", type=float, default=None, help="Manually measured HBM peak in GB")
@@ -671,6 +769,8 @@ def main(argv: list[str] | None = None) -> int:
     command = _build_bench_command(args)
     exit_code = 0
     benchmark_outcome = BENCHMARK_OUTCOME_COMPLETED
+    before_proxy_metrics: str | None = None
+    live_proxy_metrics = bool(args.proxy_metrics_url and not args.stage_metrics_json)
 
     if args.bench_output:
         benchmark_outcome = BENCHMARK_OUTCOME_PARSED_OUTPUT
@@ -686,6 +786,11 @@ def main(argv: list[str] | None = None) -> int:
         text = ""
         notes.append("dry-run: the benchmark command was not executed and no numbers were produced")
     else:
+        if live_proxy_metrics:
+            try:
+                before_proxy_metrics = _fetch_text(args.proxy_metrics_url)
+            except (OSError, OverflowError, RuntimeError, ValueError) as exc:
+                notes.append(f"before proxy snapshot was not collected: {exc}")
         try:
             completed = subprocess.run(
                 command,
@@ -735,12 +840,30 @@ def main(argv: list[str] | None = None) -> int:
         benchmark = parse_bench_output("")
     stages: dict[str, Any] = {}
     stage_percentile_source: str | None = None
+    stage_metrics_scope: str | None = None
     stages_collected = True
-    try:
-        stages, stage_percentile_source = _load_stage_metrics(args)
-    except (OSError, OverflowError, RuntimeError, ValueError) as exc:
+    if live_proxy_metrics and (args.bench_output or args.dry_run):
         stages_collected = False
-        notes.append(f"stage metrics were not collected: {exc}")
+        notes.append(
+            "live proxy stage metrics were not collected: saved output/dry-run has no matching before/after "
+            "benchmark interval; a current cumulative snapshot belongs to the proxy lifetime, not that run. "
+            "Use --stage-metrics-json for saved stage measurements."
+        )
+    else:
+        try:
+            stages, stage_percentile_source = _load_stage_metrics(args, before_proxy_metrics)
+            if stage_percentile_source == STAGE_PERCENTILE_BUCKET:
+                stage_metrics_scope = STAGE_SCOPE_INTERVAL
+                notes.append(
+                    "Proxy stage deltas require a dedicated, continuously running proxy. Counter decreases or "
+                    "inconsistent snapshots are rejected; a restart whose new counters already exceed the old "
+                    "values cannot be detected without a proxy instance identifier."
+                )
+            elif stage_percentile_source == STAGE_PERCENTILE_EXACT:
+                stage_metrics_scope = STAGE_SCOPE_PROVIDED
+        except (OSError, OverflowError, RuntimeError, ValueError) as exc:
+            stages_collected = False
+            notes.append(f"stage metrics were not collected: {exc}")
     if stages_collected and not stages:
         if args.proxy_metrics_url:
             notes.append(f"no epd_stage_seconds_* metrics found at {args.proxy_metrics_url}")
@@ -770,6 +893,7 @@ def main(argv: list[str] | None = None) -> int:
         "benchmark": benchmark,
         "stages": stages,
         "stage_percentile_source": stage_percentile_source,
+        "stage_metrics_scope": stage_metrics_scope,
         "ec_transfer_bytes": ec_transfer_bytes,
         "hbm_peak_gb": args.hbm_peak_gb,
         "comparison": None,

@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -18,6 +19,14 @@ def make_request(payload):
 
 def test_zero_attempts_rejected(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["proxy", "--max-retries", "0"])
+    with pytest.raises(SystemExit) as error:
+        proxy.parse_args()
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("timeout", ["0", "-1", "nan", "inf"])
+def test_invalid_prefill_timeout_rejected(monkeypatch, timeout):
+    monkeypatch.setattr(sys, "argv", ["proxy", "--prefill-timeout-seconds", timeout])
     with pytest.raises(SystemExit) as error:
         proxy.parse_args()
     assert error.value.code == 2
@@ -183,8 +192,9 @@ def test_failed_encode_releases_scores(monkeypatch, state):
         monkeypatch.setattr(
             proxy, "send_request_to_encode_service", AsyncMock(side_effect=httpx.ReadError("encoder offline"))
         )
-        with pytest.raises(httpx.ReadError):
+        with pytest.raises(HTTPException) as error:
             await proxy._handle_completions("/chat/completions", make_request({"messages": []}))
+        assert error.value.status_code == 502
         assert routing.encoders[0].active_tokens == 0
         assert routing.req_data_dict == {}
 
@@ -205,5 +215,289 @@ def test_interrupted_stream_is_not_replayed():
             with pytest.raises(httpx.ReadError):
                 await anext(stream)
         assert handler.call_count == 1
+
+    asyncio.run(check())
+
+
+@pytest.fixture
+def http_routing(monkeypatch):
+    @asynccontextmanager
+    async def configure(handler, *, combined=False, prefill_timeout=1):
+        routing = proxy.ProxyState(
+            [] if combined else [("prefill", 1)],
+            [] if combined else [("decode", 1)],
+            pd_instances=[("pd", 1)] if combined else [],
+        )
+        peers = routing.prefillers + routing.decoders + routing.pds
+        for peer in peers:
+            await peer.client.aclose()
+            peer.client = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url=peer.url)
+        monkeypatch.setattr(proxy, "proxy_state", routing)
+        monkeypatch.setattr(
+            proxy,
+            "global_args",
+            SimpleNamespace(
+                host="proxy", port=1, max_retries=1, retry_delay=0, prefill_timeout_seconds=prefill_timeout
+            ),
+            raising=False,
+        )
+        try:
+            yield routing
+        finally:
+            await asyncio.gather(*(peer.client.aclose() for peer in peers))
+
+    return configure
+
+
+def assert_routing_released(routing):
+    assert routing.req_data_dict == {}
+    for peer in routing.prefillers + routing.decoders + routing.pds:
+        assert peer.active_tokens == peer.active_kv_cache == 0
+
+
+@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("failure", [400, 503, "connection", "timeout"])
+def test_asgi_preserves_backend_error_before_headers(http_routing, combined, stream, failure):
+    async def check():
+        def handler(request):
+            if failure == "connection":
+                raise httpx.ConnectError("unreachable", request=request)
+            if failure == "timeout":
+                raise httpx.ReadTimeout("no headers", request=request)
+            return httpx.Response(failure, json={"error": "backend rejected request"})
+
+        async with (
+            http_routing(handler, combined=combined) as routing,
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client,
+        ):
+            response = await client.post("/v1/completions", json={"prompt": "hello", "stream": stream})
+            expected = 502 if failure == "connection" else 504 if failure == "timeout" else failure
+            assert response.status_code == expected
+            assert response.headers["content-type"] == "application/json"
+            assert "detail" in response.json()
+            assert_routing_released(routing)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_asgi_success_preserves_body_and_releases_routing(http_routing, stream):
+    async def check():
+        content = b"data: first\n\ndata: [DONE]\n\n" if stream else b'{"choices":[]}'
+        async with (
+            http_routing(lambda request: httpx.Response(200, content=content), combined=True) as routing,
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client,
+        ):
+            response = await client.post("/v1/completions", json={"prompt": "hello", "stream": stream})
+            assert response.status_code == 200
+            assert response.content == content
+            assert_routing_released(routing)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("failure", [400, 503, "timeout"])
+def test_asgi_prefill_failure_interrupts_waiting_decode(http_routing, stream, failure):
+    async def check():
+        callbacks = []
+        decode_cancelled = asyncio.Event()
+        prefill_cancelled = asyncio.Event()
+
+        async def handler(request):
+            if request.url.host == "prefill":
+                if failure == "timeout":
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        prefill_cancelled.set()
+                return httpx.Response(failure, json={"error": "prefill rejected request"})
+            request_id = "cmpl-" + request.headers["x-request-id"] + "-0"
+            callbacks.append(asyncio.create_task(client.post("/v1/metaserver", json={"request_id": request_id})))
+            try:
+                await asyncio.Event().wait()
+            finally:
+                decode_cancelled.set()
+
+        async with (
+            http_routing(handler, prefill_timeout=0.05) as routing,
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client,
+        ):
+            response = await asyncio.wait_for(
+                client.post("/v1/completions", json={"prompt": "hello", "stream": stream}), 2
+            )
+            expected = 504 if failure == "timeout" else failure
+            assert response.status_code == expected
+            assert "prefill" in response.json()["detail"]
+            assert (await callbacks[0]).status_code == expected
+            assert decode_cancelled.is_set()
+            if failure == "timeout":
+                assert prefill_cancelled.is_set()
+            assert_routing_released(routing)
+
+    asyncio.run(check())
+
+
+def asgi_scope():
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/completions",
+        "raw_path": b"/v1/completions",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 1234),
+        "server": ("proxy", 1),
+    }
+
+
+@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize("phase", ["before_headers", "body"])
+def test_asgi_disconnect_closes_upstream_and_releases_routing(http_routing, combined, phase):
+    async def check():
+        disconnect = asyncio.Event()
+        closed = asyncio.Event()
+        body_read = False
+        sent = []
+
+        class WaitingStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"data: first\n\n"
+                await asyncio.Event().wait()
+
+            async def aclose(self):
+                closed.set()
+
+        async def handler(request):
+            if phase == "before_headers":
+                disconnect.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    closed.set()
+            return httpx.Response(200, stream=WaitingStream())
+
+        async def receive():
+            nonlocal body_read
+            if not body_read:
+                body_read = True
+                return {"type": "http.request", "body": b'{"prompt":"hello","stream":true}', "more_body": False}
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+            if message["type"] == "http.response.body":
+                disconnect.set()
+                # Disconnect while the response iterator is suspended at yield.
+                await asyncio.Event().wait()
+
+        async with http_routing(handler, combined=combined) as routing:
+            await asyncio.wait_for(proxy.app(asgi_scope(), receive, send), 2)
+            assert closed.is_set()
+            assert_routing_released(routing)
+            assert bool(sent) == (phase == "body")
+
+    asyncio.run(check())
+
+
+def test_asgi_prefill_failure_after_first_chunk_terminates_stream(http_routing):
+    async def check():
+        callbacks = []
+        release_prefill = asyncio.Event()
+        closed = asyncio.Event()
+        sent = []
+        body_read = False
+
+        class WaitingStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"data: first\n\n"
+                await asyncio.Event().wait()
+
+            async def aclose(self):
+                closed.set()
+
+        async def handler(request):
+            if request.url.host == "prefill":
+                await release_prefill.wait()
+                return httpx.Response(503)
+            request_id = "cmpl-" + request.headers["x-request-id"] + "-0"
+            callbacks.append(asyncio.create_task(client.post("/v1/metaserver", json={"request_id": request_id})))
+            return httpx.Response(200, stream=WaitingStream())
+
+        async def receive():
+            nonlocal body_read
+            if not body_read:
+                body_read = True
+                return {"type": "http.request", "body": b'{"prompt":"hello","stream":true}', "more_body": False}
+            await asyncio.Event().wait()
+
+        async def send(message):
+            sent.append(message)
+            if message["type"] == "http.response.body":
+                release_prefill.set()
+
+        async with (
+            http_routing(handler) as routing,
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client,
+        ):
+            # FastAPI cannot change a committed HTTP status: it aborts the stream.
+            with pytest.raises(RuntimeError, match="response already started"):
+                await asyncio.wait_for(proxy.app(asgi_scope(), receive, send), 2)
+            assert [message["status"] for message in sent if message["type"] == "http.response.start"] == [200]
+            assert not any(message.get("more_body") is False for message in sent)
+            assert (await callbacks[0]).status_code == 503
+            assert closed.is_set()
+            assert_routing_released(routing)
+
+    asyncio.run(check())
+
+
+def test_asgi_disconnect_cancels_active_prefill_and_decode(http_routing):
+    async def check():
+        disconnect = asyncio.Event()
+        prefill_closed, decode_closed = asyncio.Event(), asyncio.Event()
+        callbacks = []
+        body_read = False
+
+        async def handler(request):
+            if request.url.host == "prefill":
+                disconnect.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    prefill_closed.set()
+            request_id = "cmpl-" + request.headers["x-request-id"] + "-0"
+            callbacks.append(asyncio.create_task(client.post("/v1/metaserver", json={"request_id": request_id})))
+            try:
+                await asyncio.Event().wait()
+            finally:
+                decode_closed.set()
+
+        async def receive():
+            nonlocal body_read
+            if not body_read:
+                body_read = True
+                return {"type": "http.request", "body": b'{"prompt":"hello","stream":true}', "more_body": False}
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            pytest.fail("The client disconnected before response headers")
+
+        async with (
+            http_routing(handler) as routing,
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client,
+        ):
+            await asyncio.wait_for(proxy.app(asgi_scope(), receive, send), 2)
+            with pytest.raises(asyncio.CancelledError):
+                await callbacks[0]
+            assert prefill_closed.is_set() and decode_closed.is_set()
+            assert_routing_released(routing)
 
     asyncio.run(check())

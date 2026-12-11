@@ -12,3 +12,9 @@ entries:
     text: The EPD proxies now avoid replaying cache handoffs after ambiguous transport failures. Repeated layerwise callbacks for the same active decode allocation share one prefill dispatch.
   - category: bugfix
     text: The EPD reference proxy preserves backend HTTP error statuses, including 503 Service Unavailable, before streaming starts so clients can apply their existing backoff policies.
+  - category: bugfix
+    text: Layerwise EPD now propagates prefill failures to the original client and bounds pending KV receives. Failed callbacks, producer failure notifications or receive deadlines stop the decode engine to prevent unsafe block reuse; the instance must be restarted before retrying.
+  - category: bugfix
+    text: EPD benchmark stage latencies use before/after histogram deltas, single encoder dispatch counts multimodal items, and graceful shutdown tests reject forced worker termination.
+  - category: bugfix
+    text: Mooncake layerwise shutdown stops transfer threads and unregisters KV memory after KV and EC services stop, before releasing NPU model memory. EPD examples configure an engine shutdown wait, and tests detect forced termination inside the API process.

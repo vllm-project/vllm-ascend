@@ -225,6 +225,18 @@ class TestQuantizedAllReduceConfig(TestBase):
 
 
 class TestAscendConfig(TestBase):
+    def test_kv_transfer_timeout_seconds_is_positive_finite_number(self):
+        def build(**kwargs):
+            return AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), **kwargs)
+
+        self.assertEqual(build().kv_transfer_timeout_seconds, 360.0)
+        for value in (1, 0.25, 360.0):
+            with self.subTest(value=value):
+                self.assertEqual(build(kv_transfer_timeout_seconds=value).kv_transfer_timeout_seconds, float(value))
+        for value in (0, -1, float("inf"), float("-inf"), float("nan"), True, "360", None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "kv_transfer_timeout_seconds"):
+                build(kv_transfer_timeout_seconds=value)
+
     @staticmethod
     def _clean_up_ascend_config(func):
         def wrapper(*args, **kwargs):

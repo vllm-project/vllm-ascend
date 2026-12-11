@@ -1149,3 +1149,21 @@ def test_prefill_requires_handoff_and_does_not_mutate_request(monkeypatch):
     primer = session.calls[0]["json"]
     assert primer["min_tokens"] == 0 and primer["max_completion_tokens"] == 1 and "stream_options" not in primer
     assert payload["min_tokens"] == 4 and payload["stream"] is True
+
+
+@pytest.mark.parametrize("mode", [proxy.EncoderDispatchMode.SINGLE, proxy.EncoderDispatchMode.FANOUT])
+@pytest.mark.parametrize("stream", [False, True])
+def test_http_metrics_count_multimodal_items_in_each_dispatch_mode(monkeypatch, mode, stream):
+    from fastapi.testclient import TestClient
+
+    encoder_requests = 1 if mode == proxy.EncoderDispatchMode.SINGLE else 2
+    monkeypatch.setattr(proxy.app.state, "encoder_dispatch_mode", mode)
+    monkeypatch.setattr(proxy, "encode_session", FakeSession([FakeResponse() for _ in range(encoder_requests)]))
+    monkeypatch.setattr(proxy, "decode_session", FakeSession([FakeResponse(chunks=[b"data: [DONE]\n\n"])]))
+    client = TestClient(proxy.app)
+    response = client.post("/v1/chat/completions", json={**_image_request(2), "stream": stream})
+    assert response.status_code == 200
+    metrics = client.get("/metrics").text
+    assert f"epd_encoder_requests_total {encoder_requests}\n" in metrics
+    assert "epd_mm_items_total 2\n" in metrics
+    assert "epd_requests_inflight 0\n" in metrics

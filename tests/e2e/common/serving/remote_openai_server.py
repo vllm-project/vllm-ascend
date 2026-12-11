@@ -25,6 +25,7 @@ import shlex
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import openai
@@ -35,6 +36,28 @@ from requests.exceptions import RequestException
 from tests.e2e.common.multi_node.internal_dp.multi_node_config import DisaggregatedPrefillCfg, NodeInfo
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ProcessTreeTermination:
+    """Shutdown evidence, including workers whose exit code is unavailable.
+
+    Non-child processes can disappear without an observable exit code after
+    their parent reaps them. Their code is None; forced kills are always
+    recorded independently of whether an exit code can be collected.
+    """
+
+    root_pid: int
+    pids: tuple[int, ...]
+    exit_codes: dict[int, int | None]
+    killed_pids: tuple[int, ...]
+    alive_pids: tuple[int, ...]
+
+
+def _process_is_alive(process: psutil.Process) -> bool:
+    with contextlib.suppress(psutil.NoSuchProcess):
+        return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+    return False
 
 
 class RemoteOpenAIServer:
@@ -235,30 +258,62 @@ class RemoteOpenAIServer:
         """Subclasses override this method to customize server process termination"""
         self._terminate_process_tree(self.proc)
 
-    def _terminate_process_tree(self, proc: subprocess.Popen) -> None:
+    def _terminate_process_tree(
+        self,
+        proc: subprocess.Popen,
+        *,
+        parent_timeout: float = 60,
+        child_timeout: float = 10,
+        kill_timeout: float = 10,
+    ) -> ProcessTreeTermination:
+        """Stop a recursive process tree and retain any SIGKILL escalation."""
         try:
             parent = psutil.Process(proc.pid)
         except psutil.NoSuchProcess:
-            return
+            return ProcessTreeTermination(proc.pid, (proc.pid,), {proc.pid: proc.poll()}, (), ())
 
         children = parent.children(recursive=True)
+        processes = [parent, *children]
+        exit_codes: dict[int, int | None] = {process.pid: None for process in processes}
+        killed_pids: list[int] = []
 
-        try:
+        with contextlib.suppress(psutil.NoSuchProcess):
             parent.terminate()
-            parent.wait(timeout=60)
-        except (psutil.NoSuchProcess, psutil.TimeoutExpired):
+        try:
+            # Reap through Popen so callers retain the actual root exit code.
+            exit_codes[proc.pid] = proc.wait(timeout=parent_timeout)
+        except subprocess.TimeoutExpired:
             with contextlib.suppress(psutil.NoSuchProcess):
                 parent.kill()
+                killed_pids.append(parent.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                exit_codes[proc.pid] = proc.wait(timeout=kill_timeout)
 
         for child in children:
             with contextlib.suppress(psutil.NoSuchProcess):
-                child.terminate()
+                if _process_is_alive(child):
+                    child.terminate()
 
-        _, still_alive = psutil.wait_procs(children, timeout=10)
+        gone, still_alive = psutil.wait_procs(children, timeout=child_timeout)
+        for child in gone:
+            exit_codes[child.pid] = child.returncode
 
         for child in still_alive:
             with contextlib.suppress(psutil.NoSuchProcess):
-                child.kill()
+                if _process_is_alive(child):
+                    child.kill()
+                    killed_pids.append(child.pid)
+        gone, _ = psutil.wait_procs(still_alive, timeout=kill_timeout)
+        for child in gone:
+            exit_codes[child.pid] = child.returncode
+
+        return ProcessTreeTermination(
+            root_pid=proc.pid,
+            pids=tuple(process.pid for process in processes),
+            exit_codes=exit_codes,
+            killed_pids=tuple(killed_pids),
+            alive_pids=tuple(process.pid for process in processes if _process_is_alive(process)),
+        )
 
     def url_for(self, *parts: str) -> str:
         return self.url_root + "/" + "/".join(parts)

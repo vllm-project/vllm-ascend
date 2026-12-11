@@ -44,6 +44,7 @@ mkdir -p "${EC_SHARED_STORAGE_PATH}"
 export ASCEND_RT_VISIBLE_DEVICES=0
 
 vllm serve "${MODEL_PATH}" \
+    --shutdown-timeout 30 \
     --mm-encoder-only \
     --gpu-memory-utilization 0.35 \
     --port "23001" \
@@ -84,6 +85,7 @@ EC_SHARED_STORAGE_PATH="${EC_SHARED_STORAGE_PATH:-/data/ec_cache}"
 export ASCEND_RT_VISIBLE_DEVICES=1
 
 vllm serve "${MODEL_PATH}" \
+    --shutdown-timeout 30 \
     --gpu-memory-utilization 0.7 \
     --port "33005" \
     --enforce-eager \
@@ -167,6 +169,7 @@ mkdir -p "${EC_SHARED_STORAGE_PATH}"
 export ASCEND_RT_VISIBLE_DEVICES=0
 
 vllm serve "${MODEL_PATH}" \
+    --shutdown-timeout 30 \
     --mm-encoder-only \
     --gpu-memory-utilization 0.35 \
     --port "23001" \
@@ -204,6 +207,7 @@ EC_SHARED_STORAGE_PATH="${EC_SHARED_STORAGE_PATH:-/data/ec_cache}"
 export ASCEND_RT_VISIBLE_DEVICES=1
 
 vllm serve "${MODEL_PATH}" \
+    --shutdown-timeout 30 \
     --gpu-memory-utilization 0.7 \
     --port "33003" \
     --enforce-eager \
@@ -252,6 +256,7 @@ unset http_proxy
 export ASCEND_RT_VISIBLE_DEVICES=4
 
 vllm serve "${MODEL_PATH}" \
+    --shutdown-timeout 30 \
     --gpu-memory-utilization 0.7 \
     --port "33006" \
     --enforce-eager \
@@ -345,10 +350,28 @@ callbacks receive HTTP 404. For cache handoffs, the proxy retries connections
 that fail before sending the POST. A lost reply after dispatch leaves the
 operation's outcome uncertain.
 
+The layerwise proxy bounds each prefill dispatch with
+`--prefill-timeout-seconds` (default `300`, positive finite seconds). A prefill
+failure also interrupts the original decode HTTP request. Errors detected
+before the first response byte retain their HTTP status; a later error closes
+the stream. Closing an HTTP connection does not prove that remote KV writes
+have stopped.
+
+On D, `--additional-config '{"kv_transfer_timeout_seconds":360}'` bounds
+metaserver calls and pending receives, including a transfer that never starts.
+A failed callback, producer failure notification or expired receive stops the D engine instead of returning
+possibly writable KV blocks to its allocator. This interrupts concurrent
+requests on that D instance; restart it and wait for `/health` before retrying.
+Use a D deadline above the proxy prefill deadline and allow for queueing and
+the longest supported prompt. This is bounded failure with instance recovery,
+not transparent per-request recovery from an ambiguous remote write.
+
 To stop the deployment, stop the proxy first so that no new request is
 admitted, then stop the D and P instances, and stop the E instance last. Send
 SIGTERM to each process (Ctrl+C in its terminal, or `kill <pid>`) and wait for
-it to exit. The `ECExampleConnector` cache is not removed automatically; remove
+it to exit. The server commands use `--shutdown-timeout 30` so the API process
+waits for engine cleanup before escalating to a kill. Check the logs for
+forced termination as well as the API exit code. The `ECExampleConnector` cache is not removed automatically; remove
 it when it should not be reused:
 
 ```bash

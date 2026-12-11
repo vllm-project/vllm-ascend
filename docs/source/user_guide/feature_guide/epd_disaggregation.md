@@ -340,6 +340,7 @@ setup from step 1:
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0 vllm serve "$MODEL" \
+    --shutdown-timeout 30 \
   --host 0.0.0.0 --port 19534 \
   --mm-encoder-only \
   --gpu-memory-utilization 0.35 \
@@ -363,6 +364,7 @@ Start PD in another terminal with the same model and the matching transport setu
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=1 vllm serve "$MODEL" \
+    --shutdown-timeout 30 \
   --host 0.0.0.0 --port 19537 \
   --gpu-memory-utilization 0.75 \
   --max-model-len 4096 \
@@ -423,6 +425,7 @@ needed in total. Apply the same model and chosen transport environment first.
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=1,2 vllm serve "$MODEL" \
+    --shutdown-timeout 30 \
   --host 0.0.0.0 --port 19537 \
   --tensor-parallel-size 2 --data-parallel-size 1 \
   --gpu-memory-utilization 0.75 \
@@ -459,6 +462,7 @@ python "$VLLM_ROOT/examples/disaggregated/disaggregated_encoder/disagg_epd_proxy
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=1,2 vllm serve "$MODEL" \
+    --shutdown-timeout 30 \
   --host 0.0.0.0 --port 19537 \
   --data-parallel-size 2 \
   --gpu-memory-utilization 0.75 \
@@ -902,6 +906,11 @@ a timeout. On the NPU side, `npu-smi info -i <rank> -t health` can be used to
 check device health while the service is starting.
 
 ### Graceful shutdown and cleanup
+
+Start each vLLM E/P/D instance with `--shutdown-timeout 30` to allow engine
+cleanup before the API's process manager escalates to a kill. Its default of
+zero does not establish graceful worker termination. Check worker shutdown
+logs for forced kills as well as the API process exit code.
 
 Set `--shutdown-drain-seconds` to bound how long Uvicorn waits for active
 requests after SIGTERM. A positive value rounds up to whole seconds.

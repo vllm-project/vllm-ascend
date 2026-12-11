@@ -68,7 +68,7 @@ with ExitStack() as stack:
 PY
 
 stamp=$(date +%Y%m%d_%H%M%S)
-common=(--host 127.0.0.1 --enforce-eager --enable-request-id-headers --max-model-len 8192
+common=(--host 127.0.0.1 --enforce-eager --shutdown-timeout 30 --enable-request-id-headers --max-model-len 8192
         --max-num-batched-tokens 8192 --max-num-seqs 4 --limit-mm-per-prompt '{"image":2,"video":0}')
 ASCEND_RT_VISIBLE_DEVICES="$CARD_E" setsid vllm serve "$MODEL" "${common[@]}" \
     --port "$ENCODE_PORT" --mm-encoder-only --gpu-memory-utilization 0.35 --no-enable-prefix-caching \

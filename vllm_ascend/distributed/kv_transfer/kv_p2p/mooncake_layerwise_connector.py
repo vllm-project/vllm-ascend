@@ -12,7 +12,7 @@ import threading
 import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -48,6 +48,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.worker.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -92,6 +93,7 @@ if TYPE_CHECKING:
 DONE_SENDING_MSG = b"done_sending_msg"
 FAILED_SENDING_MSG = b"failed_sending_msg"
 LAYERWISE_REUSE_WAIT_LOG_INTERVAL_SECONDS = 10.0
+LAYERWISE_THREAD_POLL_SECONDS = 0.1
 
 
 @dataclass
@@ -278,14 +280,35 @@ class KVCacheSendingLayerThread(threading.Thread):
         self.ready_event = ready_event
         self.callback_func = callback_func
         self.reuse_completion_callback = reuse_completion_callback
+        self._stop_requested = threading.Event()
+
+    def shutdown(self, timeout: float) -> None:
+        self._stop_requested.set()
+        if self.ident is not None:
+            self.join(timeout=timeout)
+        if self.is_alive():
+            raise RuntimeError("Mooncake layerwise send thread did not stop; retaining registered KV buffers")
+        # Queued tasks can retain cache views even after model-runner cleanup.
+        while True:
+            try:
+                self.send_queue.get_nowait()
+                self.send_queue.task_done()
+            except queue.Empty:
+                break
 
     def run(self):
         local_rank = get_world_group().local_rank
         device = torch.device(f"npu:{local_rank}")
         torch.npu.set_device(device)
         self.ready_event.set()
-        while True:
-            send_task = self.send_queue.get()
+        while not self._stop_requested.is_set():
+            try:
+                send_task = self.send_queue.get(timeout=LAYERWISE_THREAD_POLL_SECONDS)
+            except queue.Empty:
+                continue
+            if self._stop_requested.is_set():
+                self.send_queue.task_done()
+                break
             self._handle_request(send_task)
 
     def _handle_request(self, send_task: SendTask):
@@ -618,6 +641,14 @@ class KVCacheRecvingLayerThread(threading.Thread):
         self.task_tracker = dict[str, int]()
         self.ready_event = ready_event
         self.metadata = metadata
+        self._stop_requested = threading.Event()
+
+    def shutdown(self, timeout: float) -> None:
+        self._stop_requested.set()
+        if self.ident is not None:
+            self.join(timeout=timeout)
+        if self.is_alive():
+            raise RuntimeError("Mooncake layerwise receive thread did not stop; retaining registered KV buffers")
 
     def get_and_clear_done_requests(self) -> set[str]:
         """
@@ -677,8 +708,10 @@ class KVCacheRecvingLayerThread(threading.Thread):
         with zmq_ctx(zmq.ROUTER, path) as sock:  # type: ignore
             self.ready_event.set()
             decoder = msgspec.msgpack.Decoder(type=tuple)
-            while True:
+            while not self._stop_requested.is_set():
                 try:
+                    if not sock.poll(int(LAYERWISE_THREAD_POLL_SECONDS * 1000), zmq.POLLIN):
+                        continue
                     frames = sock.recv_multipart()
                     if len(frames) < 2:
                         logger.error(
@@ -803,6 +836,10 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta(scheduler_output)
 
+    def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.update_connector_output(connector_output)
+
     def request_finished(
         self,
         request: "Request",
@@ -880,6 +917,17 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
         """MooncakeLayerwiseConnector does not save explicitly."""
         pass
 
+    def shutdown(self) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.shutdown()
+        if self.connector_worker is not None:
+            self.connector_worker.shutdown()
+
+    def release_registered_buffers(self) -> None:
+        """Called after all KV/EC users of the process-wide engine have stopped."""
+        if self.connector_worker is not None:
+            self.connector_worker.release_registered_buffers()
+
 
 class MooncakeLayerwiseConnectorScheduler:
     """Implementation of Scheduler side methods"""
@@ -911,6 +959,11 @@ class MooncakeLayerwiseConnectorScheduler:
         self._reqs_need_recv: dict[str, tuple[Request, list[int], list[list[int]]]] = {}
         self._reqs_need_send_layerwise: dict[str, SendReqInfo] = {}
         self.need_truncate = self._has_attn_mamba_hybrid_cache(kv_cache_config)
+        self.kv_transfer_timeout_seconds = get_ascend_config().kv_transfer_timeout_seconds
+        self._metaserver_errors: queue.SimpleQueue[tuple[str, BaseException]] = queue.SimpleQueue()
+        self._metaserver_failure: tuple[str, BaseException] | None = None
+        self._pending_remote_recvs: set[str] = set()
+        self._shutdown = threading.Event()
         self.executor = ThreadPoolExecutor(32)
         tls_config: dict[str, Any] = vllm_config.kv_transfer_config.get_from_extra_config("tls_config", {})
         ssl_keyfile = tls_config.get("ssl_keyfile")
@@ -922,10 +975,53 @@ class MooncakeLayerwiseConnectorScheduler:
         self.ca_path = ssl_ca_certs
         if self.ssl_enable:
             self.metaserver_client = httpx.Client(
-                limits=httpx.Limits(max_connections=100000), timeout=None, cert=self.cert_path, verify=self.ca_path
+                limits=httpx.Limits(max_connections=100000),
+                timeout=self.kv_transfer_timeout_seconds,
+                cert=self.cert_path,
+                verify=self.ca_path,
             )
         else:
-            self.metaserver_client = httpx.Client(limits=httpx.Limits(max_connections=100000), timeout=None)
+            self.metaserver_client = httpx.Client(
+                limits=httpx.Limits(max_connections=100000), timeout=self.kv_transfer_timeout_seconds
+            )
+
+    def shutdown(self) -> None:
+        if self._shutdown.is_set():
+            return
+        self._shutdown.set()
+        self.executor.shutdown(wait=False, cancel_futures=True)
+        # Closing active connections interrupts outstanding requests where the
+        # transport permits it; finite HTTP timeouts bound remaining I/O waits.
+        self.metaserver_client.close()
+
+    def _record_metaserver_result(self, req_id: str, future: Future) -> None:
+        if self._shutdown.is_set() or future.cancelled():
+            return
+        error = future.exception()
+        if error is not None:
+            self._metaserver_errors.put((req_id, error))
+
+    def _raise_metaserver_failure(self) -> None:
+        while self._metaserver_failure is None or self._metaserver_failure[0] not in self._pending_remote_recvs:
+            self._metaserver_failure = None
+            try:
+                self._metaserver_failure = self._metaserver_errors.get_nowait()
+            except queue.Empty:
+                return
+        req_id, error = self._metaserver_failure
+        # A failed HTTP reply does not prove that P stopped writing remote KV.
+        # Stop the engine instead of reporting completion or recycling blocks.
+        raise RuntimeError(
+            f"Mooncake layerwise prefill handoff failed for request {req_id}; "
+            "stopping the decode engine because remote KV writes may still be active"
+        ) from error
+
+    def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
+        # Worker completion proves that remote writes have finished. A later
+        # cancelled/lost P HTTP response must not kill an otherwise healthy D.
+        # request_finished is deliberately insufficient: it also runs on abort
+        # while remote writes may still target the allocated KV blocks.
+        self._pending_remote_recvs.difference_update(connector_output.finished_recving or ())
 
     @staticmethod
     def _iter_kv_cache_specs(kv_cache_config: KVCacheConfig):
@@ -1065,15 +1161,15 @@ class MooncakeLayerwiseConnectorScheduler:
                 remote_cached_tokens=remote_cached_tokens,
             )
             if not do_virtual:
+                if any(local_block_ids):
+                    self._pending_remote_recvs.add(request.request_id)
                 future = self.executor.submit(
                     self._access_metaserver, url=params.get("metaserver", None), message=kv_transfer_params
                 )
 
-                def handle_exception(future):
-                    if future.exception():
-                        logger.error("Access metaserver fail. error=%s. ", future.exception())
-
-                future.add_done_callback(handle_exception)
+                future.add_done_callback(
+                    lambda result, req_id=request.request_id: self._record_metaserver_result(req_id, result)
+                )
 
         # Layerwise prefiller add request need send
         if params is not None and params.get("do_remote_decode"):
@@ -1095,6 +1191,7 @@ class MooncakeLayerwiseConnectorScheduler:
         self,
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
+        self._raise_metaserver_failure()
         meta = MooncakeLayerwiseConnectorMetadata()
 
         if self.vllm_config.kv_transfer_config.is_kv_consumer:
@@ -1181,17 +1278,19 @@ class MooncakeLayerwiseConnectorScheduler:
         return meta
 
     def _access_metaserver(self, url, message):
-        success = False
-        retry = 0
-        while retry < 3 and success is False:
-            retry += 1
+        for attempt in range(1, 4):
+            if self._shutdown.is_set():
+                return
             try:
-                self.metaserver_client.post(url, json=message)
-                success = True
-            except Exception as e:
-                logger.error("Failed to connect to metaserver. url=%s, retry=%d. ", url, retry)
-                if retry == 3:
-                    raise e
+                response = self.metaserver_client.post(url, json=message)
+                response.raise_for_status()
+                return
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                # Only retry before the callback could have been accepted.
+                # Read/write failures and HTTP rejection must never replay P.
+                if attempt == 3:
+                    raise
+                logger.warning("Failed to connect to metaserver. url=%s, attempt=%d. ", url, attempt)
 
     def request_finished(
         self,
@@ -1309,6 +1408,7 @@ class MooncakeLayerwiseConnectorWorker:
         ] = defaultdict(  # type: ignore
             deque
         )
+        self._owned_remote_sockets: set[zmq.Socket] = set()
         self.remote_poller = zmq.Poller()  # type: ignore
         self.timeout = 1.0  # seconds
         self.k_buffer: torch.Tensor | None = None
@@ -1316,6 +1416,47 @@ class MooncakeLayerwiseConnectorWorker:
         self.virtual_request: set[str] = set()
         self._invalid_block_ids: set[int] = set()
         self._recving_metadata: dict[str, ReqMeta] = {}
+        self.kv_transfer_timeout_seconds = get_ascend_config().kv_transfer_timeout_seconds
+        self._recv_started_at: dict[str, float] = {}
+        self._shutdown_complete = False
+        self._main_buffers_registered = False
+        self._registered_staging_ptrs: set[int] = set()
+
+    def shutdown(self) -> None:
+        if self._shutdown_complete:
+            return
+        for thread in (self.kv_send_layer_thread, self.kv_recv_layer_thread):
+            if thread is not None:
+                thread.shutdown(timeout=self.kv_transfer_timeout_seconds)
+        # Only this worker uses these sockets. Their poller must no longer
+        # access them, and no sender may still be issuing side-channel RPCs.
+        with self.remote_sockets_lock:
+            contexts = {sock.context for sock in self._owned_remote_sockets}
+            for sock in self._owned_remote_sockets:
+                self.remote_poller.unregister(sock)
+                sock.close(linger=0)
+            for context in contexts:
+                context.destroy(linger=0)
+            self._owned_remote_sockets.clear()
+            self.remote_sockets.clear()
+        self._shutdown_complete = True
+
+    def release_registered_buffers(self) -> None:
+        if not self._shutdown_complete:
+            raise RuntimeError("Mooncake layerwise threads must stop before unregistering KV buffers")
+        # Ascend unregister_memory disconnects peers. Defer it until the
+        # worker coordinator has also closed EC/other shared-engine users.
+        if self._main_buffers_registered:
+            global_te.unregister_buffer()
+            self._main_buffers_registered = False
+        for ptr in tuple(self._registered_staging_ptrs):
+            ret = self.engine.unregister_memory(ptr)
+            if ret != 0:
+                raise RuntimeError(f"Mooncake staging buffer unregistration failed for ptr={ptr:#x}, ret={ret}")
+            self._registered_staging_ptrs.remove(ptr)
+        self.k_buffer = self.v_buffer = None
+        if self.kv_send_layer_thread is not None:
+            self.kv_send_layer_thread.k_buffer = self.kv_send_layer_thread.v_buffer = None
 
     def _init_layerwise_reuse_state(self) -> None:
         slot_by_addr: dict[int, int] = {}
@@ -1399,6 +1540,7 @@ class MooncakeLayerwiseConnectorWorker:
             logger.info("Register memory buffer for transfer, buffer size:%s", tensor.numel() * tensor.element_size())
             if ret_value != 0:
                 raise RuntimeError("Mooncake memory registration failed. ")
+            self._registered_staging_ptrs.add(tensor.data_ptr())
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data."""
@@ -1519,6 +1661,7 @@ class MooncakeLayerwiseConnectorWorker:
 
         validate_register_region_count(register_regions)
         global_te.register_buffer(register_regions.ptrs, register_regions.lengths)
+        self._main_buffers_registered = True
 
         if kv_buffer is not None:
             self.create_kv_buffer(kv_buffer)
@@ -1609,10 +1752,29 @@ class MooncakeLayerwiseConnectorWorker:
             else set()
         )
         failed_recving = {self.request_map[s] for s in failed_recving if s in self.request_map}
-        for req_id in failed_recving:
-            if meta := self._recving_metadata.get(req_id):
-                self._invalid_block_ids.update(block_id for group in meta.local_block_ids for block_id in group)
-        for req_id in done_recving.union(failed_recving):
+        if failed_recving:
+            # One producer's failure does not fence other ranks' outstanding
+            # writes. Neither local recompute nor recycling this allocation is
+            # safe, and dropping its deadline would strand an aborted load.
+            raise RuntimeError(
+                f"Mooncake layerwise KV transfer failed for requests {sorted(failed_recving)}; "
+                "stopping the decode engine without recycling their KV blocks"
+            )
+        now = time.monotonic()
+        expired = [
+            req_id
+            for req_id, started in self._recv_started_at.items()
+            if req_id not in done_recving and now - started >= self.kv_transfer_timeout_seconds
+        ]
+        if expired:
+            # Do not synthesize finished/failed receives: P may still hold these
+            # registered addresses and write after the HTTP request has failed.
+            raise RuntimeError(
+                f"Mooncake layerwise KV receive timed out after {self.kv_transfer_timeout_seconds}s "
+                f"for requests {expired}; stopping the decode engine without recycling their KV blocks"
+            )
+        for req_id in done_recving:
+            self._recv_started_at.pop(req_id, None)
             org_req_id = req_id[:-9]
             self.request_map.pop(org_req_id, None)
             self._recving_metadata.pop(req_id, None)
@@ -1806,6 +1968,8 @@ class MooncakeLayerwiseConnectorWorker:
                 assert self.kv_recv_layer_thread is not None
                 self.request_map[external_req_id] = req_id
                 self._recving_metadata[req_id] = meta
+                if any(meta.local_block_ids):
+                    self._recv_started_at.setdefault(req_id, time.monotonic())
 
     def prepare_layerwise_step(self, metadata: MooncakeLayerwiseConnectorMetadata) -> None:
         """Prepare layerwise hooks once, when metadata is bound before forward."""
@@ -2093,6 +2257,7 @@ class MooncakeLayerwiseConnectorWorker:
                 int(self.timeout * 1000),
             )
             self.remote_poller.register(sock, zmq.POLLIN)  # type: ignore
+            self._owned_remote_sockets.add(sock)
             return sock
 
     def update_decoder_info(self, req_id, req_meta: ReqMeta):

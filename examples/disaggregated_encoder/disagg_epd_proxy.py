@@ -479,7 +479,9 @@ async def _encode_single_request(
     if encode_session is None:
         raise HTTPException(status_code=500, detail="Encode session not initialized")
 
-    _get_stats().record_encoder_requests(1)
+    stats = _get_stats()
+    stats.record_encoder_requests(1)
+    stats.record_mm_items(len(extract_mm_items(orig_request)))
     url = f"{e_url}/v1/chat/completions"
     try:
         status, body = await _post_stage(encode_session, url, request_data, headers, "encode", req_id)

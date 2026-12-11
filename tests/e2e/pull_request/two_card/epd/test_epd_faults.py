@@ -154,13 +154,21 @@ def test_graceful_shutdown_exit_codes() -> None:
     shared_storage_path = unique_ec_path("fault_shutdown")
     with _fault_cluster(shared_storage_path) as cluster:
         post_chat(cluster.proxy_chat_url, image_payload([image_urls()[0]], "Describe this image.", max_tokens=4))
-        pids = cluster.servers.instance_pids() + cluster.proxy.instance_pids()
+        pids = cluster.servers.instance_pids(include_children=True) + cluster.proxy.instance_pids(include_children=True)
 
         started = time.monotonic()
         # SIGTERM the proxy first, then E, then PD (the order required by the node).
         cluster.proxy.stop()
         cluster.servers.stop()
         elapsed = time.monotonic() - started
+        print(f"EPD graceful shutdown completed in {elapsed:.3f}s")
+
+        # A clean API-server code alone must not hide forced worker shutdown.
+        cluster.proxy._assert_clean_shutdown()
+        cluster.servers._assert_clean_shutdown()
+        pids += cluster.servers.instance_pids(include_children=True) + cluster.proxy.instance_pids(
+            include_children=True
+        )
 
         # Uvicorn can re-raise SIGTERM after lifespan shutdown completes.
         assert cluster.proxy.exit_codes in ([0], [-signal.SIGTERM]), cluster.proxy.exit_codes

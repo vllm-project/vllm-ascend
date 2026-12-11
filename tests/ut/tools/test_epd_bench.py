@@ -25,6 +25,7 @@ from tools.epd_bench import (
     main,
     parse_bench_output,
     parse_proxy_metrics,
+    parse_proxy_metrics_delta,
     render_json,
     render_markdown,
 )
@@ -477,7 +478,7 @@ def test_unwritable_report_is_a_user_error(monkeypatch, tmp_path, capsys) -> Non
 
 
 def test_unparsable_stage_metrics_degrade_to_a_note(monkeypatch, tmp_path) -> None:
-    def _overflow(args: object) -> None:
+    def _overflow(*args: object) -> None:
         raise OverflowError("bucket count out of range")
 
     monkeypatch.setattr(epd_bench, "_load_stage_metrics", _overflow)
@@ -562,8 +563,10 @@ def test_stage_metrics_json_reports_exact_percentiles(tmp_path) -> None:
     assert exit_code == 0
     report = json.loads(report_json.read_text(encoding="utf-8"))
     assert report["stage_percentile_source"] == "exact"
+    assert report["stage_metrics_scope"] == "provided_rows"
     markdown = report_md.read_text(encoding="utf-8")
     assert "bucket upper bounds" not in markdown
+    assert "time window is defined by the input file" in markdown
 
 
 def test_help_documents_the_exit_codes(capsys) -> None:
@@ -648,3 +651,153 @@ def test_partial_request_failures_in_saved_run_invalidate_performance(tmp_path):
 
 def test_total_token_throughput_from_current_cli():
     assert parse_bench_output("Total token throughput (tok/s): 458.08")["total_token_throughput"] == 458.08
+
+
+def test_online_stage_metrics_exclude_prior_requests(monkeypatch, tmp_path):
+    """100 slow historical requests must not contaminate ten new 1ms requests."""
+    previous = """
+epd_stage_seconds_bucket{stage="encode",le="0.005"} 0
+epd_stage_seconds_bucket{stage="encode",le="10"} 100
+epd_stage_seconds_bucket{stage="encode",le="+Inf"} 100
+epd_stage_seconds_count{stage="encode"} 100
+epd_stage_seconds_sum{stage="encode"} 1000
+"""
+    current = """
+epd_stage_seconds_bucket{stage="encode",le="0.005"} 10
+epd_stage_seconds_bucket{stage="encode",le="10"} 110
+epd_stage_seconds_bucket{stage="encode",le="+Inf"} 110
+epd_stage_seconds_count{stage="encode"} 110
+epd_stage_seconds_sum{stage="encode"} 1000.01
+"""
+    events = []
+    snapshots = iter((previous, current))
+
+    def fetch(url):
+        events.append("snapshot")
+        return next(snapshots)
+
+    def run(*args, **kwargs):
+        events.append("benchmark")
+        return SimpleNamespace(returncode=0, stdout=SERVING_OUTPUT, stderr="")
+
+    monkeypatch.setattr(epd_bench, "_fetch_text", fetch)
+    monkeypatch.setattr(subprocess, "run", run)
+    code, report_md, report_json = _run_cli(tmp_path, "--proxy-metrics-url", "http://proxy/metrics")
+
+    assert code == 0
+    assert events == ["snapshot", "benchmark", "snapshot"]
+    report = json.loads(report_json.read_text())
+    assert report["benchmark"]["successful_requests"] == 10
+    assert report["stages"]["encode"] == pytest.approx({"count": 10, "mean_ms": 1, "p50_ms": 5, "p99_ms": 5})
+    assert report["stage_metrics_scope"] == "benchmark_command_interval"
+    assert "after minus before" in report_md.read_text()
+    assert "including readiness/warmup" in report_md.read_text()
+
+
+def test_new_stage_uses_zero_only_for_a_valid_empty_family():
+    initial = "# TYPE epd_stage_seconds histogram\n"
+    assert parse_proxy_metrics_delta(initial, BUCKET_METRICS) == parse_proxy_metrics(BUCKET_METRICS)
+    with pytest.raises(ValueError, match="before snapshot has no EPD histogram"):
+        parse_proxy_metrics_delta("", BUCKET_METRICS)
+
+
+def test_unchanged_histogram_reports_no_observations():
+    assert parse_proxy_metrics_delta(BUCKET_METRICS, BUCKET_METRICS)["encode"] == {
+        "count": 0,
+        "mean_ms": None,
+        "p50_ms": None,
+        "p99_ms": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "message"),
+    [
+        (BUCKET_METRICS, BUCKET_METRICS.replace("} 4", "} 3"), "reset histogram counters"),
+        (BUCKET_METRICS, BUCKET_METRICS.replace("0.096", "0.05"), "reset histogram sum"),
+        # A single bucket can reset even if the overall request count increases.
+        (
+            BUCKET_METRICS,
+            BUCKET_METRICS.replace("} 4", "} 5").replace("} 2", "} 1").replace("0.096", "0.2"),
+            "reset histogram counters",
+        ),
+        (BUCKET_METRICS, BUCKET_METRICS.replace('le="0.05"', 'le="0.025"'), "boundaries changed"),
+        (SUMMARY_ONLY_METRICS, BUCKET_METRICS, "before encode: incomplete histogram"),
+        (BUCKET_METRICS, SUMMARY_ONLY_METRICS, "after encode: incomplete histogram"),
+        (BUCKET_METRICS, "# TYPE epd_stage_seconds histogram\n", "lost stages"),
+        (BUCKET_METRICS, "<html>temporarily unavailable</html>", "after snapshot has no EPD histogram"),
+        (
+            BUCKET_METRICS,
+            BUCKET_METRICS.replace('count{stage="encode"} 4', 'count{stage="encode"} 5'),
+            "inconsistent cumulative histogram",
+        ),
+        # Both cumulative snapshots are valid but their delta is not cumulative.
+        (
+            BUCKET_METRICS,
+            BUCKET_METRICS.replace("} 4", "} 5").replace("} 2", "} 4").replace("0.096", "0.196"),
+            "encode delta: inconsistent cumulative histogram",
+        ),
+    ],
+)
+def test_invalid_histogram_interval_is_not_reported(before, after, message):
+    with pytest.raises(ValueError, match=message):
+        parse_proxy_metrics_delta(before, after)
+
+
+@pytest.mark.parametrize("failed_snapshot", ["before", "after"])
+def test_snapshot_failure_keeps_benchmark_but_omits_stage_values(monkeypatch, tmp_path, failed_snapshot):
+    calls = 0
+
+    def fetch(url):
+        nonlocal calls
+        calls += 1
+        if calls == (1 if failed_snapshot == "before" else 2):
+            raise OSError(f"{failed_snapshot} endpoint unavailable")
+        return BUCKET_METRICS
+
+    monkeypatch.setattr(epd_bench, "_fetch_text", fetch)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=SERVING_OUTPUT, stderr="")
+    )
+    code, report_md, report_json = _run_cli(tmp_path, "--proxy-metrics-url", "http://proxy/metrics")
+    report = json.loads(report_json.read_text())
+    assert code == 0
+    assert report["benchmark"]["successful_requests"] == 10
+    assert report["stages"] == {}
+    assert report["stage_metrics_scope"] is None
+    assert f"{failed_snapshot} endpoint unavailable" in report_md.read_text()
+
+
+def test_counter_reset_omits_stage_values_in_report(monkeypatch, tmp_path):
+    snapshots = iter((BUCKET_METRICS, BUCKET_METRICS.replace("} 4", "} 3")))
+    monkeypatch.setattr(epd_bench, "_fetch_text", lambda url: next(snapshots))
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=SERVING_OUTPUT, stderr="")
+    )
+    code, report_md, report_json = _run_cli(tmp_path, "--proxy-metrics-url", "http://proxy/metrics")
+    report = json.loads(report_json.read_text())
+    assert code == 0
+    assert report["stages"] == {}
+    assert report["stage_metrics_scope"] is None
+    assert "reset histogram counters" in report_md.read_text()
+
+
+@pytest.mark.parametrize("mode", ["saved", "dry-run"])
+def test_offline_run_does_not_attribute_live_proxy_metrics(monkeypatch, tmp_path, mode):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Offline reports must not run a benchmark or fetch current cumulative metrics")
+
+    monkeypatch.setattr(epd_bench, "_fetch_text", unexpected)
+    monkeypatch.setattr(subprocess, "run", unexpected)
+    if mode == "saved":
+        output = tmp_path / "previous.txt"
+        output.write_text(SERVING_OUTPUT)
+        args = ["--bench-output", str(output)]
+    else:
+        args = ["--dry-run"]
+    code, report_md, report_json = _run_cli(tmp_path, *args, "--proxy-metrics-url", "http://proxy/metrics")
+    assert code == 0
+    report = json.loads(report_json.read_text())
+    assert report["stages"] == {}
+    assert report["stage_metrics_scope"] is None
+    assert "belongs to the proxy lifetime, not that run" in report_md.read_text()

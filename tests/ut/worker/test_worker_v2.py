@@ -242,6 +242,54 @@ class TestNPUWorkerV2(TestBase):
         mock_kv_shutdown.assert_called_once_with()
         mock_ec_shutdown.assert_called_once_with()
 
+    def test_shutdown_releases_registered_kv_after_all_connectors(self):
+        self._check_registered_buffer_shutdown(fail_unregister=False)
+
+    def test_shutdown_blocks_model_free_after_unregister_failure(self):
+        self._check_registered_buffer_shutdown(fail_unregister=True)
+
+    def test_shutdown_releases_nested_multi_connector_registrations(self):
+        self._check_registered_buffer_shutdown(fail_unregister=False, multi=True)
+
+    def _check_registered_buffer_shutdown(self, fail_unregister, multi=False):
+        worker = self._make_worker_for_lifecycle_test()
+        worker.profiler = None
+        events = []
+        connector = SimpleNamespace(release_registered_buffers=lambda: events.append("unregister"))
+        if fail_unregister:
+
+            def fail():
+                events.append("unregister")
+                raise RuntimeError("unregister failed")
+
+            connector.release_registered_buffers = fail
+        if multi:
+            from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+
+            child = MultiConnector.__new__(MultiConnector)
+            child._connectors = [connector]
+            connector = MultiConnector.__new__(MultiConnector)
+            connector._connectors = [child]
+        worker.synchronize_device = lambda: events.append("synchronize")
+        worker.model_runner.shutdown.side_effect = lambda: events.append("free_model")
+        with (
+            patch("vllm_ascend.worker.worker.has_kv_transfer_group", return_value=True),
+            patch("vllm_ascend.worker.worker.get_kv_transfer_group", return_value=connector),
+            patch(
+                "vllm_ascend.worker.worker.ensure_kv_transfer_shutdown", side_effect=lambda: events.append("stop_kv")
+            ),
+            patch(
+                "vllm_ascend.worker.worker.ensure_ec_transfer_shutdown", side_effect=lambda: events.append("stop_ec")
+            ),
+        ):
+            if fail_unregister:
+                with self.assertRaisesRegex(RuntimeError, "unregister failed"):
+                    worker.shutdown()
+                self.assertEqual(events, ["stop_kv", "stop_ec", "synchronize", "unregister"])
+            else:
+                worker.shutdown()
+                self.assertEqual(events, ["stop_kv", "stop_ec", "synchronize", "unregister", "free_model"])
+
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.enable_sp", return_value=False)
     @patch("vllm_ascend.worker.worker.get_pp_group")

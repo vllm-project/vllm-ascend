@@ -20,19 +20,32 @@
 import copy
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import threading
+import time
 import traceback
+from collections import deque
 from pathlib import Path
 
-from tests.e2e.common.serving.remote_openai_server import RemoteOpenAIServer
+import psutil
+
+from tests.e2e.common.serving.remote_openai_server import ProcessTreeTermination, RemoteOpenAIServer
 
 DISAGG_EPD_PROXY_SCRIPT = (
     Path(__file__).parent.parent.parent.parent.parent / "examples" / "disaggregated_encoder" / "disagg_epd_proxy.py"
+)
+_DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 30
+_OUTPUT_READER_JOIN_TIMEOUT_SECONDS = 5.0
+_MAX_FORCED_SHUTDOWN_MESSAGES = 16
+_MAX_DIAGNOSTIC_LENGTH = 2048
+_FORCED_SHUTDOWN_DIAGNOSTIC = re.compile(
+    r"\b(?:Process|Subprocess) manager: force killing remaining process"
+    r"|\bDP server .+ did not exit within .+; force killing\."
 )
 
 
@@ -52,6 +65,9 @@ class RemoteEPDServer(RemoteOpenAIServer):
     ) -> None:
         self._proc_list = []
         self.exit_codes: list[int | None] = []
+        self.shutdown_results: dict[int, ProcessTreeTermination] = {}
+        self._output_threads: dict[int, tuple[threading.Thread, threading.Thread]] = {}
+        self._forced_shutdown_messages: dict[str, deque[str]] = {}
         self._terminated_instances: dict[int, int | None] = {}
         self._terminated = False
         self.assert_clean_exit = assert_clean_exit
@@ -91,6 +107,10 @@ class RemoteEPDServer(RemoteOpenAIServer):
 
         try:
             for i, vllm_serve_arg in enumerate(self.vllm_serve_args_list):
+                if not any(
+                    arg == "--shutdown-timeout" or arg.startswith("--shutdown-timeout=") for arg in vllm_serve_arg
+                ):
+                    vllm_serve_arg.extend(["--shutdown-timeout", str(_DEFAULT_SHUTDOWN_TIMEOUT_SECONDS)])
                 instance_env = dict(self.env_dict)
                 overrides = per_instance_env[i] if per_instance_env is not None else {}
                 if devices and i >= len(devices) and "ASCEND_RT_VISIBLE_DEVICES" not in overrides:
@@ -168,11 +188,18 @@ class RemoteEPDServer(RemoteOpenAIServer):
             deleted.append(str(shm_path))
         return deleted
 
+    def _observe_output_line(self, line: str, prefix: str) -> None:
+        """Keep bounded evidence of forced shutdown performed inside vLLM."""
+        if _FORCED_SHUTDOWN_DIAGNOSTIC.search(line):
+            messages = self._forced_shutdown_messages.setdefault(prefix, deque(maxlen=_MAX_FORCED_SHUTDOWN_MESSAGES))
+            messages.append(line.strip()[:_MAX_DIAGNOSTIC_LENGTH])
+
     def _read_output(self, pipe, prefix):
         try:
             with pipe:
                 for line in iter(pipe.readline, ""):
                     if line:
+                        self._observe_output_line(line, prefix)
                         print(f"{prefix}: {line}", end="")
 
         except Exception as e:
@@ -193,10 +220,17 @@ class RemoteEPDServer(RemoteOpenAIServer):
         )
         stdout_thread = threading.Thread(target=self._read_output, args=(proc.stdout, log_prefix), daemon=True)
         stderr_thread = threading.Thread(target=self._read_output, args=(proc.stderr, log_prefix), daemon=True)
+        self._output_threads[proc.pid] = (stdout_thread, stderr_thread)
 
         stdout_thread.start()
         stderr_thread.start()
         return proc
+
+    def _join_output_readers(self, proc) -> None:
+        """Drain shutdown diagnostics before a caller inspects the termination evidence."""
+        deadline = time.monotonic() + _OUTPUT_READER_JOIN_TIMEOUT_SECONDS
+        for thread in getattr(self, "_output_threads", {}).get(proc.pid, ()):
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
     def _terminate_servers(self) -> list[int | None]:
         """Kill server processes and their children, returning their exit codes.
@@ -207,6 +241,8 @@ class RemoteEPDServer(RemoteOpenAIServer):
         second time could hit a pid recycled by the OS.
         """
         if self._terminated:
+            for proc in self._proc_list:
+                self._join_output_readers(proc)
             return self.exit_codes
         print("vllm instance is stopping")
         terminated = getattr(self, "_terminated_instances", {})
@@ -214,13 +250,17 @@ class RemoteEPDServer(RemoteOpenAIServer):
         self.exit_codes = []
         for index, proc in enumerate(self._proc_list):
             if index in terminated:
+                self._join_output_readers(proc)
                 self.exit_codes.append(terminated[index])
                 continue
-            self._terminate_process_tree(proc)
+            result = self._terminate_process_tree(proc)
+            if result is not None:
+                self.shutdown_results[proc.pid] = result
             try:
                 code = proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 code = None
+            self._join_output_readers(proc)
             terminated[index] = code
             self.exit_codes.append(code)
         self._terminated = True
@@ -230,22 +270,36 @@ class RemoteEPDServer(RemoteOpenAIServer):
         """Override the framework hook; the exit codes are exposed through stop()."""
         self._terminate_servers()
 
-    def instance_pids(self) -> list[int]:
-        """Return the pid of every started instance, in launch order."""
-        return [proc.pid for proc in self._proc_list]
+    def instance_pids(self, *, include_children: bool = False) -> list[int]:
+        """Return roots, optionally including live and recorded descendants."""
+        pids = dict.fromkeys(proc.pid for proc in self._proc_list)
+        if include_children:
+            for result in self.shutdown_results.values():
+                pids.update(dict.fromkeys(result.pids))
+            for proc in self._proc_list:
+                try:
+                    children = psutil.Process(proc.pid).children(recursive=True)
+                except psutil.NoSuchProcess:
+                    continue
+                pids.update(dict.fromkeys(child.pid for child in children))
+        return list(pids)
 
     def terminate_instance(self, index: int) -> int | None:
         """Stop one instance; a second call returns the recorded exit code."""
         terminated = getattr(self, "_terminated_instances", {})
         self._terminated_instances = terminated
         if index in terminated:
+            self._join_output_readers(self._proc_list[index])
             return terminated[index]
         proc = self._proc_list[index]
-        self._terminate_process_tree(proc)
+        result = self._terminate_process_tree(proc)
+        if result is not None:
+            self.shutdown_results[proc.pid] = result
         try:
             code = proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             code = None
+        self._join_output_readers(proc)
         self._terminated_instances[index] = code
         return code
 
@@ -253,15 +307,56 @@ class RemoteEPDServer(RemoteOpenAIServer):
         """Stop every instance and return their exit codes."""
         return self._terminate_servers()
 
-    def _assert_clean_shutdown(self) -> None:
-        """Assert that every server process exited with an expected code."""
+    def assert_no_forced_shutdown(self) -> None:
+        """Reject forced or incomplete shutdown while allowing expected failure exit codes."""
+        for proc in self._proc_list:
+            self._join_output_readers(proc)
         still_alive = [(index, proc.pid) for index, proc in enumerate(self._proc_list) if proc.poll() is None]
         if still_alive:
             raise AssertionError(f"server processes still alive after shutdown (index, pid): {still_alive}")
+        killed = {pid for result in self.shutdown_results.values() for pid in result.killed_pids}
+        killed.update(
+            pid
+            for result in self.shutdown_results.values()
+            for pid, code in result.exit_codes.items()
+            if code == -signal.SIGKILL
+        )
+        killed.update(proc.pid for proc in self._proc_list if proc.poll() == -signal.SIGKILL)
+        if killed:
+            raise AssertionError(f"server process tree required SIGKILL during shutdown (pids): {sorted(killed)}")
+        alive = [pid for result in self.shutdown_results.values() for pid in result.alive_pids]
+        if alive:
+            raise AssertionError(f"server descendants still alive after shutdown (pids): {alive}")
+        pending_readers = [
+            pid
+            for pid, threads in getattr(self, "_output_threads", {}).items()
+            if any(thread.is_alive() for thread in threads)
+        ]
+        if pending_readers:
+            raise AssertionError(f"server output readers did not finish after shutdown (pids): {pending_readers}")
+        diagnostics = [
+            f"{prefix}{line}"
+            for prefix, lines in getattr(self, "_forced_shutdown_messages", {}).items()
+            for line in lines
+        ]
+        if diagnostics:
+            raise AssertionError(f"vLLM internally forced process shutdown: {diagnostics}")
+
+    def _assert_clean_shutdown(self) -> None:
+        """Reject forced or incomplete tree shutdown even when roots exit cleanly."""
+        self.assert_no_forced_shutdown()
         allowed_exit_codes = {0, -signal.SIGTERM}
         unexpected = [(index, code) for index, code in enumerate(self.exit_codes) if code not in allowed_exit_codes]
         if unexpected:
             raise AssertionError(f"unexpected server exit codes (index, code): {unexpected}")
+        unexpected_children = [
+            (pid, code)
+            for result in self.shutdown_results.values()
+            for pid, code in result.exit_codes.items()
+            if pid != result.root_pid and code is not None and code not in allowed_exit_codes
+        ]
+        if unexpected_children:
+            raise AssertionError(f"unexpected server descendant exit codes (pid, code): {unexpected_children}")
 
     def __enter__(self):
         """Context manager entry point."""
@@ -298,6 +393,9 @@ class DisaggEpdProxy(RemoteEPDServer):
             self.env_dict.update(env_dict)
         self._proc_list = list()
         self.exit_codes: list[int | None] = []
+        self.shutdown_results: dict[int, ProcessTreeTermination] = {}
+        self._output_threads: dict[int, tuple[threading.Thread, threading.Thread]] = {}
+        self._forced_shutdown_messages: dict[str, deque[str]] = {}
         self._terminated = False
         self.assert_clean_exit = assert_clean_exit
         self.host = server_host

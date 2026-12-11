@@ -70,6 +70,8 @@ def _encoder_args(encode_port: int, shared_storage_path: str) -> list[str]:
 
 def _prefill_args(prefill_port: int, shared_storage_path: str, kv_port: int) -> list[str]:
     return [
+        "--shutdown-timeout",
+        "30",
         "--port",
         str(prefill_port),
         "--model",
@@ -96,6 +98,8 @@ def _prefill_args(prefill_port: int, shared_storage_path: str, kv_port: int) -> 
 
 def _decode_args(decode_port: int, kv_port: int) -> list[str]:
     return [
+        "--shutdown-timeout",
+        "30",
         "--port",
         str(decode_port),
         "--model",

@@ -493,10 +493,27 @@ class NPUWorker(GPUWorker):
         state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
+        kv_connector = get_kv_transfer_group() if has_kv_transfer_group() else None
         if ensure_kv_transfer_shutdown is not None:
             ensure_kv_transfer_shutdown()
         if ensure_ec_transfer_shutdown is not None:
             ensure_ec_transfer_shutdown()
+        if kv_connector is not None:
+            # KV and EC can share the Ascend Direct engine. Stop both before
+            # unregistering KV addresses, which also disconnects native peers.
+            # This must precede runner.shutdown()/empty_cache(), including the
+            # fail-closed path after an unconfirmed remote receive.
+            from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+
+            def release_buffers(connector):
+                if isinstance(connector, MultiConnector):
+                    for child in connector._connectors:
+                        release_buffers(child)
+                elif callable(release := getattr(connector, "release_registered_buffers", None)):
+                    release()
+
+            self.synchronize_device()
+            release_buffers(kv_connector)
 
         if (profiler := self.profiler) is not None:  # type: ignore[has-type]
             profiler.shutdown()

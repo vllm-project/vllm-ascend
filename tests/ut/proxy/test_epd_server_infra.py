@@ -17,14 +17,17 @@
 
 """CPU-only unit tests for the EPD test-server infrastructure.
 
-Subprocess launch and HTTP readiness waits are mocked, so these tests never
-start a real vLLM/NPU process and never touch the network.
+Serving launch and HTTP readiness waits are mocked. One shutdown check starts
+a small CPU-only process tree; no test starts vLLM/NPU or touches the network.
 """
 
 import io
 import json
+import signal
 import subprocess
 import sys
+import textwrap
+import threading
 import time
 import types
 
@@ -38,6 +41,7 @@ from tests.e2e.common.serving.remote_openai_server import RemoteOpenAIServer
 
 # Captured before the autouse fixture replaces it with a no-op.
 _REAL_WAIT_FOR_MULTIPLE_SERVERS = RemoteOpenAIServer._wait_for_multiple_servers
+_REAL_TERMINATE_PROCESS_TREE = RemoteOpenAIServer._terminate_process_tree
 
 ENCODE_PORT = "19534"
 PREFILL_DECODE_PORT = "19535"
@@ -123,7 +127,8 @@ def test_assigns_devices_and_environment(monkeypatch):
     expected_ports = [ENCODE_PORT, PREFILL_DECODE_PORT]
     for index, (cmd, env) in enumerate(factory.calls):
         assert cmd[:2] == ["vllm", "serve"]
-        assert cmd[-2:] == ["--port", expected_ports[index]]
+        assert cmd[cmd.index("--port") + 1] == expected_ports[index]
+        assert cmd[-2:] == ["--shutdown-timeout", "30"]
         assert env["ASCEND_RT_VISIBLE_DEVICES"] == str(index)
         assert env["VLLM_ALLOW_LONG_MAX_MODEL_LEN"] == "1"
         assert env["PYTORCH_NPU_ALLOC_CONF"] == "expandable_segments:True"
@@ -242,6 +247,16 @@ def test_exit_assertion_can_be_disabled(monkeypatch):
     with server:
         pass
     assert server.exit_codes == [0, 1]
+    server.assert_no_forced_shutdown()
+
+
+@pytest.mark.parametrize("explicit", [["--shutdown-timeout", "5"], ["--shutdown-timeout=7"]])
+def test_explicit_shutdown_timeout_is_preserved(monkeypatch, explicit):
+    original = ["--port", ENCODE_PORT, *explicit]
+    server, factory = _make_server(monkeypatch, vllm_serve_args=[original])
+    assert factory.calls[0][0] == ["vllm", "serve", *original]
+    assert original == ["--port", ENCODE_PORT, *explicit]
+    server.stop()
 
 
 def test_exit_does_not_mask_exception(monkeypatch):
@@ -419,3 +434,213 @@ def test_epd_instances_respect_allocated_devices(monkeypatch):
     assert [env["ASCEND_RT_VISIBLE_DEVICES"] for _, env in factory.calls] == ["4", "5"]
     _, factory = _make_server(monkeypatch, per_instance_env=[{}, {"ASCEND_RT_VISIBLE_DEVICES": "5,6"}])
     assert factory.calls[1][1]["ASCEND_RT_VISIBLE_DEVICES"] == "5,6"
+
+
+@pytest.mark.parametrize("force_worker", [False, True])
+def test_shutdown_checks_descendants_when_root_exits_zero(monkeypatch, force_worker):
+    server, _ = _make_server(monkeypatch, vllm_serve_args=[["--port", ENCODE_PORT]])
+    root = server._proc_list[0]
+
+    class Process:
+        def __init__(self, pid, *, ignores_term=False):
+            self.pid = pid
+            self.ignores_term = ignores_term
+            self.alive = True
+            self.returncode = None
+
+        def is_running(self):
+            return root.alive if self.pid == root.pid else self.alive
+
+        def status(self):
+            return "running"
+
+        def children(self, recursive):
+            assert recursive
+            return [worker, grandchild]
+
+        def terminate(self):
+            if self.pid != root.pid and not self.ignores_term:
+                self.alive = False
+                self.returncode = -signal.SIGTERM
+
+        def kill(self):
+            self.alive = False
+            self.returncode = -signal.SIGKILL
+
+    parent = Process(root.pid)
+    worker = Process(root.pid + 10000)
+    grandchild = Process(root.pid + 20000, ignores_term=force_worker)
+    monkeypatch.setattr(remote_openai_server.psutil, "Process", lambda pid: parent)
+    monkeypatch.setattr(
+        remote_openai_server.psutil,
+        "wait_procs",
+        lambda processes, timeout: (
+            [process for process in processes if not process.alive],
+            [process for process in processes if process.alive],
+        ),
+    )
+    monkeypatch.setattr(RemoteOpenAIServer, "_terminate_process_tree", _REAL_TERMINATE_PROCESS_TREE)
+
+    assert set(server.instance_pids(include_children=True)) == {root.pid, worker.pid, grandchild.pid}
+    assert server.terminate_instance(0) == 0
+    assert server.stop() == [0]
+    result = server.shutdown_results[root.pid]
+    assert result.pids == (root.pid, worker.pid, grandchild.pid)
+    assert result.alive_pids == ()
+    if force_worker:
+        assert result.killed_pids == (grandchild.pid,)
+        assert result.exit_codes[grandchild.pid] == -signal.SIGKILL
+        with pytest.raises(AssertionError, match="SIGKILL"):
+            server._assert_clean_shutdown()
+    else:
+        assert result.killed_pids == ()
+        server._assert_clean_shutdown()
+    assert server.stop() == [0]
+    assert server.shutdown_results[root.pid] is result, "repeated stop must retain forced-kill evidence"
+
+
+def test_shutdown_rejects_surviving_or_abnormal_descendants(monkeypatch):
+    server, _ = _make_server(monkeypatch, vllm_serve_args=[["--port", ENCODE_PORT]])
+    assert server.stop() == [0]
+    root_pid = server.instance_pids()[0]
+    child_pid = root_pid + 10000
+    server.shutdown_results[root_pid] = remote_openai_server.ProcessTreeTermination(
+        root_pid, (root_pid, child_pid), {root_pid: 0, child_pid: None}, (), (child_pid,)
+    )
+    with pytest.raises(AssertionError, match="descendants still alive"):
+        server._assert_clean_shutdown()
+    server.shutdown_results[root_pid] = remote_openai_server.ProcessTreeTermination(
+        root_pid, (root_pid, child_pid), {root_pid: 0, child_pid: 7}, (), ()
+    )
+    with pytest.raises(AssertionError, match="descendant exit codes"):
+        server._assert_clean_shutdown()
+
+
+@pytest.mark.parametrize("pipe_name", ["stdout", "stderr"])
+@pytest.mark.parametrize("stop_one", [False, True])
+def test_shutdown_drains_internal_force_kill_diagnostic(monkeypatch, pipe_name, stop_one):
+    ready = threading.Event()
+    diagnostic = (
+        "(APIServer pid=1000) WARNING [utils.py:653] [shutdown] "
+        "Process manager: force killing remaining process EngineCore pid 2000\n"
+    )
+
+    class ShutdownOutput(io.StringIO):
+        def readline(self, *args):
+            assert ready.wait(timeout=2), "The process was never reaped"
+            return super().readline(*args)
+
+    proc = _FakeProcess(exit_code=0)
+    setattr(proc, pipe_name, ShutdownOutput("ordinary startup line\n" + diagnostic))
+    original_wait = proc.wait
+
+    def wait(timeout=None):
+        code = original_wait(timeout)
+        ready.set()
+        return code
+
+    proc.wait = wait
+    _install_fake_popen(monkeypatch, lambda *args, **kwargs: proc)
+
+    def terminate(self, process):
+        return remote_openai_server.ProcessTreeTermination(
+            process.pid, (process.pid, 2000), {process.pid: 0, 2000: None}, (), ()
+        )
+
+    monkeypatch.setattr(RemoteOpenAIServer, "_terminate_process_tree", terminate)
+    server = RemoteEPDServer(vllm_serve_args=[["--port", ENCODE_PORT]], max_wait_seconds=1)
+    assert server._forced_shutdown_messages == {}
+    if stop_one:
+        assert server.terminate_instance(0) == 0
+    else:
+        assert server.stop() == [0]
+    assert not any(thread.is_alive() for thread in server._output_threads[proc.pid])
+    assert list(server._forced_shutdown_messages["[VLLM_0] "]) == [diagnostic.strip()]
+    assert server.shutdown_results[proc.pid].killed_pids == ()
+    assert server.shutdown_results[proc.pid].exit_codes[2000] is None
+    with pytest.raises(AssertionError, match="internally forced process shutdown"):
+        server.assert_no_forced_shutdown()
+    assert server.stop() == [0]
+    with pytest.raises(AssertionError, match="internally forced process shutdown"):
+        server._assert_clean_shutdown()
+
+
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        "[shutdown] Process manager: force killing remaining processes count=1",
+        "[shutdown] Subprocess manager: force killing remaining processes count=1",
+        "DP server worker-1 did not exit within 30.0s; force killing.",
+    ],
+)
+def test_forced_shutdown_diagnostic_capture_is_bounded(monkeypatch, diagnostic):
+    server, _ = _make_server(monkeypatch, vllm_serve_args=[["--port", ENCODE_PORT]])
+    server._observe_output_line("ordinary generation log", "[VLLM_0] ")
+    assert server._forced_shutdown_messages == {}
+    for _ in range(epd_servers._MAX_FORCED_SHUTDOWN_MESSAGES + 1):
+        server._observe_output_line(diagnostic, "[VLLM_0] ")
+    assert len(server._forced_shutdown_messages["[VLLM_0] "]) == epd_servers._MAX_FORCED_SHUTDOWN_MESSAGES
+    server.stop()
+    with pytest.raises(AssertionError, match="internally forced process shutdown"):
+        server._assert_clean_shutdown()
+
+
+def test_no_forced_shutdown_rejects_unfinished_output_readers(monkeypatch):
+    server, _ = _make_server(monkeypatch, vllm_serve_args=[["--port", ENCODE_PORT]])
+    server.stop()
+    waiting_reader = types.SimpleNamespace(join=lambda timeout: None, is_alive=lambda: True)
+    server._output_threads[server.instance_pids()[0]] = (waiting_reader,)
+    with pytest.raises(AssertionError, match="output readers did not finish"):
+        server.assert_no_forced_shutdown()
+
+
+def test_no_forced_shutdown_rejects_observed_sigkill(monkeypatch):
+    server, _ = _make_server(monkeypatch, vllm_serve_args=[["--port", ENCODE_PORT]], exit_codes=[-signal.SIGKILL])
+    server.stop()
+    with pytest.raises(AssertionError, match="SIGKILL"):
+        server.assert_no_forced_shutdown()
+
+
+def test_real_cpu_process_tree_exits_without_force(monkeypatch):
+    script = textwrap.dedent(
+        """
+        import signal
+        import subprocess
+        import sys
+        import time
+
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+
+        def stop(*args):
+            child.terminate()
+            child.wait()
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, stop)
+        print(child.pid, flush=True)
+        while True:
+            time.sleep(1)
+        """
+    )
+    proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+    server = RemoteEPDServer.__new__(RemoteEPDServer)
+    server._proc_list = [proc]
+    server.exit_codes = []
+    server.shutdown_results = {}
+    server._terminated_instances = {}
+    server._terminated = False
+    child_pid = None
+    monkeypatch.setattr(RemoteOpenAIServer, "_terminate_process_tree", _REAL_TERMINATE_PROCESS_TREE)
+    try:
+        child_pid = int(proc.stdout.readline())
+        assert set(server.instance_pids(include_children=True)) == {proc.pid, child_pid}
+        assert server.stop() == [0]
+        server._assert_clean_shutdown()
+        result = server.shutdown_results[proc.pid]
+        assert set(result.pids) == {proc.pid, child_pid}
+        assert result.killed_pids == result.alive_pids == ()
+        assert not remote_openai_server.psutil.pid_exists(child_pid)
+    finally:
+        if proc.poll() is None:
+            _REAL_TERMINATE_PROCESS_TREE(server, proc, parent_timeout=2, child_timeout=2, kill_timeout=2)
+        proc.stdout.close()

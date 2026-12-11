@@ -174,6 +174,8 @@ def baseline_server_args(port: int, mm_limit: int = 2) -> list[str]:
     return [
         "--port",
         str(port),
+        "--shutdown-timeout",
+        "30",
         "--gpu-memory-utilization",
         "0.75",
         "--enforce-eager",
