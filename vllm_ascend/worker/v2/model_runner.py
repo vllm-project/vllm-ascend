@@ -23,7 +23,6 @@ from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
-from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -40,7 +39,6 @@ from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
@@ -137,7 +135,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.utils import disable_compilation, iter_kv_cache_copy_tensors, prepare_kv_cache_copy_pages
+from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
@@ -1054,82 +1052,16 @@ class NPUModelRunner(GPUModelRunner):
                 self.max_num_tokens = global_tokens
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
-        copies = scheduler_output.kv_cache_block_copies
-        if not copies:
+        if not scheduler_output.kv_cache_block_copies:
             return super().update_requests(scheduler_output)
-        caches = getattr(self, "kv_caches_by_layer", None)
-        replay_copy_tensors: Any = getattr(self, "replayssm_block_copy_tensors", None)
-        if not caches or (replay_copy_tensors is not None and len(replay_copy_tensors) > 0):
-            return super().update_requests(scheduler_output)
-
-        sources = {copy.src_block_id for copy in copies}
-        destinations = {copy.dst_block_id for copy in copies}
-        num_blocks = self.kv_cache_config.num_blocks
-        if (
-            sources & destinations
-            or len(destinations) != len(copies)
-            or any(not 0 <= block_id < num_blocks for block_id in sources | destinations)
+        with defer_grouped_kv_cache_copies(
+            scheduler_output,
+            getattr(self, "kv_cache_config", None),
+            getattr(self, "kv_caches_by_layer", None),
+            getattr(self, "replayssm_block_copy_tensors", None),
+            getattr(self, "_cow_page_views", None),
         ):
-            return super().update_requests(scheduler_output)
-
-        cache_groups = self.kv_cache_config.kv_cache_groups
-        # A normal partial-prefix CoW installs its destination in the request's
-        # group-indexed block table. A reverse CoW may only preserve a cached
-        # state, leaving no destination in the scheduled block tables.
-        group_by_dst: dict[int, int] = {}
-        for tables in chain(
-            (request.block_ids for request in scheduler_output.scheduled_new_reqs),
-            scheduler_output.scheduled_cached_reqs.new_block_ids,
-        ):
-            if tables is None:
-                continue
-            for group_id, block_ids in enumerate(tables):
-                for block_id in destinations.intersection(block_ids):
-                    if group_id >= len(cache_groups) or group_by_dst.setdefault(block_id, group_id) != group_id:
-                        return super().update_requests(scheduler_output)
-        if len(group_by_dst) != len(destinations):
-            return super().update_requests(scheduler_output)
-
-        grouped: dict[int, list[KVCacheBlockCopy]] = {}
-        for copy in copies:
-            group_id = group_by_dst[copy.dst_block_id]
-            grouped.setdefault(group_id, []).append(copy)
-
-        views_by_group: dict[int, list[torch.Tensor]] = {}
-        for group_id in grouped:
-            names = cache_groups[group_id].layer_names
-            if not names or any(name not in caches for name in names):
-                return super().update_requests(scheduler_output)
-            tensors = [caches[name] for name in names]
-            pointers = tuple(tensor.data_ptr() for tensor in iter_kv_cache_copy_tensors(tensors))
-            cached = self._cow_page_views.get(group_id)
-            if cached is not None and cached[0] == pointers:
-                views_by_group[group_id] = cached[1]
-                continue
-            try:
-                views = prepare_kv_cache_copy_pages(tensors, num_blocks)
-            except (AssertionError, RuntimeError):
-                return super().update_requests(scheduler_output)
-            # Direct copies require disjoint physical pages.
-            if not views or any(
-                1 + sum((size - 1) * stride for size, stride in zip(view.shape[1:], view.stride()[1:])) > view.stride(0)
-                for view in views
-            ):
-                return super().update_requests(scheduler_output)
-            self._cow_page_views[group_id] = (pointers, views)
-            views_by_group[group_id] = views
-
-        scheduler_output.kv_cache_block_copies = None
-        try:
-            # Keep the upstream request bookkeeping and zeroing order.
             super().update_requests(scheduler_output)
-        finally:
-            scheduler_output.kv_cache_block_copies = copies
-        # No destination is a source, so there is no need to stage pages.
-        for group_id, group_copies in grouped.items():
-            for pages in views_by_group[group_id]:
-                for copy in group_copies:
-                    pages[copy.dst_block_id].copy_(pages[copy.src_block_id])
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
