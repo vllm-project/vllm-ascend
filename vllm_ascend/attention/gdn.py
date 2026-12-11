@@ -65,7 +65,21 @@ from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varl
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
 from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
+from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
+    RECOVERSSM_SNAPSHOT,
+    verify_block_v,
+)
+from vllm_ascend.ops.triton.spec_decode.tree.visit_order import RECOVERSSM_VISIT_ORDER
 from vllm_ascend.utils import npu_stream_switch
+
+# Per-rank GDN state geometries registered at engine init; the builder
+# pre-allocates the snapshot pool from it before the first compiled forward.
+_TREE_RECOVER_GEOMETRY: set[tuple[int, int, int]] = set()
+
+# Single snapshot escape hatch shared with the kernel module:
+# RECOVERSSM_SNAPSHOT=0 disables branch-point snapshots end to end and
+# falls back to plain ancestor walks.
+
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import TreeVerifyPlan
@@ -80,7 +94,6 @@ def _gdn_ba_stream() -> torch.npu.Stream:
     if _GDN_BA_STREAM is None:
         _GDN_BA_STREAM = torch_npu.npu.Stream()
     return _GDN_BA_STREAM
-
 
 @lru_cache(maxsize=1)
 def _get_fla_gdn_prefill_op():
@@ -611,6 +624,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     def get_state_shape(
         self,
     ) -> tuple[tuple[int, ...], ...]:
+        # Engine-init call: record the per-rank GDN geometry so the metadata
+        # builder can pre-size the RecoverSSM snapshot pool.
+        _TREE_RECOVER_GEOMETRY.add(
+            (self.num_v_heads, self.head_v_dim, self.head_k_dim)
+        )
         shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(
             self.tp_size,
             self.num_k_heads,
@@ -851,11 +869,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # MRV2 profiling may omit the recurrent layers from the metadata.
             return
 
-        # Layerwise KV pool hooks must stay inside the custom op body: the
-        # forward() caller region is traced by Dynamo in fullgraph mode, and
-        # these side effects (thread locks, connector waits) would break the
-        # graph. Waiting here still orders the deferred mamba state copy and
-        # the layer load before conv/attention kernels touch mamba state.
+        # Keep the layerwise KV pool hooks inside the custom op body:
+        # Dynamo fullgraph tracing must not see their locks and waits.
         wait_for_kv_layer_from_connector(self.prefix)
 
         assert isinstance(attn_metadata, dict)
@@ -1202,13 +1217,124 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         verify_out: torch.Tensor | None = None
         if tree_verification:
             assert g_spec is not None and beta_spec is not None
+            tree_recover_enabled = bool(
+                getattr(attn_metadata.spec_decode_metadata, "tree_recoverssm", False)
+            )
+            if tree_recover_enabled:
+                # RecoverSSM consumes the fused gating outputs verbatim; the
+                # kernel applies l2norm itself when the fused tree QKV prep
+                # has not produced normalized Q/K (same FLA rounding).
+                recover_query_spec = query_spec
+                recover_key_spec = key_spec
+                recover_qk_norm_in_kernel = not tree_qkv_prepared
             if not tree_qkv_prepared:
                 query_spec = l2norm_fwd(query_spec)
                 key_spec = l2norm_fwd(key_spec)
             actual_seq_lengths = attn_metadata.spec_decode_metadata.actual_seq_lengths
             init_state_indices = attn_metadata.spec_decode_metadata.init_state_indices
             verify_plan = attn_metadata.spec_decode_metadata.verify_plan
-            if verify_plan is not None:
+            if tree_recover_enabled:
+                # Opt-in tree RecoverSSM: verify writes one compact record per
+                # node (checkpoint pages stay read-only); commit composes the
+                # accepted root-to-leaf path.
+                from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
+                    get_tree_snapshot_state,
+                    tree_recoverssm_verify,
+                    tree_snapshot_branches,
+                )
+
+                meta = attn_metadata.spec_decode_metadata
+                state_pages = meta.tree_state_pages
+                parent_slots = meta.tree_parent_slots
+                root_pages = meta.tree_root_state_indices
+                query_start_loc = meta.tree_query_start_loc
+                rows, slots = state_pages.shape
+                hv, dv, dk = value_spec.shape[2], value_spec.shape[3], key_spec.shape[3]
+                # One graph-stable replay cache shared by every captured row
+                # count (FULL graphs bake addresses; a graph captured at ``rows``
+                # stays within them).
+                capacity = max(
+                    rows, int(getattr(meta, "tree_recover_row_capacity", 0) or 0)
+                )
+                cache = getattr(self, "_tree_recover_replay_cache", None)
+                if cache is None or capacity > self._tree_recover_replay_capacity:
+                    cache = self._tree_recover_replay_cache = torch.zeros(
+                        (capacity, hv, slots, dv + dk + 1),
+                        dtype=torch.float32,
+                        device=ssm_state.device,
+                    )
+                    self._tree_recover_replay_capacity = capacity
+                replay = cache[:rows]
+                # Per-program walk scratch (slot ids along the ancestor
+                # chain); the (head, value-tile) dims keep slices private and
+                # the capacity follows the replay cache's discipline.
+                chain = getattr(self, "_tree_recover_chain_scratch", None)
+                if chain is None or capacity > self._tree_recover_chain_capacity:
+                    chain = self._tree_recover_chain_scratch = torch.zeros(
+                        (
+                            capacity,
+                            hv,
+                            (dv + verify_block_v(dv) - 1) // verify_block_v(dv),
+                            slots,
+                        ),
+                        dtype=torch.int32,
+                        device=ssm_state.device,
+                    )
+                    self._tree_recover_chain_capacity = capacity
+                # Snapshot pool shared by layers and capture sizes (geometry-keyed,
+                # pre-sized like the replay cache); each launch consumes what it writes.
+                snapshots = None
+                if RECOVERSSM_SNAPSHOT:
+                    snapshots = get_tree_snapshot_state(
+                        capacity, hv, dv, dk, ssm_state.device
+                    )[:rows]
+                # Consume the host-side fused gating exactly like the baseline
+                # recurrent paths: FP32 log-decay g and fused sigmoid beta, so
+                # the record kernel performs no softplus/sigmoid of its own.
+                if g_spec is not None:
+                    g_in, beta_in = g_spec, beta_spec
+                elif attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
+                    g_in, beta_in = g, beta
+                else:
+                    g_in = g.index_select(1, spec_token_indx)
+                    beta_in = beta.index_select(1, spec_token_indx)
+                core_attn_out_spec = tree_recoverssm_verify(
+                    g_in,
+                    beta_in,
+                    recover_query_spec.squeeze(0),
+                    recover_key_spec.squeeze(0),
+                    value_spec.squeeze(0),
+                    checkpoint_state=ssm_state,
+                    replay_cache=replay,
+                    query_start_loc=query_start_loc,
+                    root_state_indices=root_pages,
+                    parent_slots=parent_slots,
+                    visit_order=(
+                        getattr(meta, "tree_visit_order", None)
+                        if RECOVERSSM_VISIT_ORDER
+                        else None
+                    ),
+                    branch_index=(
+                        getattr(meta, "tree_branch_index", None)
+                        if snapshots is not None
+                        else None
+                    ),
+                    snapshot_state=snapshots,
+                    chain_scratch=chain[:rows],
+                    scale=key_spec.shape[-1] ** -0.5,
+                    use_qk_l2norm_in_kernel=recover_qk_norm_in_kernel,
+                ).unsqueeze(0)
+                meta.tree_replay_cache = replay
+                committers = meta.tree_recover_committers
+                if committers is not None:
+                    # Register each GDN layer once on its builder-owned list;
+                    # the commit coordinator folds every layer's replayed SSM
+                    # state into the accepted path with a single launch.
+                    registered_list = getattr(self, "_tree_recover_committer_list", None)
+                    if registered_list is not committers:
+                        committers.append(self)
+                        self._tree_recover_committer_list = committers
+            elif verify_plan is not None:
                 core_attn_out_spec = _verify_gdn_tree_indexed(
                     query_spec,
                     key_spec,
@@ -1474,10 +1600,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     last_recurrent_state,
                 )
             else:
-                # Under the hybrid KV-cache manager the state cache is a view
-                # over padded physical pages, so ``ssm_state[indices]`` would
-                # first copy the entire cache on NPU. Gather only the selected
-                # rows there; a packed contiguous cache keeps the plain index.
+        # Under the hybrid KV-cache manager the state cache is a full
+        # page-table view, so index by page rather than by request.
+
                 padded_state = ssm_state.stride(0) != ssm_state[0].numel()
                 if padded_state:
                     initial_state = gather_ssm_states(

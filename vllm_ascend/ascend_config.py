@@ -684,6 +684,12 @@ class TreeSpecConfig:
 
     budget: int = Field(ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
+    # Opt-in GDN RecoverSSM direct state-page verification (tree speculation).
+    # When False (default) the baseline MegaTree verify path is untouched.
+    # Opt-in GDN RecoverSSM tree verification. ``None`` (default) follows
+    # ``cache_config.use_replayssm`` so one upstream switch covers both the
+    # linear and the tree paths; set True/False to override explicitly.
+    gdn_ssm_enabled: bool | None = None
 
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
         spec = vllm_config.speculative_config
@@ -713,6 +719,21 @@ class TreeSpecConfig:
             raise ValueError("MegaTree does not support pipeline or prefill context parallelism")
         if parallel.decode_context_parallel_size != 1 or spec.draft_decode_context_parallel_size not in (None, 1):
             raise ValueError("MegaTree does not support decode context parallelism")
+        if gdn_recoverssm_enabled(vllm_config) and getattr(
+            vllm_config.mamba_config, "enable_stochastic_rounding", False
+        ):
+            # Stochastic page rounding would randomize the committed
+            # checkpoint trajectory between identical steps.
+            raise ValueError(
+                "RecoverSSM tree verification does not support stochastic rounding"
+            )
+        if gdn_recoverssm_enabled(vllm_config) and vllm_config.scheduler_config.async_scheduling:
+            # The RecoverSSM commit reads the acceptance against this step's
+            # attention metadata after the forward pass; async scheduling may
+            # already have swapped in the next step's tables by then.
+            raise ValueError(
+                "tree_spec_config.gdn_ssm_enabled requires synchronous scheduling"
+            )
 
 
 _TREE_SPEC_CONFIG_ADAPTER = TypeAdapter(TreeSpecConfig)
@@ -2509,6 +2530,17 @@ def get_ascend_config():
     if _ASCEND_CONFIG is None or not _is_ascend_config_initialized(_ASCEND_CONFIG):
         raise RuntimeError("Ascend config is not initialized. Please call init_ascend_config first.")
     return _ASCEND_CONFIG
+
+
+def gdn_recoverssm_enabled(vllm_config: VllmConfig) -> bool:
+    """Resolve the tree RecoverSSM switch: explicit ``gdn_ssm_enabled`` wins,
+    otherwise follow the upstream ``cache_config.use_replayssm`` switch."""
+    tree_cfg = get_tree_spec_config(vllm_config)
+    explicit = getattr(tree_cfg, "gdn_ssm_enabled", None) if tree_cfg else None
+    if explicit is not None:
+        return explicit
+    cache = getattr(vllm_config, "cache_config", None)
+    return bool(getattr(cache, "use_replayssm", False))
 
 
 def get_tree_spec_config(vllm_config: VllmConfig | None = None) -> TreeSpecConfig | None:

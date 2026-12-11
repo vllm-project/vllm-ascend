@@ -52,6 +52,11 @@ class TreeCommitCoordinator:
         hidden_states: torch.Tensor | None = None,
         aux_hidden_states: list[torch.Tensor] | None = None,
     ) -> None:
+        # Compose the RecoverSSM replay records of the accepted path into the
+        # destination checkpoint pages before advancing the state cursor.
+        callback = getattr(self.model_state, "commit_tree_recoverssm", None)
+        if callable(callback):
+            callback(acceptance)
         # Deferred PP outputs carry no batch, so only ⑦ and ⑥ run there.
         # ⑥ of this step's tree rows runs inside the fused kernel; the
         # postprocess_state call becomes a no-op.
