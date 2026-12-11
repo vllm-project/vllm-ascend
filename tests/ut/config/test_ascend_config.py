@@ -276,6 +276,42 @@ class TestAscendConfig(TestBase):
         config._sparse_li_layer_filter_enabled = AscendConfig._has_sparse_li_layer_config(quant_config)
         return config
 
+    @staticmethod
+    def _make_partial_ascend_config(**overrides):
+        """Build a partial AscendConfig via object.__new__ for validators that
+        only touch a handful of fields (bypasses pydantic construction)."""
+        config = object.__new__(AscendConfig)
+        config.moe_comm_method = overrides.get("moe_comm_method", "auto")
+        config.enable_fused_mc2 = overrides.get("enable_fused_mc2", 0)
+        config.mc2_comm_alg = overrides.get("mc2_comm_alg", "")
+        return config
+
+    @staticmethod
+    def _make_ep_vllm_config(enable_expert_parallel: bool = True):
+        return SimpleNamespace(
+            parallel_config=SimpleNamespace(enable_expert_parallel=enable_expert_parallel),
+            model_config=SimpleNamespace(get_num_experts=lambda: 384),
+        )
+
+    def test_validate_moe_comm_method_auto_is_noop(self):
+        config = self._make_partial_ascend_config(moe_comm_method="auto", enable_fused_mc2=2)
+        # "auto" never conflicts, even with fused_mc2 enabled.
+        config._validate_moe_comm_method(self._make_ep_vllm_config())
+
+    def test_validate_moe_comm_method_allgather_conflicts_with_fused_mc2(self):
+        config = self._make_partial_ascend_config(moe_comm_method="allgather", enable_fused_mc2=2)
+        with self.assertRaisesRegex(ValueError, "enable_fused_mc2"):
+            config._validate_moe_comm_method(self._make_ep_vllm_config())
+
+    def test_validate_moe_comm_method_requires_expert_parallel(self):
+        config = self._make_partial_ascend_config(moe_comm_method="allgather")
+        with self.assertRaisesRegex(ValueError, "enable-expert-parallel"):
+            config._validate_moe_comm_method(self._make_ep_vllm_config(enable_expert_parallel=False))
+
+    def test_validate_moe_comm_method_mc2_with_hierarchy_warns_but_passes(self):
+        config = self._make_partial_ascend_config(moe_comm_method="mc2", mc2_comm_alg="hierarchy")
+        config._validate_moe_comm_method(self._make_ep_vllm_config())  # must not raise
+
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_oproj_recompute_scheduler_required_only_for_sharding(self, mock_fix_incompatible_config):

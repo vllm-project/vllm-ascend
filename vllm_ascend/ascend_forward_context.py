@@ -459,6 +459,12 @@ _MOE_COMM_SELECTORS = {
     MoECommPolicy.CAPACITY_AND_WORLD_SIZE: _select_capacity_and_world_size_moe_comm_method,
 }
 
+# Whether the one-shot INFO summary of the MoE comm decision has been emitted.
+# The per-forward decision itself stays at DEBUG level (it fires every step);
+# this flag promotes only the first decision to INFO so users can see *why* a
+# method was picked without enabling debug logging (#20051).
+_moe_comm_decision_logged: bool = False
+
 
 def select_moe_comm_method(
     num_tokens: int,
@@ -498,6 +504,13 @@ def select_moe_comm_method(
         moe_comm_type = MoECommType.ALLTOALL
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
+    elif (moe_comm_method_override := get_ascend_config().moe_comm_method) == "allgather":
+        # User-forced escape hatch: never select MC2/FUSED_MC2 from the
+        # capacity policies (e.g. unverified single-host multi-HCCS-ring EP
+        # layouts, #20051).
+        moe_comm_type = MoECommType.ALLGATHER
+    elif moe_comm_method_override == "mc2":
+        moe_comm_type = MoECommType.MC2
     else:
         moe_comm_type = _MOE_COMM_SELECTORS[moe_comm_policy](
             num_tokens,
@@ -516,6 +529,28 @@ def select_moe_comm_method(
         is_draft_model,
         draft_moe_quant_type,
     )
+    global _moe_comm_decision_logged
+    if not _moe_comm_decision_logged:
+        _moe_comm_decision_logged = True
+        ac = get_ascend_config()
+        num_experts = vllm_config.model_config.get_num_experts()
+        ep_world_size = (
+            vllm_config.parallel_config.world_size_across_dp
+            // vllm_config.parallel_config.pipeline_parallel_size
+        )
+        logger.info(
+            "MoE comm method decision: policy=%s, method=%s, override=%s, "
+            "num_experts=%d, ep_world_size=%d, num_experts_per_device=%d, "
+            "mc2_capacity=%s, num_tokens=%d",
+            moe_comm_policy,
+            moe_comm_type,
+            ac.moe_comm_method,
+            num_experts,
+            ep_world_size,
+            num_experts // max(ep_world_size, 1),
+            mc2_tokens_capacity,
+            num_tokens,
+        )
     return moe_comm_type
 
 
