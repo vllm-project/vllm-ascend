@@ -3060,10 +3060,8 @@ def test_glm_host_builder_provides_tilelang_token_offsets(heads, dim, lengths, e
 
     assert chunk.chunk_indices_chunk64 is None
     if not admitted:
-        assert not chunk.tilelang_prefill_shapes
         assert chunk.tilelang_cu_tokens is None
         return
-    assert chunk.tilelang_prefill_shapes == {(heads, dim)}
     torch.testing.assert_close(chunk.tilelang_cu_tokens, torch.tensor(chunk.cu_seqlens_host, dtype=torch.int32))
     torch.testing.assert_close(chunk.tilelang_cu_tokens, metadata.prefill_query_start_loc)
     assert chunk.tilelang_cu_tokens.is_contiguous()
@@ -3072,7 +3070,7 @@ def test_glm_host_builder_provides_tilelang_token_offsets(heads, dim, lengths, e
 def test_tilelang_token_offsets_and_host_chunk_indices_use_compacted_sequence_ids():
     device = torch.device("cpu")
     offsets = torch.tensor([0, 65, 65, 129], dtype=torch.int32)
-    builder = SimpleNamespace(_kda_prefill_shapes=((8, 128),))
+    builder = SimpleNamespace(_kda_prefill_shape=(8, 128))
     chunk = ascend_gdn_attn_builder._build_non_spec_chunked_prefill_metadata(
         builder, offsets, device, build_device_metadata=False, kda_prefill_offsets=offsets
     )

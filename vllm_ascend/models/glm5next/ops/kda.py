@@ -72,11 +72,7 @@ def chunk_kda(
         state_indices = state_indices[metadata.keep_meta]
         has_initial_state = has_initial_state[metadata.keep_meta]
     cu_seqlens_host = metadata.cu_seqlens_host if metadata.cu_seqlens_kern is None else metadata.cu_seqlens_kern
-    if (
-        tilelang_prefill is not None
-        and q.shape[2:] in metadata.tilelang_prefill_shapes
-        and q.shape[1] == cu_seqlens_host[-1]
-    ):
+    if tilelang_prefill is not None and metadata.tilelang_cu_tokens is not None and q.shape[1] == cu_seqlens_host[-1]:
         output = tilelang_prefill(
             q,
             k,

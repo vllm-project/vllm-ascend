@@ -376,10 +376,8 @@ def test_recoverssm_prefill_provides_tilelang_token_offsets(monkeypatch, enabled
     assert metadata.prefill_state_indices.tolist() == [5, 6]
     assert metadata.prefill_has_initial_state.tolist() == [False, True]
     if not tilelang_expected:
-        assert not chunk.tilelang_prefill_shapes
         assert chunk.tilelang_cu_tokens is None
         return
-    assert chunk.tilelang_prefill_shapes == {(8, 128)}
     if chunk.keep_meta is None:
         assert chunk.tilelang_cu_tokens is metadata.prefill_query_start_loc
         torch.testing.assert_close(chunk.tilelang_cu_tokens, expected_starts)
@@ -391,7 +389,7 @@ def test_recoverssm_prefill_provides_tilelang_token_offsets(monkeypatch, enabled
 
 def test_recoverssm_reuses_host_schedule_with_current_step_offsets():
     builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
-    builder._kda_prefill_shapes = frozenset({(8, 128)})
+    builder._kda_prefill_shape = (8, 128)
     starts = torch.tensor([0, 8192, 16384], dtype=torch.int32)
     states = torch.arange(2, dtype=torch.int32)
 

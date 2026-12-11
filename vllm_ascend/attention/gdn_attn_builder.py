@@ -56,18 +56,15 @@ _GDN_CUMSUM_WORKING_SET = 2**18
 _GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT = 1
 
 
-def _collect_tilelang_kda_prefill_shapes(
-    context: dict[str, object], layer_names: list[str]
-) -> frozenset[tuple[int, int]]:
-    shapes = set()
+def _get_tilelang_kda_prefill_shape(context: dict[str, object], layer_names: list[str]) -> tuple[int, int] | None:
     for name in layer_names:
         layer = context.get(name)
         if getattr(layer, "use_tilelang_kda_prefill", False):
             heads = getattr(layer, "local_num_heads", None)
             dim = getattr(layer, "head_dim", None)
             if heads is not None and dim is not None:
-                shapes.add((heads, dim))
-    return frozenset(shapes)
+                return heads, dim
+    return None
 
 
 def _stable_argsort_for_npu(tensor: torch.Tensor) -> torch.Tensor:
@@ -162,7 +159,6 @@ class GDNChunkedPrefillMetadata:
     # A5 chunk32 uses the compacted kernel sequence IDs; shared across layers.
     chunk_indices_chunk32_host: tuple[int, ...] | None = None
     tilelang_cu_tokens: torch.Tensor | None = None
-    tilelang_prefill_shapes: frozenset[tuple[int, int]] = frozenset()
 
 
 @dataclass
@@ -403,26 +399,21 @@ def _build_non_spec_chunked_prefill_metadata(
         }
 
     tilelang_cu_tokens = None
-    tilelang_prefill_shapes = frozenset()
     tilelang_offsets = cu_seqlens_host if cu_seqlens_kern is None else cu_seqlens_kern
-    if len(tilelang_offsets) > 1 and (shapes := getattr(builder, "_kda_prefill_shapes", ())):
-        tokens = tilelang_offsets[-1]
-        tilelang_prefill_shapes = frozenset(
-            (heads, dim) for heads, dim in shapes if use_tilelang_kda_direct_state(tokens, heads, dim, tilelang_offsets)
-        )
-        if tilelang_prefill_shapes:
-            if kda_prefill_offsets is not None and keep_meta is None:
-                tilelang_cu_tokens = kda_prefill_offsets.to(
-                    device=device, dtype=torch.int32, non_blocking=True
-                ).contiguous()
-            else:
-                tilelang_cu_tokens = torch.tensor(tilelang_offsets, dtype=torch.int32).to(
-                    device=device, non_blocking=True
-                )
+    if (
+        (shape := getattr(builder, "_kda_prefill_shape", None)) is not None
+        and tilelang_offsets
+        and use_tilelang_kda_direct_state(tilelang_offsets[-1], *shape, tilelang_offsets)
+    ):
+        if kda_prefill_offsets is not None and keep_meta is None:
+            tilelang_cu_tokens = kda_prefill_offsets.to(
+                device=device, dtype=torch.int32, non_blocking=True
+            ).contiguous()
+        else:
+            tilelang_cu_tokens = torch.tensor(tilelang_offsets, dtype=torch.int32).to(device=device, non_blocking=True)
 
     return GDNChunkedPrefillMetadata(
         tilelang_cu_tokens=tilelang_cu_tokens,
-        tilelang_prefill_shapes=tilelang_prefill_shapes,
         cu_seqlens_host=cu_seqlens_host,
         chunk_indices_chunk64_host=chunk_indices_chunk64_host,
         chunk_indices_chunk32_host=chunk_indices_chunk32_host,
@@ -491,7 +482,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         context = getattr(vllm_config.compilation_config, "static_forward_context", {}) or {}
-        self._kda_prefill_shapes = _collect_tilelang_kda_prefill_shapes(context, layer_names)
+        self._kda_prefill_shape = _get_tilelang_kda_prefill_shape(context, layer_names)
         self._ascend_gdn_checkpoints = (
             bool(layer_names)
             and all(getattr(context.get(name), "_ascend_internal_checkpoint_enabled", False) for name in layer_names)

@@ -145,8 +145,7 @@ def test_prefill_dispatch_preserves_glm_state_slots(monkeypatch, route, compact)
         cu_seqlens_host=(0, 64, 64, tokens) if compact else offsets,
         cu_seqlens_kern=offsets if compact else None,
         chunk_indices_chunk64_host=(0, 0, 1, 0, 1, 1),
-        tilelang_prefill_shapes=frozenset({(heads, dim)}) if route != "native" else frozenset(),
-        tilelang_cu_tokens=torch.tensor(offsets, dtype=torch.int32),
+        tilelang_cu_tokens=torch.tensor(offsets, dtype=torch.int32) if route != "native" else None,
     )
     output_buffer = torch.empty_like(q)
 

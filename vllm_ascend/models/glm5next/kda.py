@@ -740,6 +740,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             core_attn_out.zero_()
             return core_attn_out
         from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
         assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
         wait_for_kv_layer_from_connector(self.prefix)
         non_spec_query_start_loc = attn_metadata_narrowed.non_spec_query_start_loc
@@ -840,7 +841,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.tilelang_kda_prefill is not None
                 and not use_spec
                 and attn_metadata_narrowed.num_decodes == 0
-                and (self.local_num_heads, self.head_dim) in chunk_metadata.tilelang_prefill_shapes
+                and chunk_metadata.tilelang_cu_tokens is not None
                 and qkv_ns.shape[0] == chunk_metadata.cu_seqlens_host[-1]
             ):
                 qkv_ns = qkv_ns.unflatten(-1, (3, self.local_projection_size)).transpose(0, 1).contiguous()

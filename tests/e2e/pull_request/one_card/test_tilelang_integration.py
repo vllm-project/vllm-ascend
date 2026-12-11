@@ -302,13 +302,13 @@ def test_kda_prefill_output_state_and_decode(heads, lengths, value_tile, contigu
     has_initial = torch.tensor([i % 2 == 0 for i in range(sequences)], dtype=torch.bool, device=device)
     offsets_cpu = torch.tensor(offsets, dtype=torch.int32)
     metadata = _build_non_spec_chunked_prefill_metadata(
-        SimpleNamespace(_kda_prefill_shapes=((heads, dim),)),
+        SimpleNamespace(_kda_prefill_shape=(heads, dim)),
         offsets_cpu,
         device,
         build_device_metadata=False,
         kda_prefill_offsets=offsets_cpu.to(device),
     )
-    assert metadata.tilelang_prefill_shapes == {(heads, dim)}
+    assert metadata.tilelang_cu_tokens is not None
 
     def forbid_compile(*args, **kwargs):
         pytest.fail("TileLang compilation during prefill or decode")

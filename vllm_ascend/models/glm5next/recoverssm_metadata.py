@@ -25,7 +25,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     GDNSpecDecodeMetadata,
     _build_actual_seq_lengths,
     _build_non_spec_chunked_prefill_metadata,
-    _collect_tilelang_kda_prefill_shapes,
+    _get_tilelang_kda_prefill_shape,
 )
 from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
 
@@ -57,7 +57,7 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         context = getattr(vllm_config.compilation_config, "static_forward_context", {}) or {}
-        self._kda_prefill_shapes = _collect_tilelang_kda_prefill_shapes(context, layer_names)
+        self._kda_prefill_shape = _get_tilelang_kda_prefill_shape(context, layer_names)
 
     def build(
         self,

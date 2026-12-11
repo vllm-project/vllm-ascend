@@ -665,7 +665,7 @@ def test_pure_glm_prefill_qkv_layout_and_output(
     metadata.non_spec_prefill_metadata = SimpleNamespace(
         causal_conv1d=Mock(),
         chunk=SimpleNamespace(
-            tilelang_prefill_shapes={(heads, dim)} if tilelang_admitted else set(),
+            tilelang_cu_tokens=torch.tensor([0, tokens], dtype=torch.int32) if tilelang_admitted else None,
             cu_seqlens_host=(0, tokens),
         ),
     )
@@ -695,12 +695,8 @@ def test_pure_glm_prefill_qkv_layout_and_output(
         dt_bias=Mock(),
     )
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"layer": metadata}))
-    for hook in (
-        "wait_for_kv_layer_from_connector",
-        "record_attention_compute_start",
-        "maybe_save_kv_layer_to_connector",
-    ):
-        monkeypatch.setattr(model_kda, hook, Mock())
+    monkeypatch.setattr(model_kda, "wait_for_kv_layer_from_connector", Mock())
+    monkeypatch.setattr(model_kda, "maybe_save_kv_layer_to_connector", Mock())
     conv = torch.arange((tokens + 1) * (3 * width + 8)).reshape(tokens + 1, -1)[1:, : 3 * width]
     monkeypatch.setattr(model_kda, "causal_conv1d", Mock(return_value=conv))
     result = torch.arange(tokens * width).reshape(1, tokens, heads, dim).float()
