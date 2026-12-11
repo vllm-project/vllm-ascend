@@ -71,6 +71,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     is_deepseek_v41_cache,
     make_cache_groups,
     place_deepseek_v41_cache,
+    uses_a5_packed_cache,
 )
 from vllm_ascend.models.glm5next.cache_config import (
     _get_glm5_next_cache_layout,
@@ -117,7 +118,9 @@ if not vllm_version_is("0.34.0"):
 
 def _uses_v41_flashmla_planner(vllm_config: VllmConfig) -> bool:
     attention = getattr(vllm_config, "attention_config", None)
-    return getattr(attention, "backend", None) is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+    return (
+        getattr(attention, "backend", None) is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 and uses_a5_packed_cache()
+    )
 
 
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):

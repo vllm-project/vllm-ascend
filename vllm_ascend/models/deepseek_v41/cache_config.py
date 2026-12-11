@@ -61,6 +61,7 @@ def make_swa_cache_spec(
         dtype = torch.uint8
         cache_dtype = "a5_mxfp8_bf16_scale"
         if use_flashmla:
+            block_size = 32
             head_size = FLASHMLA_SWA_BYTES
             cache_dtype = "dsv41_flashmla_swa_fp8_e8m0"
     return AscendSlidingWindowMLASpec(
