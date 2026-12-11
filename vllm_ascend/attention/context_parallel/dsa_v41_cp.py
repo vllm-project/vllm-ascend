@@ -682,6 +682,8 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
 
     @staticmethod
     def _pack_cache_rows(rows, metadata):
+        if rows.shape[0] == metadata.local_num_tokens_after_padding:
+            return rows.contiguous()
         padded = rows.new_zeros((metadata.local_num_tokens_after_padding, *rows.shape[1:]))
         padded[: rows.shape[0]].copy_(rows)
         return padded
@@ -694,10 +696,7 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
 
     @classmethod
     def _start_swa_rows_gather(cls, rows, metadata) -> Callable[[], torch.Tensor]:
-        if rows.shape[0] == metadata.local_num_tokens_after_padding:
-            send = rows.contiguous()
-        else:
-            send = cls._pack_cache_rows(rows, metadata)
+        send = cls._pack_cache_rows(rows, metadata)
         gathered, work = all_gather_async(send, get_pcp_group())
 
         def finish():

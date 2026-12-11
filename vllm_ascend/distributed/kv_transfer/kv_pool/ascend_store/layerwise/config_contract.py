@@ -537,20 +537,37 @@ def validate_layerwise_configuration(
             f"is not supported with layerwise KV transfer: {description}; peer role={peer_role}."
         )
 
-    if data_plane == "block_key" and pcp_size > 1 and dcp_size > 1:
-        raise NotImplementedError(
-            "Layerwise block-key KV pooling does not support enabling PCP and DCP together; "
-            f"got pcp_size={pcp_size}, dcp_size={dcp_size}."
-        )
+    # DSA (compress_ratios) stays PCP=1 and DCP=1, including when use_mla
+    # is set and the DCP span would otherwise be legal.
     if data_plane == "block_key" and attention == "dsa" and (pcp_size > 1 or dcp_size > 1):
         raise NotImplementedError(
             "DSA compressed-hybrid block-key layerwise supports PCP=1 and DCP=1 only; "
             f"got pcp_size={pcp_size}, dcp_size={dcp_size}."
         )
-    if backend_name == "mooncake" and attention == "sfa_v1" and (pcp_size > 1 or dcp_size > 1):
+    # Non-MLA Mooncake SFA cannot take PCP>1 or DCP>1. Sparse MLA SFA models
+    # with use_mla=True support standalone PCP/DCP and stacked PCP+DCP below.
+    if backend_name == "mooncake" and attention == "sfa_v1" and not use_mla and (pcp_size > 1 or dcp_size > 1):
         raise NotImplementedError(
-            f"Mooncake SFA layerwise supports PCP=1 and DCP=1 only; got pcp_size={pcp_size}, dcp_size={dcp_size}."
+            "Mooncake SFA layerwise supports PCP=1 and DCP=1 only without use_mla=True; "
+            f"got pcp_size={pcp_size}, dcp_size={dcp_size}."
         )
+    # Mooncake block-key stacked PCP+DCP is supported for use_mla=True (MLA and
+    # sparse MLA SFA) when DCP spans PCP or PCP x TP. Other block-key backends
+    # still reject simultaneous PCP and DCP.
+    if data_plane == "block_key" and pcp_size > 1 and dcp_size > 1:
+        if backend_name == "mooncake":
+            if not use_mla:
+                raise ValueError("Mooncake layerwise PCP + DCP requires a model with use_mla=True.")
+            if dcp_size not in (pcp_size, pcp_size * tp_size):
+                raise ValueError(
+                    "Stacked DCP must span PCP or PCP x TP; "
+                    f"got tp_size={tp_size}, pcp_size={pcp_size}, dcp_size={dcp_size}."
+                )
+        else:
+            raise NotImplementedError(
+                "Layerwise block-key KV pooling does not support enabling PCP and DCP together; "
+                f"got pcp_size={pcp_size}, dcp_size={dcp_size}."
+            )
 
     # GVA implements PP global-layer addressing and DCP shard-major regions,
     # including DSA and model-owned private KV state. Private state is not

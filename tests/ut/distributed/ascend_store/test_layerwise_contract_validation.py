@@ -526,12 +526,62 @@ def test_matching_peer_tp_size_is_accepted():
     _validate(config, resolver)
 
 
-def test_block_key_rejects_simultaneous_pcp_and_dcp():
+@pytest.mark.parametrize(("tp_size", "pcp_size", "dcp_size"), [(4, 2, 8), (2, 8, 16), (2, 4, 4)])
+def test_mooncake_mla_stacked_pcp_dcp_is_accepted(tp_size, pcp_size, dcp_size):
     config, resolver = _make_config(
         backend="mooncake",
         data_plane="block_key",
+        tp_size=tp_size,
+        pcp_size=pcp_size,
+        dcp_size=dcp_size,
+        use_mla=True,
+    )
+
+    _validate(config, resolver)
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "pcp_size", "dcp_size"),
+    [(4, 2, 4), (2, 8, 4), (2, 8, 32)],
+    ids=["mid-span", "smaller-than-pcp", "exceeds-pcp-x-tp"],
+)
+def test_mooncake_stacked_pcp_dcp_rejects_invalid_span(tp_size, pcp_size, dcp_size):
+    config, resolver = _make_config(
+        backend="mooncake",
+        data_plane="block_key",
+        tp_size=tp_size,
+        pcp_size=pcp_size,
+        dcp_size=dcp_size,
+        use_mla=True,
+    )
+
+    with pytest.raises(ValueError, match="DCP must span"):
+        _validate(config, resolver)
+
+
+def test_mooncake_stacked_pcp_dcp_requires_use_mla():
+    config, resolver = _make_config(
+        backend="mooncake",
+        data_plane="block_key",
+        tp_size=4,
         pcp_size=2,
-        dcp_size=2,
+        dcp_size=8,
+        use_mla=False,
+    )
+
+    with pytest.raises(ValueError, match="use_mla=True"):
+        _validate(config, resolver)
+
+
+def test_non_mooncake_block_key_rejects_simultaneous_pcp_and_dcp(monkeypatch):
+    monkeypatch.setattr(config_contract, "_ALLOWED_BLOCK_KEY_BACKENDS", frozenset({"mooncake", "custom_bk"}))
+    config, resolver = _make_config(
+        backend="custom_bk",
+        data_plane="block_key",
+        tp_size=4,
+        pcp_size=2,
+        dcp_size=8,
+        use_mla=True,
     )
 
     with pytest.raises(NotImplementedError, match="PCP and DCP together"):
@@ -793,18 +843,75 @@ def test_sfa_profile_takes_precedence_over_mla():
     _validate(config, resolver)
 
 
-@pytest.mark.parametrize(("pcp_size", "dcp_size"), [(2, 1), (1, 2)])
-def test_mla_based_sfa_mooncake_still_rejects_context_parallelism(pcp_size, dcp_size):
+@pytest.mark.parametrize(
+    ("tp_size", "pcp_size", "dcp_size"),
+    [(8, 1, 8), (4, 2, 1), (4, 2, 8), (2, 8, 16), (2, 4, 4)],
+    ids=["standalone-dcp", "standalone-pcp", "stacked-pcp-x-tp-4-2-8", "stacked-pcp-x-tp-2-8-16", "stacked-pcp-2-4-4"],
+)
+def test_mla_based_sfa_mooncake_accepts_supported_context_parallelism(tp_size, pcp_size, dcp_size):
     config, resolver = _make_config(
         backend="mooncake",
         data_plane="block_key",
+        tp_size=tp_size,
         pcp_size=pcp_size,
         dcp_size=dcp_size,
         use_mla=True,
         index_topk=4,
     )
 
-    with pytest.raises(NotImplementedError, match="Mooncake SFA"):
+    _validate(config, resolver)
+
+
+def test_mla_based_sfa_mooncake_stacked_rejects_invalid_span():
+    config, resolver = _make_config(
+        backend="mooncake",
+        data_plane="block_key",
+        tp_size=4,
+        pcp_size=2,
+        dcp_size=4,
+        use_mla=True,
+        index_topk=4,
+    )
+
+    with pytest.raises(ValueError, match="DCP must span"):
+        _validate(config, resolver)
+
+
+@pytest.mark.parametrize(("pcp_size", "dcp_size"), [(2, 1), (1, 2), (2, 2)])
+def test_non_mla_sfa_mooncake_rejects_context_parallelism(pcp_size, dcp_size):
+    config, resolver = _make_config(
+        backend="mooncake",
+        data_plane="block_key",
+        tp_size=2,
+        pcp_size=pcp_size,
+        dcp_size=dcp_size,
+        use_mla=False,
+        index_topk=4,
+    )
+
+    with pytest.raises(NotImplementedError, match="Mooncake SFA layerwise supports PCP=1 and DCP=1 only"):
+        _validate(config, resolver)
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "pcp_size", "dcp_size", "use_mla"),
+    [(4, 2, 8, True), (2, 2, 2, True), (4, 2, 8, False)],
+    ids=["mla-pcp-x-tp", "mla-pcp-eq-dcp", "non-mla-stacked"],
+)
+def test_dsa_block_key_stacked_pcp_dcp_still_rejected(monkeypatch, tp_size, pcp_size, dcp_size, use_mla):
+    config, resolver = _make_config(
+        backend="mooncake",
+        data_plane="block_key",
+        tp_size=tp_size,
+        pcp_size=pcp_size,
+        dcp_size=dcp_size,
+        use_mla=use_mla,
+        compress_ratios=[2] * 8,
+        hybrid=True,
+    )
+    monkeypatch.setattr(config_contract, "uses_hybrid_kv_cache", lambda *_args: True)
+
+    with pytest.raises(NotImplementedError, match="DSA compressed-hybrid"):
         _validate(config, resolver)
 
 

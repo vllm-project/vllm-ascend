@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -14,6 +15,8 @@ from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import BlockHash
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    LAYERWISE_READ_LEASE_TTL_MS,
+    MEMCACHE_SSD_HIT_GVA,
     get_partial_block_index,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
@@ -30,11 +33,6 @@ if TYPE_CHECKING:
         LayerwiseKVPoolWorker,
     )
 
-# Read lease TTL (ms) for the layerwise load path. batch_add_lease acquires a
-# read lease before batch_copy(G2L); the lease must cover the asynchronous
-# multi-layer load time.
-LAYERWISE_READ_LEASE_TTL_MS = 5 * 60 * 1000
-MEMCACHE_SSD_HIT_GVA = (1 << 64) - 1
 MEMCACHE_UNMATCHED_STATE = -3101
 MEMCACHE_UNMATCHED_KEY = -3102
 
@@ -377,13 +375,25 @@ class GvaDataPlane(LayerwiseDataPlane):
         for _, _, request_keys in plans:
             public_keys.update(request_keys)
 
+        scheduler_lease = self._worker._scheduler_gva_read_lease
         public_gvas: dict[str, int] = {}
+        if scheduler_lease is not None:
+            now = time.time()
+            if now >= scheduler_lease.copy_deadline:
+                logger.warning(
+                    "Scheduler KV read lease reached its estimated expiry %.3f s ago. Continuing the read.",
+                    now - scheduler_lease.copy_deadline,
+                )
+            for key in public_keys:
+                gva = scheduler_lease.key_gva_map.get(key)
+                if gva is not None:
+                    public_gvas[key] = gva
         missing_keys: set[str] = set()
-        if public_keys:
-            keys = list(public_keys)
-            addresses = self._lease_load_gvas(keys, missing_keys=missing_keys)
-            if addresses is not None:
-                public_gvas.update((key, gva) for key, gva in zip(keys, addresses, strict=True) if gva)
+        worker_lookup_keys = [key for key in public_keys if key not in public_gvas]
+        if worker_lookup_keys:
+            worker_gvas = self._lease_load_gvas(worker_lookup_keys, missing_keys=missing_keys)
+            if worker_gvas is not None:
+                public_gvas.update((key, gva) for key, gva in zip(worker_lookup_keys, worker_gvas, strict=True) if gva)
 
         for _, groups, request_public_keys in plans:
             private_keys: dict[str, None] = {}
@@ -414,6 +424,12 @@ class GvaDataPlane(LayerwiseDataPlane):
             if len(private_gvas) != len(private_keys):
                 yield None
                 continue
+            if (
+                not self._worker._uses_scheduler_lease
+                and scheduler_lease is not None
+                and not scheduler_lease.key_gva_map.keys().isdisjoint(request_public_keys)
+            ):
+                self._worker._uses_scheduler_lease = True
             yield [
                 [public_gvas[key] if key in public_gvas else private_gvas[key] for key in group.keys]
                 for group in groups

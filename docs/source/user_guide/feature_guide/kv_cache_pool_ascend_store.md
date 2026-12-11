@@ -60,9 +60,9 @@ This is the single authoritative support matrix for AscendStore with `use_layerw
 | :--- | :--- | :--- |
 | Backend / data plane | `Memcache` with `gva`; `Mooncake` with `block_key`. | `YuanRong` with `use_layerwise=true` (no layerwise data plane implemented; `layerwise_data_plane=None`); any other or unknown backend, or any backend/data-plane mismatch. |
 | KV role | `kv_producer`, `kv_consumer`, and `kv_both` for ordinary layerwise pooling. Shared-buffer reuse additionally requires `kv_producer`, enforced for a runtime `ModelConfig`. | Any other KV role. Shared-buffer reuse with `kv_consumer` or `kv_both` under a runtime `ModelConfig`. |
-| Attention | `attention_v1`, `mla_v1`, `sfa_v1`, and `dsa`; DSA (`compress_ratios`) and SFA (`index_topk`, with `hf_config` fallback) detection takes precedence over `use_mla`, and DSA detection does not depend on hybrid cache groups. Generic Ascend attention backends inherit the inferred profile, and an explicit profile-specific Ascend backend must match it. `Memcache`/`gva` supports DSA+PCP and DSA+DCP when PD peers use matching PCP/DCP modes and sizes. | An explicit unknown or conflicting attention backend, or an explicit backend that conflicts with the inferred model profile. `block_key` rejects DSA with PCP or DCP; `Mooncake` rejects SFA with PCP or DCP. |
+| Attention | `attention_v1`, `mla_v1`, `sfa_v1`, and `dsa`; DSA (`compress_ratios`) and SFA (`index_topk`, with `hf_config` fallback) detection takes precedence over `use_mla`, and DSA detection does not depend on hybrid cache groups. Generic Ascend attention backends inherit the inferred profile, and an explicit profile-specific Ascend backend must match it. `Memcache`/`gva` supports DSA+PCP and DSA+DCP when PD peers use matching PCP/DCP modes and sizes. `Mooncake`/`block_key` supports SFA+PCP and SFA+DCP when `use_mla=True` (subject to the stacked PCP+DCP rules in the Parallel row). | An explicit unknown or conflicting attention backend, or an explicit backend that conflicts with the inferred model profile. `block_key` rejects DSA with PCP or DCP; `Mooncake` rejects SFA with PCP or DCP when `use_mla` is not `True`. |
 | Cache layout | Single-group, hybrid/multi-group, MTP, and registered concrete cache specs (`FullAttentionSpec`, `MLAAttentionSpec`, `AscendMLAAttentionSpec`, `MambaSpec`, `LegacyMambaSpec`, `SlidingWindowSpec`, `SlidingWindowMLASpec`, `AscendSlidingWindowMLASpec`, `RSWASpec`, `AscendSFAIndexerCacheSpec`, `AscendIndexerKPoolTailSpec`, `ChunkedLocalAttentionSpec`); upstream-supported Memcache/GVA and Mooncake private KV state. Shared-buffer reuse requires `kv_producer`, PP=1, PCP=1, DCP=1, known `num_layers`, and a registered model reuse policy explicitly including the selected backend (enforced for runtime `ModelConfig`). | Unknown concrete cache specs (exact concrete class check; unregistered subclasses are rejected) and HiSparse whole-block layout with `use_layerwise=true`. Mooncake `block_key` DCP with sliding-window, recurrent/align-state (`MambaSpec`), non-DCP-sharded, or mixed block-size cache groups. Shared-buffer reuse with YuanRong, a missing model policy (enforced for runtime `ModelConfig`), empty policy backends, a backend excluded from the policy, unknown `num_layers` (runtime `ModelConfig`), or an incompatible role/PP/PCP/DCP configuration. |
-| Parallel | Matching TP, PCP, and DCP between PD peers. Memcache/GVA supports PP without shared-buffer reuse. `block_key` supports PP only when every pipeline stage owns at least one resolvable layer in every cache group. | Any TP mismatch (unconditional across Dense, MLA, Hybrid, and missing `num_kv_heads`) or PD PCP/DCP mismatch. `block_key` with PCP and DCP enabled together; `block_key` PP with an empty stage-local cache group, an unresolvable stage layer range, or draft-only groups (`Draft-only groups are not supported`). Shared-buffer reuse with PP>1, PCP>1, or DCP>1. Invalid non-positive or non-integer parallel sizes under runtime `ModelConfig`. |
+| Parallel | Matching TP, PCP, and DCP between PD peers. Memcache/GVA supports PP without shared-buffer reuse. `block_key` supports PP only when every pipeline stage owns at least one resolvable layer in every cache group. Mooncake `block_key` supports stacked PCP and DCP for models with `use_mla=True` (including sparse MLA models with SFA) when `DCP = PCP` or `DCP = PCP × TP` and sharing instances use matching KV interleave sizes. | Any TP mismatch (unconditional across Dense, MLA, Hybrid, and missing `num_kv_heads`) or PD PCP/DCP mismatch. `block_key` stacked PCP and DCP without `use_mla=True`, with any non-Mooncake backend, or with `dcp_size` outside `{pcp_size, pcp_size * tp_size}`; `block_key` PP with an empty stage-local cache group, an unresolvable stage layer range, or draft-only groups (`Draft-only groups are not supported`). Shared-buffer reuse with PP>1, PCP>1, or DCP>1. Invalid non-positive or non-integer parallel sizes under runtime `ModelConfig`. |
 
 #### Layerwise Runtime Contract and Defaults
 
@@ -1646,6 +1646,7 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `save_decode_cache` | bool | false | No | true / false | Save complete Decode KV blocks on a consumer. Prefill writes are skipped until Decode saving starts, when missing Prefill ancestors can be filled. Supports blockwise and layerwise transfer. |
 | `enable_lookup` | bool | true on `kv_producer` and `kv_both`; false on `kv_consumer` | No | true / false | Whether this node queries KV Pool for reusable KV. |
 | `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load with Memcache or Mooncake, subject to the [authoritative layerwise support matrix](#layerwise-support-matrix). Decode saving requires `save_decode_cache=true`. |
+| `use_scheduler_lookup`{: #use-scheduler-lookup } | bool | false | No | true / false | Scheduler-side KV lookup reduces worker preparation before the forward pass. Requires `backend=memcache`, `use_layerwise=true`, the `mp` executor, and synchronized clocks across hosts. |
 | `prefill_pp_size` | int | 1 | Required when Prefill PP + consumer writes | Positive integer | Prefill PP size. |
 | `prefill_pp_layer_partition` | str | No default | No | Comma-separated layer numbers, e.g., "30,31" | Prefill PP layer partition. If not configured, layers are evenly divided by `prefill_pp_size`. |
 | `qos_priority` | int | Unset | No | [0, 7] (integer, larger = higher priority) | KV Pool transfer QoS priority. |
@@ -1784,3 +1785,27 @@ Lazy initialization is requested automatically — no configuration is needed �
 | GLM-5.x sparse-indexer (SFA) models with an int8 or fp8 KV cache | `ASCEND_ENABLE_USE_FABRIC_MEM=1` + packed C8 KV cache path active. On v0.26-based releases this path is enabled by `c8_enable_reshape_optim`; on newer releases it is the native default for int8/fp8 KV cache dtype and the switch no longer exists. |
 
 All other models — dense models, and sparse-indexer models with other KV cache dtypes — keep the previous eager store setup unchanged.
+
+### Issue 9: "No device metadata submission is in flight" with Layerwise KV Pool and FULL_DECODE_ONLY Graph Mode
+
+**Problem Description:** In the PD-Mixed scenario with a layerwise-enabled KV pool (`use_layerwise`) and `cudagraph_mode=FULL_DECODE_ONLY`, the service fails during startup. The connector first overrides the graph mode — this override is expected, because layerwise async transfers cannot be captured as full graphs — and the subsequent PIECEWISE graph capture aborts on all ranks (observed with DeepSeek V4.1):
+
+```text
+WARNING: KV connector AscendStoreConnector requires PIECEWISE CUDA graph mode due to layerwise async operations that cannot be captured in CUDA graphs. Overriding cudagraph_mode from FULL_DECODE_ONLY to PIECEWISE.
+Capturing CUDA graphs (PIECEWISE):   0%|          | 0/44 [00:57<?, ?it/s]
+RuntimeError: No device metadata submission is in flight
+```
+
+**Root Cause Analysis:** After the override, graph capture runs through the default torch.compile PIECEWISE path with breakable CUDA graphs disabled. On this path, the device-metadata event waits required by the DeepSeek V4.1 attention layers execute inside the capture pass, where the preceding warmup has already retired the in-flight submission; `wait_for_device_metadata` therefore finds no submission in flight and raises. The breakable CUDA graph path executes these waits on eager steps outside the captured graph and is the supported configuration for this scenario combination (fixed by [vllm-ascend PR #24914](https://github.com/vllm-project/vllm-ascend/pull/24914)).
+
+**Resolution Steps:**
+
+1. Enable breakable CUDA graphs before starting every vLLM instance of the deployment (add it to the launch or test scripts of the mixed instance):
+
+    ```shell
+    export VLLM_USE_BREAKABLE_CUDAGRAPH=1
+    ```
+
+    For how this environment variable and the `CompilationConfig.use_breakable_cudagraph` field are resolved at startup, see the upstream [CompilationConfig.use_breakable_cudagraph](https://docs.vllm.ai/en/v0.34.0/api/vllm/config/compilation/#vllm.config.compilation.CompilationConfig.use_breakable_cudagraph) documentation.
+
+2. Verify after restart: the startup log shows `Breakable CUDAGraph on Ascend is opt-in; using VLLM_USE_BREAKABLE_CUDAGRAPH=1`, PIECEWISE graph capture reaches 100%, and the service becomes ready without the `RuntimeError` above.

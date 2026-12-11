@@ -60,6 +60,58 @@ for row, slot in enumerate(slot_values):
 
 assert cache.stride() == (block_stride, width, width, 1)
 assert torch.equal(actual, expected)
+
+# Two-head NHD and HND strided interleaved K/V pages with distinct per-head
+# values and an untouched companion V page.
+for is_hnd in (False, True):
+    kv_heads = 2
+    page_elems = page_size * kv_heads * width
+    pair_stride = 2 * page_elems
+    kv_backing = torch.full(
+        (blocks * pair_stride,), -7, dtype=torch.bfloat16, device="npu"
+    )
+    if is_hnd:
+        k_shape = (blocks, kv_heads, page_size, width)
+        k_stride = (pair_stride, page_size * width, width, 1)
+    else:
+        k_shape = (blocks, page_size, kv_heads, width)
+        k_stride = (pair_stride, kv_heads * width, width, 1)
+    k_cache = torch.as_strided(kv_backing, size=k_shape, stride=k_stride)
+    # Give head 0 and head 1 disjoint value ranges so head-1 overwrite bugs
+    # cannot cancel out or alias head 0.
+    head0 = (
+        torch.arange(len(slot_values) * width, dtype=torch.int32)
+        .remainder(41)
+        .add(1)
+        .reshape(len(slot_values), width)
+    )
+    head1 = (
+        torch.arange(len(slot_values) * width, dtype=torch.int32)
+        .remainder(41)
+        .add(50)
+        .reshape(len(slot_values), width)
+    )
+    kv_rows = torch.stack((head0, head1), dim=1).to(
+        dtype=torch.bfloat16, device="npu"
+    )
+    kv_before = kv_backing.cpu().clone()
+    kv_rows_cpu = kv_rows.cpu()
+    qsa_store_cache_rows(k_cache, slots, kv_rows, is_hnd=is_hnd)
+    torch.npu.synchronize()
+    kv_actual = kv_backing.cpu()
+
+    kv_expected = kv_before.clone()
+    for row, slot in enumerate(slot_values):
+        if 0 <= slot < capacity:
+            block, token = divmod(slot, page_size)
+            for h in range(kv_heads):
+                if is_hnd:
+                    offset = block * pair_stride + h * page_size * width + token * width
+                else:
+                    offset = block * pair_stride + token * kv_heads * width + h * width
+                kv_expected[offset : offset + width] = kv_rows_cpu[row, h]
+
+    assert torch.equal(kv_actual, kv_expected)
 print("CHILD-OK")
 """
 
