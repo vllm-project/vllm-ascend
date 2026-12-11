@@ -858,7 +858,7 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(_mock_config):
         kv_cache_config=kv_cache_config,
     )
     state_tensors = caches["linear_attn"]
-    assert isinstance(state_tensors, list)
+    assert isinstance(state_tensors, tuple)
     assert len(state_tensors) == len(spec.shapes)
 
     conv_state, ssm_state = state_tensors
@@ -972,7 +972,7 @@ def test_hybrid_cache_exposes_attention_views_and_mamba_states(_mock_config):
     key_cache, value_cache = caches["full_attn"]
     mtp_key_cache, mtp_value_cache = caches["mtp_attn"]
     mamba_states = caches["linear_attn"]
-    assert isinstance(mamba_states, list)
+    assert isinstance(mamba_states, tuple)
     conv_state, ssm_state = mamba_states
     assert conv_state.shape == (2, 2)
     assert ssm_state.shape == (2, 4)

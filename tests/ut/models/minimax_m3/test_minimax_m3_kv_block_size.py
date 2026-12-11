@@ -248,6 +248,8 @@ def test_model_dense_backend_reuses_generic_implementation():
     assert AscendMiniMaxM3DenseBackend.get_builder_cls() is AscendAttentionBackend.get_builder_cls()
     assert AscendMiniMaxM3DenseBackend.supports_pcp() == AscendAttentionBackend.supports_pcp()
     assert AscendMiniMaxM3DenseBackend.get_name() == AscendAttentionBackend.get_name()
-    assert AscendMiniMaxM3DenseBackend.get_kv_cache_shape(3, 128, 2, 128) == AscendAttentionBackend.get_kv_cache_shape(
-        3, 128, 2, 128
-    )
+    config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout="LBNHC"))
+    with patch("vllm_ascend.attention.attention_v1.get_current_vllm_config", return_value=config):
+        assert AscendMiniMaxM3DenseBackend.get_kv_cache_shape(
+            3, 128, 2, 128
+        ) == AscendAttentionBackend.get_kv_cache_shape(3, 128, 2, 128)

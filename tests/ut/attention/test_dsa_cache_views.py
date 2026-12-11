@@ -69,3 +69,34 @@ def test_single_component_retains_storage_tokens_and_strided_pages(dtype, width)
     expected = torch.zeros_like(backing)
     expected[64 + stride :].view(dtype).fill_(2)
     torch.testing.assert_close(backing, expected)
+
+
+def test_dsa_build_kv_cache_unwraps_tuple_component_views():
+    from types import SimpleNamespace
+
+    from vllm_ascend.ops.dsa import _build_kv_cache, unfold_kvcache
+
+    compress = torch.zeros(2, 4)
+    swa = torch.zeros(2, 4)
+    state = torch.zeros(2, 4)
+    idx_state = torch.zeros(2, 4)
+    idx_k = torch.zeros(2, 4)
+    idx_scale = torch.zeros(2, 1)
+
+    assert unfold_kvcache((swa,)) is swa
+    assert unfold_kvcache(((swa,),)) is swa
+    assert unfold_kvcache((idx_k, idx_scale)) == (idx_k, idx_scale)
+
+    layer = SimpleNamespace(
+        compress_ratio=4,
+        dsa_attn=SimpleNamespace(kv_cache=(compress,)),
+        swa_cache_layer=SimpleNamespace(kv_cache=(swa,)),
+        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=(state,))),
+        indexer=SimpleNamespace(
+            compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=(idx_state,))),
+            k_cache=SimpleNamespace(kv_cache=(idx_k, idx_scale)),
+        ),
+    )
+    unpacked = _build_kv_cache(layer, SimpleNamespace(virtual_engine=0))
+    assert unpacked == (compress, swa, state, idx_state, idx_k, idx_scale)
+    assert all(isinstance(part, torch.Tensor) for part in unpacked)
