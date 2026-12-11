@@ -1,4 +1,0 @@
-pr: 25736
-entries:
-  - category: bugfix
-    text: Fixed a decode hang when an idle data-parallel worker skipped a draft step required by a peer using a MoE drafter with expert parallelism.
