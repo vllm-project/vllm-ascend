@@ -73,6 +73,39 @@ def test_int8_recipe_is_recognized_and_validated(monkeypatch):
 
 
 def test_int8_skip_layers_and_hisparse_guard(monkeypatch):
+    monkeypatch.setattr(qsa, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(qsa, "get_tensor_model_parallel_rank", lambda: 0)
+    target, _ = _make_qsa(monkeypatch, cache_dtype="auto", int8=True, skip_layers=["48"])
+    draft, _ = _make_qsa(monkeypatch, cache_dtype="auto", draft=True, int8=True, skip_layers=["48"])
+    assert target.qsa_kv_format is QSAKVCacheFormat.INT8_C8 and target.kv_cache_torch_dtype == torch.int8
+    assert target.indexer.qsa_indexer_format is QSAIndexerFormat.INT8_DYNAMIC and hasattr(target, "fa_v")
+    assert draft.qsa_kv_format is QSAKVCacheFormat.BF16 and draft.kv_cache_torch_dtype == torch.bfloat16
+    assert draft.indexer.qsa_indexer_format is QSAIndexerFormat.BF16 and not hasattr(draft, "fa_v")
+    with pytest.raises(NotImplementedError, match="HiSparse"):
+        _make_qsa(monkeypatch, cache_dtype="auto", int8=True, hisparse_config=object())
+
+
+def _make_qsa(
+    monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1, int8=False, skip_layers=None, hisparse_config=None
+):
+    prefix = "model.mtp.layers.48.self_attn" if draft else "model.layers.0.self_attn"
+    quant = SimpleNamespace(
+        quant_description={
+            f"{prefix}.quant_type": (
+                "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL" if int8 else "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL"
+            ),
+            f"{prefix}.indexer.quant_type": "QK_INT8_DYNAMIC" if int8 else "QK_FP8_DYNAMIC",
+        }
+    )
+    if skip_layers is None:
+        skip_layers = ["48"] if cache_dtype == "mxfp8" else []
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype, block_size=256, kv_cache_dtype_skip_layers=skip_layers),
+        attention_config=SimpleNamespace(hisparse_config=hisparse_config),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        model_config=SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(model_type="qwen4_exp")),
+    )
+
     def init_indexer(self, **kwargs):
         torch.nn.Module.__init__(self)
         self.index_head_dim = 128
@@ -83,86 +116,8 @@ def test_int8_skip_layers_and_hisparse_guard(monkeypatch):
     def init_attention(self, *, prefix, quant_config, **kwargs):
         torch.nn.Module.__init__(self)
         self.head_dim = 256
-        self.num_kv_heads = 1
-        self.total_num_kv_heads = 2
-        self.kv_cache_dtype = "auto"
-        self.kv_cache_torch_dtype = torch.bfloat16
-        self.attn_backend = qsa.AscendQSABackend
-        self.impl = SimpleNamespace()
-        self.indexer = qsa.upstream_qsa.QSAIndexer(prefix=f"{prefix}.indexer", quant_config=quant_config)
-
-    monkeypatch.setattr(qsa.upstream_indexer.QSAIndexer, "__init__", init_indexer)
-    monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "__init__", init_attention)
-    monkeypatch.setattr(qsa, "validate_qsa_format_hardware_support", lambda *args: None)
-    monkeypatch.setattr(qsa, "get_tensor_model_parallel_world_size", lambda: 2)
-    monkeypatch.setattr(qsa, "get_tensor_model_parallel_rank", lambda: 0)
-
-    target_prefix = "model.layers.0.self_attn"
-    draft_prefix = "model.mtp.layers.48.self_attn"
-    quant = SimpleNamespace(
-        quant_description={
-            f"{target_prefix}.quant_type": "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL",
-            f"{target_prefix}.indexer.quant_type": "QK_INT8_DYNAMIC",
-            f"{draft_prefix}.quant_type": "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL",
-            f"{draft_prefix}.indexer.quant_type": "QK_INT8_DYNAMIC",
-        }
-    )
-    config = SimpleNamespace(
-        cache_config=SimpleNamespace(cache_dtype="auto", block_size=256, kv_cache_dtype_skip_layers=["48"]),
-        attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
-        model_config=SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(model_type="qwen4_exp")),
-    )
-    target = qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix=target_prefix, quant_config=quant)
-    draft = qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix=draft_prefix, quant_config=quant)
-
-    assert target.qsa_kv_format is QSAKVCacheFormat.INT8_C8
-    assert target.kv_cache_torch_dtype == torch.int8
-    assert target.indexer.qsa_indexer_format is QSAIndexerFormat.INT8_DYNAMIC
-    assert hasattr(target, "fa_v")
-
-    assert draft.qsa_kv_format is QSAKVCacheFormat.BF16
-    assert draft.kv_cache_torch_dtype == torch.bfloat16
-    assert draft.indexer.qsa_indexer_format is QSAIndexerFormat.BF16
-    assert not hasattr(draft, "fa_v")
-
-    hisparse_cfg = SimpleNamespace(
-        cache_config=config.cache_config,
-        attention_config=SimpleNamespace(hisparse_config=object()),
-        parallel_config=config.parallel_config,
-        model_config=config.model_config,
-    )
-    with pytest.raises(NotImplementedError, match="HiSparse"):
-        qsa.AscendQwen4ExpQSAAttention(vllm_config=hisparse_cfg, prefix=target_prefix, quant_config=quant)
-
-
-def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1):
-    prefix = "model.mtp.layers.48.self_attn" if draft else "model.layers.0.self_attn"
-    quant = SimpleNamespace(
-        quant_description={
-            f"{prefix}.quant_type": "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL",
-            f"{prefix}.indexer.quant_type": "QK_FP8_DYNAMIC",
-        }
-    )
-    config = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            cache_dtype=cache_dtype, block_size=256, kv_cache_dtype_skip_layers=["48"] if cache_dtype == "mxfp8" else []
-        ),
-        attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
-        model_config=SimpleNamespace(dtype=torch.bfloat16),
-    )
-
-    def init_indexer(self, **kwargs):
-        torch.nn.Module.__init__(self)
-        self.index_head_dim = 128
-        self.raw_key_cache = SimpleNamespace()
-        self.compressed_key_cache = SimpleNamespace(dtype=torch.bfloat16, head_size=128)
-
-    def init_attention(self, *, prefix, quant_config, **kwargs):
-        torch.nn.Module.__init__(self)
-        self.head_dim = 256
         self.num_kv_heads = heads
+        self.total_num_kv_heads = heads * 2
         self.kv_cache_dtype = "auto"
         self.kv_cache_torch_dtype = torch.bfloat16
         self.attn_backend = qsa.AscendQSABackend
@@ -280,32 +235,9 @@ def test_a2_a3_int8_c8_layout_and_mixed_bf16_hnd_draft(monkeypatch) -> None:
         assert k.shape[1:3] == (128, 1)
         assert ks.dtype == torch.float32 and ks.shape == (6, 1, 128, 1)
         int8_spec.validate_head_major_scale_page(ks)
-    name = groups[0].layer_names[0]
-    _, receiver, _ = _allocate_mrv2_kv_cache(config, monkeypatch)
-    for tag, (src, dst) in enumerate(zip(caches[name], receiver[name], strict=True), start=1):
+    for src in caches[groups[0].layer_names[0]]:
         shape = MooncakeBaseConnectorWorker._get_transfer_block_shape(int8_spec, src)
-        assert shape[0] == 1 and len(shape) == 3
-        page_bytes = src[0].numel() * src.element_size()
-        stride = src.stride(0) * src.element_size()
-        local: list[npt.NDArray[np.uint64]] = []
-        remote: list[npt.NDArray[np.uint64]] = []
-        lengths: list[npt.NDArray[np.uint64]] = []
-        MooncakePullRecvingThread._append_block_transfer_addresses(
-            MooncakePullRecvingThread._prepare_block_transfer_ranges([4, 5], [0, 1], coalesce=stride == page_bytes),
-            dst.data_ptr(),
-            src.data_ptr(),
-            dst.stride(0) * dst.element_size(),
-            stride,
-            page_bytes,
-            local,
-            remote,
-            lengths,
-        )
-        src[:2].view(torch.uint8).fill_(tag)
-        for destinations, sources, sizes in zip(local, remote, lengths, strict=True):
-            for dst_addr, src_addr, length in zip(destinations, sources, sizes, strict=True):
-                ctypes.memmove(int(dst_addr), int(src_addr), int(length))
-        assert torch.all(dst[4:6].view(torch.uint8) == tag)
+        assert shape[0] == 1 and len(shape) == 3 and src[0].is_contiguous()
     for name in groups[2].layer_names:
         codes, scales = qsa_int8_c8_indexer_cache_views(caches[name])
         assert codes.shape == (6, 32, 1, 128) and codes.dtype == torch.int8

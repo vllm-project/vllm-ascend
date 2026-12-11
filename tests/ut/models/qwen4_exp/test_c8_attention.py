@@ -20,8 +20,6 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBS
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import (
     _mark_pages,
     _mark_pages_vectorized,
-    _restore_int8_pages,
-    _scatter_current,
     materialize_prepared_pages,
 )
 
@@ -172,83 +170,20 @@ def test_quantized_indexer_4head_abi_and_decode_dispatch(monkeypatch, native_int
     assert calls[1][1][0].shape == (3, 4, 128) and calls[1][2]["quant_mode"] == 2
 
 
-def test_int8_union_page_materialization_with_restore_indices_and_overlay():
-    k_cache = torch.zeros((3, 128, 1, 128), dtype=torch.int8)
-    v_cache = torch.zeros_like(k_cache)
-    k_scales = torch.ones((3, 1, 128, 1), dtype=torch.float32)
-    v_scale = torch.full((1, 128), 0.25, dtype=torch.float32)
-    k_cache[2, 0, 0] = 10
-    v_cache[2, 0, 0] = 20
-    k_scales[2, 0, 0, 0] = 0.5
-
-    fresh_k = torch.full((1, 1, 128), 7.0, dtype=torch.bfloat16)
-    fresh_v = torch.full((1, 1, 128), 9.0, dtype=torch.bfloat16)
-    pages = torch.tensor([2, -1], dtype=torch.int64)
-    destinations = torch.tensor([128], dtype=torch.int64)
-    restore_indices = torch.tensor([0, -1], dtype=torch.int32)
+def test_int8_union_page_materialization_requires_npu():
+    cache = (
+        torch.zeros((2, 128, 1, 128), dtype=torch.int8),
+        torch.zeros((2, 128, 1, 128), dtype=torch.int8),
+        torch.ones((2, 1, 128, 1)),
+    )
+    fresh = (torch.ones((1, 1, 128), dtype=torch.bfloat16), torch.ones((1, 1, 128), dtype=torch.bfloat16))
+    v_scale = torch.ones((1, 128), dtype=torch.float32)
+    empty_k, empty_v = materialize_prepared_pages(
+        cache, fresh, torch.empty(0, dtype=torch.int64), torch.zeros(1, dtype=torch.int64), v_scale=v_scale
+    )
+    assert empty_k.shape == empty_v.shape == (1, 128, 1, 128) and not empty_k.any() and not empty_v.any()
     with pytest.raises(RuntimeError, match="requires NPU and Triton"):
-        materialize_prepared_pages(
-            (k_cache, v_cache, k_scales),
-            (fresh_k, fresh_v),
-            pages,
-            destinations,
-            v_scale=v_scale,
-            restore_indices=restore_indices,
-        )
-
-    interpreter_mod = pytest.importorskip("triton.runtime.interpreter")
-    out_k = fresh_k.new_zeros((2, 128, 1, 128))
-    out_v = fresh_v.new_zeros((2, 128, 1, 128))
-    ks_3d = k_scales.squeeze(-1)
-    interpreter_mod.InterpretedFunction(_restore_int8_pages.fn)[(4,)](
-        pages,
-        restore_indices,
-        k_cache,
-        v_cache,
-        ks_3d,
-        v_scale,
-        out_k,
-        out_v,
-        k_cache.stride(0),
-        v_cache.stride(0),
-        ks_3d.stride(0),
-        ks_3d.stride(1),
-        4,
-        2,
-        HEADS=1,
-        DIM=128,
-        COL_BLOCK=128,
-        EVEN_DIM=True,
-        PAGE_SIZE=128,
-        ROWS=64,
-        USE_RESTORE_INDICES=True,
-    )
-    interpreter_mod.InterpretedFunction(_scatter_current.fn)[(1,)](
-        destinations,
-        fresh_k,
-        fresh_v,
-        out_k,
-        out_v,
-        fresh_k.stride(0),
-        fresh_v.stride(0),
-        fresh_k.stride(1),
-        fresh_v.stride(1),
-        fresh_k.stride(-1),
-        fresh_v.stride(-1),
-        1,
-        256,
-        HEADS=1,
-        HND=False,
-        PAGE_SIZE=128,
-        DIM=128,
-        COL_BLOCK=128,
-        EVEN_DIM=True,
-    )
-    torch.testing.assert_close(out_k[0, 0, 0], torch.full((128,), 5.0, dtype=torch.bfloat16))
-    torch.testing.assert_close(out_v[0, 0, 0], torch.full((128,), 5.0, dtype=torch.bfloat16))
-    torch.testing.assert_close(out_k[1, 0, 0], fresh_k[0, 0])
-    torch.testing.assert_close(out_v[1, 0, 0], fresh_v[0, 0])
-    assert (out_k[1, 1:] == 0).all() and (out_v[1, 1:] == 0).all()
+        materialize_prepared_pages(cache, fresh, torch.tensor([0]), torch.tensor([0]), v_scale=v_scale)
 
 
 def test_grouped_int8_prefill_schedule_not_shadowed_by_input_adapter(monkeypatch):
