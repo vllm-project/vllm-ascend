@@ -1192,6 +1192,7 @@ def test_glm_indexer_rope_cache_write_precedes_selection(monkeypatch, compute_to
         ({"model": "kimi_k31"}, False),
         ({"spec": object()}, False),
         ({"quantized": True}, False),
+        ({"rope_dim": 0}, False),
     ],
 )
 def test_paired_rope_preserves_parallel_and_quantized_paths(monkeypatch, changes, expected):
@@ -1232,4 +1233,4 @@ def test_paired_rope_preserves_parallel_and_quantized_paths(monkeypatch, changes
     monkeypatch.setattr(indexer_module, "kv_cache_dtype_str_to_dtype", lambda *_: torch.int8)
     monkeypatch.setattr(AscendSFAIndexerBackend, "_build_cache_spec", lambda *_: object())
     monkeypatch.setattr(indexer_module, "AscendSFAIndexerCache", lambda owner, *_args, **_kwargs: owner)
-    assert AscendSFAIndexerBackend(indexer, 64)._use_paired_rope is expected
+    assert AscendSFAIndexerBackend(indexer, changes.get("rope_dim", 64))._use_paired_rope is expected

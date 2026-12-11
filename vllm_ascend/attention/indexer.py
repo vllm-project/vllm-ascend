@@ -495,6 +495,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             HAS_TRITON
             and type(self) is AscendSFAIndexerBackend
             and model_type == "glm_moe_dsa"
+            and self.qk_rope_head_dim > 0
             and vllm_config.model_config.dtype == torch.bfloat16
             and vllm_config.speculative_config is None
             and not self.use_pcp
