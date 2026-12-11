@@ -17,6 +17,10 @@ from contextvars import ContextVar
 # never mistaken for the sampled rows.
 _IN_PROMPT_LOGITS: ContextVar[bool] = ContextVar("vllm_ascend_in_prompt_logits", default=False)
 
+# True around a sampled-rows compute_logits call the runner marks itself (the
+# lmhead-TP path pads those rows up to a group-agreed capacity).
+_IN_SAMPLED_LOGITS: ContextVar[bool] = ContextVar("vllm_ascend_in_sampled_logits", default=False)
+
 # First batch token row of the slice currently handed to compute_logits.
 _PROMPT_ROWS_START: ContextVar[int | None] = ContextVar("vllm_ascend_prompt_rows_start", default=None)
 
@@ -31,6 +35,15 @@ def prompt_logits_mode() -> Iterator[None]:
 
 
 @contextmanager
+def sampled_logits_mode() -> Iterator[None]:
+    token = _IN_SAMPLED_LOGITS.set(True)
+    try:
+        yield
+    finally:
+        _IN_SAMPLED_LOGITS.reset(token)
+
+
+@contextmanager
 def prompt_logits_rows(start: int) -> Iterator[None]:
     token = _PROMPT_ROWS_START.set(start)
     try:
@@ -41,6 +54,10 @@ def prompt_logits_rows(start: int) -> Iterator[None]:
 
 def in_prompt_logits() -> bool:
     return _IN_PROMPT_LOGITS.get()
+
+
+def in_sampled_logits() -> bool:
+    return _IN_SAMPLED_LOGITS.get()
 
 
 def prompt_logits_start() -> int | None:
