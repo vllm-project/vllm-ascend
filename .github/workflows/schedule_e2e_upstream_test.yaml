@@ -78,7 +78,7 @@ jobs:
         strategy:
           fail-fast: false
           matrix:
-            part: [0, 1, 2, 3, 4, 5]
+            part: [0, 1, 2, 3, 4, 5, 6, 7]
             num_npus: [1]
         container:
           image: ${{ fromJSON(needs.ensure-csrc-cache.outputs.images)['a2-arm64-ubuntu'] }}
@@ -195,7 +195,7 @@ jobs:
               python3 ../.github/workflows/scripts/run_suite.py \
                 --suite e2e-upstream_singlecard \
                 --auto-partition-id "${{ matrix.part }}" \
-                --auto-partition-size 6 \
+                --auto-partition-size 8 \
                 --continue-on-error
 
     e2e-upstream_multicard:

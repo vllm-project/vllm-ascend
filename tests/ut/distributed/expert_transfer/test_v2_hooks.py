@@ -81,9 +81,11 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
         Parent,
         {
             "torch": torch,
+            "HAS_TILELANG": False,
             "expert_offload": expert_offload,
             "logger": Mock(),
             "CUDAGraphMode": SimpleNamespace(NONE=0),
+            "AttentionBackendEnum": SimpleNamespace(FLASHMLA_MEGA_ATTN_DSV41=object()),
             "C8KVBlockZeroer": type("C8KVBlockZeroer", (), {}),
             "HostMirrorConnector": type("HostMirrorConnector", (), {}),
             "IntermediateTensors": type("IntermediateTensors", (), {}),

@@ -17,7 +17,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.kv_events import BlockStored
-from vllm.distributed.utils import get_pp_indices
 from vllm.logger import logger
 from vllm.model_executor.model_loader.utils import get_model_cls
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
@@ -199,17 +198,6 @@ class BaseKVPoolWorker(ABC):
         self.pp_layer_offset = 0
         self.pp_layer_end = None
         self.total_layers = None
-        if self.pp_size > 1 and self.pcp_size > 1:
-            # vLLM 0.33.0 derives the PP stage without the PCP rank dimension.
-            # Fixed upstream: https://github.com/vllm-project/vllm/pull/65539
-            # TODO: Remove once vLLM 0.33.0 support is dropped and PP/PCP
-            # layer-range regression tests pass with the v0.34.0 baseline.
-            self.total_layers = model_config.get_total_num_hidden_layers()
-            start, end = get_pp_indices(self.total_layers, self.pp_rank, self.pp_size)
-            self.pp_layer_offset, self.pp_layer_end = start, end
-            self.num_layers = end - start
-            return
-
         try:
             start, end = model_config.get_layers_start_end_indices(parallel_config)
             self.total_layers = model_config.get_total_num_hidden_layers()
@@ -953,6 +941,7 @@ class BaseKVPoolWorker(ABC):
             else [BufferDescriptor(address=start, size_bytes=end - start) for start, end in registered_regions.values()]
         )
         self.m_store.register_buffer(buffers)
+        self._registered_buffers = buffers
         self._start_kv_transfer_threads()
 
     def _record_kv_connector_operation(self, operation: str, duration_seconds: float, num_keys: int) -> None:

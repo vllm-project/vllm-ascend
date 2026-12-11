@@ -37,14 +37,13 @@ def _worker_port(port: int) -> int:
     worker = os.environ.get("PYTEST_XDIST_WORKER", "")
     if worker.startswith("gw"):
         try:
-            return port + int(worker[2:]) * 100
+            return port + int(worker[2:]) * 200
         except ValueError:
             pass
     return port
 
 
-# The 100-port step exceeds the largest gap between any two of the fixed
-# ports below, so no two logical ports of different workers can collide.
+# The 200-port step also separates the layerwise proxy's 191xx ports.
 MOCK_PREFILL_PORT = _worker_port(19001)
 MOCK_DECODE_PORT = _worker_port(19002)
 PROXY_PORT = _worker_port(19080)

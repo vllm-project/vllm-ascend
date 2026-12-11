@@ -18,8 +18,8 @@ msgstr ""
 "Plural-Forms: nplurals=1; plural=0;\n"
 "Generated-By: detect_po_changes.py\n"
 
-msgid "# Contributing"
-msgstr "# 贡献指南"
+msgid "# Contribute to vLLM Ascend"
+msgstr "# 参与贡献"
 
 msgid "## Building and Testing"
 msgstr "## 构建与测试"
