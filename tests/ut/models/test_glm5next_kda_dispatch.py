@@ -311,13 +311,15 @@ def test_cache_spec_allocates_one_checkpoint_and_compact_records(recover):
         ("adaptive", True),
         ("recover", False),
         ("recover", True),
+        ("adaptive_recover", False),
+        ("adaptive_recover", True),
     ],
 )
 @pytest.mark.parametrize("dim_first", [False, True])
 def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch, mode, spec_only, dim_first):
     speculative = mode != "plain"
-    recover = mode == "recover"
-    adaptive = mode == "adaptive"
+    recover = mode in ("recover", "adaptive_recover")
+    adaptive = mode in ("adaptive", "adaptive_recover")
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.prefix = "layer"
@@ -331,8 +333,8 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
     layer.kv_cache = (torch.zeros(state_shape, dtype=torch.bfloat16), torch.zeros(8, 1, 128, 128))
     layer.recoverssm_records = (
         SimpleNamespace(
-            correction=torch.zeros(1, 1, 2, 128),
-            key_gate=torch.zeros(1, 1, 2, 256, dtype=torch.bfloat16),
+            correction=torch.zeros(1, 1, layer.num_spec + 1, 128),
+            key_gate=torch.zeros(1, 1, layer.num_spec + 1, 256, dtype=torch.bfloat16),
             decay_cache=None,
             normalized_key_cache=None,
         )
@@ -371,16 +373,18 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
         non_spec_prefill_metadata=SimpleNamespace(chunk=object()),
     )
     if speculative:
+        # RecoverSSM has already compacted the accepted prefix into one checkpoint.
+        state_slots = 1 if recover else layer.num_spec + 1
         values.update(
             has_initial_state=torch.tensor([False]),
             non_spec_query_start_loc=torch.tensor([0, 3]),
             non_spec_state_indices_tensor=torch.tensor([5]),
-            spec_sequence_masks=torch.tensor([True, False]),
+            spec_sequence_masks=None if recover else torch.tensor([True, False]),
             spec_query_start_loc=torch.tensor([0, 2]),
-            spec_state_indices_tensor=torch.tensor([[2, 3, 4, 6, 7, 1]] if adaptive else [[2, 3]]),
+            spec_state_indices_tensor=torch.tensor([[2, 3, 4, 6, 7, 1][:state_slots]]),
             spec_token_indx=torch.tensor([0, 1]),
             non_spec_token_indx=torch.tensor([2, 3, 4]),
-            num_accepted_tokens=torch.tensor([5 if adaptive else 1]),
+            num_accepted_tokens=torch.tensor([5 if adaptive and not recover else 1]),
             num_spec_decodes=1,
             num_decodes=0,
             num_decode_tokens=0,
@@ -388,7 +392,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
     if spec_only:
         values.update(num_prefills=0, non_spec_token_indx=None)
         if recover:
-            values.update(spec_sequence_masks=None, spec_token_indx=None)
+            values.update(spec_token_indx=None)
     for name, value in values.items():
         setattr(metadata, name, value)
     prefill_conv = SimpleNamespace(
@@ -398,12 +402,13 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
     )
     metadata.non_spec_prefill_metadata.causal_conv1d = prefill_conv
     if speculative:
+        spec_indices = metadata.spec_state_indices_tensor
         metadata.spec_decode_metadata = SimpleNamespace(
             use_upstream_conv=adaptive,
-            use_upstream_recurrent=adaptive,
+            use_upstream_recurrent=adaptive and not recover,
             spec_causal_conv1d=SimpleNamespace(
                 query_start_loc=metadata.spec_query_start_loc,
-                cache_indices=metadata.spec_state_indices_tensor,
+                cache_indices=spec_indices[:, 0] if recover else spec_indices,
                 num_accepted_tokens=metadata.num_accepted_tokens,
                 output_buffer=torch.zeros(tokens + 1, 384, dtype=torch.bfloat16),
             ),
@@ -441,7 +446,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
             assert kwargs["num_accepted_tokens_opt"] is None
         else:
             spec_conv = metadata.spec_decode_metadata.spec_causal_conv1d
-            torch.testing.assert_close(kwargs["cache_indices_opt"], spec_conv.cache_indices[:, 0])
+            torch.testing.assert_close(kwargs["cache_indices_opt"], metadata.spec_state_indices_tensor[:, 0])
             assert kwargs["cache_indices_opt"].is_contiguous()
             assert kwargs["num_accepted_tokens_opt"] is spec_conv.num_accepted_tokens
             assert kwargs["initial_state_mode_opt"] is None
@@ -525,7 +530,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
 
     def verify(q, k, v, gate, beta, a_log, bias, bound, state, correction, kg, starts, indices, capacity, **kwargs):
         assert correction is layer.recoverssm_records.correction and kg is layer.recoverssm_records.key_gate
-        assert capacity == 2 and a_log.shape == (1,)
+        assert capacity == layer.num_spec + 1 and a_log.shape == (1,)
         torch.testing.assert_close(indices, metadata.spec_state_indices_tensor[:, 0])
         assert state is layer.kv_cache[1]
         assert q.shape[1] == 2
