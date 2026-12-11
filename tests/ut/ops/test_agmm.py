@@ -75,6 +75,19 @@ def test_only_dynamic_int8_projection(layer):
     assert not agmm.is_agmm_supported(layer)
 
 
+def test_agmm_fake_returns_unpadded_projection_and_local_residual():
+    x = torch.empty((512, 16), dtype=torch.bfloat16, device="meta")
+    residual = torch.empty_like(x, dtype=torch.float32)
+    positions = torch.empty(2047, dtype=torch.long, device="meta")
+
+    output, updated_residual = agmm._agmm_with_residual_fake(x, residual, positions, "attn", 7)
+
+    assert output.shape == (2047, 7)
+    assert output.dtype == x.dtype
+    assert updated_residual.shape == residual.shape
+    assert updated_residual.dtype == residual.dtype
+
+
 def test_all_gather_matmul():
     group = Mock(world_size=2, rank_in_group=1)
     get_comm = group.device_group._get_backend.return_value.get_hccl_comm_name

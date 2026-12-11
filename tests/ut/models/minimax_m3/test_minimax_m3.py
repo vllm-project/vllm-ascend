@@ -908,15 +908,6 @@ class TestAGMMIntegration(unittest.TestCase):
                 self.assertNotIn("precomputed_qkv", decoder.self_attn.call_args.kwargs)
                 self.assertEqual(decoder.self_attn.call_args.kwargs["hidden_states"].shape, (len(positions), 16))
 
-    def test_fake_outputs_describe_trimmed_qkv_and_local_residual(self):
-        x, r = Mock(), Mock(shape=(512, 16))
-        with patch.object(m3, "get_forward_context") as context:
-            outputs = m3._rms_norm_quant_agmm_fake(x, r, Mock(shape=(2047,)), "a", 7)
-        context.assert_not_called()
-        x.new_empty.assert_called_once_with((2047, 7))
-        r.new_empty.assert_called_once_with((512, 16))
-        self.assertEqual(outputs, (x.new_empty.return_value, r.new_empty.return_value))
-
     def test_sparse_attention_consumes_global_qkv_once(self):
         positions, local = torch.arange(7), torch.zeros(2, 16)
         qkv = torch.arange(7 * 12, dtype=torch.float32).reshape(7, 12)

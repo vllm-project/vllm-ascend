@@ -95,7 +95,7 @@ from vllm.model_executor.models.utils import (
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import HAS_TRITON
-from vllm.utils.torch_utils import direct_register_custom_op, kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     get_kv_quant_mode,
@@ -126,7 +126,7 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
     _use_fused_qkv_indexer,
 )
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _quantize_index_int8
-from vllm_ascend.ops.agmm import all_gather_matmul, is_agmm_supported
+from vllm_ascend.ops.agmm import all_gather_matmul, is_agmm_supported, register_agmm_with_residual
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
@@ -1021,6 +1021,7 @@ class MiniMaxM3Attention(nn.Module):
         return output
 
 
+@register_agmm_with_residual
 def minimax_m3_rms_norm_quant_agmm(
     x: torch.Tensor, residual: torch.Tensor, positions: torch.Tensor, layer_name: str, output_size: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1038,22 +1039,6 @@ def minimax_m3_rms_norm_quant_agmm(
     # The shared helper may have already normalized the shard without quantizing it.
     qkv, _ = proj(sp_all_gather(normalized)[:full_num_tokens])
     return qkv, residual
-
-
-def _rms_norm_quant_agmm_fake(
-    x: torch.Tensor, residual: torch.Tensor, positions: torch.Tensor, layer_name: str, output_size: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    # Keep global, unpadded QKV rows independent of the local, padded residual.
-    return x.new_empty((positions.shape[0], output_size)), residual.new_empty(residual.shape)
-
-
-direct_register_custom_op(
-    op_name="minimax_m3_rms_norm_quant_agmm",
-    op_func=minimax_m3_rms_norm_quant_agmm,
-    mutates_args=[],
-    fake_impl=_rms_norm_quant_agmm_fake,
-    dispatch_key="PrivateUse1",
-)
 
 
 class MiniMaxM3DecoderLayer(nn.Module):
