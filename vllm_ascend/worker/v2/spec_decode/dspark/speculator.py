@@ -32,7 +32,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
 from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -49,11 +49,12 @@ from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphMana
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     detect_draft_attn_architecture,
     install_ascend_dflash_input_preparation,
-    prepare_draft_fia_lengths,
 )
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import (
     active_draft_request_count,
     draft_metadata_request_count,
+    prepare_draft_fia_lengths,
+    update_draft_attn_metadata,
 )
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
@@ -418,26 +419,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
         return attn_metadata
 
-    def _update_draft_attn_metadata(self, attn_metadata, num_reqs_padded):
-        """Match padded Q lengths and align KV rows only for the FIA backend."""
-        query_lens_list = [(i + 1) * self.num_query_per_req for i in range(num_reqs_padded)]
-        for layer_name, metadata in attn_metadata.items():
-            if getattr(metadata, "external_flashmla", None) is not None:
-                continue
-            decode_metadata = metadata.decode if self.attn_architecture == "MLA" else metadata
-            decode_metadata.actual_seq_lengths_q = query_lens_list
-            # Backend subclasses can use different metadata contracts (e.g.
-            # device-length CANN FlashAttn). Restrict KV trimming to FIA itself.
-            if self.attn_backends[layer_name] is not AscendAttentionBackend:
-                continue
-            # The builder may append a synthetic request for the padded Q tail.
-            # Uniform Q already covers that tail, so discard its extra KV row.
-            decode_metadata.seq_lens_list = decode_metadata.seq_lens_list[:num_reqs_padded]
-            decode_metadata.seq_lens = decode_metadata.seq_lens[:num_reqs_padded]
-            decode_metadata.seq_lens_cpu = decode_metadata.seq_lens_cpu[:num_reqs_padded]
-            if decode_metadata.block_tables is not None:
-                decode_metadata.block_tables = decode_metadata.block_tables[:num_reqs_padded]
-        return attn_metadata
+    _update_draft_attn_metadata = update_draft_attn_metadata
 
     def propose(
         self,

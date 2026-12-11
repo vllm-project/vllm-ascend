@@ -449,6 +449,24 @@ def test_gather_dummy_batch_bypasses_flashmla(uses_flashmla):
     prepare.assert_not_called()
 
 
+@pytest.mark.parametrize("recompute", [False, True])
+def test_flashmla_recompute_routes_single_token_prompt_as_decode(monkeypatch, recompute):
+    runner = _make_runner()
+    runner._target_uses_flashmla = False
+    runner.vllm_config.attention_config = AttentionConfig(backend="FLASHMLA_MEGA_ATTN_DSV41")
+    state = _make_batch_state([0, 0, 8], [1, 2, 1], [1, 2, 9])
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.model_runner.is_pd_decode_recompute_scheduler_enabled", lambda _: recompute
+    )
+
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, None)):
+        gathered, _ = runner.gather_batch_req_state(SimpleNamespace(), False)
+
+    np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, [recompute, False, True])
+    np.testing.assert_array_equal(gathered.is_prefilling_np, [True, True, True])
+    assert not gathered.decode_graph_eligible
+
+
 def test_capture_model_uses_ascend_context_and_encoder_update_stream():
     runner = NPUModelRunner.__new__(NPUModelRunner)
     manager = SimpleNamespace(update_stream=None)
@@ -837,15 +855,21 @@ def test_sample_tokens_closes_dump_cycle_on_last_rank():
     debugger.step.assert_called_once_with()
 
 
-@pytest.mark.parametrize("load_dummy_weights", [False, True])
-def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights):
+@pytest.mark.parametrize("load_dummy_weights,with_kda", [(False, True), (True, False)])
+def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights, with_kda):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
-    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL)
+    layers = {"kda": SimpleNamespace(_requires_kda_state_copy=True)} if with_kda else {}
+    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL, static_forward_context=layers)
+    runner.device = torch.device("cpu")
+    runner.model_memory_usage = 1000
 
     aux_layers = (2, 4)
     with (
         patch.object(GPUModelRunner, "load_model") as parent_load_model,
+        patch("vllm_ascend.worker.v2.model_runner.HAS_TILELANG", True),
+        patch("vllm_ascend.ops.tilelang.kimi.kda_recoverssm.prepare_kda_verify") as prepare_verify,
+        patch.object(torch.npu, "memory_allocated", side_effect=[100, 148]) as memory_allocated,
         patch("vllm_ascend.worker.v2.model_runner.get_pd_dspark_aux_layer_ids", return_value=aux_layers),
         patch("vllm_ascend.model_executor.warmup.nz_warmup.start_nz_warm_thread") as start_nz,
         patch("vllm_ascend.model_executor.warmup.nz_warmup.join_nz_warm_thread") as join_nz,
@@ -854,6 +878,7 @@ def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights)
         order.attach_mock(start_nz, "start_nz")
         order.attach_mock(parent_load_model, "parent_load")
         order.attach_mock(join_nz, "join_nz")
+        order.attach_mock(prepare_verify, "prepare_verify")
         runner.load_model(load_dummy_weights, "load_arg", load_option=True)
 
     parent_load_model.assert_called_once_with(load_dummy_weights, "load_arg", load_option=True)
@@ -863,11 +888,14 @@ def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights)
     # method returns, which is before memory profiling.
     start_nz.assert_called_once_with("thread")
     join_nz.assert_called_once_with()
+    assert prepare_verify.call_args_list == ([((list(layers.values()),), {})] if with_kda else [])
+    assert memory_allocated.call_count == 2 * int(with_kda)
+    assert runner.model_memory_usage == 1000 + 48 * int(with_kda)
     assert [entry[0] for entry in order.mock_calls] == [
         "start_nz",
         "parent_load",
         "join_nz",
-    ]
+    ] + (["prepare_verify"] if with_kda else [])
 
 
 def test_load_model_skips_dump_in_eager_mode():
@@ -925,6 +953,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner.use_aux_hidden_state_outputs = False
     runner.encoder_cache = None
     runner.num_speculative_steps = int(with_draft)
+    runner.vllm_config.num_spec_tokens_for_verification = int(with_draft)
     runner.speculative_config = (
         SimpleNamespace(prefill_context_kv_only=False, draft_model_config=SimpleNamespace(model="draft"))
         if with_draft
@@ -957,6 +986,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
         impl.fa_quant_layer = False
         impl.use_flashmla = False
         impl.use_pcp = False
+        impl.is_pcp_decode_sharded = False
         impl.use_dcp = False
         impl.dcp_q_replicate_enabled = False
         impl.supports_prolog_v3_writer = lambda: True  # type: ignore[method-assign]
@@ -1101,6 +1131,7 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     runner.max_model_len = runner.max_num_tokens
     runner.vllm_config.parallel_config.prefill_context_parallel_size = pcp
     runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=0)
+    runner.num_speculative_steps = 3
     runner.input_buffers = InputBuffers(2, 32, runner.device)
     runner.kv_connector = Mock()
     runner.lora_config = None
@@ -1384,6 +1415,7 @@ def _parent_init(self, vllm_config, device, *, full_graph=False, speculative=Fal
     self.max_model_len = 32
     self.max_num_tokens = 8
     self.num_speculative_steps = 1 if speculative else 0
+    vllm_config.num_spec_tokens_for_verification = self.num_speculative_steps
     self.vocab_size = 16
     self.dtype = torch.float16
     self.req_states = object()
@@ -1727,6 +1759,60 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     runner.pcp_manager.set_runner_state.assert_called_once_with(runner.vllm_config, seen["cfg"], runner.input_buffers)
     runner.pcp_manager.set_speculator.assert_not_called()
     assert runner.model_state.pcp_manager is runner.pcp_manager
+
+
+@pytest.mark.parametrize("warmup_enabled", [False, True])
+def test_initialize_kv_cache_registers_kimi_verify_after_binding(warmup_enabled):
+    """The runner supplies the bound layout and warmup flag to the backend."""
+    runner = _make_runner()
+    layer = SimpleNamespace(_requires_kda_state_copy=True)
+    layers = {"kda": layer}
+    runner.compilation_config = SimpleNamespace(static_forward_context=layers)
+    runner.vllm_config = SimpleNamespace(
+        attention_config=AttentionConfig(),
+        compilation_config=runner.compilation_config,
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        kv_transfer_config=None,
+        kernel_config=SimpleNamespace(enable_jit_warmup=warmup_enabled),
+    )
+    runner.max_num_reqs = 8
+    runner.model_config = SimpleNamespace(architecture="KimiK31ForConditionalGeneration", hf_config=SimpleNamespace())
+    runner.vllm_config.model_config = runner.model_config
+    runner.model_state = SimpleNamespace(pcp_manager=None, kvpp_runtime=None)
+    runner.jit_warmup_registry = SimpleNamespace(activate=nullcontext)
+    config = KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
+    checkpoint = object()
+    order = []
+
+    def bind_cache(self, bound_config, kv_cache_allocation_context=None):
+        self.kv_cache_config = bound_config
+        self.attn_groups = []
+        self.block_tables = SimpleNamespace(block_tables=[])
+        layer.kv_cache = (None, checkpoint)
+        order.append("bind")
+
+    def register(context, *, warmup):
+        assert layer.kv_cache[1] is checkpoint
+        order.append("register")
+
+    with (
+        patch.object(GPUModelRunner, "initialize_kv_cache", bind_cache),
+        patch("vllm_ascend.worker.v2.model_runner.HAS_TILELANG", True),
+        patch("vllm_ascend.worker.v2.model_runner.uses_a5_packed_cache", return_value=False),
+        patch(
+            "vllm_ascend.ops.kda_state_copy_plan.initialize_kda_state_copy",
+            side_effect=lambda *_args: order.append("state_copy"),
+        ),
+        patch(
+            "vllm_ascend.ops.tilelang.kimi.kda_recoverssm.register_kda_verify", side_effect=register
+        ) as register_verify,
+        patch("vllm_ascend.worker.v2.model_runner.ModelAclGraphManager", return_value="acl"),
+        patch("vllm_ascend.worker.v2.model_runner.KVPPRuntime.create_from_kv_cache", return_value="kvpp"),
+    ):
+        runner.initialize_kv_cache(config)
+
+    register_verify.assert_called_once_with(layers, warmup=warmup_enabled)
+    assert order == ["bind", "state_copy", "register"]
 
 
 def test_initialize_kv_cache_forwards_allocation_context():
@@ -2235,25 +2321,28 @@ def _c8_packet(ratio: int, k_dim: int = 64, v_dim: int = 64, num_pages: int = 2)
     return raw, views, layer, runner, pitch
 
 
-def test_fill_c8_mxfp_v_scale_caches_fills_and_registers():
-    layer = _c8_mxfp_layer()
-    v_scale = torch.zeros(mxfp_v_scale_cache_shape(2, 128, 2, 64), dtype=torch.uint8)
-    layer.kv_cache = (MagicMock(), MagicMock(), MagicMock(), v_scale)
-    runner = _c8_mxfp_runner({"attn": layer})
+def test_fill_c8_mxfp_v_scale_caches_registers_only_page_owners():
+    backing = torch.zeros((2, *mxfp_v_scale_cache_shape(2, 128, 2, 64)), dtype=torch.uint8)
+    first, second, alias = (_c8_mxfp_layer() for _ in range(3))
+    first.kv_cache = (None, None, None, backing[0])
+    second.kv_cache = (None, None, None, backing[1])
+    second.v_cache_scale.fill_(17)
+    alias.kv_sharing_target_layer_name = "first"
+    alias.kv_cache = first.kv_cache
+    alias.v_cache_scale.fill_(42)
+    runner = _c8_mxfp_runner({"first": first, "alias": alias, "second": second})
 
     runner._fill_c8_mxfp_v_scale_caches()
 
-    assert len(runner._c8_mxfp_v_scale_caches) == 1
-    entry = runner._c8_mxfp_v_scale_caches[0]
-    assert isinstance(entry, C8VScaleCacheEntry)
-    assert entry.value_scale is layer.v_cache_scale
-    assert entry.value_scale_cache is v_scale
-    assert entry.kernel_blocks_per_page == 1
-    assert entry.value_scale_cpu.device.type == "cpu"
-    assert torch.equal(entry.value_scale_cpu, layer.v_cache_scale)
-    assert torch.equal(v_scale[0, :, :, 0, :, 0].reshape(-1), layer.v_cache_scale)
-    # Fill only prepares the entries; wrapper assembly happens later in
-    # _init_kv_zero_meta.
+    entries = runner._c8_mxfp_v_scale_caches
+    for entry, layer in zip(entries, (first, second), strict=True):
+        assert isinstance(entry, C8VScaleCacheEntry)
+        assert entry.value_scale is layer.v_cache_scale
+        assert entry.value_scale_cache is layer.kv_cache[3]
+        assert entry.kernel_blocks_per_page == 1
+        assert entry.value_scale_cpu.device.type == "cpu"
+        assert torch.equal(entry.value_scale_cpu, layer.v_cache_scale)
+        assert torch.equal(entry.value_scale_cache[0, :, :, 0, :, 0].reshape(-1), layer.v_cache_scale)
     assert not hasattr(runner, "kv_block_zeroer")
 
 
@@ -2452,19 +2541,26 @@ def test_zero_block_ids_validates_ids_before_writes(block_ids, bad_id):
     assert torch.equal(raw, before)
 
 
-def test_init_kv_zero_meta_wraps_tuple_aware_zeroer_for_mxfp8():
+def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages():
     import vllm_ascend.worker.v2.model_runner as model_runner_mod
 
-    runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="mxfp8"))
+    _, views, layer, runner, _ = _c8_packet(ratio=1)
+    dense = views[3]
+    dedicated = torch.zeros_like(dense)
+
+    class QSA:
+        def get_mxfp_v_scale_cache_entry(self):
+            return layer.v_cache_scale, dedicated, None
+
+    runner.compilation_config.static_forward_context["qsa"] = QSA()
+    runner._fill_c8_mxfp_v_scale_caches()
+    assert torch.equal(dedicated, dense)
+    dedicated.fill_(37)  # Only page reuse must leave dedicated scales untouched.
+    assert len(runner._c8_mxfp_v_scale_caches) == 2
     runner.device = torch.device("cpu")
     runner.attn_groups = []
     runner.kernel_block_sizes = [512]
-    runner.cache_config = SimpleNamespace(cache_dtype="mxfp8")
-    runner.compilation_config = SimpleNamespace(static_forward_context={})
-    runner.kv_cache_config = SimpleNamespace(num_blocks=2)
-    entries = [C8VScaleCacheEntry(MagicMock(), MagicMock(), 1, MagicMock())]
-    runner._c8_mxfp_v_scale_caches = entries
+    runner.cache_config = runner.vllm_config.cache_config
 
     with patch.object(model_runner_mod, "AscendV2KVBlockZeroer") as cls:
         runner._init_kv_zero_meta()
@@ -2475,7 +2571,12 @@ def test_init_kv_zero_meta_wraps_tuple_aware_zeroer_for_mxfp8():
     assert kwargs["kernel_block_sizes"] == [512]
     assert isinstance(runner.kv_block_zeroer, C8KVBlockZeroer)
     assert runner.kv_block_zeroer.delegate is cls.return_value
-    assert runner.kv_block_zeroer.entries is entries
+    expected = dense[1].clone()
+    dense.zero_()
+    runner.kv_block_zeroer.zero_block_ids([1])
+    assert torch.equal(dense[1], expected)
+    assert not dense[0].any()
+    assert torch.all(dedicated == 37)
 
 
 def test_init_kv_zero_meta_uses_tuple_aware_zeroer_without_mxfp8():
@@ -2695,6 +2796,34 @@ def test_device_only_cpu_lengths_remain_upper_bounds_without_event_wait():
         assert runner.input_buffers.seq_lens_cpu[i] == before[index] + output.num_scheduled_tokens[req_id]
 
 
+@pytest.mark.parametrize(
+    "connector,role,colocated",
+    [(None, None, True), ("AscendStoreConnector", "kv_both", True), ("MooncakeHybridConnector", "kv_consumer", False)],
+)
+def test_flashmla_async_dspark_syncs_rejected_lengths_for_colocated_batches(connector, role, colocated):
+    runner, output, batch, _ = _prepare_inputs_runner(speculator=True)
+    runner.model_config.hf_config.model_type = "deepseek_v41"
+    runner.speculative_config = SimpleNamespace(method="dspark")
+    runner.vllm_config.attention_config = AttentionConfig(backend="FLASHMLA_MEGA_ATTN_DSV41")
+    runner.vllm_config.scheduler_config = SimpleNamespace(async_scheduling=True)
+    runner.vllm_config.kv_transfer_config = (
+        None if connector is None else SimpleNamespace(kv_connector=connector, kv_role=role)
+    )
+    before = runner.req_states.num_computed_tokens_cpu.clone()
+
+    runner._update_seq_lens_cpu(output, batch)
+
+    if colocated:
+        runner.num_computed_tokens_event.synchronize.assert_called_once()
+    else:
+        runner.num_computed_tokens_event.synchronize.assert_not_called()
+    cached = output.scheduled_cached_reqs.req_ids
+    for i, req_id in enumerate(batch.req_ids):
+        index = runner.req_states.req_id_to_index[req_id]
+        counts = runner.num_computed_tokens_cpu if colocated and req_id in cached else before
+        assert runner.input_buffers.seq_lens_cpu[i] == counts[index] + output.num_scheduled_tokens[req_id]
+
+
 def _device_length_runner(model_type="glm_moe_dsa"):
     runner, output, batch, _ = _prepare_inputs_runner(speculator=True)
     runner.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
@@ -2770,35 +2899,57 @@ def test_pp_exact_counts_override_device_length_exemption(model_type):
     assert runner._can_skip_spec_cpu_length_sync() is False
 
 
-def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend):
-    from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-    from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend, dcp_size=1):
+    from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
+    from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
+    from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
     from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState
-    from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend
+    from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend, KimiKDAHostMetadataBuilder
     from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
 
-    runner, _, _ = _device_length_runner("kimi_linear")
+    runner, output, batch = _device_length_runner("kimi_linear")
+    runner.num_computed_tokens_stream = Mock()
     runner.model_config.architecture = "KimiK31ForConditionalGeneration"
     runner.parallel_config = SimpleNamespace(
-        pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
+        pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=dcp_size
     )
     runner.speculative_config.enable_adaptive_verification = False
     runner.model_state = AscendKimiModelState.__new__(AscendKimiModelState)
     runner.speculator = AscendDFlash2Speculator.__new__(AscendDFlash2Speculator)
     runner.speculator.attn_backends = {"draft": draft_backend}
-    runner.speculator.attn_groups = [[SimpleNamespace(backend=draft_backend, layer_names=["draft"])]]
+    runner.speculator.attn_groups = [
+        [SimpleNamespace(backend=draft_backend, layer_names=["draft"], metadata_builders=[])]
+    ]
+    sfa_builder = AscendSFADCPMetadataBuilder if dcp_size > 1 else AscendSFAMetadataBuilder
     runner.attn_groups = [
-        [SimpleNamespace(backend=KimiKDAHostMetadataBackend, layer_names=["kda"])],
-        [SimpleNamespace(backend=AscendSFABackend, layer_names=["sfa"])],
-        [SimpleNamespace(backend=AscendSFAIndexerBackend, layer_names=["indexer"])],
+        [
+            SimpleNamespace(
+                backend=KimiKDAHostMetadataBackend,
+                layer_names=["kda"],
+                metadata_builders=[object.__new__(KimiKDAHostMetadataBuilder)],
+            )
+        ],
+        [
+            SimpleNamespace(
+                backend=AscendSFABackend, layer_names=["sfa"], metadata_builders=[object.__new__(sfa_builder)]
+            )
+        ],
+        [
+            SimpleNamespace(
+                backend=AscendSFAIndexerBackend,
+                layer_names=["indexer"],
+                metadata_builders=[object.__new__(AscendSFAIndexerMetadataBuilder)],
+            )
+        ],
         *runner.speculator.attn_groups,
     ]
-    return runner
+    return runner, output, batch
 
 
 @pytest.mark.parametrize("draft_backend", [AscendMLABackend, AscendFlashAttentionBackend])
-def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend):
-    runner = _kimi_dflash_device_length_runner(draft_backend)
+@pytest.mark.parametrize("dcp_size", [1, 2])
+def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend, dcp_size):
+    runner, _, _ = _kimi_dflash_device_length_runner(draft_backend, dcp_size)
     assert runner._can_skip_spec_cpu_length_sync() is False
     runner.initialize_spec_cpu_length_sync()
     assert runner._can_skip_spec_cpu_length_sync() is True
@@ -2816,31 +2967,70 @@ def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend):
         "draft_backend",
         "pipeline_parallel_size",
         "prefill_context_parallel_size",
-        "decode_context_parallel_size",
+        "dcp_target_builder",
+        "non_dcp_target_builder",
         "kv_transfer",
         "sparse_offload",
         "adaptive",
     ],
 )
 def test_kimi_dflash2_device_length_policy_falls_back(unsupported):
-    runner = _kimi_dflash_device_length_runner()
+    runner, _, _ = _kimi_dflash_device_length_runner()
     if unsupported == "target_arch":
         runner.model_config.architecture = "OtherModel"
     elif unsupported == "drafter_type":
         runner.speculator = SimpleNamespace(attn_groups=runner.speculator.attn_groups)
     elif unsupported == "target_backend":
-        runner.attn_groups.append([SimpleNamespace(backend=AscendMLABackend, layer_names=["other_target"])])
+        runner.attn_groups.append(
+            [SimpleNamespace(backend=AscendMLABackend, layer_names=["other_target"], metadata_builders=[object()])]
+        )
     elif unsupported == "draft_backend":
         runner.speculator.attn_backends["draft"] = AscendAttentionBackend
         runner.speculator.attn_groups[0][0].backend = AscendAttentionBackend
     elif unsupported.endswith("parallel_size"):
         setattr(runner.parallel_config, unsupported, 2)
+    elif unsupported == "dcp_target_builder":
+        runner.parallel_config.decode_context_parallel_size = 2
+    elif unsupported == "non_dcp_target_builder":
+        from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
+
+        runner.attn_groups[1][0].metadata_builders = [object.__new__(AscendSFADCPMetadataBuilder)]
     elif unsupported == "kv_transfer":
         runner.vllm_config.kv_transfer_config = object()
     elif unsupported == "sparse_offload":
         runner.ascend_config.sparse_kv_offload_config.enabled = True
     elif unsupported == "adaptive":
         runner.speculative_config.enable_adaptive_verification = True
+    runner.initialize_spec_cpu_length_sync()
+    assert runner._can_skip_spec_cpu_length_sync() is False
+
+
+@pytest.mark.parametrize("mooncake_consumer", [False, True])
+def test_kimi_dflash2_device_lengths_skip_cpu_sync_for_supported_pd(mooncake_consumer):
+    runner, output, batch = _kimi_dflash_device_length_runner(dcp_size=2)
+    if mooncake_consumer:
+        runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2", is_kv_consumer=True)
+    runner.initialize_spec_cpu_length_sync()
+
+    runner._copy_num_computed_tokens_to_cpu()
+    runner._update_seq_lens_cpu(output, batch)
+
+    assert runner._can_skip_spec_cpu_length_sync() is True
+    runner.num_computed_tokens_event.record.assert_not_called()
+    runner.num_computed_tokens_event.synchronize.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "transfer",
+    [
+        SimpleNamespace(kv_connector="MooncakeConnectorV2", is_kv_consumer=False),
+        SimpleNamespace(kv_connector="MultiConnector", is_kv_consumer=True),
+        SimpleNamespace(kv_connector="OtherConnector", is_kv_consumer=True),
+    ],
+)
+def test_kimi_dflash2_device_lengths_keep_cpu_sync_for_other_pd(transfer):
+    runner, _, _ = _kimi_dflash_device_length_runner(dcp_size=2)
+    runner.vllm_config.kv_transfer_config = transfer
     runner.initialize_spec_cpu_length_sync()
     assert runner._can_skip_spec_cpu_length_sync() is False
 
