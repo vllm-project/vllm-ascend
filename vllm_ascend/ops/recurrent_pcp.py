@@ -6,9 +6,11 @@ from copy import copy
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.distributed import get_pcp_group
+from vllm.distributed import get_pcp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
+
+from vllm_ascend.ops.triton.recurrent_pcp import pcp_index_mask
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -39,11 +41,19 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
+        self.head_parallel_size = self.pcp_size * get_tp_group().world_size
         capacity = max(vllm_config.scheduler_config.max_num_batched_tokens, self.decode_cudagraph_max_bs)
         self._pcp_restore_idx = torch.zeros(capacity * self.pcp_size, dtype=torch.long, device=device)
         self._pcp_restore_mask = torch.zeros(capacity * self.pcp_size, dtype=torch.bool, device=device)
         self._pcp_local_idx = torch.zeros(capacity, dtype=torch.long, device=device)
         self._pcp_local_mask = torch.zeros(capacity, dtype=torch.bool, device=device)
+        global_capacity = capacity * self.pcp_size
+        scatter_capacity = (
+            (global_capacity + self.head_parallel_size - 1) // self.head_parallel_size * self.head_parallel_size
+        )
+        self._pcp_scatter_idx = torch.zeros(scatter_capacity, dtype=torch.long, device=device)
+        self._pcp_scatter_mask = torch.zeros(scatter_capacity, dtype=torch.bool, device=device)
+        self._pcp_logical_idx = torch.arange(capacity * self.pcp_size, dtype=torch.long, device=device)
 
     def _attach_pcp(self, metadata, context):
         if context is None:
@@ -52,8 +62,15 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         if local_tokens is None:
             raise ValueError("Recurrent PCP metadata requires the padded local token count")
         global_tokens = local_tokens * self.pcp_size
+        scatter_tokens = (
+            (global_tokens + self.head_parallel_size - 1) // self.head_parallel_size * self.head_parallel_size
+        )
         restore = context.hidden_restore_idx[: context.global_batch.num_tokens]
-        if global_tokens > self._pcp_restore_idx.numel() or restore.numel() > global_tokens:
+        if (
+            global_tokens > self._pcp_restore_idx.numel()
+            or scatter_tokens > self._pcp_scatter_idx.numel()
+            or restore.numel() > global_tokens
+        ):
             raise ValueError("Recurrent PCP token permutation exceeds the input capacity")
         restore_idx = self._pcp_restore_idx[:global_tokens]
         restore_mask = self._pcp_restore_mask[:global_tokens]
@@ -61,6 +78,19 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         restore_idx[: restore.numel()].copy_(restore)
         restore_mask.zero_()
         restore_mask[: restore.numel()].fill_(True)
+        # Invert logical->rank-major restoration once per step. Splitting this
+        # vector first by PCP and then TP matches the combined group's rank order.
+        # The decoder already pads an unaligned SP extent before its TP
+        # reduce-scatter. Materialize the same zero rows here so GDN can use
+        # one TP x PCP reduce-scatter for every extent instead of falling back
+        # to PCP all-reduce, local permutation, and a second TP collective.
+        scatter_idx = self._pcp_scatter_idx[:scatter_tokens]
+        scatter_mask = self._pcp_scatter_mask[:scatter_tokens]
+        scatter_idx.zero_()
+        scatter_mask.zero_()
+        logical_idx = self._pcp_logical_idx[: restore.numel()]
+        scatter_idx.scatter_(0, restore, logical_idx)
+        scatter_mask.scatter_(0, restore, torch.ones_like(restore, dtype=torch.bool))
         local_idx = self._pcp_local_idx[:local_tokens]
         local_mask = self._pcp_local_mask[:local_tokens]
         local_idx.zero_()
@@ -77,6 +107,8 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         metadata.pcp_restore_mask = restore_mask
         metadata.pcp_local_idx = local_idx
         metadata.pcp_local_mask = local_mask
+        metadata.pcp_scatter_idx = scatter_idx
+        metadata.pcp_scatter_mask = scatter_mask
         return metadata
 
     def build(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
@@ -92,8 +124,7 @@ def pcp_gather_tokens(hidden_states: torch.Tensor, pcp_size: int, layer_name: st
     if metadata is None:
         # Profiling may omit the recurrent metadata. Keep the gathered extent.
         return gathered
-    output = gathered.index_select(0, metadata.pcp_restore_idx)
-    return output.masked_fill(~metadata.pcp_restore_mask[:, None], 0)
+    return pcp_index_mask(gathered, metadata.pcp_restore_idx, metadata.pcp_restore_mask)
 
 
 def pcp_gather_tokens_fake(hidden_states: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
@@ -105,8 +136,7 @@ def pcp_scatter_tokens(output: torch.Tensor, pcp_size: int, layer_name: str) -> 
     metadata = (get_forward_context().attn_metadata or {}).get(layer_name)
     if metadata is None:
         return output[: output.shape[0] // pcp_size].clone()
-    local_output = output.index_select(0, metadata.pcp_local_idx)
-    return local_output.masked_fill(~metadata.pcp_local_mask[:, None], 0)
+    return pcp_index_mask(output, metadata.pcp_local_idx, metadata.pcp_local_mask)
 
 
 def pcp_scatter_tokens_fake(output: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
