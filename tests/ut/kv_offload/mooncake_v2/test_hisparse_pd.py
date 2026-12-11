@@ -102,6 +102,70 @@ def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch,
     assert worker.kv_cache_config is config
 
 
+@pytest.mark.parametrize(
+    "dtype,scale_dtype",
+    [
+        pytest.param(torch.int8, torch.float16, id="int8"),
+        pytest.param(torch.float8_e4m3fn, torch.float32, id="fp8"),
+    ],
+)
+def test_hisparse_destination_publishes_split_quantized_indexer_descriptors(monkeypatch, dtype, scale_dtype):
+    tokens, head_size, num_blocks, pad = 4, 16, 2, 64
+    k_bytes = tokens * head_size * dtype.itemsize
+    scale_bytes = tokens * scale_dtype.itemsize
+    stride = k_bytes + scale_bytes + pad
+    raw = torch.empty(num_blocks * stride, dtype=torch.uint8)
+    k_cache = torch.as_strided(
+        raw.view(dtype), (num_blocks, tokens, 1, head_size), (stride // dtype.itemsize, head_size, head_size, 1)
+    )
+    scale_cache = torch.as_strided(
+        raw.view(scale_dtype),
+        (num_blocks, tokens, 1, 1),
+        (stride // scale_dtype.itemsize, 1, 1, 1),
+        storage_offset=k_bytes // scale_dtype.itemsize,
+    )
+    spec = replace(
+        make_sfa_indexer_spec(tokens, 1),
+        head_size=head_size,
+        dtype=dtype,
+        scale_dim=1,
+        scale_dtype=scale_dtype,
+        cache_sparse_li_c8=True,
+    )
+    worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
+    worker.vllm_config = NS(
+        parallel_config=NS(cp_kv_cache_interleave_size=16),
+        compilation_config=NS(static_forward_context={"indexer": NS()}),
+    )
+    worker.ascend_config = NS(kvpp_config=NS(size=1))
+    worker.kv_transfer_config = NS(is_kv_consumer=True)
+    worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 1, 2
+    worker.engine_id, worker.te_rpc_port, worker.block_size = "d", 9000, tokens
+    worker.side_channel_host, worker.handshake_port = "127.0.0.1", 5000
+    worker.kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[KVCacheTensor(raw.nbytes, ["indexer"], raw.nbytes, stride)],
+        kv_cache_groups=[KVCacheGroupSpec(["indexer"], spec, role="hisparse_indexer")],
+        hisparse_host_num_blocks=num_blocks,
+        hisparse_shared_host_pool=True,
+    )
+    monkeypatch.setattr(transport, "global_memfabric_te", MagicMock())
+    thread = MagicMock()
+    monkeypatch.setattr(
+        worker,
+        "_build_recving_thread",
+        lambda _cls, ready_event: (setattr(thread.start, "side_effect", ready_event.set), thread)[1],
+    )
+
+    worker.register_kv_caches({"indexer": [k_cache, scale_cache]})
+
+    metadata = worker.xfer_handshake_metadata
+    assert metadata is not None
+    assert metadata.kv_caches_base_addr == [[k_cache.data_ptr(), scale_cache.data_ptr()]]
+    assert metadata.block_strides == [[stride, stride]]
+    assert metadata.block_lens == [[k_bytes, scale_bytes]]
+
+
 def test_hisparse_pd_worker_slices_indexer_and_keeps_host_address():
     worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
     worker.kv_transfer_config = NS(is_kv_consumer=True)
