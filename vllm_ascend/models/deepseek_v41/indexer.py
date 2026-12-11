@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""V4.1 index projections, paged MQA and cross-layer candidate selection."""
+"""V4.1 index projections, MQA and cross-layer candidate selection."""
 
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 from typing import cast
 
 import torch
@@ -648,6 +649,115 @@ def _make_candidates(scores, visible, candidates, block_size):
     block_scores, block_counts = candidate_block_max(scores, visible, block_size)
     _topk(block_scores, block_counts, candidates, sorted_index=True)
     return candidate_compact_lengths(candidates, visible, block_size)
+
+
+@cache
+def supports_prefill_mqa() -> bool:
+    """Check the non-paged APIs independently of the Decode APIs."""
+    from vllm_ascend.third_party.deepgemm import load_deepgemm
+
+    deep_gemm = load_deepgemm()
+    return all(
+        callable(getattr(deep_gemm, name, None))
+        for name in (
+            "fp8_fp4_mqa_logits",
+            "get_sparse_mqa_logits_metadata",
+            "fp8_fp4_sparse_mqa_logits",
+        )
+    )
+
+
+_PREFILL_LOGITS_BUDGET_BYTES = 64 * 1024 * 1024
+_PREFILL_MAX_QUERY_CHUNK = 8192
+_PREFILL_SCORE_ALIGNMENT = 1024
+
+
+def select_prefill_mqa(
+    source_cache,
+    query,
+    scale,
+    weights,
+    positions,
+    metadata,
+    shared,
+    *,
+    produce_candidates: bool,
+    use_candidates: bool,
+    block_size: int,
+):
+    """Select request-local compressed indices for a causal Prefill batch."""
+    from vllm_ascend.ops.tilelang.candidate_compact_lengths import candidate_compact_lengths
+    from vllm_ascend.ops.tilelang.restore_candidate_indices import restore_candidate_indices_
+    from vllm_ascend.third_party.deepgemm import load_deepgemm
+
+    deep_gemm = load_deepgemm()
+    key, key_scale = source_cache[:2]
+    output = shared.topk_indices[: positions.numel()]
+    lengths = shared.topk_lengths
+    candidates = shared.candidates[:, 0, :]
+    candidate_width = candidates.shape[1] * block_size if produce_candidates or use_candidates else 0
+    query = query.view(torch.int8)
+    scale = scale.view(torch.int16).reshape(query.shape[0], -1, 2)
+    weights = weights.to(torch.bfloat16).contiguous()
+
+    # Like DeepInfer's non-paged Prefill, bound the logits workspace by
+    # chunking Q against gathered K. Gathering one request at a time keeps
+    # both the causal bounds and the resulting TopK in request coordinates.
+    requests = metadata.num_actual_reqs
+    boundaries = metadata.query_start_loc_cpu[: requests + 1].tolist()
+    seq_lens = metadata.seq_lens_cpu[:requests].tolist()
+    page_rows = metadata.storage_block_size
+    alignment = _PREFILL_SCORE_ALIGNMENT // torch.bfloat16.itemsize
+    for request, seq_len in enumerate(seq_lens):
+        start, stop = boundaries[request : request + 2]
+        if start == stop:
+            continue
+        rows = seq_len // metadata.compress_ratio
+        if rows == 0:
+            output[start:stop].fill_(-1)
+            if lengths is not None:
+                lengths[start:stop].zero_()
+            continue
+
+        page_count = (rows + page_rows - 1) // page_rows
+        pages = metadata.block_table[request, :page_count]
+        kv = (
+            key.index_select(0, pages).reshape(-1, INDEX_KEY_BYTES)[:rows].view(torch.int8),
+            key_scale.index_select(0, pages).reshape(-1, INDEX_SCALE_BYTES)[:rows].view(torch.int16),
+        )
+        width = candidate_width if use_candidates else max(rows, output.shape[1], candidate_width)
+        aligned_width = (width + alignment - 1) // alignment * alignment
+        logits_row_bytes = aligned_width * torch.bfloat16.itemsize
+        chunk_size = max(1, min(_PREFILL_MAX_QUERY_CHUNK, _PREFILL_LOGITS_BUDGET_BYTES // logits_row_bytes))
+        for first in range(start, stop, chunk_size):
+            chunk = slice(first, min(first + chunk_size, stop))
+            visible = ((positions[chunk] + 1) // metadata.compress_ratio).clamp(min=0, max=rows).to(torch.int32)
+            starts = torch.zeros_like(visible)
+            q = query[chunk], scale[chunk].view(-1, 2)
+            if use_candidates:
+                blocks = candidates[chunk]
+                schedule = deep_gemm.get_sparse_mqa_logits_metadata(
+                    starts, visible, rows, blocks, query.dtype, block_size
+                )
+                scores = deep_gemm.fp8_fp4_sparse_mqa_logits(
+                    q, kv, weights[chunk], schedule, blocks.shape[1], block_size
+                )
+                if scores.stride(0) % alignment:
+                    aligned_scores = scores.new_empty((scores.shape[0], aligned_width))
+                    aligned_scores[:, :width].copy_(scores)
+                    scores = aligned_scores
+                valid = candidate_compact_lengths(blocks, visible, block_size)
+                _topk(scores, valid, output[chunk])
+                restore_candidate_indices_(output[chunk], blocks, valid, block_size)
+            else:
+                scores = deep_gemm.fp8_fp4_mqa_logits(q, kv, weights[chunk], starts, visible, aligned_width)
+                if produce_candidates:
+                    _make_candidates(scores, visible, candidates[chunk], block_size)
+                valid = visible
+                _topk(scores, valid, output[chunk])
+            if lengths is not None:
+                lengths[chunk].reshape(-1).copy_(valid.clamp(max=output.shape[1]))
+    return output
 
 
 def _sparse_select(view, query, scale, weights, candidates, plan, block_size, output, lengths):
