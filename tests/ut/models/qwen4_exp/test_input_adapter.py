@@ -27,6 +27,10 @@ class _MetadataCalls(TypedDict):
 def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
     from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
     from vllm_ascend.models.qwen4_exp.gbsa import resolve_qsa_kv_layout
+    from vllm_ascend.models.qwen4_exp.lightning_indexer import (
+        QLI_READ64_MANAGER_TOKENS,
+        coalesce_mxfp4_indexer_read_pages,
+    )
 
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/input_adapter.py"
     module = ast.parse(source.read_text())
@@ -66,6 +70,8 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
         "INDEXER_HEAD_DIM": INDEXER_HEAD_DIM,
         "indexer_quant_mode": indexer_quant_mode,
         "indexer_metadata_field": indexer_metadata_field,
+        "QLI_READ64_MANAGER_TOKENS": QLI_READ64_MANAGER_TOKENS,
+        "coalesce_mxfp4_indexer_read_pages": coalesce_mxfp4_indexer_read_pages,
         "generic_block_sparse_attention_metadata": gbsa_metadata,
     }
     exec(compile(module, str(source), "exec"), namespace)
@@ -112,6 +118,58 @@ class _RotaryDelegate(torch.nn.Module):
         del positions, query, key, offsets
         self.calls += 1
         return "fallback-q", "fallback-k"
+
+
+def test_qli_read64_table_is_shared_within_step_and_updated_for_replay(monkeypatch):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    adapter = adapter_cls([])
+    layer = AscendQwen4ExpQSAAttention()
+    layer.indexer.use_qli_read64 = True
+    cache = layer.indexer.compressed_key_cache
+    cache.cache_config = SimpleNamespace(block_size=1792)
+    cache.kv_cache = (
+        torch.empty(8 * 14, 32, 1, 64, dtype=torch.uint8),
+        torch.empty(8 * 14, 32, 1, 2, 2, dtype=torch.uint8).view(torch.float8_e8m0fnu),
+    )
+    main = SimpleNamespace(max_query_len=4, qsa_qli_decode=True)
+    manager_ids = torch.tensor([[4, 7], [2, 0]], dtype=torch.int32)
+    original = (manager_ids.unsqueeze(-1) * 14 + torch.arange(14, dtype=torch.int32)).flatten(1)
+    metadata = SimpleNamespace(block_table=original)
+    same_table = SimpleNamespace(block_table=original.view_as(original))
+    calls = []
+    div = torch.div
+
+    def count_div(*args, **kwargs):
+        calls.append(1)
+        return div(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "div", count_div)
+    step = {}
+    adapter._prepare_qli_read_table(layer, main, metadata, step)
+    adapter._prepare_qli_read_table(layer, main, same_table, step)
+    prepared = metadata.qsa_qli_read_block_table
+    assert same_table.qsa_qli_read_block_table is prepared
+    assert len(calls) == 1
+    expected_offsets = torch.arange(7, dtype=torch.int32)
+    torch.testing.assert_close(prepared, (manager_ids.unsqueeze(-1) * 7 + expected_offsets).flatten(1))
+
+    manager_ids[0, 1] = 1
+    original.copy_((manager_ids.unsqueeze(-1) * 14 + torch.arange(14, dtype=torch.int32)).flatten(1))
+    adapter._prepare_qli_read_table(layer, main, metadata, {})
+    assert metadata.qsa_qli_read_block_table is prepared
+    assert len(calls) == 2
+    torch.testing.assert_close(prepared, (manager_ids.unsqueeze(-1) * 7 + expected_offsets).flatten(1))
+    assert metadata.block_table is original
+
+    for unsupported in (
+        SimpleNamespace(max_query_len=2, qsa_qli_decode=True),
+        SimpleNamespace(max_query_len=4, qsa_qli_decode=True, qsa_request_plan=True),
+        SimpleNamespace(max_query_len=4, qsa_qli_decode=False),
+    ):
+        fallback = SimpleNamespace(block_table=original)
+        adapter._prepare_qli_read_table(layer, unsupported, fallback, {})
+        assert not hasattr(fallback, "qsa_qli_read_block_table")
+    assert len(calls) == 2
 
 
 def test_rotary_wrapper_consumes_prepared_rows_without_replacing_upstream_projection(monkeypatch):

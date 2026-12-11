@@ -20,6 +20,7 @@ from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
+from .lightning_indexer import QLI_READ64_MANAGER_TOKENS, coalesce_mxfp4_indexer_read_pages
 from .qsa_quantization import INDEXER_HEAD_DIM, indexer_metadata_field, indexer_quant_mode
 
 
@@ -156,6 +157,7 @@ class Qwen4ExpPreparedInputAdapter:
         self._layers: tuple[Any, ...] = ()
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
+        self._qli_read_tables: dict[tuple[object, ...], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
         self.register_layers(layers)
 
@@ -243,6 +245,7 @@ class Qwen4ExpPreparedInputAdapter:
             compressed = metadata.get(layer.indexer.compressed_key_cache.prefix)
             if main is None or raw is None or compressed is None:
                 continue
+            self._prepare_qli_read_table(layer, main, compressed, prepared_this_step)
             self._prepare_lightning(
                 layer,
                 compressed,
@@ -261,6 +264,51 @@ class Qwen4ExpPreparedInputAdapter:
                     kv_format=layer_kv_format(layer),
                     prepared_this_step=prepared_this_step,
                 )
+
+    def _prepare_qli_read_table(
+        self, layer: Any, main: Any, compressed: Any, prepared_this_step: dict[tuple[object, ...], Any]
+    ) -> None:
+        indexer = layer.indexer
+        if (
+            not getattr(indexer, "use_qli_read64", False)
+            or not getattr(main, "qsa_qli_decode", False)
+            or getattr(main, "qsa_request_plan", None) is not None
+            or main.max_query_len not in (1, 4)
+            or indexer.index_n_heads != 4
+            or indexer.compress_ratio != GBSA_COMPRESS_RATIO
+        ):
+            return
+        cache = indexer.compressed_key_cache
+        if cache.cache_config.block_size != QLI_READ64_MANAGER_TOKENS:
+            return
+        read_views = coalesce_mxfp4_indexer_read_pages(cache.kv_cache)
+        if read_views is None:
+            return
+        table = compressed.block_table
+        pages_per_manager = QLI_READ64_MANAGER_TOKENS // GBSA_PAGE_SIZE
+        if (
+            table.ndim != 2
+            or not all(table.shape)
+            or table.shape[1] % pages_per_manager
+            or table.dtype != torch.int32
+            or table.device != read_views[0].device
+            or read_views[0].shape[0] * 2 % pages_per_manager
+        ):
+            return
+
+        # AttnGroup maps each manager ID b to b * 14 + [0..13]. Pairing
+        # adjacent pages therefore never crosses an allocation boundary.
+        # Capture and replay both take this stable view before layer forward.
+        signature = ("qli_read64", *_tensor_storage_signature(table))
+        if (prepared := prepared_this_step.get(signature)) is None:
+            paired_columns = table[:, ::2]
+            prepared = self._qli_read_tables.get(signature)
+            if prepared is None:
+                prepared = torch.empty(paired_columns.shape, dtype=table.dtype, device=table.device)
+                self._qli_read_tables[signature] = prepared
+            torch.div(paired_columns, 2, rounding_mode="floor", out=prepared)
+            prepared_this_step[signature] = prepared
+        compressed.qsa_qli_read_block_table = prepared
 
     def _persistent_metadata(
         self,

@@ -152,3 +152,28 @@ def test_mxfp4_selector_and_matching_metadata(selector, mxfp4_quant, prepared, l
         metadata_args, metadata_kwargs = bindings.quant_lightning_indexer_v2_metadata.call_args
         assert metadata_args == (4, 1, 128, 512) and metadata_kwargs["quant_mode"] == 5
         assert kwargs["metadata"] is bindings.quant_lightning_indexer_v2_metadata.return_value
+
+
+@pytest.mark.parametrize("dense", [True, False])
+def test_mxfp4_read64_keeps_original_writer_views_and_falls_back_for_strided_cache(selector, mxfp4_quant, dense):
+    module, bindings, _, _ = selector
+    inputs = liv2._inputs()
+    key_storage = torch.empty(8 if dense else 16, 32, 1, 64, dtype=torch.uint8)
+    scale_storage = torch.empty(key_storage.shape[0], 32, 1, 2, 2, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    keys = key_storage if dense else key_storage[::2]
+    scales = scale_storage if dense else scale_storage[::2]
+    inputs["compressed_key_cache"] = keys, scales
+    metadata = inputs["attn_metadata"]
+    read_table = torch.tensor([[1, 0], [0, 1], [3, 2]], dtype=torch.int32)
+
+    module.qsa_select_paged_tokens_lightning_v2(**inputs, read_block_table=read_table)
+    args, kwargs = bindings.quant_lightning_indexer_v2.call_args
+    assert kwargs["quant_mode"] == 5
+    assert args[1].data_ptr() == keys.data_ptr() and args[4].data_ptr() == scales.data_ptr()
+    if dense:
+        assert args[1].shape == (4, 64, 1, 64) and args[4].shape == (4, 64, 1, 2, 2)
+        torch.testing.assert_close(kwargs["block_table"], read_table)
+    else:
+        assert args[1] is keys and args[4] is scales
+        torch.testing.assert_close(kwargs["block_table"], metadata.block_table)
+    assert keys.shape == (8, 32, 1, 64) and scales.shape == (8, 32, 1, 2, 2)

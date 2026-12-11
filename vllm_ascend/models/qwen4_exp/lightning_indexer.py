@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any, Protocol
 
 import torch
+from vllm.logger import logger
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
 from vllm_ascend.models.qwen4_exp.qsa_quantization import INDEXER_HEAD_DIM as _HEAD_DIM
@@ -26,6 +27,8 @@ from .c8_formats import QSAIndexerFormat
 
 _MXFP4_KEY_BYTES = _HEAD_DIM // 2
 _MXFP4_SCALE_BYTES = _HEAD_DIM // 32
+QLI_READ64_MANAGER_TOKENS = 1792
+_QLI_SMALL_PAGE_STATES = 32
 QSAIndexerCache = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 
@@ -74,6 +77,29 @@ def indexer_cache_views(packet: QSAIndexerCache) -> tuple[torch.Tensor, torch.Te
     )
 
 
+def coalesce_mxfp4_indexer_read_pages(cache: QSAIndexerCache) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Alias two adjacent 32-state pages in the contiguous K and E8M0 planes."""
+    if not isinstance(cache, tuple) or len(cache) != 2:
+        return None
+    keys, scales = cache
+    if keys.ndim != 4 or not keys.shape[0] or keys.shape[0] % 2:
+        return None
+    pages = keys.shape[0]
+    if (
+        keys.shape[1:] != (_QLI_SMALL_PAGE_STATES, 1, _MXFP4_KEY_BYTES)
+        or scales.shape != (pages, _QLI_SMALL_PAGE_STATES, 1, _MXFP4_SCALE_BYTES // 2, 2)
+        or keys.dtype != torch.uint8
+        or scales.dtype != torch.float8_e8m0fnu
+        or not keys.is_contiguous()
+        or not scales.is_contiguous()
+    ):
+        return None
+    return (
+        keys.view(pages // 2, 2 * _QLI_SMALL_PAGE_STATES, *keys.shape[2:]),
+        scales.view(pages // 2, 2 * _QLI_SMALL_PAGE_STATES, *scales.shape[2:]),
+    )
+
+
 def store_quantized_indexer_rows(packet: QSAIndexerCache, slots: torch.Tensor, rows: torch.Tensor) -> None:
     from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_store_cache_rows
 
@@ -110,6 +136,7 @@ def qsa_select_paged_tokens_lightning_v2(
     out: torch.Tensor | None = None,
     *,
     indexer_format: QSAIndexerFormat | None = None,
+    read_block_table: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Select QSA groups with BF16 LightningIndexerV2 or quantized LightningIndexerV2."""
     # CANN checks even singleton-axis strides strictly. Cache views may have
@@ -149,7 +176,13 @@ def qsa_select_paged_tokens_lightning_v2(
     quant_args: tuple[torch.Tensor, ...] = ()
     quant_kwargs: dict[str, Any] = {}
     ops = torch.ops.cann_ops_transformer
+    block_table = attn_metadata.block_table
     if quant_mode:
+        if quant_mode == 5 and read_block_table is not None:
+            read_views = coalesce_mxfp4_indexer_read_pages(compressed_key_cache)
+            if read_views is not None:
+                compressed_key_cache, block_table = read_views, read_block_table
+                logger.info_once("QSA C4 Decode QLI uses 64 compressed entries per read page (mode 5).")
         compressed_key_cache, key_scale = indexer_cache_views(compressed_key_cache)
         query, query_scale = quantize_indexer_rows(query, quant_mode)
         quant_args = (query_scale.squeeze(-1) if quant_mode == 1 else query_scale, key_scale)
@@ -170,7 +203,7 @@ def qsa_select_paged_tokens_lightning_v2(
         *quant_args,
         block_topk,
         **quant_kwargs,
-        block_table=attn_metadata.block_table[:requests],
+        block_table=block_table[:requests],
         metadata=metadata,
         return_value=0,
         **common,

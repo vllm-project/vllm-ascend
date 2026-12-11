@@ -507,6 +507,9 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 out,
             )
         else:
+            read_block_table = (
+                getattr(metadata, "qsa_qli_read_block_table", None) if getattr(self, "use_qli_read64", False) else None
+            )
             selected = qsa_select_paged_tokens_lightning_v2(
                 query,
                 keys,
@@ -515,6 +518,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 self.compress_ratio,
                 out,
                 indexer_format=indexer_format,
+                read_block_table=read_block_table,
             )
         if indexer_format is QSAIndexerFormat.MXFP4:
             logger.info_once("QSA QuantLightningIndexerV2 executed: MXFP4 E2M1, E8M0 scales, mode 5.")
@@ -941,6 +945,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             num_write_tokens = batch.num_tokens_after_padding if full_pcp_graph else batch.num_tokens
             metadata.slot_mapping = pcp_context.global_slot_mappings[group, :num_write_tokens]
         metadata.qsa_request_plan = None
+        metadata.qsa_qli_decode = for_capture
         if pcp_context is None and (for_capture or full_graph_mode):
             if for_capture:
                 metadata.qsa_graph_query_offsets = common_attn_metadata.query_start_loc
@@ -970,8 +975,10 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         phases = common_attn_metadata.is_prefilling
         if phases is None or phases.device.type != "cpu":
             raise ValueError("QSA phase dispatch requires scheduler CPU is_prefilling metadata")
+        has_prefill = any(phases.tolist())
+        metadata.qsa_qli_decode = not has_prefill
         is_mx = isinstance(self.kv_cache_spec, QSAMXSpec)
-        if any(phases.tolist()) and (not is_mx or self.uses_prefill_union()):
+        if has_prefill and (not is_mx or self.uses_prefill_union()):
             plan = build_qsa_request_plan(
                 common_attn_metadata.query_start_loc_cpu,
                 common_attn_metadata.num_actual_tokens,
@@ -1285,6 +1292,17 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         self.is_mtp_qsa = "mtp" in prefix.split(".")
         self.qsa_kv_format = kv_format
         self.indexer.configure_cache_format(indexer_format)
+        parallel = vllm_config.parallel_config
+        self.indexer.use_qli_read64 = (
+            use_mxfp4
+            and indexer_format is QSAIndexerFormat.MXFP4
+            and not self.is_mtp_qsa
+            and not use_pcp
+            and not hisparse
+            and getattr(parallel, "decode_context_parallel_size", 1) == 1
+            and not getattr(parallel, "use_ubatching", False)
+            and getattr(getattr(vllm_config, "kv_transfer_config", None), "kv_role", None) == "kv_consumer"
+        )
         self.skip_qsa_mxfp4_scale = vllm_config.cache_config.cache_dtype == "mxfp4" and not use_mxfp4
         recipe = getattr(quant_config, "quant_description", None)
         if recipe:
