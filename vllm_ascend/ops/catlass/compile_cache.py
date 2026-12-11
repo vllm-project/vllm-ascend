@@ -288,7 +288,6 @@ def compile_catlass_kernel(
     locks_dir.mkdir(parents=True, exist_ok=True)
     lock_path = locks_dir / f"{sig_hash}.lock"
 
-    logger.info("%s_COMPILE_START pid=%d kernel=%s", log_prefix, os.getpid(), name)
     with FileLock(str(lock_path)):
         fast_artifact = _try_load_fast_indexed_artifact(
             kernel,
@@ -297,15 +296,17 @@ def compile_catlass_kernel(
             compile_options=compile_options,
         )
         if fast_artifact is not None:
-            logger.info(
-                "%s_COMPILE_END pid=%d kernel=%s elapsed_s=%.6f",
+            logger.debug(
+                "%s_FAST_WAIT_HIT pid=%d kernel=%s sig=%s elapsed_s=%.6f",
                 log_prefix,
                 os.getpid(),
                 name,
+                sig_hash[:12],
                 time.perf_counter() - started,
             )
             return fast_artifact
 
+        logger.info("%s_COMPILE_START pid=%d kernel=%s", log_prefix, os.getpid(), name)
         artifact = tla.compile(kernel, *args, options=options)
         _write_fast_index_entry(index_path, artifact)
 
