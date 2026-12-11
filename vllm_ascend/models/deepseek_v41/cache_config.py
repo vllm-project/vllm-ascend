@@ -60,6 +60,13 @@ def uses_a5_packed_cache() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
 
 
+def uses_v41_flashmla_planner(vllm_config: VllmConfig) -> bool:
+    attention = getattr(vllm_config, "attention_config", None)
+    return (
+        getattr(attention, "backend", None) is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 and uses_a5_packed_cache()
+    )
+
+
 def validate_topology(parallel: ParallelConfig) -> None:
     if parallel.pipeline_parallel_size != 1:
         raise ValueError("V4.1 producer DCP requires PP=1.")
@@ -113,6 +120,7 @@ def make_swa_cache_spec(
         dtype = torch.uint8
         cache_dtype = "a5_mxfp8_bf16_scale"
         if use_flashmla:
+            block_size = 32
             head_size = FLASHMLA_SWA_BYTES
             cache_dtype = "dsv41_flashmla_swa_fp8_e8m0"
     return AscendSlidingWindowMLASpec(

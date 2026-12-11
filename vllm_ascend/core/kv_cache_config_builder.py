@@ -15,7 +15,6 @@ from dataclasses import dataclass, field, fields, replace
 from typing import cast
 
 from vllm.config import VllmConfig
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, can_share_block_table
 from vllm.v1.core.kv_cache_planning import (
@@ -81,6 +80,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     group_layer_configs,
     is_deepseek_v41_cache,
     place_deepseek_v41_cache,
+    uses_v41_flashmla_planner,
 )
 from vllm_ascend.models.glm5next.cache_config import (
     _get_glm5_next_cache_layout,
@@ -227,11 +227,6 @@ def _plan_shared_backing(
     return groups
 
 
-def _uses_v41_flashmla_planner(vllm_config: VllmConfig) -> bool:
-    attention = getattr(vllm_config, "attention_config", None)
-    return getattr(attention, "backend", None) is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
-
-
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -262,7 +257,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return groups
 
     def _get_native_groups(self, vllm_config, configs):
-        if _uses_v41_flashmla_planner(vllm_config):
+        if uses_v41_flashmla_planner(vllm_config):
             return super().get_kv_cache_groups(vllm_config, configs)
         if _is_hisparse_enabled(vllm_config):
             hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
@@ -330,7 +325,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config.kv_cache_groups = kv_cache_groups
                 config.kv_cache_tensors.append(replace(config.kv_cache_tensors[0], layers=draft.layer_names))
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
-            if hisparse_enabled or _uses_v41_flashmla_planner(vllm_config):
+            if hisparse_enabled or uses_v41_flashmla_planner(vllm_config):
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             legacy_groups = [legacy_group_view(group) for group in kv_cache_groups]
@@ -396,7 +391,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         """Return the pool cost used to build the native descriptors."""
         if get_shared_backing_layers(kv_cache_groups):
             return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups[:1])
-        if _uses_v41_flashmla_planner(vllm_config):
+        if uses_v41_flashmla_planner(vllm_config):
             return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
         native_groups = kv_cache_groups
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]

@@ -497,6 +497,20 @@ def test_producer_dcp_resolves_layer_major_layout_and_allocates_unified_pool(run
     assert all(torch.count_nonzero(part) == 0 for part in layers[index].kv_cache)
 
 
+@pytest.mark.parametrize("packed,flashmla", [(True, False), (False, False), (False, True)])
+def test_v41_planner_keeps_ascend_groups_outside_a5_flashmla(runtime, monkeypatch, packed, flashmla):
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    runtime.attention_config.backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 if flashmla else None
+    monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: packed)
+    specs = collect_specs(runtime)
+    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False)
+    assert [list(get_group_layer_layouts(g)) for g in groups] == [
+        list(g.kv_cache_specs) for g in group_cache_specs(specs)
+    ]
+
+
 def test_flashmla_uses_upstream_cache_plan(runtime, monkeypatch):
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
@@ -543,8 +557,9 @@ def test_flashmla_uses_upstream_cache_plan(runtime, monkeypatch):
     runtime.model_config.hf_text_config.model_type = "deepseek_v41_text"
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    caches = attn_utils.allocate_kv_cache_main(actual, torch.device("cpu"), layout, [128] * len(groups))
-    long_kv = caches[prefix + "long_kv_cache"]
+    block_sizes = [next(iter(get_group_layer_layouts(group).values())).block_size for group in groups]
+    caches = attn_utils.allocate_kv_cache_main(actual, torch.device("cpu"), layout, block_sizes)
+    (long_kv,) = caches[prefix + "long_kv_cache"]
     key, scales = caches[prefix + "indexer.k_cache"]
     long_kv.zero_()
     key.zero_()
