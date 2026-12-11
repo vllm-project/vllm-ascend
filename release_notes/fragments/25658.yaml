@@ -1,0 +1,6 @@
+pr: 25658
+entries:
+  - category: performance
+    text: Eligible full decode graphs for MiniMax-M3.1-Flash on Atlas A3 transfer fewer padded embedding rows when fine-grained embedding parallelism is enabled.
+    model: MiniMax-M3.1-Flash
+    hardware: [A3]
