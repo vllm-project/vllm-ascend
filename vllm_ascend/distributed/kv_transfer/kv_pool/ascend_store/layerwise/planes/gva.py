@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from threading import local
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from vllm.logger import logger
@@ -24,11 +26,17 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.b
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
+    StoreLookupResult,
     block_hash_to_str,
     get_block_hashes,
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.request import Request
+
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import (
+        LayerwiseKVPoolScheduler,
+    )
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import (
         LayerwiseKVPoolWorker,
     )
@@ -60,6 +68,78 @@ def _select_block_indices(start: int, end: int, mask: Sequence[bool] | None) -> 
         selected = [index for index in range(start, mask_end) if mask[index]]
     selected.extend(range(mask_end, end))
     return selected
+
+
+_MEMCACHE_LOOKUP_WORKERS = 18
+
+
+class MemCacheAsyncLookup:
+    """Run MemCache prefix probes outside the scheduler thread."""
+
+    def __init__(self, scheduler: LayerwiseKVPoolScheduler) -> None:
+        self._scheduler = scheduler
+        self._lookup_executor: ThreadPoolExecutor | None = None
+        self._lookup_jobs: dict[str, tuple[int, Future[StoreLookupResult]]] = {}
+        self._lookup_running: set[Future[StoreLookupResult]] = set()
+        self._lookup_local = local()
+        self._lookup_clients: list[Any] = []
+
+    @property
+    def client(self) -> Any:
+        return getattr(self._lookup_local, "client", self._scheduler.store_scheduler)
+
+    def poll(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
+        pending = self._lookup_jobs.get(request.request_id)
+        if pending is not None and not pending[1].done():
+            return None
+
+        if pending is not None:
+            self._lookup_jobs.pop(request.request_id)
+            old_local, future = pending
+            if old_local == num_computed_tokens:
+                return future.result()
+
+        self._lookup_running.difference_update([job for job in self._lookup_running if job.done()])
+        if len(self._lookup_running) < _MEMCACHE_LOOKUP_WORKERS:
+            if self._lookup_executor is None:
+                self._lookup_executor = ThreadPoolExecutor(
+                    max_workers=_MEMCACHE_LOOKUP_WORKERS, thread_name_prefix="memcache-lookup"
+                )
+            future = self._lookup_executor.submit(self._run_async_lookup, request, num_computed_tokens)
+            self._lookup_jobs[request.request_id] = num_computed_tokens, future
+            self._lookup_running.add(future)
+        return None
+
+    def _run_async_lookup(self, request: Request, num_computed_tokens: int) -> StoreLookupResult:
+        scheduler = self._scheduler
+        if not hasattr(self._lookup_local, "client"):
+            assert scheduler.layerwise_backend is not None
+            client = scheduler.layerwise_backend.create_scheduler_client(scheduler.vllm_config.parallel_config)
+            self._lookup_local.client = client
+            self._lookup_clients.append(client)
+        hit_tokens = scheduler._get_layerwise_hit_tokens(
+            request,
+            scheduler._max_pool_prefix_tokens(len(request.prompt_token_ids or ())),
+            num_computed_tokens,
+            track_request=False,
+        )
+        return StoreLookupResult(hit_tokens)
+
+    def discard(self, request_id: str) -> None:
+        pending = self._lookup_jobs.pop(request_id, None)
+        if pending is not None:
+            pending[1].cancel()
+
+    def shutdown(self) -> None:
+        if self._lookup_executor is not None:
+            self._lookup_executor.shutdown(wait=True, cancel_futures=True)
+        self._lookup_jobs.clear()
+        self._lookup_running.clear()
+        while self._lookup_clients:
+            try:
+                self._lookup_clients.pop().close()
+            except Exception:
+                logger.exception("Failed to close a MemCache async lookup client")
 
 
 class GvaDataPlane(LayerwiseDataPlane):

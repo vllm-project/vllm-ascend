@@ -1,8 +1,6 @@
 import time
 from collections.abc import Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import count
-from threading import local
 from typing import Any
 from uuid import uuid4
 
@@ -29,6 +27,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LAYERWISE_READ_LEASE_TTL_MS,
     MEMCACHE_SSD_HIT_GVA,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import MemCacheAsyncLookup
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
@@ -43,9 +42,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import RequestTracker
-
-
-_MEMCACHE_LOOKUP_WORKERS = 18
 
 
 class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
@@ -71,11 +67,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self.dspark_draft_only_group_ids = frozenset(getattr(kv_cache_config, "dspark_draft_only_group_ids", ()))
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self.sharded_mamba_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
-        self._lookup_executor: ThreadPoolExecutor | None = None
-        self._lookup_jobs: dict[str, tuple[int, Future[StoreLookupResult]]] = {}
-        self._lookup_running: set[Future[StoreLookupResult]] = set()
-        self._lookup_local = local()
-        self._lookup_clients: list[Any] = []
+        self._memcache_lookup = (
+            MemCacheAsyncLookup(self) if self.use_layerwise_transfer and self.backend_name == "memcache" else None
+        )
         self.kvpp_size = (
             KVPPConfig.from_vllm_config(vllm_config).size if getattr(vllm_config, "additional_config", None) else 1
         )
@@ -299,73 +293,35 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         )
 
     def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int | None, bool]:
-        if not self.enable_lookup or not self.use_layerwise_transfer or self.backend_name != "memcache":
+        if not self.enable_lookup or self._memcache_lookup is None:
             return super().get_num_new_matched_tokens(request, num_computed_tokens)
 
         self.load_specs.pop(request.request_id, None)
-        pending = self._lookup_jobs.get(request.request_id)
-        if pending is not None and not pending[1].done():
+        try:
+            result = self._memcache_lookup.poll(request, num_computed_tokens)
+        except Exception:
+            logger.exception("Async lookup failed req=%s; using normal lookup", request.request_id)
+            return super().get_num_new_matched_tokens(request, num_computed_tokens)
+        if result is None:
             return None, False
-
-        if pending is not None:
-            self._lookup_jobs.pop(request.request_id)
-            old_local, future = pending
-            if old_local == num_computed_tokens:
-                try:
-                    result = future.result()
-                except Exception:
-                    logger.exception("Async lookup failed req=%s; using normal lookup", request.request_id)
-                    return super().get_num_new_matched_tokens(request, num_computed_tokens)
-                self._get_or_create_request_tracker(request.request_id)
-                return self._finalize_external_lookup(request, num_computed_tokens, result)
-
-        self._lookup_running.difference_update([job for job in self._lookup_running if job.done()])
-        if len(self._lookup_running) < _MEMCACHE_LOOKUP_WORKERS:
-            if self._lookup_executor is None:
-                self._lookup_executor = ThreadPoolExecutor(
-                    max_workers=_MEMCACHE_LOOKUP_WORKERS, thread_name_prefix="memcache-lookup"
-                )
-            future = self._lookup_executor.submit(self._run_async_lookup, request, num_computed_tokens)
-            self._lookup_jobs[request.request_id] = num_computed_tokens, future
-            self._lookup_running.add(future)
-        return None, False
-
-    def _run_async_lookup(self, request: Request, num_computed_tokens: int) -> StoreLookupResult:
-        if not hasattr(self._lookup_local, "client"):
-            assert self.layerwise_backend is not None
-            client = self.layerwise_backend.create_scheduler_client(self.vllm_config.parallel_config)
-            self._lookup_local.client = client
-            self._lookup_clients.append(client)
-        hit_tokens = self._get_layerwise_hit_tokens(
-            request, self._max_pool_prefix_tokens(len(request.prompt_token_ids or ())), num_computed_tokens, track_request=False
-        )
-        return StoreLookupResult(hit_tokens)
-
-    def _discard_async_lookup(self, request_id: str) -> None:
-        pending = self._lookup_jobs.pop(request_id, None)
-        if pending is not None:
-            pending[1].cancel()
+        self._get_or_create_request_tracker(request.request_id)
+        return self._finalize_external_lookup(request, num_computed_tokens, result)
 
     def request_finished(self, request: Request, block_ids: list[int]) -> tuple[bool, dict[str, Any] | None]:
-        self._discard_async_lookup(request.request_id)
+        if self._memcache_lookup is not None:
+            self._memcache_lookup.discard(request.request_id)
         return super().request_finished(request, block_ids)
 
     def request_finished_all_groups(
         self, request: Request, block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
-        self._discard_async_lookup(request.request_id)
+        if self._memcache_lookup is not None:
+            self._memcache_lookup.discard(request.request_id)
         return super().request_finished_all_groups(request, block_ids)
 
     def shutdown_async_lookup(self) -> None:
-        if self._lookup_executor is not None:
-            self._lookup_executor.shutdown(wait=True, cancel_futures=True)
-        self._lookup_jobs.clear()
-        self._lookup_running.clear()
-        while self._lookup_clients:
-            try:
-                self._lookup_clients.pop().close()
-            except Exception:
-                logger.exception("Failed to close a MemCache async lookup client")
+        if self._memcache_lookup is not None:
+            self._memcache_lookup.shutdown()
 
     def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
         num_prompt_tokens = len(request.prompt_token_ids or ())
@@ -610,8 +566,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if not all_keys:
             return []
 
-        lookup_local = getattr(self, "_lookup_local", None)
-        client = getattr(lookup_local, "client", self.store_scheduler)
+        lookup = getattr(self, "_memcache_lookup", None)
+        client = lookup.client if lookup is not None else self.store_scheduler
         if getattr(self, "use_scheduler_lookup", False):
             # Probe committed keys here and resolve the leased addresses once when building the step.
             existence_statuses = client.exists(all_keys)
