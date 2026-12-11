@@ -455,6 +455,13 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             and _EXTRA_CTX.max_tokens_across_pcp <= _EXTRA_CTX.max_tokens_across_dp * self.moe_config.dp_size
         )
 
+    def can_use_owner_routes(self) -> bool:
+        return self.can_use_flat_ep() or (
+            self.moe_config.dp_size > 1
+            and self.moe_config.ep_size == self.moe_config.dp_size
+            and self.lora_context is None
+        )
+
     def prepare_owner_routes(
         self,
         hidden_states: torch.Tensor,

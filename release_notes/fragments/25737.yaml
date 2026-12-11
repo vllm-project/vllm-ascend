@@ -1,0 +1,7 @@
+pr: 25737
+entries:
+  - category: performance
+    text: >-
+      Extended owner-side W4A8 MoE routing and pre-quantization under
+      AllGather to DP=EP (PCP=1) topologies, improving DeepSeek V4.1 Flash
+      prefill throughput on Ascend A2.
