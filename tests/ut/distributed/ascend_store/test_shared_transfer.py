@@ -954,7 +954,7 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
         with pytest.raises(ValueError):
             validate_shared_pool(config, cache_config)
     cache_config.kv_cache_groups[0].kv_cache_spec = spec
-    config.speculative_config = SimpleNamespace(use_eagle=lambda: True)
+    config.speculative_config = SimpleNamespace(uses_target_hidden_states=True)
     # Adding a default-false field is insufficient: grouping may have lost
     # every draft marker, leaving draft caches silently treated as target KV.
     with pytest.raises(ValueError, match="ownership"):
@@ -965,7 +965,7 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
     validate_shared_pool(config, cache_config)
     cache_config.kv_cache_groups.pop()
     # Speculators without a draft model (e.g. n-gram) have no draft KV owners.
-    config.speculative_config = SimpleNamespace(use_eagle=lambda: False)
+    config.speculative_config = SimpleNamespace(uses_target_hidden_states=False)
     validate_shared_pool(config, cache_config)
     config.speculative_config = None
     config.kv_transfer_config.kv_connector_extra_config["store_tp_size"] = 2
