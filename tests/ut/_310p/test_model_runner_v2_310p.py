@@ -14,6 +14,8 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.utils import AttentionGroup
 
 import vllm_ascend._310p.worker.v2.model_runner as model_runner_module
+from vllm_ascend._310p.attention.gdn_310 import AscendGatedDeltaNetAttention310
+from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
 from vllm_ascend._310p.worker.v2.block_table import Ascend310PBlockTables
 from vllm_ascend._310p.worker.v2.model_runner import NPUModelRunner310V2
 from vllm_ascend._310p.worker.v2.model_state import (
@@ -31,6 +33,40 @@ from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridMod
 from vllm_ascend.worker.v2.sample.apply_top_k_top_p import _apply_top_k_top_p_pytorch
 
 pytestmark = pytest.mark.usefixtures("sampling_kernel_overrides", "cpu_top_k_top_p")
+
+
+def test_qwen4_commits_only_gdn_state_when_a_verified_request_returns_to_plain_decode(monkeypatch):
+    monkeypatch.setattr(Ascend310PMambaHybridModelState, "preprocess_state", lambda *args: None)
+    monkeypatch.setattr(Ascend310PMambaHybridModelState, "mamba_prefix_caching", property(lambda _: False))
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    gdn = Mock(spec=AscendGatedDeltaNetAttention310)
+    gdn.conv_kernel_size = 4
+    conv = torch.arange(88).reshape(11, 4, 2)
+    ssm = torch.arange(11).reshape(11, 1)
+    gdn.kv_cache = (conv, ssm)
+    state.vllm_config = SimpleNamespace(
+        num_speculative_tokens=1,
+        compilation_config=SimpleNamespace(static_forward_context={"gdn": gdn, "ple": object()}),
+    )
+    state._num_accepted_tokens_cpu = np.array([2, 1, 2, 2, 2])
+    blocks = np.array([[4, 2], [5, 8], [6, 1], [3, 7], [9, 10]])
+    batch = SimpleNamespace(
+        idx_mapping_np=np.array([2, 0, 3, 1, 4]),
+        num_scheduled_tokens=np.array([1, 2, 1, 1, 1]),
+        is_prefilling_np=np.array([False, False, True, False, False]),
+        block_tables_np=(blocks,),
+    )
+    config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["gdn", "ple"])])
+    expected_conv = conv.clone()
+    expected_conv[4, :3] = conv[4, 1:]
+    expected_conv[9, :3] = conv[9, 1:]
+    expected_ssm = ssm.clone()
+    expected_ssm[4] = ssm[2]
+    expected_ssm[9] = ssm[10]
+    state.preprocess_state(batch, (), config, torch.empty(0))
+    torch.testing.assert_close(conv, expected_conv)
+    torch.testing.assert_close(ssm, expected_ssm)
+    np.testing.assert_array_equal(state._num_accepted_tokens_cpu, [2, 1, 2, 2, 2])
 
 
 @pytest.fixture
@@ -605,9 +641,32 @@ def test_postprocess_sampled_keeps_last_token_on_device() -> None:
     torch.testing.assert_close(runner.req_states.last_sampled_tokens, runner.req_states.last_sampled_tokens_cpu)
 
 
+def test_qwen4_ple_ngram_context_uses_accepted_host_tokens():
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state.ngram_context_len = 2
+    state.ngram_eos_token_id = 99
+    state.ngram_context = torch.full((4, 2), -1, dtype=torch.int32)
+    batch = SimpleNamespace(
+        pcp=None,
+        num_reqs=3,
+        idx_mapping_np=np.array([2, 0, 1], dtype=np.int32),
+        num_computed_tokens_np=np.array([3, 1, 0], dtype=np.int32),
+    )
+    req_states = SimpleNamespace(
+        all_token_ids=SimpleNamespace(
+            cpu=torch.tensor([[10, 11, 12, 13], [20, 21, 22, 23], [30, 31, 32, 33]], dtype=torch.int32)
+        )
+    )
+
+    context = state._prepare_ngram_context(batch, req_states)
+
+    assert context is state.ngram_context
+    assert context.tolist() == [[31, 32], [99, 10], [99, 99], [99, 99]]
+
+
 @pytest.mark.parametrize("has_rejection_sampler", [False, True])
-@pytest.mark.parametrize("needs_cpu_history", [False, True])
-def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_cpu_history):
+@pytest.mark.parametrize("needs_cpu_history,uses_ple", [(False, False), (True, False), (False, True)])
+def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_cpu_history, uses_ple):
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
     runner.masked_token_ids = None
@@ -641,6 +700,7 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
         num_computed_tokens=Ascend310PStagedWriteTensor(2, torch.int32, runner.device),
     )
     runner.model_state = MagicMock()
+    runner.model_state.uses_ngram_embedding = uses_ple
     batch = SimpleNamespace(
         num_reqs=2,
         num_draft_tokens=0,
@@ -650,18 +710,19 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
         idx_mapping_np=runner._postprocess_idx_mapping_np,
     )
     output, num_sampled, num_rejected = runner.sample(torch.zeros(2, 3), batch, grammar_output=None)
-    if needs_cpu_history:
+    stages_history = needs_cpu_history or uses_ple
+    if stages_history:
         assert runner._sampled_tokens_cpu.device.type == "cpu"
     else:
         assert runner._sampled_tokens_cpu is None
     runner.postprocess_sampled(torch.tensor([1, 0]), output.sampled_token_ids, num_sampled, num_rejected)
     # Only the first batch row has completed prefill, and it belongs to slot 1.
-    assert runner.req_states.all_token_ids.cpu[1, 2].item() == (11 if needs_cpu_history else 0)
+    assert runner.req_states.all_token_ids.cpu[1, 2].item() == (11 if stages_history else 0)
     assert runner.req_states.all_token_ids.cpu[0, 2].item() == 0
-    assert runner.req_states.total_len.np.tolist() == [2, 3 if needs_cpu_history else 2]
-    assert runner.req_states.last_sampled_tokens_cpu[:, 0].tolist() == [0, 11 if needs_cpu_history else 0]
+    assert runner.req_states.total_len.np.tolist() == [2, 3 if stages_history else 2]
+    assert runner.req_states.last_sampled_tokens_cpu[:, 0].tolist() == [0, 11 if stages_history else 0]
     assert runner.req_states.last_sampled_tokens[:, 0].tolist() == [0, 11]
-    if has_rejection_sampler and needs_cpu_history:
+    if has_rejection_sampler and stages_history:
         assert runner.rejection_sampler is not None
         runner.rejection_sampler.synchronize_cpu.assert_called_once()
 

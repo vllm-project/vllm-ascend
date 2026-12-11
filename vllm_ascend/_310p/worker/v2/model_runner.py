@@ -1423,9 +1423,13 @@ class NPUModelRunner310V2(NPUModelRunner):
             sampler_output = self.sampler(logits, input_batch)
             can_sample_np = input_batch.seq_lens_np[: input_batch.num_reqs] >= input_batch.prefill_len_np
             self._sampled_tokens_cpu = None
-            # Penalties and bad words read host history. MTP also uses it
-            # to prepare the next draft, including steps with no drafts.
-            if self.speculator is not None or self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np):
+            # PLE and MTP consume accepted host tokens even on steps that
+            # do not carry drafts or use history-dependent sampling.
+            if (
+                self.speculator is not None
+                or getattr(self.model_state, "uses_ngram_embedding", False) is True
+                or self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np)
+            ):
                 self._sampled_tokens_cpu = sampler_output.sampled_token_ids.detach().to("cpu")
             num_reqs = input_batch.num_reqs
             np.copyto(

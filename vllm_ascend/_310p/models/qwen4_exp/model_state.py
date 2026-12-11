@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+import numpy as np
 import torch
 from vllm.config.compilation import CUDAGraphMode
 
+from vllm_ascend._310p.attention.gdn_310 import AscendGatedDeltaNetAttention310
 from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelState
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
@@ -55,6 +57,37 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             if isinstance(embedding, AscendPLEHostEmbedding):
                 embedding.init_310p_graph_rows(capacity, layer.ngram_heads, device)
                 self._graph_ple_layers.append(layer)
+
+    def preprocess_state(self, input_batch, block_tables, kv_cache_config, num_computed_tokens):
+        super().preprocess_state(input_batch, block_tables, kv_cache_config, num_computed_tokens)
+        if not self.vllm_config.num_speculative_tokens:
+            return
+
+        request_indices = input_batch.idx_mapping_np
+        offsets = self._num_accepted_tokens_cpu[request_indices] - 1
+        rows = np.flatnonzero((offsets > 0) & (input_batch.num_scheduled_tokens == 1) & ~input_batch.is_prefilling_np)
+        if not rows.size:
+            return
+
+        assert input_batch.block_tables_np is not None
+        layers = self.vllm_config.compilation_config.static_forward_context
+        for group, host_table in zip(kv_cache_config.kv_cache_groups, input_batch.block_tables_np, strict=True):
+            for name in group.layer_names:
+                layer = layers[name]
+                if not isinstance(layer, AscendGatedDeltaNetAttention310):
+                    continue
+                conv_state, ssm_state = layer.kv_cache
+                history = layer.conv_kernel_size - 1
+                for row in rows:
+                    offset = int(offsets[row])
+                    column = int(self._mamba_state_idx_cpu[request_indices[row]]) if self.mamba_prefix_caching else 0
+                    base_slot = int(host_table[row, column])
+                    accepted_slot = int(host_table[row, column + offset])
+                    # A width-one step uses the base SSM slot and the first
+                    # history window. PLE still needs the original accept count.
+                    conv = conv_state[base_slot]
+                    conv[:history].copy_(conv[offset : offset + history].clone())
+                    ssm_state[base_slot].copy_(ssm_state[accepted_slot])
 
     def prepare_attn(self, *args, **kwargs):
         metadata = super().prepare_attn(*args, **kwargs)
@@ -156,6 +189,27 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                 initial.logical_and_(conv_slot > 0)
             item.ple_310_graph_inputs = ple_inputs
         return metadata
+
+    def _prepare_ngram_context(self, input_batch, req_states):
+        if input_batch.pcp is not None:
+            return super()._prepare_ngram_context(input_batch, req_states)
+
+        context = self.ngram_context
+        num_reqs = input_batch.num_reqs
+        context[num_reqs:].fill_(self.ngram_eos_token_id)
+        if not num_reqs:
+            return context
+
+        # The 310P runner advances lengths and accepted token history on the
+        # host. Read the same snapshot as input preparation, before replay.
+        requests = input_batch.idx_mapping_np[:num_reqs]
+        starts = input_batch.num_computed_tokens_np[:num_reqs]
+        offsets = np.arange(-self.ngram_context_len, 0)
+        indices = starts[:, None] + offsets
+        history = req_states.all_token_ids.cpu[requests[:, None], np.maximum(indices, 0)]
+        history.masked_fill_(torch.from_numpy(indices < 0), self.ngram_eos_token_id)
+        context[:num_reqs].copy_(history)
+        return context
 
     def prepare_inputs(self, input_batch, req_states):
         inputs = super().prepare_inputs(input_batch, req_states)
