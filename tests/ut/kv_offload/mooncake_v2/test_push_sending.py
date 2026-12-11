@@ -2162,11 +2162,12 @@ def test_swa_suffix_alignment_matches_full_tables(
 @pytest.mark.parametrize(
     "p_page,d_page,p_scale,d_scale,error",
     [
-        (8, 16, 2, 4, "same P/D logical block size"),
+        (8, 16, 2, 4, None),
+        (8, 16, 2, 2, "same P/D kernel block size"),
         (8, 8, 2, 1, "equal P/D kernel block sizes"),
     ],
 )
-def test_swa_rejects_incompatible_layout(worker, p_page, d_page, p_scale, d_scale, error):
+def test_swa_page_geometry(worker, p_page, d_page, p_scale, d_scale, error):
     layer = "model.layers.0.attn"
     worker.kv_cache_specs = [
         Mock(
@@ -2193,5 +2194,10 @@ def test_swa_rejects_incompatible_layout(worker, p_page, d_page, p_scale, d_scal
         dict(block_ids=((10, 11),), consumer_rank=(0, 0, 0), num_computed_tokens=0, num_external_tokens=8),
         future,
     )
+    if error is None:
+        request, _ = worker._build_layer_transfer_request("d-request", state, destination, layer)
+        assert request.local_block_ids.tolist() == [3]
+        assert request.remote_block_ids.tolist() == [41]
+        return
     with pytest.raises(ValueError, match=error):
         worker._build_layer_transfer_request("d-request", state, destination, layer)

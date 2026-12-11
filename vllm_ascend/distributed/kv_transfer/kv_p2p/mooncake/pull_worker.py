@@ -51,6 +51,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
+    align_swa_blocks,
     ensure_zmq_recv,
     ensure_zmq_send,
     worker_rank_to_dcp_rank,
@@ -921,19 +922,32 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     f"remote={len(remote_kernel_block_ids)}"
                 )
         elif isinstance(spec, SlidingWindowSpec):
-            assert local_block_size == remote_block_size, "Mooncake SWA requires the same P/D logical block size."
             local_unhashed_start_idx = len(local_full_group_block_ids) - len(local_group_block_ids)
             # P publishes a window-sized suffix. Recover its logical position
             # before intersecting it with D's unhashed suffix; prefix hits and
             # different windows in a uniform group need not start together.
             remote_start_idx = max(0, cdiv(remote_num_prompt_tokens, remote_block_size) - len(remote_group_block_ids))
-            start_idx = max(local_unhashed_start_idx, remote_start_idx)
-            local_kernel_block_ids = self._expand_block_ids(
-                local_group_block_ids[start_idx - local_unhashed_start_idx :], local_block_size_scale
-            )
-            remote_kernel_block_ids = self._expand_block_ids(
-                remote_group_block_ids[start_idx - remote_start_idx :], remote_block_size_scale
-            )
+            if local_block_size == remote_block_size:
+                start_idx = max(local_unhashed_start_idx, remote_start_idx)
+                local_kernel_block_ids = self._expand_block_ids(
+                    local_group_block_ids[start_idx - local_unhashed_start_idx :], local_block_size_scale
+                )
+                remote_kernel_block_ids = self._expand_block_ids(
+                    remote_group_block_ids[start_idx - remote_start_idx :], remote_block_size_scale
+                )
+            else:
+                local_kernel_block_ids, remote_kernel_block_ids = align_swa_blocks(
+                    local_group_block_ids,
+                    remote_group_block_ids,
+                    local_unhashed_start_idx,
+                    remote_start_idx,
+                    local_block_size,
+                    remote_block_size,
+                    local_block_size_scale,
+                    remote_block_size_scale,
+                    num_computed_tokens,
+                    remote_num_prompt_tokens,
+                )
         elif full_attention:
             if is_dcp_transfer:
                 local_kernel_block_size = local_block_size // local_block_size_scale

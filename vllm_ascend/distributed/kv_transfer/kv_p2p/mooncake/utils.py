@@ -38,6 +38,47 @@ KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
 REMOTE_ENGINE_CACHE_MAX_SIZE = 16000
 
 
+def align_swa_blocks(
+    local_blocks: list[int] | tuple[int, ...],
+    remote_blocks: list[int] | tuple[int, ...],
+    local_origin: int,
+    remote_origin: int,
+    local_page_size: int,
+    remote_page_size: int,
+    local_scale: int,
+    remote_scale: int,
+    start_token: int,
+    end_token: int,
+) -> tuple[list[int], list[int]]:
+    """Intersect resident SWA suffixes in absolute kernel blocks, not scheduler pages."""
+    if min(local_scale, remote_scale, local_page_size, remote_page_size) <= 0:
+        raise ValueError("Mooncake SWA requires positive block sizes and scales")
+    kernel_size, remainder = divmod(local_page_size, local_scale)
+    if remainder or remote_page_size != remote_scale * kernel_size:
+        raise ValueError("Mooncake SWA requires the same P/D kernel block size")
+    if end_token <= start_token:
+        return [], []
+    first = max(local_origin * local_scale, remote_origin * remote_scale, start_token // kernel_size)
+    stop = min(
+        (local_origin + len(local_blocks)) * local_scale,
+        (remote_origin + len(remote_blocks)) * remote_scale,
+        (end_token + kernel_size - 1) // kernel_size,
+    )
+    local_ids, remote_ids = [], []
+    for pos in range(first, stop):
+        lp, lo = divmod(pos, local_scale)
+        rp, ro = divmod(pos, remote_scale)
+        local = local_blocks[lp - local_origin]
+        remote = remote_blocks[rp - remote_origin]
+        # A clipped window may still contain leading null padding. Never copy
+        # from or into the shared null page, including its nonzero offsets.
+        if not local or not remote:
+            continue
+        local_ids.append(local * local_scale + lo)
+        remote_ids.append(remote * remote_scale + ro)
+    return local_ids, remote_ids
+
+
 def truncate_request_for_prefill(request, *, hash_block_size: int | None = None, lookahead: int = 0) -> None:
     """Leave the last prompt token to D, before P performs prefix lookup.
 
