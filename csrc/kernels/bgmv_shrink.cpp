@@ -1,5 +1,5 @@
 /*
- * Copyright (c) Huawei Technologies Co., Ltd. 2024. All rights reserved.
+ * Copyright (c) Huawei Technologies Co., Ltd. 2024-2026. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,6 +17,8 @@
 #include "kernel_operator.h"
 #include "types.h"
 
+#if defined(ASCEND_PLATFORM_310P) || (defined(__CCE_AICORE__) && (__CCE_AICORE__ < 220))
+
 template <typename scalar_t>
 class BGMVShrink {
 public:
@@ -25,14 +27,10 @@ public:
     using Y_T = float;
 
     static constexpr uint64_t BUFFER_NUM = 1;
-#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
     // 7680 keeps the total UB footprint (inQueueX + inQueueW + tmpBufferX +
     // tmpBufferW + ReduceSum work + out) at ~120 KB so it also fits Atlas
     // 310P. A single tile still covers the common hidden sizes (e.g. 2560).
     static constexpr uint64_t TILE_LENGTH = 7680;
-#else
-    static constexpr uint64_t TILE_LENGTH = 11776;  // optimal performance tile length
-#endif
 
 public:
     __aicore__ inline BGMVShrink(AscendC::TPipe *pipe) : pipe_(pipe) {}
@@ -40,12 +38,12 @@ public:
                                 uint32_t batchSize, uint32_t numTokensPerCore, uint32_t inputHiddenDim,
                                 uint32_t maxLoRARank, float scale)
     {
-        batchSize_ =  batchSize;
+        batchSize_ = batchSize;
         numTokensPerCore_ = numTokensPerCore;
         inputHiddenDim_ = inputHiddenDim;
         maxLoRARank_ = maxLoRARank;
         scale_ = scale;
-        singleLoRAWeightLen_ = inputHiddenDim_ * maxLoRARank_;
+        singleLoRAWeightLen_ = static_cast<uint64_t>(inputHiddenDim_) * maxLoRARank_;
         incremental_ = inputHiddenDim_ > TILE_LENGTH;
 
         xGm_.SetGlobalBuffer((__gm__ X_T *)x);
@@ -57,11 +55,9 @@ public:
         pipe_->InitBuffer(inQueueW_, BUFFER_NUM, TILE_LENGTH * sizeof(W_T));
         pipe_->InitBuffer(tmpBufferX_, TILE_LENGTH * sizeof(float));
         pipe_->InitBuffer(tmpBufferW_, TILE_LENGTH * sizeof(float));
-#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
         // ReduceSum needs a temporary buffer that must not overlap its source.
         pipe_->InitBuffer(tmpBufferWork_, TILE_LENGTH * sizeof(float));
         pipe_->InitBuffer(tmpBufferAcc_, 8 * sizeof(float));
-#endif
 
         pipe_->InitBuffer(outQueueY_, 1, maxLoRARank_ * sizeof(Y_T));
         pipe_->InitBuffer(outBufferY_, maxLoRARank_ * sizeof(float));
@@ -76,12 +72,11 @@ public:
             endIdx = batchSize_;
         }
         for (int64_t idx = startIdx; idx < endIdx; idx++) {
-            // set up LoRA index
             CopyInIndex(idx);
             if (reqLoRAIndex_ < 0) {
                 continue;
             }
-            reqLoRAWeightOffset_ = reqLoRAIndex_ * singleLoRAWeightLen_;
+            reqLoRAWeightOffset_ = static_cast<uint64_t>(reqLoRAIndex_) * singleLoRAWeightLen_;
 
             if (incremental_) {
                 ProcessImpl<true>(idx);
@@ -108,9 +103,9 @@ private:
             inQueueX_.FreeTensor(xLocal);
         }
 
-        for (int i = 0; i < maxLoRARank_; i++) {
+        for (uint32_t i = 0; i < maxLoRARank_; i++) {
             float acc(0);
-            for (int32_t j = 0; j < inputHiddenDim_ / TILE_LENGTH; j++) {
+            for (uint32_t j = 0; j < inputHiddenDim_ / TILE_LENGTH; j++) {
                 if constexpr (INCREMENTAL_MODE) {
                     CopyInX(idx, j);
                 }
@@ -124,34 +119,31 @@ private:
 
     __aicore__ inline void CopyInIndex(const int64_t idx)
     {
-        // look up the LoRA index
         reqLoRAIndex_ = indicesGm_.GetValue(idx);
     }
 
-    __aicore__ inline void CopyInX(const int64_t idx, int32_t colIdx, int32_t numElements = TILE_LENGTH)
+    __aicore__ inline void CopyInX(const int64_t idx, uint32_t colIdx, uint32_t numElements = TILE_LENGTH)
     {
         AscendC::LocalTensor<X_T> xLocal = inQueueX_.AllocTensor<X_T>();
-        DataCopy(xLocal, xGm_[inputHiddenDim_ * idx + colIdx * TILE_LENGTH], numElements);
+        DataCopy(xLocal, xGm_[static_cast<uint64_t>(inputHiddenDim_) * idx + colIdx * TILE_LENGTH], numElements);
         inQueueX_.EnQue(xLocal);
     }
 
-    __aicore__ inline void CopyInW(int32_t rowIdx, int32_t colIdx, int32_t numElements = TILE_LENGTH)
+    __aicore__ inline void CopyInW(uint32_t rowIdx, uint32_t colIdx, uint32_t numElements = TILE_LENGTH)
     {
         AscendC::LocalTensor<W_T> wLocal = inQueueW_.AllocTensor<W_T>();
-        DataCopy(wLocal, wGm_[reqLoRAWeightOffset_ + rowIdx * inputHiddenDim_ + colIdx * TILE_LENGTH], numElements);
+        DataCopy(wLocal, wGm_[reqLoRAWeightOffset_ + static_cast<uint64_t>(rowIdx) * inputHiddenDim_ + colIdx * TILE_LENGTH], numElements);
         inQueueW_.EnQue(wLocal);
     }
 
     template <bool INCREMENTAL_MODE>
-    __aicore__ inline void Compute(float &acc, int32_t numElements = TILE_LENGTH)
+    __aicore__ inline void Compute(float &acc, uint32_t numElements = TILE_LENGTH)
     {
         AscendC::LocalTensor<W_T> wLocal = inQueueW_.DeQue<W_T>();
         AscendC::LocalTensor<float> xTmpTensor = tmpBufferX_.Get<float>();
         AscendC::LocalTensor<float> wTmpTensor = tmpBufferW_.Get<float>();
-#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
         AscendC::LocalTensor<float> workTensor = tmpBufferWork_.Get<float>();
         AscendC::LocalTensor<float> accTensor = tmpBufferAcc_.Get<float>();
-#endif
 
         if constexpr (INCREMENTAL_MODE) {
             AscendC::LocalTensor<X_T> xLocal = inQueueX_.DeQue<X_T>();
@@ -165,31 +157,21 @@ private:
             AscendC::PipeBarrier<PIPE_V>();
             inQueueW_.FreeTensor(wLocal);
         }
-        // dot product of the one tile of X and W 
         Mul(wTmpTensor, xTmpTensor, wTmpTensor, numElements);
         AscendC::PipeBarrier<PIPE_V>();
-#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
-        // dst/src/shared-tmp must be three distinct buffers: on arch 200
-        // (310P) ReduceSum accumulates as a tree per repeat and keeps
-        // intermediates in the shared buffer, so aliasing src corrupts it.
         ReduceSum<float>(accTensor, wTmpTensor, workTensor, numElements);
         AscendC::PipeBarrier<PIPE_V>();
-        // The scalar unit must not read the result before the vector unit has
-        // produced it.
+#if defined(__CCE_AICORE__)
         vllm_ascend::SetWaitFlag<AscendC::HardEvent::V_S>();
-        acc += accTensor.GetValue(0);
-#else
-        ReduceSum<float>(wTmpTensor, wTmpTensor, wTmpTensor, numElements);
-        AscendC::PipeBarrier<PIPE_V>();
-        acc += wTmpTensor.GetValue(0);
 #endif
+        acc += accTensor.GetValue(0);
     }
 
     template <bool INCREMENTAL_MODE>
-    __aicore__ inline void CopyAndComputeLastIteration(const int64_t idx, int32_t rowIdx, float &acc)
+    __aicore__ inline void CopyAndComputeLastIteration(const int64_t idx, uint32_t rowIdx, float &acc)
     {
-        int32_t colIdx = inputHiddenDim_ / TILE_LENGTH;
-        int32_t remaining = inputHiddenDim_ % TILE_LENGTH;
+        uint32_t colIdx = inputHiddenDim_ / TILE_LENGTH;
+        uint32_t remaining = inputHiddenDim_ % TILE_LENGTH;
         if (remaining == 0) {
             return;
         }
@@ -204,29 +186,19 @@ private:
     {
         AscendC::LocalTensor<float> yLocal = outBufferY_.Get<float>();
         AscendC::LocalTensor<Y_T> yOutLocal = outQueueY_.AllocTensor<Y_T>();
-
-#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
-        // outBufferY_ is filled by SetValue (scalar); order it before Muls.
+#if defined(__CCE_AICORE__)
         vllm_ascend::SetWaitFlag<AscendC::HardEvent::S_V>();
 #endif
         Muls(yOutLocal, yLocal, scale_, maxLoRARank_);
         AscendC::PipeBarrier<PIPE_V>();
-
         outQueueY_.EnQue<Y_T>(yOutLocal);
     }
 
     __aicore__ inline void CopyOut(const int64_t idx)
     {
         AscendC::LocalTensor<Y_T> yOutLocal = outQueueY_.DeQue<Y_T>();
-#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
-        // Plain DataCopy is used on Atlas 310P, where DataCopyPad is not
-        // supported and this store is the only way the LoRA delta reaches GM.
         uint16_t blockLen = static_cast<uint16_t>(maxLoRARank_ * sizeof(Y_T) / 32);
-        DataCopy(yOutGm_[maxLoRARank_ * idx], yOutLocal, {1, blockLen, 0, 0});
-#else
-        uint16_t blockLen = static_cast<uint16_t>(maxLoRARank_ * sizeof(Y_T));
-        DataCopyPad(yOutGm_[maxLoRARank_ * idx], yOutLocal, {1, blockLen, 0, 0});
-#endif
+        DataCopy(yOutGm_[static_cast<uint64_t>(maxLoRARank_) * idx], yOutLocal, {1, blockLen, 0, 0});
         outQueueY_.FreeTensor(yOutLocal);
     }
 
@@ -244,51 +216,115 @@ private:
     uint32_t inputHiddenDim_;
     uint32_t maxLoRARank_;
     float scale_;
-    uint32_t singleLoRAWeightLen_;
+    uint64_t singleLoRAWeightLen_;
     int64_t reqLoRAIndex_;
     uint64_t reqLoRAWeightOffset_;
     bool incremental_;
 };
 
-#define BGMV_SHRINK_TYPE_DECLARE(TYPE)                                                                                 \
-    extern "C" __global__ __aicore__ void bgmv_shrink_##TYPE(__gm__ void* x, __gm__ void* weight, __gm__ void* indices,\
-                                                             uint32_t indicesSize, __gm__ void* y, uint32_t batchSize, \
-                                                             uint32_t numTokensPerCore, uint32_t inputHiddenDim,       \
-                                                             uint32_t maxLoRARank, float scale)                        \
-    {                                                                                                                  \
-        AscendC::TPipe pipe;                                                                                           \
-        BGMVShrink<TYPE> op(&pipe);                                                                                    \
-        op.Init(x, weight, indices, indicesSize, y, batchSize, numTokensPerCore, inputHiddenDim, maxLoRARank, scale);  \
-        op.Process();                                                                                                  \
-    }
-
-// declare all dtype kernel
-BGMV_SHRINK_TYPE_DECLARE(half)
-#if defined(ASCEND_PLATFORM_310P)
-    // skip bf16 on 310P
-#elif !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
-    BGMV_SHRINK_TYPE_DECLARE(bfloat16_t)
-#endif
+extern "C" __global__ __aicore__ void bgmv_shrink_half(__gm__ void* x, __gm__ void* weight, __gm__ void* indices,
+                                                       uint32_t indicesSize, __gm__ void* y, uint32_t batchSize,
+                                                       uint32_t numTokensPerCore, uint32_t inputHiddenDim,
+                                                       uint32_t maxLoRARank, float scale)
+{
+    AscendC::TPipe pipe;
+    BGMVShrink<half> op(&pipe);
+    op.Init(x, weight, indices, indicesSize, y, batchSize, numTokensPerCore, inputHiddenDim, maxLoRARank, scale);
+    op.Process();
+}
 
 namespace vllm_ascend {
 extern void bgmv_shrink_impl(AscendType type, void* stream, void* x, void* weight, void* indices, uint32_t indicesSize,
-                             void* y, uint32_t batchSize, uint32_t numTokensPerCore, uint32_t inputHiddenDim,
-                             uint32_t maxLoRARank, float scale)
+                             void* y, uint32_t batchSize, uint32_t aivNum, uint32_t aicNum,
+                             uint32_t inputHiddenDim, uint32_t maxLoRARank, float scale)
 {
-    uint32_t blockDim = (batchSize + numTokensPerCore - 1) / numTokensPerCore;
-    if (type == AscendType::FP16) {
-        bgmv_shrink_half<<<blockDim, nullptr, stream>>>(x, weight, indices, indicesSize, y, batchSize, numTokensPerCore, 
-                                                        inputHiddenDim, maxLoRARank, scale);
-    } else if (type == AscendType::BF16) {
-        #if defined(ASCEND_PLATFORM_310P)
-        // skip bf16 on 310P
-        #elif !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
-        bgmv_shrink_bfloat16_t<<<blockDim, nullptr, stream>>>(x, weight, indices, indicesSize, y, batchSize, numTokensPerCore, 
-                                                                  inputHiddenDim, maxLoRARank, scale);
-        #endif
-    } else {
+    (void)aicNum;
+    if (batchSize == 0 || inputHiddenDim == 0 || maxLoRARank == 0 || aivNum == 0) {
         return;
     }
+    uint32_t numTokensPerCore = (batchSize + aivNum - 1u) / aivNum;
+    uint32_t blockDim = (batchSize + numTokensPerCore - 1u) / numTokensPerCore;
+    if (type == AscendType::FP16) {
+        bgmv_shrink_half<<<blockDim, nullptr, stream>>>(x, weight, indices, indicesSize, y, batchSize, numTokensPerCore,
+                                                        inputHiddenDim, maxLoRARank, scale);
+    }
+}
+}  // namespace vllm_ascend
+
+#else
+
+#include "lora_shrink_common.h"
+
+#ifdef __DAV_C220_VEC__
+#define BGMV_SHRINK_AIV_BODY(TYPE)                                                                                    \
+    AscendC::TPipe pipe;                                                                                              \
+    vllm_ascend::lora_shrink::LoRAShrinkAIV<TYPE, false> op(&pipe);                                                   \
+    op.Init(x, weight, indices, indicesSize, nullptr, 0u, y, batchSize, inputHiddenDim, maxLoRARank, rankTile,        \
+            scale);                                                                                                   \
+    op.Process();
+#else
+#define BGMV_SHRINK_AIV_BODY(TYPE)
+#endif
+
+#define BGMV_SHRINK_AIV_DECLARE(TYPE)                                                                                 \
+    extern "C" __global__ __aicore__ void bgmv_shrink_aiv_##TYPE(                                                     \
+        __gm__ void* x, __gm__ void* weight, __gm__ void* indices, uint32_t indicesSize, __gm__ void* y,              \
+        uint32_t batchSize, uint32_t inputHiddenDim, uint32_t maxLoRARank, uint32_t rankTile, float scale)            \
+    {                                                                                                                 \
+        BGMV_SHRINK_AIV_BODY(TYPE)                                                                                    \
+    }
+
+BGMV_SHRINK_AIV_DECLARE(half)
+BGMV_SHRINK_AIV_DECLARE(bfloat16_t)
+
+extern "C" __global__ __aicore__ void bgmv_shrink_scale_aiv(
+    __gm__ void* indices, uint32_t indicesSize, __gm__ void* y, uint32_t batchSize, uint32_t maxLoRARank, float scale)
+{
+#ifdef __DAV_C220_VEC__
+    AscendC::TPipe pipe;
+    vllm_ascend::lora_shrink::LoRAShrinkScaleAIV<false> op(&pipe);
+    op.Init(indices, indicesSize, nullptr, 0u, y, batchSize, maxLoRARank, scale);
+    op.Process();
+#endif
 }
 
-} // namespace vllm_ascend
+namespace vllm_ascend {
+extern void bgmv_shrink_impl(AscendType type, void* stream, void* x, void* weight, void* indices, uint32_t indicesSize,
+                             void* y, uint32_t batchSize, uint32_t aivNum, uint32_t aicNum,
+                             uint32_t inputHiddenDim, uint32_t maxLoRARank, float scale)
+{
+    if (batchSize == 0 || inputHiddenDim == 0 || maxLoRARank == 0 || aivNum == 0) {
+        return;
+    }
+    const bool useCube =
+        (aicNum > 0u) && lora_shrink::ShouldUseCubeShrink(batchSize, inputHiddenDim, maxLoRARank);
+
+    if (useCube) {
+        if (type != AscendType::FP16 && type != AscendType::BF16) {
+            return;
+        }
+        const uint32_t nTile = lora_shrink::SelectCubeNTile(batchSize, maxLoRARank, aicNum);
+        lora_shrink::launch_bgmv_shrink_cube(
+            type, stream, x, weight, indices, indicesSize, y, batchSize, aicNum, inputHiddenDim, maxLoRARank, nTile);
+        if (scale != 1.0f) {
+            const uint32_t scaleCores = (batchSize < aivNum) ? batchSize : aivNum;
+            bgmv_shrink_scale_aiv<<<scaleCores, nullptr, stream>>>(
+                indices, indicesSize, y, batchSize, maxLoRARank, scale);
+        }
+        return;
+    }
+
+    const uint32_t rankTile = lora_shrink::SelectAivRankTile(batchSize, maxLoRARank, aivNum);
+    const uint64_t totalTasks = static_cast<uint64_t>(batchSize) * ((maxLoRARank + rankTile - 1u) / rankTile);
+    const uint32_t blockDim = (totalTasks < aivNum) ? static_cast<uint32_t>(totalTasks) : aivNum;
+    if (type == AscendType::FP16) {
+        bgmv_shrink_aiv_half<<<blockDim, nullptr, stream>>>(
+            x, weight, indices, indicesSize, y, batchSize, inputHiddenDim, maxLoRARank, rankTile, scale);
+    } else if (type == AscendType::BF16) {
+        bgmv_shrink_aiv_bfloat16_t<<<blockDim, nullptr, stream>>>(
+            x, weight, indices, indicesSize, y, batchSize, inputHiddenDim, maxLoRARank, rankTile, scale);
+    }
+}
+}  // namespace vllm_ascend
+
+#endif
