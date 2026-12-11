@@ -52,12 +52,16 @@ def copy_kv_cache_blocks_inplace(
             # entire address span before reading directly from any source.
             page_span = 1 + sum((size - 1) * stride for size, stride in zip(blocks.shape[1:], blocks.stride()[1:]))
             if page_span <= blocks.stride(0):
-                for copy in kv_cache_block_copies:
-                    blocks[copy.dst_block_id].copy_(blocks[copy.src_block_id])
+                _copy_disjoint_kv_pages(blocks, kv_cache_block_copies)
                 continue
         source_blocks = torch.stack([blocks[copy.src_block_id] for copy in kv_cache_block_copies])
         for index, copy in enumerate(kv_cache_block_copies):
             blocks[copy.dst_block_id].copy_(source_blocks[index])
+
+
+def _copy_disjoint_kv_pages(blocks: torch.Tensor, copies: Sequence[KVCacheBlockCopy]) -> None:
+    for copy in copies:
+        blocks[copy.dst_block_id].copy_(blocks[copy.src_block_id])
 
 
 def iter_kv_cache_copy_tensors(
@@ -184,8 +188,7 @@ def defer_grouped_kv_cache_copies(
         scheduler_output.kv_cache_block_copies = copies
     for pages, group_copies in plan:
         for view in pages:
-            for copy in group_copies:
-                view[copy.dst_block_id].copy_(view[copy.src_block_id])
+            _copy_disjoint_kv_pages(view, group_copies)
 
 
 def _prepare_grouped_kv_cache_copies(
