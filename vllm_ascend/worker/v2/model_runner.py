@@ -19,9 +19,9 @@
 
 import inspect
 import logging
-from collections.abc import Mapping
-from contextlib import AbstractContextManager, contextmanager, nullcontext
-from copy import deepcopy
+from collections.abc import Iterable, Mapping
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from copy import copy, deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -29,12 +29,18 @@ import numpy as np
 import torch
 from vllm.compilation import breakable_cudagraph
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
-from vllm.distributed.parallel_state import get_pp_group
+from vllm.distributed.parallel_state import get_pcp_group, get_pp_group, get_tp_group
 from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
+from vllm.model_executor.layers.quantization.online.lm_head import (
+    restore_quantized_lm_heads,
+    share_source_lm_heads,
+)
+from vllm.model_executor.model_loader.reload.inplace import reload_weights
+from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
@@ -62,7 +68,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
@@ -110,6 +116,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
+from vllm_ascend.model_loader.paired_checkpoint import keep_target_owned_weights, prepare_shared_draft_weights
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
 from vllm_ascend.observability.runtime_guard.hooks import (
@@ -461,6 +468,117 @@ class NPUModelRunner(GPUModelRunner):
                 before_verify = torch.npu.memory_allocated(self.device)
                 prepare_kda_verify(layers)
                 self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
+
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+        *,
+        draft_weights_path: str | None = None,
+    ) -> None:
+        """Reload the target and, when requested, the draft checkpoint in place."""
+        if draft_weights_path is None:
+            super().reload_weights(weights_iterator, weights_path, is_checkpoint_format)
+            return
+        if vllm_version_is("0.34.0"):
+            raise NotImplementedError("Draft checkpoint reload is not supported with vLLM v0.34.0")
+
+        config = self.vllm_config
+        spec = config.speculative_config
+        error = None
+        draft = None
+        loaded_draft_config = None
+        if not is_checkpoint_format or spec is None or spec.draft_model_config is None or spec.prefill_context_kv_only:
+            error = "Draft checkpoint reload requires checkpoint-format weights and an active draft model"
+        elif not isinstance(draft_weights_path, str) or not draft_weights_path.strip():
+            error = "Draft checkpoint reload requires a nonempty string draft_weights_path"
+        elif self.is_last_pp_rank:
+            draft = self.get_draft_model()
+            loaded_draft_config = getattr(self.speculator, "draft_vllm_config", None)
+            if loaded_draft_config is None:
+                loaded_draft_config = getattr(self.speculator, "_draft_vllm_config", None)
+            if draft is None or loaded_draft_config is None:
+                error = "No loaded draft model and configuration are available for checkpoint reload"
+        draft_config = None
+        draft_weights = None
+        with ExitStack() as draft_heads:
+            if error is None and self.is_last_pp_rank:
+                assert spec is not None and draft is not None and loaded_draft_config is not None
+                try:
+                    # A quantized draft head can share its source during reload.
+                    # Inspect that alias before the target weights are touched.
+                    draft_config = self._draft_checkpoint_config(loaded_draft_config)
+                    with self.draft_context(), draft_config_context(), set_current_vllm_config(draft_config):
+                        share_source_lm_heads(draft)
+                        draft_heads.callback(restore_quantized_lm_heads, draft, refresh=False)
+                    draft_weights = prepare_shared_draft_weights(
+                        config,
+                        self.get_model(),
+                        weights_iterator,
+                        weights_path,
+                        draft_config,
+                        draft,
+                        draft_weights_path,
+                    )
+                except Exception as exc:
+                    error = str(exc) or type(exc).__name__
+
+            # The local aliases can differ by rank. All model ranks must accept
+            # the checkpoints before any rank writes, including TP without PP.
+            for group in (get_tp_group(), get_pcp_group(), get_pp_group()):
+                if group.world_size > 1:
+                    errors: list[str | None] = [None] * group.world_size
+                    torch.distributed.all_gather_object(errors, error, group=group.cpu_group)
+                    error = next((message for message in errors if message is not None), None)
+            if error is not None:
+                raise ValueError(error)
+            if not self.is_last_pp_rank:
+                try:
+                    super().reload_weights(weights_iterator, weights_path, is_checkpoint_format)
+                except BaseException:
+                    # The upstream success path already clears these caches.
+                    self.reset_encoder_cache()
+                    self.reset_mm_cache()
+                    raise
+                return
+
+            assert draft is not None and draft_config is not None
+            try:
+                with set_current_vllm_config(config):
+                    reload_weights(config, self.get_model(), weights_iterator, weights_path, is_checkpoint_format)
+                with (
+                    self.draft_context(),
+                    draft_config_context(),
+                    set_current_vllm_config(draft_config),
+                    keep_target_owned_weights(self.get_model(), draft) if draft_weights is not None else nullcontext(),
+                ):
+                    reload_weights(draft_config, draft, draft_weights, draft_weights_path, True)
+                draft_heads.close()
+                self.on_target_weights_replaced()
+            finally:
+                self.reset_encoder_cache()
+                self.reset_mm_cache()
+
+    def _draft_checkpoint_config(self, loaded_draft_config: VllmConfig) -> VllmConfig:
+        spec = self.vllm_config.speculative_config
+        assert spec is not None
+        # Reload updates the path in place. Preserve the loaded draft config
+        # and match load_eagle_model's overrides without rebuilding VllmConfig.
+        draft_config = spec.apply_draft_eplb_overrides(copy(loaded_draft_config))
+        draft_config.model_config = copy(loaded_draft_config.model_config)
+        draft_config.load_config = get_draft_load_config(loaded_draft_config)
+        draft_config.lora_config = None
+        if spec.moe_backend is not None:
+            draft_config.kernel_config = copy(draft_config.kernel_config)
+            draft_config.kernel_config.moe_backend = spec.moe_backend
+        if spec.attention_backend is not None:
+            draft_config.attention_config = copy(draft_config.attention_config)
+            draft_config.attention_config.backend = spec.attention_backend
+        if spec.kv_cache_dtype is not None:
+            draft_config.cache_config = copy(draft_config.cache_config)
+            draft_config.cache_config.cache_dtype = spec.kv_cache_dtype
+        return draft_config
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
