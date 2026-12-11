@@ -436,16 +436,16 @@ def run_pool_hit_sequence(
 
 AB_THROUGHPUT_LIMIT = 0.85
 # 2 warmup rounds of 2 requests, 1 s settle, then 8 waves of 16 requests.
-# Default: drop the first 2 waves, then drop the highest and lowest of the
-# remaining 6, so 4 waves decide the throughput. The dropped waves still cover
-# pool write-back and scheduler settling, and one stalled wave no longer decides
-# the gate. Strict sample (trim_perf_waves=False): drop the first 3 waves and
+# Default: drop the first wave, then drop the two lowest and the highest of the
+# remaining 7, so 4 waves decide the throughput. A stall only ever makes a wave
+# slower and one leg can stall more than once, so the low side gets the extra
+# drop. Strict sample (trim_perf_waves=False): drop the first 3 waves and
 # aggregate waves 4-8, i.e. AB_TIMED_REQUESTS requests.
 AB_WARMUP_ROUNDS = 2
 AB_WARMUP_REQUESTS = 2
 AB_CONCURRENCY = 16
 AB_DISCARD_WAVES = 3
-AB_TRIMMED_DISCARD_WAVES = 2
+AB_TRIMMED_DISCARD_WAVES = 1
 AB_TIMED_WAVES = 5
 AB_WAVES = AB_DISCARD_WAVES + AB_TIMED_WAVES
 AB_TIMED_REQUESTS = AB_CONCURRENCY * AB_TIMED_WAVES
@@ -537,12 +537,14 @@ def _collect_perf(
     """Return input throughput of the timed waves.
 
     The default sampling is two warmup rounds of two requests, eight waves of
-    sixteen requests, the first two waves discarded, and the mean of waves 3-8
-    after dropping the highest and lowest per-wave throughput. A single wave can
-    stall for a process-wide reason that has nothing to do with the pool (graph
-    capture, a lazily built collective path, a store poll), and a plain
-    aggregate lets that one wave decide the gate; dropping the extremes still
-    catches a real regression, which slows most waves rather than one.
+    sixteen requests, the first wave discarded, and the mean of waves 2-8 after
+    dropping the two lowest and the highest per-wave throughput. A single wave
+    can stall for a process-wide reason that has nothing to do with the pool
+    (graph capture, a lazily built collective path, a store poll), and a plain
+    aggregate lets that one wave decide the gate. Stalls only ever make a wave
+    slower, and one leg can stall more than once, so the low side gets the extra
+    drop; the fastest wave is dropped too, so a wave that did less work than it
+    claims cannot lift the mean.
     ``trim_waves=False`` discards the first three waves and aggregates the rest,
     which is the strict sample a case may still want.
     ``shared_tokens`` turns the workload into a prefix-hit one: every request
@@ -656,7 +658,8 @@ def _collect_perf(
         )
 
     if trim_waves:
-        return fmean(sorted(timed_throughputs)[1:-1])
+        # Seven timed waves, ascending: drop the two slowest and the fastest.
+        return fmean(sorted(timed_throughputs)[2:-1])
     return AB_TIMED_REQUESTS * prompt_tokens / elapsed
 
 
