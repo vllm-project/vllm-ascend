@@ -2116,15 +2116,6 @@ def _reshape_kv_cache_v2(
                     k_cache, v_cache = _reshape_combined_mla_kv_cache(
                         raw_cache, k_shape, v_shape, k_dtype, page_stride_bytes, num_blocks_per_kv_block
                     )
-                elif (
-                    isinstance(kv_cache_spec, SlidingWindowSpec)
-                    and kv_cache_spec.is_draft
-                    and getattr(group.backend, "full_cls_name", lambda: None)()
-                    == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
-                ):
-                    # ScatterPaKvCache writes to separate contiguous K/V destinations.
-                    key, value = raw_cache.view(k_dtype).split((math.prod(k_shape), math.prod(v_shape)))
-                    k_cache, v_cache = key.view(k_shape), value.view(v_shape)
                 else:
                     k_cache, v_cache = _reshape_combined_attention_kv_cache(
                         raw_cache,
