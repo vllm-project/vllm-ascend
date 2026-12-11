@@ -3,6 +3,7 @@
 """Triton categorical sampling operator for Ascend NPU."""
 
 from collections.abc import Callable
+from typing import NamedTuple
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -17,6 +18,17 @@ _FINE_BLOCK_SIZE = 1024
 _NUM_FINE_BLOCKS = _COARSE_BLOCK_SIZE // _FINE_BLOCK_SIZE
 
 
+class DSparkStep(NamedTuple):
+    """Views and output transform for one full-vocabulary Markov step."""
+
+    tokens: torch.Tensor
+    markov_w1: torch.Tensor
+    next_embed: torch.Tensor | None
+    output_multiplier: float = 1.0
+    soft_cap: float | None = None
+    scatter_dtype: torch.dtype | None = None
+
+
 def _get_vectorcore_num() -> int:
     try:
         return int(get_vectorcore_num())
@@ -26,12 +38,35 @@ def _get_vectorcore_num() -> int:
 
 
 @triton.jit
-def _load_logits(logits_ptr, logits_stride, bias_ptr, bias_stride, token_idx, offsets, mask):
+def _load_logits(
+    logits_ptr,
+    logits_stride,
+    bias_ptr,
+    bias_stride,
+    token_idx,
+    offsets,
+    mask,
+    MULTIPLIER: tl.constexpr,
+    SOFT_CAP: tl.constexpr,
+    SCATTER_DTYPE: tl.constexpr,
+):
     logits = tl.load(logits_ptr + token_idx * logits_stride + offsets, mask=mask, other=float("-inf"))
     if bias_ptr is not None:
         # Match DSpark's logits + bias rounding before caching or applying temperature.
         bias = tl.load(bias_ptr + token_idx * bias_stride + offsets, mask=mask, other=0.0)
-        logits = (logits.to(tl.float32) + bias.to(tl.float32)).to(logits.dtype)
+        summed = logits.to(tl.float32) + bias.to(tl.float32)
+        if logits.dtype == bias.dtype:
+            summed = summed.to(logits.dtype)
+        logits = summed.to(tl.float32)
+        if MULTIPLIER != 1.0:
+            logits = logits * MULTIPLIER
+        if SOFT_CAP is not None:
+            # Use the vector-friendly tanh identity from vLLM's Triton decode attention.
+            logits = SOFT_CAP * (2.0 * tl.sigmoid(2.0 * (logits / SOFT_CAP)) - 1.0)
+            logits = tl.where(mask, logits, float("-inf"))
+        if SCATTER_DTYPE is not None:
+            # Even an identity draft-to-target scatter rounds to its buffer dtype.
+            logits = logits.to(SCATTER_DTYPE)
     return logits.to(tl.float32)
 
 
@@ -46,6 +81,7 @@ def _load_logits(logits_ptr, logits_stride, bias_ptr, bias_stride, token_idx, of
         "fine_mass_stride_1",
         "logits_cache_stride_0",
         "logits_cache_stride_1",
+        "idx_stride",
         "logits_stride",
         "bias_stride",
         "num_tokens",
@@ -72,6 +108,7 @@ def _categorical_prepare_mass_kernel(
     bias_ptr,
     bias_stride,
     expanded_idx_mapping_ptr,
+    idx_stride,
     temp_ptr,
     num_tokens,
     vocab_size,
@@ -81,6 +118,9 @@ def _categorical_prepare_mass_kernel(
     NUM_FINE_BLOCKS: tl.constexpr,
     APPLY_TEMPERATURE: tl.constexpr,
     PER_TOKEN_COL: tl.constexpr,
+    MULTIPLIER: tl.constexpr,
+    SOFT_CAP: tl.constexpr,
+    SCATTER_DTYPE: tl.constexpr,
 ):
     worker_id = tl.program_id(0).to(tl.int64)
     num_workers = tl.num_programs(0).to(tl.int64)
@@ -97,13 +137,24 @@ def _categorical_prepare_mass_kernel(
     for task_idx in tl.range(task_start, task_start + task_count):
         token_idx = task_idx // num_blocks_i64
         block_idx = task_idx - token_idx * num_blocks_i64
-        req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
+        req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx * idx_stride).to(tl.int64)
         is_valid_req = req_state_idx >= 0
         temp = tl.load(temp_ptr + req_state_idx, mask=is_valid_req, other=0.0).to(tl.float32)
 
         offsets = block_idx * COARSE_BLOCK_SIZE + lanes
         mask = offsets < vocab_size
-        logits = _load_logits(logits_ptr, logits_stride, bias_ptr, bias_stride, token_idx, offsets, mask)
+        logits = _load_logits(
+            logits_ptr,
+            logits_stride,
+            bias_ptr,
+            bias_stride,
+            token_idx,
+            offsets,
+            mask,
+            MULTIPLIER,
+            SOFT_CAP,
+            SCATTER_DTYPE,
+        )
 
         if logits_cache_ptr is not None:
             if logits_cache_col_ptr is not None:
@@ -145,6 +196,10 @@ def _categorical_prepare_mass_kernel(
 
 @triton.jit(
     do_not_specialize=[
+        "sampled_stride",
+        "embed_stride",
+        "idx_stride",
+        "pos_stride",
         "block_argmax_stride",
         "block_max_stride",
         "block_mass_stride",
@@ -159,6 +214,10 @@ def _categorical_prepare_mass_kernel(
 )
 def _categorical_sample_kernel(
     sampled_ptr,
+    sampled_stride,
+    markov_w1_ptr,
+    next_embed_ptr,
+    embed_stride,
     block_argmax_ptr,
     block_argmax_stride,
     block_max_ptr,
@@ -173,9 +232,11 @@ def _categorical_sample_kernel(
     bias_ptr,
     bias_stride,
     expanded_idx_mapping_ptr,
+    idx_stride,
     seeds_ptr,
     draft_step_ptr,
     pos_ptr,
+    pos_stride,
     temp_ptr,
     num_tokens,
     vocab_size,
@@ -187,6 +248,11 @@ def _categorical_sample_kernel(
     APPLY_TEMPERATURE: tl.constexpr,
     IS_DRAFTING: tl.constexpr,
     PER_TOKEN_COL: tl.constexpr,
+    MULTIPLIER: tl.constexpr,
+    SOFT_CAP: tl.constexpr,
+    SCATTER_DTYPE: tl.constexpr,
+    RANK: tl.constexpr,
+    POSITION_OFFSET: tl.constexpr,
 ):
     worker_id = tl.program_id(0).to(tl.int64)
     num_workers = tl.num_programs(0).to(tl.int64)
@@ -197,7 +263,7 @@ def _categorical_sample_kernel(
     token_count = tokens_per_worker + (worker_id < extra_tokens)
 
     for token_idx in tl.range(token_start, token_start + token_count):
-        req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
+        req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx * idx_stride).to(tl.int64)
         is_valid_req = req_state_idx >= 0
         temp = tl.load(temp_ptr + req_state_idx, mask=is_valid_req, other=0.0).to(tl.float32)
         is_random = temp != 0.0
@@ -228,7 +294,7 @@ def _categorical_sample_kernel(
         has_total_mass = total_mass > 0.0
 
         seed = tl.load(seeds_ptr + req_state_idx, mask=is_valid_req & is_random, other=0)
-        position = tl.load(pos_ptr + token_idx).to(tl.int32)
+        position = tl.load(pos_ptr + token_idx * pos_stride).to(tl.int32) + POSITION_OFFSET
         if IS_DRAFTING:
             DRAFT_NOISE_SALT: tl.constexpr = 1 << 30
             position += DRAFT_NOISE_SALT
@@ -286,7 +352,18 @@ def _categorical_sample_kernel(
         token_ids = fine_base + fine_offsets
         token_mask = token_ids < vocab_size
         active_token_mask = token_mask & is_random & has_total_mass
-        logits = _load_logits(logits_ptr, logits_stride, bias_ptr, bias_stride, token_idx, token_ids, active_token_mask)
+        logits = _load_logits(
+            logits_ptr,
+            logits_stride,
+            bias_ptr,
+            bias_stride,
+            token_idx,
+            token_ids,
+            active_token_mask,
+            MULTIPLIER,
+            SOFT_CAP,
+            SCATTER_DTYPE,
+        )
         if APPLY_TEMPERATURE:
             safe_temp = tl.where(is_random, temp, 1.0)
             logits = logits / safe_temp
@@ -315,7 +392,15 @@ def _categorical_sample_kernel(
         categorical_token = fine_base + selected_offset
         categorical_token = tl.where(has_total_mass, categorical_token, 0)
         sampled_token = tl.where(is_random, categorical_token, greedy_token)
-        tl.store(sampled_ptr + token_idx, sampled_token)
+        tl.store(sampled_ptr + token_idx * sampled_stride, sampled_token)
+        if next_embed_ptr is not None:
+            cols = tl.arange(0, triton.next_power_of_2(RANK))
+            embed = tl.load(
+                markov_w1_ptr + sampled_token.to(tl.int64) * RANK + cols,
+                mask=(cols < RANK) & (sampled_token < vocab_size),
+                other=0.0,
+            )
+            tl.store(next_embed_ptr + token_idx * embed_stride + cols, embed, mask=cols < RANK)
 
 
 def _categorical_sample(
@@ -331,6 +416,7 @@ def _categorical_sample(
     *,
     is_drafting: bool = False,
     bias: torch.Tensor | None = None,
+    dspark_step: DSparkStep | None = None,
 ) -> torch.Tensor:
     """Sample token ids from logits with categorical sampling.
 
@@ -341,8 +427,6 @@ def _categorical_sample(
     if use_fp64:
         raise NotImplementedError("FP64 categorical sampling is not supported on NPU.")
 
-    expanded_idx_mapping = expanded_idx_mapping.contiguous()
-    pos = pos.contiguous()
     if logits_cache_col is not None:
         logits_cache_col = logits_cache_col.contiguous()
 
@@ -365,7 +449,16 @@ def _categorical_sample(
     block_max_workspace = torch.empty(num_tokens, num_blocks, dtype=torch.float32, device=logits.device)
     block_mass_workspace = torch.empty(num_tokens, num_blocks, dtype=torch.float32, device=logits.device)
     fine_mass = torch.empty(num_tokens, num_blocks, _NUM_FINE_BLOCKS, dtype=torch.float32, device=logits.device)
-    sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
+    if dspark_step is None:
+        sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
+        markov_w1 = next_embed = soft_cap = scatter_dtype = None
+        multiplier = 1.0
+    else:
+        sampled, markov_w1, next_embed, multiplier, soft_cap, scatter_dtype = dspark_step
+        if scatter_dtype is not None:
+            scatter_dtype = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}[
+                scatter_dtype
+            ]
     per_token_col = logits_cache_col is not None and logits_cache_col.dim() > 0
 
     total_tasks = num_tokens * num_blocks
@@ -390,6 +483,7 @@ def _categorical_sample(
         bias,
         bias_stride,
         expanded_idx_mapping,
+        expanded_idx_mapping.stride(0),
         temperature,
         num_tokens,
         vocab_size,
@@ -399,11 +493,18 @@ def _categorical_sample(
         NUM_FINE_BLOCKS=_NUM_FINE_BLOCKS,
         APPLY_TEMPERATURE=apply_temperature,
         PER_TOKEN_COL=per_token_col,
+        MULTIPLIER=multiplier,
+        SOFT_CAP=soft_cap,
+        SCATTER_DTYPE=scatter_dtype,
     )
 
     sample_workers = min(_get_vectorcore_num(), num_tokens)
     _categorical_sample_kernel[(sample_workers,)](
         sampled,
+        sampled.stride(0),
+        markov_w1,
+        next_embed,
+        next_embed.stride(0) if next_embed is not None else 0,
         block_argmax_workspace,
         block_argmax_workspace.stride(0),
         block_max_workspace,
@@ -418,9 +519,11 @@ def _categorical_sample(
         bias,
         bias_stride,
         expanded_idx_mapping,
+        expanded_idx_mapping.stride(0),
         seed,
         logits_cache_col if logits_cache is not None else None,
         pos,
+        pos.stride(0),
         temperature,
         num_tokens,
         vocab_size,
@@ -432,6 +535,12 @@ def _categorical_sample(
         APPLY_TEMPERATURE=apply_temperature,
         IS_DRAFTING=is_drafting,
         PER_TOKEN_COL=per_token_col,
+        MULTIPLIER=multiplier,
+        SOFT_CAP=soft_cap,
+        SCATTER_DTYPE=scatter_dtype,
+        RANK=markov_w1.shape[1] if markov_w1 is not None else 0,
+        # DSpark passes the predicted position P. Its draw is keyed by P - 1.
+        POSITION_OFFSET=-1 if dspark_step is not None else 0,
     )
     return sampled
 
@@ -453,6 +562,7 @@ def _categorical_sample_main(
     logits_cache_source: torch.Tensor | None = None,
     logits_cache_row_mapping: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
+    dspark_step: DSparkStep | None = None,
 ) -> torch.Tensor:
     # Upstream may shard the logits cache across TP ranks and expose the
     # per-row mapping. The NPU kernels index the cache by request state and
@@ -473,6 +583,7 @@ def _categorical_sample_main(
         use_fp64,
         is_drafting=is_drafting,
         bias=bias,
+        dspark_step=dspark_step,
     )
 
 
