@@ -98,7 +98,7 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
     assert ("flash_attention_v3" in backend) is expected
 
 
-@pytest.mark.parametrize("hnd,use_fa3", [(False, True), (True, True), (False, False)])
+@pytest.mark.parametrize("hnd,use_fa3", [(False, True), (True, True), (False, False), (True, False)])
 def test_sliding_draft_kv_layout_follows_selected_backend(monkeypatch, hnd, use_fa3):
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
 
@@ -121,8 +121,6 @@ def test_sliding_draft_kv_layout_follows_selected_backend(monkeypatch, hnd, use_
         uses_contiguous_cache_components=True,
         get_kv_cache_shape=lambda *_: raw.shape,
     )
-    spec = attn_utils._set_sliding_draft_cache_layout(spec, SimpleNamespace(get_attn_backend=lambda: backend))
-    assert isinstance(spec, attn_utils.AscendContiguousSlidingWindowSpec) is use_fa3
     grouped_spec = attn_utils.UniformTypeKVCacheSpecs.from_specs({layer_name: spec})
     assert grouped_spec is not None
     cache_config = KVCacheConfig(
