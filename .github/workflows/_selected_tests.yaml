@@ -360,6 +360,7 @@ jobs:
           cache_dir="$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)')"
           TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
             "import deep_gemm, deep_ep, deep_select, flash_mla_ascend, tile_kernels, deep_jit_cache_a5"
+          mkdir -p "$RUNNER_TEMP/deep_gemm_jit" "$RUNNER_TEMP/deep_ep_jit"
           {
             echo "DG_JIT_CACHE_DIR=$RUNNER_TEMP/deep_gemm_jit:${cache_dir}/dg_jit"
             echo "EP_JIT_CACHE_DIR=$RUNNER_TEMP/deep_ep_jit:${cache_dir}/ep_jit"
