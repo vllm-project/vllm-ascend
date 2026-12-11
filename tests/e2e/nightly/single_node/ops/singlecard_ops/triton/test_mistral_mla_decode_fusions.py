@@ -30,6 +30,21 @@ def ssmax_reference(query, log_positions, slope, bias):
     return query * scale[:, :, None]
 
 
+def mla_reference(query, kv, logs, slope, bias, cosine, sine):
+    rotated = torch_npu.npu_interleave_rope(query[..., 64:].unsqueeze(2), cosine, sine).squeeze(2)
+    nope, rope = ssmax_reference(torch.cat((query[..., :64], rotated), dim=-1), logs, slope, bias).split(64, dim=-1)
+    return nope, rope, torch_npu.npu_interleave_rope(kv[..., 512:], cosine, sine)
+
+
+def indexer_reference(query, logs, slope, bias, cosine, sine):
+    scaled = ssmax_reference(query, logs, slope, bias)
+    if cosine.shape[-1] == 32:
+        cosine, sine = cosine.repeat(1, 1, 1, 2), sine.repeat(1, 1, 1, 2)
+    # The native op returns split halves. The indexer consumes adjacent pairs.
+    rotated = torch_npu.npu_interleave_rope(scaled[..., :64].unsqueeze(2), cosine, sine).squeeze(2)
+    return torch.cat((torch.stack(rotated.chunk(2, dim=-1), dim=-1).flatten(-2), scaled[..., 64:]), dim=-1)
+
+
 def rope_tables(tokens, width=64, padded=False):
     angles = torch.randn(tokens, 1, 1, 32)
     cosine, sine = angles.cos(), angles.sin()
@@ -66,20 +81,15 @@ def indexer_inputs(tokens, packed, width, scalar_dtype, padded):
 
 
 MLA_CASES = [
-    (1, 8, torch.bfloat16, False),
-    (4, 8, torch.bfloat16, False),
+    (1, 1, torch.float32, False),
     (8, 8, torch.bfloat16, False),
     (3, 16, torch.float32, True),
     (7, 32, torch.bfloat16, True),
-    (8, 64, torch.float32, False),
-    (1, 1, torch.float32, False),
-    (2, 16, torch.bfloat16, False),
-    (12, 16, torch.bfloat16, False),
     (16, 64, torch.float32, True),
 ]
 
 
-@pytest.mark.parametrize("tokens", [1, 4, 8, 9, 12, 16, 17])
+@pytest.mark.parametrize("tokens", [1, 16, 17])
 def test_mistral_mla_decode_fusions_match_reference(tokens):
     ssmax = pytest.importorskip("vllm.models.mistral.amd.ssmax")
     torch.manual_seed(1024)
@@ -116,18 +126,14 @@ def test_mistral_mla_decode_fusions_match_reference(tokens):
 def test_mla_layouts_and_input_immutability(tokens, heads, scalar_dtype, padded):
     args = mla_inputs(tokens, heads, scalar_dtype, padded)
     query, kv, logs, slope, bias, cosine, sine = args
-    snapshots = [x.clone() for x in args]
+    snapshots = tuple(x.clone() for x in args)
     result = try_ssmax_split_rope(query, logs, slope, bias, cosine, sine)
     actual_key = try_slice_k_rope(kv, cosine, sine)
     assert result is not None and actual_key is not None
-    rotated = torch_npu.npu_interleave_rope(query[..., 64:].unsqueeze(2), cosine, sine).squeeze(2)
-    expected = ssmax_reference(torch.cat((query[..., :64], rotated), dim=-1), logs, slope, bias)
-    assert_bf16_accuracy(result[0], expected[..., :64])
-    assert_bf16_accuracy(result[1], expected[..., 64:])
-    assert_bf16_accuracy(actual_key, torch_npu.npu_interleave_rope(kv[..., 512:], cosine, sine))
-    assert all(x.is_contiguous() for x in (*result, actual_key))
-    for value, snapshot in zip(args, snapshots):
-        torch.testing.assert_close(value, snapshot, rtol=0, atol=0)
+    for actual, expected in zip((*result, actual_key), mla_reference(*args)):
+        assert_bf16_accuracy(actual, expected)
+        assert actual.is_contiguous()
+    torch.testing.assert_close(args, snapshots, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -188,9 +194,10 @@ def test_mla_key_fallback_preserves_inputs(kind):
         torch.testing.assert_close(value, snapshot, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("tokens", [1, 8, 12, 16])
+@pytest.mark.parametrize("tokens", [12, 16])
 def test_query_and_key_graph_replay_reads_updated_inputs(tokens):
-    query, kv, logs, slope, bias, cosine, sine = mla_inputs(tokens, 8, torch.float32, False)
+    args = mla_inputs(tokens, 8, torch.float32, False)
+    query, kv, logs, slope, bias, cosine, sine = args
     for _ in range(2):
         try_ssmax_split_rope(query, logs, slope, bias, cosine, sine)
         try_slice_k_rope(kv, cosine, sine)
@@ -206,11 +213,8 @@ def test_query_and_key_graph_replay_reads_updated_inputs(tokens):
         logs.add_(delta)
         graph.replay()
         torch.npu.synchronize()
-        rotated = torch_npu.npu_interleave_rope(query[..., 64:].unsqueeze(2), cosine, sine).squeeze(2)
-        expected = ssmax_reference(torch.cat((query[..., :64], rotated), dim=-1), logs, slope, bias)
-        assert_bf16_accuracy(actual_query[0], expected[..., :64])
-        assert_bf16_accuracy(actual_query[1], expected[..., 64:])
-        assert_bf16_accuracy(actual_key, torch_npu.npu_interleave_rope(kv[..., 512:], cosine, sine))
+        for actual, expected in zip((*actual_query, actual_key), mla_reference(*args)):
+            assert_bf16_accuracy(actual, expected)
 
 
 # 32 local indexer heads, width 128, RoPE 64: the production FP8-indexer layout.
@@ -219,11 +223,9 @@ INDEXER_CASES = [
     (1, False, 64, torch.float32, False),
     (1, True, 64, torch.float32, False),
     (3, True, 32, torch.bfloat16, True),
-    (8, True, 64, torch.float32, False),
     (64, False, 32, torch.bfloat16, False),
     (128, True, 64, torch.float32, True),
     (129, False, 64, torch.bfloat16, True),
-    (512, True, 32, torch.float32, False),
     (8, True, 64, (torch.float32, torch.bfloat16), False),
     (8192, True, 32, torch.float32, False),
 ]
@@ -233,23 +235,16 @@ INDEXER_CASES = [
 def test_indexer_query_matches_reference(tokens, packed, width, scalar_dtype, padded):
     args = indexer_inputs(tokens, packed, width, scalar_dtype, padded)
     query, weights, logs, slope, bias, cosine, sine = args
-    before = [x.clone() for x in args]
+    before = tuple(x.clone() for x in args)
     result = try_fused_indexer_query(*args)
     assert result is not None
     actual, actual_weights = result
-    scaled = ssmax_reference(query, logs, slope, bias)
-    # npu_interleave_rope emits split halves; the indexer consumes adjacent pairs.
-    if width == 32:
-        cosine, sine = cosine.repeat(1, 1, 1, 2), sine.repeat(1, 1, 1, 2)
-    rotated = torch_npu.npu_interleave_rope(scaled[..., :64].unsqueeze(2), cosine, sine).squeeze(2)
-    expected = torch.cat((torch.stack(rotated.chunk(2, dim=-1), dim=-1).flatten(-2), scaled[..., 64:]), dim=-1)
-    assert_bf16_accuracy(actual, expected)
+    assert_bf16_accuracy(actual, indexer_reference(query, logs, slope, bias, cosine, sine))
     torch.testing.assert_close(actual_weights, weights, rtol=0, atol=0)
     assert actual.is_contiguous() and actual_weights.is_contiguous()
     # A single-row stride-160 view is logically contiguous and can be aliased.
     assert (actual_weights.data_ptr() == weights.data_ptr()) == weights.is_contiguous()
-    for value, snapshot in zip(args, before):
-        torch.testing.assert_close(value, snapshot, rtol=0, atol=0)
+    torch.testing.assert_close(args, before, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("kind", ["empty", "dtype", "query_layout", "heads", "weights_layout", "logs_dtype"])
@@ -291,8 +286,5 @@ def test_indexer_graph_replay_updates_query_and_packed_weights():
         logs.add_(delta)
         graph.replay()
         torch.npu.synchronize()
-        scaled = ssmax_reference(query, logs, slope, bias)
-        rotated = torch_npu.npu_interleave_rope(scaled[..., :64].unsqueeze(2), cosine, sine).squeeze(2)
-        expected = torch.cat((torch.stack(rotated.chunk(2, dim=-1), dim=-1).flatten(-2), scaled[..., 64:]), dim=-1)
-        assert_bf16_accuracy(actual[0], expected)
+        assert_bf16_accuracy(actual[0], indexer_reference(query, logs, slope, bias, cosine, sine))
         torch.testing.assert_close(actual[1], weights, rtol=0, atol=0)

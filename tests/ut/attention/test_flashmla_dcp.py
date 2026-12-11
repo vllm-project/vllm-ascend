@@ -1099,60 +1099,42 @@ def test_causal_target_and_noncausal_draft_do_not_share_schedules(runtime):
 
 
 def test_a_windowed_dspark_draft_is_refused_under_dcp(runtime):
-    """Dropping the window instead would cost acceptance without raising."""
     with pytest.raises(NotImplementedError, match="decode context parallelism"):
         runtime.builder(size=8, window=512)
 
 
 def test_a_windowed_dspark_draft_is_kept_without_dcp(runtime):
     assert runtime.builder(size=1, window=512).window_size == 512
-
-
-def test_dcp_still_ignores_a_window_outside_dspark(runtime):
     assert runtime.builder(size=8, window=512, speculative=False).window_size is None
 
 
-def test_draft_window_and_local_rope_refresh_reuse_graph_buffers(runtime):
+def test_draft_window_and_local_rope_refresh_on_replay(runtime):
     cache = torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64)
     builder = runtime.builder(
         size=1, window=135, use_rope=True, dtype=torch.float32, rope_source=SimpleNamespace(cos_sin_cache=cache)
     )
-    batch = common([277, 17], [4, 2], tokens=8, causal=False)
-    flash = builder.build(batch, 2, 6, False, retain_for_graph=True)
+    batch = common([277, 0, 17], [2, 0, 1], tokens=8, causal=False)
+    flash = builder.build(batch, 3, 3, False, retain_for_graph=True)
     window = flash.draft_window
     assert flash.adapter.config.mask_mode == 4
     assert flash.adapter.config.window_kwargs() == {"win_left": 134, "win_right": 0}
     assert window.cu.tolist() == list(range(9))
-    assert window.used_q.tolist() == [1] * 6 + [0, 0]
-    assert window.cache_lens.tolist() == [149] * 4 + [17, 17, 0, 0]
-    assert window.block_table[0].tolist() == [1, 2, 2]
-    assert flash.cos[3, 0, 0, 0] == cache[3, 0]
-    assert flash.sin[3, 0, 0, 0] == cache[3, 32]
-
-    batch.seq_lens[0] = 273
-    batch.positions += 7
-    replay = builder.build(batch, 2, 6, False)
-    assert replay is flash and replay.draft_window is window
-    assert window.cache_lens[:4].tolist() == [145] * 4
-    assert flash.cos[3, 0, 0, 0] == cache[10, 0]
-
-
-def test_windowed_draft_replay_clears_inactive_requests_and_padding(runtime):
-    builder = runtime.builder(size=1, window=135)
-    batch = common([277, 0, 17], [2, 0, 1], tokens=8, causal=False)
-    flash = builder.build(batch, 3, 3, False, retain_for_graph=True)
-    window = flash.draft_window
     assert window.used_q.tolist() == [1, 1, 1, 0, 0, 0, 0, 0]
     assert window.cache_lens.tolist() == [149, 149, 17, 0, 0, 0, 0, 0]
+    assert window.block_table[0].tolist() == [1, 2, 2]
+    assert flash.cos[2, 0, 0, 0] == cache[2, 0]
+    assert flash.sin[2, 0, 0, 0] == cache[2, 32]
     addresses = (window.used_q.data_ptr(), window.cache_lens.data_ptr(), window.block_table.data_ptr())
 
     batch.seq_lens[0] = 0
+    batch.positions += 7
     replay = builder.build(batch, 3, 3, False)
-    assert replay is flash
+    assert replay is flash and replay.draft_window is window
     assert (window.used_q.data_ptr(), window.cache_lens.data_ptr(), window.block_table.data_ptr()) == addresses
     assert window.used_q.tolist() == [0, 0, 1, 0, 0, 0, 0, 0]
     assert window.cache_lens.tolist() == [0, 0, 17, 0, 0, 0, 0, 0]
     assert flash.slots[:2].tolist() == [-1, -1]
+    assert flash.cos[2, 0, 0, 0] == cache[9, 0]
 
 
 def test_draft_window_graph_provider_refreshes_the_visible_tail():

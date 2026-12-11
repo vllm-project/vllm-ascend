@@ -1,14 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Mistral Large 4 bring-up on one NPU: a reduced model with dummy weights.
-
-Functional smoke, not accuracy: no checkpoint or tokenizer is downloaded. The
-reduced config keeps every per-layer pattern the full model has, at small
-widths — NoPE on every fourth layer, a shared-indexer schedule, and a layer
-that reads another layer's latent KV instead of owning one — because those
-three are exactly what the Ascend adapter changes. One case runs it with the
-decode graphs captured, which is a different code path from the others.
-"""
+"""Run a reduced Mistral Large 4 model with dummy weights in eager and graph modes."""
 
 import json
 import math
@@ -240,9 +232,15 @@ def _assert_replay_matches(baseline, replay) -> None:
 
 
 @wait_until_npu_memory_free()
-def test_mistral_large4_dummy_forward_and_logprob_replay(tmp_path):
+@pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "decode-graph"])
+def test_mistral_large4_dummy_forward_and_logprob_replay(tmp_path, enforce_eager):
     model = tmp_path / "model"
     _write_model(model)
+    graph_config = (
+        {}
+        if enforce_eager
+        else {"compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2]}}
+    )
     with VllmRunner(
         str(model),
         load_format="dummy",
@@ -253,57 +251,16 @@ def test_mistral_large4_dummy_forward_and_logprob_replay(tmp_path):
         max_model_len=1024,
         max_num_seqs=2,
         max_num_batched_tokens=1024,
-        enforce_eager=True,
+        enforce_eager=enforce_eager,
         enable_prefix_caching=False,
         gpu_memory_utilization=0.5,
         seed=0,
+        **graph_config,
     ) as runner:
         assert runner.model.collective_rpc("check_mistral_large4_paths") == [True]
-        baseline = _generate(runner)
-        replay = _generate(runner)
-    _assert_replay_matches(baseline, replay)
-
-
-@wait_until_npu_memory_free()
-def test_mistral_large4_decode_replays_under_graph_capture(tmp_path):
-    """The same reduced model with the decode graphs captured.
-
-    Capture is the one path nothing else here covers, and this model gives it
-    more to go wrong with than most: the indexer runs serially inside the SFA
-    impl and writes its own cache, nine layers write no latent at all, and the
-    top-k read follows the indexer in the same step rather than on a stream.
-
-    A graph that replays stale buffers returns tokens rather than raising, so
-    the assertion is that a second decode reproduces the first. The resolved
-    mode is checked before generating: the platform lowers cudagraph_mode for
-    a model it will not capture, and without that check this test would pass
-    against a run that fell back to eager and measured nothing.
-    """
-    model = tmp_path / "model"
-    _write_model(model)
-    with VllmRunner(
-        str(model),
-        load_format="dummy",
-        config_format="mistral",
-        skip_tokenizer_init=True,
-        worker_extension_cls=f"{__name__}.MistralLarge4Worker",
-        dtype="bfloat16",
-        max_model_len=1024,
-        max_num_seqs=2,
-        max_num_batched_tokens=1024,
-        enforce_eager=False,
-        # Only the two batch sizes this test generates with, so capture costs
-        # seconds rather than the default ladder's minutes.
-        compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2]},
-        enable_prefix_caching=False,
-        gpu_memory_utilization=0.5,
-        seed=0,
-    ) as runner:
-        assert runner.model.collective_rpc("check_mistral_large4_paths") == [True]
-        captured = runner.model.collective_rpc("decode_graphs_captured")
-        assert all(flag for flag, _ in captured), (
-            f"the decode path was not captured ({[mode for _, mode in captured]}), so this ran eager"
-        )
+        if not enforce_eager:
+            captured = runner.model.collective_rpc("decode_graphs_captured")
+            assert captured and all(flag for flag, _ in captured), captured
         baseline = _generate(runner)
         replay = _generate(runner)
     _assert_replay_matches(baseline, replay)

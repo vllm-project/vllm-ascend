@@ -12,6 +12,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.device import device_op
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -31,21 +33,26 @@ def load_method(relative, class_name, method_name, scope):
 
 
 @pytest.mark.parametrize(
-    "mode,prefills,decode_tokens,use_rope,latent_dim,rope_dim,cache_dtype,eligible",
+    "overrides,eligible",
     [
-        (GraphMode.FULL, 0, 1, True, 512, 64, torch.float8_e4m3fn, True),
-        (GraphMode.NONE, 0, 1, True, 512, 64, torch.float8_e4m3fn, False),
-        (GraphMode.PIECEWISE, 0, 1, True, 512, 64, torch.float8_e4m3fn, False),
-        (GraphMode.FULL, 1, 1, True, 512, 64, torch.float8_e4m3fn, False),
-        (GraphMode.FULL, 0, 0, True, 512, 64, torch.float8_e4m3fn, False),
-        (GraphMode.FULL, 0, 1, False, 512, 64, torch.float8_e4m3fn, False),
-        (GraphMode.FULL, 0, 1, None, 512, 64, torch.float8_e4m3fn, False),
-        (GraphMode.FULL, 0, 1, True, 256, 64, torch.float8_e4m3fn, False),
-        (GraphMode.FULL, 0, 1, True, 512, 32, torch.float8_e4m3fn, False),
-        (GraphMode.FULL, 0, 1, True, 512, 64, torch.int8, False),
+        ({}, True),
+        ({"mode": GraphMode.NONE}, False),
+        ({"mode": GraphMode.PIECEWISE}, False),
+        ({"prefills": 1}, False),
+        ({"decode_tokens": 0}, False),
+        ({"use_rope": False}, False),
+        ({"use_rope": None}, False),
+        ({"latent_dim": 256}, False),
+        ({"rope_dim": 32}, False),
+        ({"cache_dtype": torch.int8}, False),
     ],
 )
-def test_key_fusion_dispatch(mode, prefills, decode_tokens, use_rope, latent_dim, rope_dim, cache_dtype, eligible):
+def test_key_fusion_dispatch(overrides, eligible):
+    mode = overrides.get("mode", GraphMode.FULL)
+    use_rope = overrides.get("use_rope", True)
+    latent_dim = overrides.get("latent_dim", 512)
+    rope_dim = overrides.get("rope_dim", 64)
+    cache_dtype = overrides.get("cache_dtype", torch.float8_e4m3fn)
     fuse_rope = Mock()
     select_fusion = load_method(
         "vllm_ascend/models/mistral_large4.py",
@@ -61,7 +68,9 @@ def test_key_fusion_dispatch(mode, prefills, decode_tokens, use_rope, latent_dim
     adapter = SimpleNamespace(
         spec=SimpleNamespace(use_rope=use_rope), kv_lora_rank=latent_dim, qk_rope_head_dim=rope_dim
     )
-    metadata = SimpleNamespace(num_prefills=prefills, num_decode_tokens=decode_tokens)
+    metadata = SimpleNamespace(
+        num_prefills=overrides.get("prefills", 0), num_decode_tokens=overrides.get("decode_tokens", 1)
+    )
 
     prepare_kv = Mock(return_value=("key", "content"))
     caller = load_method(
@@ -213,21 +222,8 @@ def test_mistral_device_operator_dispatch(monkeypatch, adaptor_name, has_triton,
         "try_mistral_mla_key_rope": ("mla_k_rope", "try_slice_k_rope", 3),
         "try_mistral_indexer_query": ("indexer_q", "try_fused_indexer_query", 7),
     }
-    path = ROOT / "vllm_ascend/device/device_op.py"
-    adaptors: list[ast.stmt] = []
-    for node in ast.parse(path.read_text(encoding="utf-8")).body:
-        if isinstance(node, ast.ClassDef) and node.name in (
-            "BaseDeviceAdaptor",
-            "A5DeviceAdaptor",
-            "Ascend310PDeviceAdaptor",
-        ):
-            node.body = [
-                member for member in node.body if isinstance(member, ast.FunctionDef) and member.name in wrappers
-            ] or [ast.Pass()]
-            adaptors.append(node)
-    scope = {"torch": torch, "HAS_TRITON": has_triton}
-    exec(compile(ast.fix_missing_locations(ast.Module(body=adaptors, type_ignores=[])), str(path), "exec"), scope)
-    adaptor = scope[adaptor_name]
+    monkeypatch.setattr(device_op, "HAS_TRITON", has_triton)
+    adaptor = getattr(device_op, adaptor_name)
 
     for method, (module, wrapper, arg_count) in wrappers.items():
         fused = object()

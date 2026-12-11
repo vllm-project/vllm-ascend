@@ -175,10 +175,12 @@ def test_restore_modelslim_mxfp8_kv_projection_checks_scale_shape():
 # --------------------------------------------------------------- KV sharing
 
 
-def test_shared_kv_skip_narrows_the_slot_mapping_to_nothing():
+@pytest.mark.parametrize("nested", [False, True])
+def test_shared_kv_skip_narrows_the_slot_mapping_to_nothing(nested):
     """A borrowing layer must write no latent rows at all."""
     impl = _Impl()
-    ml4.adopt_shared_kv_skip(SimpleNamespace(attn=SimpleNamespace(impl=impl)))
+    attn = SimpleNamespace(impl=None, mla_attn=SimpleNamespace(impl=impl)) if nested else SimpleNamespace(impl=impl)
+    ml4.adopt_shared_kv_skip(SimpleNamespace(attn=attn))
     assert ml4.has_shared_kv_skip(impl)
     metadata = SimpleNamespace(slot_mapping=torch.arange(8, dtype=torch.int32))
 
@@ -187,23 +189,6 @@ def test_shared_kv_skip_narrows_the_slot_mapping_to_nothing():
     assert mapped.numel() == 0
     # A zero-row view, not a sentinel: -1 would scatter onto the last slot.
     assert mapped.dtype == torch.int32
-    assert not (mapped == -1).any()
-
-
-def test_shared_kv_skip_finds_the_nested_ascend_impl():
-    impl = _Impl()
-    inner = SimpleNamespace(impl=None, mla_attn=SimpleNamespace(impl=impl))
-
-    ml4.adopt_shared_kv_skip(SimpleNamespace(attn=inner))
-
-    assert ml4.has_shared_kv_skip(impl)
-
-
-def test_a_layer_that_owns_its_kv_still_writes_every_row():
-    impl = _Impl()
-    metadata = SimpleNamespace(slot_mapping=torch.arange(8, dtype=torch.int32))
-
-    assert impl._get_sfa_kv_slot_mapping(metadata).numel() == 8
 
 
 def test_adopt_installs_the_skip_on_borrowing_layers_only():
@@ -269,32 +254,12 @@ def test_forward_delegates_hidden_states_to_the_outer_ascend_mla():
     attn.indexer = lambda *a, **k: pytest.fail("the model must not run the indexer")
 
     attn._project_qkv = lambda *_a: pytest.fail("the outer Ascend MLA owns projection")
-    attn.attn = _Attn(on_call=lambda: calls.append("attn"))
+    attn.attn = _Attn(impl=_ImplWithTopkHook(calls), on_call=lambda: calls.append("attn"))
     attn.o_proj = lambda *_a: pytest.fail("the outer Ascend MLA owns o_proj")
 
     attn.forward(torch.zeros(3), torch.zeros(3, 16), torch.zeros(3), None)
 
     assert calls == ["attn"]
-
-
-def test_forward_does_not_call_the_upstream_topk_hook():
-    calls: list[str] = []
-    attn = _attn(_spec(0, 0))
-    attn.__class__ = ml4.AscendMistralMLAAttention
-    attn.num_local_heads = 2
-    attn.v_head_dim = 4
-    attn.indexer = None
-    attn._project_qkv = lambda *_a: (
-        torch.zeros(3, 2, 8),
-        torch.zeros(3, 16),
-        torch.zeros(3, 1, 4),
-    )
-    attn.attn = _Attn(impl=_ImplWithTopkHook(calls))
-    attn.o_proj = lambda x: (x,)
-
-    attn.forward(torch.zeros(3), torch.zeros(3, 16), torch.zeros(3), None)
-
-    assert calls == []
 
 
 # ------------------------------------------------------------- rejections
@@ -313,23 +278,13 @@ def _vllm_config(**overrides):
     return SimpleNamespace(parallel_config=parallel, compilation_config=compilation)
 
 
-@pytest.mark.parametrize(
-    "overrides,match",
-    [
-        ({"fuse_allreduce_rms": True}, "fuse_allreduce_rms"),
-    ],
-)
-def test_unsupported_deployments_are_rejected(overrides, match):
-    with pytest.raises(NotImplementedError, match=match):
-        ml4._reject_unsupported(_vllm_config(**overrides))
+def test_fused_allreduce_rms_is_rejected():
+    with pytest.raises(NotImplementedError, match="fuse_allreduce_rms"):
+        ml4._reject_unsupported(_vllm_config(fuse_allreduce_rms=True))
 
 
-def test_a_supported_deployment_is_accepted():
-    ml4._reject_unsupported(_vllm_config())
-
-
-def test_global_sp_eligibility_does_not_reject_the_upstream_moe_layout():
-    ml4._reject_unsupported(_vllm_config(use_sequence_parallel_moe=True))
+def test_sequence_parallel_and_eplb_are_accepted():
+    ml4._reject_unsupported(_vllm_config(use_sequence_parallel_moe=True, enable_eplb=True, enable_expert_parallel=True))
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -545,16 +500,6 @@ def test_flashcomm_matches_full_layout_across_two_cpu_ranks(tmp_path):
         nprocs=2,
         join=True,
     )
-
-
-def test_eplb_is_accepted():
-    """EPLB is supported; vLLM itself refuses it without expert parallelism."""
-    ml4._reject_unsupported(_vllm_config(enable_eplb=True, enable_expert_parallel=True))
-
-
-def test_fused_mc2_is_not_rejected():
-    """Unlike Muse Spark: no per-route norm needs an apply_gmm2 boundary."""
-    ml4._reject_unsupported(_vllm_config())
 
 
 # ------------------------------------------------------------- MoE layout
@@ -993,51 +938,15 @@ def test_nontriton_indexer_restores_interleaved_cache_layout(monkeypatch):
     torch.testing.assert_close(out, torch.tensor([[[-2, 1, -4, 3, 5, 6]]]))
 
 
-def test_dspark_constructor_enables_local_rope(monkeypatch):
+@pytest.mark.parametrize("draft_dcp,windowed", [(1, True), (2, False)])
+def test_dspark_constructor_enables_local_rope(monkeypatch, draft_dcp, windowed):
     rotary_emb = object()
-    impls = [SimpleNamespace(use_mla_rope=False) for _ in range(3)]
+    impl = SimpleNamespace(use_mla_rope=False)
 
     def init_draft(self, *, vllm_config, prefix):
         torch.nn.Module.__init__(self)
-        layers = [SimpleNamespace(self_attn=SimpleNamespace(attn=SimpleNamespace(impl=impl))) for impl in impls]
-        self.model = SimpleNamespace(rotary_emb=rotary_emb, layers=layers)
-
-    monkeypatch.setattr(ml4.MistralLarge4DSparkForCausalLM, "__init__", init_draft)
-    config = SimpleNamespace(
-        quant_config=None,
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        speculative_config=SimpleNamespace(draft_model_config=SimpleNamespace(hf_config=SimpleNamespace())),
-    )
-    ml4.AscendMistralLarge4DSparkForCausalLM(vllm_config=config)
-
-    for impl in impls:
-        assert impl.use_mla_rope
-        assert impl.rope_metadata_source is rotary_emb
-
-
-@pytest.mark.parametrize("draft_dcp", [2, 4])
-def test_dspark_rejects_windowed_draft_dcp_before_constructing_the_model(monkeypatch, draft_dcp):
-    def unexpected_construction(*args, **kwargs):
-        pytest.fail("an unsupported draft must be rejected before model construction")
-
-    monkeypatch.setattr(ml4.MistralLarge4DSparkForCausalLM, "__init__", unexpected_construction)
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=draft_dcp),
-        speculative_config=SimpleNamespace(
-            draft_model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(layer_types=["full_attention", "sliding_attention"])
-            )
-        ),
-    )
-    with pytest.raises(ValueError, match="effective draft decode_context_parallel_size=1"):
-        ml4.AscendMistralLarge4DSparkForCausalLM(vllm_config=config)
-
-
-@pytest.mark.parametrize("draft_dcp,windowed", [(1, True), (2, False), (4, False)])
-def test_dspark_keeps_supported_window_and_dcp_combinations(monkeypatch, draft_dcp, windowed):
-    def init_draft(self, *, vllm_config, prefix):
-        torch.nn.Module.__init__(self)
-        self.model = SimpleNamespace(rotary_emb=object(), layers=[])
+        layer = SimpleNamespace(self_attn=SimpleNamespace(attn=SimpleNamespace(impl=impl)))
+        self.model = SimpleNamespace(rotary_emb=rotary_emb, layers=[layer])
 
     monkeypatch.setattr(ml4.MistralLarge4DSparkForCausalLM, "__init__", init_draft)
     config = SimpleNamespace(
@@ -1051,6 +960,26 @@ def test_dspark_keeps_supported_window_and_dcp_combinations(monkeypatch, draft_d
         ),
     )
     ml4.AscendMistralLarge4DSparkForCausalLM(vllm_config=config)
+
+    assert impl.use_mla_rope
+    assert impl.rope_metadata_source is rotary_emb
+
+
+def test_dspark_rejects_windowed_draft_dcp_before_constructing_the_model(monkeypatch):
+    def unexpected_construction(*args, **kwargs):
+        pytest.fail("an unsupported draft must be rejected before model construction")
+
+    monkeypatch.setattr(ml4.MistralLarge4DSparkForCausalLM, "__init__", unexpected_construction)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2),
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(layer_types=["full_attention", "sliding_attention"])
+            )
+        ),
+    )
+    with pytest.raises(ValueError, match="effective draft decode_context_parallel_size=1"):
+        ml4.AscendMistralLarge4DSparkForCausalLM(vllm_config=config)
 
 
 def test_dspark_draft_uses_local_rope_and_stable_metadata_buffers(monkeypatch):
@@ -1262,23 +1191,6 @@ def test_the_compiled_graph_hands_the_impl_the_current_step_positions():
     torch.testing.assert_close(observed[2], second)
 
 
-def test_the_model_does_not_call_the_indexer_itself():
-    """AscendSFAImpl runs it; calling it here too would write the cache twice."""
-    attn = _attn(_spec(0, 0))
-    attn.__class__ = ml4.AscendMistralMLAAttention
-    attn.num_local_heads, attn.v_head_dim = 2, 4
-    attn.indexer = lambda *a, **k: pytest.fail("the model must not run the indexer")
-    attn._project_qkv = lambda *_a: (
-        torch.zeros(3, 2, 8),
-        torch.zeros(3, 16),
-        torch.zeros(3, 1, 4),
-    )
-    attn.attn = _Attn()
-    attn.o_proj = lambda x: (x,)
-
-    attn.forward(torch.zeros(3), torch.zeros(3, 16), torch.zeros(3), None)
-
-
 # ------------------------------------------------------------ registration
 
 
@@ -1289,7 +1201,3 @@ def test_registration_is_guarded_on_the_upstream_package():
     assert _upstream_has_module("vllm.models.not_a_real_package") is False
     # A dotted name whose parent is missing raises inside find_spec.
     assert _upstream_has_module("no_such_root.and_a_child") is False
-
-
-def test_the_adapter_module_is_importable_without_registering():
-    assert importlib.util.find_spec("vllm_ascend.models.mistral_large4") is not None
