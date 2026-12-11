@@ -7,5 +7,7 @@ entries:
       PP stage are looked up on their actual owning stage, including the PLE
       state; models without a global-only cache group keep their existing PP
       handling. The PP namespace also normalizes the platform-derived Mamba
-      block size so scheduler lookups and worker writes agree. Start with an
-      empty pool when first enabling PP layerwise pooling.
+      block size so scheduler lookups and worker writes agree. The new
+      namespace invalidates entries stored by older PP layerwise deployments,
+      so existing pools warm up again after upgrading; start with an empty pool
+      when first enabling PP layerwise pooling.

@@ -67,18 +67,10 @@ _PATCHED = False
 
 
 @functools.wraps(_OriginalGetKVCacheConfigs)
-def _get_kv_cache_configs(
-    vllm_config: Any,
-    kv_cache_specs: Any,
-    available_memory: Any,
-    global_kv_cache_groups: Any,
-):
-    configs = _OriginalGetKVCacheConfigs(
-        vllm_config,
-        kv_cache_specs,
-        available_memory,
-        global_kv_cache_groups,
-    )
+def _get_kv_cache_configs(vllm_config: Any, *args: Any, **kwargs: Any):
+    # Keep the second parameter version-specific: vLLM main calls it
+    # layer_configs, while v0.34.0 calls it kv_cache_specs.
+    configs = _OriginalGetKVCacheConfigs(vllm_config, *args, **kwargs)
     attach_group_owner_stages(configs, vllm_config.parallel_config)
     return configs
 
