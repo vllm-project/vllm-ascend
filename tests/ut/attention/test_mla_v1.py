@@ -217,7 +217,6 @@ def test_mxfp8_mla_fused_preprocess_owns_nz_conversion(
         ),
         patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=enable_mlapo),
         patch("vllm_ascend.attention.mla_v1.enable_fa_quant", return_value=fa_quant_layer),
-        patch("vllm_ascend.attention.mla_v1.is_rl_weight_update_enabled", return_value=False),
         patch("vllm_ascend.utils._should_trans_nz", return_value=True),
         patch("torch_npu.npu_format_cast", side_effect=lambda weight, fmt, **kwargs: weight.clone()) as cast,
     ):
@@ -302,6 +301,8 @@ def test_mla_fused_preprocess_checks_weight_support(quant_method, device_type, e
         "vllm_ascend.attention.mla_v1.get_current_hardware_profile", return_value=get_hardware_profile(device_type)
     ):
         assert impl._fused_preprocess_type() == expected_type
+        impl.fused_qkv_a_proj = SimpleNamespace()
+        assert impl._fused_preprocess_type() is None
         impl.fused_qkv_a_proj = None
         assert impl._fused_preprocess_type() is None
 
@@ -2283,14 +2284,24 @@ class TestAscendMLAImpl(TestBase):
         self.assertTrue(hasattr(self.impl, "dequant_scale_w_dq"))
         self.assertTrue(hasattr(self.impl, "dequant_scale_w_dkv_kr"))
 
+    def test_mxfp8_mlapo_reload_preserves_graph_inputs(self):
+        self.impl.vllm_config.weight_transfer_config = object()
+        self._check_mxfp8_reload_graph_inputs()
+
+    def test_mxfp8_mlapo_disk_reload_preserves_graph_inputs(self):
+        # Disk reload can run without either RL or a weight transfer engine.
+        self.impl.vllm_config.weight_transfer_config = None
+        self.impl.vllm_config.additional_config = {"refresh": True, "rl_config": {"enabled": False}}
+        self.assertFalse(init_ascend_config(self.impl.vllm_config).rl_config.enabled)
+        self._check_mxfp8_reload_graph_inputs()
+
     @patch("vllm_ascend.attention.mla_v1.get_current_hardware_profile")
     @patch("torch_npu.npu_format_cast", side_effect=lambda weight, _: weight.clone())
-    def test_mxfp8_mlapo_reload_preserves_graph_inputs(self, _mock_format_cast, mock_profile):
+    def _check_mxfp8_reload_graph_inputs(self, _mock_format_cast, mock_profile):
         mock_profile.return_value = get_hardware_profile(AscendDeviceType.A5)
         self.impl.enable_mlapo = True
         self.impl.qkv_a_gate_fused = False
         self.impl.q_lora_rank = 4
-        self.impl.vllm_config.weight_transfer_config = object()
         quant_method = AscendLinearMethod(object.__new__(AscendW8A8MXFP8DynamicLinearMethod))
         self.impl.fused_qkv_a_proj = MagicMock(quant_method=quant_method)
         self.impl.q_proj = MagicMock(quant_method=quant_method)

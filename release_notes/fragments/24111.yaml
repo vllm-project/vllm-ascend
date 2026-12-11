@@ -1,4 +1,0 @@
-pr: 24111
-entries:
-  - category: bugfix
-    text: Fixed incorrect MXFP8 fused MLA decode results when reusing an ACL graph after a live weight update.

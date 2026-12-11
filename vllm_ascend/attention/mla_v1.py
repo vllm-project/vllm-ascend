@@ -64,6 +64,7 @@ from vllm_ascend.attention.utils import (
     merge_prefill_chunks,
     notify_kv_cache_written,
     split_decodes_and_prefills,
+    store_fused_projection,
     supports_strided_mla_cache,
     use_component_major_mla_pd_layout,
     uses_pcp_sharded_layout,
@@ -94,7 +95,6 @@ from vllm_ascend.utils import (
     HIF8_C8_KV_CACHE_DTYPE,
     enable_sfa,
     is_pd_decode_recompute_scheduler_enabled,
-    is_rl_weight_update_enabled,
     maybe_trans_nz,
 )
 
@@ -1313,7 +1313,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             return None
         if self.fused_qkv_a_proj is None or self.q_proj is None:
             return None
-        quant_method = getattr(self.fused_qkv_a_proj.quant_method, "quant_method", None)
+        quant_method = getattr(getattr(self.fused_qkv_a_proj, "quant_method", None), "quant_method", None)
         if isinstance(quant_method, AscendW8A8MXFP8DynamicLinearMethod):
             return PreprocessType.PROLOG_V3
         return None
@@ -1502,22 +1502,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.fak_descale_float = layer.fak_descale_float
         self.fak_descale_reciprocal = layer.fak_descale_reciprocal
 
-    @torch.no_grad()
-    def _store_fused_projection(self, name: str, value: torch.Tensor, preserve_storage: bool) -> None:
-        previous = getattr(self, name, None)
-        if previous is None or not preserve_storage:
-            setattr(self, name, value)
-            return
-        if (
-            previous.shape != value.shape
-            or previous.stride() != value.stride()
-            or previous.dtype != value.dtype
-            or previous.device != value.device
-            or (value.device.type == "npu" and torch_npu.get_npu_format(previous) != torch_npu.get_npu_format(value))
-        ):
-            raise RuntimeError(f"MLA: graph-bound projection {name} changed layout during weight reload")
-        previous.copy_(value)
-
     def _process_weights_for_fused(self, act_dtype: torch.dtype):
         if self.fa_quant_layer:
             self._load_fa_quant_scales()
@@ -1558,10 +1542,9 @@ class AscendMLAImpl(MLAAttentionImpl):
             self._mlapo_uses_native_weights = is_native
         fused_weight = self.fused_qkv_a_proj.weight.data
         weight_uq_qr = self.q_proj.weight.data
-        quant_method = getattr(self.fused_qkv_a_proj.quant_method, "quant_method", None)
-        preserve_storage = isinstance(quant_method, AscendW8A8MXFP8DynamicLinearMethod) and is_rl_weight_update_enabled(
-            self.vllm_config
-        )
+        quant_method = getattr(getattr(self.fused_qkv_a_proj, "quant_method", None), "quant_method", None)
+        # A disk reload can replay the graph with both RL and weight transfer disabled.
+        preserve_storage = isinstance(quant_method, AscendW8A8MXFP8DynamicLinearMethod)
         if is_native:
             # Native Linear stores [out_features, in_features], while the
             # prolog consumes [in_features, out_features].
@@ -1585,16 +1568,23 @@ class AscendMLAImpl(MLAAttentionImpl):
         # The MLA decode graph holds these prepared projections directly.
         weight_dq = fused_weight[..., : self.q_lora_rank].contiguous()
         weight_dkv_kr = fused_weight[..., self.q_lora_rank : kv_end].contiguous()
-        self._store_fused_projection(
-            "weight_dq", torch_npu.npu_format_cast(weight_dq, ACL_FORMAT_FRACTAL_NZ), preserve_storage
+        store_fused_projection(
+            self,
+            "weight_dq",
+            torch_npu.npu_format_cast(weight_dq, ACL_FORMAT_FRACTAL_NZ),
+            preserve_storage=preserve_storage,
         )
-        self._store_fused_projection(
-            "weight_dkv_kr", torch_npu.npu_format_cast(weight_dkv_kr, ACL_FORMAT_FRACTAL_NZ), preserve_storage
+        store_fused_projection(
+            self,
+            "weight_dkv_kr",
+            torch_npu.npu_format_cast(weight_dkv_kr, ACL_FORMAT_FRACTAL_NZ),
+            preserve_storage=preserve_storage,
         )
-        self._store_fused_projection(
+        store_fused_projection(
+            self,
             "weight_uq_qr",
             torch_npu.npu_format_cast(weight_uq_qr.contiguous(), ACL_FORMAT_FRACTAL_NZ),
-            preserve_storage,
+            preserve_storage=preserve_storage,
         )
 
         self.mlapo_weight_quant_mode = 0 if is_native else 3
@@ -1605,10 +1595,15 @@ class AscendMLAImpl(MLAAttentionImpl):
         elif get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
             uq_scale = self.q_proj.weight_scale.data.transpose(0, 1).flatten(1)
             weight_scale = self.fused_qkv_a_proj.weight_scale.transpose(0, 1).flatten(1)
-            self._store_fused_projection("dequant_scale_w_uq_qr", uq_scale, preserve_storage)
-            self._store_fused_projection("dequant_scale_w_dq", weight_scale[: self.q_lora_rank, ...], preserve_storage)
-            self._store_fused_projection(
-                "dequant_scale_w_dkv_kr", weight_scale[self.q_lora_rank : kv_end, ...], preserve_storage
+            store_fused_projection(self, "dequant_scale_w_uq_qr", uq_scale, preserve_storage=preserve_storage)
+            store_fused_projection(
+                self, "dequant_scale_w_dq", weight_scale[: self.q_lora_rank, ...], preserve_storage=preserve_storage
+            )
+            store_fused_projection(
+                self,
+                "dequant_scale_w_dkv_kr",
+                weight_scale[self.q_lora_rank : kv_end, ...],
+                preserve_storage=preserve_storage,
             )
         else:
             self.dequant_scale_w_uq_qr = self.q_proj.weight_scale.data.to(torch.float).unsqueeze(0)
