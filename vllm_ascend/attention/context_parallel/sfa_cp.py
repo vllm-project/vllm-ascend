@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, NamedTuple, TypeVar
+from typing import Any, TypeVar
 
 import torch
 from vllm.config import VllmConfig
@@ -49,13 +49,19 @@ from vllm_ascend.utils import (
 )
 
 
-class DCPGatherContext(NamedTuple):
+@dataclass(slots=True)
+class DCPGatherContext:
     """State needed to finish an async DCP query or KV all-gather."""
 
     gathered: torch.Tensor
     handle: torch.distributed.Work | None
     restore_perm: tuple[int, ...] | None
     split_sizes: tuple[int, ...]
+
+    def wait(self) -> None:
+        if self.handle is not None:
+            self.handle.wait()
+            self.handle = None
 
 
 @dataclass
@@ -581,18 +587,39 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         if attn_metadata.dcp_context.kv_gather_block_ids is not None:
             self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
 
-    def _before_indexer(self, attn_metadata: M) -> None:
-        # The main KV history gather is asynchronous. Order it before the
-        # indexer's PCP cache-write gather so the two process groups do not
-        # run AIV collectives concurrently on shared ranks. Attention reads
-        # the gathered history later.
+    @staticmethod
+    def _has_pcp_prefill_for_o_proj(attn_metadata: M) -> bool:
+        # The query route merges the same rows on all PCP ranks, including draft verification.
+        assert isinstance(attn_metadata, AscendSFADCPMetadata)
+        context = attn_metadata.dcp_context
+        # For global prefill the DCP builder sets kv_gather_block_ids on every PCP rank so their weight modes agree.
+        return context is not None and context.kv_gather_block_ids is not None
+
+    def _prefetch_o_proj_in_preprocess(self) -> None:
+        """DCP defers the prefill weight gather until after the indexer."""
+
+    def _prefetch_o_proj_before_attention(self, attn_metadata: M) -> None:
+        projection = self._parallel_o_proj
+        if projection is None or not projection.uses_full_weight:
+            return
         assert isinstance(attn_metadata, AscendSFADCPMetadata)
         context = attn_metadata.dcp_context
         assert context is not None
-        if self.pcp_enabled and context.kv_gather_block_ids is not None and context.gather_context is not None:
-            handle = context.gather_context.handle
-            if handle is not None:
-                handle.wait()
+        # Shared-index layers can still have an outstanding main KV gather.
+        if context.gather_context is not None:
+            context.gather_context.wait()
+        # Every PCP rank must contribute its weight shard, even if it has no local query rows.
+        projection.all_gather_weights()
+
+    def _before_indexer(self, attn_metadata: M) -> None:
+        # Order the main gather before the indexer's PCP cache writes or sharded top-k.
+        assert isinstance(attn_metadata, AscendSFADCPMetadata)
+        context = attn_metadata.dcp_context
+        assert context is not None
+        if not self.pcp_enabled or context.gather_context is None:
+            return
+        if context.kv_gather_block_ids is not None or self._sharded_indexer:
+            context.gather_context.wait()
 
     @staticmethod
     def _has_prefill(attn_metadata: M) -> bool:
@@ -645,9 +672,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         if attn_metadata.num_actual_tokens == 0:
             # An empty receiver still supplies history, but has no attention
             # consumer to join the operation or retain its receive buffers.
-            context = attn_metadata.dcp_context.gather_context
-            if context.handle is not None:
-                context.handle.wait()
+            attn_metadata.dcp_context.gather_context.wait()
             attn_metadata.dcp_context.gather_context = None
 
     def _start_dcp_gather(
@@ -673,8 +698,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         context: DCPGatherContext,
         keep_view: bool = False,
     ) -> torch.Tensor:
-        if context.handle is not None:
-            context.handle.wait()
+        context.wait()
         gathered = context.gathered
         if context.restore_perm is not None:
             gathered = gathered.permute(context.restore_perm)

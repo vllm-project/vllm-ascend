@@ -18,11 +18,6 @@ msgstr ""
 "Plural-Forms: nplurals=1; plural=0;\n"
 "Generated-By: detect_po_changes.py\n"
 
-msgid ""
-"The following Qwen3-0.6B example has been validated using the default model "
-"loading configuration."
-msgstr "以下Qwen3-0.6B示例已使用默认模型加载配置验证通过。"
-
 msgid "If you see the following logs:"
 msgstr "如果您看到以下日志："
 
@@ -66,3 +61,8 @@ msgid ""
 msgstr ""
 "确认响应中 `choices[0].text` 包含非空生成文本。\n"
 "错误响应或空补全不能确认推理成功。"
+
+msgid ""
+"The following Qwen3-0.6B example has been validated using the default model "
+"loading configuration. Start the vLLM server with the following command:"
+msgstr "以下 Qwen3-0.6B 示例已使用默认模型加载配置验证通过。使用以下命令启动 vLLM 服务器："
