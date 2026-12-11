@@ -21,7 +21,6 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_flash_attn_precision.py: 50
   tests/e2e/pull_request/one_card/test_swiglu_mx_quant.py: 20
   tests/e2e/pull_request/one_card/test_hisparse_attention.py: 30
-  tests/e2e/pull_request/one_card/test_dsv41_hisparse_index_group_replay_a5.py: 20
   tests/e2e/pull_request/one_card/test_hisparse_int8.py: 50
   tests/e2e/pull_request/one_card/test_hisparse_int8_prolog.py: 60
   tests/e2e/pull_request/one_card/test_hisparse_integration.py: 40
