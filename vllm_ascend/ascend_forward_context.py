@@ -267,7 +267,6 @@ def set_ascend_forward_context(
 
 _mc2_tokens_capacity: int | None = None
 _reserved_mc2_mask: torch.Tensor | None = None
-_mrv2_prefill_mc2_mask: torch.Tensor | None = None
 
 
 def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len):
@@ -350,31 +349,14 @@ def get_standard_mc2_capacity(tp_size: int):
 
 def set_mc2_mask(vllm_config, device):
     global _reserved_mc2_mask
-    if _reserved_mc2_mask is None and is_moe_model(vllm_config):
+    if _reserved_mc2_mask is not None:
+        return
+    if is_moe_model(vllm_config):
         _reserved_mc2_mask = torch.zeros(
             vllm_config.scheduler_config.max_num_batched_tokens, dtype=torch.bool, device=device
         )
-
-
-def enable_read_only_prefill_mc2_mask() -> None:
-    """Reuse an immutable mask for a model that opted in to eager Prefill."""
-    global _mrv2_prefill_mc2_mask
-    if _reserved_mc2_mask is not None and _mrv2_prefill_mc2_mask is None:
-        capacity = _reserved_mc2_mask.numel()
-        device = _reserved_mc2_mask.device
-        _mrv2_prefill_mc2_mask = torch.arange(2 * capacity, device=device, dtype=torch.int32) < capacity
-
-
-def get_mrv2_prefill_mc2_mask(num_actual_tokens: int, padded_num_tokens: int) -> torch.Tensor | None:
-    mask = _mrv2_prefill_mc2_mask
-    if mask is None:
-        return None
-    # Slice a read-only True/False buffer at its boundary. Padded and ragged
-    # batches preserve the same mask values and capacity as the reserved mask.
-    capacity = mask.numel() // 2
-    length = min(padded_num_tokens, capacity)
-    start = capacity - min(num_actual_tokens, length)
-    return mask[start : start + length]
+    else:
+        _reserved_mc2_mask = None
 
 
 def get_mc2_mask():

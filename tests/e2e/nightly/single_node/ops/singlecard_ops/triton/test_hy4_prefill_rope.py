@@ -12,9 +12,7 @@ from vllm.v1.worker.gpu.mm.rope import RopeState
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.hy_v4_flash.model_state import fused_engram_hashes
-from vllm_ascend.models.hy_v4_flash.prefill import prepare_hy4_prefill_inputs
 from vllm_ascend.models.hy_v4_flash.rope import Hy4PrefillRopeState
-from vllm_ascend.worker.v2.block_table import AscendBlockTables
 
 
 @pytest.mark.skipif(not is_950(), reason="HY4 Prefill targets Ascend 950")
@@ -63,22 +61,11 @@ def test_hy4_linear_rope_matches_position_table():
     def tensors(values):
         return torch.tensor(values, dtype=torch.int32, device=device)
 
-    page_size = 128
-    pages = (context + page_size - 1) // page_size
-    tables = AscendBlockTables([page_size], 3, capacity, [pages], device)
-    for req in range(3):
-        tables.append_block_ids(req, (list(range(1 + req * pages, 1 + (req + 1) * pages)),), overwrite=True)
-    tables.apply_staged_writes()
     states = SimpleNamespace(
         all_token_ids=SimpleNamespace(gpu=torch.full((3, context), 7, dtype=torch.int32, device=device)),
         next_prefill_tokens=torch.empty((1, 3), dtype=torch.int32, device=device),
         prefill_len=SimpleNamespace(),
         num_computed_tokens=SimpleNamespace(),
-    )
-    buffers = SimpleNamespace(
-        input_ids=torch.empty(capacity, dtype=torch.int32, device=device),
-        positions=torch.empty(capacity, dtype=torch.int64, device=device),
-        seq_lens=torch.empty(3, dtype=torch.int32, device=device),
     )
 
     def initialize(slot, delta=None):
@@ -99,7 +86,7 @@ def test_hy4_linear_rope_matches_position_table():
             expected = reference.read_prefill_positions(req, len(prompt)).cpu()
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
-    def compare_batch(mapping, lengths, computed, *, pure_prefill):
+    def compare_batch(mapping, lengths, computed):
         states.prefill_len.gpu = tensors([len(prompt) for prompt in prompts])
         states.num_computed_tokens.gpu = tensors(computed)
         reqs = tensors(mapping)
@@ -116,12 +103,6 @@ def test_hy4_linear_rope_matches_position_table():
         expected = reference.get_positions(count).cpu()
         optimized.prepare_positions(*args)
         torch.testing.assert_close(optimized.get_positions(count).cpu(), expected, rtol=0, atol=0)
-        if pure_prefill:
-            prepare_hy4_prefill_inputs(
-                buffers, states, reqs, query_starts, tables=tables, num_tokens=count, rope=optimized
-            )
-            torch.testing.assert_close(optimized.get_positions(count).cpu(), expected, rtol=0, atol=0)
-
         hashes = []
         for rope in (reference, optimized):
             out = torch.empty((1, count, 4), dtype=torch.int32, device=device)
@@ -150,25 +131,25 @@ def test_hy4_linear_rope_matches_position_table():
     for req in range(3):
         initialize(req)
     publish_and_compare()
-    compare_batch([0], [1], [0, 0, 0], pure_prefill=True)
-    compare_batch([2, 0, 1], [4, 5, 4], [127795, 2, 9], pure_prefill=True)
-    compare_batch([1, 0, 2], [2, 7, 2], [127800, 8, 15], pure_prefill=True)  # Text chunks within media requests.
-    compare_batch([2, 0, 1], [1, 2, 1], [133118, len(image), len(video)], pure_prefill=False)
-    compare_batch([2, 0, 1], [1, 2, 1], [133120, len(image), len(video)], pure_prefill=False)
+    compare_batch([0], [1], [0, 0, 0])
+    compare_batch([2, 0, 1], [4, 5, 4], [127795, 2, 9])
+    compare_batch([1, 0, 2], [2, 7, 2], [127800, 8, 15])  # Text chunks within media requests.
+    compare_batch([2, 0, 1], [1, 2, 1], [133118, len(image), len(video)])
+    compare_batch([2, 0, 1], [1, 2, 1], [133120, len(image), len(video)])
 
     prompts[0], features[0] = image, image_features
     prompts[1], features[1] = text, []
     initialize(0)
     initialize(1)
     publish_and_compare()
-    compare_batch([1, 0], [3, 2], [4, 128000, 0], pure_prefill=True)
+    compare_batch([1, 0], [3, 2], [4, 128000, 0])
 
     initialize(1, delta=-2)
     publish_and_compare()
-    compare_batch([1], [3], [0, 128000, 0], pure_prefill=True)
+    compare_batch([1], [3], [0, 128000, 0])
 
     replacement = torch.arange(3 * len(text), dtype=torch.int32, device=device).reshape(3, -1)
     optimized.update_prefill_positions(1, replacement, 5)
     reference.update_prefill_positions(1, replacement, 5)
     publish_and_compare()
-    compare_batch([1], [3], [0, 128003, 0], pure_prefill=True)
+    compare_batch([1], [3], [0, 128003, 0])

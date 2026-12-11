@@ -74,8 +74,9 @@ The attention backend supplies the packed KV allocation and view callbacks;
 the Ascend worker supplies aligned backing storage. The backend reuses vLLM's
 allocator and checks the contiguous page layout required by C8 kernels and
 Mooncake. These callbacks preserve page strides, storage offsets and aliases.
-`prefill.py` prepares eager prompt batches. HY4 Prefill uses the standard vLLM
-sampler, including for greedy requests. `attention_ops.py` owns the layer
+HY4 uses the common runner for prompt tokens, positions, sequence lengths,
+logits indices, block tables, slot mappings and padding. Prefill uses the
+standard vLLM sampler, including for greedy requests. `attention_ops.py` owns the layer
 operators for both PD roles. The Prefill layer selects `PrefillAttentionOps`
 when it is constructed.
 
@@ -96,33 +97,18 @@ The MRV2 DFly speculator and ACLGraph manager live under
 `vllm_ascend/worker/v2/spec_decode/dfly/`. The draft layers and weight mapping
 live in `vllm_ascend/models/hy_v4_flash/dfly.py`.
 
-### Input preparation and CPU lengths
+### Model input preparation
 
-The shared runner invokes an optional model-owned batch preparer before its
-standard input preparation. HY4 keeps its eager Prefill buffers, extended
-input batch and Decode length policy in `prefill.py`; its graph manager owns
-the short/long graph choice. Models without a preparer retain the common path.
-The earlier hook is needed because the existing `ModelState.prepare_inputs`
-and upstream Prefill helper run after CPU length synchronization and input
-kernel launches, when avoiding that work is no longer possible.
+HY4 uses the existing `ModelState` hooks for model-specific inputs. The
+`prepare_inputs()` hook prepares lookback history, RoPE/Engram hashes and
+mapped Engram rows. Eager text Prefill reuses the embedding's rank-local
+lookup through that hook. `prepare_inputs_embeds()` handles multimodal
+embeddings and the existing Decode embedding preparation.
 
-DFly rejection sampling corrects computed lengths on the device. Short-context
-attention can supply CANN with host length lists, so the runner waits for an
-asynchronous device-to-host snapshot before preparing those inputs. Scheduler
-lengths alone are optimistic and cannot replace that snapshot.
-Even when both captures have no host updates, the host's short/long graph
-selection can still require corrected lengths near their validity boundary.
-
-For pure Decode on a captured FULL graph, HY4 can omit this wait once every
-request has a confirmed history beyond the maximum short-graph limit. A
-confirmed history is either the completed prompt or a CPU snapshot consumed
-after its event completed; it is never inferred from optimistic draft counts.
-Request removal, preemption and slot reuse discard the recorded history.
-The selected long graph must have no host-update tasks or length providers.
-PP, PCP, DCP, adaptive verification, sparse KV offload, eager and mixed batches
-keep the existing synchronization. Snapshot production remains active so a
-subsequent batch requiring host inputs can still consume current exact lengths.
-This changes submission policy without changing attention or KV kernels.
+Batch construction and speculative CPU length corrections follow the common
+Ascend runner. Attention metadata and graph selection consume those lengths
+before the model input hooks run. The backend callbacks above preserve the
+packed page contract while reusing the common vLLM allocator.
 
 ## Mixed serving
 

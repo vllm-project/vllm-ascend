@@ -13,12 +13,3 @@ entries:
     model: hy4-flash
     hardware:
       - 950DT
-  - category: performance
-    text: >-
-      Compatible FULL DFly Decode batches on Ascend 950DT avoid blocking CPU
-      length-snapshot waits once all requests have confirmed history beyond
-      the short-context graph limit. Selection is automatic; mixed batches
-      and paths requiring host inputs retain synchronization.
-    model: hy4-flash
-    hardware:
-      - 950DT
