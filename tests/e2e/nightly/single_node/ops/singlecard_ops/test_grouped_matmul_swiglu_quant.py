@@ -210,7 +210,10 @@ def _check_v2(out_pair, cpu, counts: torch.Tensor) -> None:
     if valid == 0:
         torch.npu.synchronize()
         return
-    golden_out, golden_scale = gmm_swiglu_quant_golden_a8_w4(*cpu, counts.cumsum(0))
+    x_cpu, w_cpu, w_scale_cpu, x_scale_cpu, bias_cpu = cpu
+    golden_out, golden_scale = gmm_swiglu_quant_golden_a8_w4(
+        x_cpu, w_cpu, w_scale_cpu, x_scale_cpu, bias_cpu, counts.cumsum(0)
+    )
     torch.testing.assert_close(out[:valid].cpu(), golden_out[:valid], atol=1, rtol=0.005)
     torch.testing.assert_close(out_scale[:valid].cpu(), golden_scale[:valid], atol=1e-4, rtol=0.005)
 
