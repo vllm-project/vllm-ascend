@@ -2277,9 +2277,6 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
 
 def _validate_fa3_common_constraints(config, selector) -> bool:
     """Validate the selected layer's attention properties and FA3 availability."""
-    if config is None or config.model_config is None:
-        return False
-
     from vllm.v1.attention.backend import AttentionType
 
     return (
@@ -2336,9 +2333,10 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
     if (
         model_tag == "dspark_head"
-        and getattr(target_hf_config, "model_type", None) == "kimi_k31"
         and profile.supports(HardwareCapability.PAGED_GQA_FLASH_ATTN_NPU_3)
+        and getattr(target_hf_config, "supports_dspark_device_length_flash_attn", False) is True
     ):
+        # Validate the draft layer independently of the target's C8 cache.
         return _validate_fa3_common_constraints(config, selector)
 
     local_glm_dflash = (

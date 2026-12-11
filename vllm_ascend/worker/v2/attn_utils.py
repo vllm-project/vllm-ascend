@@ -2115,12 +2115,12 @@ def _reshape_kv_cache_v2(
                         raw_cache, k_shape, v_shape, k_dtype, page_stride_bytes, num_blocks_per_kv_block
                     )
                 elif (
-                    is_draft
-                    and isinstance(kv_cache_spec, SlidingWindowSpec)
-                    and getattr(group.backend, "uses_contiguous_cache_components", False)
+                    isinstance(kv_cache_spec, SlidingWindowSpec)
+                    and kv_cache_spec.is_draft
+                    and group.backend.full_cls_name()
+                    == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
                 ):
-                    if kv_cache_spec.page_size_padded is not None:
-                        raise ValueError("Contiguous draft K/V requires unpadded kernel blocks.")
+                    # ScatterPaKvCache writes to separate contiguous K/V destinations.
                     key, value = raw_cache.view(k_dtype).split((math.prod(k_shape), math.prod(v_shape)))
                     k_cache, v_cache = key.view(k_shape), value.view(v_shape)
                 else:

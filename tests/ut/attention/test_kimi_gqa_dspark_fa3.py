@@ -18,7 +18,8 @@ from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
     [
         ({}, True),
         ({"head_size": 128}, True),
-        ({"model_type": "other"}, False),
+        ({"model_type": "kimi-k31"}, True),
+        ({"supports_device_lengths": False}, False),
         ({"device": AscendDeviceType.A2}, False),
         ({"device": AscendDeviceType.A5}, False),
         ({"model_tag": "backbone"}, False),
@@ -38,6 +39,7 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
         "has_config": True,
         "has_spec": True,
         "model_type": KimiK31Config.model_type,
+        "supports_device_lengths": KimiK31Config.supports_dspark_device_length_flash_attn,
         "head_size": 64,
         "dtype": torch.bfloat16,
         "kv_cache_dtype": "bfloat16",
@@ -50,6 +52,7 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
         hf_config=SimpleNamespace(
             architectures=["KimiK31ForConditionalGeneration"],
             model_type=options["model_type"],
+            supports_dspark_device_length_flash_attn=options["supports_device_lengths"],
         ),
     )
     config = SimpleNamespace(
@@ -94,8 +97,8 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
     assert ("flash_attention_v3" in backend) is expected
 
 
-@pytest.mark.parametrize("hnd", [False, True])
-def test_fa3_sliding_draft_kv_has_independent_contiguous_planes(monkeypatch, hnd):
+@pytest.mark.parametrize("hnd,use_fa3", [(False, True), (True, True), (False, False)])
+def test_sliding_draft_kv_layout_follows_selected_backend(monkeypatch, hnd, use_fa3):
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
@@ -113,7 +116,13 @@ def test_fa3_sliding_draft_kv_has_independent_contiguous_planes(monkeypatch, hnd
     )
     item_shape = (2, 128, 64) if hnd else (128, 2, 64)
     raw = torch.zeros((2, num_blocks, *item_shape), dtype=spec.dtype)
+    backend_name = (
+        ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+        if use_fa3
+        else ("vllm_ascend.attention.attention_v1", "AscendAttentionBackend")
+    )
     backend = SimpleNamespace(
+        full_cls_name=lambda: backend_name,
         uses_contiguous_cache_components=True,
         get_kv_cache_shape=lambda *_: raw.shape,
     )
@@ -131,9 +140,12 @@ def test_fa3_sliding_draft_kv_has_independent_contiguous_planes(monkeypatch, hnd
         shared_kv_cache_layers={},
         kv_cache_config=cache_config,
     )[layer_name]
-    assert key.is_contiguous() and value.is_contiguous()
-    assert value.data_ptr() - key.data_ptr() == key.numel() * raw.element_size()
+    assert key.is_contiguous() is use_fa3
+    assert value.is_contiguous() is use_fa3
+    planes = raw if use_fa3 else raw.view(num_blocks, 2, *item_shape).transpose(0, 1)
+    assert key.data_ptr() == planes[0].data_ptr()
+    assert value.data_ptr() == planes[1].data_ptr()
     key[1].fill_(7)
     value[2].fill_(-9)
-    assert torch.all(raw[0, 1] == 7) and torch.all(raw[1, 2] == -9)
-    assert torch.count_nonzero(raw[1, :2]) == 0
+    assert torch.all(planes[0, 1] == 7) and torch.all(planes[1, 2] == -9)
+    assert torch.count_nonzero(planes[1, :2]) == 0
