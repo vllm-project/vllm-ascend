@@ -164,6 +164,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
       --host 0.0.0.0 \
       --port 8000 \
+      --distributed-executor-backend mp \
       --served-model-name qwen3.6 \
       --trust-remote-code \
       --quantization ascend \
@@ -232,6 +233,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
       --host 0.0.0.0 \
       --port 8000 \
+      --distributed-executor-backend mp \
       --data-parallel-size 1 \
       --tensor-parallel-size 2 \
       --enable-expert-parallel \
@@ -277,6 +279,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
       --host 127.0.0.1 \
       --port 8080 \
+      --distributed-executor-backend mp \
       --tensor-parallel-size 2 \
       --gpu-memory-utilization 0.90 \
       --max-num-seqs 16 \
@@ -371,6 +374,7 @@ export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-pack
 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --host "$local_ip" \
   --port 30060 \
+  --distributed-executor-backend mp \
   --served-model-name qwen3.6 \
   --trust-remote-code \
   --quantization ascend \
@@ -461,6 +465,7 @@ export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-pack
 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --host "$local_ip" \
   --port 30050 \
+  --distributed-executor-backend mp \
   --served-model-name qwen3.6 \
   --trust-remote-code \
   --quantization ascend \
