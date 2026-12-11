@@ -1,5 +1,7 @@
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +21,7 @@ from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set
 from vllm.model_executor.offloader.base import create_offloader as create_vllm_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
@@ -557,12 +560,11 @@ def test_execute_model_skips_dp_coordination_when_safe():
     mock_execute_model.assert_called_once()
 
 
-@pytest.mark.parametrize("dummy", [False, True])
 @pytest.mark.parametrize(
     "dp_size,ep,moe,expect_vote",
     [(2, True, True, True), (2, True, False, False), (2, False, True, False), (1, True, True, False)],
 )
-def test_draft_dp_vote(monkeypatch, dummy, dp_size, ep, moe, expect_vote):
+def test_draft_dp_vote(monkeypatch, dp_size, ep, moe, expect_vote):
     runner = _make_runner()
     runner.parallel_config = SimpleNamespace(data_parallel_size=dp_size, enable_expert_parallel=ep)
     runner.speculative_config = SimpleNamespace(draft_model_config=object())
@@ -574,8 +576,45 @@ def test_draft_dp_vote(monkeypatch, dummy, dp_size, ep, moe, expect_vote):
     monkeypatch.setattr(f"{module}.requires_lmhead_dp_sync", lambda config: False)
     monkeypatch.setattr(f"{module}.skip_dp_coordination", skip)
     with patch.object(GPUModelRunner, "execute_model", return_value=None):
-        runner.execute_model(step, dummy_run=dummy)
+        runner.execute_model(step)
     assert skip.called == (not expect_vote)
+
+
+def test_idle_and_busy_dp_ranks_continue_moe_draft(monkeypatch):
+    # Each thread runs one DP rank. Keep the real Ascend coordination scope
+    # and upstream vote, with a two-rank CPU group in place of the model.
+    store = torch.distributed.HashStore()
+    rank_group = ContextVar("rank_group")
+    module = "vllm_ascend.worker.v2.model_runner"
+    monkeypatch.setattr("vllm_ascend.utils._IS_DRAFTER_MOE_MODEL", True)
+    monkeypatch.setattr(f"{module}.should_skip_allreduce_across_dp_group", lambda config: True)
+    monkeypatch.setattr(f"{module}.requires_lmhead_dp_sync", lambda config: False)
+    monkeypatch.setattr(dp_utils, "get_dp_group", rank_group.get)
+
+    def vote(runner, step, **kwargs):
+        desc = dp_utils.BatchExecutionDescriptor(cg_mode=CUDAGraphMode.NONE, num_tokens=4, num_reqs=1)
+        _, state = dp_utils.sync_cudagraph_and_dp_padding(
+            None, desc, 4, 1, 4, runner.dp_size, runner.dp_rank, allow_skip_drafts=step.skip_drafts
+        )
+        return state.skip_drafts
+
+    monkeypatch.setattr(GPUModelRunner, "execute_model", vote)
+
+    def run_rank(rank):
+        group = torch.distributed.ProcessGroupGloo(store, rank, 2, timedelta(seconds=15))
+        rank_group.set(SimpleNamespace(cpu_all_reduce_=lambda tensor: group.allreduce(tensor).wait()))
+        runner = _make_runner()
+        runner.parallel_config = SimpleNamespace(
+            data_parallel_rank=rank, data_parallel_size=2, enable_expert_parallel=True
+        )
+        runner.speculative_config = SimpleNamespace(draft_model_config=object())
+        idle = rank == 1
+        step = SimpleNamespace(total_num_scheduled_tokens=4, num_scheduled_tokens={"req": 4}, skip_drafts=idle)
+        return runner.execute_model(step, dummy_run=idle)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        skip_drafts = list(pool.map(run_rank, (0, 1)))
+    assert skip_drafts == [False, False]
 
 
 def test_full_decode_only_keeps_graph_descriptor_request_count():
