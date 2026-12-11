@@ -39,7 +39,7 @@ hardware_notes:
       Use the vLLM Ascend `v0.34.0rc1-a5` image shown in the Docker tab.
       Mount the checkpoint at the same absolute path on every node and use
       that path in each serving command. Check the driver and verify
-      that `cann_ops_transformer` and `fastokens>=0.3.6` are available in
+      that `cann_ops_transformer` and `fastokens>=0.3.5` are available in
       each worker container. For PD, first run
       `export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` in every launch
       shell so Docker can pass the JSON value to each worker unchanged.
