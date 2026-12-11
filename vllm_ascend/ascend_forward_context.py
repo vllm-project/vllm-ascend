@@ -16,6 +16,7 @@ from vllm_ascend.device.hardware_profile import (
     MoECommPolicy,
     get_current_hardware_profile,
 )
+from vllm_ascend.device.topology import mc2_group_spans_unverified_hccs_layout
 from vllm_ascend.quantization.quant_type import A5_SUPPORT_MEGA_MOE_QUANT_TYPES, QuantType
 from vllm_ascend.utils import (
     get_pcp_profile_num_tokens,
@@ -387,6 +388,17 @@ def _select_capacity_and_expert_density_moe_comm_method(
         and ep_world_size >= 16
         and (num_tokens is None or num_tokens <= mc2_tokens_capacity)
     ):
+        if mc2_group_spans_unverified_hccs_layout():
+            # Plain MC2 deadlocks on single-host multi-HCCS-ring layouts
+            # (#20051): fall back to ALLGATHER. Force MC2 back with
+            # additional_config.moe_comm_method == "mc2" if you know better.
+            logger.warning_once(
+                "EP group spans multiple HCCS rings on a single host; plain "
+                "MC2 is not verified on this topology (#20051), falling back "
+                "to ALLGATHER for it. To override: "
+                "additional_config.moe_comm_method = 'mc2'."
+            )
+            return MoECommType.ALLGATHER
         return MoECommType.MC2
     return MoECommType.ALLGATHER
 

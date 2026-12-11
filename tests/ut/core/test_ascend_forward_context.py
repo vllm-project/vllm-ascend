@@ -22,6 +22,9 @@ def reset_mc2_tokens_capacity(monkeypatch):
             enable_prefill_mc2=False, enable_fused_mc2=0, megamoe_shared_expert_fusion=False, moe_comm_method="auto"
         ),
     )
+    # Default to a verified topology: tests that exercise the HCCS guard
+    # override this with their own monkeypatch.
+    monkeypatch.setattr(afc, "mc2_group_spans_unverified_hccs_layout", lambda: False)
 
 
 def _make_vllm_config(
@@ -364,6 +367,50 @@ def test_select_moe_comm_method_override_loses_to_lora_ep(monkeypatch):
     vllm_config.lora_config = SimpleNamespace(max_lora_rank=16)
 
     assert afc.select_moe_comm_method(128, vllm_config) == MoECommType.ALLTOALL
+
+
+def test_select_moe_comm_method_a2_hccs_guard_downgrades_unverified_layout(monkeypatch):
+    """Single-host multi-HCCS-ring EP layouts (#20051) fall back to ALLGATHER
+    inside the auto path, before returning MC2."""
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A2,
+        capacity=128,
+        ep_world_size=16,
+    )
+    monkeypatch.setattr(afc, "mc2_group_spans_unverified_hccs_layout", lambda: True)
+    vllm_config = _make_vllm_config(world_size=16, num_experts=128)
+
+    assert afc.select_moe_comm_method(128, vllm_config) == MoECommType.ALLGATHER
+
+
+def test_select_moe_comm_method_a2_hccs_guard_passes_verified_layout(monkeypatch):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A2,
+        capacity=128,
+        ep_world_size=16,
+    )
+    monkeypatch.setattr(afc, "mc2_group_spans_unverified_hccs_layout", lambda: False)
+    vllm_config = _make_vllm_config(world_size=16, num_experts=128)
+
+    assert afc.select_moe_comm_method(128, vllm_config) == MoECommType.MC2
+
+
+def test_select_moe_comm_method_hccs_guard_loses_to_mc2_override(monkeypatch):
+    """moe_comm_method == "mc2" short-circuits before the selector, so the
+    guard never blocks an explicit user override."""
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A2,
+        capacity=128,
+        ep_world_size=16,
+        moe_comm_method="mc2",
+    )
+    monkeypatch.setattr(afc, "mc2_group_spans_unverified_hccs_layout", lambda: True)
+    vllm_config = _make_vllm_config(world_size=16, num_experts=128)
+
+    assert afc.select_moe_comm_method(128, vllm_config) == MoECommType.MC2
 
 
 @pytest.mark.parametrize(
