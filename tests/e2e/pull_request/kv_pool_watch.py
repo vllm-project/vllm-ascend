@@ -754,7 +754,10 @@ def run_pool_ab(
     perf_shared_tokens: int | None = None,
     perf_seed_block_tokens: int = 0,
     max_tokens: int = POOL_MAX_TOKENS,
-    token_identity: bool = True,
+    # Off by default: a speculative hit path recomputes only the tail, so
+    # pool-hit and local-hit tokens diverge deterministically even when the pool
+    # returns the right KV. Cases without speculative decoding pass True.
+    token_identity: bool = False,
     perf_reset_local: bool = False,
     perf_seed_concurrency: bool = False,
     perf_assert_equal_hits: bool = False,
