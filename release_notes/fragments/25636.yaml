@@ -1,0 +1,6 @@
+pr: 25636
+entries:
+  - category: bugfix
+    text: >-
+      The Responses API now honors `min_tokens` on Ascend with vLLM 0.34.
+      Previously, generation could stop at EOS before the requested minimum.
