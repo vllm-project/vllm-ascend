@@ -1,0 +1,11 @@
+pr: 25423
+entries:
+  - category: breaking
+    hardware: [A3]
+    text: >-
+      On Ascend A3, MemCache KV pools configured through AscendStoreConnector
+      now require a standalone LocalService. Workers that contribute pool
+      memory or enable local SSD offload fail at startup. Before upgrading,
+      start a separate LocalService and set the worker's
+      `ock.mmc.local_service.dram.size` and `ock.mmc.local_service.hbm.size`
+      to `0GB` and `ock.mmc.local_service.storage.enabled` to `false`.

@@ -71,7 +71,7 @@ def test_memcache_kv_pool_matches_uncached_output(tmp_path, use_layerwise: bool)
             "meta": {"ock.mmc.log_level": "error"},
             "local": {
                 "ock.mmc.log_level": "error",
-                "ock.mmc.local_service.world_size": 1,
+                "ock.mmc.local_service.world_size": 2,
                 "ock.mmc.local_service.protocol": "device_sdma",
                 "ock.mmc.local_service.dram.size": "256MB",
             },
