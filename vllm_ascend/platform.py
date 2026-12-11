@@ -2423,6 +2423,30 @@ def _reset_b1_attn_backend_cache(ascend_config) -> None:
         cache_clear()
 
 
+def _b1_declared_verify_signatures(model_config) -> set[tuple[int, bool]]:
+    """Return the layer classes the model adapter declares safe for B1.
+
+    Backend selection and the KV-cache spec are computed before any request
+    metadata exists, so the declaration must come from the checkpoint config,
+    never from ``mm_prefix_range``. Only the Gemma4 adapter exposes this
+    contract today; every other architecture must keep the default backend.
+    """
+    if model_config is None:
+        return set()
+    architectures = tuple(getattr(model_config, "architectures", None) or ())
+    if not any(architecture.startswith("Gemma4") for architecture in architectures):
+        return set()
+
+    from vllm_ascend.models.gemma4_mm import b1_causal_only_verify_signatures
+
+    return b1_causal_only_verify_signatures(model_config)
+
+
+def _b1_capability_declared(model_config, attn_selector_config) -> bool:
+    signature = (attn_selector_config.head_size, bool(attn_selector_config.has_sliding_window))
+    return signature in _b1_declared_verify_signatures(model_config)
+
+
 def _want_b1_paged_verify(attn_selector_config) -> bool:
     """Select the B1 paged-verify backend for the exact geometry it serves.
 
@@ -2453,6 +2477,8 @@ def _want_b1_paged_verify(attn_selector_config) -> bool:
     vllm_config = get_current_vllm_config_or_none()
     if vllm_config is None:
         return False
+    if not _b1_capability_declared(getattr(vllm_config, "model_config", None), attn_selector_config):
+        return False
     spec_cfg = vllm_config.speculative_config
     if spec_cfg is None:
         return False
@@ -2473,11 +2499,10 @@ def _want_b1_paged_verify(attn_selector_config) -> bool:
         return False
     if attn_selector_config.attn_type != AttentionType.DECODER:
         return False
-    # use_mm_prefix is deliberately allowed: Gemma4 sets is_mm_prefix_lm on the
-    # whole model, but clears mm_prefix_range for every non-sliding layer each
-    # forward (plain causal masking), and the B1 op only ever captures uniform
-    # k+1 decode verify steps. Adaptive verification, in contrast, makes the
-    # decode graphs varlen, which the uniform k+1 capture contract cannot serve.
+    # use_mm_prefix is allowed only when the model adapter declares this layer
+    # class causal-only (see _b1_capability_declared); the B1 op only captures
+    # uniform k+1 decode verify steps. Adaptive verification, in contrast,
+    # makes the decode graphs varlen, which that contract cannot serve.
     if (
         attn_selector_config.use_mla
         or attn_selector_config.use_sparse

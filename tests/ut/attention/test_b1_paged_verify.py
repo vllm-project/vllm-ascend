@@ -242,16 +242,32 @@ def _gemma4_selector(**overrides):
         kv_cache_dtype="auto",
         block_size=128,
         attn_type=overrides.pop("attn_type", AttentionType.DECODER),
+        use_mm_prefix=overrides.pop("use_mm_prefix", True),
         **overrides,
     )
 
 
-def _speculative_config(dynamic: bool = False):
+def _model_config(architecture: str = "Gemma4ForConditionalGeneration", **text_overrides):
+    """Checkpoint config used by the capability-declaration tests."""
+    text_config = SimpleNamespace(
+        use_bidirectional_attention=text_overrides.pop("use_bidirectional_attention", "vision"),
+        global_head_dim=text_overrides.pop("global_head_dim", 512),
+        head_dim=text_overrides.pop("head_dim", 256),
+        layer_types=text_overrides.pop("layer_types", ["sliding_attention", "full_attention"]),
+    )
     return SimpleNamespace(
+        architectures=[architecture],
+        hf_config=SimpleNamespace(model_type="gemma4", text_config=text_config),
+    )
+
+
+def _speculative_config(dynamic: bool = False, model_config=None):
+    return SimpleNamespace(
+        model_config=_model_config() if model_config is None else model_config,
         speculative_config=SimpleNamespace(
             num_speculative_tokens=3,
             uses_dynamic_speculative_decoding=lambda: dynamic,
-        )
+        ),
     )
 
 
@@ -396,3 +412,51 @@ def test_config_hook_drops_stale_backend_cache_for_dynamic_speculation(b1_enable
             dynamic_backend = attn_selector._cached_get_attn_backend(**cache_kwargs)
 
         assert not issubclass(dynamic_backend, attention_v2_b1.AscendB1AttentionBackend)
+
+
+def test_gemma4_adapter_declares_the_causal_only_global_layer_class():
+    from vllm_ascend.models.gemma4_mm import b1_causal_only_verify_signatures
+
+    assert b1_causal_only_verify_signatures(_model_config()) == {(512, False)}
+
+
+def test_gemma4_adapter_does_not_declare_sliding_layers():
+    from vllm_ascend.models.gemma4_mm import b1_causal_only_verify_signatures
+
+    signatures = b1_causal_only_verify_signatures(_model_config())
+    assert (256, True) not in signatures
+    # Same head size, but the sliding class is a different layer class.
+    assert (512, True) not in signatures
+
+
+def test_gemma4_all_bidirectional_mode_declares_no_causal_only_layer():
+    from vllm_ascend.models.gemma4_mm import b1_causal_only_verify_signatures
+
+    signatures = b1_causal_only_verify_signatures(_model_config(use_bidirectional_attention="all"))
+    assert signatures == set()
+
+
+def test_want_b1_paged_verify_rejects_undeclared_model_with_the_same_geometry(b1_enabled):
+    from vllm_ascend import platform
+
+    model_config = _model_config(architecture="SomeOtherForCausalLM")
+    with (
+        patch(
+            "vllm.config.get_current_vllm_config_or_none",
+            return_value=_speculative_config(model_config=model_config),
+        ),
+        patch("vllm_ascend.utils.is_950", return_value=False),
+    ):
+        assert platform._want_b1_paged_verify(_gemma4_selector()) is False
+
+
+def test_want_b1_paged_verify_keeps_b1_for_the_declared_geometry(b1_enabled):
+    from vllm_ascend import platform
+
+    with (
+        patch("vllm.config.get_current_vllm_config_or_none", return_value=_speculative_config()),
+        patch("vllm_ascend.utils.is_950", return_value=False),
+    ):
+        assert platform._want_b1_paged_verify(_gemma4_selector()) is True
+        # Same head size, but sliding layers are not part of the declaration.
+        assert platform._want_b1_paged_verify(_gemma4_selector(has_sliding_window=True)) is False
