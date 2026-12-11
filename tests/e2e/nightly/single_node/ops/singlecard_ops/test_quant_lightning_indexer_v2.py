@@ -456,6 +456,7 @@ def test_qli_adaptive_topk_boundaries(topk, ratio, mode):
 @pytest.mark.parametrize(
     "arch,enable_dcp,initialize_outputs",
     [
+        pytest.param(AscendDeviceType.A2, True, True, id="a2-int8-dcp"),
         pytest.param(AscendDeviceType.A3, False, True, id="a3-int8"),
         pytest.param(AscendDeviceType.A3, True, True, id="a3-int8-dcp"),
         pytest.param(AscendDeviceType.A3, True, False, id="a3-int8-dcp-no-fill"),
