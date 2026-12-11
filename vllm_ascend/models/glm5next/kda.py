@@ -33,12 +33,14 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
@@ -382,6 +384,21 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             num_spec=self.num_spec,
         )
 
+    def _init_chunked_verify_workspace(self, max_num_seqs: int) -> KDAChunkedVerifyWorkspace | None:
+        if self.pcp_size != 1:
+            return None
+        if not get_current_hardware_profile().supports(HardwareCapability.KDA_CHUNKED_VERIFY):
+            return None
+        if self.get_state_dtype()[1] != torch.bfloat16:
+            return None
+
+        workspace = KDAChunkedVerifyWorkspace.for_worker(
+            max_num_seqs, self.local_num_heads, self.A_log.device, window=self.num_spec + 1
+        )
+        if workspace is not None:
+            logger.info_once("Enabled KDA RecoverSSM chunked verification for MTP%d.", self.num_spec)
+        return workspace
+
     def __init__(
         self,
         config: Glm5NextTextConfig,
@@ -497,13 +514,16 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # Defer it until the worker has selected its device.
             from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords as KDARecords
 
+            max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+            chunked_workspace = self._init_chunked_verify_workspace(max_num_seqs)
             self.recoverssm_records = KDARecords.allocate(
-                vllm_config.scheduler_config.max_num_seqs,
+                max_num_seqs,
                 self.local_num_heads,
                 self.num_spec + 1,
                 self.head_dim,
                 vllm_config.model_config.dtype,
                 self.A_log.device,
+                chunked_workspace=chunked_workspace,
             )
 
         self.g_b_proj = column_linear(
@@ -860,7 +880,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     self.num_spec + 1,
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
-                    store_raw_gate=records.decay_cache is None,
+                    chunked_workspace=records.chunked_workspace,
                 )
             else:
                 spec_output = recurrent_kda(

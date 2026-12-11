@@ -32,9 +32,9 @@ def _layer_norm_fwd_1pass_kernel_npu(
     Z,  # pointer to the other branch
     Mean,  # pointer to the mean
     Rstd,  # pointer to the 1/std
-    stride_x_row,  # how much to increase the pointer when moving by 1 row
-    stride_y_row,
-    stride_z_row,
+    stride_x_row: tl.int64,  # how much to increase the pointer when moving by 1 row
+    stride_y_row: tl.int64,
+    stride_z_row: tl.int64,
     M,  # number of rows in X
     N,  # number of columns in X
     eps,  # epsilon to avoid division by zero

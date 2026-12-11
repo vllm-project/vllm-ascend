@@ -33,7 +33,7 @@ from vllm_ascend.distributed.eplb.tensor_ops import make_allgather_mask
 from vllm_ascend.ops.fused_moe import routed_experts as experts
 from vllm_ascend.quantization.methods.w8a8 import w8a8_mxfp8 as mxfp8
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.utils import pad_num_tokens
+from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import draft_metadata_request_count
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
@@ -542,18 +542,24 @@ def test_prefill_forwards_skip_sample_on_main(skip_sample):
     assert speculator._lmhead_pad_size is None
 
 
-def test_build_uniform_attn_metadata_sets_decode_only():
-    """Test uniform attention metadata is marked decode-only."""
+def _make_decode_speculator() -> AscendTargetDependentARSpeculator:
+    """Bare speculator pre-wired for decode-only metadata build tests."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=MagicMock(return_value=None))
     speculator.model_state = object()
-    metadata = SimpleNamespace(attn_state=None)
-    speculator.arange_np = np.arange(3, dtype=np.int32)
     speculator.input_batch = SimpleNamespace(is_prefilling_np=np.array([False, False]))
     speculator.input_buffers = SimpleNamespace(positions=torch.tensor([0, 1]))
     speculator.use_dcp = False
     speculator.draft_vllm_config = SimpleNamespace(parallel_config=object())
     speculator._update_decode_attn_metadata = MagicMock()
+    return speculator
+
+
+def test_build_uniform_attn_metadata_sets_decode_only():
+    """Test uniform attention metadata is marked decode-only."""
+    speculator = _make_decode_speculator()
+    metadata = SimpleNamespace(attn_state=None)
+    speculator.arange_np = np.arange(3, dtype=np.int32)
     batch_desc = SimpleNamespace(num_tokens=2)
     seq_lens = torch.tensor([10, 20], dtype=torch.int32)
 
@@ -588,15 +594,8 @@ def test_build_uniform_attn_metadata_sets_decode_only():
 
 def test_build_attn_metadata_sets_decode_only():
     """Test attention metadata is marked decode-only."""
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    speculator._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=MagicMock(return_value=None))
-    speculator.model_state = object()
+    speculator = _make_decode_speculator()
     metadata = SimpleNamespace(attn_state=None)
-    speculator.input_batch = SimpleNamespace(is_prefilling_np=np.array([False, False]))
-    speculator.input_buffers = SimpleNamespace(positions=torch.tensor([0, 1]))
-    speculator.use_dcp = False
-    speculator.draft_vllm_config = SimpleNamespace(parallel_config=object())
-    speculator._update_decode_attn_metadata = MagicMock()
     batch_desc = SimpleNamespace(num_tokens=2)
     query_start_loc_np = np.array([0, 1, 2], dtype=np.int32)
     seq_lens = torch.tensor([10, 20], dtype=torch.int32)
@@ -633,7 +632,7 @@ def test_build_attn_metadata_sets_decode_only():
 
 def test_build_attn_metadata_delegates_offload_kwargs_once():
     """Pass the helper's exact result to the factory before the parent build."""
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator = _make_decode_speculator()
     offload_kwargs = {"req_ids_tensor": torch.tensor([7, 8]), "copy_sfa_draft_index": 1}
     calls = []
 
@@ -652,11 +651,6 @@ def test_build_attn_metadata_delegates_offload_kwargs_once():
 
     build_kwargs = MagicMock(side_effect=prepare)
     speculator._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=build_kwargs)
-    speculator.model_state = object()
-    speculator.input_batch = SimpleNamespace(is_prefilling_np=np.array([False, False]))
-    speculator.input_buffers = SimpleNamespace(positions=torch.tensor([0, 1]))
-    speculator.use_dcp = False
-    speculator.draft_vllm_config = SimpleNamespace(parallel_config=object())
     batch_desc = SimpleNamespace(num_tokens=2)
     query_start = np.array([0, 1, 2], dtype=np.int32)
     seq_lens = torch.tensor([10, 20], dtype=torch.int32)
@@ -702,12 +696,13 @@ def test_build_draft_attn_metadatas_decode_updates_each_step():
     assert speculator._update_decode_attn_metadata.call_count == 2
 
 
-def test_init_decode_draft_attn_metadatas_sparse_attention():
-    """Test draft decode metadata initialization for sparse attention."""
+def test_draft_decode_skips_host_metadata_updates():
+    """Device-managed metadata does not expose host FIA lengths."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    for architecture in ("DSA", "SFA"):
+    for architecture in ("DSA", "SFA", "FA3"):
         speculator.attn_architecture = architecture
         assert speculator._init_decode_draft_attn_metadatas({"draft": object()}, 4) == []
+        speculator._update_decode_attn_metadata({"draft": object()}, 1)
 
 
 def test_init_decode_draft_attn_metadatas_gqa():
@@ -846,11 +841,18 @@ def test_build_fia_params_mla_dcp_decode_uses_local_lengths():
 
 def test_set_attn_detects_architecture():
     """Test detection of the attention architecture."""
+
+    class FA3Backend:
+        @staticmethod
+        def full_cls_name():
+            return "vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend"
+
     cases = [
         (AscendDSABackend, "DSA"),
         (AscendMLABackend, "MLA"),
         (AscendSFABackend, "SFA"),
         (AscendAttentionBackend, "GQA"),
+        (FA3Backend, "FA3"),
     ]
     for backend, expected in cases:
         speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
@@ -893,6 +895,7 @@ def test_capture_single_step_only_captures_prefill():
     speculator.kv_cache_config = object()
     speculator.pcp_manager = None
     speculator.num_speculative_steps = 1
+    speculator.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=1)
     with patch(
         "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.build_attn_metadata_wrapper",
         return_value=nullcontext(),
@@ -904,8 +907,9 @@ def test_capture_single_step_only_captures_prefill():
     speculator.decode_cudagraph_manager.capture.assert_not_called()
 
 
-def test_capture_multi_step_captures_decode():
-    """Test multi-step capture includes the decode graph."""
+@pytest.mark.parametrize("verification_width", [3] if vllm_version_is("0.34.0") else [3, 0])
+def test_capture_multi_step_respects_target_verification(verification_width):
+    """A prefill producer can keep a multi-step drafter but verify no drafts."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator.last_token_indices = MagicMock()
     speculator.idx_mapping = torch.ones(2, dtype=torch.int32)
@@ -922,6 +926,7 @@ def test_capture_multi_step_captures_decode():
     speculator.kv_cache_config = object()
     speculator.pcp_manager = None
     speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=verification_width)
     speculator._eplb_source_is_padding = torch.zeros(8, dtype=torch.bool)
     with patch(
         "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.build_attn_metadata_wrapper",
@@ -930,7 +935,10 @@ def test_capture_multi_step_captures_decode():
         speculator.capture()
     assert speculator._eplb_source_is_padding.all()
     speculator.prefill_cudagraph_manager.capture.assert_called_once()
-    speculator.decode_cudagraph_manager.capture.assert_called_once()
+    if verification_width == 0:
+        speculator.decode_cudagraph_manager.capture.assert_not_called()
+    else:
+        speculator.decode_cudagraph_manager.capture.assert_called_once()
 
 
 @pytest.mark.parametrize(
