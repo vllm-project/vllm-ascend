@@ -308,7 +308,7 @@ def test_ascend_connector_worker_accepts_aligned_mamba_states(
     raw = torch.empty(1 + 4 * 2 + 4 * 3, dtype=torch.int8)
     first_state = raw[1:9].view(4, 2)
     second_state = raw[9:21].view(4, 3)
-    worker.register_kv_caches({layer_name: [first_state, second_state]})
+    worker.register_kv_caches({layer_name: (first_state, second_state)})
 
     assert len(captured) == 1
     canonical = captured[0]
