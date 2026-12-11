@@ -1,0 +1,10 @@
+pr: 25718
+entries:
+  - category: bugfix
+    text: Improved sampled output parity between model runners for GLM-5.1 W4A8 on Ascend A2.
+    model: glm-5.1
+    hardware: [A2]
+  - category: performance
+    text: Reduced request-state and sampling upload overhead for GLM-5.1 W4A8 on Ascend A2.
+    model: glm-5.1
+    hardware: [A2]
