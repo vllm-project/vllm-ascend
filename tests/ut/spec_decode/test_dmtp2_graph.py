@@ -149,6 +149,7 @@ def test_propose_t1_stages_new_hidden_and_live_metadata(monkeypatch, with_tasks)
         is_prefilling_np=[False],
         query_start_loc_np=[0, 8],
         seq_lens_cpu_upper_bound=torch.tensor([20]),
+        dmtp_seq_lens_cpu=torch.tensor([17]),
     )
     monkeypatch.setattr(module, "prepare_prefill_inputs", Mock())
     for value in (1, 4):
@@ -157,6 +158,8 @@ def test_propose_t1_stages_new_hidden_and_live_metadata(monkeypatch, with_tasks)
         torch.testing.assert_close(spec.hidden_states, verifier)
         assert spec.hidden_states.data_ptr() == hidden.data_ptr()
     assert spec._build_attn_metadata.call_count == (2 if with_tasks else 0)
+    if with_tasks:
+        assert spec._build_attn_metadata.call_args.kwargs["dmtp_seq_lens_cpu"] is batch.dmtp_seq_lens_cpu
     assert spec._map_kernel_block_tables.call_count == (0 if with_tasks else 2)
     graph.replay_t1.assert_called_with(desc, spec._build_attn_metadata.return_value if with_tasks else None)
 

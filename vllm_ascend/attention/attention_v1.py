@@ -415,7 +415,10 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             and common_attn_metadata.num_input_tokens > actual_seq_lengths_q[-1]
         ):
             actual_seq_lengths_q = actual_seq_lengths_q + [common_attn_metadata.num_input_tokens]
-        seq_lens_list = seq_lens.tolist()
+        # Keep the device tensor bound to FIA graphs. Only the host list can
+        # reuse the runner's rejection-corrected lengths for target and T1.
+        host_lengths = getattr(common_attn_metadata, "dmtp_seq_lens_cpu", None)
+        seq_lens_list = seq_lens.tolist() if host_lengths is None else host_lengths[:num_reqs].tolist()
         # Sequence-parallel (or cudagraph) padding makes the model runner insert a
         # dummy padding request into query_start_loc to satisfy the FIA TND-layout
         # constraint (sum of q lengths == hidden_states.shape[0]), bumping the
