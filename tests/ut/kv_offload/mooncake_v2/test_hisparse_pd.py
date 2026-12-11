@@ -16,11 +16,18 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _HiSparsePDWorker,
     _HiSparsePullThread,
     _MemFabricPushWorker,
+    _QSAC8Layer,
     validate_hisparse_pd_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
+from vllm_ascend.models.qwen4_exp.c8_formats import (
+    QSAKVCacheFormat,
+    qsa_c8_key_scale_bytes,
+    qsa_c8_row_width,
+)
 
 from .helpers import (
     make_circular_spec,
@@ -140,7 +147,9 @@ def test_hisparse_pd_worker_slices_indexer_and_keeps_host_address():
 def pull_layout():
     thread = _HiSparsePullThread.__new__(_HiSparsePullThread)
     thread._qsa = False
-    thread.tp_size = 2
+    thread._qsa_c8_layers = {}
+    thread.tp_rank, thread.tp_size = 0, 2
+    thread.dcp_size = 1
     thread.pcp_size = 1
     thread.group_indices = [0]
     thread.kv_cache_config = NS(kv_cache_groups=[NS(host_resident=True)])
@@ -692,3 +701,155 @@ def test_push_keeps_adjacent_requests_separate(push_layer):
         [base + 40, base + 48],
         [8, 8],
     )
+
+
+@pytest.mark.parametrize(
+    "kv_format,head_dim",
+    [(QSAKVCacheFormat.INT8_C8, 256), (QSAKVCacheFormat.MXFP8_C8, 192), (QSAKVCacheFormat.MXFP8_C8, 256)],
+)
+def test_qsa_c8_pull_interleaves_native_pages_from_matching_tp_and_pp(kv_format, head_dim):
+    thread, _ = pull_layout()
+    thread._qsa = True
+    thread.tp_rank = 1
+    thread.layer_names = [f"layer{4 * pp_rank}" for pp_rank in range(4)]
+    thread.group_indices = [0] * 4
+    thread.spec_indices = [0] * 4
+    thread.kv_cache_specs = [make_full_spec(block_size=256)]
+    thread._qsa_c8_layers = dict.fromkeys(range(4), _QSAC8Layer(kv_format, head_dim, 1))
+    thread.kv_cache_config.hisparse_host_num_blocks = 2
+
+    tokens = 128
+    k_scale_bytes = qsa_c8_key_scale_bytes(kv_format, head_dim)
+    row_bytes = qsa_c8_row_width(kv_format, 1, head_dim)
+    page_bytes = tokens * row_bytes
+    dest_stride = page_bytes + 23
+    sentinel = bytes([255])
+    destinations = [ctypes.create_string_buffer(sentinel * (4 * dest_stride)) for _ in range(4)]
+    thread.kv_caches_base_addr = [[ctypes.addressof(dest)] for dest in destinations]
+    thread.block_lens = [[page_bytes]] * 4
+    thread.block_strides = [[dest_stride]] * 4
+    thread.layer_block_sizes = [256] * 4
+    thread.block_size_scales = [[2]] * 4
+
+    component_widths = (head_dim, head_dim, k_scale_bytes)
+    kv_shape = (1, tokens, head_dim)
+    shapes = [kv_shape, kv_shape]
+    sizes = [tokens * width for width in component_widths]
+    if kv_format is QSAKVCacheFormat.INT8_C8:
+        shapes.append((1, tokens))
+    else:
+        shapes.extend(((1, tokens, k_scale_bytes), (1, 2, head_dim * 2)))
+        sizes.append(head_dim * 4)
+    strides = [size + 19 * (index + 1) for index, size in enumerate(sizes)]
+    buffers = {}
+    producer_stages = {}
+    for pp_rank, name in enumerate(thread.layer_names):
+        # P has four physical pages per scheduler page, while D has two.
+        # Both ranks own one local KV head with distinct bytes to expose wrong routing.
+        for tp_rank in (0, 1):
+            buffers[pp_rank, tp_rank] = [
+                ctypes.create_string_buffer(
+                    bytes((i + pp_rank * 9 + tp_rank * 37 + component * 13) % 251 for i in range(4 * stride))
+                )
+                for component, stride in enumerate(strides)
+            ]
+        producer_stages[pp_rank] = replace(
+            make_pp_metadata(
+                layer_names=[name],
+                layer_block_sizes=[512],
+                block_shapes=[shapes],
+                block_lens=[sizes],
+                block_strides=[strides],
+                block_size_scales=[[4] * len(shapes)],
+                tp_base_addrs={
+                    tp_rank: [[ctypes.addressof(buf) for buf in buffers[pp_rank, tp_rank]]] for tp_rank in (0, 1)
+                },
+            ),
+            num_blocks=1,
+        )
+    remote = replace(make_metadata_groups(tp_size=2), pp_size=4, metadata_by_pp_rank=producer_stages)
+    groups, pairs = thread._build_remote_transfer_layout(remote)
+    assert pairs == {rank: [(rank, 0)] for rank in range(4)}
+    assert groups == {rank: {(rank, 0): [[1]]} for rank in range(4)}
+    for pp_rank in range(4):
+        local, peer, lens = [], [], []
+        entries = {(pp_rank, 0): [("request", [1, 2], [2, 3])]}
+        reorder = thread._append_spec_transfer_addresses(
+            0, 0, 1, 1, 2, 1, entries, producer_stages[pp_rank], local, peer, lens
+        )
+        assert reorder is not None
+        local_addrs, remote_addrs, byte_counts = _flatten_chunks(local, peer, lens)
+        assert byte_counts == sizes[:3] * 2
+        for local_addr, peer_addr, size in zip(local_addrs, remote_addrs, byte_counts, strict=True):
+            ctypes.memmove(local_addr, peer_addr, size)
+        reorder()
+
+        expected = bytearray(sentinel * (4 * dest_stride))
+        peer_planes = [buf.raw for buf in buffers[pp_rank, 1]]
+        for dest_block, source_block in ((1, 2), (2, 3)):
+            for token in range(tokens):
+                row_start = dest_block * dest_stride + token * row_bytes
+                row_parts = []
+                for i, width in enumerate(component_widths):
+                    byte_start = source_block * strides[i] + token * width
+                    row_parts.append(peer_planes[i][byte_start : byte_start + width])
+                expected[row_start : row_start + row_bytes] = b"".join(row_parts).ljust(row_bytes, bytes(1))
+        assert destinations[pp_rank].raw[: len(expected)] == expected
+
+    with pytest.raises(ValueError, match="outside the advertised page pool"):
+        thread._append_spec_transfer_addresses(
+            0, 0, 1, 1, 2, 1, {(0, 0): [("request", [4], [0])]}, producer_stages[0], [], [], []
+        )
+    with pytest.raises(ValueError, match="matching P/D TP"):
+        thread._build_remote_transfer_layout(replace(remote, tp_size=4))
+    with pytest.raises(ValueError, match="producer components"):
+        bad_remote = replace(producer_stages[0], block_strides=[[1, *strides[1:]]])
+        thread._append_spec_transfer_addresses(
+            0, 0, 1, 1, 2, 1, {(0, 0): [("request", [1], [2])]}, bad_remote, [], [], []
+        )
+
+
+@pytest.mark.parametrize("kv_format", [QSAKVCacheFormat.INT8_C8, QSAKVCacheFormat.MXFP8_C8])
+def test_qsa_c8_pd_registers_indexer_components_without_rebinding(kv_format):
+    worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
+    worker._qsa = True
+    name = "model.layers.3.self_attn.indexer.compressed_key_cache"
+    dtype = torch.int8 if kv_format is QSAKVCacheFormat.INT8_C8 else torch.uint8
+    packet = torch.arange(2 * 32 * 132).to(dtype).view(2, 32, 1, 132)
+    spec = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=132, dtype=dtype, tokens_per_state=4)
+    worker.kv_cache_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_groups=[KVCacheGroupSpec([name], spec, role="hisparse_indexer")],
+        kv_cache_tensors=[KVCacheTensor(packet.nbytes, [name], packet.nbytes, packet[0].nbytes)],
+    )
+    layer = NS(kv_cache=packet)
+    worker.vllm_config = NS(
+        compilation_config=NS(static_forward_context={name: layer}),
+        parallel_config=NS(cp_kv_cache_interleave_size=128),
+    )
+    worker.ascend_config = NS(kvpp_config=NS(size=1))
+    worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 2
+    worker.engine_id, worker.te_rpc_port = "consumer", 9000
+    worker.block_size, worker.side_channel_host, worker.handshake_port = 128, "127.0.0.1", 5000
+    worker._register_transfer_buffers = MagicMock()
+    caches = {name: packet}
+
+    worker._prepare_destination_caches(caches, {0})
+    MooncakeBaseConnectorWorker.register_kv_caches(worker, caches)
+    metadata = worker.xfer_handshake_metadata
+    assert layer.kv_cache is packet
+    assert metadata.layer_block_sizes == [128]
+    worker._register_transfer_buffers.assert_called_once_with([packet.data_ptr()], [packet.nbytes])
+    if kv_format is QSAKVCacheFormat.INT8_C8:
+        assert caches[name] == (packet,)
+        assert metadata.block_lens == [[32 * 132]]
+        return
+    keys, scales = caches[name]
+    assert keys.shape == (2, 32, 1, 128) and keys.dtype == torch.float8_e4m3fn
+    assert scales.shape == (2, 32, 1, 1) and scales.dtype == torch.float32
+    assert keys.data_ptr() == packet.data_ptr()
+    assert scales.data_ptr() == packet.data_ptr() + 32 * 128
+    assert metadata.kv_caches_base_addr == [[keys.data_ptr(), scales.data_ptr()]]
+    assert metadata.block_lens == [[32 * 128, 32 * 4]]
+    assert metadata.block_strides == [[32 * 132, 32 * 132]]
+    assert metadata.block_size_scales == [[1, 1]]

@@ -1,0 +1,344 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Encode QSA C8 HiSparse rows and run native GBSA on resolved pages."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import torch
+
+from .c8_formats import QSAKVCacheFormat, qsa_c8_key_scale_bytes, qsa_c8_row_width
+from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
+from .int8_c8_backend import qsa_int8_c8_attention, store_qsa_int8_c8_kv_rows
+
+if TYPE_CHECKING:
+    from .qsa import AscendQwen4ExpQSAAttention
+
+
+_DECODE_QUERY_CHUNK = 32
+_INT8_C8_DECODE_QUERY_CHUNK = 64
+
+
+def _pack_c8_components(
+    kv_format: QSAKVCacheFormat, key_codes: torch.Tensor, value_codes: torch.Tensor, key_scale: torch.Tensor
+) -> torch.Tensor:
+    rows, heads, head_dim = key_codes.shape
+    head_scale_bytes = qsa_c8_key_scale_bytes(kv_format, head_dim)
+    payload_bytes = heads * (2 * head_dim + head_scale_bytes)
+    row_width = qsa_c8_row_width(kv_format, heads, head_dim)
+    packed = key_codes.new_zeros((rows, row_width), dtype=torch.uint8)
+    kv_bytes = heads * head_dim
+    packed[:, :kv_bytes].copy_(key_codes.contiguous().view(torch.uint8).reshape(rows, kv_bytes))
+    packed[:, kv_bytes : 2 * kv_bytes].copy_(value_codes.contiguous().view(torch.uint8).reshape(rows, kv_bytes))
+    # A single local KV head can retain a non-unit singleton stride after
+    # contiguous(); dtype views require a unit stride even on that axis.
+    flat_scale = key_scale.contiguous().as_strided((key_scale.numel(),), (1,))
+    packed[:, 2 * kv_bytes : payload_bytes].copy_(flat_scale.view(torch.uint8).reshape(rows, heads * head_scale_bytes))
+    return packed
+
+
+def pack_qsa_c8_rows(layer: AscendQwen4ExpQSAAttention, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    """Reuse the dense QSA quantizers and serialize current rows before Host mirroring."""
+    kv_format = layer.qsa_kv_format
+    rows, heads, head_dim = key.shape
+    if not rows:
+        return key.new_empty((0, qsa_c8_row_width(kv_format, heads, head_dim)), dtype=torch.uint8)
+    if kv_format is QSAKVCacheFormat.INT8_C8:
+        pages = (rows + GBSA_PAGE_SIZE - 1) // GBSA_PAGE_SIZE
+        key_codes = key.new_empty((pages, GBSA_PAGE_SIZE, heads, head_dim), dtype=torch.int8)
+        value_codes = torch.empty_like(key_codes)
+        key_scale = key.new_empty((pages, heads, GBSA_PAGE_SIZE), dtype=torch.float32)
+        slots = torch.arange(rows, dtype=torch.int64, device=key.device)
+        store_qsa_int8_c8_kv_rows(key_codes, value_codes, key_scale, slots, key, value, layer.fa_v.scale)
+        return _pack_c8_components(
+            kv_format,
+            key_codes.flatten(0, 1)[:rows],
+            value_codes.flatten(0, 1)[:rows],
+            key_scale.transpose(1, 2).reshape(-1, heads)[:rows],
+        )
+
+    if kv_format is not QSAKVCacheFormat.MXFP8_C8:
+        raise ValueError("QSA C8 HiSparse requires INT8 or MXFP8 main KV")
+    import torch_npu
+
+    key_codes, key_scale = torch_npu.npu_dynamic_mx_quant(key.contiguous(), dst_type=torch.float8_e4m3fn)
+    value_codes = torch_npu.npu_quantize(
+        value.flatten(1), layer.v_cache_scale_reciprocal, None, torch.float8_e4m3fn, -1, False
+    ).view_as(value)
+    return _pack_c8_components(kv_format, key_codes, value_codes, key_scale.view(torch.uint8).flatten(-2))
+
+
+def _unpack_c8_pages(
+    kv_format: QSAKVCacheFormat,
+    packed: torch.Tensor,
+    heads: int,
+    head_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return native K/V pages and dynamic K scales without changing their bits."""
+    row_width = qsa_c8_row_width(kv_format, heads, head_dim)
+    if packed.ndim != 3 or packed.shape[1] != GBSA_PAGE_SIZE or packed.stride(-1) != 1:
+        raise ValueError("QSA C8 HiSparse requires densely packed 128-token kernel pages")
+    if packed.dtype not in (torch.bfloat16, torch.uint8) or packed.shape[-1] * packed.element_size() != row_width:
+        raise ValueError("QSA C8 HiSparse cache has an incompatible opaque row width")
+    raw = packed.view(torch.uint8)
+    kv_bytes = heads * head_dim
+    head_scale_bytes = qsa_c8_key_scale_bytes(kv_format, head_dim)
+    scale_end = 2 * kv_bytes + heads * head_scale_bytes
+    dtype = torch.int8 if kv_format is QSAKVCacheFormat.INT8_C8 else torch.float8_e4m3fn
+    keys = raw[..., :kv_bytes].contiguous().view(dtype).unflatten(-1, (heads, head_dim))
+    values = raw[..., kv_bytes : 2 * kv_bytes].contiguous().view(dtype).unflatten(-1, (heads, head_dim))
+    scale = raw[..., 2 * kv_bytes : scale_end].contiguous()
+    if kv_format is QSAKVCacheFormat.INT8_C8:
+        return keys, values, scale.view(torch.float32).transpose(1, 2).contiguous()
+    return keys, values, scale.view(torch.float8_e8m0fnu).unflatten(-1, (heads, head_dim // 64, 2))
+
+
+def _resolved_qsa_c8_layout(
+    physical: torch.Tensor, cache_pages: int, page_tokens: int, page_stride_rows: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Keep complete groups and valid tail tokens, then map strided IDs to virtual rows."""
+    if (
+        physical.ndim != 2
+        or physical.shape[1] <= GBSA_RESIDUAL_TOKENS
+        or (physical.shape[1] - GBSA_RESIDUAL_TOKENS) % GBSA_COMPRESS_RATIO
+    ):
+        raise ValueError("QSA C8 HiSparse requires four resolved rows per group and a separate tail")
+    pages = physical.div(page_stride_rows, rounding_mode="floor")
+    offsets = physical.remainder(page_stride_rows)
+    valid = (physical >= 0) & (pages < cache_pages) & (offsets < page_tokens)
+    groups = valid[:, :-GBSA_RESIDUAL_TOKENS].unflatten(-1, (-1, GBSA_COMPRESS_RATIO)).all(-1)
+    tails = valid[:, -GBSA_RESIDUAL_TOKENS:]
+    keep = torch.cat((groups.repeat_interleave(GBSA_COMPRESS_RATIO, dim=-1), tails), dim=-1)
+    virtual = (pages * page_tokens + offsets).masked_fill(~keep, -1)
+    lanes = torch.arange(physical.shape[1], dtype=torch.float32, device=physical.device)
+    order = torch.where(keep, lanes, lanes + physical.shape[1]).argsort(dim=-1)
+    virtual = virtual.gather(1, order)
+    group_counts = groups.sum(dim=-1, dtype=torch.int32)
+    tail_counts = tails.sum(dim=-1, dtype=torch.int32)
+    tail_starts = group_counts * GBSA_COMPRESS_RATIO
+    lengths = tail_starts + tail_counts
+    group_ids = torch.arange(groups.shape[-1], dtype=torch.int32, device=physical.device)
+    tail_ids = torch.arange(GBSA_RESIDUAL_TOKENS, dtype=torch.int32, device=physical.device)
+    compact = torch.cat(
+        (
+            group_ids.expand(groups.shape).masked_fill(group_ids >= group_counts[:, None], -1),
+            (tail_starts[:, None] + tail_ids).masked_fill(tail_ids >= tail_counts[:, None], -1),
+        ),
+        dim=-1,
+    )
+    pages_per_query = (physical.shape[1] + GBSA_PAGE_SIZE - 1) // GBSA_PAGE_SIZE
+    table = torch.arange(physical.shape[0] * pages_per_query, dtype=torch.int32, device=physical.device).reshape(
+        physical.shape[0], pages_per_query
+    )
+    return virtual, compact, lengths, table
+
+
+def _attend_qsa_c8_pages(
+    layer: AscendQwen4ExpQSAAttention,
+    query: torch.Tensor,
+    pages: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    compact: torch.Tensor,
+    table: torch.Tensor,
+    req_ids: torch.Tensor,
+    positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    output: torch.Tensor,
+    query_start_loc: torch.Tensor | None,
+) -> torch.Tensor:
+    keys, values, k_scale = pages
+    if layer.qsa_kv_format is QSAKVCacheFormat.INT8_C8:
+        return qsa_int8_c8_attention(
+            query,
+            keys,
+            values,
+            compact,
+            table,
+            req_ids,
+            positions,
+            seq_lens,
+            output,
+            layer.fa_v.scale,
+            layer.c8_p_scale,
+            key_scales=k_scale,
+            query_start_loc=query_start_loc,
+            max_query_len=1,
+        )
+
+    import torch_npu
+
+    query_codes, q_scale = torch_npu.npu_dynamic_mx_quant(query.contiguous(), dst_type=torch.float8_e4m3fn)
+    heads, head_dim = layer.num_kv_heads, layer.head_dim
+    v_scale = layer.attn.v_cache_scale.view(torch.uint8).reshape(1, 1, heads, head_dim, 1)
+    v_scale = v_scale.expand(keys.shape[0], 2, heads, head_dim, 2).contiguous().view(torch.float8_e8m0fnu)
+    return qsa_gbsa_attention(
+        query_codes,
+        keys,
+        values,
+        compact,
+        table,
+        req_ids,
+        positions,
+        seq_lens,
+        output,
+        query_start_loc=query_start_loc,
+        max_query_len=1,
+        q_scale=q_scale.view(torch.float8_e8m0fnu),
+        k_scale=k_scale,
+        v_scale=v_scale,
+    )
+
+
+def _gather_resolved_qsa_c8_pages(
+    layer: AscendQwen4ExpQSAAttention,
+    packed: torch.Tensor,
+    virtual: torch.Tensor,
+    pages_per_query: int,
+    allow_fused_gather: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    kv_format, heads, head_dim = layer.qsa_kv_format, layer.num_kv_heads, layer.head_dim
+    if allow_fused_gather and kv_format is QSAKVCacheFormat.INT8_C8 and heads == 1 and packed.device.type == "npu":
+        from vllm_ascend.ops.triton.qwen4_exp.c8 import try_gather_qsa_int8_c8_pages
+
+        pages = try_gather_qsa_int8_c8_pages(packed, virtual, pages_per_query, head_dim)
+        if pages is not None:
+            return pages
+
+    from vllm_ascend.hisparse.cache_ops import gather_resident_rows
+
+    num_queries = virtual.shape[0]
+    padded_width = pages_per_query * GBSA_PAGE_SIZE
+    # The gather kernel substitutes row zero for -1. GBSA uses the selected
+    # lengths, so those fixed-shape padding rows are never visible.
+    gather_ids = virtual.new_full((num_queries, padded_width), -1)
+    gather_ids[:, : virtual.shape[1]].copy_(virtual)
+    native = packed.new_empty((num_queries * pages_per_query, GBSA_PAGE_SIZE, packed.shape[-1]))
+    gather_resident_rows(packed, native, gather_ids.flatten())
+    return _unpack_c8_pages(kv_format, native, heads, head_dim)
+
+
+def _attend_resolved_qsa_c8_chunk(
+    layer: AscendQwen4ExpQSAAttention,
+    query: torch.Tensor,
+    packed: torch.Tensor,
+    physical: torch.Tensor,
+    output: torch.Tensor,
+    lengths: torch.Tensor,
+    page_stride_rows: int,
+    allow_fused_gather: bool,
+) -> None:
+    num_queries = query.shape[0]
+    cache_pages, page_tokens, _ = packed.shape
+    layout = None
+    if (
+        allow_fused_gather
+        and layer.qsa_kv_format is QSAKVCacheFormat.INT8_C8
+        and layer.num_kv_heads == 1
+        and layer.head_dim == 256
+        and physical.device.type == "npu"
+    ):
+        from vllm_ascend.ops.triton.qwen4_exp.c8 import try_prepare_qsa_int8_c8_decode_layout
+
+        layout = try_prepare_qsa_int8_c8_decode_layout(physical, lengths, cache_pages, page_tokens, page_stride_rows)
+    if layout is None:
+        virtual, compact, selected_lengths, table = _resolved_qsa_c8_layout(
+            physical, cache_pages, page_tokens, page_stride_rows
+        )
+        positions = selected_lengths - 1
+        req_ids = torch.arange(num_queries, dtype=torch.int32, device=query.device)
+        cu_q = torch.arange(num_queries + 1, dtype=torch.int64, device=query.device)
+    else:
+        virtual, compact, table, req_ids, positions, cu_q = layout
+        selected_lengths = lengths
+    pages = _gather_resolved_qsa_c8_pages(layer, packed, virtual, table.shape[1], allow_fused_gather)
+    _attend_qsa_c8_pages(layer, query, pages, compact, table, req_ids, positions, selected_lengths, output, cu_q)
+    if layout is None:
+        lengths.copy_(selected_lengths)
+
+
+def _resolved_qsa_c8_chunk_size(
+    layer: AscendQwen4ExpQSAAttention,
+    packed: torch.Tensor,
+    physical: torch.Tensor,
+    page_stride_rows: int,
+    allow_fused_gather: bool,
+) -> int:
+    if (
+        physical.shape[0] <= _DECODE_QUERY_CHUNK
+        or not allow_fused_gather
+        or layer.qsa_kv_format is not QSAKVCacheFormat.INT8_C8
+        or layer.num_kv_heads != 1
+        or layer.head_dim != 256
+        or physical.device.type != "npu"
+        or packed.device != physical.device
+    ):
+        return _DECODE_QUERY_CHUNK
+
+    from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+    from vllm_ascend.ops.triton.qwen4_exp.c8 import (
+        supports_qsa_int8_c8_decode_layout,
+        supports_qsa_int8_c8_packed_pages,
+    )
+
+    if (
+        get_current_hardware_profile().supports(HardwareCapability.QSA_INT8_C8_DECODE_CHUNK64)
+        and supports_qsa_int8_c8_packed_pages(packed, layer.head_dim)
+        and supports_qsa_int8_c8_decode_layout(physical, packed.shape[0], packed.shape[1], page_stride_rows)
+    ):
+        return _INT8_C8_DECODE_QUERY_CHUNK
+    return _DECODE_QUERY_CHUNK
+
+
+def attend_resolved_qsa_c8(
+    layer: AscendQwen4ExpQSAAttention,
+    query: torch.Tensor,
+    packed: torch.Tensor,
+    physical: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    allow_fused_gather: bool = False,
+) -> torch.Tensor:
+    """Use bounded private native pages and return valid selected lengths."""
+    num_queries = query.shape[0]
+    if physical.shape[0] != num_queries:
+        raise ValueError("QSA C8 HiSparse requires selected rows for every query")
+    lengths = physical.new_empty((num_queries,), dtype=torch.int32)
+    if not num_queries:
+        return lengths
+    token_stride = packed.stride(1)
+    if token_stride <= 0 or packed.stride(0) % token_stride:
+        raise ValueError("QSA C8 HiSparse page strides must be a multiple of one packed row")
+    page_stride_rows = packed.stride(0) // token_stride
+    chunk_size = _resolved_qsa_c8_chunk_size(layer, packed, physical, page_stride_rows, allow_fused_gather)
+    # Query counts and chunk bounds are fixed for each captured graph shape.
+    # Intermediate page storage is released before advancing to the next chunk.
+    for start in range(0, num_queries, chunk_size):
+        chunk = slice(start, start + chunk_size)
+        _attend_resolved_qsa_c8_chunk(
+            layer,
+            query[chunk],
+            packed,
+            physical[chunk],
+            output[chunk],
+            lengths[chunk],
+            page_stride_rows,
+            allow_fused_gather,
+        )
+    return lengths
+
+
+def attend_staged_qsa_c8(
+    layer: AscendQwen4ExpQSAAttention,
+    query: torch.Tensor,
+    packed: torch.Tensor,
+    compact: torch.Tensor,
+    table: torch.Tensor,
+    req_ids: torch.Tensor,
+    positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    output: torch.Tensor,
+) -> torch.Tensor:
+    """Run native C8 attention over connector-remapped prefill staging pages."""
+    if not query.shape[0]:
+        return output
+    pages = _unpack_c8_pages(layer.qsa_kv_format, packed, layer.num_kv_heads, layer.head_dim)
+    return _attend_qsa_c8_pages(layer, query, pages, compact, table, req_ids, positions, seq_lens, output, None)

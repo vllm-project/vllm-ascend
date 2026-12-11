@@ -184,6 +184,7 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_capacity=attention_capacity,
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
+            qsa_eager_slot_invalidation=getattr(runtime, "_ascend_qsa_eager_slot_invalidation", None),
         )
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops

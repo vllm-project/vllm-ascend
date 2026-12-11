@@ -9,6 +9,8 @@ replay. Workspaces are owned by the bound cache operations.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
+from functools import partial
 
 import torch
 from vllm.triton_utils import triton
@@ -125,12 +127,17 @@ class HiSparseNPUOps:
         attention_capacity: int = 0,
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
+        qsa_eager_slot_invalidation: Callable[[], bool] | None = None,
     ) -> None:
         self.host_mapping = host_mapping
         self.workspace = workspace
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        if qsa_eager_slot_invalidation is not None:
+            self.hisparse_invalidate_written_slots = partial(
+                self.hisparse_invalidate_written_slots, qsa_eager_slot_invalidation=qsa_eager_slot_invalidation
+            )
 
     def hisparse_resolve_residency(
         self,
@@ -378,6 +385,8 @@ class HiSparseNPUOps:
         written_slots,
         num_state_rows,
         region_stride,
+        *,
+        qsa_eager_slot_invalidation: Callable[[], bool] | None = None,
     ) -> None:
         device = group_table.device
         if device.type != "npu":
@@ -394,20 +403,33 @@ class HiSparseNPUOps:
             return
         if region_stride == 0 or num_state_rows == 0 or groups == 0:
             return
-        if not is_950() and num_tokens <= _BATCH_INVALIDATE_MAX_WRITES:
-            invalidate_written_slots_batched[(triton.cdiv(region_stride, _BATCH_INVALIDATE_TILE), groups)](
-                group_table,
-                request_state_indices,
-                req_id_per_token,
-                written_slots,
-                num_tokens,
-                REQUESTS=request_state_indices.numel(),
-                STATE_ROWS=num_state_rows,
-                REGION=region_stride,
-                BLOCK=_BATCH_INVALIDATE_TILE,
-                multibuffer=False,
+        if not is_950():
+            split = (
+                _BATCH_INVALIDATE_MAX_WRITES < num_tokens <= 2 * _BATCH_INVALIDATE_MAX_WRITES
+                and qsa_eager_slot_invalidation is not None
+                and qsa_eager_slot_invalidation()
             )
-            return
+            if num_tokens <= _BATCH_INVALIDATE_MAX_WRITES or split:
+                grid = (triton.cdiv(region_stride, _BATCH_INVALIDATE_TILE), groups)
+                # Both launches use the caller's stream. A repeated write can
+                # only clear the same tag, and the next consumer sees both halves.
+                for start in range(0, num_tokens, _BATCH_INVALIDATE_MAX_WRITES):
+                    stop = min(start + _BATCH_INVALIDATE_MAX_WRITES, num_tokens)
+                    requests = req_id_per_token[start:stop] if split else req_id_per_token
+                    slots = written_slots[start:stop] if split else written_slots
+                    invalidate_written_slots_batched[grid](
+                        group_table,
+                        request_state_indices,
+                        requests,
+                        slots,
+                        stop - start,
+                        REQUESTS=request_state_indices.numel(),
+                        STATE_ROWS=num_state_rows,
+                        REGION=region_stride,
+                        BLOCK=_BATCH_INVALIDATE_TILE,
+                        multibuffer=False,
+                    )
+                return
         tile = 256
         hot_tiles = triton.cdiv(region_stride, tile)
         table_tiles = groups * hot_tiles

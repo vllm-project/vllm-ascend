@@ -91,6 +91,31 @@ def _pack_qsa_group_indices_kernel(
     )
 
 
+@triton.jit
+def _expand_qsa_decode_indices_kernel(
+    compact_ptr,
+    output_ptr,
+    compact_stride,
+    output_stride,
+    GROUPS: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    RESIDUAL_TOKENS: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
+    row = tl.program_id(0)
+    lane = tl.arange(0, BLOCK)
+    group_tokens = GROUPS * COMPRESS_RATIO
+    width = group_tokens + RESIDUAL_TOKENS
+    live = lane < width
+    # Triton-Ascend can check addresses of masked lanes before loading or storing.
+    address_lane = tl.minimum(lane, width - 1)
+    full_group = address_lane < group_tokens
+    column = tl.where(full_group, address_lane // COMPRESS_RATIO, GROUPS + address_lane - group_tokens)
+    index = tl.load(compact_ptr + row * compact_stride + column, mask=live, other=-1)
+    token = tl.where(index >= 0, index * COMPRESS_RATIO + address_lane % COMPRESS_RATIO, -1)
+    tl.store(output_ptr + row * output_stride + address_lane, tl.where(full_group, token, index), mask=live)
+
+
 @triton.jit(do_not_specialize=("num_rows", "num_blocks"))
 def _store_qsa_rows_kernel(
     cache_ptr,
@@ -400,6 +425,40 @@ def pack_qsa_group_indices_npu(
         num_warps=1,
     )
     return out
+
+
+def try_expand_qsa_decode_indices(compact: torch.Tensor, out: torch.Tensor, compress_ratio: int) -> bool:
+    """Write expanded groups and their original tail into the resolver buffer."""
+    if (
+        not HAS_TRITON
+        or compact.device.type != "npu"
+        or compact.device != out.device
+        or compact.dtype != torch.int32
+        or out.dtype != torch.int32
+        or compact.ndim != 2
+        or out.ndim != 2
+        or compact.shape[0] != out.shape[0]
+        or compact.shape[0] == 0
+        or compact.stride(1) != 1
+        or out.stride(1) != 1
+    ):
+        return False
+    residual_tokens = compress_ratio - 1
+    groups = compact.shape[1] - residual_tokens
+    if compress_ratio < 2 or groups <= 0 or out.shape[1] != groups * compress_ratio + residual_tokens:
+        return False
+    _expand_qsa_decode_indices_kernel[(compact.shape[0],)](
+        compact,
+        out,
+        compact.stride(0),
+        out.stride(0),
+        GROUPS=groups,
+        COMPRESS_RATIO=compress_ratio,
+        RESIDUAL_TOKENS=residual_tokens,
+        BLOCK=triton.next_power_of_2(out.shape[1]),
+        num_warps=1,
+    )
+    return True
 
 
 def qsa_store_cache_rows(

@@ -1003,6 +1003,26 @@ def preserve_qsa_pd_indexer_pages(
     return groups
 
 
+def validate_qsa_c8_hisparse_transfer(vllm_config: VllmConfig) -> None:
+    """C8 QSA can import its Host Source only through the Decode-side Pull adapter."""
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer is not None and transfer.kv_connector == "MultiConnector" and transfer.kv_role == "kv_consumer":
+        children = transfer.kv_connector_extra_config.get("connectors", ())
+        consumer = {child.get("kv_connector"): child for child in children if child.get("kv_role") == "kv_consumer"}
+        mooncake = consumer.get("MooncakeConnectorV2", {}).get("kv_connector_extra_config") or {}
+        if (
+            "HiSparseConnector" in consumer
+            and mooncake.get("transfer_backend") == "memfabric"
+            and not mooncake.get("use_layerwise", False)
+        ):
+            return
+    raise NotImplementedError(
+        "QSA HiSparse requires BF16 KV outside Decode-side Mooncake MemFabric Pull. "
+        "For C8, configure a kv_consumer MultiConnector with HiSparseConnector and "
+        "MooncakeConnectorV2 using transfer_backend='memfabric' without layerwise transfer."
+    )
+
+
 def get_qwen4_exp_pool_bytes_per_block(
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> int | None:

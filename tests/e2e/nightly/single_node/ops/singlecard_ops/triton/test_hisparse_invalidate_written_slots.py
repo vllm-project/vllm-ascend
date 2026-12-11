@@ -189,3 +189,37 @@ def test_hisparse_invalidate_written_slots_prefill_sorted_graph(num_tokens):
             graph.replay()
             torch.npu.synchronize()
             check()
+
+
+@pytest.mark.parametrize("count", [64, 65, 77, 128])
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
+def test_qsa_large_eager_decode_invalidation_preserves_tags(count):
+    state_rows, hot_rows = 128, 2176
+    states = torch.arange(state_rows - 1, -1, -1, dtype=torch.int32)
+    requests = torch.arange(count, dtype=torch.int32)
+    writes = torch.arange(count, dtype=torch.int64) + 1000
+    tables = torch.arange(2 * state_rows * hot_rows, dtype=torch.int32).view(2, state_rows, hot_rows)
+    tables[:, states[requests].long(), 0] = writes.to(torch.int32)
+    tables[:, states[requests].long(), hot_rows - 1] = writes.to(torch.int32)
+    requests[1] = -1
+    requests[2] = state_rows
+    states[3] = -1
+    writes[4] = -1
+    writes[5] = 2**31 + 1005
+    if count > 64:
+        requests[64], writes[64] = requests[63], writes[63]
+
+    expected = tables.clone()
+    for request, value in zip(requests.tolist(), writes.tolist()):
+        if 0 <= request < state_rows and 0 <= value < 2**31:
+            state = states[request]
+            if state >= 0:
+                row = expected[:, state, :]
+                row.masked_fill_(row == value, -1)
+
+    output = tables.npu()
+    group_table = torch.tensor([table.data_ptr() for table in output], dtype=torch.int64, device=output.device)
+    ops = HiSparseNPUOps(None, qsa_eager_slot_invalidation=lambda: True)
+    ops.hisparse_invalidate_written_slots(group_table, states.npu(), requests.npu(), writes.npu(), state_rows, hot_rows)
+    torch.npu.synchronize()
+    torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0)

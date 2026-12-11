@@ -8,11 +8,13 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_gbsa_attention
+from vllm_ascend.models.qwen4_exp.hisparse import _expand_decode_indices
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     pack_qsa_group_indices_npu,
     quantize_qsa_indexer_rows,
     store_qsa_mxfp8_kv,
+    try_expand_qsa_decode_indices,
 )
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
@@ -87,6 +89,40 @@ def test_qsa_pack_supports_non_power_of_two_output_width() -> None:
     expected[1, :512] = torch.arange(512, dtype=torch.int32)
     expected[1, 512:515] = torch.arange(4092, 4095, dtype=torch.int32)
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3 or A5"
+)
+@pytest.mark.parametrize("queries", [1, 4, 77])
+@torch.inference_mode()
+def test_qsa_decode_index_expansion_writes_resolver_view(queries: int) -> None:
+    groups, ratio = 512, 4
+    whole_width = groups * ratio + ratio - 1
+    rows = torch.arange(groups + ratio - 1, dtype=torch.int32).repeat(queries, 1)
+    rows[::4, 1:groups:2] = -7
+    rows[1::4, 2] = rows[1::4, 0]  # Keep repeated groups in their original lanes.
+    rows[2::4, :] = -1
+    rows[:, groups:] = torch.tensor([2048, 2049, 2050], dtype=torch.int32)
+    rows[1::4, -2:] = -1
+    rows[2::4, groups:] = -1
+    rows[3::4, -1] = -1
+
+    compact_storage = torch.full((queries, whole_width), -101, dtype=torch.int32, device="npu")
+    compact = compact_storage[:, 1 : groups + ratio]
+    resolver_storage = torch.full((queries + 1, whole_width + 9), -107, dtype=torch.int32, device="npu")
+    resolver = resolver_storage[:queries, 4 : 4 + whole_width]
+    expected = torch.full((queries + 1, whole_width + 9), -107, dtype=torch.int32)
+    expected[:queries, 4 : 4 + whole_width] = _expand_decode_indices(rows)
+
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        compact.copy_(rows.npu())
+        assert try_expand_qsa_decode_indices(compact, resolver, ratio)
+    torch.npu.current_stream().wait_stream(stream)
+
+    torch.testing.assert_close(resolver_storage.cpu(), expected, rtol=0, atol=0)
 
 
 @requires_a3

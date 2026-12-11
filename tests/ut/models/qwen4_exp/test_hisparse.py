@@ -3,9 +3,11 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import torch
 
 from vllm_ascend.models.qwen4_exp import hisparse
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat, qsa_c8_row_width
 from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
 from vllm_ascend.models.qwen4_exp.model_state import AscendMambaHybridModelState, AscendQwen4ExpModelState
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSAMetadataBuilder, AscendQwen4ExpQSAAttention
@@ -228,3 +230,84 @@ def test_decode_skips_kv_store_when_no_rows_are_written(monkeypatch):
 
     store.assert_not_called()
     cache.swap_in.assert_called_once()
+
+
+@pytest.mark.parametrize("kv_format", [QSAKVCacheFormat.INT8_C8, QSAKVCacheFormat.MXFP8_C8])
+@pytest.mark.parametrize(
+    "for_capture,num_decode_tokens,triton_success",
+    [(False, 1, True), (False, 1, False), (True, 1, True), (False, 2, True)],
+)
+def test_c8_decode_writes_and_resolves_opaque_bytes(
+    monkeypatch, kv_format, for_capture, num_decode_tokens, triton_success
+):
+    width = qsa_c8_row_width(kv_format, 1, 256)
+    resident = torch.empty(2, 128, width // 2, dtype=torch.bfloat16)
+    symbols = torch.arange(width, dtype=torch.int32).to(torch.uint8)[None, :]
+    cache = Mock(all_context_pages_resident=True)
+    cache.write_target.return_value = resident, torch.tensor([11]), 1
+    physical = torch.tensor([[0, 1, 2, 3, 11, -1, -1]] * num_decode_tokens, dtype=torch.int32)
+    cache.swap_in.return_value = physical
+    group = Mock(logical_topk_indices=torch.empty_like(physical))
+    group.physical_kv_cache.return_value = resident
+    layer = SimpleNamespace(
+        qsa_kv_format=kv_format,
+        _hisparse_triton_decode_indices=True,
+        index_group=group,
+        hisparse_cache=cache,
+        num_kv_heads=1,
+        indexer=SimpleNamespace(token_topk=4),
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=num_decode_tokens,
+        num_input_tokens=num_decode_tokens,
+        num_decode_tokens=num_decode_tokens,
+        num_decodes=1,
+        pcp_gather_kv=False,
+        hisparse_for_capture=for_capture,
+        slot_mapping=torch.tensor([11]),
+        block_size=128,
+        req_id_per_token=torch.zeros(num_decode_tokens, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, num_decode_tokens], dtype=torch.int32),
+    )
+    selected = torch.tensor([[0, 11, -1, -1]] * num_decode_tokens, dtype=torch.int32)
+    pack = Mock(return_value=symbols)
+    store = Mock()
+    attend = Mock(return_value=torch.zeros(num_decode_tokens, dtype=torch.int32))
+
+    def launch_expansion(compact, logical, ratio):
+        group.set_logical_topk_ready.assert_not_called()
+        assert ratio == GBSA_COMPRESS_RATIO
+        torch.testing.assert_close(compact, selected)
+        assert logical.data_ptr() == group.logical_topk_indices.data_ptr()
+        if triton_success:
+            logical.copy_(physical)
+        return triton_success
+
+    def swap_in(*args, logical_topk_indices, **kwargs):
+        group.set_logical_topk_ready.assert_called_once_with(0)
+        torch.testing.assert_close(logical_topk_indices, physical)
+        return physical
+
+    expand = Mock(side_effect=launch_expansion)
+    cache.swap_in.side_effect = swap_in
+    monkeypatch.setattr(hisparse, "try_expand_qsa_decode_indices", expand)
+    monkeypatch.setattr(hisparse, "pack_qsa_c8_rows", pack)
+    monkeypatch.setattr(hisparse, "_store_qsa_cache_rows", store)
+    monkeypatch.setattr(hisparse, "attend_resolved_qsa_c8", attend)
+    query = torch.zeros(num_decode_tokens, 1, 256, dtype=torch.bfloat16)
+    output = torch.ones_like(query)
+
+    hisparse.run_qsa_hisparse(layer, metadata, None, selected, query, query, query, output)
+
+    pack.assert_called_once()
+    assert cache.finish_kv_update.call_count == int(not for_capture)
+    assert expand.call_count == int(not for_capture and num_decode_tokens == 1)
+    written_cache, written_slots, written_data = store.call_args.args
+    assert written_cache.dtype == torch.uint8 and written_cache.data_ptr() == resident.data_ptr()
+    assert written_slots.tolist() == [11] and written_data is symbols
+    torch.testing.assert_close(cache.swap_in.call_args.kwargs["logical_topk_indices"], physical)
+    assert attend.call_args.args[2] is resident and attend.call_args.args[3] is physical
+    assert attend.call_args.kwargs["allow_fused_gather"] == (
+        kv_format is QSAKVCacheFormat.INT8_C8 and not for_capture and num_decode_tokens == 1
+    )
+    torch.testing.assert_close(output, torch.zeros_like(output))

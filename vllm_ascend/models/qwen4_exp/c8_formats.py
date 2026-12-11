@@ -32,6 +32,23 @@ class QSAKVCacheFormat(str, Enum):
     INT8_C8 = "int8_c8"
 
 
+def qsa_c8_key_scale_bytes(kv_format: QSAKVCacheFormat, head_dim: int) -> int:
+    """Return the byte width of one head's dynamic K scale in a HiSparse row."""
+    if kv_format is QSAKVCacheFormat.INT8_C8 and head_dim > 0 and head_dim % INT8_C8_SCALE_BYTES == 0:
+        return INT8_C8_SCALE_BYTES
+    if kv_format is QSAKVCacheFormat.MXFP8_C8 and head_dim > 0 and head_dim % 32 == 0:
+        return head_dim // 32
+    raise ValueError("QSA C8 HiSparse requires aligned INT8 or MXFP8 head geometry")
+
+
+def qsa_c8_row_width(kv_format: QSAKVCacheFormat, num_kv_heads: int, head_dim: int) -> int:
+    """Return the byte width of a padded opaque QSA C8 HiSparse token row."""
+    if num_kv_heads <= 0:
+        raise ValueError("QSA C8 HiSparse requires at least one KV head")
+    head_width = 2 * head_dim + qsa_c8_key_scale_bytes(kv_format, head_dim)
+    return num_kv_heads * ((head_width + 31) // 32 * 32)
+
+
 class QSAIndexerFormat(str, Enum):
     """Logical QSA LightningIndexerV2 compressed-key cache format."""
 
@@ -233,6 +250,8 @@ __all__ = [
     "QSAKVCacheFormat",
     "QSAMXFP8Spec",
     "layer_kv_format",
+    "qsa_c8_key_scale_bytes",
+    "qsa_c8_row_width",
     "resolve_qsa_indexer_format",
     "resolve_qsa_kv_cache_format",
     "uses_qsa_int8_c8_quantization",

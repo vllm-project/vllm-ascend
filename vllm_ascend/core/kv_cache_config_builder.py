@@ -188,6 +188,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if getattr(attention, "hisparse_config", None) is not None:
             groups = super().get_kv_cache_groups(vllm_config, configs)
             groups = preserve_qsa_pd_indexer_pages(vllm_config, groups, configs)
+            if is_qsa_hisparse_enabled(vllm_config):
+                from vllm_ascend.models.qwen4_exp.hisparse_indexer import compact_qsa_hisparse_indexer
+
+                groups = compact_qsa_hisparse_indexer(vllm_config, groups)
             return _apply_hisparse_ascendstore_admission(vllm_config, groups)
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):

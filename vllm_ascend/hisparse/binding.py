@@ -115,6 +115,10 @@ def prepare_hisparse_cache_views(
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
     _bind_indexer_views(prepared_caches, get_hisparse_indexer_specs(kv_cache_config), forward_context)
+    if not vllm_version_is("0.34.0"):
+        from vllm_ascend.models.qwen4_exp.hisparse_indexer import bind_compact_qsa_hisparse_indexer
+
+        bind_compact_qsa_hisparse_indexer(kv_cache_config, prepared_caches)
     kv_caches.update(prepared_caches)
     for tensor in reserved:
         tensor.size = tensor.logical_size
