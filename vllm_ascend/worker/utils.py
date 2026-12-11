@@ -35,20 +35,29 @@ def copy_kv_cache_blocks_inplace(
     if not kv_cache_block_copies:
         return
 
-    blocks = prepare_kv_cache_copy_pages(kv_caches, num_blocks)
-    for pages in blocks:
-        source_blocks = torch.stack([pages[copy.src_block_id] for copy in kv_cache_block_copies])
+    source_ids = {copy.src_block_id for copy in kv_cache_block_copies}
+    destination_ids = {copy.dst_block_id for copy in kv_cache_block_copies}
+    independent_copies = source_ids.isdisjoint(destination_ids) and all(
+        0 <= block_id < num_blocks for block_id in source_ids | destination_ids
+    )
+    for blocks in prepare_kv_cache_copy_pages(kv_caches, num_blocks):
+        if independent_copies:
+            # The strided view may have holes within the page. Check its
+            # entire address span before reading directly from any source.
+            page_span = 1 + sum((size - 1) * stride for size, stride in zip(blocks.shape[1:], blocks.stride()[1:]))
+            if page_span <= blocks.stride(0):
+                for copy in kv_cache_block_copies:
+                    blocks[copy.dst_block_id].copy_(blocks[copy.src_block_id])
+                continue
+        source_blocks = torch.stack([blocks[copy.src_block_id] for copy in kv_cache_block_copies])
         for index, copy in enumerate(kv_cache_block_copies):
-            pages[copy.dst_block_id].copy_(source_blocks[index])
+            blocks[copy.dst_block_id].copy_(source_blocks[index])
 
 
-def prepare_kv_cache_copy_pages(
+def iter_kv_cache_copy_tensors(
     kv_caches: Iterable[torch.Tensor | Sequence[torch.Tensor | None] | None],
-    num_blocks: int,
-) -> list[torch.Tensor]:
-    """Resolve aliasing and prepare logical page views without copying cache data."""
-    cache_tensors: list[torch.Tensor] = []
-    seen_tensors: set[tuple[torch.device, int, tuple[int, ...], tuple[int, ...], int]] = set()
+) -> Iterator[torch.Tensor]:
+    """Yield the component tensors used for block copies."""
     for entry in kv_caches:
         if entry is None:
             continue
@@ -57,16 +66,25 @@ def prepare_kv_cache_copy_pages(
         else:
             tensors = entry
         for tensor in tensors:
-            if tensor is None:
-                continue
-            data_ptr = tensor.data_ptr()
-            # Hybrid models can overlay layers of different kinds on one
-            # allocation, so views at the same address can differ in geometry.
-            key = (tensor.device, data_ptr, tuple(tensor.shape), tuple(tensor.stride()), tensor.element_size())
-            if key in seen_tensors:
-                continue
-            seen_tensors.add(key)
-            cache_tensors.append(tensor)
+            if tensor is not None:
+                yield tensor
+
+
+def prepare_kv_cache_copy_pages(
+    kv_caches: Iterable[torch.Tensor | Sequence[torch.Tensor | None] | None],
+    num_blocks: int,
+) -> list[torch.Tensor]:
+    """Resolve aliases and prepare logical page views without copying data."""
+    cache_tensors: list[torch.Tensor] = []
+    seen_tensors: set[tuple[torch.device, int, tuple[int, ...], tuple[int, ...], int]] = set()
+    for tensor in iter_kv_cache_copy_tensors(kv_caches):
+        # Hybrid models can overlay layers of different kinds on one
+        # allocation, so views at the same address can differ in geometry.
+        key = (tensor.device, tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()), tensor.element_size())
+        if key in seen_tensors:
+            continue
+        seen_tensors.add(key)
+        cache_tensors.append(tensor)
 
     if not cache_tensors:
         return []
@@ -107,7 +125,7 @@ def prepare_kv_cache_copy_pages(
     if not cache_tensors:
         return []
 
-    page_views = []
+    views = []
     device = cache_tensors[0].device
     for tensor in cache_tensors:
         assert tensor.device == device
@@ -126,8 +144,8 @@ def prepare_kv_cache_copy_pages(
             stride=(tensor.stride(0) * kernel_blocks_per_block, tensor.stride(0), *tensor.stride()[1:]),
             storage_offset=tensor.storage_offset(),
         )
-        page_views.append(blocks)
-    return page_views
+        views.append(blocks)
+    return views
 
 
 def _group_tensor_strides(

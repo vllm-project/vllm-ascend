@@ -6,7 +6,7 @@ import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-
+from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 
@@ -127,3 +127,46 @@ def test_grouped_copy_falls_back_with_replay_tensor(runner, monkeypatch):
     runner.update_requests(output)
     assert seen == [copies]
     assert not runner._cow_page_views
+
+
+@pytest.mark.parametrize("components", [list, tuple])
+def test_grouped_copy_refreshes_views_when_component_changes(runner, monkeypatch, components):
+    copies = [KVCacheBlockCopy(0, 2)]
+    output = make_output(copies, new_tables=[([2], [])])
+    conv_state = runner.kv_caches_by_layer["gdn"]
+    old_ssm_state = torch.arange(32, 64).reshape(4, 8)
+    runner.kv_caches_by_layer["gdn"] = components([conv_state, old_ssm_state])
+
+    monkeypatch.setattr(GPUModelRunner, "update_requests", lambda self, output: None)
+    runner.update_requests(output)
+    assert torch.equal(conv_state[2], conv_state[0])
+    assert torch.equal(old_ssm_state[2], old_ssm_state[0])
+
+    conv_state[2].fill_(-2)
+    old_ssm_state[2].fill_(-1)
+    new_ssm_state = torch.arange(64, 96).reshape(4, 8)
+    runner.kv_caches_by_layer["gdn"] = components([conv_state, new_ssm_state])
+    runner.update_requests(output)
+
+    assert torch.equal(conv_state[2], conv_state[0])
+    assert torch.equal(new_ssm_state[2], new_ssm_state[0])
+    assert (old_ssm_state[2] == -1).all()
+
+
+@pytest.mark.parametrize(("pairs", "expected_stack_calls"), [([(0, 2)], 0), ([(0, 1), (1, 0)], 1)])
+def test_logical_page_copies_stage_only_when_needed(monkeypatch, pairs, expected_stack_calls):
+    pages = torch.arange(32).reshape(4, 8)
+    old_pages = pages.clone()
+    original_stack = torch.stack
+    calls = []
+
+    def record_stack(*args, **kwargs):
+        calls.append(1)
+        return original_stack(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "stack", record_stack)
+    copy_kv_cache_blocks_inplace([pages], 4, [KVCacheBlockCopy(src, dst) for src, dst in pairs])
+
+    assert len(calls) == expected_stack_calls
+    for src, dst in pairs:
+        assert torch.equal(pages[dst], old_pages[src])

@@ -135,7 +135,7 @@ from vllm_ascend.utils import (
     should_skip_allreduce_across_dp_group,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.utils import disable_compilation, prepare_kv_cache_copy_pages
+from vllm_ascend.worker.utils import disable_compilation, iter_kv_cache_copy_tensors, prepare_kv_cache_copy_pages
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_state,
@@ -1009,7 +1009,7 @@ class NPUModelRunner(GPUModelRunner):
             if not names or any(name not in caches for name in names):
                 return super().update_requests(scheduler_output)
             tensors = [caches[name] for name in names]
-            pointers = tuple(tensor.data_ptr() for tensor in tensors)
+            pointers = tuple(tensor.data_ptr() for tensor in iter_kv_cache_copy_tensors(tensors))
             cached = self._cow_page_views.get(group_id)
             if cached is not None and cached[0] == pointers:
                 views_by_group[group_id] = cached[1]
