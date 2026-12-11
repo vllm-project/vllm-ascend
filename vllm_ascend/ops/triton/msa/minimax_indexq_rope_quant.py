@@ -12,6 +12,7 @@ from vllm_ascend.ops.triton.triton_utils import (
 )
 
 _HEAD_DIM = 128
+_ROTARY_DIM = 64
 _TILE_ROWS = 16
 
 
@@ -75,33 +76,25 @@ def minimax_indexq_rope_quant(
     cos_sin_cache: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Rotate one BF16 Index Q/K head and quantize Q with per-row scales."""
-    assert query.ndim == 3 and query.shape[1:] == (1, _HEAD_DIM)
-    assert query.dtype == torch.bfloat16 and query.is_contiguous()
-    assert key.shape == query.shape and key.dtype == query.dtype and key.is_contiguous()
-    assert positions.shape == query.shape[:1] and positions.is_contiguous()
-    assert cos_sin_cache.ndim == 2 and cos_sin_cache.is_contiguous()
-    rotary_dim = cos_sin_cache.shape[-1]
-    assert rotary_dim == 64
     rotated_key = torch.empty_like(key)
     quantized = torch.empty_like(query, dtype=torch.int8)
-    scale = torch.empty(query.shape[:-1], dtype=torch.float32, device=query.device)
     num_rows = query.shape[0]
-    if num_rows:
-        init_device_properties_triton()
-        num_blocks = triton.cdiv(num_rows, _TILE_ROWS)
-        grid = min(num_blocks, get_vectorcore_num())
-        _minimax_indexq_rope_quant_kernel[(grid,)](
-            query,
-            key,
-            positions,
-            cos_sin_cache,
-            quantized,
-            scale,
-            rotated_key,
-            num_rows,
-            triton.cdiv(num_blocks, grid),
-            HEAD_DIM=_HEAD_DIM,
-            TILE_ROWS=_TILE_ROWS,
-            ROTARY_DIM=rotary_dim,
-        )
+    scale = torch.empty((num_rows, 1), dtype=torch.float32, device=query.device)
+    init_device_properties_triton()
+    num_blocks = triton.cdiv(num_rows, _TILE_ROWS)
+    grid = min(num_blocks, get_vectorcore_num())
+    _minimax_indexq_rope_quant_kernel[(grid,)](
+        query,
+        key,
+        positions,
+        cos_sin_cache,
+        quantized,
+        scale,
+        rotated_key,
+        num_rows,
+        triton.cdiv(num_blocks, grid),
+        HEAD_DIM=_HEAD_DIM,
+        TILE_ROWS=_TILE_ROWS,
+        ROTARY_DIM=_ROTARY_DIM,
+    )
     return quantized, scale, rotated_key

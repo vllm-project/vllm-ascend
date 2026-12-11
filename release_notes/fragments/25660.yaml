@@ -1,6 +1,0 @@
-pr: 25660
-entries:
-  - category: performance
-    text: Eligible 32K eager prefill batches for MiniMax-M3.1-Flash with C8 on Atlas A3 spend less time preparing index queries.
-    model: MiniMax-M3.1-Flash
-    hardware: [A3]

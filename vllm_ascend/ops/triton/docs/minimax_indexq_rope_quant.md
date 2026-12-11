@@ -20,16 +20,17 @@ preparation.
 
 | Parameter | Direction | Description | Data type | Layout |
 | --- | --- | --- | --- | --- |
-| `query`, `key` | Input | Normalized Index Q and K | BF16 | Contiguous `[tokens, 1, 128]` |
+| `query`, `key` | Input | Normalized Index Q and K | BF16 | Contiguous `[tokens, 128]` |
 | `positions` | Input | Row indexes into the RoPE table | INT32 or INT64 | Contiguous `[tokens]` |
 | `cos_sin_cache` | Input | Concatenated cosine and sine values | BF16 | Contiguous `[positions, 64]` |
-| Quantized Q | Output | IndexScore V2 query | INT8 | `[tokens, 1, 128]` |
+| Quantized Q | Output | IndexScore V2 query | INT8 | `[tokens, 128]` |
 | Query scale | Output | Positive scale for each query row | FP32 | `[tokens, 1]` |
-| Rotated K | Output | Index K for cache insertion | BF16 | `[tokens, 1, 128]` |
+| Rotated K | Output | Index K for cache insertion | BF16 | `[tokens, 128]` |
 
 ## Constraints
 
-All tensors share the same NPU device. Positions must be nonnegative and
+All tensors share the same NPU device and the token count is positive.
+Positions must be nonnegative and
 smaller than the table length. The first 64 channels use NeoX RoPE.
 The other channels retain their original BF16 values. The model uses
 the fusion only for eager, unsharded prefill.
