@@ -44,6 +44,7 @@ from vllm_ascend.device.hardware_profile import (
 
 # isort: off
 from vllm_ascend.utils import (
+    vllm_version_is,
     ASCEND_QUANTIZATION_METHOD,
     COMPILATION_PASS_KEY,
     COMPRESSED_TENSORS_METHOD,
@@ -1388,7 +1389,7 @@ def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConf
         if load_format in ("sharded_state", "runai_streamer_sharded", "tensorizer", "ipc_cache", "bigtensorloader"):
             raise ValueError(f"Static EPLB does not support load_format={load_format!r}.")
         return
-    if not vllm_version_is("0.34.0") and not upstream_eplb_config.rebalance:
+    if not vllm_version_is("0.35.0") and not upstream_eplb_config.rebalance:
         raise ValueError(
             "Dynamic EPLB on Ascend requires eplb_config.rebalance=True. "
             "For fixed placement, set additional_config.eplb_config.mode='static' "

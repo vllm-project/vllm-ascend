@@ -26,7 +26,7 @@ def test_idle_dummy_batch_scopes_and_restores_config(fails):
             "skip_gdn_state_update": True,
             "keep_eplb_recording": True,
         }
-        if not vllm_version_is("0.34.0"):
+        if not vllm_version_is("0.35.0"):
             expected["allow_skip_drafts"] = True
         assert kwargs == expected
         if fails:

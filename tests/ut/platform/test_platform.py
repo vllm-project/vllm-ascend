@@ -43,6 +43,7 @@ from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     AscendDeviceType,
     dsv4_skips_indexer_topk,
+    vllm_version_is,
 )
 
 
@@ -859,7 +860,7 @@ class TestNPUPlatform(TestBase):
         vllm_config.parallel_config.eplb_config = MagicMock(use_async=True, communicator=None, rebalance=False)
         dynamic_config = MagicMock(eplb_config=EplbConfig())
 
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             _fix_upstream_eplb_config(vllm_config, dynamic_config)
         else:
             with self.assertRaisesRegex(ValueError, "rebalance=True"):

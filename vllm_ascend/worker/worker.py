@@ -851,7 +851,7 @@ class NPUWorker(GPUWorker):
         ):
             self.model_runner.profile_run(randomize_inputs=randomize_inputs)
 
-            if vllm_version_is("0.34.0"):
+            if vllm_version_is("0.35.0"):
                 peak = torch.npu.memory_stats(self.device).get("allocated_bytes.all.peak", 0)
                 release_peak_increase = peak - profile_result.before_profile.torch_peak
 
@@ -1458,12 +1458,20 @@ class NPUWorker(GPUWorker):
             # sent; its experts execute them and the operator counts them.
             # Keeping the record gate alive feeds that load to the
             # rearrangement instead of treating the idle replicas as empty.
+            if vllm_version_is("0.35.0"):
+                self.model_runner._dummy_run(
+                    num_tokens,
+                    uniform_decode=True,
+                    skip_gdn_state_update=True,
+                    keep_eplb_recording=True,
+                )
+                return
             self.model_runner._dummy_run(
                 num_tokens,
                 uniform_decode=True,
                 skip_gdn_state_update=True,
                 keep_eplb_recording=True,
-                **({} if vllm_version_is("0.34.0") else {"allow_skip_drafts": True}),
+                allow_skip_drafts=True,
             )
 
     def probe_forward(self) -> str | None:
