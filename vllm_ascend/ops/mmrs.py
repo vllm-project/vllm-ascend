@@ -14,6 +14,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
+from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
@@ -80,6 +81,13 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         if weight is None or weight.ndim != 2 or weight.dtype != torch.bfloat16:
             return "requires unquantized BF16 projection weights"
         config = get_current_vllm_config()
+        # CANN MegaMoe owns the device AI CPU (KFC) communication resources for
+        # its own reduce-scatter. Allocating a second MC2 operator in the same
+        # process makes HcclAllocComResourceByTiling fail (507018), so MegaMoe
+        # keeps this projection on the plain MM + ReduceScatter fallback. Plain
+        # dispatch-FFN-combine does not hold those resources and keeps fusion.
+        if get_ascend_config().enable_fused_mc2 and is_mega_moe_supported():
+            return "the fused MC2 MoE operator owns the AI CPU communication resources"
         # Pure decode nodes (PD-disaggregated kv_consumer) never see a
         # prefill batch, so the fused path could never fire.
         transfer = config.kv_transfer_config
