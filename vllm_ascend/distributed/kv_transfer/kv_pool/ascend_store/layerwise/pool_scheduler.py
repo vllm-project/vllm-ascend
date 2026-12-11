@@ -239,8 +239,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                     cleanup_deadline,
                 )
 
-    def _process_hit_without_alloc(self, store_skip_tokens: int) -> bool:
-        return store_skip_tokens > 0
+    def _process_hit_without_alloc(self, hit_tokens: int) -> bool:
+        return hit_tokens > 0
 
     def _build_req_meta(
         self,
@@ -288,9 +288,13 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             self.use_block_key_layerwise and kv_cache_groups is not None and len(kv_cache_groups) > 1
         )
 
-    def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
+    def _lookup_external_hit_tokens(
+        self, request: Request, num_computed_tokens: int, reuse_limit: int | None = None
+    ) -> StoreLookupResult | None:
         num_prompt_tokens = len(request.prompt_token_ids)
         prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
+        if reuse_limit is not None:
+            prompt_token_len = min(prompt_token_len, reuse_limit)
         if self.use_block_key_layerwise:
             if self.layerwise_offload and getattr(request, "skip_reading_external_kv", False):
                 return None
@@ -316,9 +320,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         num_computed_tokens: int,
     ) -> int:
         self._get_or_create_request_tracker(request.request_id)
-        if self.layerwise_offload and (
-            self.num_mamba_speculative_blocks_by_group or len(self.cacheable_group_ids) != len(self.original_block_size)
-        ):
+        if self.layerwise_offload and self._requires_aligned_state:
             # Resolve a saved checkpoint at the replayable endpoint before looking up the prefix.
             token_len = min(token_len, self._floor_to_cache_transfer_granularity(request.num_tokens - 1))
             if token_len <= 0:

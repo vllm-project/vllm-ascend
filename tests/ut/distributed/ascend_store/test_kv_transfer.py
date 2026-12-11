@@ -19,6 +19,7 @@ import ctypes
 import threading
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
@@ -1909,8 +1910,8 @@ class TestLayerBatchBuilder(unittest.TestCase):
         )
 
     @staticmethod
-    def _make_request(**overrides):
-        values = {
+    def _make_request(**overrides: Any) -> ReqMeta:
+        values: dict[str, Any] = {
             "req_id": "r1",
             "block_ids_by_group": [[2, 3]],
             "block_ids_by_group_np": [np.asarray([2, 3])],
