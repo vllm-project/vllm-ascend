@@ -6,12 +6,10 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch import nn
+from vllm import envs
 from vllm.config import CompilationMode
-from vllm.model_executor.model_loader.reload.layerwise import (
-    finalize_layerwise_reload,
-    initialize_layerwise_reload,
-    record_metadata_for_reloading,
-)
+from vllm.model_executor.model_loader.reload import direct, finish_reload, record_metadata_for_reloading, start_reload
+from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
 import vllm_ascend.models.glm5next.mtp as mtp_module
 import vllm_ascend.utils as ascend_utils
@@ -61,40 +59,29 @@ def test_mtp_rejects_missing_required_rotation():
         model.load_weights(weights)
 
 
-@pytest.mark.parametrize("send_rotation", [False, True])
-def test_mtp_incremental_reload_checks_rotation_at_finish(send_rotation):
+@pytest.mark.parametrize("reload_mode", ["direct", "layerwise"])
+def test_mtp_reload_replaces_rotation(monkeypatch, reload_mode):
+    monkeypatch.setattr(envs, "VLLM_RELOAD_MODE", reload_mode)
     model = make_mtp(True)
-    rotation = torch.eye(4)
-    model.begin_incremental_checkpoint_load()
-    with patch.object(mtp_module, "fused_moe_make_expert_params_mapping", return_value=[]):
-        model.load_weights([("model.layers.45.enorm.weight", torch.ones(4))])
-        if send_rotation:
-            model.load_weights([("rot.weight", rotation)])
-    if send_rotation:
-        model.process_weights_after_loading()
-        torch.testing.assert_close(model.rot.weight, rotation)
-    else:
-        with pytest.raises(ValueError, match="requires rot.weight"):
-            model.process_weights_after_loading()
-
-
-def test_mtp_layerwise_reload_replaces_rotation():
-    model = make_mtp(True)
+    model_config = SimpleNamespace(word_embeddings_untied_by_checkpoint=False, quantization=None)
+    device = torch.device("cpu")
     layer_weight = ("model.layers.45.enorm.weight", torch.ones(4))
     old_rotation = torch.eye(4)
     new_rotation = 2 * old_rotation
     record_metadata_for_reloading(model)
+    if reload_mode == "direct" and hasattr(direct, "track_loaded_params"):
+        direct.track_loaded_params(model)
 
     with patch.object(mtp_module, "fused_moe_make_expert_params_mapping", return_value=[]):
         model.load_weights([layer_weight, ("rot.weight", old_rotation)])
+        process_weights_after_loading(model, model_config, device)
         rotation_ptr = model.rot.weight.data_ptr()
-        initialize_layerwise_reload(model)
-        model.begin_incremental_checkpoint_load()
+        start_reload(model)
 
-        assert model.rot.weight.is_meta
+        assert model.rot.weight.is_meta == (reload_mode == "layerwise")
         model.load_weights([layer_weight])
         model.load_weights([("rot.weight", new_rotation)])
-        finalize_layerwise_reload(model, model_config=None)
+        finish_reload(model, model_config, device)
 
     torch.testing.assert_close(model.rot.weight, new_rotation)
     assert model.rot.weight.data_ptr() == rotation_ptr
