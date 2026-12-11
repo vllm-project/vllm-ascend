@@ -88,10 +88,6 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         if self.recoverssm is None:
             return
         from vllm_ascend.attention.gdn_recoverssm_backend import initialize_gdn_recoverssm_layers
-        from vllm_ascend.attention.gdn_recoverssm_execution import (
-            AscendGDNRecoverSSMState,
-            GDNCommitGraphRunner,
-        )
 
         seen: set[int] = set()
         gdn_layers: list[Any] = []
@@ -101,35 +97,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             if id(layer) not in seen and getattr(layer, "use_gdn_recoverssm", False):
                 seen.add(id(layer))
                 gdn_layers.append(layer)
-        ops = initialize_gdn_recoverssm_layers(gdn_layers, self.vllm_config, device=self.device)
-        if ops is not None and ops.bind_commit is not None:
-            self.recoverssm = AscendGDNRecoverSSMState(GDNCommitGraphRunner(self.max_num_reqs))
-
-    def reserve_extra_graph_memory(self, worker: Any, available_bytes: int) -> int:
-        from vllm_ascend.attention.gdn_recoverssm_execution import (
-            AscendGDNRecoverSSMState,
-            reserve_gdn_recovery_memory,
-        )
-
-        if isinstance(self.recoverssm, AscendGDNRecoverSSMState):
-            return reserve_gdn_recovery_memory(worker, available_bytes)
-        return available_bytes
-
-    def capture_extra_graphs(self, runner: Any) -> int:
-        from vllm_ascend.attention.gdn_recoverssm_execution import (
-            AscendGDNRecoverSSMState,
-            capture_gdn_recovery_graphs,
-        )
-
-        if isinstance(self.recoverssm, AscendGDNRecoverSSMState):
-            return capture_gdn_recovery_graphs(runner)
-        return 0
-
-    def close_extra_graphs(self) -> None:
-        from vllm_ascend.attention.gdn_recoverssm_execution import AscendGDNRecoverSSMState
-
-        if isinstance(self.recoverssm, AscendGDNRecoverSSMState):
-            self.recoverssm.runner.close()
+        initialize_gdn_recoverssm_layers(gdn_layers, self.vllm_config, device=self.device)
 
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
@@ -173,6 +141,10 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
             bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
         super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.recoverssm is not None:
+            from vllm_ascend.attention.gdn_recoverssm_backend import register_gdn_recoverssm_warmup
+
+            register_gdn_recoverssm_warmup(self.vllm_config, kv_cache_config, block_tables)
 
     def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         from .qsa import qsa_metadata_build_scope

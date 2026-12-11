@@ -120,11 +120,14 @@ def test_commit_and_compact(state_dtype, align, pattern, mapped, heterogeneous_c
 def test_state_pipeline_empty_rows_reuse_and_tail(align, value_tile):
     """Exercise both UB slots repeatedly, skipped waves and pooled page strides."""
     pytest.importorskip("torch_npu")
-    tilelang = pytest.importorskip("tilelang")
     pytest.importorskip("tilelang.ascend.language")
     from vllm_ascend.device.device_config import get_ascend_device_type
     from vllm_ascend.device.hardware import AscendDeviceType
-    from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import state_commit_kernel
+    from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import (
+        StateCommitJitKernel,
+        StateCommitKey,
+        static_state_parts_per_task,
+    )
 
     if get_ascend_device_type() != AscendDeviceType.A5:
         pytest.skip("requires an A5 NPU")
@@ -176,31 +179,25 @@ def test_state_pipeline_empty_rows_reuse_and_tail(align, value_tile):
     plan[5, :batch] = torch.tensor(cuts, dtype=torch.int32)
     plan = plan.flatten().to("npu")
     unused_conv = torch.zeros(4 * layers, dtype=torch.int64, device="npu")
-    config = (
-        batch,
-        layers,
-        pages,
-        heads,
-        window,
-        1,
-        3,
-        capacity,
-        (batch * 2, (2,), "int32"),
-        "bfloat16",
-        "bfloat16",
-        states[0].stride()[1:],
-        records[0].stride()[1:],
-        align,
-        False,
+    key = StateCommitKey(
+        layers=layers,
+        hv=heads,
+        window=window,
+        capacity=capacity,
+        index_stride=(2,),
+        index_dtype="int32",
+        state_dtype="bfloat16",
+        ss_inner=(states[0].stride(1), states[0].stride(2), states[0].stride(3)),
+        rs_inner=(records[0].stride(1), records[0].stride(2), records[0].stride(3)),
+        align=align,
+        block_cap=7,
+        value_tile=value_tile,
+        parts_per_task=static_state_parts_per_task(layers, heads, value_tile, 7),
     )
-    kernel = tilelang.compile(
-        state_commit_kernel(*config, value_tile=value_tile, cap=7),
-        target="ascend",
-        pass_configs={"tl.enable_auto_schedule": False},
-    )
+    kernel = StateCommitJitKernel()
 
     def run():
-        kernel(pointers, unused_conv, indices, plan)
+        kernel(key, pointers, unused_conv, indices, plan, batch, pages)
 
     run()
     torch.npu.synchronize()
@@ -232,8 +229,8 @@ def test_state_pipeline_empty_rows_reuse_and_tail(align, value_tile):
 def test_compact_whole_row_pool_stride_and_alias(conv_dtype, channels):
     """Check real DMA/tail copies and slot reuse against independent CPU slices."""
     pytest.importorskip("torch_npu")
-    tilelang = pytest.importorskip("tilelang")
-    from vllm_ascend.ops.tilelang.gdn_recoverssm.compact import compact_kernel
+    pytest.importorskip("tilelang")
+    from vllm_ascend.ops.tilelang.gdn_recoverssm.compact import CompactJitKernel, CompactKey
 
     torch.manual_seed(2255202)
     batch, layers, pages, capacity = 9, 2, 19, 12
@@ -288,32 +285,25 @@ def test_compact_whole_row_pool_stride_and_alias(conv_dtype, channels):
             for row, values in ((0, counts), (3, destinations), (4, mids), (5, cuts)):
                 plan[row, :batch] = torch.tensor(values, dtype=torch.int32)
             plan = plan.flatten().to("npu")
-            config = (
-                batch,
-                layers,
-                pages,
-                3,
-                4,
-                channels,
-                3,
-                capacity,
-                (batch * 2, (2,), "int32"),
-                "bfloat16",
-                str(conv_dtype).removeprefix("torch."),
-                (16384, 128, 1),
-                (1028, 257, 1),
-                align,
-                True,
+            key = CompactKey(
+                layers=layers,
+                hv=3,
+                window=4,
+                channels=channels,
+                hist=3,
+                capacity=capacity,
+                index_stride=(2,),
+                index_dtype="int32",
+                conv_dtype=str(conv_dtype).removeprefix("torch."),
+                align=align,
+                block_cap=7,
+                shared_dim_stride=caches[0].stride(1),
             )
-            kernel = tilelang.compile(
-                compact_kernel(*config, cap=7, shared_dim_stride=caches[0].stride(1)),
-                target="ascend",
-                pass_configs={"tl.enable_auto_schedule": False},
-            )
+            kernel = CompactJitKernel()
             unused = torch.zeros(4 * layers, dtype=torch.int64, device="npu")
 
-            def run(kernel=kernel, unused=unused, table=table, index=index, plan=plan):
-                kernel(unused, table, index, plan)
+            def run(kernel=kernel, key=key, unused=unused, table=table, index=index, plan=plan):
+                kernel(key, unused, table, index, plan, batch, pages)
 
             run()
             torch.npu.synchronize()
