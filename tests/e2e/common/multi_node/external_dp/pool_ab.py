@@ -84,6 +84,16 @@ POOL_MOUNT_POLL_SECONDS = float(os.environ.get("KV_POOL_PD_MOUNT_POLL_S", "5"))
 POOL_MOUNT_TIMEOUT_SECONDS = float(os.environ.get("KV_POOL_PD_MOUNT_TIMEOUT_S", "300"))
 
 
+def _pool_logs_mount_marker(config: ExternalDPConfig) -> bool:
+    """Only the Mooncake store logs the host segment mount marker.
+
+    A Memcache pool defers store setup to the first put(), so waiting for the
+    Mooncake marker always burns the full timeout and then reports the ranks as
+    unmounted. Skip the wait for Memcache instead of misreporting it.
+    """
+    return config.kv_pool is not None and config.kv_pool.type == "mooncake"
+
+
 def _wait_pool_mounts(case_name: str, rank_processes: list[RankProcess], *, timeout: float) -> None:
     """Block until every local rank has mounted its pool segment.
 
@@ -260,6 +270,19 @@ def _leg_config(base: ExternalDPConfig, *, use_pool: bool) -> ExternalDPConfig:
                     for argument in arguments
                 ]
         templates.append(NodeTemplate(envs=dict(template.envs), server_cmd_template=arguments))
+    # TEMPORARY CI diagnostics: remove before submitting. Show what each leg
+    # actually launches after the pool connector is dropped or kept.
+    for index, template in enumerate(templates):
+        arguments = template.server_cmd_template
+        if "--kv-transfer-config" in arguments:
+            transfer = json.loads(arguments[arguments.index("--kv-transfer-config") + 1])
+            children = transfer.get("kv_connector_extra_config", {}).get("connectors", [])
+            print(
+                f"[kv_pool_diag] leg_effective node={index} use_pool={int(use_pool)} "
+                f"prefix_cache={int('--enable-prefix-caching' in arguments)} "
+                f"connectors={[child.get('kv_connector') for child in children]}",
+                flush=True,
+            )
     return replace(base, launch_templates=templates, kv_pool=base.kv_pool if use_pool else None)
 
 
@@ -577,11 +600,17 @@ def _driver_leg(
                     # The proxy and the ranks are up before the pool backend
                     # finishes mounting, so wait for the mounts and only then
                     # let the backend settle before the first request.
-                    if use_pool:
+                    if use_pool and _pool_logs_mount_marker(config):
                         _wait_pool_mounts(
                             case_name,
                             manager.rank_processes,
                             timeout=POOL_MOUNT_TIMEOUT_SECONDS,
+                        )
+                    elif use_pool:
+                        # TEMPORARY CI diagnostics: remove before submitting.
+                        print(
+                            f"[kv_pool_diag] leg={case_name} skip mount-marker wait for {config.kv_pool.type}",
+                            flush=True,
                         )
                     settle_seconds = float(os.environ.get("KV_POOL_PD_LEG_SETTLE_S", "60"))
                     if settle_seconds > 0:
@@ -656,7 +685,7 @@ def _run_follower_legs(
                             rank_processes=manager.rank_processes,
                             startup_diagnostics=True,
                         )
-                        if use_pool:
+                        if use_pool and _pool_logs_mount_marker(config):
                             # Report ready only once this node can serve pool
                             # traffic; otherwise the driver's first request can
                             # race the local segment mounts.
@@ -664,6 +693,12 @@ def _run_follower_legs(
                                 leg,
                                 manager.rank_processes,
                                 timeout=POOL_MOUNT_TIMEOUT_SECONDS,
+                            )
+                        elif use_pool:
+                            # TEMPORARY CI diagnostics: remove before submitting.
+                            print(
+                                f"[kv_pool_diag] leg={leg} skip mount-marker wait for {config.kv_pool.type}",
+                                flush=True,
                             )
                         channel.send({"event": "ready"})
                         stop = channel.recv()

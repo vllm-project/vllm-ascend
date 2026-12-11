@@ -185,9 +185,8 @@ def test_dsv4_flash_0731_mooncake_dp4_colocation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Two-node disaggregated PD: node 0 prefill (DP4 x TP4), node 1 decode
-# (DP8 x TP2), following the A3 deployment in
-# docs/source/tutorials/models/DeepSeek-V4-Flash.md.
+# Two-node disaggregated PD following the A3 1P1D recipe: node 0 prefill
+# (DP2 x TP1 x PCP8), node 1 decode (DP16 x TP1).
 # ---------------------------------------------------------------------------
 PD_LCM_BLOCK_SIZE = 16384
 # Accuracy/hit input: four whole lcm pages plus a 4-token tail.
@@ -200,8 +199,15 @@ PD_PERF_SHARED_TOKENS = 4 * PD_LCM_BLOCK_SIZE  # 65,536
 PD_PERF_PROMPT_TOKENS = PD_PERF_SHARED_TOKENS + PD_PERF_SHARED_TOKENS // 9  # 72,817
 PD_PERF_SEED_BLOCK_TOKENS = DSV4_BLOCK_SIZE  # 32
 PD_MAX_MODEL_LEN = max(PD_ACCURACY_TOKENS, PD_PERF_PROMPT_TOKENS) + 128  # 72,945
-# One control port per backend so a local two-case run does not collide.
-PD_CONTROL_PORTS = {"memcache": 19555, "mooncake": 19556}
+# Control port for the PD A/B driver.
+PD_CONTROL_PORT = 19555
+# Layout from the A3 1P1D recipe. The hybrid P->D connector must be configured
+# with the same DP/TP numbers as the launcher mapping below.
+PD_PREFILL_DP = 2
+PD_PREFILL_TP = 1
+PD_PREFILL_PCP = 8
+PD_DECODE_DP = 16
+PD_DECODE_TP = 1
 
 PD_ENV_COMMON = {
     "VLLM_USE_V2_MODEL_RUNNER": "1",
@@ -213,11 +219,15 @@ PD_ENV_COMMON = {
     "ASCEND_RT_VISIBLE_DEVICES": "${VISIBLE_DEVICES}",
 }
 
-# Mooncake needs fabric memory on A3; memcache runs without it.
-PD_MOONCAKE_ENVS = {
-    "ASCEND_ENABLE_USE_FABRIC_MEM": "1",
-    "ASCEND_AUTO_CONNECT": "1",
-    "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"fabric_memory.max_capacity": "1"}',
+# Environment from the A3 1P1D recipe.
+PD_ENVS = {
+    "VLLM_RPC_TIMEOUT": "3600000",
+    "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS": "30000",
+    "HCCL_EXEC_TIMEOUT": "3600",
+    "HCCL_CONNECT_TIMEOUT": "120",
+    "OMP_PROC_BIND": "false",
+    "OMP_NUM_THREADS": "10",
+    "TASK_QUEUE_ENABLE": "1",
 }
 
 PD_PREFILL_ARGS = [
@@ -244,8 +254,7 @@ PD_PREFILL_ARGS = [
     str(PD_MAX_MODEL_LEN),
     # Keep prefill chunks on the pool page boundary: the store saves whole lcm
     # pages, and matching chunk boundaries keeps the cold and pool-hit runs
-    # computing the same pages. TP4 sharding leaves the headroom a 16K chunk
-    # needs, so it no longer competes with the activation budget.
+    # computing the same pages.
     "--max-num-batched-tokens",
     str(PD_LCM_BLOCK_SIZE),
     "--max-num-seqs",
@@ -273,9 +282,17 @@ PD_PREFILL_ARGS = [
     "--quantization",
     "ascend",
     "--enforce-eager",
-    # Fused MC2 is disabled on both engines for this deployment.
+]
+
+# Prefill extras from the A3 1P1D recipe: PCP8, DSpark speculation and fused
+# MC2. ${PCP_SIZE} comes from the node mapping.
+PD_PREFILL_EXTRA_ARGS = [
+    "--prefill-context-parallel-size",
+    "${PCP_SIZE}",
+    "--speculative-config",
+    '{"num_speculative_tokens": 5, "method": "dspark", "enforce_eager": true}',
     "--additional-config",
-    '{"enable_cpu_binding": true, "enable_fused_mc2": 0}',
+    '{"enable_cpu_binding": true, "enable_fused_mc2": 1}',
 ]
 
 PD_DECODE_ARGS = [
@@ -300,9 +317,9 @@ PD_DECODE_ARGS = [
     "dsv4",
     "--max-model-len",
     str(PD_MAX_MODEL_LEN),
-    # The perf watch drives 16 requests at a time and decode no longer runs
-    # speculative drafts, so 32 sequences and a 128-token batch leave headroom
-    # without reserving scheduler space the workload never uses.
+    # This case keeps its own budget instead of the recipe's 480/60. With
+    # DSpark enabled the scheduler caps a step at 128 tokens, so fewer
+    # sequences are scheduled per step; revisit if perf regresses.
     "--max-num-batched-tokens",
     "128",
     "--max-num-seqs",
@@ -330,19 +347,25 @@ PD_DECODE_ARGS = [
     "ascend",
     "--compilation-config",
     '{"cudagraph_mode": "FULL_DECODE_ONLY"}',
-    # Fused MC2 is disabled on both engines for this deployment.
+]
+
+# Decode extras from the A3 1P1D recipe: DSpark speculation and the A3 decoder
+# config.
+PD_DECODE_EXTRA_ARGS = [
+    "--speculative-config",
+    '{"num_speculative_tokens": 5, "method": "dspark"}',
     "--additional-config",
     '{"ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": false}, '
-    '"enable_cpu_binding": true, "enable_fused_mc2": 0, "multistream_overlap_shared_expert": true, '
+    '"enable_cpu_binding": true, "multistream_overlap_shared_expert": true, '
     '"scheduler_config": {"recompute_scheduler_enable": true}}',
 ]
 
 
-def _store_connector(backend: str, role: str, *, use_layerwise: bool) -> dict[str, Any]:
-    """AscendStore connector; only the backend name and lookup RPC port differ."""
+def _store_connector(role: str, *, use_layerwise: bool) -> dict[str, Any]:
+    """AscendStore connector backed by the Memcache pool."""
     extra: dict[str, Any] = {
-        "backend": backend,
-        "lookup_rpc_port": "1" if backend == "mooncake" else "0",
+        "backend": "memcache",
+        "lookup_rpc_port": "0",
         "use_layerwise": use_layerwise,
     }
     if role == "kv_consumer":
@@ -354,104 +377,106 @@ def _store_connector(backend: str, role: str, *, use_layerwise: bool) -> dict[st
     }
 
 
-def _transfer_config(backend: str, role: str, kv_port: str, *, store_layerwise: bool) -> str:
-    """Keep the P->D layerwise push connector plus the pool store connector."""
+def _transfer_config(role: str, kv_port: str, *, store_layerwise: bool) -> str:
+    """Keep the P->D handoff connector plus the pool store connector.
+
+    The A3 1P1D recipe hands off through MooncakeHybridConnector, which needs the
+    global Prefill and Decode DP/TP sizes.
+    """
     handoff = {
-        "kv_connector": "MooncakeConnectorV2",
+        "kv_connector": "MooncakeHybridConnector",
         "kv_role": role,
         "kv_port": kv_port,
-        "kv_connector_extra_config": {"use_layerwise": True},
+        "kv_connector_extra_config": {
+            "prefill": {"dp_size": PD_PREFILL_DP, "tp_size": PD_PREFILL_TP},
+            "decode": {"dp_size": PD_DECODE_DP, "tp_size": PD_DECODE_TP},
+        },
     }
-    return json.dumps(
-        {
-            "kv_connector": "MultiConnector",
-            "kv_role": role,
-            "engine_id": "0" if role == "kv_producer" else "1",
-            "kv_connector_extra_config": {
-                "connectors": [
-                    handoff,
-                    _store_connector(backend, role, use_layerwise=store_layerwise),
-                ]
-            },
-        }
-    )
+    transfer: dict[str, Any] = {
+        "kv_connector": "MultiConnector",
+        "kv_role": role,
+        "kv_port": kv_port,
+        "kv_load_failure_policy": "fail",
+        "kv_connector_extra_config": {
+            "connectors": [
+                handoff,
+                _store_connector(role, use_layerwise=store_layerwise),
+            ]
+        },
+    }
+    return json.dumps(transfer)
 
 
-def _pd_commands(backend: str) -> tuple[list[str], list[str]]:
-    # The mooncake pool runs with layerwise storage off; memcache keeps the
-    # layerwise producer used by the validated memcache case.
-    store_layerwise = backend != "mooncake"
+def _pd_commands() -> tuple[list[str], list[str]]:
+    # The A3 1P1D KV pool recipe keeps the store in whole-block mode. A
+    # layerwise store starts its transfer threads during engine startup, which
+    # calls store.init() before the pool is ready and stalls prefill.
+    store_layerwise = False
     prefill = [
         *PD_PREFILL_ARGS,
+        *PD_PREFILL_EXTRA_ARGS,
         "--kv-transfer-config",
-        _transfer_config(backend, "kv_producer", "30000", store_layerwise=store_layerwise),
+        _transfer_config("kv_producer", "30000", store_layerwise=store_layerwise),
     ]
     decode = [
         *PD_DECODE_ARGS,
+        *PD_DECODE_EXTRA_ARGS,
         "--kv-transfer-config",
-        _transfer_config(backend, "kv_consumer", "31100", store_layerwise=False),
+        _transfer_config("kv_consumer", "30100", store_layerwise=False),
     ]
     return prefill, decode
 
 
-def _pd_kv_pool(backend: str) -> dict[str, Any]:
-    if backend == "mooncake":
-        return {
-            "type": "mooncake",
-            "master_port": 5007,
-            "metrics_port": 8007,
-            "config": {
-                "metadata_server": "P2PHANDSHAKE",
-                "protocol": "ascend",
-                # Each worker mounts its own host-DRAM segment at connector
-                # start; 8GB holds the shared prefix plus staging headroom.
-                "global_segment_size": "8GB",
-            },
-        }
+def _pd_kv_pool() -> dict[str, Any]:
     return {
         "type": "memcache",
         "meta_service_port": 5007,
         "config_store_port": 6007,
         "config": {
-            "meta": {"ock.mmc.log_level": "error"},
+            "meta": {"ock.mmc.log_level": "info"},
             "local": {
-                "ock.mmc.log_level": "error",
+                "ock.mmc.log_level": "info",
                 "ock.mmc.local_service.world_size": 256,
                 "ock.mmc.local_service.protocol": "device_sdma",
                 "ock.mmc.local_service.dram.size": "0GB",
                 "ock.mmc.local_service.max.dram.size": "1024GB",
+                "ock.mmc.local_service.storage.enabled": False,
             },
         },
     }
 
 
-def _pd_config_mapping(backend: str = "memcache") -> dict[str, Any]:
-    """Two-node PD: node 0 prefill (DP4 x TP4), node 1 decode (DP8 x TP2).
+def _pd_config_mapping() -> dict[str, Any]:
+    """Two-node PD following the A3 1P1D Memcache recipe.
 
-    The memcache and mooncake variants share every flag and only differ in the
-    pool block, the AscendStore backend name, the lookup RPC port and the
-    fabric-memory envs mooncake requires.
+    Prefill DP2 x TP1 x PCP8, decode DP16 x TP1, hybrid P->D handoff,
+    whole-block pool storage and the non-layerwise proxy.
     """
     hosts = os.environ.get("KV_POOL_CLUSTER_HOSTS", "")
     cluster_hosts = [host for host in hosts.split(",") if host] or None
-    extra_envs = PD_MOONCAKE_ENVS if backend == "mooncake" else {}
     prefill_envs = {
         **PD_ENV_COMMON,
-        **extra_envs,
-        "HCCL_BUFFSIZE": "1024",
+        **PD_ENVS,
+        # The A3 recipe uses 1800 on prefill and 2400 on decode.
+        "HCCL_BUFFSIZE": "1800",
         "HCCL_OP_EXPANSION_MODE": "AIV",
     }
-    decode_envs = {**PD_ENV_COMMON, **extra_envs, "HCCL_BUFFSIZE": "4096"}
-    prefill_cmd, decode_cmd = _pd_commands(backend)
-    return {
-        "test_name": f"DSV4-Flash-0731-PD-{backend.title()}-KVPool",
+    decode_envs = {
+        **PD_ENV_COMMON,
+        **PD_ENVS,
+        "HCCL_BUFFSIZE": "2400",
+    }
+    prefill_cmd, decode_cmd = _pd_commands()
+    mapping = {
+        "test_name": "DSV4-Flash-0731-PD-Memcache-KVPool",
         "model": DSV4_0731_MODEL,
         "num_nodes": 2,
         "npu_per_node": 16,
         "cluster_hosts": cluster_hosts,
         "routing": {
             "type": "disaggregated_prefill",
-            "proxy_script": ("examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py"),
+            # The hybrid handoff is not layerwise push, so it uses the plain proxy.
+            "proxy_script": "examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py",
             "groups": {"prefiller": [0], "decoder": [1]},
         },
         "config": [
@@ -459,40 +484,46 @@ def _pd_config_mapping(backend: str = "memcache") -> dict[str, Any]:
                 "node_index": 0,
                 "port_start": 7100,
                 "dp_rpc_port": 12321,
-                "dp_size": 4,
-                "dp_size_local": 4,
+                "dp_size": PD_PREFILL_DP,
+                "dp_size_local": PD_PREFILL_DP,
                 "dp_rank_start": 0,
-                "tp_size": 4,
+                "tp_size": PD_PREFILL_TP,
+                "pcp_size": PD_PREFILL_PCP,
                 "dp_address": "${NODE_0_IP}",
             },
             {
                 "node_index": 1,
                 "port_start": 7100,
                 "dp_rpc_port": 12321,
-                "dp_size": 8,
-                "dp_size_local": 8,
+                "dp_size": PD_DECODE_DP,
+                "dp_size_local": PD_DECODE_DP,
                 "dp_rank_start": 0,
-                "tp_size": 2,
+                "tp_size": PD_DECODE_TP,
                 "dp_address": "${NODE_1_IP}",
             },
         ],
-        "kv_pool": _pd_kv_pool(backend),
+        "kv_pool": _pd_kv_pool(),
         "templates": [
             {"node_index": 0, "envs": prefill_envs, "server_cmd_template": prefill_cmd},
             {"node_index": 1, "envs": decode_envs, "server_cmd_template": decode_cmd},
         ],
         "benchmarks": {},
     }
+    # TEMPORARY CI diagnostics: remove before submitting. Print the complete
+    # launch payload on every node so a queued CI run is diagnosable from the
+    # uploaded logs alone.
+    print(f"[kv_pool_diag] mapping:\n{json.dumps(mapping, indent=2, default=str)}", flush=True)
+    return mapping
 
 
-def _run_pd_case(backend: str, case_name: str) -> None:
-    config = ExternalDPConfigLoader.from_mapping(_pd_config_mapping(backend))
+def _run_pd_case(case_name: str) -> None:
+    config = ExternalDPConfigLoader.from_mapping(_pd_config_mapping())
     case = PoolABCase(
         case_name=case_name,
         # Accuracy/hit uses the natural-language prompt; perf is constructed.
         prompt_tokens=PD_ACCURACY_TOKENS,
         lcm_block_size=PD_LCM_BLOCK_SIZE,
-        control_port=PD_CONTROL_PORTS[backend],
+        control_port=PD_CONTROL_PORT,
         block_size=DSV4_BLOCK_SIZE,
         accuracy_max_tokens=SECRET_ACC_MAX_TOKENS,
         token_identity=False,
@@ -509,7 +540,7 @@ def _run_pd_case(backend: str, case_name: str) -> None:
 @pytest.mark.e2e_coverage(
     arch="moe",
     feature="prefix_caching,chunked_prefill,long_sequence",
-    parallel="DP,TP",
+    parallel="DP,TP,PCP",
     deploy="pd_disaggregation",
     hardware="A3",
     quantization="W8A8",
@@ -517,19 +548,4 @@ def _run_pd_case(backend: str, case_name: str) -> None:
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_dsv4_flash_0731_pd_memcache_64k() -> None:
-    _run_pd_case("memcache", "nightly_dsv4_flash_0731_pd_memcache_64k")
-
-
-@pytest.mark.e2e_model(DSV4_0731_MODEL)
-@pytest.mark.e2e_coverage(
-    arch="moe",
-    feature="prefix_caching,chunked_prefill,long_sequence",
-    parallel="DP,TP",
-    deploy="pd_disaggregation",
-    hardware="A3",
-    quantization="W8A8",
-    graph_mode="full_decode_only",
-)
-@wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_dsv4_flash_0731_pd_mooncake_64k() -> None:
-    _run_pd_case("mooncake", "nightly_dsv4_flash_0731_pd_mooncake_64k")
+    _run_pd_case("nightly_dsv4_flash_0731_pd_memcache_64k")

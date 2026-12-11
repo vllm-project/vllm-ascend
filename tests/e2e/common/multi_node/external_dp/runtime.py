@@ -307,6 +307,17 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
         self._write_text_atomic(self.standalone_config_path, self._format_config(standalone_config))
         self.server_envs = {"MMC_LOCAL_CONFIG_PATH": str(self.local_config_path)}
         logger.info("Generated Memcache configs for node %d", self.current_node_index)
+        # TEMPORARY CI diagnostics: remove before submitting. Dump every
+        # generated Memcache config so a queued CI run is diagnosable.
+        for label, path in (
+            ("meta", self.meta_config_path),
+            ("local", self.local_config_path),
+            ("standalone", self.standalone_config_path),
+        ):
+            print(
+                f"[kv_pool_diag] memcache {label} config {path}:\n{path.read_text(encoding='utf-8')}",
+                flush=True,
+            )
 
     def _start_service(self) -> None:
         cmd = [
@@ -453,6 +464,13 @@ class ServerCommandBuilder:
 
         env = {key: str(value) for key, value in rendered_env.items()}
         display_cmd = format_server_cmd(cmd, env)
+        # TEMPORARY CI diagnostics: remove before submitting. The rendered
+        # command and env are what actually reaches vllm serve.
+        print(
+            f"[kv_pool_diag] rendered node={rank.node_index} local_rank={rank.local_rank} "
+            f"port={rank.port} devices={rank.visible_devices} pcp={rank.pcp_size}\n{display_cmd}",
+            flush=True,
+        )
         logger.info(
             "External DP server command node=%s rank=%s: %s",
             rank.node_index,
@@ -476,6 +494,7 @@ class ServerCommandBuilder:
             "LOCAL_RANK": str(rank.local_rank),
             "TP_SIZE": str(rank.tp_size),
             "CP_SIZE": str(rank.cp_size),
+            "PCP_SIZE": str(rank.pcp_size),
             "SP_SIZE": str(rank.sp_size),
             "PP_SIZE": str(rank.pp_size),
             "DP_ADDRESS": rank.dp_address,
