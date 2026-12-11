@@ -17,7 +17,6 @@
 #include "moe_gating_top_k_hash_e_k_fullload.h"
 #include "moe_gating_top_k_hash_without_group.h"
 #include "moe_gating_top_k_hash_generalized.h"
-#include "kernel_tiling/kernel_tiling.h"
 #if defined(__DAV_C310__)
   #include "moe_gating_top_k_hash_regbase.h"
   using namespace MoeGatingTopKHashRegbaseNS;
@@ -57,45 +56,34 @@ extern "C" __global__ __aicore__ void moe_gating_top_k_hash(GM_ADDR x, GM_ADDR b
     }
 
     TPipe tPipe;
+    REGISTER_TILING_DEFAULT(MoeGatingTopKHashTilingData);
+    GET_TILING_DATA(tilingData, tiling);
+    const MoeGatingTopKHashTilingData *__restrict t = &tilingData;
     if (TILING_KEY_IS(TILING_KEY_PER_GROUP_COUNT_32)) {
-        GET_TILING_DATA_WITH_STRUCT(MoeGatingTopKHashTilingData, tilingData, tiling);
-        const MoeGatingTopKHashTilingData *__restrict t = &tilingData;
         MoeGatingTopKHashEKFullload<DTYPE_X> op;
         op.Init(x, bias, y, expertIdx, out, userWS, t, &tPipe);
         op.Process();
     } else if (TILING_KEY_IS(TILING_KEY_WITHOUT_GROUP)) {
-        GET_TILING_DATA_WITH_STRUCT(MoeGatingTopKHashTilingData, tilingData, tiling);
-        const MoeGatingTopKHashTilingData *__restrict t = &tilingData;
         MoeGatingTopKHashWithoutGroup<DTYPE_X, int32_t, int32_t> op;
         op.Init(x, bias, inputIds, tid2eid, biasVl, y, expertIdx, out, userWS, t, &tPipe);
         op.Process();
     } else if (TILING_KEY_IS(TILING_KEY_WITHOUT_GROUP_1)) {
-        GET_TILING_DATA_WITH_STRUCT(MoeGatingTopKHashTilingData, tilingData, tiling);
-        const MoeGatingTopKHashTilingData *__restrict t = &tilingData;
         MoeGatingTopKHashWithoutGroup<DTYPE_X, int32_t, int64_t> op;
         op.Init(x, bias, inputIds, tid2eid, biasVl, y, expertIdx, out, userWS, t, &tPipe);
         op.Process();
     } else if (TILING_KEY_IS(TILING_KEY_WITHOUT_GROUP_2)) {
-        GET_TILING_DATA_WITH_STRUCT(MoeGatingTopKHashTilingData, tilingData, tiling);
-        const MoeGatingTopKHashTilingData *__restrict t = &tilingData;
         MoeGatingTopKHashWithoutGroup<DTYPE_X, int32_t, int32_t> op;
         op.Init(x, bias, inputIds, tid2eid, biasVl, y, expertIdx, out, userWS, t, &tPipe);
         op.Process();
     } else if (TILING_KEY_IS(TILING_KEY_WITHOUT_GROUP_3)) {
-        GET_TILING_DATA_WITH_STRUCT(MoeGatingTopKHashTilingData, tilingData, tiling);
-        const MoeGatingTopKHashTilingData *__restrict t = &tilingData;
         MoeGatingTopKHashWithoutGroup<DTYPE_X, int64_t, int64_t> op;
         op.Init(x, bias, inputIds, tid2eid, biasVl, y, expertIdx, out, userWS, t, &tPipe);
         op.Process();
     } else if (TILING_KEY_IS(TILING_KEY_WITHOUT_GROUP_4)) {
-        GET_TILING_DATA_WITH_STRUCT(MoeGatingTopKHashTilingData, tilingData, tiling);
-        const MoeGatingTopKHashTilingData *__restrict t = &tilingData;
         MoeGatingTopKHashWithoutGroup<DTYPE_X, int64_t, int32_t> op;
         op.Init(x, bias, inputIds, tid2eid, biasVl, y, expertIdx, out, userWS, t, &tPipe);
         op.Process();
     } else if (TILING_KEY_IS(TILING_KEY_GENERALIZED)) {
-        GET_TILING_DATA_WITH_STRUCT(MoeGatingTopKHashTilingData, tilingData, tiling);
-        const MoeGatingTopKHashTilingData *__restrict t = &tilingData;
         MoeGatingTopKHashGenerlized<DTYPE_X> op;
         op.Init(x, bias, y, expertIdx, out, userWS, t, &tPipe);
         op.Process();
