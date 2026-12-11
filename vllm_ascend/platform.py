@@ -33,6 +33,12 @@ from vllm.platforms import Platform, PlatformEnum
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.attention.context_parallel.topology import (
+    dcp_interleave_divides_block_size,
+    validate_dcp_kv_transfer_interleave,
+    validate_local_dcp_kernel_interleave,
+    validate_replicated_indexer_dcp_topology,
+)
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
@@ -1984,20 +1990,13 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
     use_sparse = model_uses_sfa_sparse(vllm_config.model_config)
     # Consecutive KV tokens assigned to one DCP rank before switching ranks.
     cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
-    interleave_hint = (
-        "Set --cp-kv-cache-interleave-size to the final KV cache block size "
-        "or omit it to use that size automatically. "
-        "Remove the legacy --dcp-kv-cache-interleave-size if set."
-    )
 
     # Hybrid Kimi can use larger KV manager blocks to fit KDA state pages.
     # Mooncake pulls attention KV in kernel blocks, so the DCP interleave
     # may be smaller than the manager block. It must divide the manager
     # block size and be a multiple of the kernel block size.
-    hybrid_kernel_interleave = (
-        _uses_kimi_fp8_mooncake(vllm_config)
-        and cp_kv_cache_interleave_size > 0
-        and block_size % cp_kv_cache_interleave_size == 0
+    hybrid_kernel_interleave = _uses_kimi_fp8_mooncake(vllm_config) and dcp_interleave_divides_block_size(
+        cp_kv_cache_interleave_size, block_size
     )
     if use_dcp and hybrid_kernel_interleave:
         from vllm.v1.worker.utils import select_common_block_size
@@ -2005,24 +2004,9 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
         from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 
         kernel_block_size = select_common_block_size(block_size, [AscendSFABackend])
-        if cp_kv_cache_interleave_size % kernel_block_size:
-            raise ValueError(
-                "Mooncake DCP requires the interleave size to divide the KV cache block size "
-                "and be a positive multiple of the kernel block size. "
-                f"Got interleave={cp_kv_cache_interleave_size}, block_size={block_size}, "
-                f"kernel_block_size={kernel_block_size}. {interleave_hint}"
-            )
-    if (
-        kv_transfer_config is not None
-        and block_size != cp_kv_cache_interleave_size
-        and use_dcp
-        and not hybrid_kernel_interleave
-    ):
-        raise ValueError(
-            "DCP with P/D disaggregation or KV pooling requires the interleave size "
-            "to match the KV cache block size. "
-            f"Got interleave={cp_kv_cache_interleave_size}, block_size={block_size}. {interleave_hint}"
-        )
+        validate_local_dcp_kernel_interleave(cp_kv_cache_interleave_size, block_size, kernel_block_size)
+    if kv_transfer_config is not None and use_dcp and not hybrid_kernel_interleave:
+        validate_dcp_kv_transfer_interleave(cp_kv_cache_interleave_size, block_size)
 
     if use_sparse and use_dcp and cp_kv_cache_interleave_size != block_size and not hybrid_kernel_interleave:
         logger.warning_once(
@@ -2562,18 +2546,12 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
     ):
         return
 
-    sfa_dcp_replicated_indexer = enable_sfa_dcp_replicated_indexer(vllm_config)
-    if sfa_dcp_replicated_indexer:
-        pcp_size = parallel_config.prefill_context_parallel_size
-        full_dcp_size = parallel_config.tensor_parallel_size * pcp_size
-        supported_dcp_sizes = {pcp_size, full_dcp_size}
-        if parallel_config.decode_context_parallel_size not in supported_dcp_sizes:
-            raise AssertionError(
-                "DCP for SFA with replicated indexer is only supported when "
-                f"dcp_size({parallel_config.decode_context_parallel_size}) "
-                f"is pcp_size({pcp_size}) or tp_size({parallel_config.tensor_parallel_size}) "
-                f"* pcp_size({pcp_size}) ({full_dcp_size})."
-            )
+    if enable_sfa_dcp_replicated_indexer(vllm_config):
+        validate_replicated_indexer_dcp_topology(
+            parallel_config.tensor_parallel_size,
+            parallel_config.prefill_context_parallel_size,
+            parallel_config.decode_context_parallel_size,
+        )
 
 
 def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
