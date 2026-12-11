@@ -103,6 +103,11 @@ def worker():
         assert pcp_size == 1
         return worker_rank % dcp_size
 
+    group_blocks_cls = load_class(
+        "pull_worker.py",
+        "EndpointGroupBlocks",
+        {"kernel_block_size", "effective_interleave_size"},
+    )
     cls = load_class(
         "pull_worker.py",
         "MooncakePullRecvingThread",
@@ -116,9 +121,13 @@ def worker():
             "_expand_block_ids",
             "_select_remote_tp_rank",
         },
-        dependencies={"worker_rank_to_dcp_rank": single_pcp_dcp_rank},
+        dependencies={
+            "worker_rank_to_dcp_rank": single_pcp_dcp_rank,
+            "EndpointGroupBlocks": group_blocks_cls,
+        },
     )
     worker = cls()
+    worker.endpoint_group_blocks_cls = group_blocks_cls
     worker.tp_size = 4
     worker.tp_rank = 0
     worker.pcp_size = 1
@@ -163,23 +172,24 @@ def test_routing_and_block_mapping_follow_layout(
     local_size, remote_size = worker._get_attention_dcp_sizes(spec, 0, remote, 2)
     result = worker._compute_group_block_ids(
         "request",
-        groups,
-        remote_size,
-        0,
-        16,
-        16,
-        [10, 11],
-        [10, 11],
-        [20, 21, 22, 23],
-        65 if local_sharded else 33,
-        64 if local_sharded else 32,
-        0,
-        1,
-        1,
         spec,
+        worker.endpoint_group_blocks_cls(
+            block_size=16,
+            block_ids=[10, 11],
+            num_prompt_tokens=65 if local_sharded else 33,
+            dcp_size=local_size,
+            interleave_size=16,
+        ),
+        worker.endpoint_group_blocks_cls(
+            block_size=16,
+            block_ids=[20, 21, 22, 23],
+            num_prompt_tokens=64 if local_sharded else 32,
+            dcp_size=remote_size,
+            interleave_size=16,
+        ),
+        [10, 11],
         0,
-        remote_interleave_size=16,
-        local_dcp_size=local_size,
+        groups,
     )
     if local_sharded and not remote_sharded:
         assert result == [(0, [10, 11], [20, 22]), (1, [10, 11], [20, 22])]

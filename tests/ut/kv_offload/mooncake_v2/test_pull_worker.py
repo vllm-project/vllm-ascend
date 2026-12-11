@@ -26,6 +26,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     ReqMeta,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
+    EndpointGroupBlocks,
     MooncakePullConnectorWorker,
     MooncakePullRecvingThread,
 )
@@ -209,22 +210,13 @@ def test_pcp_dcp_selects_one_complete_replica_group() -> None:
 
     result = thread._compute_group_block_ids(
         request_id="request",
-        remote_tp_rank_groups=[[0, 1, 2, 3]],
-        remote_dcp_size=2,
-        spec_index=0,
-        local_block_size=16,
-        remote_block_size=16,
-        local_group_block_ids=[10, 11],
-        local_full_group_block_ids=[10, 11],
-        remote_group_block_ids=[20],
-        local_num_prompt_tokens=32,
-        remote_num_prompt_tokens=32,
-        num_computed_tokens=0,
-        local_block_size_scale=1,
-        remote_block_size_scale=1,
         spec=make_full_spec(),
+        local=EndpointGroupBlocks(block_size=16, block_ids=[10, 11], num_prompt_tokens=32),
+        remote=EndpointGroupBlocks(block_size=16, block_ids=[20], num_prompt_tokens=32, dcp_size=2, interleave_size=16),
+        local_full_group_block_ids=[10, 11],
+        num_computed_tokens=0,
+        remote_tp_rank_groups=[[0, 1, 2, 3]],
         selection_index=1,
-        remote_interleave_size=16,
     )
 
     assert result == [(2, [10], [20]), (3, [11], [20])]
@@ -243,22 +235,17 @@ def test_pcp2_tp4_full_dcp_block_order_matches_vllm_rank_order() -> None:
         )
         result = thread._compute_group_block_ids(
             request_id="request",
-            remote_tp_rank_groups=thread._get_attention_remote_tp_rank_groups(4, 2, 8, 8, 1),
-            remote_dcp_size=8,
-            spec_index=0,
-            local_block_size=16,
-            remote_block_size=16,
-            local_group_block_ids=[10],
-            local_full_group_block_ids=[10],
-            remote_group_block_ids=[20],
-            local_num_prompt_tokens=128,
-            remote_num_prompt_tokens=128,
-            num_computed_tokens=0,
-            local_block_size_scale=1,
-            remote_block_size_scale=1,
             spec=make_full_spec(),
+            local=EndpointGroupBlocks(
+                block_size=16, block_ids=[10], num_prompt_tokens=128, dcp_size=8, interleave_size=16
+            ),
+            remote=EndpointGroupBlocks(
+                block_size=16, block_ids=[20], num_prompt_tokens=128, dcp_size=8, interleave_size=16
+            ),
+            local_full_group_block_ids=[10],
+            num_computed_tokens=0,
+            remote_tp_rank_groups=thread._get_attention_remote_tp_rank_groups(4, 2, 8, 8, 1),
             selection_index=0,
-            remote_interleave_size=16,
         )
 
         assert result == [(worker_rank, [10], [20])]
@@ -416,22 +403,13 @@ def test_compute_full_attention_blocks_skips_remote_prefix_and_balances_replica(
 
     result = thread._compute_group_block_ids(
         request_id="request",
-        remote_tp_rank_groups=[[2, 3]],
-        remote_dcp_size=1,
-        spec_index=0,
-        local_block_size=16,
-        remote_block_size=16,
-        local_group_block_ids=[10, 11],
-        local_full_group_block_ids=[10, 11],
-        remote_group_block_ids=[20, 21, 22],
-        local_num_prompt_tokens=32,
-        remote_num_prompt_tokens=32,
-        num_computed_tokens=16,
-        local_block_size_scale=1,
-        remote_block_size_scale=1,
         spec=make_full_spec(),
+        local=EndpointGroupBlocks(block_size=16, block_ids=[10, 11], num_prompt_tokens=32),
+        remote=EndpointGroupBlocks(block_size=16, block_ids=[20, 21, 22], num_prompt_tokens=32),
+        local_full_group_block_ids=[10, 11],
+        num_computed_tokens=16,
+        remote_tp_rank_groups=[[2, 3]],
         selection_index=1,
-        remote_interleave_size=16,
     )
 
     assert result == [(3, [10, 11], [21, 22])]
@@ -453,22 +431,22 @@ def test_compute_sfa_indexer_blocks_uses_virtual_block_size_for_prefix(
 
     result = thread._compute_group_block_ids(
         request_id="request",
-        remote_tp_rank_groups=[[0]],
-        remote_dcp_size=remote_scale,
-        spec_index=0,
-        local_block_size=32,
-        remote_block_size=remote_block_size,
-        local_group_block_ids=[10, 11],
-        local_full_group_block_ids=[10, 11],
-        remote_group_block_ids=[20, 21, 22],
-        local_num_prompt_tokens=96,
-        remote_num_prompt_tokens=96,
-        num_computed_tokens=32,
-        local_block_size_scale=2,
-        remote_block_size_scale=remote_scale,
         spec=make_sfa_indexer_spec(replication_size=2),
+        local=EndpointGroupBlocks(
+            block_size=32, block_ids=[10, 11], num_prompt_tokens=96, block_size_scale=2, dcp_size=2
+        ),
+        remote=EndpointGroupBlocks(
+            block_size=remote_block_size,
+            block_ids=[20, 21, 22],
+            num_prompt_tokens=96,
+            block_size_scale=remote_scale,
+            dcp_size=remote_scale,
+            interleave_size=remote_block_size,
+        ),
+        local_full_group_block_ids=[10, 11],
+        num_computed_tokens=32,
+        remote_tp_rank_groups=[[0]],
         selection_index=0,
-        remote_interleave_size=remote_block_size,
     )
 
     assert result == [(0, [20, 21, 22, 23], expected_remote_blocks)]
@@ -484,22 +462,15 @@ def test_compute_non_replicated_sfa_indexer_uses_dcp_sequence_shards() -> None:
 
     result = thread._compute_group_block_ids(
         request_id="request",
-        remote_tp_rank_groups=[list(range(8))],
-        remote_dcp_size=8,
-        spec_index=0,
-        local_block_size=16,
-        remote_block_size=16,
-        local_group_block_ids=[10],
-        local_full_group_block_ids=[10],
-        remote_group_block_ids=[20],
-        local_num_prompt_tokens=128,
-        remote_num_prompt_tokens=128,
-        num_computed_tokens=0,
-        local_block_size_scale=1,
-        remote_block_size_scale=1,
         spec=make_sfa_indexer_spec(replication_size=1),
+        local=EndpointGroupBlocks(block_size=16, block_ids=[10], num_prompt_tokens=128, dcp_size=8, interleave_size=16),
+        remote=EndpointGroupBlocks(
+            block_size=16, block_ids=[20], num_prompt_tokens=128, dcp_size=8, interleave_size=16
+        ),
+        local_full_group_block_ids=[10],
+        num_computed_tokens=0,
+        remote_tp_rank_groups=[list(range(8))],
         selection_index=0,
-        remote_interleave_size=16,
     )
 
     assert result == [(3, [10], [20])]
@@ -509,26 +480,30 @@ def test_compute_non_replicated_sfa_indexer_uses_dcp_sequence_shards() -> None:
 @pytest.mark.parametrize("computed", [0, 1536])
 def test_dcp8_sharded_indexer_pd_uses_interleave_not_kernel_multiplier(rank, computed):
     thread = make_thread(tp_size=8, tp_rank=rank, dcp_size=8, dcp_rank=rank)
-    thread.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=768))
     result = thread._compute_group_block_ids(
         request_id="request",
-        remote_tp_rank_groups=[[0]],
-        remote_dcp_size=1,
-        spec_index=0,
-        local_block_size=1536,
-        remote_block_size=1536,
-        local_group_block_ids=[10, 11],
-        local_full_group_block_ids=[10, 11],
-        remote_group_block_ids=list(range(20, 28)),
-        local_num_prompt_tokens=12289,
-        remote_num_prompt_tokens=12288,
-        num_computed_tokens=computed,
-        local_block_size_scale=12,
-        remote_block_size_scale=12,
         spec=make_sfa_indexer_spec(block_size=1536, replication_size=1),
+        local=EndpointGroupBlocks(
+            block_size=1536,
+            block_ids=[10, 11],
+            num_prompt_tokens=12289,
+            block_size_scale=12,
+            dcp_size=8,
+            interleave_size=768,
+        ),
+        remote=EndpointGroupBlocks(
+            block_size=1536,
+            block_ids=list(range(20, 28)),
+            num_prompt_tokens=12288,
+            block_size_scale=12,
+            dcp_size=1,
+            interleave_size=1536,
+        ),
+        local_full_group_block_ids=[10, 11],
+        num_computed_tokens=computed,
+        remote_tp_rank_groups=[[0]],
         selection_index=0,
         remote_indexer_replication_size=1,
-        remote_interleave_size=1536,
     )
     tokens = [t for t in range(computed, 12288, 128) if (t // 768) % 8 == rank]
     expected_local, expected_remote = [], []
@@ -724,22 +699,12 @@ def test_compute_sliding_window_blocks_uses_unhashed_suffix() -> None:
 
     result = thread._compute_group_block_ids(
         "request",
-        [[0]],
-        1,
-        0,
-        16,
-        16,
-        [10, 11],
-        [0, 0, 10, 11],
-        [0, 0, 20, 21],
-        64,
-        64,
-        32,
-        1,
-        1,
         make_sliding_spec(),
-        0,
-        remote_interleave_size=16,
+        EndpointGroupBlocks(block_size=16, block_ids=[10, 11], num_prompt_tokens=64),
+        EndpointGroupBlocks(block_size=16, block_ids=[0, 0, 20, 21], num_prompt_tokens=64),
+        [0, 0, 10, 11],
+        32,
+        [[0]],
     )
 
     assert result == [(0, [10, 11], [20, 21])]
@@ -767,22 +732,19 @@ def test_compute_sliding_window_tail_preserves_logical_positions(
 
     result = thread._compute_group_block_ids(
         "request",
-        [[0]],
-        1,
-        0,
-        16,
-        16,
-        local_full[unhashed_start:],
-        local_full,
-        remote_tail,
-        local_prompt_len,
-        remote_prompt_len,
-        unhashed_start * 16,
-        scale,
-        scale,
         make_sliding_spec(),
-        0,
-        remote_interleave_size=16,
+        EndpointGroupBlocks(
+            block_size=16,
+            block_ids=local_full[unhashed_start:],
+            num_prompt_tokens=local_prompt_len,
+            block_size_scale=scale,
+        ),
+        EndpointGroupBlocks(
+            block_size=16, block_ids=remote_tail, num_prompt_tokens=remote_prompt_len, block_size_scale=scale
+        ),
+        local_full,
+        unhashed_start * 16,
+        [[0]],
     )
 
     logical_pages = range(max(unhashed_start, remote_start), min(local_end, remote_end))
@@ -797,22 +759,13 @@ def test_compute_circular_blocks_transfers_the_single_complete_page(spec: KVCach
 
     result = thread._compute_group_block_ids(
         "request",
-        [[0, 1, 2, 3]],
-        4,
-        0,
-        16,
-        16,
-        [10],
-        [1, 2, 10],
-        [20],
-        4096,
-        4095,
-        2048,
-        1,
-        1,
         spec,
-        2,
-        remote_interleave_size=16,
+        EndpointGroupBlocks(block_size=16, block_ids=[10], num_prompt_tokens=4096),
+        EndpointGroupBlocks(block_size=16, block_ids=[20], num_prompt_tokens=4095, dcp_size=4, interleave_size=16),
+        [1, 2, 10],
+        2048,
+        [[0, 1, 2, 3]],
+        selection_index=2,
     )
 
     assert result == [(2, [10], [20])]
@@ -825,43 +778,23 @@ def test_compute_circular_blocks_rejects_partial_or_mismatched_pages() -> None:
     with pytest.raises(ValueError, match="exactly one block"):
         thread._compute_group_block_ids(
             "request",
-            [[0]],
-            1,
-            0,
-            16,
-            16,
-            [10, 11],
-            [10, 11],
-            [20],
-            32,
-            32,
-            0,
-            1,
-            1,
             spec,
+            EndpointGroupBlocks(block_size=16, block_ids=[10, 11], num_prompt_tokens=32),
+            EndpointGroupBlocks(block_size=16, block_ids=[20], num_prompt_tokens=32),
+            [10, 11],
             0,
-            remote_interleave_size=16,
+            [[0]],
         )
 
     with pytest.raises(ValueError, match="equal P/D physical block counts"):
         thread._compute_group_block_ids(
             "request",
-            [[0]],
-            1,
-            0,
-            16,
-            16,
-            [10],
-            [10],
-            [20],
-            32,
-            32,
-            0,
-            2,
-            1,
             spec,
+            EndpointGroupBlocks(block_size=16, block_ids=[10], num_prompt_tokens=32, block_size_scale=2),
+            EndpointGroupBlocks(block_size=16, block_ids=[20], num_prompt_tokens=32),
+            [10],
             0,
-            remote_interleave_size=16,
+            [[0]],
         )
 
 
@@ -876,22 +809,12 @@ def test_compute_mamba_state_selects_pre_speculative_local_block(
 
     result = thread._compute_group_block_ids(
         "request",
-        [[0]],
-        1,
-        0,
-        16,
-        16,
-        local_blocks,
-        local_blocks,
-        [8, 9, 10],
-        32,
-        31,
-        0,
-        1,
-        1,
         replace(make_mamba_spec(), num_speculative_blocks=num_speculative_blocks),
+        EndpointGroupBlocks(block_size=16, block_ids=local_blocks, num_prompt_tokens=32),
+        EndpointGroupBlocks(block_size=16, block_ids=[8, 9, 10], num_prompt_tokens=31),
+        local_blocks,
         0,
-        remote_interleave_size=16,
+        [[0]],
     )
 
     assert result == [(0, [checkpoint], [10])]
@@ -902,22 +825,12 @@ def test_compute_dcp_blocks_maps_local_shards_to_remote_dcp_ranks() -> None:
 
     result = thread._compute_group_block_ids(
         "request",
-        [[0, 1, 2, 3]],
-        4,
-        0,
-        16,
-        16,
-        [10, 11],
-        [10, 11],
-        [20, 21],
-        64,
-        64,
-        0,
-        1,
-        1,
         make_full_spec(),
+        EndpointGroupBlocks(block_size=16, block_ids=[10, 11], num_prompt_tokens=64, dcp_size=2, interleave_size=16),
+        EndpointGroupBlocks(block_size=16, block_ids=[20, 21], num_prompt_tokens=64, dcp_size=4, interleave_size=16),
+        [10, 11],
         0,
-        remote_interleave_size=16,
+        [[0, 1, 2, 3]],
     )
 
     assert result == [(1, [10], [20]), (3, [11], [20])]
@@ -928,22 +841,14 @@ def test_compute_dcp_blocks_supports_different_logical_block_sizes() -> None:
 
     result = thread._compute_group_block_ids(
         "request",
-        [[5]],
-        1,
-        0,
-        16,
-        32,
-        [10, 11],
-        [10, 11],
-        [20, 21],
-        65,
-        64,
-        0,
-        1,
-        2,
         make_full_spec(),
+        EndpointGroupBlocks(block_size=16, block_ids=[10, 11], num_prompt_tokens=65, dcp_size=2, interleave_size=16),
+        EndpointGroupBlocks(
+            block_size=32, block_ids=[20, 21], num_prompt_tokens=64, block_size_scale=2, dcp_size=1, interleave_size=32
+        ),
+        [10, 11],
         0,
-        remote_interleave_size=32,
+        [[5]],
     )
 
     assert result == [(5, [10, 11], [40, 42])]
@@ -953,25 +858,28 @@ def test_compute_dcp_blocks_supports_different_logical_block_sizes() -> None:
 @pytest.mark.parametrize("computed", [0, 6144, 12345])
 def test_hybrid_dcp_mapping_uses_token_interleave_before_scheduler_pages(rank, computed):
     thread = make_thread(dcp_size=8, dcp_rank=rank)
-    thread.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=768))
     result = thread._compute_group_block_ids(
         "request",
-        [[3]],
-        1,
-        0,
-        101376,
-        50688,
-        [10],
-        [10],
-        [20, 21],
-        65537,
-        65536,
-        computed,
-        792,
-        396,
         make_full_spec(),
-        0,
-        remote_interleave_size=50688,
+        EndpointGroupBlocks(
+            block_size=101376,
+            block_ids=[10],
+            num_prompt_tokens=65537,
+            block_size_scale=792,
+            dcp_size=8,
+            interleave_size=768,
+        ),
+        EndpointGroupBlocks(
+            block_size=50688,
+            block_ids=[20, 21],
+            num_prompt_tokens=65536,
+            block_size_scale=396,
+            dcp_size=1,
+            interleave_size=50688,
+        ),
+        [10],
+        computed,
+        [[3]],
     )
     pairs = dict(zip(result[0][1], result[0][2])) if result else {}
     # Independent per-token owner/address oracle, including the P page boundary.
@@ -1011,8 +919,8 @@ def test_pp_transfer_uses_producer_layer_group_and_separates_mapping_cache():
     )
     calls = thread._compute_group_block_ids.call_args_list
     assert len(calls) == 2
-    assert calls[0].args[8] == [20]
-    assert calls[1].args[8] == [30]
+    assert calls[0].args[3].block_ids == [20]
+    assert calls[1].args[3].block_ids == [30]
 
 
 def test_transfer_bucket_reuses_block_mapping_for_layers_of_same_spec() -> None:
@@ -1072,10 +980,15 @@ def test_transfer_bucket_separates_same_spec_layers_with_different_tp_owners() -
 
     def compute_block_ids(
         request_id: str,
+        spec: KVCacheSpec,
+        local: EndpointGroupBlocks,
+        remote: EndpointGroupBlocks,
+        local_full_group_block_ids: list[int],
+        num_computed_tokens: int,
         remote_tp_rank_groups: list[list[int]],
         *args: object,
     ) -> list[tuple[int, list[int], list[int]]]:
-        del request_id, args
+        del request_id, spec, local, remote, local_full_group_block_ids, num_computed_tokens, args
         return [(remote_tp_rank_groups[0][0], [10], [20])]
 
     thread._compute_group_block_ids = MagicMock(side_effect=compute_block_ids)  # type: ignore[method-assign]
@@ -1967,22 +1880,24 @@ def test_compute_same_block_size_dcp_matrix(
     prompt_tokens = min(32 * local_dcp_size, len(remote_blocks) * 16 * remote_dcp_size)
     result = thread._compute_group_block_ids(
         "request",
-        [candidate_ranks],
-        remote_dcp_size,
-        0,
-        16,
-        16,
-        [10, 11],
-        [10, 11],
-        remote_blocks,
-        prompt_tokens + 1,
-        prompt_tokens,
-        0,
-        1,
-        1,
         make_full_spec(),
+        EndpointGroupBlocks(
+            block_size=16,
+            block_ids=[10, 11],
+            num_prompt_tokens=prompt_tokens + 1,
+            dcp_size=local_dcp_size,
+            interleave_size=16,
+        ),
+        EndpointGroupBlocks(
+            block_size=16,
+            block_ids=remote_blocks,
+            num_prompt_tokens=prompt_tokens,
+            dcp_size=remote_dcp_size,
+            interleave_size=16,
+        ),
+        [10, 11],
         0,
-        remote_interleave_size=16,
+        [candidate_ranks],
     )
 
     assert result == expected
@@ -1993,22 +1908,14 @@ def test_compute_dcp_stops_when_remote_prompt_has_fewer_blocks() -> None:
 
     result = thread._compute_group_block_ids(
         "request",
-        [[0]],
-        1,
-        0,
-        16,
-        16,
-        [10, 11],
-        [10, 11],
-        [20, 21, 22],
-        128,
-        47,
-        0,
-        1,
-        1,
         make_full_spec(),
+        EndpointGroupBlocks(block_size=16, block_ids=[10, 11], num_prompt_tokens=128, dcp_size=4, interleave_size=16),
+        EndpointGroupBlocks(
+            block_size=16, block_ids=[20, 21, 22], num_prompt_tokens=47, dcp_size=1, interleave_size=16
+        ),
+        [10, 11],
         0,
-        remote_interleave_size=16,
+        [[0]],
     )
 
     assert result == [(0, [10], [22])]
@@ -2361,22 +2268,25 @@ def test_compute_block_ids_across_equal_block_size_dcp_matrix(
     prompt_tokens = min(len(local_blocks) * 16 * local_dcp_size, len(remote_blocks) * 16 * remote_dcp_size)
     result = thread._compute_group_block_ids(
         request_id="request",
-        remote_tp_rank_groups=[candidate_ranks],
-        remote_dcp_size=remote_dcp_size,
-        spec_index=0,
-        local_block_size=16,
-        remote_block_size=16,
-        local_group_block_ids=local_blocks,
-        local_full_group_block_ids=local_blocks,
-        remote_group_block_ids=remote_blocks,
-        local_num_prompt_tokens=prompt_tokens + 1,
-        remote_num_prompt_tokens=prompt_tokens,
-        num_computed_tokens=0,
-        local_block_size_scale=1,
-        remote_block_size_scale=1,
         spec=make_full_spec(),
+        local=EndpointGroupBlocks(
+            block_size=16,
+            block_ids=local_blocks,
+            num_prompt_tokens=prompt_tokens + 1,
+            dcp_size=local_dcp_size,
+            interleave_size=16,
+        ),
+        remote=EndpointGroupBlocks(
+            block_size=16,
+            block_ids=remote_blocks,
+            num_prompt_tokens=prompt_tokens,
+            dcp_size=remote_dcp_size,
+            interleave_size=16,
+        ),
+        local_full_group_block_ids=local_blocks,
+        num_computed_tokens=0,
+        remote_tp_rank_groups=[candidate_ranks],
         selection_index=0,
-        remote_interleave_size=16,
     )
 
     assert result == expected
@@ -2449,25 +2359,29 @@ def test_compute_block_ids_across_unequal_block_size_dcp_matrix(
         dcp_rank=local_dcp_rank,
     )
 
-    thread.vllm_config.parallel_config.cp_kv_cache_interleave_size = local_block_size
     result = thread._compute_group_block_ids(
         request_id="request",
-        remote_tp_rank_groups=[candidate_ranks],
-        remote_dcp_size=remote_dcp_size,
-        spec_index=0,
-        local_block_size=local_block_size,
-        remote_block_size=remote_block_size,
-        local_group_block_ids=local_blocks,
-        local_full_group_block_ids=local_blocks,
-        remote_group_block_ids=remote_blocks,
-        local_num_prompt_tokens=prompt_tokens,
-        remote_num_prompt_tokens=prompt_tokens,
-        num_computed_tokens=0,
-        local_block_size_scale=local_scale,
-        remote_block_size_scale=remote_scale,
         spec=make_full_spec(local_block_size),
+        local=EndpointGroupBlocks(
+            block_size=local_block_size,
+            block_ids=local_blocks,
+            num_prompt_tokens=prompt_tokens,
+            block_size_scale=local_scale,
+            dcp_size=local_dcp_size,
+            interleave_size=local_block_size,
+        ),
+        remote=EndpointGroupBlocks(
+            block_size=remote_block_size,
+            block_ids=remote_blocks,
+            num_prompt_tokens=prompt_tokens,
+            block_size_scale=remote_scale,
+            dcp_size=remote_dcp_size,
+            interleave_size=remote_block_size,
+        ),
+        local_full_group_block_ids=local_blocks,
+        num_computed_tokens=0,
+        remote_tp_rank_groups=[candidate_ranks],
         selection_index=0,
-        remote_interleave_size=remote_block_size,
     )
 
     assert result == expected
@@ -2481,7 +2395,14 @@ def test_replicated_mamba_selects_one_complete_producer_replica(local_tp: int, r
     groups = thread._get_layer_remote_tp_rank_groups(0, 0, spec, make_pp_metadata(), remote_pcp, remote_tp, 1)
     assert groups == [list(range(remote_pcp * remote_tp))]
     transfers = thread._compute_group_block_ids(
-        "request", groups, 1, 0, 16, 16, [2], [2], [3], 15, 15, 0, 1, 1, spec, 1, remote_interleave_size=1
+        "request",
+        spec,
+        EndpointGroupBlocks(block_size=16, block_ids=[2], num_prompt_tokens=15),
+        EndpointGroupBlocks(block_size=16, block_ids=[3], num_prompt_tokens=15),
+        [2],
+        0,
+        groups,
+        selection_index=1,
     )
     assert transfers == [(1, [2], [3])]
 
@@ -2541,56 +2462,60 @@ def test_replicated_short_conv_copies_complete_state_between_different_ranks(
     ],
 )
 def test_interleaved_dcp_rejects_invalid_alignment(interleave, message) -> None:
-    thread = make_thread(
-        dcp_size=2,
-        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=interleave)),
-    )
+    thread = make_thread(dcp_size=2)
     with pytest.raises(ValueError, match=message):
         thread._compute_group_block_ids(
             request_id="request",
-            spec_index=0,
             spec=make_full_spec(block_size=512),
-            local_group_block_ids=[],
-            remote_dcp_size=1,
-            remote_tp_rank_groups=[[0]],
-            local_block_size=512,
-            remote_block_size=512,
+            local=EndpointGroupBlocks(
+                block_size=512,
+                block_ids=[],
+                num_prompt_tokens=513,
+                block_size_scale=4,
+                dcp_size=2,
+                interleave_size=interleave,
+            ),
+            remote=EndpointGroupBlocks(
+                block_size=512,
+                block_ids=[20],
+                num_prompt_tokens=512,
+                block_size_scale=4,
+                dcp_size=1,
+                interleave_size=512,
+            ),
             local_full_group_block_ids=[10],
-            remote_group_block_ids=[20],
-            local_num_prompt_tokens=513,
-            remote_num_prompt_tokens=512,
             num_computed_tokens=0,
-            local_block_size_scale=4,
-            remote_block_size_scale=4,
+            remote_tp_rank_groups=[[0]],
             selection_index=0,
-            remote_interleave_size=512,
         )
 
 
 def test_interleaved_dcp_does_not_copy_a_fully_cached_partial_block() -> None:
-    thread = make_thread(
-        dcp_size=2,
-        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=128)),
-    )
+    thread = make_thread(dcp_size=2)
     assert (
         thread._compute_group_block_ids(
             request_id="request",
-            spec_index=0,
             spec=make_full_spec(block_size=512),
-            local_group_block_ids=[],
-            remote_dcp_size=1,
-            remote_tp_rank_groups=[[0]],
-            local_block_size=512,
-            remote_block_size=512,
+            local=EndpointGroupBlocks(
+                block_size=512,
+                block_ids=[],
+                num_prompt_tokens=124,
+                block_size_scale=4,
+                dcp_size=2,
+                interleave_size=128,
+            ),
+            remote=EndpointGroupBlocks(
+                block_size=512,
+                block_ids=[],
+                num_prompt_tokens=123,
+                block_size_scale=4,
+                dcp_size=1,
+                interleave_size=512,
+            ),
             local_full_group_block_ids=[],
-            remote_group_block_ids=[],
-            local_num_prompt_tokens=124,
-            remote_num_prompt_tokens=123,
             num_computed_tokens=123,
-            local_block_size_scale=4,
-            remote_block_size_scale=4,
+            remote_tp_rank_groups=[[0]],
             selection_index=0,
-            remote_interleave_size=512,
         )
         == []
     )
@@ -2601,29 +2526,30 @@ def test_interleaved_dcp_does_not_copy_a_fully_cached_partial_block() -> None:
     [(0, [40, 41, 42, 43, 68, 69], [41, 47, 53, 59, 65, 71]), (1024, [68, 69], [65, 71])],
 )
 def test_interleaved_dcp_crosses_local_pages_using_full_block_table(computed, local_ids, remote_ids) -> None:
-    thread = make_thread(
-        dcp_size=2,
-        dcp_rank=1,
-        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=128)),
-    )
+    thread = make_thread(dcp_size=2, dcp_rank=1)
     result = thread._compute_group_block_ids(
         request_id="request",
-        remote_tp_rank_groups=[[0]],
-        remote_dcp_size=1,
-        spec_index=0,
-        local_block_size=512,
-        remote_block_size=256,
-        local_group_block_ids=[17] if computed else [10, 17],
-        local_full_group_block_ids=[10, 17],
-        remote_group_block_ids=[20, 23, 26, 29, 32, 35],
-        local_num_prompt_tokens=1537,
-        remote_num_prompt_tokens=1536,
-        num_computed_tokens=computed,
-        local_block_size_scale=4,
-        remote_block_size_scale=2,
         spec=make_full_spec(block_size=512),
+        local=EndpointGroupBlocks(
+            block_size=512,
+            block_ids=[17] if computed else [10, 17],
+            num_prompt_tokens=1537,
+            block_size_scale=4,
+            dcp_size=2,
+            interleave_size=128,
+        ),
+        remote=EndpointGroupBlocks(
+            block_size=256,
+            block_ids=[20, 23, 26, 29, 32, 35],
+            num_prompt_tokens=1536,
+            block_size_scale=2,
+            dcp_size=1,
+            interleave_size=256,
+        ),
+        local_full_group_block_ids=[10, 17],
+        num_computed_tokens=computed,
+        remote_tp_rank_groups=[[0]],
         selection_index=0,
-        remote_interleave_size=256,
     )
     assert result == [(0, local_ids, remote_ids)]
 
@@ -2650,29 +2576,30 @@ def test_dcp_mapping_uses_each_peers_interleave(
     rank_groups = [list(range(2 * remote_dcp)), list(range(100, 100 + 2 * remote_dcp))]
     selection = 1
     for local_rank in range(local_dcp):
-        thread = make_thread(
-            dcp_size=local_dcp,
-            dcp_rank=local_rank,
-            vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=local_interleave)),
-        )
+        thread = make_thread(dcp_size=local_dcp, dcp_rank=local_rank)
         result = thread._compute_group_block_ids(
             request_id="request",
-            remote_tp_rank_groups=rank_groups,
-            remote_dcp_size=remote_dcp,
-            spec_index=0,
-            local_block_size=local_page,
-            remote_block_size=remote_page,
-            local_group_block_ids=[],
-            local_full_group_block_ids=local_blocks,
-            remote_group_block_ids=remote_blocks,
-            local_num_prompt_tokens=end_token + 1,
-            remote_num_prompt_tokens=end_token,
-            num_computed_tokens=computed,
-            local_block_size_scale=local_page // kernel_size,
-            remote_block_size_scale=remote_page // kernel_size,
             spec=make_full_spec(block_size=local_page),
+            local=EndpointGroupBlocks(
+                block_size=local_page,
+                block_ids=[],
+                num_prompt_tokens=end_token + 1,
+                block_size_scale=local_page // kernel_size,
+                dcp_size=local_dcp,
+                interleave_size=local_interleave,
+            ),
+            remote=EndpointGroupBlocks(
+                block_size=remote_page,
+                block_ids=remote_blocks,
+                num_prompt_tokens=end_token,
+                block_size_scale=remote_page // kernel_size,
+                dcp_size=remote_dcp,
+                interleave_size=remote_interleave,
+            ),
+            local_full_group_block_ids=local_blocks,
+            num_computed_tokens=computed,
+            remote_tp_rank_groups=rank_groups,
             selection_index=selection,
-            remote_interleave_size=remote_interleave,
         )
         # Independent slot-writer oracle: restart ownership at virtual pages,
         # then index each peer's kernel block table using the local offset.
@@ -2708,55 +2635,59 @@ def test_dcp_mapping_uses_each_peers_interleave(
     ],
 )
 def test_dcp_mapping_rejects_invalid_remote_interleave(interleave, message) -> None:
-    thread = make_thread(
-        dcp_size=2, vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=128))
-    )
+    thread = make_thread(dcp_size=2)
     with pytest.raises(ValueError, match=message):
         thread._compute_group_block_ids(
             "request",
-            [[0, 1]],
-            2,
-            0,
-            512,
-            512,
-            [10],
-            [10],
-            [20],
-            513,
-            512,
-            0,
-            4,
-            4,
             make_full_spec(block_size=512),
+            EndpointGroupBlocks(
+                block_size=512,
+                block_ids=[10],
+                num_prompt_tokens=513,
+                block_size_scale=4,
+                dcp_size=2,
+                interleave_size=128,
+            ),
+            EndpointGroupBlocks(
+                block_size=512,
+                block_ids=[20],
+                num_prompt_tokens=512,
+                block_size_scale=4,
+                dcp_size=2,
+                interleave_size=interleave,
+            ),
+            [10],
             0,
-            remote_interleave_size=interleave,
+            [[0, 1]],
         )
 
 
 @pytest.mark.parametrize("missing_side", ["local", "remote"])
 def test_dcp_mapping_rejects_incomplete_block_tables(missing_side) -> None:
-    thread = make_thread(
-        dcp_size=2, vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=128))
-    )
+    thread = make_thread(dcp_size=2)
     with pytest.raises(ValueError, match="do not cover"):
         thread._compute_group_block_ids(
             "request",
-            [[0, 1]],
-            2,
-            0,
-            512,
-            512,
-            [10],
-            [] if missing_side == "local" else [10],
-            [] if missing_side == "remote" else [20],
-            513,
-            512,
-            0,
-            4,
-            4,
             make_full_spec(block_size=512),
+            EndpointGroupBlocks(
+                block_size=512,
+                block_ids=[10],
+                num_prompt_tokens=513,
+                block_size_scale=4,
+                dcp_size=2,
+                interleave_size=128,
+            ),
+            EndpointGroupBlocks(
+                block_size=512,
+                block_ids=[] if missing_side == "remote" else [20],
+                num_prompt_tokens=512,
+                block_size_scale=4,
+                dcp_size=2,
+                interleave_size=256,
+            ),
+            [] if missing_side == "local" else [10],
             0,
-            remote_interleave_size=256,
+            [[0, 1]],
         )
 
 
@@ -2777,7 +2708,7 @@ def test_transfer_bucket_caches_remote_interleave_separately() -> None:
         )
     calls = thread._compute_group_block_ids.call_args_list
     assert len(calls) == 2
-    assert [call.args[16] for call in calls] == [8, 16]
+    assert [call.args[3].interleave_size for call in calls] == [8, 16]
 
 
 @pytest.mark.parametrize("mode,read_count", [("batch", 1), ("request", 2)])

@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import Any, TypeVar
 
 import msgspec
@@ -64,6 +65,28 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     as_uint64_transfer_array,
     concat_uint64_chunks,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class EndpointGroupBlocks:
+    """One endpoint's (local D or remote P) block layout, block table, and prompt length for a cache group."""
+
+    block_size: int
+    block_ids: list[int]
+    num_prompt_tokens: int
+    block_size_scale: int = 1
+    dcp_size: int = 1
+    interleave_size: int = 0
+
+    @property
+    def kernel_block_size(self) -> int:
+        return self.block_size // self.block_size_scale
+
+    @property
+    def effective_interleave_size(self) -> int:
+        # An effective-DCP1 cache is contiguous, regardless of the service's
+        # configured interleave (e.g. replicated KV heads).
+        return self.block_size if self.dcp_size <= 1 else self.interleave_size
 
 
 class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
@@ -818,25 +841,31 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                             local_kernel_block_size,
                             remote_kernel_block_size,
                         )
+                    local_group = EndpointGroupBlocks(
+                        block_size=self.layer_block_sizes[local_layer_index],
+                        block_ids=request_metadata.local_block_ids[group_index],
+                        num_prompt_tokens=request_metadata.local_num_prompt_tokens,
+                        block_size_scale=self.block_size_scales[local_layer_index][0],
+                        dcp_size=local_dcp_size,
+                        interleave_size=self.vllm_config.parallel_config.cp_kv_cache_interleave_size,
+                    )
+                    remote_group = EndpointGroupBlocks(
+                        block_size=remote_metadata.layer_block_sizes[remote_layer_index],
+                        block_ids=request_metadata.remote_block_ids[remote_metadata.group_indices[remote_layer_index]],
+                        num_prompt_tokens=request_metadata.remote_num_prompt_tokens,
+                        block_size_scale=remote_metadata.block_size_scales[remote_layer_index][0],
+                        dcp_size=layer_remote_dcp_size,
+                        interleave_size=remote_metadata.cp_kv_cache_interleave_size,
+                    )
                     transfer_block_ids = self._compute_group_block_ids(
                         request_id,
-                        remote_tp_rank_groups,
-                        layer_remote_dcp_size,
-                        spec_index,
-                        self.layer_block_sizes[local_layer_index],
-                        remote_metadata.layer_block_sizes[remote_layer_index],
-                        request_metadata.local_block_ids[group_index],
-                        request_metadata.local_full_block_ids[group_index],
-                        request_metadata.remote_block_ids[remote_metadata.group_indices[remote_layer_index]],
-                        request_metadata.local_num_prompt_tokens,
-                        request_metadata.remote_num_prompt_tokens,
-                        request_metadata.num_computed_tokens,
-                        self.block_size_scales[local_layer_index][0],
-                        remote_metadata.block_size_scales[remote_layer_index][0],
                         spec,
+                        local_group,
+                        remote_group,
+                        request_metadata.local_full_block_ids[group_index],
+                        request_metadata.num_computed_tokens,
+                        remote_tp_rank_groups,
                         selection_index,
-                        remote_metadata.cp_kv_cache_interleave_size,
-                        local_dcp_size,
                         remote_metadata.indexer_replication_sizes[remote_layer_index],
                     )
                     request_block_ids_by_spec[cache_key] = transfer_block_ids
@@ -869,50 +898,38 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
     def _compute_group_block_ids(
         self,
         request_id: str,
-        remote_tp_rank_groups: list[list[int]],
-        remote_dcp_size: int,
-        spec_index: int,
-        local_block_size: int,
-        remote_block_size: int,
-        local_group_block_ids: list[int],
-        local_full_group_block_ids: list[int],
-        remote_group_block_ids: list[int],
-        local_num_prompt_tokens: int,
-        remote_num_prompt_tokens: int,
-        num_computed_tokens: int,
-        local_block_size_scale: int,
-        remote_block_size_scale: int,
         spec: KVCacheSpec,
-        selection_index: int,
-        remote_interleave_size: int,
-        local_dcp_size: int | None = None,
+        local: EndpointGroupBlocks,
+        remote: EndpointGroupBlocks,
+        local_full_group_block_ids: list[int],
+        num_computed_tokens: int,
+        remote_tp_rank_groups: list[list[int]],
+        selection_index: int = 0,
         remote_indexer_replication_size: int = 1,
     ) -> list[tuple[int, list[int], list[int]]]:
         """Pair remote TP ranks with local and remote kernel block IDs."""
-        if local_dcp_size is None:
-            local_dcp_size = self.dcp_size if spec.dcp_sharded else 1
-        local_dcp_rank = self.dcp_rank if local_dcp_size > 1 else 0
+        local_dcp_rank = self.dcp_rank if local.dcp_size > 1 else 0
         is_replicated_sfa_indexer = isinstance(spec, AscendSFAIndexerCacheSpec) and (
             spec.sfa_dcp_replicated_indexer_size > 1 or remote_indexer_replication_size > 1
         )
         full_attention = isinstance(spec, (FullAttentionSpec, MLAAttentionSpec))
         is_dcp_transfer = (
-            (local_dcp_size > 1 or remote_dcp_size > 1) and full_attention and not is_replicated_sfa_indexer
+            (local.dcp_size > 1 or remote.dcp_size > 1) and full_attention and not is_replicated_sfa_indexer
         )
         if is_circular_kv_cache_spec(spec):
-            if len(local_group_block_ids) != 1 or len(remote_group_block_ids) != 1:
+            if len(local.block_ids) != 1 or len(remote.block_ids) != 1:
                 raise ValueError(
                     "Mooncake circular cache requires exactly one block per request: "
-                    f"request={request_id!r}, local={local_group_block_ids}, "
-                    f"remote={remote_group_block_ids}"
+                    f"request={request_id!r}, local={local.block_ids}, "
+                    f"remote={remote.block_ids}"
                 )
             local_kernel_block_ids = self._expand_block_ids(
-                local_group_block_ids,
-                local_block_size_scale,
+                local.block_ids,
+                local.block_size_scale,
             )
             remote_kernel_block_ids = self._expand_block_ids(
-                remote_group_block_ids,
-                remote_block_size_scale,
+                remote.block_ids,
+                remote.block_size_scale,
             )
             if len(local_kernel_block_ids) != len(remote_kernel_block_ids):
                 raise ValueError(
@@ -921,23 +938,23 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     f"remote={len(remote_kernel_block_ids)}"
                 )
         elif isinstance(spec, SlidingWindowSpec):
-            assert local_block_size == remote_block_size, "Mooncake SWA requires the same P/D logical block size."
-            local_unhashed_start_idx = len(local_full_group_block_ids) - len(local_group_block_ids)
+            assert local.block_size == remote.block_size, "Mooncake SWA requires the same P/D logical block size."
+            local_unhashed_start_idx = len(local_full_group_block_ids) - len(local.block_ids)
             # P publishes a window-sized suffix. Recover its logical position
             # before intersecting it with D's unhashed suffix; prefix hits and
             # different windows in a uniform group need not start together.
-            remote_start_idx = max(0, cdiv(remote_num_prompt_tokens, remote_block_size) - len(remote_group_block_ids))
+            remote_start_idx = max(0, cdiv(remote.num_prompt_tokens, remote.block_size) - len(remote.block_ids))
             start_idx = max(local_unhashed_start_idx, remote_start_idx)
             local_kernel_block_ids = self._expand_block_ids(
-                local_group_block_ids[start_idx - local_unhashed_start_idx :], local_block_size_scale
+                local.block_ids[start_idx - local_unhashed_start_idx :], local.block_size_scale
             )
             remote_kernel_block_ids = self._expand_block_ids(
-                remote_group_block_ids[start_idx - remote_start_idx :], remote_block_size_scale
+                remote.block_ids[start_idx - remote_start_idx :], remote.block_size_scale
             )
         elif full_attention:
             if is_dcp_transfer:
-                local_kernel_block_size = local_block_size // local_block_size_scale
-                remote_kernel_block_size = remote_block_size // remote_block_size_scale
+                local_kernel_block_size = local.kernel_block_size
+                remote_kernel_block_size = remote.kernel_block_size
                 if local_kernel_block_size != remote_kernel_block_size:
                     raise ValueError(
                         "Mooncake DCP requires the same P/D kernel block size: "
@@ -945,17 +962,11 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     )
 
                 kernel_block_size = local_kernel_block_size
-                # An effective-DCP1 cache is contiguous, regardless of the
-                # service's configured interleave (e.g. replicated KV heads).
-                local_interleave = (
-                    self.vllm_config.parallel_config.cp_kv_cache_interleave_size
-                    if local_dcp_size > 1
-                    else local_block_size
-                )
-                remote_interleave = remote_interleave_size if remote_dcp_size > 1 else remote_block_size
+                local_interleave = local.effective_interleave_size
+                remote_interleave = remote.effective_interleave_size
                 for side, page_size, interleave in (
-                    ("local", local_block_size, local_interleave),
-                    ("remote", remote_block_size, remote_interleave),
+                    ("local", local.block_size, local_interleave),
+                    ("remote", remote.block_size, remote_interleave),
                 ):
                     if interleave <= 0 or interleave % kernel_block_size:
                         raise ValueError(
@@ -968,7 +979,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                             f"interleave={interleave}, page_size={page_size}"
                         )
 
-                end_token = min(local_num_prompt_tokens - 1, remote_num_prompt_tokens)
+                end_token = min(local.num_prompt_tokens - 1, remote.num_prompt_tokens)
                 if end_token <= num_computed_tokens:
                     return []
                 start_token = num_computed_tokens // kernel_block_size * kernel_block_size
@@ -976,62 +987,60 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 # one entry covers a whole kernel block, including prefix/tail
                 # boundary blocks. Both page tables use absolute local positions.
                 first_stripe = start_token // local_interleave
-                first_stripe += (local_dcp_rank - first_stripe) % local_dcp_size
+                first_stripe += (local_dcp_rank - first_stripe) % local.dcp_size
                 end_stripe = (end_token + local_interleave - 1) // local_interleave
                 block_ids_by_remote_dcp_rank: dict[int, tuple[list[int], list[int]]] = {}
-                for stripe in range(first_stripe, end_stripe, local_dcp_size):
+                for stripe in range(first_stripe, end_stripe, local.dcp_size):
                     stripe_start = stripe * local_interleave
                     for token_start in range(
                         max(start_token, stripe_start),
                         min(end_token, stripe_start + local_interleave),
                         kernel_block_size,
                     ):
-                        local_token = stripe // local_dcp_size * local_interleave + token_start - stripe_start
+                        local_token = stripe // local.dcp_size * local_interleave + token_start - stripe_start
                         remote_stripe, remote_stripe_offset = divmod(token_start, remote_interleave)
-                        remote_dcp_rank = remote_stripe % remote_dcp_size
-                        remote_token = remote_stripe // remote_dcp_size * remote_interleave + remote_stripe_offset
-                        local_page, local_offset = divmod(local_token, local_block_size)
-                        remote_page, remote_offset = divmod(remote_token, remote_block_size)
-                        if local_page >= len(local_full_group_block_ids) or remote_page >= len(remote_group_block_ids):
+                        remote_dcp_rank = remote_stripe % remote.dcp_size
+                        remote_token = remote_stripe // remote.dcp_size * remote_interleave + remote_stripe_offset
+                        local_page, local_offset = divmod(local_token, local.block_size)
+                        remote_page, remote_offset = divmod(remote_token, remote.block_size)
+                        if local_page >= len(local_full_group_block_ids) or remote_page >= len(remote.block_ids):
                             raise ValueError(
                                 "Mooncake DCP block tables do not cover the requested transfer token range"
                             )
                         local_ids, remote_ids = block_ids_by_remote_dcp_rank.setdefault(remote_dcp_rank, ([], []))
                         local_ids.append(
-                            local_full_group_block_ids[local_page] * local_block_size_scale
+                            local_full_group_block_ids[local_page] * local.block_size_scale
                             + local_offset // kernel_block_size
                         )
                         remote_ids.append(
-                            remote_group_block_ids[remote_page] * remote_block_size_scale
-                            + remote_offset // kernel_block_size
+                            remote.block_ids[remote_page] * remote.block_size_scale + remote_offset // kernel_block_size
                         )
 
                 transfer_block_ids: list[tuple[int, list[int], list[int]]] = []
                 for candidate_tp_ranks in remote_tp_rank_groups:
-                    if remote_dcp_size == 1:
+                    if remote.dcp_size == 1:
                         remote_tp_ranks = [self._select_remote_tp_rank(candidate_tp_ranks, selection_index)]
                     else:
-                        if len(candidate_tp_ranks) % remote_dcp_size != 0:
+                        if len(candidate_tp_ranks) % remote.dcp_size != 0:
                             raise ValueError(
                                 "Mooncake DCP candidate rank count must be a multiple of remote DCP size: "
-                                f"ranks={candidate_tp_ranks}, remote_dcp={remote_dcp_size}"
+                                f"ranks={candidate_tp_ranks}, remote_dcp={remote.dcp_size}"
                             )
-                        num_remote_replicas = len(candidate_tp_ranks) // remote_dcp_size
-                        replica_start = selection_index % num_remote_replicas * remote_dcp_size
-                        remote_tp_ranks = candidate_tp_ranks[replica_start : replica_start + remote_dcp_size]
+                        num_remote_replicas = len(candidate_tp_ranks) // remote.dcp_size
+                        replica_start = selection_index % num_remote_replicas * remote.dcp_size
+                        remote_tp_ranks = candidate_tp_ranks[replica_start : replica_start + remote.dcp_size]
                     transfer_block_ids.extend(
                         (remote_tp_ranks[rank], local_ids, remote_ids)
                         for rank, (local_ids, remote_ids) in block_ids_by_remote_dcp_rank.items()
                     )
                 return transfer_block_ids
-            local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
-            remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
-            kernel_block_size = local_block_size // local_block_size_scale
-            remote_start_block_idx = num_computed_tokens // kernel_block_size
+            local_kernel_block_ids = self._expand_block_ids(local.block_ids, local.block_size_scale)
+            remote_kernel_block_ids = self._expand_block_ids(remote.block_ids, remote.block_size_scale)
+            remote_start_block_idx = num_computed_tokens // local.kernel_block_size
             remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
         elif isinstance(spec, MambaSpec):
-            local_kernel_block_ids = [local_group_block_ids[-spec.num_speculative_blocks - 1]]
-            remote_kernel_block_ids = [remote_group_block_ids[-1]]
+            local_kernel_block_ids = [local.block_ids[-spec.num_speculative_blocks - 1]]
+            remote_kernel_block_ids = [remote.block_ids[-1]]
         else:
             raise NotImplementedError(f"Mooncake block ID expansion does not support {type(spec).__name__}")
 
