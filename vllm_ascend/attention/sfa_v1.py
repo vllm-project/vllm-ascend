@@ -238,11 +238,17 @@ def _view_cache_as_operator_pages(cache: torch.Tensor, block_size: int) -> torch
 def sparse_mla(query, cache, indices, metadata, scale, *, hif8_scales=None, fp4=False):
     """Attend to original latent KV, using the platform's NoPE operator."""
     if fp4:
-        if cache.dtype is torch.int8:
-            cache = cache.view(torch.uint8)
         if cache.dim() == 1:
             row_bytes = get_sfa_fp4_packed_head_dim(query.shape[2])
+            page_elems = metadata.block_size * row_bytes
+            if cache.numel() % page_elems:
+                raise ValueError(
+                    f"A packed FP4 cache of {cache.numel()} elements does not hold whole "
+                    f"{metadata.block_size} x {row_bytes} pages."
+                )
             cache = cache.view(-1, metadata.block_size, 1, row_bytes)
+        if cache.dtype is torch.int8:
+            cache = cache.view(torch.uint8)
     cache = _view_cache_as_operator_pages(cache, metadata.block_size)
     hif8 = hif8_scales is not None
     if hif8 and metadata.smla_metadata is None:
@@ -285,7 +291,12 @@ def sparse_mla(query, cache, indices, metadata, scale, *, hif8_scales=None, fp4=
                 # N2 = 1 compressed head: (T, K) -> (T, 1, K).
                 cmp_indices = cmp_indices.unsqueeze(1)
             if cmp_indices.dtype is not torch.int32:
-                cmp_indices = cmp_indices.to(torch.int32)
+                # Every producer creates the buffer as int32 (GLM, DSv4,
+                # DSv4.1) and the KPool indexer rejects anything else, so
+                # a cast here would only hide a broken producer.
+                raise ValueError(
+                    f"The packed FP4 sparse MLA reads the top-k buffer as an int32 operand, got {cmp_indices.dtype}."
+                )
             fp4_result = _cann_ops_transformer().mixed_quant_sparse_flash_mla(
                 query.contiguous(),
                 FP4_MQSMLA_QUANT_MODE,
@@ -1592,7 +1603,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     cache_bytes = cache.view(torch.uint8) if cache.dtype is torch.int8 else cache
                     _cann_ops_transformer().kv_compress_epilog(
                         cache_bytes.view(-1, self.sfa_fp4_kv_row_bytes),
-                        values.to(torch.bfloat16).contiguous(),
+                        values.to(torch.bfloat16),
                         slots[: values.shape[0]].contiguous(),
                         quant_group_size=FP4_KV_QUANT_GROUP_SIZE,
                         quant_mode="nope_rope_fp4_bf16",

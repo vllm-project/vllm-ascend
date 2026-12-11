@@ -17,13 +17,12 @@ from vllm_ascend.attention.utils import (
     get_sfa_fp4_packed_head_dim,
 )
 
-# Registers the FP4 handler and installs the packed-page-size patch.
+# Registers the Ascend KV-cache dtype handlers.
 from vllm_ascend.core import kv_cache_dtype_handlers as _kv_cache_dtype_handlers  # noqa: F401
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,
     KVCacheSpecRegistry,
-    LegacyMLAAttentionSpec,
     UniformTypeKVCacheSpecs,
     is_kv_cache_spec_uniform,
     register_all_kvcache_specs,
@@ -478,19 +477,6 @@ def test_packed_fp4_row_is_a_half_width_payload_plus_group_scales():
 def test_packed_fp4_row_requires_a_whole_number_of_groups(latent):
     with pytest.raises(ValueError, match="must be divisible by the FP4 group size"):
         get_sfa_fp4_packed_head_dim(latent)
-
-
-def test_fp4_probe_spec_reports_the_packed_row_not_the_latent_width():
-    # A probe carries the logical 512 latent with uint8 storage; the patch has
-    # to rescale one page from 512 to the 320-byte packed row.
-    spec = LegacyMLAAttentionSpec(
-        block_size=16,
-        num_kv_heads=1,
-        head_size=512,
-        dtype=torch.uint8,
-        cache_dtype_str="fp4",
-    )
-    assert spec.page_size_bytes == 16 * 320
 
 
 def test_fp4_spec_from_this_backend_keeps_its_packed_geometry():

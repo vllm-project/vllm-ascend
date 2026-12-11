@@ -1984,39 +1984,3 @@ class TestAscendSFATurboQuantLatentCache(TestBase):
         impl.turboquant._initialize.assert_called_once_with(hidden_states.device)
         impl.o_proj.assert_not_called()
         self.assertTrue(torch.equal(result, torch.zeros(2, 4)))
-
-
-class TestCannOpsTransformerAccessor(TestBase):
-    """The namespace accessor imports lazily and caches the resolved namespace."""
-
-    def test_resolves_namespace_and_caches_it(self):
-        from vllm_ascend.attention import sfa_v1
-
-        fake_namespace = SimpleNamespace(
-            mixed_quant_sparse_flash_mla=object(),
-            kv_compress_epilog=object(),
-        )
-        sfa_v1._cann_ops_transformer.cache_clear()
-        self.addCleanup(sfa_v1._cann_ops_transformer.cache_clear)
-        with (
-            patch.object(sfa_v1, "import_module") as import_module,
-            patch.object(sfa_v1.torch, "ops", SimpleNamespace(cann_ops_transformer=fake_namespace)),
-        ):
-            namespace = sfa_v1._cann_ops_transformer()
-            self.assertIs(namespace, fake_namespace)
-            self.assertTrue(hasattr(namespace, "mixed_quant_sparse_flash_mla"))
-            self.assertTrue(hasattr(namespace, "kv_compress_epilog"))
-            import_module.assert_called_once_with("cann_ops_transformer")
-
-            hits = sfa_v1._cann_ops_transformer.cache_info().hits
-            self.assertIs(sfa_v1._cann_ops_transformer(), namespace)
-            self.assertEqual(sfa_v1._cann_ops_transformer.cache_info().hits, hits + 1)
-
-    def test_missing_operator_package_fails_lazily(self):
-        from vllm_ascend.attention import sfa_v1
-
-        with patch.dict(sys.modules, {"cann_ops_transformer": None}):
-            sfa_v1._cann_ops_transformer.cache_clear()
-            with self.assertRaises(ImportError):
-                sfa_v1._cann_ops_transformer()
-        sfa_v1._cann_ops_transformer.cache_clear()

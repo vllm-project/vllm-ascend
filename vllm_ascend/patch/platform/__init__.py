@@ -77,18 +77,24 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config`
 #    Why:
-#       GLM-Next's compressed indexer requires both Ascend C128 block alignment
-#       and C16 alignment after applying `index_kpool`. The generic Mamba
-#       configuration does not satisfy these requirements.
+#       vLLM sets the block size to 16, which Ascend does not support. Upstream
+#       alignment also derives one token's attention page from the unpacked
+#       bf16 latent width, so it cannot size the shared page for the packed
+#       C8/TQ4/FP4 main caches, the compressed indexer's C16 `index_kpool`
+#       granularity, or the recurrent-state overlay.
 #    How:
-#       Detect sparse index-kpool models, align the attention block size, and
-#       pad the Mamba page using the complete recurrent-state size.
+#       Detect sparse index-kpool models and settle the geometry from the
+#       cache dtype: size one token from the packed row for C8/TQ4/FP4 rather
+#       than the bf16 latent, align the block to lcm(128 kernel block,
+#       index_kpool * 16), clamp the packed C8/FP4 block to the smallest one
+#       covering the mamba page, then pad the mamba page to the resulting
+#       attention page.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/53906
 #       https://github.com/vllm-project/vllm/pull/55449
 #    Future Plan:
 #       Remove this patch when vLLM supports backend-specific block and page
-#       alignment constraints.
+#       alignment constraints, including packed KV page geometry.
 #
 # ** File: platform/patch_mamba_block_aligned_split.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

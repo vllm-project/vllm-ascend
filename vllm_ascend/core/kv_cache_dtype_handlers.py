@@ -13,8 +13,6 @@ VllmConfig, via the platform's quant-config registration), the upstream
 ``torch.float8_e4m3fn`` rather than the upstream ``torch.uint8``.
 """
 
-import inspect
-
 import torch
 from vllm.config.cache import register_kv_cache_dtype
 from vllm.v1.kv_cache_interface import KVQuantMode
@@ -105,45 +103,3 @@ class Fp4AscendHandler:
 
     def quant_mode(self):
         return KVQuantMode.CUSTOM
-
-
-def _patch_fp4_mla_page_size() -> None:
-    """Report the packed FP4 row width for upstream page-size alignment.
-
-    Upstream derives a page as ``head_size * dtype_size``, which overstates a
-    packed row; specs that already set ``cache_sparse_sfa_fp4`` are unchanged.
-    """
-    try:
-        from vllm.v1.kv_cache_interface import MLAAttentionSpec
-    except ImportError:  # pragma: no cover - depends on the vllm build
-        return
-
-    descriptor = inspect.getattr_static(MLAAttentionSpec, "page_size_bytes")
-    original = descriptor.fget if isinstance(descriptor, property) else descriptor
-    if getattr(original, "_ascend_fp4", False):
-        return
-
-    def page_size_bytes(self):
-        if (
-            getattr(self, "cache_dtype_str", None) == "fp4"
-            # The Ascend spec marks itself and already reports the packed row.
-            and not getattr(self, "cache_sparse_sfa_fp4", False)
-            and getattr(self, "page_size_padded", None) is None
-            and getattr(self, "scale_dim", 0) == 0
-            and getattr(self, "head_size", 0) > 0
-        ):
-            from vllm_ascend.attention.utils import get_sfa_fp4_packed_head_dim
-
-            packed_head_size = get_sfa_fp4_packed_head_dim(self.head_size)
-            if packed_head_size != self.head_size:
-                return original(self) // self.head_size * packed_head_size
-        return original(self)
-
-    page_size_bytes._ascend_fp4 = True  # type: ignore[attr-defined]
-    if isinstance(descriptor, property):
-        MLAAttentionSpec.page_size_bytes = property(page_size_bytes)
-    else:
-        MLAAttentionSpec.page_size_bytes = page_size_bytes
-
-
-_patch_fp4_mla_page_size()
