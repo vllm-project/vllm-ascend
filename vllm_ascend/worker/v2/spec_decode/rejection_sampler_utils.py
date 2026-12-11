@@ -351,8 +351,8 @@ def rejection_sample(
     fly_window_size: int = 0,
     fly_entropy_threshold: float = 0.3,
     fly_entropy_top_k: int = 3,
-    # vLLM #65100 hints that masked vocab blocks may be skipped. The NPU
-    # resampler keeps its full residual scan, which preserves the same result.
+    # vLLM #65100 hints that fully masked vocab blocks may be skipped in the
+    # resampler when some request in the batch may have masked target logits.
     skip_masked_vocab_blocks: bool = False,
     draft_temperature: torch.Tensor | None = None,
     # NPU-only entropy-verify knobs (#19460), kept in the tail so a
@@ -635,5 +635,6 @@ def rejection_sample(
         draft_temperature=draft_temperature,
         cumulative_log_p=cumulative_log_p,
         use_block_verification=use_block_verification,
+        skip_masked_vocab_blocks=skip_masked_vocab_blocks,
     )
     return sampled, num_sampled

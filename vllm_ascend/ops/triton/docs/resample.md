@@ -117,6 +117,10 @@ def resample(
     seed: torch.Tensor,
     pos: torch.Tensor,
     has_draft_logits: bool | None = None,
+    cumulative_log_p: torch.Tensor | None = None,
+    use_block_verification: bool = False,
+    draft_temperature: torch.Tensor | None = None,
+    skip_masked_vocab_blocks: bool = False,
 ) -> None:
 ```
 
@@ -135,6 +139,7 @@ def resample(
 | `seed` | Input | `[max_num_reqs]` | int64 request-state seed. |
 | `pos` | Input | `[num_logits]` | int64 logical position; currently cast to int32 by the NPU random path. |
 | `has_draft_logits` | Attribute | scalar | If `None`, inferred from `draft_logits is not None`. Pass `False` when an upper layer replaced `None` with a dummy tensor. |
+| `skip_masked_vocab_blocks` | Attribute | scalar | Optional bool (default `False`). When `True`, compiles the skip check in `_resample_kernel` to bypass draft loads and exponentials on vocabulary blocks whose target logits are all `-inf`. |
 
 `temperature` is used here to distinguish greedy and random rows. The surrounding rejection path owns the logits/LSE preprocessing contract.
 
