@@ -6,6 +6,7 @@ import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
