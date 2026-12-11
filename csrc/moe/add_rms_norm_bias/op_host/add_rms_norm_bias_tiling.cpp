@@ -12,6 +12,7 @@
  * \file add_rms_norm_bias_tiling.cpp
  * \brief
  */
+#include <cmath>
 #include "add_rms_norm_bias_tiling.h"
 #include "log/ops_log.h"
 
@@ -27,7 +28,7 @@ constexpr uint32_t UB_FACTOR_B32_CUTD = 9696;
 
 constexpr uint32_t UB_FACTOR_B32_WITH_BETA = 9216;
 constexpr uint32_t UB_FACTOR_B16_WITH_BETA = 11264;
-constexpr uint32_t UB_FACTOR_B32_CUTD_WITH_BETA = 8096;
+constexpr uint32_t UB_FACTOR_B32_CUTD_WITH_BETA = 8032;
 constexpr uint32_t UB_FACTOR_B16_CUTD_WITH_BETA = 10752;
 constexpr uint32_t SMALL_REDUCE_NUM_WITH_BETA = 1600;
 constexpr uint32_t FP32_WEIGHT_WITH_BETA = 28;
@@ -68,12 +69,12 @@ constexpr int32_t PERFORMANC_DIM_ONE_MAX = 512;
 constexpr int32_t PERFORMANC_DIM_TWO_MAX = 8;
 constexpr int32_t PERFORMANC_DIM_THREE_MAX = 5120;
 
-platform_ascendc::SocVersion addRmsNormBiasSocVersion;
-
-uint8_t getPerformanceFlag(uint32_t num_col, gert::Shape x_shape, gert::Shape gamma_shape, uint32_t xDtypeKey)
+static uint8_t getPerformanceFlag(
+    platform_ascendc::SocVersion socVersion, uint32_t num_col, gert::Shape x_shape, gert::Shape gamma_shape,
+    uint32_t xDtypeKey)
 {
     uint8_t isPerformance = 0;
-    if(addRmsNormBiasSocVersion != platform_ascendc::SocVersion::ASCEND910B) {
+    if (socVersion != platform_ascendc::SocVersion::ASCEND910B) {
         return isPerformance;
     }
     size_t xDimNum = x_shape.GetDimNum();
@@ -107,7 +108,7 @@ static void SetByDtype(ge::DataType dataType, uint32_t& dtypeKey, uint32_t& data
     }
 }
 
-static bool CheckInputOutputDim(const gert::TilingContext* context)
+static ge::graphStatus CheckInputOutputDim(const gert::TilingContext* context)
 {
     const gert::StorageShape* x1_shape = context->GetInputShape(INPUT_X1_INDEX);
     const gert::StorageShape* x2_shape = context->GetInputShape(INPUT_X2_INDEX);
@@ -133,30 +134,31 @@ static bool CheckInputOutputDim(const gert::TilingContext* context)
     OP_CHECK_IF(
         x1DimNum > MAX_DIM_NUM || x1DimNum < MIN_DIM_X,
         OP_LOGE(context, "Input x1's dim num should not greater than 8 or smaller than 1."),
-        return false);
+        return ge::GRAPH_FAILED);
     OP_CHECK_IF(
         gammaDimNum > MAX_DIM_NUM || gammaDimNum < MIN_DIM_GAMMA,
         OP_LOGE(context, "Input gamma's dim num should not greater than 8 or smaller than 1."),
-        return false);
+        return ge::GRAPH_FAILED);
     OP_CHECK_IF(
         x1DimNum != yDimNum, OP_LOGE(context, "Input x's dim num must equal to output y's dim num."),
-        return false);
+        return ge::GRAPH_FAILED);
 
     OP_CHECK_IF(
         x1DimNum != x2DimNum,
-        OP_LOGE(context, "Input x2/x1 shape invalid, dim num is not equal x1 dim."), return false);
+        OP_LOGE(context, "Input x2/x1 shape invalid, dim num is not equal x1 dim."), return ge::GRAPH_FAILED);
     OP_CHECK_IF(
         (yDimNum != xDimNum) || (xDimNum != x1DimNum) || (rstdDimNum != x1DimNum),
-        OP_LOGE(context, "Output y/x/rstd shape invalid, dim num is not equal x1 dim."), return false);
+        OP_LOGE(context, "Output y/x/rstd shape invalid, dim num is not equal x1 dim."), return ge::GRAPH_FAILED);
     OP_CHECK_IF(
         x1DimNum < gammaDimNum, OP_LOGE(context, "X1 dim num should not be smaller than gamma dim num."),
-        return false);
-    return true;
+        return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
 }
 
-static bool CheckInputOutputShape(const gert::TilingContext* context)
+static ge::graphStatus CheckInputOutputShape(const gert::TilingContext* context)
 {
-    OP_CHECK_IF(!CheckInputOutputDim(context), OP_LOGE(context, "Input Dim invalid."), return false);
+    OP_CHECK_IF(CheckInputOutputDim(context) != ge::GRAPH_SUCCESS, OP_LOGE(context, "Input Dim invalid."),
+        return ge::GRAPH_FAILED);
     const gert::StorageShape* x1_shape = context->GetInputShape(INPUT_X1_INDEX);
     const gert::StorageShape* x2_shape = context->GetInputShape(INPUT_X2_INDEX);
     const gert::StorageShape* gamma_shape = context->GetInputShape(INPUT_GAMMA_INDEX);
@@ -177,49 +179,54 @@ static bool CheckInputOutputShape(const gert::TilingContext* context)
     for (uint32_t i = 0; i < x1DimNum; i++) {
         OP_CHECK_IF(
             x1_shape->GetStorageShape().GetDim(i) == 0, OP_LOGE(context, "Input x1 shape can not be 0."),
-            return false);
+            return ge::GRAPH_FAILED);
         OP_CHECK_IF(
             x2_shape->GetStorageShape().GetDim(i) != x1_shape->GetStorageShape().GetDim(i),
-            OP_LOGE(context, "Input x2/x1 shape invalid, shape is not equal x1 shape."), return false);
+            OP_LOGE(context, "Input x2/x1 shape invalid, shape is not equal x1 shape."), return ge::GRAPH_FAILED);
         OP_CHECK_IF(
             (y_shape->GetStorageShape().GetDim(i) != x1_shape->GetStorageShape().GetDim(i)) ||
                 (x_shape->GetStorageShape().GetDim(i) != x1_shape->GetStorageShape().GetDim(i)),
-            OP_LOGE(context, "Input y/x shape invalid, shape is not equal x1 shape."), return false);
+            OP_LOGE(context, "Input y/x shape invalid, shape is not equal x1 shape."), return ge::GRAPH_FAILED);
     }
     for (uint32_t i = 0; i < x1DimNum - gammaDimNum; i++) {
         OP_CHECK_IF(
             rstd_shape->GetStorageShape().GetDim(i) != x2_shape->GetStorageShape().GetDim(i),
             OP_LOGE(context, "Output rstd shape invalid, shape is not equal x1 first few dim."),
-            return false);
+            return ge::GRAPH_FAILED);
     }
     for (uint32_t i = 0; i < gammaDimNum; i++) {
         OP_CHECK_IF(
             gamma_shape->GetStorageShape().GetDim(i) != x1_shape->GetStorageShape().GetDim(x1DimNum - gammaDimNum + i),
             OP_LOGE(context, "Input gamma shape invalid, gamma shape is not equal x1 last few dim."),
-            return false);
+            return ge::GRAPH_FAILED);
         OP_CHECK_IF(
             rstd_shape->GetStorageShape().GetDim(x1DimNum - 1 - i) != 1,
             OP_LOGE(context, "Output rstd shape invalid, last few dim is not equal to 1."),
-            return false);
+            return ge::GRAPH_FAILED);
     }
-    return true;
+    return ge::GRAPH_SUCCESS;
 }
 
-static void GetCompileParameters(
+static ge::graphStatus GetCompileParameters(
     gert::TilingContext* context, uint32_t& numCore, uint64_t& ubSize)
 {
+    numCore = 0U;
+    ubSize = 0U;
     auto ptrCompileInfo = reinterpret_cast<const AddRmsNormBiasCompileInfo*>(context->GetCompileInfo());
     if (ptrCompileInfo == nullptr) {
+        OP_CHECK_NULL_WITH_CONTEXT(context, context->GetPlatformInfo());
         auto ascendc_platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-        addRmsNormBiasSocVersion = ascendc_platform.GetSocVersion();
         numCore = ascendc_platform.GetCoreNumAiv();
         ascendc_platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
     } else {
         numCore = ptrCompileInfo->totalCoreNum;
         ubSize = ptrCompileInfo->totalUbSize;
-        addRmsNormBiasSocVersion = ptrCompileInfo->socVersion;
     }
+    OP_CHECK_IF(numCore == 0U, OP_LOGE(context, "AIV core num must be greater than 0."), return ge::GRAPH_FAILED);
+    OP_CHECK_IF(ubSize <= UB_USED, OP_LOGE(context, "UB size must be greater than reserved size."),
+        return ge::GRAPH_FAILED);
     ubSize -= UB_USED;
+    return ge::GRAPH_SUCCESS;
 }
 
 static void CalculateRowAndColParameters(gert::TilingContext* context, uint32_t& numRow, uint32_t& numCol)
@@ -241,9 +248,12 @@ static ge::graphStatus GetEpsilonParameter(gert::TilingContext* context, float& 
 {
     auto attrs = context->GetAttrs();
     OP_CHECK_NULL_WITH_CONTEXT(context, attrs);
-    epsilon = *attrs->GetFloat(0);
+    const float* epsPtr = attrs->GetFloat(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, epsPtr);
+    epsilon = *epsPtr;
     OP_CHECK_IF(
-        epsilon < 0, OP_LOGE(context, "Epsilon less than zero, please check."), return ge::GRAPH_FAILED);
+        !std::isfinite(epsilon) || epsilon < 0,
+        OP_LOGE(context, "Epsilon must be finite and nonnegative, please check."), return ge::GRAPH_FAILED);
     return ge::GRAPH_SUCCESS;
 }
 
@@ -257,17 +267,20 @@ static void CalculateBlockParameters(
     latsBlockFactor = numRow - blockFactor * (useCoreNum - 1);
 }
 
-static ge::DataType SetDataTypeParameters(gert::TilingContext* context, uint32_t& dtype_key, uint32_t& data_per_block)
+static ge::graphStatus SetDataTypeParameters(
+    gert::TilingContext* context, ge::DataType& data_type, uint32_t& dtype_key, uint32_t& data_per_block)
 {
-    auto data_type = context->GetInputDesc(0)->GetDataType();
+    auto inputDesc = context->GetInputDesc(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, inputDesc);
+    data_type = inputDesc->GetDataType();
     dtype_key = DTYPE_KEY_FP16;
     SetByDtype(data_type, dtype_key, data_per_block);
-    return data_type;
+    return ge::GRAPH_SUCCESS;
 }
 
 static void DetermineModeParameters(
-    AddRMSNormBiasTilingData* tiling, 
-    uint32_t numCol, uint32_t& ubFactor, uint32_t& rowFactor, uint32_t blockFactor, 
+    AddRMSNormBiasTilingData* tiling, platform_ascendc::SocVersion socVersion,
+    uint32_t numCol, uint32_t& ubFactor, uint32_t& rowFactor, uint32_t blockFactor,
     uint32_t latsBlockFactor, ge::DataType dataType, uint32_t dtypKey, uint64_t ubSize,
     uint32_t dataPerBlock, uint32_t numColAlign, uint32_t& modeKey, uint32_t isPerformance)
 {
@@ -276,40 +289,51 @@ static void DetermineModeParameters(
         ubFactor = tiling->get_nullptr_beta() == 1 ? ((dataType == ge::DT_FLOAT) ? UB_FACTOR_B32_CUTD : UB_FACTOR_B16_CUTD) : ((dataType == ge::DT_FLOAT) ? UB_FACTOR_B32_CUTD_WITH_BETA : UB_FACTOR_B16_CUTD_WITH_BETA);
         uint32_t colTileNum = CeilDiv(numCol, ubFactor);
         ubFactor = CeilDiv(numCol, colTileNum * dataPerBlock) * dataPerBlock;
-    } else if (blockFactor == 1 && addRmsNormBiasSocVersion != platform_ascendc::SocVersion::ASCEND310P) {
+    } else if (blockFactor == 1 && socVersion != platform_ascendc::SocVersion::ASCEND310P) {
         modeKey = MODE_SINGLE_N;
-    } else if (((tiling->get_nullptr_beta() == 1 && numColAlign <= SMALL_REDUCE_NUM) || (tiling->get_nullptr_beta() == 0 && numColAlign <= SMALL_REDUCE_NUM_WITH_BETA)) && addRmsNormBiasSocVersion != platform_ascendc::SocVersion::ASCEND310P) {
+    } else if (((tiling->get_nullptr_beta() == 1 && numColAlign <= SMALL_REDUCE_NUM) || (tiling->get_nullptr_beta() == 0 && numColAlign <= SMALL_REDUCE_NUM_WITH_BETA)) && socVersion != platform_ascendc::SocVersion::ASCEND310P) {
         modeKey = MODE_MERGE_N;
         uint64_t numColAlignWeight = tiling->get_nullptr_beta() == 1 ? ((dtypKey == DTYPE_KEY_FP32) ? FP32_WEIGHT : OTHER_WEIGHT) : ((dtypKey == DTYPE_KEY_FP32) ? FP32_WEIGHT_WITH_BETA : OTHER_WEIGHT_WITH_BETA);
-        rowFactor = static_cast<uint32_t>(ubSize) /
-                    (numColAlign * static_cast<uint32_t>(numColAlignWeight) + static_cast<uint32_t>(DIV_FACTOR));
-        ubFactor = rowFactor * numColAlign;
+        uint64_t rowBytes = static_cast<uint64_t>(numColAlign) * numColAlignWeight + static_cast<uint64_t>(DIV_FACTOR);
+        rowFactor = static_cast<uint32_t>(ubSize / rowBytes);
+        if (rowFactor == 0U) {
+            modeKey = MODE_NORMAL;
+            rowFactor = FLOAT_PER_REPEAT;
+        } else {
+            ubFactor = rowFactor * numColAlign;
 
-        uint32_t mulLoopFp32 = numColAlign / 64;
-        uint32_t mulTailFp32 = numColAlign - mulLoopFp32 * 64;
-        uint8_t dstRepStrideFp32 = numColAlign / 8; 
+            uint32_t mulLoopFp32 = numColAlign / 64;
+            uint32_t mulTailFp32 = numColAlign - mulLoopFp32 * 64;
+            uint8_t dstRepStrideFp32 = numColAlign / 8;
 
-        uint32_t mulLoopFp16 = numColAlign / 128;
-        uint32_t mulTailFp16 = numColAlign - mulLoopFp16 * 128;
-        uint8_t dstRepStrideFp16 = numColAlign / 16; 
+            uint32_t mulLoopFp16 = numColAlign / 128;
+            uint32_t mulTailFp16 = numColAlign - mulLoopFp16 * 128;
+            uint8_t dstRepStrideFp16 = numColAlign / 16;
 
-        tiling->set_is_performance(isPerformance);
-        tiling->set_mul_loop_fp32(mulLoopFp32);
-        tiling->set_mul_tail_fp32(mulTailFp32);
-        tiling->set_dst_rep_stride_fp32(dstRepStrideFp32);
-        tiling->set_mul_loop_fp16(mulLoopFp16);
-        tiling->set_mul_tail_fp16(mulTailFp16);
-        tiling->set_dst_rep_stride_fp16(dstRepStrideFp16);
+            tiling->set_is_performance(isPerformance);
+            tiling->set_mul_loop_fp32(mulLoopFp32);
+            tiling->set_mul_tail_fp32(mulTailFp32);
+            tiling->set_dst_rep_stride_fp32(dstRepStrideFp32);
+            tiling->set_mul_loop_fp16(mulLoopFp16);
+            tiling->set_mul_tail_fp16(mulTailFp16);
+            tiling->set_dst_rep_stride_fp16(dstRepStrideFp16);
+        }
     } else if ((dataType == ge::DT_FLOAT16 || isPerformance == 1) && numCol == numColAlign) {
         modeKey = MODE_MULTI_N;
-        rowFactor = (static_cast<uint32_t>(ubSize) - static_cast<uint32_t>(USE_SIZE) -
-                     numColAlign * static_cast<uint32_t>(tiling->get_nullptr_beta() == 1 ? NUM : NUM_WITH_BETA)) /
-                    (numColAlign * BLOCK_ALIGN_NUM + static_cast<uint32_t>(FLOAT_PER_REPEAT));
+        uint64_t reservedBytes = static_cast<uint64_t>(USE_SIZE) +
+            static_cast<uint64_t>(numColAlign) *
+                static_cast<uint64_t>(tiling->get_nullptr_beta() == 1 ? NUM : NUM_WITH_BETA);
+        if (ubSize > reservedBytes) {
+            rowFactor = static_cast<uint32_t>(
+                (ubSize - reservedBytes) / (static_cast<uint64_t>(numColAlign) * BLOCK_ALIGN_NUM + FLOAT_PER_REPEAT));
+        } else {
+            rowFactor = 0U;
+        }
         ubFactor = rowFactor * numColAlign;
         if (rowFactor == 0U) {
             modeKey = MODE_NORMAL;
             rowFactor = FLOAT_PER_REPEAT;
-            ubFactor = UB_FACTOR_B16;
+            ubFactor = (tiling->get_nullptr_beta() == 1) ? UB_FACTOR_B16 : UB_FACTOR_B16_WITH_BETA;
         }
     }
     uint32_t rowLoop = CeilDiv(blockFactor, rowFactor);
@@ -339,21 +363,30 @@ static void SetTilingParameters(
     tiling->set_avg_factor(avg_factor);
 }
 
-static void SaveTilingData(
+static ge::graphStatus SaveTilingData(
     gert::TilingContext* context, AddRMSNormBiasTilingData* tiling, uint32_t dtype_key, uint32_t mode_key)
 {
+    auto rawTilingData = context->GetRawTilingData();
+    OP_CHECK_NULL_WITH_CONTEXT(context, rawTilingData);
+    OP_CHECK_NULL_WITH_CONTEXT(context, rawTilingData->GetData());
+    OP_CHECK_IF(
+        rawTilingData->GetCapacity() < tiling->GetDataSize(),
+        OP_LOGE(context, "AddRmsNormBias tiling buffer is too small."), return ge::GRAPH_FAILED);
     const uint32_t tiling_key = dtype_key * 10 + mode_key;
     context->SetTilingKey(tiling_key);
-    tiling->SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
-    context->GetRawTilingData()->SetDataSize(tiling->GetDataSize());
+    tiling->SaveToBuffer(rawTilingData->GetData(), rawTilingData->GetCapacity());
+    rawTilingData->SetDataSize(tiling->GetDataSize());
+    return ge::GRAPH_SUCCESS;
 }
 
-static void SetWorkspaceSize(gert::TilingContext* context)
+static ge::graphStatus SetWorkspaceSize(gert::TilingContext* context)
 {
     constexpr size_t sysWorkspaceSize = 16 * 1024 * 1024;
     constexpr size_t usrSize = 256;
     size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
     currentWorkspace[0] = usrSize + sysWorkspaceSize;
+    return ge::GRAPH_SUCCESS;
 }
 
 static void LogTilingResults(
@@ -375,7 +408,7 @@ static ge::graphStatus Tiling4AddRmsNormBias(gert::TilingContext* context)
     OP_LOGI("Tiling4AddRmsNormBias", "Enter Tiling4AddRmsNormBias");
     OPS_LOG_D(context, "Tiling4AddRmsNormBias1 running. \n");
     OP_CHECK_IF(
-        !CheckInputOutputShape(context), OP_LOGE(context, "Input shape invalid."),
+        CheckInputOutputShape(context) != ge::GRAPH_SUCCESS, OP_LOGE(context, "Input shape invalid."),
         return ge::GRAPH_FAILED);
 
     // Dispatch before GetCompileParameters subtracts the legacy UB reserve.
@@ -397,15 +430,16 @@ static ge::graphStatus Tiling4AddRmsNormBias(gert::TilingContext* context)
     auto betaDesc = context->GetOptionalInputDesc(INPUT_BETA_INDEX);
     tiling.set_nullptr_beta(betaDesc == nullptr ? 1 : 0);
 
-    uint32_t num_core;
-    uint64_t ub_size;
-    GetCompileParameters(context, num_core, ub_size);
+    uint32_t num_core = 0;
+    uint64_t ub_size = 0;
+    if (GetCompileParameters(context, num_core, ub_size) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
     uint32_t num_row;
     uint32_t num_col;
     CalculateRowAndColParameters(context, num_row, num_col);
     float epsilon = 0;
-    GetEpsilonParameter(context, epsilon);
-    if (epsilon < 0) {
+    if (GetEpsilonParameter(context, epsilon) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
     uint32_t block_factor;
@@ -413,24 +447,31 @@ static ge::graphStatus Tiling4AddRmsNormBias(gert::TilingContext* context)
     uint32_t use_core_num;
     CalculateBlockParameters(num_row, num_core, block_factor, latsBlockFactor, use_core_num);
     context->SetBlockDim(use_core_num);
+    ge::DataType data_type = ge::DT_FLOAT16;
     uint32_t dtype_key;
     uint32_t data_per_block;
-    ge::DataType data_type = SetDataTypeParameters(context, dtype_key, data_per_block);
+    if (SetDataTypeParameters(context, data_type, dtype_key, data_per_block) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
     uint32_t mode_key = MODE_NORMAL;
     uint32_t row_factor = 64;
     uint32_t ub_factor = betaDesc == nullptr ? ((dtype_key == DTYPE_KEY_FP32) ? UB_FACTOR_B32 : UB_FACTOR_B16) : ((dtype_key == DTYPE_KEY_FP32) ? UB_FACTOR_B32_WITH_BETA : UB_FACTOR_B16_WITH_BETA);
     uint32_t numColAlign = CeilDiv(num_col, data_per_block) * data_per_block;
     const gert::Shape x1_shape = context->GetInputShape(0)->GetStorageShape();
     const gert::Shape gamma_shape = context->GetInputShape(2)->GetStorageShape();
-    uint8_t isPerformance = getPerformanceFlag(num_col, x1_shape, gamma_shape, dtype_key);
+    uint8_t isPerformance = getPerformanceFlag(socVersion, num_col, x1_shape, gamma_shape, dtype_key);
     DetermineModeParameters(
-        &tiling, 
-        num_col, ub_factor, row_factor, block_factor, latsBlockFactor, 
-        data_type, dtype_key, ub_size, data_per_block, 
+        &tiling, socVersion,
+        num_col, ub_factor, row_factor, block_factor, latsBlockFactor,
+        data_type, dtype_key, ub_size, data_per_block,
         numColAlign, mode_key, isPerformance);
     SetTilingParameters(&tiling, num_row, num_col, numColAlign, block_factor, latsBlockFactor, row_factor, ub_factor, epsilon);
-    SaveTilingData(context, &tiling, dtype_key, mode_key);
-    SetWorkspaceSize(context);
+    if (SaveTilingData(context, &tiling, dtype_key, mode_key) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
+    if (SetWorkspaceSize(context) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
     LogTilingResults(context, &tiling, mode_key, dtype_key, use_core_num, epsilon);
     return ge::GRAPH_SUCCESS;
 }
