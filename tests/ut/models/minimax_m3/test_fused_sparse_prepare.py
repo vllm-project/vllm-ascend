@@ -18,6 +18,7 @@ def make_layer():
     norm = SimpleNamespace(variance_epsilon=1e-6, weight=torch.zeros(128))
     return SimpleNamespace(
         use_dspark=False,
+        kv_cache_torch_dtype=torch.bfloat16,
         indexer_proj=None,
         head_dim=128,
         idx_head_dim=128,
@@ -31,7 +32,7 @@ def make_layer():
 
 @pytest.mark.parametrize(
     "unsupported",
-    [None, "dtype", "cpu", "positions", "heads", "rope", "eps", "triton", "large_batch", "cache_dtype"],
+    [None, "dtype", "cpu", "positions", "heads", "rope", "eps", "triton", "large_batch", "cache_dtype", "int8_cache"],
 )
 @pytest.mark.parametrize("use_dspark", [False, True])
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
@@ -57,6 +58,8 @@ def test_fusion_guard(unsupported, use_dspark, cache_dtype):
         hidden.shape = (262145, 128)
     elif unsupported == "cache_dtype":
         layer.kv_cache_torch_dtype = torch.float8_e5m2
+    elif unsupported == "int8_cache":
+        layer.kv_cache_torch_dtype = torch.int8
     with patch("vllm_ascend.models.minimax_m3.minimax_m3.HAS_TRITON", unsupported != "triton"):
         assert MiniMaxM3SparseAttention._can_fuse_sparse_prepare(layer, positions, hidden) == (unsupported is None)
 
@@ -172,7 +175,7 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
     main_slots, index_slots = torch.tensor([3, -1, 8]), torch.tensor([7, 2, -1])
     context = SimpleNamespace(
         attn_metadata={
-            "main": SimpleNamespace(slot_mapping=main_slots, num_actual_tokens=3),
+            "main": SimpleNamespace(slot_mapping=main_slots, num_actual_tokens=3, num_prefills=0),
             "index": SimpleNamespace(slot_mapping=index_slots),
         }
     )
@@ -193,4 +196,49 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
     assert kernel.call_args.args[10] is main_slots
     assert kernel.call_args.args[11] is index_slots
     assert kernel.call_args.args[12] == 3
+    assert kernel.call_args.kwargs["query_fp8"] is False
     layer._insert_kv.assert_not_called()
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("num_prefills", [0, 1])
+@pytest.mark.parametrize("index_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("use_union", [False, True])
+def test_fused_query_precision_follows_actual_cache_and_consumer(cache_dtype, num_prefills, index_dtype, use_union):
+    layer = make_layer()
+    layer.layer_name = "main"
+    layer.num_heads, layer.num_kv_heads, layer.num_idx_heads = 8, 1, 1
+    layer.kv_cache = (
+        torch.empty(2, 16, 1, 128, dtype=cache_dtype),
+        torch.empty(2, 16, 1, 128, dtype=cache_dtype),
+    )
+    layer.rotary_emb.cos_sin_cache = torch.empty(32, 64)
+    layer.indexer = Mock(return_value="topk")
+    layer.indexer.index_cache = SimpleNamespace(prefix="index", kv_cache=[torch.empty(2, 16, 128, dtype=index_dtype)])
+    layer.impl = SimpleNamespace(forward=Mock(), use_union_attention=use_union)
+    slots = torch.arange(4)
+    context = SimpleNamespace(
+        attn_metadata={
+            "main": SimpleNamespace(slot_mapping=slots, num_actual_tokens=4, num_prefills=num_prefills),
+            "index": SimpleNamespace(slot_mapping=slots),
+        }
+    )
+    query_fp8 = cache_dtype == torch.float8_e4m3fn and (num_prefills == 0 or use_union)
+    query = torch.empty(4, 1024, dtype=torch.float8_e4m3fn if query_fp8 else torch.bfloat16)
+    index_query = torch.empty(4, 128, dtype=index_dtype)
+    kernel = Mock(return_value=(query, index_query))
+    with (
+        patch.dict(
+            "sys.modules",
+            {"vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache": SimpleNamespace(minimax_qknorm_rope_cache=kernel)},
+        ),
+        patch("vllm_ascend.models.minimax_m3.minimax_m3.get_forward_context", return_value=context),
+    ):
+        output = torch.empty(4, 1024, dtype=torch.bfloat16)
+        MiniMaxM3SparseAttention._run_fused_sparse_attention(
+            layer, torch.empty(4, 1536, dtype=torch.bfloat16), slots, output
+        )
+    assert kernel.call_args.kwargs["query_fp8"] == query_fp8
+    layer.indexer.assert_called_once_with(index_query)
+    assert layer.impl.forward.call_args.args[1] is query
+    assert layer.impl.forward.call_args.args[-1] is output

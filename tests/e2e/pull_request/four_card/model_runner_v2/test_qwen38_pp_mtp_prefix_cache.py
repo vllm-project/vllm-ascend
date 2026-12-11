@@ -24,6 +24,7 @@ from tests.e2e.pull_request.kv_pool_watch import (
     run_pool_ab,
     run_pool_hit_sequence,
 )
+from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
 MODEL = os.environ.get("QWEN38_DENSE_MODEL", "Qwen/Qwen3.8-27B")
 NUM_REQUESTS = 8
@@ -56,6 +57,7 @@ def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
     from vllm.utils.network_utils import get_open_port
 
     return MemcacheKVPoolConfig(
+        standalone_dram_size="40GB",  # TP2 x PP2 x 10GB
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
         config={
@@ -75,7 +77,7 @@ class MambaAlignWorker:
 
     def install_align_probe(self):
         runner = self.model_runner
-        assert runner.cache_config.mamba_cache_mode == "align"
+        assert get_mamba_cache_mode(runner.cache_config) == "align"
         if runner.is_last_pp_rank:
             return None
         state = runner.model_state
@@ -143,7 +145,7 @@ def _leg(use_pool: bool, case_name: str):
             max_num_batched_tokens=4096,
             gpu_memory_utilization=0.9,
             enable_prefix_caching=True,
-            mamba_cache_mode="align",
+            **({"mamba_cache_mode": "align"} if vllm_version_is("0.34.0") else {}),
             disable_log_stats=False,
             enable_chunked_prefill=True,
             async_scheduling=True,
@@ -223,6 +225,8 @@ def test_qwen38_pp_mtp_prefix_cache():
             lcm_block_size=POOL_LCM_BLOCK_SIZE,
             min_hit_tokens=expected_pool_hit_tokens(POOL_PROMPT_TOKENS, POOL_LCM_BLOCK_SIZE),
             reset_local_cache=True,
+            # MTP splits cold/hit trajectories at the tail, so H3 does not hold.
+            check_output=False,
             answer_secret=POOL_SECRET,
             tag=tag,
         )

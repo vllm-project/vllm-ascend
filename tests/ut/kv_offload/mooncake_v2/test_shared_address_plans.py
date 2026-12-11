@@ -84,7 +84,7 @@ def test_shared_plans_preserve_addresses_and_targets_across_layers(rank, layout,
             pull_worker, "group_concurrent_contiguous", wraps=pull_worker.group_concurrent_contiguous
         ) as group,
     ):
-        thread._append_spec_transfer_addresses(
+        thread._append_sfa_spec_transfer_addresses(
             0,
             0,
             1 if partial_heads else 0,
@@ -150,7 +150,7 @@ def test_shared_plan_is_rebuilt_for_changed_request_mapping_and_tp_owner():
             dst: list[int] = []
             lengths: list[int] = []
             entries = [("same-request", local_ids, remote_ids)]
-            thread._append_spec_transfer_addresses(
+            thread._append_sfa_spec_transfer_addresses(
                 0, 0, 0, 1, 1, 1, {(0, 0): entries, (1, 1): entries}, remote, src, dst, lengths
             )
             assert src == [10000 + owned[0] * 128, 20000 + owned[0] * 128]
@@ -165,7 +165,7 @@ def test_shared_plan_keeps_cross_layer_mapping_validation():
         patch.object(pull_worker, "partition_shared_block_groups") as partition,
         pytest.raises(ValueError, match="block IDs differ within spec"),
     ):
-        thread._append_spec_transfer_addresses(
+        thread._append_sfa_spec_transfer_addresses(
             0,
             0,
             0,
@@ -222,7 +222,7 @@ def test_host_ownership_uses_raw_pairs_and_bound_target_classification(rank, coa
             pull_worker, "group_concurrent_contiguous", wraps=pull_worker.group_concurrent_contiguous
         ) as group,
     ):
-        thread._append_spec_transfer_addresses(
+        thread._append_sfa_spec_transfer_addresses(
             0,
             0,
             0,

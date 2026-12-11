@@ -2,7 +2,7 @@
 
     <span id="installation-existing-cann"></span>
 
-    This path applies to an official CANN base image or to CANN that is already installed on the host or in an existing container.
+    This path applies to an official CANN base image or to CANN that is already installed on the host or in an existing Container.
 
     #### Prepare the CANN environment {: #installation-existing-cann-prepare }
 

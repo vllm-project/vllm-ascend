@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Shared utilities for Mooncake KV transfer connectors."""
 
+import asyncio
 import contextlib
 import hashlib
 import queue
@@ -10,7 +11,6 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -27,13 +27,45 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     tensor_storage_key,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
+# Count remote DP engine identities, not their individual ranks or layers.
+REMOTE_ENGINE_CACHE_MAX_SIZE = 16000
+
+
+def truncate_request_for_prefill(request, *, hash_block_size: int | None = None, lookahead: int = 0) -> None:
+    """Leave the last prompt token to D, before P performs prefix lookup.
+
+    Shared by direct-transfer and pool-backed PD. Callers decide whether the
+    cache contract requires truncation and retain any original prompt identity.
+    """
+    params = request.kv_transfer_params
+    if params is None or params.get("_p_side_truncated") or request.num_prompt_tokens <= 1:
+        return
+    if request.prompt_token_ids is not None:
+        request.prompt_token_ids.pop()
+    elif request.prompt_embeds is not None:
+        request.prompt_embeds = request.prompt_embeds[:-1]
+    else:
+        return
+    request._all_token_ids.pop()
+    request.num_prompt_tokens -= 1
+    request.max_tokens = 1
+    if hash_block_size is None:
+        request.block_hashes.clear()
+        request.update_block_hashes()
+    elif callable(truncate_hashes := getattr(request, "truncate_block_hashes", None)):
+        truncate_hashes(hash_block_size, lookahead)
+    else:
+        from vllm_ascend.distributed.kv_transfer.utils.utils import truncate_block_hashes_fallback
+
+        truncate_block_hashes_fallback(request, hash_block_size, lookahead)
+    params["_p_side_truncated"] = True
 
 
 class MooncakeMetaserverClient:
@@ -42,19 +74,25 @@ class MooncakeMetaserverClient:
     def __init__(self) -> None:
         # The metaserver responds after P finishes, not when it accepts D's
         # metadata. Allow the request lifetime for that response.
-        self.client = httpx.Client(
+        self.client = httpx.AsyncClient(
+            # A batch may wait for every child's metadata before dispatching P.
+            # Limit idle connections only, so waiting responses cannot block it.
+            limits=httpx.Limits(max_connections=None),
             timeout=httpx.Timeout(
                 envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
                 connect=envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT,
-            )
+            ),
         )
-        # Each D DP engine has its own pool: at most 32 metaserver POSTs can
-        # run concurrently, and each occupies a thread until P finishes.
-        # TODO: decouple metadata acceptance from P completion. A multi-prompt
-        # batch can exhaust this pool while the proxy waits for its remaining
-        # queued metadata, causing all involved POSTs to wait until timeout.
-        self.executor = ThreadPoolExecutor(max_workers=32, thread_name_prefix="MooncakeMetaserver")
         self._results: queue.SimpleQueue = queue.SimpleQueue()
+        self._loop = asyncio.new_event_loop()
+        self._tasks: set[asyncio.Task] = set()
+        self._closed = False
+        self._thread = threading.Thread(target=self._loop.run_forever, name="MooncakeMetaserver", daemon=True)
+        try:
+            self._thread.start()
+        except RuntimeError:
+            self._loop.close()
+            raise
 
     def submit(self, request_id: str, url: str | None, message: dict[str, Any]) -> None:
         try:
@@ -67,40 +105,35 @@ class MooncakeMetaserverClient:
             self._results.put((request_id, error, True))
             return
 
-        # submit() can enqueue work before starting a thread raises. Gate the
-        # HTTP call so a rejected submission can never publish D block addresses.
-        submitted = threading.Event()
-        accepted = False
-
-        def send() -> None:
-            submitted.wait()
-            if accepted:
-                self._access_metaserver(url, message)
-
+        # submit() and shutdown() are owned by the scheduler thread; HTTP tasks
+        # and their completion callbacks are owned by the background loop.
         try:
-            future = self.executor.submit(send)
+            if self._closed:
+                raise RuntimeError("Mooncake metaserver client is closed")
+            self._loop.call_soon_threadsafe(self._start_request, request_id, url, message)
         except RuntimeError as error:
             self._results.put((request_id, error, True))
-        else:
-            accepted = True
-            future.add_done_callback(lambda result: self._on_done(request_id, result))
-        finally:
-            submitted.set()
 
-    def _access_metaserver(self, url: str, message: dict[str, Any]) -> None:
+    def _start_request(self, request_id: str, url: str, message: dict[str, Any]) -> None:
+        task = self._loop.create_task(self._access_metaserver(url, message))
+        self._tasks.add(task)
+        task.add_done_callback(lambda result: self._on_done(request_id, result))
+
+    async def _access_metaserver(self, url: str, message: dict[str, Any]) -> None:
         # Only connection establishment is retried: a lost response may follow
         # a successful P dispatch, so do not replay the request after a timeout.
         for attempt in range(3):
             try:
-                response = self.client.post(url, json=message)
+                response = await self.client.post(url, json=message)
                 response.raise_for_status()
                 return
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 if attempt == 2:
                     raise
 
-    def _on_done(self, request_id: str, future: Future) -> None:
-        if not future.cancelled() and (error := future.exception()) is not None:
+    def _on_done(self, request_id: str, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
             not_dispatched = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
             self._results.put((request_id, error, not_dispatched))
 
@@ -117,10 +150,24 @@ class MooncakeMetaserverClient:
             failed_requests[request_id] = failed_requests.get(request_id, True) and not_dispatched
 
     def shutdown(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
-            self.executor.shutdown(wait=True, cancel_futures=True)
+            asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop).result()
         finally:
-            self.client.close()
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._thread.join()
+            self._loop.close()
+
+    async def _shutdown(self) -> None:
+        try:
+            # Drain accepted metadata before closing HTTP: cancellation cannot
+            # establish whether P has already started writing D's blocks.
+            if self._tasks:
+                await asyncio.gather(*self._tasks, return_exceptions=True)
+        finally:
+            await self.client.aclose()
 
 
 @contextlib.contextmanager
@@ -295,15 +342,10 @@ class SizedDict(OrderedDict[_KT, _VT]):
 
 def worker_rank_to_dcp_rank(worker_rank: int, pcp_size: int, dcp_size: int) -> int:
     """Return a Mooncake worker's rank within its vLLM DCP group."""
-    worker_rank_in_group = worker_rank % dcp_size
-    # todo v0.33.0 and the verified main pin (c410543d) enumerate PCP first.
-    # Remove this gate once both pins include vLLM #64534.
-    if not vllm_version_is("0.34.0"):
-        return worker_rank_in_group
-
     # vLLM sorts each DCP group by ascending global rank (https://github.com/vllm-project/vllm/pull/64534).
     #     group_ranks = [sorted(x.tolist()) for x in group_ranks]
     # PCP varies fastest in Mooncake worker IDs and TP varies fastest in global rank order.
+    worker_rank_in_group = worker_rank % dcp_size
     tp_rank_in_group, pcp_rank_in_group = divmod(worker_rank_in_group, pcp_size)
     tp_size_in_group = dcp_size // pcp_size
     return pcp_rank_in_group * tp_size_in_group + tp_rank_in_group
@@ -407,6 +449,7 @@ def ensure_zmq_recv(
 
 
 __all__ = [
+    "REMOTE_ENGINE_CACHE_MAX_SIZE",
     "SizedDict",
     "as_kv_cache_tensors",
     "collect_configured_register_regions",

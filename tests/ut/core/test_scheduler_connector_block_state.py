@@ -9,13 +9,14 @@ import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
 from tests.ut.kv_offload.utils import create_request
 from vllm_ascend.core.dyntra_lb_scheduler import AsyncDyntraLBScheduler, DyntraLBScheduler
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
     AsyncRecomputeScheduler,
@@ -23,6 +24,51 @@ from vllm_ascend.core.recompute_scheduler import (
     RecomputeScheduler,
 )
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
+
+
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler, BalanceScheduler])
+@pytest.mark.parametrize("chunk_budget", [16, 64])
+def test_async_kv_load_transfers_parked_reservation(monkeypatch, scheduler_cls, chunk_budget):
+    block_size = 16
+    config = make_dyntra_test_config(block_size=block_size)
+    config.kv_transfer_config = None
+    scheduler = create_dyntra_lb_scheduler(config, scheduler_cls=scheduler_cls)
+    if isinstance(scheduler, BalanceScheduler):
+        scheduler._balance_enabled = True
+        scheduler.balance_queue = [torch.tensor([0], dtype=torch.int)]
+    connector = MagicMock(spec=KVConnectorBase_V1)
+    connector.get_num_new_matched_tokens.return_value = (block_size, True)
+    scheduler.connector = connector
+    request = create_request(1, num_tokens=4 * block_size, block_size=block_size)
+    scheduler.add_request(request)
+
+    # A second scheduling pass before the transfer finishes must preserve the reservation.
+    for _ in range(2):
+        assert request.request_id not in scheduler.schedule().num_scheduled_tokens
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        remaining = scheduler._request_remaining_blocks(request)
+        assert remaining > 0
+        assert scheduler._parked_reservations == {request: remaining}
+        assert request not in scheduler._inflight_prefills
+        assert scheduler._inflight_prefill_reserved_blocks() == remaining
+
+    scheduler.finished_recving_kv_req_ids.add(request.request_id)
+    scheduler.max_num_scheduled_tokens = chunk_budget
+    update_after_schedule = scheduler._update_after_schedule
+
+    def check_admission(output):
+        assert request in scheduler.running
+        assert request not in scheduler._parked_reservations
+        assert scheduler._parked_reserved_blocks == 0
+        assert request in scheduler._inflight_prefills
+        assert scheduler._inflight_prefill_reserved_blocks() == scheduler._request_remaining_blocks(request)
+        update_after_schedule(output)
+
+    monkeypatch.setattr(scheduler, "_update_after_schedule", check_admission)
+    output = scheduler.schedule()
+    remaining_tokens = request.num_tokens - block_size
+    assert output.num_scheduled_tokens[request.request_id] == min(chunk_budget, remaining_tokens)
+    assert (request in scheduler._inflight_prefills) == (chunk_budget < remaining_tokens)
 
 
 @pytest.mark.parametrize(

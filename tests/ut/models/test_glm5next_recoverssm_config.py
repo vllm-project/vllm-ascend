@@ -57,21 +57,6 @@ def test_configuration_validation_derives_recoverssm_before_worker_initializatio
     assert config.cache_config.use_kda_recoverssm
 
 
-def test_multi_connector_store_allows_aligned_mamba_without_prefix_caching():
-    config = make_config()
-    config.cache_config.mamba_cache_mode = "align"
-    config.kv_transfer_config = SimpleNamespace(
-        kv_connector="MultiConnector",
-        kv_connector_extra_config={
-            "connectors": [
-                {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"},
-                {"kv_connector": "AscendStoreConnector", "kv_role": "kv_consumer"},
-            ]
-        },
-    )
-    validate_glm_recoverssm(config)
-
-
 def test_initialization_requires_speculative_decoding():
     config = make_config()
     config.speculative_config = None
@@ -83,8 +68,6 @@ def test_initialization_requires_speculative_decoding():
 @pytest.mark.parametrize(
     "section,field,value,message",
     [
-        ("cache_config", "mamba_cache_mode", "align", "Mamba cache mode none"),
-        ("cache_config", "enable_prefix_caching", True, "Mamba cache mode align"),
         ("parallel_config", "pipeline_parallel_size", 2, "PP=1"),
         ("parallel_config", "prefill_context_parallel_size", 2, "requires a KV producer"),
         ("parallel_config", "decode_context_parallel_size", 2, "DCP=1"),

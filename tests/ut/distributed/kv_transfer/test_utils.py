@@ -3,17 +3,18 @@
 import json
 import os
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import torch
 
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     QOS_KEY,
+    as_uint64_transfer_array,
     collect_storage_merged_register_regions,
-    get_ascend_store_extra_config,
+    concat_uint64_chunks,
     inject_qos,
-    uses_ascend_store,
+    validate_uint64_transfer_columns,
 )
 
 ENV = "ASCEND_GLOBAL_RESOURCE_CONFIG"
@@ -94,54 +95,6 @@ class TestAscendResourceConfig(unittest.TestCase):
             log.info.assert_not_called()
 
 
-class TestAscendStoreConfig(unittest.TestCase):
-    def test_detects_direct_store_and_preserves_extra_config(self):
-        for connector_name in ("AscendStoreConnector", "MooncakeConnectorStoreV1"):
-            extra_config = {"backend": "memcache", "use_layerwise": True}
-            transfer = SimpleNamespace(
-                kv_connector=connector_name,
-                kv_connector_extra_config=extra_config,
-            )
-            self.assertTrue(uses_ascend_store(transfer))
-            self.assertIs(get_ascend_store_extra_config(transfer), extra_config)
-
-    def test_detects_nested_store_without_assuming_child_order(self):
-        extra_config = {"backend": "memcache", "use_layerwise": True}
-        transfer = SimpleNamespace(
-            kv_connector="MultiConnector",
-            kv_connector_extra_config={
-                "connectors": [
-                    {"kv_connector": "MooncakeConnectorV2"},
-                    {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": extra_config},
-                ]
-            },
-        )
-        self.assertTrue(uses_ascend_store(transfer))
-        self.assertIs(get_ascend_store_extra_config(transfer), extra_config)
-
-    def test_ignores_absent_or_malformed_config(self):
-        cases = [
-            None,
-            SimpleNamespace(),
-            SimpleNamespace(kv_connector="MooncakeConnectorV2"),
-            SimpleNamespace(kv_connector="MultiConnector", kv_connector_extra_config=None),
-            SimpleNamespace(kv_connector="MultiConnector", kv_connector_extra_config={"connectors": None}),
-            SimpleNamespace(
-                kv_connector="MultiConnector",
-                kv_connector_extra_config={"connectors": [None, "bad", {"kv_connector": "OtherConnector"}]},
-            ),
-        ]
-        for transfer in cases:
-            with self.subTest(transfer=transfer):
-                self.assertFalse(uses_ascend_store(transfer))
-                self.assertIsNone(get_ascend_store_extra_config(transfer))
-
-    def test_store_without_extra_config_is_still_detected(self):
-        transfer = SimpleNamespace(kv_connector="AscendStoreConnector", kv_connector_extra_config=None)
-        self.assertTrue(uses_ascend_store(transfer))
-        self.assertEqual(get_ascend_store_extra_config(transfer), {})
-
-
 class TestKVRegisterRegions(unittest.TestCase):
     def test_combined_and_tuple_caches_register_the_same_physical_range(self):
         for num_blocks in (2, 5):
@@ -176,3 +129,53 @@ class TestKVRegisterRegions(unittest.TestCase):
         self.assertEqual(regions.lengths, [36 * cache.element_size()])
         self.assertEqual(regions.logical_total_bytes, cache.nbytes)
         self.assertEqual(regions.logical_tensor_count, 1)
+
+
+class TestUint64TransferArrays(unittest.TestCase):
+    def test_as_uint64_transfer_array_concat_and_column_validation(self):
+        direct = np.array([0x1000, 0xFF00000000200000], dtype=np.uint64)
+        self.assertIs(as_uint64_transfer_array(direct), direct)
+        self.assertEqual(concat_uint64_chunks([]).size, 0)
+        self.assertIs(concat_uint64_chunks([direct]), direct)
+
+        strided = np.array([10, 20, 30, 40], dtype=np.uint64)[::2]
+        normalized_strided = as_uint64_transfer_array(strided)
+        self.assertTrue(normalized_strided.flags.c_contiguous)
+        self.assertEqual(normalized_strided.tolist(), [10, 30])
+
+        swapped = direct.byteswap().view(direct.dtype.newbyteorder())
+        normalized_swapped = as_uint64_transfer_array(swapped)
+        self.assertEqual(
+            (normalized_swapped.dtype, normalized_swapped.tolist()),
+            (np.dtype(np.uint64), direct.tolist()),
+        )
+
+        merged = concat_uint64_chunks([np.array([(1 << 63) + 7], dtype=np.uint64), np.array([42], dtype=np.int64)])
+        self.assertEqual((merged.dtype, [int(x) for x in merged]), (np.uint64, [(1 << 63) + 7, 42]))
+        from_list = as_uint64_transfer_array([(1 << 63) + 7, 42])
+        self.assertEqual((from_list.dtype, [int(x) for x in from_list]), (np.uint64, [(1 << 63) + 7, 42]))
+        self.assertEqual(as_uint64_transfer_array([]).size, 0)
+
+        bad_inputs = (
+            [1, -1],
+            [1 << 64],
+            [True],
+            [True, 1],
+            [1.0],
+            np.zeros((2, 2), dtype=np.uint64),
+            np.array([-1], dtype=np.int64),
+            np.array([1.0], dtype=np.float64),
+            "12",
+            123,
+        )
+        for bad in bad_inputs:
+            with self.assertRaises(ValueError):
+                as_uint64_transfer_array(bad)
+
+        self.assertEqual(validate_uint64_transfer_columns(direct, direct, direct), 2)
+        with self.assertRaisesRegex(ValueError, "contiguous 1D native uint64"):
+            validate_uint64_transfer_columns(strided, direct, direct)
+        with self.assertRaisesRegex(ValueError, "contiguous 1D native uint64"):
+            validate_uint64_transfer_columns(swapped, direct, direct)
+        with self.assertRaisesRegex(ValueError, "equal lengths"):
+            validate_uint64_transfer_columns(direct, direct[:1], direct)

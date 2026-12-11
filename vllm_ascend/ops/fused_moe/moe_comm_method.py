@@ -20,11 +20,14 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
+from vllm.distributed import get_ep_group
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
+from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
-from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
+from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe import moe_utils
@@ -32,6 +35,7 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInp
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput, build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dispatch_input
+from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights, deepgemm_device_supported
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp, maybe_record_event
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalize,
@@ -54,7 +58,7 @@ def _moe_config_key(
     moe_comm_type: MoECommType | None, moe_config: FusedMoEConfig | None
 ) -> tuple[MoECommType | None, tuple[int, ...]]:
     """Return the execution shape that owns mutable MoE comm state."""
-    _CONFIG_KEY_FIELDS = ("num_experts", "num_local_experts")
+    _CONFIG_KEY_FIELDS = ("num_experts", "num_local_experts", "deepgemm_mega_moe")
     return (moe_comm_type, tuple(int(getattr(moe_config, field, 0) or 0) for field in _CONFIG_KEY_FIELDS))
 
 
@@ -65,14 +69,37 @@ def get_moe_comm_method(
     return _MoECommMethods.get(_moe_config_key(moe_comm_type, moe_config))
 
 
-def setup_moe_comm_method(moe_config):
+def setup_moe_comm_method(
+    moe_config, quant_type=QuantType.NONE, *, packed_weights: DeepGemmPackedWeights | None = None
+):
+    moe_config.deepgemm_packed_weights = packed_weights
+    # The weight loader and the model's communication snapshot must agree per layer.
+    moe_config.deepgemm_mega_moe = (
+        moe_config.ep_size > 1
+        and quant_type == QuantType.W4A8MXFP
+        and packed_weights is not None
+        and is_deepgemm_mega_moe_requested()
+        and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
+        and deepgemm_device_supported(moe_config.ep_group)
+    )
     if moe_config.ep_size > 1:
         _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = MC2CommImpl(moe_config)
-        _MoECommMethods[_moe_config_key(MoECommType.FUSED_MC2, moe_config)] = FusedMC2CommImpl(moe_config)
+        fused_mc2 = DeepGemmFusedMC2CommImpl if moe_config.deepgemm_mega_moe else FusedMC2CommImpl
+        _MoECommMethods[_moe_config_key(MoECommType.FUSED_MC2, moe_config)] = fused_mc2(moe_config)
     else:
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
+
+    # Model constructors snapshot the most recently registered methods without
+    # a layer config. Preserve that API as well as shape-specific lookup used
+    # by routed experts; target snapshots must survive draft initialization.
+    for kind in MoECommType:
+        method = get_moe_comm_method(kind, moe_config)
+        if method is not None:
+            _MoECommMethods[_moe_config_key(kind, None)] = method
+        else:
+            _MoECommMethods.pop(_moe_config_key(kind, None), None)
 
 
 @dataclass
@@ -272,7 +299,22 @@ class AlltoAllCommImpl(MoECommMethod):
         return PrepareAndFinalizeWithAll2All(self.moe_config)
 
 
-class FusedMC2CommImpl(MoECommMethod):
+class DeepGemmFusedMC2CommImpl(MC2CommImpl):
+    def _get_prepare_finalize(self):
+        return PrepareAndFinalizeWithAll2All(self.moe_config)
+
+    def prepare(self, hidden_states, router_logits, replace_allreduce=False, quant_type=QuantType.NONE):
+        # The fused kernel dispatches the rank's own rows, including zero on an idle rank.
+        return super().prepare(hidden_states, router_logits, replace_allreduce=True, quant_type=quant_type)
+
+    def fused_experts(self, fused_experts_input: MoEFusedExpertsInput, quant_method=None):
+        layer = cast(torch.nn.Module, fused_experts_input.layer)
+        return layer._deepgemm_mega_moe.apply(
+            layer, fused_experts_input.hidden_states, fused_experts_input.topk_weights, fused_experts_input.topk_ids
+        )
+
+
+class FusedMC2CommImpl(MC2CommImpl):
     """This implementation is for the scenarios listed below:
     1. `enable_expert_parallel=True`.
     2. `npu_moe_distribute_dispatch` and `npu_moe_distribute_combine` are available.
@@ -281,6 +323,8 @@ class FusedMC2CommImpl(MoECommMethod):
     This implementation uses the MC2 communication method, which is optimized for
     Communication and Computation parallelism on Ascend devices.
     """
+
+    token_dispatcher: TokenDispatcherWithMC2
 
     def __init__(self, moe_config):
         super().__init__(moe_config)
@@ -325,7 +369,7 @@ class FusedMC2CommImpl(MoECommMethod):
         return self.prepare_finalize.pad_and_split_input_ids(input_ids)  # type: ignore[attr-defined]
 
     def _get_token_dispatcher(self):
-        return TokenDispatcherWithMC2()
+        return TokenDispatcherWithMC2(fused_mc2=True)
 
     def _get_prepare_finalize(self):
         return PrepareAndFinalizeWithMC2(self.moe_config)
@@ -400,13 +444,28 @@ class FusedMC2CommImpl(MoECommMethod):
         is_decode_only_node: bool,
     ):
         params = self.mega_moe_buffer_params(dispatch_quant_mode, dispatch_quant_out_dtype)
-        return self.get_symm_buffer_for_mega_moe(
-            get_mc2_group().device_group,
+        mc2_group = get_mc2_group()
+        # A5 has no MegaMoe rank mask and fault-tolerant scale-down is blocked.
+        rank_mask_enabled = self.token_dispatcher.fault_tolerance_enabled and not is_950()
+        if rank_mask_enabled and mc2_group.ranks != get_ep_group().ranks:
+            raise ValueError("[FT] MegaMoe requires the EP and MC2 groups to have identical rank order.")
+        buffer = self.get_symm_buffer_for_mega_moe(
+            mc2_group.device_group,
             params.pop("num_experts"),
             params.pop("num_max_tokens_per_rank"),
             params.pop("num_topk"),
             **params,
         )
+        if rank_mask_enabled:
+            try:
+                get_ep_all2all_manager().bind_mega_moe_buffer(buffer)
+            except Exception:
+                try:
+                    buffer.destroy()
+                except Exception:
+                    logger.exception("Failed to release the MegaMoe buffer after fault-tolerance setup failed.")
+                raise
+        return buffer
 
     def mega_moe_buffer_params(self, dispatch_quant_mode, dispatch_quant_out_dtype):
         # FusedMC2CommImpl always builds a TokenDispatcherWithMC2 (see
@@ -620,13 +679,15 @@ class FusedMC2CommImpl(MoECommMethod):
             # When the shared expert runs inside MegaMoe, the operator output
             # contains routed + shared combined. The runner's output-side
             # routed_scaling_factor would scale the shared contribution too,
-            # so fold the factor into the topk weights instead; the runner
-            # skips its own scaling for the fused call (see FusedMoE.forward).
-            # The factor must come from the runner: with
-            # apply_routed_scale_to_output=True (e.g. GLM MoE models on NPU)
-            # the router and the routed-experts layer both hold 1.0 and only
-            # the runner keeps the real value, so the runner plumbs it down
-            # as ``ascend_megamoe_fold_scale`` before dispatching.
+            # so the factor has to be on the topk weights before the call.
+            # Normally the runner hands it to the router's gating kernel
+            # (``npu_moe_gating_top_k(routed_scaling_factor=...)``) and leaves
+            # ``ascend_megamoe_fold_scale`` at 1.0, so no multiply is emitted
+            # here. This block is the fallback for routers without a
+            # gating-kernel factor, where the runner leaves the real value on
+            # the layer instead. With apply_routed_scale_to_output=True (e.g.
+            # GLM MoE models on NPU) the router and the routed-experts layer
+            # both hold 1.0 and only the runner keeps the real value.
             routed_scaling_factor = getattr(layer, "ascend_megamoe_fold_scale", None)
             if routed_scaling_factor is None:
                 routed_scaling_factor = getattr(layer, "routed_scaling_factor", None)
