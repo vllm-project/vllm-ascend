@@ -1587,7 +1587,10 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
     offload_missing = kv_transfer_config is None or not kv_transfer_config.has_connector("PreemptOffloadConnector")
     # Only a real split (size > 1) needs the offload guarantee, mirroring the runner gate.
     ftpc = ascend_config.finegrained_tp_config
-    if offload_missing and ftpc.requires_graph(vllm_config):
+    # DecodeBench reconstructs synthetic history locally; it never sends a
+    # preempted request to a prefill node with a different KV precision.
+    synthetic_decode = kv_transfer_config is not None and kv_transfer_config.kv_connector == "DecodeBenchConnector"
+    if offload_missing and ftpc.requires_graph(vllm_config) and not synthetic_decode:
         raise AssertionError(
             "Fine-grained projection / MLP TP require PreemptOffloadConnector "
             "(via MultiConnector): a preempted request must not return to the prefill node, "

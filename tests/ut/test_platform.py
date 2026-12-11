@@ -1448,6 +1448,27 @@ class TestNPUPlatform(TestBase):
                 setattr(ascend_config.finegrained_tp_config, field, 1)
                 _check_ascend_config(vllm_config, ascend_config)
 
+    def test_finegrained_tp_without_offload_only_allows_direct_decode_bench(self):
+        from vllm_ascend.platform import _check_ascend_config
+
+        for connector in ("DecodeBenchConnector", "MooncakeConnectorV1", "MultiConnector"):
+            with self.subTest(connector=connector):
+                config = self.mock_vllm_config()
+                ascend = self.mock_vllm_ascend_config()
+                ascend.finegrained_tp_config.oproj_tensor_parallel_size = 2
+                config.kv_transfer_config = KVTransferConfig(
+                    kv_connector=connector,
+                    kv_role="kv_consumer",
+                    kv_connector_extra_config={
+                        "connectors": [{"kv_connector": "DecodeBenchConnector", "kv_role": "kv_consumer"}]
+                    },
+                )
+                if connector == "DecodeBenchConnector":
+                    _check_ascend_config(config, ascend)
+                else:
+                    with pytest.raises(AssertionError, match="PreemptOffloadConnector"):
+                        _check_ascend_config(config, ascend)
+
     def test_glm_qkv_tp_does_not_require_graph_offload(self):
         from vllm_ascend.platform import _check_ascend_config
 
