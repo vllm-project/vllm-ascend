@@ -1,0 +1,14 @@
+pr: 23825
+entries:
+  - category: performance
+    text: >-
+      Enabled dynamic draft query-width narrowing for DFlash, DFlash2, and
+      DSpark speculative decoding when `num_speculative_tokens_per_batch_size`
+      schedules fewer speculative tokens K than the configured maximum in
+      eager or FULL ACLGraph decode mode. On two Atlas 800I A2 NPUs (TP2)
+      serving Qwen3-30B-A3B with DFlash (512/128 input/output tokens),
+      output throughput at concurrency 32 (K=1) increased by 4.89%
+      (456.79 to 479.15 tokens/s) and mean TPOT decreased by 4.80%
+      (55.65 to 52.98 ms); static configurations without
+      `num_speculative_tokens_per_batch_size` are unchanged.
+    hardware: [A2]

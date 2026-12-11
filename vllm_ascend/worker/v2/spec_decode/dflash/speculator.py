@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Mapping
-from contextlib import ExitStack
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from typing import Any, cast
 
@@ -11,8 +11,10 @@ import numpy as np
 import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport
+from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
@@ -25,7 +27,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import lmhead_tp_max_num_logits, vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
@@ -121,7 +123,230 @@ def _prepare_dflash_inputs_with_block_stride(
     )
 
 
-class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
+class DynamicDraftWidthMixin:
+    """Narrow parallel draft passes to the scheduled runtime K under dynamic SD.
+
+    Scoping the active step/query width around upstream ``propose()`` keeps
+    ``prepare_dflash_inputs``, ACLGraph dispatch, attention metadata, and
+    draft sampling aligned without duplicating the upstream proposal loop.
+    """
+
+    _supports_dynamic_k_narrowing: bool = True
+    vllm_config: VllmConfig
+    num_speculative_steps: int
+    num_query_per_req: int
+    max_num_reqs: int
+    device: torch.device
+    sample_col: torch.Tensor
+    draft_tokens: torch.Tensor
+    draft_token_confidence_probs: torch.Tensor | None
+    speculative_config: Any
+    attn_cg_support: Any
+    query_cudagraph_manager: Any
+
+    def _init_narrowed_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        wants_full = (
+            cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+            and not getattr(self, "context_kv_only", False)
+            and not getattr(self, "_replicated_pcp_draft", False)
+        )
+        supports_full = self.attn_cg_support.min_cg_support.value >= AttentionCGSupport.UNIFORM_BATCH.value
+        if wants_full and not supports_full:
+            logger.warning(
+                "%s draft attention (%s) does not support full CUDA graphs; running the draft eagerly.",
+                getattr(self, "_speculator_name", type(self).__name__),
+                self.attn_cg_support.min_cg_attn_backend,
+            )
+        resolved_mode = CUDAGraphMode.FULL_DECODE_ONLY if (wants_full and supports_full) else CUDAGraphMode.NONE
+        self.query_cudagraph_manager = DFlashAclGraphManager(
+            self.vllm_config,
+            self.device,
+            resolved_mode,
+            decode_query_lens=self._draft_decode_query_lens(),
+            speculator=self,
+        )
+
+    def _init_dynamic_draft_width(self) -> None:
+        required_attrs = ("num_speculative_steps", "num_query_per_req", "draft_tokens", "sample_col")
+        if not all(hasattr(self, attr) for attr in required_attrs):
+            return
+        max_steps = self.num_speculative_steps
+        self._max_speculative_steps = max_steps
+        self._max_num_query_per_req = self.num_query_per_req
+        self._query_len_offset = self._max_num_query_per_req - max_steps
+        self._full_draft_tokens = self.draft_tokens
+        self._full_draft_token_confidence_probs: torch.Tensor | None = getattr(
+            self, "draft_token_confidence_probs", None
+        )
+        self._draft_block_steps: tuple[int, ...] = self._collect_dynamic_draft_steps()
+        self._sample_cols: dict[int, torch.Tensor] = {max_steps: self.sample_col}
+        for k in self._draft_block_steps:
+            if k not in self._sample_cols:
+                self._sample_cols[k] = torch.arange(k, dtype=torch.int32, device=self.device).repeat(self.max_num_reqs)
+
+    def _collect_dynamic_draft_steps(self) -> tuple[int, ...]:
+        max_steps = self._max_speculative_steps
+        if (
+            not self._supports_dynamic_k_narrowing
+            or getattr(self, "dp_size", 1) > 1
+            or getattr(self, "context_kv_only", False)
+        ):
+            return (max_steps,)
+        speculative_config = getattr(self, "speculative_config", None)
+        uses_dynamic = getattr(speculative_config, "uses_dynamic_speculative_decoding", None)
+        if speculative_config is None or not callable(uses_dynamic) or not uses_dynamic():
+            return (max_steps,)
+        dense_schedule = build_dynamic_sd_schedule_lookup(
+            speculative_config.num_speculative_tokens_per_batch_size,
+            vllm_max_batch_size=self.max_num_reqs,
+            vllm_num_speculative_tokens=max_steps,
+        )
+        positive_steps = sorted({int(k) for k in dense_schedule[1:] if 0 < int(k) <= max_steps})
+        return tuple(positive_steps) if positive_steps else (max_steps,)
+
+    def _query_len_for_steps(self, num_steps: int) -> int:
+        offset = int(getattr(self, "_query_len_offset", self.num_query_per_req - self.num_speculative_steps))
+        return num_steps + offset
+
+    def _can_narrow_draft_block(self) -> bool:
+        steps = getattr(self, "_draft_block_steps", None)
+        if (
+            not steps
+            or not self._supports_dynamic_k_narrowing
+            or getattr(self, "dp_size", 1) > 1
+            or getattr(self, "context_kv_only", False)
+        ):
+            return False
+        max_steps = int(getattr(self, "_max_speculative_steps", self.num_speculative_steps))
+        return any(k < max_steps for k in steps)
+
+    def _draft_decode_query_lens(self) -> dict[int, int]:
+        max_steps = int(getattr(self, "_max_speculative_steps", self.num_speculative_steps))
+        max_query_len = self._query_len_for_steps(max_steps)
+        if not self._can_narrow_draft_block():
+            return {max_query_len: self.max_num_reqs}
+        dense_schedule = build_dynamic_sd_schedule_lookup(
+            self.speculative_config.num_speculative_tokens_per_batch_size,
+            vllm_max_batch_size=self.max_num_reqs,
+            vllm_num_speculative_tokens=max_steps,
+        )
+        # Ascending batch size so each active query width keeps its widest batch.
+        query_lens = {
+            self._query_len_for_steps(int(k)): batch_size
+            for batch_size, k in enumerate(dense_schedule)
+            if batch_size > 0 and 0 < int(k) <= max_steps
+        }
+        # Always keep the full-width bucket captured so dummy/profile/fallback
+        # passes at max_steps never miss a graph bucket when the schedule omits it.
+        query_lens.setdefault(max_query_len, self.max_num_reqs)
+        return query_lens
+
+    def _resolve_draft_steps(
+        self,
+        num_speculative_tokens: int | None,
+        *,
+        dummy_run: bool = False,
+        is_profile: bool = False,
+    ) -> int | None:
+        max_steps: int | None = getattr(self, "_max_speculative_steps", getattr(self, "num_speculative_steps", None))
+        if (
+            max_steps is None
+            or dummy_run
+            or is_profile
+            or num_speculative_tokens is None
+            or isinstance(num_speculative_tokens, bool)
+            or not self._can_narrow_draft_block()
+        ):
+            return max_steps
+        sample_cols = getattr(self, "_sample_cols", None)
+        if sample_cols is not None and num_speculative_tokens in sample_cols:
+            return num_speculative_tokens
+        return max_steps
+
+    @contextmanager
+    def _draft_block_width(self, num_steps: int | None) -> Iterator[None]:
+        current_steps: int | None = getattr(self, "num_speculative_steps", None)
+        max_steps: int | None = getattr(self, "_max_speculative_steps", current_steps)
+        if num_steps is None or max_steps is None or num_steps == current_steps or not self._can_narrow_draft_block():
+            yield
+            return
+        if num_steps <= 0 or num_steps > max_steps or num_steps not in self._sample_cols:
+            raise ValueError(f"Unsupported dynamic draft width {num_steps} (expected in {self._draft_block_steps}).")
+        prev_steps = self.num_speculative_steps
+        prev_query = self.num_query_per_req
+        prev_col = self.sample_col
+        prev_tokens = self.draft_tokens
+        prev_conf = getattr(self, "draft_token_confidence_probs", None)
+        acceptance_estimator = getattr(self, "acceptance_estimator", None)
+        prev_est_steps = (
+            getattr(acceptance_estimator, "num_speculative_steps", None) if acceptance_estimator is not None else None
+        )
+        draft_watermarker = getattr(self, "draft_watermarker", None)
+        prev_wm_steps = (
+            getattr(draft_watermarker, "num_speculative_steps", None) if draft_watermarker is not None else None
+        )
+        self.num_speculative_steps = num_steps
+        self.num_query_per_req = self._query_len_for_steps(num_steps)
+        self.sample_col = self._sample_cols[num_steps]
+        self.draft_tokens = self._full_draft_tokens[:, :num_steps]
+        if self._full_draft_token_confidence_probs is not None:
+            self.draft_token_confidence_probs = self._full_draft_token_confidence_probs[:, :num_steps]
+        if acceptance_estimator is not None and prev_est_steps is not None:
+            acceptance_estimator.num_speculative_steps = num_steps
+        if draft_watermarker is not None and prev_wm_steps is not None:
+            draft_watermarker.num_speculative_steps = num_steps
+        try:
+            yield
+        finally:
+            self.num_speculative_steps = prev_steps
+            self.num_query_per_req = prev_query
+            self.sample_col = prev_col
+            self.draft_tokens = prev_tokens
+            if self._full_draft_token_confidence_probs is not None:
+                self.draft_token_confidence_probs = prev_conf
+            if acceptance_estimator is not None and prev_est_steps is not None:
+                acceptance_estimator.num_speculative_steps = prev_est_steps
+            if draft_watermarker is not None and prev_wm_steps is not None:
+                draft_watermarker.num_speculative_steps = prev_wm_steps
+
+    @contextmanager
+    def _draft_block_width_for_query_len(self, query_len: int) -> Iterator[None]:
+        offset = int(getattr(self, "_query_len_offset", self.num_query_per_req - self.num_speculative_steps))
+        with self._draft_block_width(query_len - offset):
+            yield
+
+    def _finalize_narrowed_draft_outputs(
+        self,
+        draft_tokens: torch.Tensor,
+        num_draft_steps: int | None,
+    ) -> torch.Tensor:
+        max_steps = getattr(self, "_max_speculative_steps", getattr(self, "num_speculative_steps", None))
+        if (
+            num_draft_steps is not None
+            and max_steps is not None
+            and num_draft_steps < max_steps
+            and draft_tokens.shape[-1] == num_draft_steps
+        ):
+            num_reqs = draft_tokens.shape[0]
+            # Zero trailing unused columns so stale token IDs from an earlier wider
+            # step cannot leak into slots beyond num_draft_steps.
+            self._full_draft_tokens[:num_reqs, num_draft_steps:].zero_()
+            full_conf = getattr(self, "_full_draft_token_confidence_probs", None)
+            if full_conf is not None:
+                # Match AdaptiveVerificationManager's unpredicted-slot fallback (1.0) so
+                # record_confidences() never publishes stale or NaN trailing columns that
+                # a later wider step reads when computing the verification budget.
+                full_conf[:num_reqs, num_draft_steps:].fill_(1.0)
+            return self._full_draft_tokens[:num_reqs]
+        return draft_tokens
+
+    def _lmhead_tp_max_num_logits(self) -> int:
+        # Keep LM-head TP collective capacity fixed at the maximum configured K.
+        max_steps = int(getattr(self, "_max_speculative_steps", self.num_speculative_steps))
+        return lmhead_tp_max_num_logits(self.max_num_reqs, max_steps + 1)
+
+
+class AscendDFlashSpeculator(DynamicDraftWidthMixin, LmheadTPDraftSamplingMixin, DFlashSpeculator):
     use_a3_mla_sink: bool = False
     _windowed_fia_layers: tuple[str, ...] = ()
     _windowed_flashmla_builders: tuple[FlashMLAMetadataBuilder, ...] = ()
@@ -287,12 +512,16 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
+        self._init_dynamic_draft_width()
         self._lmhead_tp_validate_draft_sampling()
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
             cudagraph_mode = CUDAGraphMode.NONE
-        super().init_cudagraph_manager(cudagraph_mode)
+        if self._can_narrow_draft_block():
+            self._init_narrowed_cudagraph_manager(cudagraph_mode)
+        else:
+            super().init_cudagraph_manager(cudagraph_mode)
         # The Ascend graph manager is patched onto the upstream module and
         # created by super().init_cudagraph_manager without a speculator ref.
         # It needs this speculator to update full-graph params, so set it here.
@@ -417,7 +646,16 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         num_draft_reqs = input_batch.num_reqs
         if dummy_run and sync_state is not None:
             num_draft_reqs = min(num_draft_reqs, sync_state.num_reqs)
-        with draft_metadata_request_count(self, num_draft_reqs), build_attn_metadata_wrapper():
+        num_draft_steps = self._resolve_draft_steps(
+            num_speculative_tokens,
+            dummy_run=dummy_run,
+            is_profile=is_profile,
+        )
+        with (
+            self._draft_block_width(num_draft_steps),
+            draft_metadata_request_count(self, num_draft_reqs),
+            build_attn_metadata_wrapper(),
+        ):
             draft_tokens = super().propose(
                 input_batch,
                 attn_metadata,
@@ -437,4 +675,4 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 is_profile=is_profile,
                 num_speculative_tokens=num_speculative_tokens,
             )
-        return draft_tokens
+        return self._finalize_narrowed_draft_outputs(draft_tokens, num_draft_steps)
