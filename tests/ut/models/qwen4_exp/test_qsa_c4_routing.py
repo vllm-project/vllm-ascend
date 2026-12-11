@@ -163,7 +163,7 @@ def test_mixed_c4_union_plans_only_prefill_pages(monkeypatch, prefill_rows):
     # Slot mappings may describe global writes under PCP. Include two rows
     # outside selected pages and a row written into the shared prefix page.
     slots = torch.tensor([4 * 128, 1 * 128 + 7, 3 * 128 + 11, 6 * 128])
-    plan = prepare_qsa_union_batches(plan, positions, lengths, table)
+    plan = prepare_qsa_union_batches(plan, lengths, table, candidate_slots=indices.shape[-1] - 3)
     expected_rows = torch.cat((positions[starts[1] : starts[2]], positions[starts[3] : starts[4]]))
     pages = torch.tensor([1, 2, 3])
     page_map = torch.tensor([-1, 0, 1, 2, -1, -1, -1], dtype=torch.int32)
