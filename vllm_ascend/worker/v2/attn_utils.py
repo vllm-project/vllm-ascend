@@ -61,10 +61,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
-from vllm_ascend.attention.attention_c8_mxfp import (
-    mxfp_cache_spec,
-    mxfp_cache_views_for_spec,
-)
+from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
 from vllm_ascend.attention.attention_int8_gqa import (
     qfa_int8_cache_spec,
     qfa_int8_paged_cache_views,
@@ -272,13 +269,7 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             if vllm_version_is("0.34.0")
             else type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
         )
-        if (
-            full_attention
-            and is_c8_mxfp_kv_quant(vllm_config)
-            and getattr(attn_module, "kv_cache_dtype", "mxfp8") == "mxfp8"
-        ):
-            spec = mxfp_cache_spec(spec)
-        elif full_attention and is_qfa_int8_kv_quant(vllm_config):
+        if full_attention and is_qfa_int8_kv_quant(vllm_config):
             spec = qfa_int8_cache_spec(spec)
         if not vllm_version_is("0.34.0"):
             spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
@@ -1535,6 +1526,7 @@ def create_kv_cache_runtime_views(
         spec = group.kv_cache_spec
         backend = group.backend
         get_shapes_and_dtypes = getattr(backend, "get_runtime_shapes_and_dtypes", None)
+        format_views = getattr(backend, "format_runtime_views", None)
         backend_uses_contiguous = bool(getattr(backend, "uses_contiguous_cache_components", False))
         for name in group.layer_names:
             layer_spec = spec.kv_cache_specs[name] if isinstance(spec, UniformTypeKVCacheSpecs) else spec
@@ -1597,7 +1589,7 @@ def create_kv_cache_runtime_views(
                         )
                     block_stride //= ratio
                 components = create_cache_component_views(raw, cache_shapes, dtypes, block_stride)
-            caches[name] = components
+            caches[name] = format_views(components) if format_views is not None else components
     for name, target in shared_layers.items():
         caches[name] = caches[target]
     return caches
@@ -1658,11 +1650,13 @@ def unified_allocate_kv_cache(
     )
 
 
+_QWEN_UNIFIED_KV_CACHE_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
 _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "deepseek_v4",
     "deepseek_v41",
     "deepseek_v41_text",
     "glm_moe_dsa",
+    *_QWEN_UNIFIED_KV_CACHE_MODEL_TYPES,
 )
 
 
@@ -1679,8 +1673,19 @@ def _can_use_unified_kv_cache(
         return False
     if not layout.is_block_compact or layout.is_block_outermost:
         return False
-    if any(getattr(spec, "store_on_host", False) for spec in _get_layer_kv_cache_specs(kv_cache_config).values()):
+    if any(getattr(group, "host_resident", False) for group in kv_cache_config.kv_cache_groups) or any(
+        getattr(spec, "store_on_host", False) for spec in _get_layer_kv_cache_specs(kv_cache_config).values()
+    ):
         return False
+    if model_type in _QWEN_UNIFIED_KV_CACHE_MODEL_TYPES:
+        # Context-parallel caches and QFA INT8 still use their legacy layouts.
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        if (
+            getattr(parallel_config, "prefill_context_parallel_size", 1) > 1
+            or getattr(parallel_config, "decode_context_parallel_size", 1) > 1
+            or is_qfa_int8_kv_quant(vllm_config)
+        ):
+            return False
     if model_type == "glm_moe_dsa":
         # Multi-group layerwise cache reuse (e.g. GLM-5.2/5.3 with a DSpark/DFlash2
         # draft group on an AscendStore prefill producer) can pack layers from

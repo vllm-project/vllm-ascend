@@ -26,7 +26,12 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention import attention_v1, dsa_attn_kv_plan, dsa_v1
 from vllm_ascend.attention import utils as attention_utils
-from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_spec, mxfp_paged_cache_views
+from vllm_ascend.attention.attention_c8_mxfp import (
+    AscendC8MXFPAttentionBackend,
+    mxfp_cache_spec,
+    mxfp_cache_views_for_spec,
+    mxfp_paged_cache_views,
+)
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -42,6 +47,7 @@ from vllm_ascend.attention.dsa_v1 import (
     AscendDSAMetadataBuilder,
     AscendDSASWABackend,
 )
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
 from vllm_ascend.core.kv_cache_compat import (
@@ -81,7 +87,8 @@ class SparseAttentionBackend(AscendAttentionBackend):
 
 
 if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
 
 def _mock_full_cache(spec, *, is_draft=False):
@@ -3010,10 +3017,10 @@ def _packed_c8_layout(head_size_v: int = 64):
     return attn_utils.bridge_attention_layout(KVCacheLayerConfig(FullAttentionManager.config(), spec))
 
 
-def _run_get_kv_cache_spec(monkeypatch, vllm_config, spec) -> dict:
+def _run_get_kv_cache_spec(monkeypatch, vllm_config, spec, backend=AscendAttentionBackend) -> dict:
     attn_module = SimpleNamespace(
         is_draft_layer=False,
-        get_attn_backend=lambda: AscendAttentionBackend,
+        get_attn_backend=lambda: backend,
         **_mock_full_cache(spec),
     )
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: {"attn": attn_module})
@@ -3021,8 +3028,10 @@ def _run_get_kv_cache_spec(monkeypatch, vllm_config, spec) -> dict:
 
 
 @pytest.mark.parametrize("head_size_v", [64, 128])
-def test_get_kv_cache_spec_rewrites_c8_mxfp_spec(monkeypatch, head_size_v):
-    spec = _run_get_kv_cache_spec(monkeypatch, _c8_mxfp_vllm_config(), _plain_full_attention_spec(head_size_v))["attn"]
+def test_get_kv_cache_spec_uses_c8_mxfp_backend(monkeypatch, head_size_v):
+    spec = _run_get_kv_cache_spec(
+        monkeypatch, _c8_mxfp_vllm_config(), _plain_full_attention_spec(head_size_v), AscendC8MXFPAttentionBackend
+    )["attn"]
 
     assert spec.dtype == torch.float8_e4m3fn
     # Scales are budgeted through state_content_bytes: K + V + E8M0 groups.
@@ -3031,13 +3040,108 @@ def test_get_kv_cache_spec_rewrites_c8_mxfp_spec(monkeypatch, head_size_v):
     assert spec.block_size == 512
 
 
-def test_get_kv_cache_spec_keeps_plain_spec_without_mxfp8(monkeypatch):
-    spec = _run_get_kv_cache_spec(monkeypatch, _c8_mxfp_vllm_config(cache_dtype="auto"), _plain_full_attention_spec())[
-        "attn"
-    ]
+@pytest.mark.parametrize("cache_dtype", ["auto", "mxfp8"])
+def test_get_kv_cache_spec_keeps_plain_spec_for_plain_backend(monkeypatch, cache_dtype):
+    spec = _run_get_kv_cache_spec(monkeypatch, _c8_mxfp_vllm_config(cache_dtype), _plain_full_attention_spec())["attn"]
 
     assert spec.dtype == torch.bfloat16
     assert spec.state_content_bytes is None
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5_text", "qwen3_5_moe_text"])
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
+@pytest.mark.parametrize("cache_dtype", ["auto", "mxfp8"])
+def test_main_allocator_builds_qwen_gqa_and_gdn_views(monkeypatch, model_type, layout, cache_dtype):
+    config = _c8_mxfp_vllm_config(cache_dtype)
+    config.model_config.hf_text_config.model_type = model_type
+    config.additional_config = {}
+    is_mxfp = cache_dtype == "mxfp8"
+    backend = AscendC8MXFPAttentionBackend if is_mxfp else AscendAttentionBackend
+    kernel_size = 512 if is_mxfp else 128
+    num_blocks, manager_size = 2, 1024
+    spec_type = FullAttentionSpec if vllm_version_is("0.34.0") else AttentionSpec
+    gqa_spec = backend.customize_spec(
+        spec_type(block_size=manager_size, num_kv_heads=2, head_size=256, head_size_v=128, dtype=torch.bfloat16)
+    )
+    page_bytes = gqa_spec.page_size_bytes + 256
+    gqa_spec = replace(gqa_spec, page_size_padded=page_bytes)
+    gdn_spec = MambaSpec(
+        block_size=manager_size,
+        shapes=((3, 32), (4, 8, 8)),
+        dtypes=(torch.bfloat16, torch.float32),
+        page_size_padded=page_bytes,
+    )
+    offset = 256
+    descriptor = KVCacheTensor(
+        size=offset + num_blocks * page_bytes,
+        layers=["gqa", "gdn"],
+        offset=offset,
+        layer_stride=0,
+        block_stride=page_bytes,
+    )
+    if vllm_version_is("0.34.0"):
+        groups = [KVCacheGroupSpec(["gqa"], gqa_spec), KVCacheGroupSpec(["gdn"], gdn_spec)]
+    else:
+        groups = [
+            KVCacheGroup(
+                {"gqa": gqa_spec}, FullAttentionManager.config(), manager_size, dcp_sharded=gqa_spec.dcp_sharded
+            ),
+            KVCacheGroup({"gdn": gdn_spec}, MambaManager.config(), manager_size),
+        ]
+    cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[descriptor],
+        kv_cache_groups=groups,
+    )
+    layers = {
+        "gqa": SimpleNamespace(get_attn_backend=lambda: backend),
+        "gdn": SimpleNamespace(get_attn_backend=lambda: AscendGDNAttentionBackend),
+    }
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
+    fallback = MagicMock(side_effect=AssertionError("Expected unified allocation"))
+    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", fallback)
+
+    caches = attn_utils.allocate_kv_cache_main(cache_config, torch.device("cpu"), layout, [kernel_size, manager_size])
+
+    fallback.assert_not_called()
+    conv, ssm = caches["gdn"]
+    assert (conv.shape, ssm.shape) == ((num_blocks, 3, 32), (num_blocks, 4, 8, 8))
+    assert (conv.dtype, ssm.dtype) == gdn_spec.dtypes
+    assert conv.stride(0) * conv.element_size() == ssm.stride(0) * ssm.element_size() == page_bytes
+    assert conv.storage_offset() * conv.element_size() == offset
+    gqa = caches["gqa"]
+    assert gqa[0].untyped_storage().data_ptr() == conv.untyped_storage().data_ptr()
+    ratio = manager_size // kernel_size
+    if is_mxfp:
+        raw = torch.empty(num_blocks * page_bytes, dtype=torch.int8)
+        expected = mxfp_cache_views_for_spec(raw, gqa_spec, kernel_size)
+        for view, reference in zip(gqa, expected, strict=True):
+            assert (view.shape, view.dtype, view.stride()) == (reference.shape, reference.dtype, reference.stride())
+            assert view.storage_offset() == offset + reference.storage_offset()
+    else:
+        prefix = (num_blocks * ratio, kernel_size, 2)
+        if layout is KVCacheLayout.LBHNC:
+            prefix = (num_blocks * ratio, 2, kernel_size)
+        key, value = gqa
+        assert (key.shape, value.shape) == ((*prefix, 256), (*prefix, 128))
+        assert key.dtype == value.dtype == torch.bfloat16
+        assert key.stride(0) * key.element_size() == page_bytes // ratio
+
+
+@pytest.mark.parametrize("mode", ["pcp", "dcp", "qfa_int8"])
+def test_qwen_specialized_caches_still_use_legacy_allocator(mode):
+    config = _c8_mxfp_vllm_config("auto")
+    config.model_config.hf_text_config.model_type = "qwen3_5_text"
+    config.additional_config = {}
+    if mode == "qfa_int8":
+        config.cache_config.cache_dtype = "int8"
+        config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
+    else:
+        parallel_attr = {"pcp": "prefill_context_parallel_size", "dcp": "decode_context_parallel_size"}[mode]
+        setattr(config.parallel_config, parallel_attr, 2)
+    cache_config = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    assert not attn_utils._can_use_unified_kv_cache(config, cache_config, KVCacheLayout.LBNHC)
 
 
 @pytest.mark.parametrize("head_size_v", [64, 128])

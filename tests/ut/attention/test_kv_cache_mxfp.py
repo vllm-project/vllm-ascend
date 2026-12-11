@@ -8,6 +8,7 @@ import torch
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 
 from vllm_ascend.attention.attention_c8_mxfp import (
+    AscendC8MXFPAttentionBackend,
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
     mxfp_packet_section_sizes,
@@ -82,6 +83,15 @@ def test_spec_keeps_real_head_dimensions_and_metadata():
 def test_d256_page_budget_includes_both_scales_once():
     assert mxfp_packet_size_bytes(1, 512, 256, 256) == 270336
     assert _spec().page_size_bytes == 270336
+
+
+def test_custom_spec_budgets_one_token_before_hybrid_alignment():
+    backend = AscendC8MXFPAttentionBackend
+    spec = backend.customize_spec(replace(_spec(), block_size=1, page_size_padded=None))
+    assert spec.page_size_bytes == 528
+
+    with pytest.raises(ValueError, match="block_size divisible"):
+        backend.get_runtime_shapes_and_dtypes(spec, 1)
 
 
 @pytest.mark.parametrize("ratio", [1, 2, 8])
