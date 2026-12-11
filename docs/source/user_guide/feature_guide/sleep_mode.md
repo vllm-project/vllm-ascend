@@ -109,10 +109,8 @@ If `rl_config.sleep_mode_extra_cleanup` is also enabled, graph offload takes
 precedence. The worker logs a warning once and skips extra cleanup to preserve
 the captured ACL graphs and HCCL communicators.
 
-- **At capture**, the opt-in allocates graph pages in the CaMem graph pool. The
-  worker logs a warning once with the diagnostic reason when the configuration
-  is outside the validated range, then still uses the CaMem pool. Capture
-  errors propagate to the caller.
+- **At capture**, the opt-in allocates graph pages in the CaMem graph pool.
+  Capture errors propagate to the caller.
 - **During sleep**, CaMem copies graph pages to pinned host memory and
   releases their NPU mappings.
 - **On wake**, CaMem restores allocations at their original virtual addresses.
@@ -120,14 +118,10 @@ the captured ACL graphs and HCCL communicators.
   KV. The next decode replays the original graphs. Restore exceptions propagate
   through the worker RPC.
 
-The validation checks cover A5 MRV2, BF16 Qwen2, Qwen3 or Qwen3 MoE with a matching
-runtime implementation, the Ascend `attention_v1` backend, `FULL_DECODE_ONLY`,
-capture sizes drawn from `[1, 2, 4, 8]`, and `TP=1`. Configurations with `TP>1`
-are outside the validated range until captured cross-device HCCL collectives
-have been tested across sleep and wake.
-The checks also flag custom model implementations, expert parallelism, MLA,
-multimodal models, speculative decoding, LoRA, quantization, weight offload,
-transfer connectors, PP/CP/DP parallelism, dynamic EPLB, and super kernels.
+The sleep/wake regression covers A5 MRV2 with BF16 Qwen2.5-0.5B-Instruct,
+the Ascend `attention_v1` backend, `FULL_DECODE_ONLY`, capture sizes
+`[1, 2, 4, 8]`, and `TP=1`. Cross-device HCCL collective replay at `TP>1`
+still needs device coverage.
 
 ## Prepare Model Weights
 

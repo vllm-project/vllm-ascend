@@ -49,7 +49,7 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.device_allocator.camem import CaMemAllocator
-from vllm_ascend.device_allocator.graph_reuse import graph_offload_requested, reuse_unsupported_reason
+from vllm_ascend.device_allocator.sleep_mode_backend import graph_offload_requested
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.utils import use_updatable_graph, vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
@@ -250,12 +250,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             if graph_offload_requested(self.vllm_config) and not getattr(
                 self.model_runner, "_sleep_graph_profile_only", False
             ):
-                reason = reuse_unsupported_reason(self.vllm_config, self.model_runner)
-                if reason is not None:
-                    logger.warning_once(
-                        "ACL graph offload is outside the validated range (%s). Continuing with the CaMem graph pool.",
-                        reason,
-                    )
                 # The upstream capture-pool predicate selects cuMem only on CUDA.
                 pool_context = CaMemAllocator.get_instance().cudagraph_pool()
             with pool_context as pool, communicator_switch():

@@ -19,13 +19,29 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
+from vllm.config.compilation import CUDAGraphMode
 from vllm.device_allocator.sleep_mode_backend import CuMemBackend, SleepModeBackendFactory
 
 from vllm_ascend.device_allocator.camem import CaMemAllocator
 
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
 SleepModeState = Literal["RUNNING", "SUSPENDED", "RESUMING"]
+
+
+def graph_offload_requested(config: VllmConfig) -> bool:
+    """Return whether the upstream opt-in applies to an active CaMem graph configuration."""
+    model = config.model_config
+    return bool(
+        model is not None
+        and model.enable_sleep_mode
+        and getattr(model, "sleep_mode_offload_cudagraph", False) is True
+        and model.sleep_mode_backend == "camem"
+        and config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+    )
 
 
 class CaMemBackend(CuMemBackend):

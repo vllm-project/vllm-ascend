@@ -16,11 +16,11 @@ import torch
 from vllm import LLM, SamplingParams
 from vllm.compilation.counter import compilation_counter
 
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device_allocator.camem import CaMemAllocator
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 pytestmark = pytest.mark.skipif(
-    not get_current_hardware_profile().supports(HardwareCapability.SLEEP_GRAPH_REUSE),
+    get_ascend_device_type() != AscendDeviceType.A5,
     reason="Graph reuse regression requires an A5 NPU",
 )
 
@@ -185,7 +185,7 @@ def test_mrv2_reuses_graphs_after_sleep(monkeypatch, tmp_path, level):
     assert release["after"]["allocations"] == 0 and release["after"]["pool_bytes"] == 0
 
 
-def test_mrv2_unvalidated_capture_sizes_use_camem_graph_pool(monkeypatch):
+def test_mrv2_extended_capture_sizes_use_camem_graph_pool(monkeypatch):
     model = _make_model(monkeypatch, capture_sizes=(1, 2, 4, 8, 16))
     try:
         model.collective_rpc("sleep_graph_reuse_install_probe")

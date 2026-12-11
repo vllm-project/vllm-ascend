@@ -549,31 +549,33 @@ def test_capture_preparation_failure_retires_metadata(state, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "offload,profile_only,use_camem",
-    [(True, False, True), (True, True, False), (False, False, False)],
-    ids=["opted-in", "profile-only", "opted-out"],
+    "offload,profile_only,backend,graph_mode,use_camem",
+    [
+        (True, False, "camem", CUDAGraphMode.FULL_DECODE_ONLY, True),
+        (True, True, "camem", CUDAGraphMode.FULL_DECODE_ONLY, False),
+        (False, False, "camem", CUDAGraphMode.FULL_DECODE_ONLY, False),
+        (True, False, "cumem", CUDAGraphMode.FULL_DECODE_ONLY, False),
+        (True, False, "camem", CUDAGraphMode.NONE, False),
+    ],
+    ids=["opted-in", "profile-only", "opted-out", "other-backend", "graphs-disabled"],
 )
-def test_capture_uses_camem_for_unvalidated_opt_in(monkeypatch, offload, profile_only, use_camem):
+def test_capture_uses_camem_only_for_graph_offload(monkeypatch, offload, profile_only, backend, graph_mode, use_camem):
     from vllm_ascend.worker.v2 import aclgraph_utils
 
     manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
     manager.model_runner = SimpleNamespace(_sleep_graph_profile_only=profile_only)
     manager.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
-            enable_sleep_mode=True, sleep_mode_backend="camem", sleep_mode_offload_cudagraph=offload
+            enable_sleep_mode=True, sleep_mode_backend=backend, sleep_mode_offload_cudagraph=offload
         ),
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        compilation_config=SimpleNamespace(cudagraph_mode=graph_mode),
     )
     resident_pool, camem_pool = (0, 0), (0, 1)
     manager.pool = resident_pool
     get_pool = Mock(return_value=nullcontext(camem_pool))
     get_allocator = Mock(return_value=SimpleNamespace(cudagraph_pool=get_pool))
-    diagnose = Mock(return_value="parallel_configuration_not_validated")
-    warn = Mock()
     monkeypatch.setattr(aclgraph_utils, "communicator_switch", nullcontext)
     monkeypatch.setattr(aclgraph_utils.CaMemAllocator, "get_instance", get_allocator)
-    monkeypatch.setattr(aclgraph_utils, "reuse_unsupported_reason", diagnose)
-    monkeypatch.setattr(aclgraph_utils.logger, "warning_once", warn)
 
     def capture(self, *args, **kwargs):
         assert self.pool == (camem_pool if use_camem else resident_pool)
@@ -583,12 +585,7 @@ def test_capture_uses_camem_for_unvalidated_opt_in(monkeypatch, offload, profile
 
     assert manager.pool == resident_pool
     if use_camem:
-        diagnose.assert_called_once_with(manager.vllm_config, manager.model_runner)
-        warn.assert_called_once()
-        assert warn.call_args.args[1] == "parallel_configuration_not_validated"
         get_allocator.assert_called_once_with()
         get_pool.assert_called_once_with()
     else:
-        diagnose.assert_not_called()
-        warn.assert_not_called()
         get_allocator.assert_not_called()

@@ -2,7 +2,6 @@ pr: 20427
 entries:
   - category: feature
     text: >-
-      Added opt-in in-place ACL graph restoration after sleep, validated for A5
-      MRV2 BF16 Qwen configurations with TP=1. Configurations outside the
-      validated range log a warning once and still use the CaMem graph pool.
+      Added opt-in in-place ACL graph restoration after sleep using the CaMem
+      graph pool, with single-device A5 MRV2 BF16 Qwen2.5 regression coverage.
     hardware: [A5]
