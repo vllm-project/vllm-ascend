@@ -5533,7 +5533,7 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [101, 102, 103, 104])
 
     def test_pcp_allocates_masked_shared_prefix_and_partial_once(self):
-        written = []
+        written: list[str] = []
         for rank in range(2):
             worker = self._make_worker(pcp_size=2, pcp_rank=rank)
             worker.m_store.batch_alloc.side_effect = lambda keys, *_: [101] * len(keys)
