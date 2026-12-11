@@ -107,6 +107,9 @@ if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
+    from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
+    from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
+
     @dataclass
     class _DSparkKVCacheGroup(KVCacheGroup):
         # Keep global ownership when Core projects the group onto a PP rank.
@@ -185,8 +188,11 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     def _get_native_groups(self, vllm_config, configs):
         attention = getattr(vllm_config, "attention_config", None)
         if getattr(attention, "hisparse_config", None) is not None:
-            groups = super().get_kv_cache_groups(vllm_config, configs)
-            return _apply_hisparse_ascendstore_admission(vllm_config, groups)
+            hisparse_groups = restore_c8_indexer_pages(super().get_kv_cache_groups(vllm_config, configs), configs)
+            speculative = getattr(vllm_config, "speculative_config", None)
+            if speculative is not None and speculative.method == "dspark":
+                hisparse_groups = select_hisparse_groups_for_dspark(vllm_config, configs, hisparse_groups)
+            return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
             return group_layer_configs(configs)

@@ -12,7 +12,7 @@ from vllm.config import VllmConfig
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
-from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
+from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import vllm_version_is
 
@@ -114,6 +114,7 @@ def prepare_hisparse_cache_views(
     """
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
+    _bind_dspark_views(kv_cache_config, prepared_caches, forward_context)
     _bind_indexer_views(prepared_caches, get_hisparse_indexer_specs(kv_cache_config), forward_context)
     kv_caches.update(prepared_caches)
     for tensor in reserved:
@@ -329,3 +330,45 @@ def _bind_indexer_views(
         kv_caches[name] = (indexer_cache,)
     for layer, block_stride in block_strides:
         layer.hisparse_block_stride = block_stride
+
+
+def _bind_dspark_views(
+    kv_cache_config: KVCacheConfig,
+    kv_caches: dict[str, Any],
+    forward_context: dict[str, Any],
+) -> None:
+    """Expose separate BF16 K/V planes for device-resident DSpark caches."""
+    # TODO: Adapt view binding here if future models use non-BF16/non-SWA draft
+    # specs (e.g. MLA/C8) or non-BLHNC block-outermost layouts.
+    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+
+    for group in kv_cache_config.kv_cache_groups:
+        if not getattr(group, "draft_prefix_only", False) or group.host_resident:
+            continue
+        for name, spec in get_group_layer_layouts(group).items():
+            if not isinstance(spec, SlidingWindowSpec) or spec.dtype != torch.bfloat16:
+                continue
+            layer = forward_context.get(name)
+            backend = layer.get_attn_backend() if layer is not None else None
+            if backend is not None and not getattr(backend, "uses_contiguous_cache_components", False):
+                continue
+            cache = kv_caches[name]
+            blocks, heads, tokens, width = cache.shape
+            block_stride = cache.stride(0)
+            span = (blocks - 1) * block_stride + heads * tokens * width
+            # Reinterpret the original slab at the same offset and page stride.
+            raw = cache.as_strided((span,), (1,)).view(torch.int8)
+            head_sizes = (spec.head_size, spec.head_size_v)
+            shapes = (
+                tuple((blocks, tokens, heads, head_size) for head_size in head_sizes)
+                if backend is None
+                else tuple(backend.get_kv_cache_shape(blocks, tokens, heads, head_size)[1:] for head_size in head_sizes)
+            )
+            kv_caches[name] = tuple(
+                create_cache_component_views(
+                    raw,
+                    shapes,
+                    (spec.dtype, spec.dtype),
+                    block_stride * cache.element_size(),
+                )
+            )
