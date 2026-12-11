@@ -234,7 +234,7 @@ def test_kda_prefill_matches_cann_for_ragged_batch(monkeypatch):
     import tilelang
 
     from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
-    from vllm_ascend.models.glm5next.gdn_metadata import attach_glm_kda_prefill_offsets
+    from vllm_ascend.models.glm5next.gdn_metadata import prepare_glm_kda_prefill_metadata
     from vllm_ascend.models.glm5next.ops import kda
     from vllm_ascend.ops.tilelang.kda_prefill import chunk_kda_prefill, register_kda_prefill_warmup
 
@@ -262,9 +262,11 @@ def test_kda_prefill_matches_cann_for_ragged_batch(monkeypatch):
         device,
         build_device_metadata=False,
     )
-    batch_metadata = attach_glm_kda_prefill_offsets(
+    batch_metadata = prepare_glm_kda_prefill_metadata(
         SimpleNamespace(
             prefill_query_start_loc=offsets.to(device),
+            prefill_state_indices=state_indices,
+            prefill_has_initial_state=has_initial,
             non_spec_prefill_metadata=SimpleNamespace(chunk=metadata),
         )
     )
@@ -285,8 +287,8 @@ def test_kda_prefill_matches_cann_for_ragged_batch(monkeypatch):
             gate,
             beta,
             cache,
-            state_indices,
-            has_initial,
+            batch_metadata.kda_prefill_state_indices,
+            batch_metadata.kda_prefill_has_initial_state,
             metadata,
             a_log,
             dt_bias,

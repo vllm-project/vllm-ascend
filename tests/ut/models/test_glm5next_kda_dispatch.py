@@ -365,8 +365,8 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
         num_prefills=1,
         num_decodes=1,
         num_decode_tokens=1,
-        prefill_state_indices=torch.tensor([5]),
-        prefill_has_initial_state=torch.tensor([False]),
+        kda_prefill_state_indices=torch.tensor([5]),
+        kda_prefill_has_initial_state=torch.tensor([False]),
         non_spec_prefill_metadata=SimpleNamespace(chunk=object()),
     )
     if speculative:
@@ -516,7 +516,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
         assert output_buffer is None
         assert q.shape[1] == 3
         assert chunk is metadata.non_spec_prefill_metadata.chunk
-        torch.testing.assert_close(indices, metadata.prefill_state_indices)
+        torch.testing.assert_close(indices, metadata.kda_prefill_state_indices)
         torch.testing.assert_close(k, q + 8, rtol=0, atol=0)
         torch.testing.assert_close(v, q + 16, rtol=0, atol=0)
         assert state is layer.kv_cache[1]
@@ -578,7 +578,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
         )
         expected_state.index_fill_(0, recurrent_slots, 2.0)
     if not spec_only:
-        expected_state.index_fill_(0, metadata.prefill_state_indices, 3.0)
+        expected_state.index_fill_(0, metadata.kda_prefill_state_indices, 3.0)
     torch.testing.assert_close(layer.kv_cache[1], expected_state, rtol=0, atol=0)
     spec_call = "recover_verify" if recover else "recurrent"
     assert calls == ([spec_call] if spec_only else [spec_call, "prefill"])
@@ -627,8 +627,8 @@ def test_pure_glm_prefill_qkv_layout_and_output(
         "spec_token_indx",
         "non_spec_token_indx",
         "num_accepted_tokens",
-        "prefill_state_indices",
-        "prefill_has_initial_state",
+        "kda_prefill_state_indices",
+        "kda_prefill_has_initial_state",
     ):
         setattr(metadata, field, None)
     layer = SimpleNamespace(

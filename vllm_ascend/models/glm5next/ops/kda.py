@@ -68,10 +68,7 @@ def chunk_kda(
     prefill_query_start_loc=None,
     output_buffer=None,
 ):
-    """Run direct-state TileLang when warmed, otherwise use native CANN."""
-    if metadata.keep_meta is not None:
-        state_indices = state_indices[metadata.keep_meta]
-        has_initial_state = has_initial_state[metadata.keep_meta]
+    """Run TileLang or CANN with the cache group's prepared prefill state."""
     cu_seqlens_host = metadata.cu_seqlens_host if metadata.cu_seqlens_kern is None else metadata.cu_seqlens_kern
     if tilelang_prefill is not None and prefill_query_start_loc is not None:
         output = tilelang_prefill(

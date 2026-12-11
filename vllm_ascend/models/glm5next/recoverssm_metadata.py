@@ -27,7 +27,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     _build_non_spec_chunked_prefill_metadata,
     _compact_empty_segments,
 )
-from vllm_ascend.models.glm5next.gdn_metadata import attach_glm_kda_prefill_offsets
+from vllm_ascend.models.glm5next.gdn_metadata import prepare_glm_kda_prefill_metadata
 from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
 from vllm_ascend.ops.kda import KDA_CHUNK_SIZE
 from vllm_ascend.ops.triton.fla.utils import prepare_chunk_indices
@@ -231,18 +231,17 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
 
     def build(self, *args, **kwargs):
         metadata = self._attach_pcp_permutation(super().build(*args, **kwargs))
-        return attach_glm_kda_prefill_offsets(metadata)
+        return prepare_glm_kda_prefill_metadata(metadata)
 
     def _build_prefill_chunks(self, cpu_starts, device):
         offsets = tuple(cpu_starts.tolist())
-        compact_offsets = keep_meta = None
+        compact_offsets = None
         if any(end <= start for start, end in zip(offsets, offsets[1:])):
-            compact, _, keep_meta = _compact_empty_segments(offsets, None, device=device)
+            compact, _, _ = _compact_empty_segments(offsets, None)
             compact_offsets = tuple(compact)
         return GDNChunkedPrefillMetadata(
             cu_seqlens_host=offsets,
             cu_seqlens_kern=compact_offsets,
-            keep_meta=keep_meta,
             chunk_indices_chunk64_host=_kda_host_chunk_indices(offsets),
             chunk_indices_chunk64=None,
             chunk_offsets_chunk64=None,

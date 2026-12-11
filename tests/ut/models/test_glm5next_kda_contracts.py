@@ -142,11 +142,9 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
     q = torch.ones(1, 3, 1, 128, dtype=torch.bfloat16)
     state = torch.arange(4 * 128 * 128, dtype=torch.float32).reshape(4, 1, 128, 128).to(state_dtype)
     saved = state.clone()
-    indices = torch.tensor([3, 1], dtype=torch.int32)
-    has_initial = torch.tensor([True, False])
-    keep = torch.tensor([0]) if compact else None
+    indices = torch.tensor([3] if compact else [3, 1], dtype=torch.int32)
+    has_initial = torch.tensor([True] if compact else [True, False])
     metadata = SimpleNamespace(
-        keep_meta=keep,
         cu_seqlens_host=(0, 3) if compact else (0, 1, 3),
         cu_seqlens_kern=None,
         chunk_indices_chunk64_host=(0, 0) if compact else (0, 0, 1, 0),
@@ -193,10 +191,9 @@ def test_prefill_dispatch_preserves_glm_state_slots(monkeypatch, route, compact)
     raw_beta = torch.zeros(q.shape[:-1], dtype=torch.bfloat16)
     state = torch.full((3, heads, dim, dim), 3, dtype=torch.float32)
     offsets = (0, 64, tokens)
-    slots = torch.tensor([2, 1, 0] if compact else [2, 0], dtype=torch.int32)
-    has_state = torch.tensor([True, True, False] if compact else [True, False])
+    slots = torch.tensor([2, 0], dtype=torch.int32)
+    has_state = torch.tensor([True, False])
     metadata = SimpleNamespace(
-        keep_meta=torch.tensor([True, False, True]) if compact else None,
         cu_seqlens_host=(0, 64, 64, tokens) if compact else offsets,
         cu_seqlens_kern=offsets if compact else None,
         chunk_indices_chunk64_host=(0, 0, 1, 0, 1, 1),

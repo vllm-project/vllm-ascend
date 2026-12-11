@@ -7,7 +7,12 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
+from vllm_ascend.attention.gdn_attn_builder import (
+    AscendGDNHostMetadataBuilder,
+    GDNCausalConv1dMetadata,
+    GDNPrefillMetadata,
+)
+from vllm_ascend.models.glm5next.gdn_metadata import prepare_glm_kda_prefill_metadata
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder, Glm5NextPCPMetadataMixin
 from vllm_ascend.models.glm5next.recoverssm_metadata import (
     AscendKDARecoverSSMMetadataBuilder,
@@ -95,10 +100,16 @@ def test_glm_build_attaches_permutation_and_kda_offsets(builder_cls, base_cls, o
     common = SimpleNamespace()
     compact_offsets = (0, 64, 129) if len(offsets) == 4 else None
     starts = torch.tensor(offsets, dtype=torch.int32)
+    indices = torch.arange(1, len(offsets), dtype=torch.int32)
+    flags = indices != 1
     base_metadata = SimpleNamespace(
         pcp_context=context,
         prefill_query_start_loc=starts,
-        non_spec_prefill_metadata=SimpleNamespace(chunk=SimpleNamespace(cu_seqlens_kern=compact_offsets)),
+        prefill_state_indices=indices,
+        prefill_has_initial_state=flags,
+        non_spec_prefill_metadata=SimpleNamespace(
+            chunk=SimpleNamespace(cu_seqlens_host=offsets, cu_seqlens_kern=compact_offsets)
+        ),
     )
     with patch.object(base_cls, "build", return_value=base_metadata) as build:
         metadata = builder.build(0, common)
@@ -110,8 +121,52 @@ def test_glm_build_attaches_permutation_and_kda_offsets(builder_cls, base_cls, o
     assert metadata.prefill_query_start_loc is starts
     if compact_offsets is None:
         assert metadata.kda_prefill_query_start_loc is starts
+        assert metadata.kda_prefill_state_indices is indices
+        assert metadata.kda_prefill_has_initial_state is flags
     else:
         assert metadata.kda_prefill_query_start_loc.tolist() == list(compact_offsets)
+        assert metadata.kda_prefill_state_indices.tolist() == [1, 3]
+        assert metadata.kda_prefill_has_initial_state.tolist() == [False, True]
+
+
+def test_glm_follower_compacts_state_after_block_table_update():
+    builder = Glm5NextGDNHostMetadataBuilder.__new__(Glm5NextGDNHostMetadataBuilder)
+    builder.supports_update_block_table = True
+    builder.use_full_cuda_graph = False
+    builder._spec_conv_indices = builder._conv_output_buffer = None
+    builder.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none")
+    )
+    starts = torch.tensor([0, 64, 64, 129], dtype=torch.int32)
+    slots = torch.tensor([11, 12, 13], dtype=torch.int32)
+    flags = torch.tensor([True, False, True])
+    chunk = SimpleNamespace(cu_seqlens_host=(0, 64, 64, 129), cu_seqlens_kern=(0, 64, 129))
+    metadata = prepare_glm_kda_prefill_metadata(
+        SimpleNamespace(
+            gdn_num_reqs=3,
+            num_prefills=2,
+            num_decodes=0,
+            prefill_query_start_loc=starts,
+            non_spec_query_start_loc=starts,
+            prefill_state_indices=slots,
+            prefill_has_initial_state=flags,
+            spec_sequence_masks=None,
+            spec_decode_metadata=None,
+            non_spec_decode_metadata=None,
+            non_spec_prefill_metadata=GDNPrefillMetadata(GDNCausalConv1dMetadata(starts, slots[:, None], flags), chunk),
+        )
+    )
+    block_table = torch.tensor([[21], [22], [23]], dtype=torch.int32)
+    with (
+        patch.object(builder, "_ensure_conv_index_buffers"),
+        patch.object(builder, "_ensure_conv_output_buffer"),
+    ):
+        follower = builder.update_block_table(metadata, block_table, graph_state_updates=[])
+
+    assert follower.kda_prefill_query_start_loc is metadata.kda_prefill_query_start_loc
+    assert follower.kda_prefill_state_indices.tolist() == [21, 23]
+    assert follower.kda_prefill_has_initial_state.tolist() == [True, True]
+    assert metadata.kda_prefill_state_indices.tolist() == [11, 13]
 
 
 def test_replicated_decode_skips_permutation_until_prefill():
