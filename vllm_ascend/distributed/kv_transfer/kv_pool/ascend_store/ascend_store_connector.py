@@ -40,6 +40,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     has_shared_kv_sources,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import (
+    MemCacheLayerwiseKVPoolScheduler,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import (
     LayerwiseKVPoolScheduler,
 )
@@ -69,12 +72,16 @@ if TYPE_CHECKING:
 def create_kv_pool_scheduler(
     vllm_config: VllmConfig, use_layerwise: bool, kv_cache_config: KVCacheConfig | None = None
 ) -> BaseKVPoolScheduler:
-    if "store_tp_size" in vllm_config.kv_transfer_config.kv_connector_extra_config:
+    extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+    if "store_tp_size" in extra_config:
         # Shared objects have ordinary block ownership even when their copies
         # are submitted per layer. Do not enable shared-HBM offload scheduling.
         return KVPoolScheduler(vllm_config, False, kv_cache_config)
-    scheduler_class = LayerwiseKVPoolScheduler if use_layerwise else KVPoolScheduler
-    return scheduler_class(vllm_config, use_layerwise, kv_cache_config)
+    if not use_layerwise:
+        return KVPoolScheduler(vllm_config, False, kv_cache_config)
+    if str(extra_config.get("backend", "mooncake")).lower() == "memcache":
+        return MemCacheLayerwiseKVPoolScheduler(vllm_config, True, kv_cache_config)
+    return LayerwiseKVPoolScheduler(vllm_config, True, kv_cache_config)
 
 
 def create_kv_pool_worker(
@@ -316,7 +323,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             if self.connector_scheduler is not None:
                 client = self.connector_scheduler.client
                 try:
-                    if isinstance(self.connector_scheduler, LayerwiseKVPoolScheduler):
+                    if isinstance(self.connector_scheduler, MemCacheLayerwiseKVPoolScheduler):
                         self.connector_scheduler.shutdown_async_lookup()
                 finally:
                     try:

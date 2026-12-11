@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from threading import local
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from vllm.logger import logger
@@ -22,13 +24,21 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import (
+    LayerwiseKVPoolScheduler,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
+    StoreLookupResult,
     block_hash_to_str,
     get_block_hashes,
 )
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.request import Request
+
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import (
         LayerwiseKVPoolWorker,
     )
@@ -61,6 +71,128 @@ def _select_block_indices(start: int, end: int, mask: Sequence[bool] | None) -> 
     selected.extend(range(mask_end, end))
     return selected
 
+
+_MEMCACHE_LOOKUP_WORKERS = 18
+
+
+class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
+    """Run MemCache GVA prefix lookup off the scheduler thread."""
+
+    def __init__(self, vllm_config: VllmConfig, use_layerwise: bool, kv_cache_config: KVCacheConfig | None = None):
+        self._lookup_executor: ThreadPoolExecutor | None = None
+        self._lookup_jobs: dict[str, tuple[int, Future[StoreLookupResult]]] = {}
+        self._lookup_running: set[Future[StoreLookupResult]] = set()
+        self._lookup_local = local()
+        self._lookup_clients: list[Any] = []
+        super().__init__(vllm_config, use_layerwise, kv_cache_config)
+
+    @property
+    def store_scheduler(self) -> Any:
+        return getattr(self._lookup_local, "client", self._store_scheduler)
+
+    @store_scheduler.setter
+    def store_scheduler(self, client: Any) -> None:
+        self._store_scheduler = client
+
+    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int | None, bool]:
+        if not self.enable_lookup or not self.use_layerwise_transfer:
+            return super().get_num_new_matched_tokens(request, num_computed_tokens)
+
+        self.load_specs.pop(request.request_id, None)
+        pending = self._lookup_jobs.get(request.request_id)
+        if pending is not None and not pending[1].done():
+            return None, False
+
+        if pending is not None:
+            self._lookup_jobs.pop(request.request_id)
+            old_local, future = pending
+            if old_local == num_computed_tokens:
+                try:
+                    result = future.result()
+                except Exception:
+                    logger.exception("Async lookup failed req=%s; using normal lookup", request.request_id)
+                    return super().get_num_new_matched_tokens(request, num_computed_tokens)
+                self._get_or_create_request_tracker(request.request_id)
+                return self._finalize_external_lookup(request, num_computed_tokens, result)
+
+        self._lookup_running.difference_update([job for job in self._lookup_running if job.done()])
+        if len(self._lookup_running) < _MEMCACHE_LOOKUP_WORKERS:
+            if self._lookup_executor is None:
+                self._lookup_executor = ThreadPoolExecutor(
+                    max_workers=_MEMCACHE_LOOKUP_WORKERS, thread_name_prefix="memcache-lookup"
+                )
+            future = self._lookup_executor.submit(self._run_async_lookup, request, num_computed_tokens)
+            self._lookup_jobs[request.request_id] = num_computed_tokens, future
+            self._lookup_running.add(future)
+        return None, False
+
+    def _run_async_lookup(self, request: Request, num_computed_tokens: int) -> StoreLookupResult:
+        if not hasattr(self._lookup_local, "client"):
+            assert self.layerwise_backend is not None
+            client = self.layerwise_backend.create_scheduler_client(self.vllm_config.parallel_config)
+            self._lookup_local.client = client
+            self._lookup_clients.append(client)
+        hit_tokens = self._get_layerwise_hit_tokens(
+            request,
+            self._max_pool_prefix_tokens(len(request.prompt_token_ids or ())),
+            num_computed_tokens,
+            track_request=False,
+        )
+        return StoreLookupResult(hit_tokens)
+
+    def _discard_async_lookup(self, request_id: str) -> None:
+        pending = self._lookup_jobs.pop(request_id, None)
+        if pending is not None:
+            pending[1].cancel()
+
+    def request_finished(self, request: Request, block_ids: list[int]) -> tuple[bool, dict[str, Any] | None]:
+        self._discard_async_lookup(request.request_id)
+        return super().request_finished(request, block_ids)
+
+    def request_finished_all_groups(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        self._discard_async_lookup(request.request_id)
+        return super().request_finished_all_groups(request, block_ids)
+
+    def shutdown_async_lookup(self) -> None:
+        if self._lookup_executor is not None:
+            self._lookup_executor.shutdown(wait=True, cancel_futures=True)
+        self._lookup_jobs.clear()
+        self._lookup_running.clear()
+        while self._lookup_clients:
+            try:
+                self._lookup_clients.pop().close()
+            except Exception:
+                logger.exception("Failed to close a MemCache async lookup client")
+
+    def _get_layerwise_hit_tokens(
+        self,
+        request: "Request",
+        token_len: int,
+        num_computed_tokens: int,
+        *,
+        track_request: bool = True,
+    ) -> int:
+        if track_request:
+            self._get_or_create_request_tracker(request.request_id)
+        if self.layerwise_offload and (
+            self.num_mamba_speculative_blocks_by_group or len(self.cacheable_group_ids) != len(self.original_block_size)
+        ):
+            # Resolve a saved checkpoint at the replayable endpoint before looking up the prefix.
+            token_len = min(token_len, self._floor_to_cache_transfer_granularity(request.num_tokens - 1))
+            if token_len <= 0:
+                return 0
+        if self.cache_coordinator is not None:
+            if self.use_eagle:
+                final_block_start = (request.num_tokens - 1) // self.lcm_block_size * self.lcm_block_size
+                token_len = min(token_len, final_block_start)
+                if token_len <= 0:
+                    return 0
+            return self._lookup_layerwise_with_coordinator(
+                request, token_len, 0 if self.layerwise_offload else num_computed_tokens
+            )
+        return self._lookup_layerwise_contiguous(request, token_len, num_computed_tokens)
 
 class GvaDataPlane(LayerwiseDataPlane):
     """GVA-addressed pooling: allocate write targets and lease readable GVAs.

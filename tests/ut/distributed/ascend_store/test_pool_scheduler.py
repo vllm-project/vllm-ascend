@@ -97,7 +97,8 @@ def lookup_cleanup(request):
 
 def _complete_memcache_lookup(scheduler, request, num_computed_tokens):
     assert scheduler.get_num_new_matched_tokens(request, num_computed_tokens) == (None, False)
-    scheduler._lookup_jobs[request.request_id][2].result(timeout=5)
+    _, future = scheduler._lookup_jobs[request.request_id]
+    future.result(timeout=5)
     return scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
 
 
