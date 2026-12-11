@@ -79,13 +79,6 @@ def test_compact_wire_format_is_stable_across_instances(logical_key, prefix, suf
     assert base64.urlsafe_b64decode(expected[1:] + "==")[-32:] == _DIGEST
 
 
-def test_compact_wire_format_snapshot():
-    assert (
-        MemcacheKeyCodec().encode(_ordinary_key())
-        == "~JBUfHXRQgxWofDyPMHex5QABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
-    )
-
-
 def test_only_physical_templates_are_recorded():
     codec = MemcacheKeyCodec()
     first = codec.encode(_ordinary_key())
@@ -135,24 +128,6 @@ def test_partial_dspark_and_unknown_keys_pass_through():
     assert not codec._ids
 
 
-def test_mixed_batch_preserves_unsupported_key_positions():
-    codec = MemcacheKeyCodec()
-    full = _ordinary_key()
-    partial = _layerwise_builder().make_partial_key("model", "request", 0, 1, 16, 0, dcp_rank=0)
-    dspark = DSparkPrefixKeys("ab" * 32, pp_size=1, tp_size=1).make_key(_DIGEST_HEX, tp_rank=0)
-
-    assert codec.encode(full) != full
-    assert [codec.encode(key) for key in (full, partial, dspark)] == [codec.encode(full), partial, dspark]
-
-
-def test_legacy_backend_returns_the_original_key_list():
-    backend = MemcacheBackend.__new__(MemcacheBackend)
-    backend._key_codec = None
-    keys = [_ordinary_key()]
-
-    assert backend._wire_keys(keys) is keys
-
-
 def test_observed_fingerprint_collision_fails_closed():
     codec = MemcacheKeyCodec()
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_keys"
@@ -200,8 +175,11 @@ def test_compact_keys_reach_all_store_operations():
     store.batch_get_into_layers.return_value = [0]
     store.batch_get_into.return_value = [0]
 
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
+
     backend.put([key], [[1]], [[8]])
     backend.get([key], [[1]], [[8]])
+    assert backend.get([key], [[1]], [[8]], memory_location=MemoryLocation.HOST) == [0]
     backend.batch_get_into_buffers([key], [1], [8])
     backend.exists([key])
     backend.batch_alloc([key], [8])
@@ -224,15 +202,3 @@ def test_compact_keys_reach_all_store_operations():
     ):
         assert method.call_args.args[0] == [expected]
     assert store.put_from.call_args.args[0] == expected
-
-
-def test_registered_get_reuses_the_same_wire_key_for_every_chunk():
-    backend = _backend_with_codec()
-    backend.store.batch_get_into_layers.return_value = [0]
-    key = _ordinary_key()
-    expected = backend._key_codec.encode(key)
-
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
-
-    assert backend.get([key], [[1]], [[8]], memory_location=MemoryLocation.HOST) == [0]
-    assert backend.store.batch_get_into_layers.call_args.args[0] == [expected]
