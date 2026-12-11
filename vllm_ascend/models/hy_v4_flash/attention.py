@@ -108,7 +108,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         self.decode_data_fusions = self.native_decode_attention and HAS_TRITON
         self.decode_index_pages = None
         self.decode_index_scales = None
-        self.ops = triton_ops.PrefillAttentionOps if self.use_cann_prefill else triton_ops
+        self.ops = cast(Any, triton_ops.PrefillAttentionOps if self.use_cann_prefill else triton_ops)
         self.layer_name = f"{prefix}.attn"
         self.is_window_layer = config.layer_types[layer_idx] == SLIDING_ATTENTION
         self.window = config.sliding_window
