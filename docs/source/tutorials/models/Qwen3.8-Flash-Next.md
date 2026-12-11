@@ -1921,6 +1921,13 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
 - **New pool:** follow **Prepare a new pool** in the matching hardware tab, using only the devices mapped in Section 4.3. Choose all endpoint and resource values before editing the INI copies.
 - **Existing pool:** skip the new-pool exports, template copying, INI edits, and MetaService startup below. Use the existing pool's MetaService/ConfigStore endpoints and approved LocalService files in `MEMCACHE_CONFIG_DIR` (A2/A3: `mmc-local.conf`; 950DT products: `mmc-local-p.conf` and `mmc-local-d.conf`). Preserve its storage initialization policy; do not apply the new-pool `force_new_disk=true` example. Check the existing service's actual endpoints, then continue with the matching service environment and P/D commands.
 
+    On A3, reuse the existing MetaService and ConfigStore, but do not reuse a
+    worker configuration that contributes pool memory or enables local SSD.
+    Before starting vLLM, verify that the standalone provider is running and
+    has registered DRAM capacity. In the P/D worker's `mmc-local.conf`, set
+    `ock.mmc.local_service.dram.size` and `ock.mmc.local_service.hbm.size` to
+    `0GB`, and set `ock.mmc.local_service.storage.enabled` to `false`.
+
 `dram.size` and `ubsio.mem.size_in_gb` apply per DRAM-enabled LocalService. Budget both alongside Engram, vLLM, and operating-system memory. `world_size` is the maximum number of LocalServices MemCache supports in the pool. `device_count` counts the host's DRAM-enabled LocalServices. In the default co-located setup, the P/D workers initialize their LocalServices and read the `ubsio.standalone.*` settings from their worker configuration.
 
 For MemCache pooling on A3, follow the A3 tab below to start the standalone provider with `mmc-local-standalone.conf` and point the P/D workers at the zero-capacity `mmc-local.conf`.
@@ -2174,6 +2181,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     ```bash
     cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-meta.conf" "${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
     cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-local.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local-standalone.conf"
+    cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-local.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local.conf"
     ```
 
     In the copied `${MEMCACHE_CONFIG_DIR}/mmc-meta.conf`, edit the following keys:
@@ -2187,7 +2195,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     ock.mmc.evict_threshold_low = <MEMCACHE_EVICT_LOW>
     ```
 
-    Fill both INI files with the selected values; running `export` later does not update either file.
+    Fill all three INI files with the selected values; running `export` later does not update them.
 
     Configure the standalone provider in `${MEMCACHE_CONFIG_DIR}/mmc-local-standalone.conf`.
 
@@ -2206,7 +2214,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     ubsio.standalone.force_new_disk = <MEMCACHE_FORCE_NEW_DISK>
     ```
 
-    Create the worker's `mmc-local.conf` with the same endpoints, protocol, `world_size`, and maximum DRAM size. In the worker file, set `ock.mmc.local_service.dram.size=0GB`, `ock.mmc.local_service.hbm.size=0GB`, and `ock.mmc.local_service.storage.enabled=false`. Keep the `ubsio.*` entries in the provider file.
+    Edit the copied worker file `mmc-local.conf` to use the same endpoints, protocol, `world_size`, and maximum DRAM size as the provider. In the worker file, set `ock.mmc.local_service.dram.size=0GB`, `ock.mmc.local_service.hbm.size=0GB`, and `ock.mmc.local_service.storage.enabled=false`. Keep the `ubsio.*` entries in the provider file.
 
     **Start MetaService and the standalone provider**
 

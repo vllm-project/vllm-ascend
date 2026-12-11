@@ -2198,9 +2198,10 @@ options and constraints, see [Additional Configuration](../../user_guide/configu
 - Enable `scheduler_config.recompute_scheduler_enable` on Decode. Keep it
   disabled on Prefill.
 - For repeated prefixes, use the DRAM KV Cache Pool configuration in
-  [Section 5.4](#54-prefill-decode-disaggregation-with-kv-cache-pool). Both
-  Prefill and Decode contribute `20GB` per worker. Confirm pool hits when
-  evaluating reuse benefits.
+  [Section 5.4](#54-prefill-decode-disaggregation-with-kv-cache-pool). On A3,
+  the standalone provider on each node contributes the pool DRAM (`320GB`
+  per node in this example); Prefill and Decode workers contribute none.
+  Confirm pool hits when evaluating reuse benefits.
 
 ### 9.3 Tool-Assisted Tuning with msmodeling
 
