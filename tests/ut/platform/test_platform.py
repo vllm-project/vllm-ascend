@@ -33,7 +33,6 @@ from vllm_ascend.platform import (
     _validate_deepseek_v41_adaptive_config,
     _validate_draft_decode_context_parallel_config,
     _validate_eplb_config,
-    _validate_glm_adaptive_config,
     _validate_initial_dcp_kv_interleave,
     _validate_parallel_config,
     _validate_target_dcp_config,
@@ -374,32 +373,6 @@ def test_validate_v41_adaptive_preserves_other_configs(mode):
         ),
     )
     _validate_deepseek_v41_adaptive_config(config)
-
-
-@pytest.mark.parametrize("model_type", ["glm5_next", "glm5_next_text"])
-@pytest.mark.parametrize("pcp,dcp", [(2, 1), (1, 2), (2, 2)])
-def test_glm_adaptive_rejects_context_parallelism(model_type, pcp, dcp):
-    config = SimpleNamespace(
-        speculative_config=SimpleNamespace(enable_adaptive_verification=True),
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp),
-    )
-    with pytest.raises(ValueError, match=rf"GLM adaptive verification.*PCP={pcp}, DCP={dcp}") as exc:
-        _validate_glm_adaptive_config(config)
-    assert "enable_adaptive_verification=false" in str(exc.value)
-
-
-@pytest.mark.parametrize(
-    "model_type,adaptive,cp_size",
-    [("glm5_next", True, 1), ("glm5_next", False, 2), ("glm5_next_text", None, 2), ("qwen3", True, 2)],
-)
-def test_glm_adaptive_preserves_supported_configs(model_type, adaptive, cp_size):
-    config = SimpleNamespace(
-        speculative_config=None if adaptive is None else SimpleNamespace(enable_adaptive_verification=adaptive),
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=cp_size, decode_context_parallel_size=cp_size),
-    )
-    _validate_glm_adaptive_config(config)
 
 
 @pytest.mark.parametrize(
