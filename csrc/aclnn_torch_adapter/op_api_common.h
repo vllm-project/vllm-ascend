@@ -702,14 +702,11 @@ typedef int (*InitHugeMemThreadLocal)(void *, bool);
 typedef void (*UnInitHugeMemThreadLocal)(void *, bool);
 typedef void (*ReleaseHugeMem)(void *, bool);
 
-#define EXEC_NPU_CMD(aclnn_api, ...) \
-    EXEC_NPU_CMD_WITH_RESOLVER(GetOpApiFuncAddr, aclnn_api, __VA_ARGS__)
-
-#define EXEC_NPU_CMD_WITH_RESOLVER(resolver, aclnn_api, ...)                                          \
+#define EXEC_NPU_CMD(aclnn_api, ...)                                          \
   do {                                                                        \
     static const auto getWorkspaceSizeFuncAddr =                              \
-        resolver(#aclnn_api "GetWorkspaceSize");                      \
-    static const auto opApiFuncAddr = resolver(#aclnn_api);           \
+        GetOpApiFuncAddr(#aclnn_api "GetWorkspaceSize");                      \
+    static const auto opApiFuncAddr = GetOpApiFuncAddr(#aclnn_api);           \
     static const auto initMemAddr =                                           \
         GetOpApiFuncAddr("InitHugeMemThreadLocal");                           \
     static const auto unInitMemAddr =                                         \
