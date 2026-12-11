@@ -1018,6 +1018,25 @@ class BaseDeviceAdaptor:
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
     @staticmethod
+    @lru_cache(maxsize=1)
+    def _load_cann_partial_rotary_op():
+        import_module("cann_ops_transformer")
+        return torch.ops.cann_ops_transformer.inplace_partial_rotary_mul
+
+    @staticmethod
+    def apply_partial_rotary_inplace(x, cos, sin, *, start, end, inverse=False):
+        work = x.unsqueeze(-2) if x.ndim == 2 else x
+        work = work.unsqueeze(1) if work.ndim == 3 else work
+        A5DeviceAdaptor._load_cann_partial_rotary_op()(
+            work,
+            cos,
+            -sin if inverse else sin,
+            rotary_mode="interleave",
+            partial_slice=[start, end],
+        )
+        return x
+
+    @staticmethod
     def _scatter_cache(var, indices, updates) -> bool:
         operation = getattr(torch_npu, "npu_scatter_pa_cache", None)
         if operation is None or not var.is_contiguous():

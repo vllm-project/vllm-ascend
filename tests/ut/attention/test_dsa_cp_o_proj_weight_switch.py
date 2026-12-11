@@ -218,7 +218,7 @@ class TestAscendDSACPOProjWeightSwitch(unittest.TestCase):
                         )
                     )
                     with (
-                        patch("vllm_ascend.attention.context_parallel.dsa_cp.get_current_hardware_profile") as profile,
+                        patch("vllm_ascend.device.device_op.get_current_hardware_profile") as profile,
                         patch("torch.ops._C_ascend.inplace_partial_rotary_mul", create=True) as rotary,
                         patch("vllm_ascend.attention.context_parallel.dsa_cp.restore_tp_heads") as restore,
                     ):
@@ -234,7 +234,7 @@ class TestAscendDSACPOProjWeightSwitch(unittest.TestCase):
                     self.assertIs(args[1], cos)
                     self.assertEqual(kwargs["partial_slice"], [2, 4])
                     self.assertEqual(kwargs["rotary_mode"], "interleave")
-                    effective_sin = -args[2] if kwargs["negate_sin"] else args[2]
+                    effective_sin = -args[2] if kwargs.get("negate_sin") else args[2]
                     torch.testing.assert_close(effective_sin, -sin)
                     if tp_size == 1 or skip_all_to_all:
                         restore.assert_not_called()

@@ -569,12 +569,12 @@ class DeepseekV4Indexer(nn.Module):
         q = q.view(-1, self.n_heads, self.head_dim)
 
         # ===== Part2: rope[V] (main only) =====
-        torch.ops._C_ascend.inplace_partial_rotary_mul(  # rope
+        self.ops.device_operator.apply_partial_rotary_inplace(  # rope
             q.unsqueeze(1),
             cos,
             sin,
-            rotary_mode="interleave",
-            partial_slice=[self.head_dim - self.rope_head_dim, self.head_dim],
+            start=self.head_dim - self.rope_head_dim,
+            end=self.head_dim,
         )
 
         # Wait for aux_stream kv_scatter to complete before proceeding
@@ -681,12 +681,12 @@ class DeepseekV4Indexer(nn.Module):
             q = self.wq_b(qr)
         q = q.view(-1, self.n_heads, self.head_dim)  # [T, N, D]
 
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
+        self.ops.device_operator.apply_partial_rotary_inplace(
             q.unsqueeze(1),
             cos,
             sin,
-            rotary_mode="interleave",
-            partial_slice=[self.head_dim - self.rope_head_dim, self.head_dim],
+            start=self.head_dim - self.rope_head_dim,
+            end=self.head_dim,
         )
 
         q = rotate_activation(q, hadamard)

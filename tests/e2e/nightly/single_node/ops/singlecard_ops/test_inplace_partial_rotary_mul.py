@@ -3,6 +3,7 @@ import gc
 import pytest
 import torch
 
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.utils import enable_custom_op
 
 enable_custom_op()
@@ -65,39 +66,37 @@ def test_inplace_partial_rotary_mul(num_tokens: int, dtype, atol, rtol):
 
     # ---- 1. positive sin: negate_sin=False ----
     out = x.clone().npu()
-    torch.ops._C_ascend.inplace_partial_rotary_mul(
+    DeviceOperator.apply_partial_rotary_inplace(
         out,
         cos.npu(),
         sin.npu(),
-        rotary_mode="interleave",
-        partial_slice=[NOPE_DIM, HEAD_DIM],
-        negate_sin=False,
+        start=NOPE_DIM,
+        end=HEAD_DIM,
     )
     ref = golden_inplace_partial_rotary_mul(x, cos, sin, negate_sin=False)
     torch.testing.assert_close(out.cpu(), ref.to(dtype), atol=atol, rtol=rtol)
 
     # ---- 2. negative sin: raw sin + negate_sin=True ----
     out_neg = x.clone().npu()
-    torch.ops._C_ascend.inplace_partial_rotary_mul(
+    DeviceOperator.apply_partial_rotary_inplace(
         out_neg,
         cos.npu(),
         sin.npu(),
-        rotary_mode="interleave",
-        partial_slice=[NOPE_DIM, HEAD_DIM],
-        negate_sin=True,
+        start=NOPE_DIM,
+        end=HEAD_DIM,
+        inverse=True,
     )
     ref_neg = golden_inplace_partial_rotary_mul(x, cos, sin, negate_sin=True)
     torch.testing.assert_close(out_neg.cpu(), ref_neg.to(dtype), atol=atol, rtol=rtol)
 
     # ---- 3. cross check: negate_sin=True equals -sin input (legacy), bit-wise ----
     out_neg2 = x.clone().npu()
-    torch.ops._C_ascend.inplace_partial_rotary_mul(
+    DeviceOperator.apply_partial_rotary_inplace(
         out_neg2,
         cos.npu(),
         (-sin).npu(),
-        rotary_mode="interleave",
-        partial_slice=[NOPE_DIM, HEAD_DIM],
-        negate_sin=False,
+        start=NOPE_DIM,
+        end=HEAD_DIM,
     )
     assert torch.equal(out_neg.cpu(), out_neg2.cpu())
 

@@ -1586,29 +1586,7 @@ void inplace_partial_rotary_mul_npu(at::Tensor & x, const at::Tensor &r1, const 
     }
     auto origin_dim_num = x.dim();
     TORCH_CHECK(origin_dim_num == BSND_DIM_NUM, "Input tensor x's dim num should be 4, actual ", origin_dim_num, ".");
-#ifdef VLLM_ASCEND_A5_CANN930_ROTARY
-    // A stale custom OPP can export the same names with the legacy ABI.
-    static const bool official_symbols = [] {
-        const auto* lib_name = GetTransformerOpApiLibName();
-        auto* handler = GetOpApiLibHandler(lib_name);
-        if (handler == nullptr) {
-            return false;
-        }
-        for (const auto* name : {"aclnnInplacePartialRotaryMulGetWorkspaceSize", "aclnnInplacePartialRotaryMul"}) {
-            auto* expected = GetOpApiFuncAddrInLib(handler, lib_name, name);
-            if (expected == nullptr || GetOpApiFuncAddr(name) != expected) {
-                return false;
-            }
-        }
-        return true;
-    }();
-    TORCH_CHECK(official_symbols, "A5 InplacePartialRotaryMul requires the official CANN transformer symbols. "
-                "Check the CANN installation and remove any legacy Rotary custom OPP.");
-    auto sin = negate_sin ? at::neg(r2) : r2;
-    EXEC_NPU_CMD(aclnnInplacePartialRotaryMul, x, r1, sin, it->second, partial_slice);
-#else
     EXEC_NPU_CMD(aclnnInplacePartialRotaryMul, x, r1, r2, it->second, partial_slice, negate_sin);
-#endif
 }
 
 std::tuple<at::Tensor, at::Tensor> npu_rms_norm_dynamic_quant_npu(

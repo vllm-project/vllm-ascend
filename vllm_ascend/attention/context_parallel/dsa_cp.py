@@ -1858,12 +1858,12 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
         q = q.unflatten(-1, (self.num_heads, self.head_dim))
 
         q = DeviceOperator.apply_dsa_q_rms(q, self.eps, self.q_norm_without_weight)
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
+        DeviceOperator.apply_partial_rotary_inplace(
             q.unsqueeze(1),
             local_cos,
             local_sin,
-            rotary_mode="interleave",
-            partial_slice=[self.nope_head_dim, self.head_dim],
+            start=self.nope_head_dim,
+            end=self.head_dim,
         )
 
         self._maybe_all_gather_o_proj_full_weight(full_gather_wo_a_enabled)
@@ -1872,12 +1872,12 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
         kv = self.kv_norm(kv)
         assert self.rope_head_dim is not None
         kv = kv.view(-1, 1, self.nope_head_dim + self.rope_head_dim)
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
+        DeviceOperator.apply_partial_rotary_inplace(
             kv.unsqueeze(1),
             cos[: kv.shape[0]],
             sin[: kv.shape[0]],
-            rotary_mode="interleave",
-            partial_slice=[self.nope_head_dim, self.head_dim],
+            start=self.nope_head_dim,
+            end=self.head_dim,
         )
         get_dsa_attn_kv_plan(self.vllm_config).dsa_kv_compress_scatter(
             swa_kv_cache, kv, swa_metadata.req_metadata.slot_mapping
@@ -2037,17 +2037,15 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
         assert attn_metadata.req_metadata is not None
         req_metadata = attn_metadata.req_metadata
         cp_metadata = req_metadata.cp_metadata
-        negate_sin = get_current_hardware_profile().supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN)
         sin = cp_metadata.local_sin[layer_name]
-        sin_arg = sin if negate_sin else -sin
 
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
+        DeviceOperator.apply_partial_rotary_inplace(
             local_attn_output.unsqueeze(1),
             cp_metadata.local_cos[layer_name],
-            sin_arg,
-            rotary_mode="interleave",
-            partial_slice=[self.nope_head_dim, self.head_dim],
-            negate_sin=negate_sin,
+            sin,
+            start=self.nope_head_dim,
+            end=self.head_dim,
+            inverse=True,
         )
 
         if self.tp_size == 1 or skip_all_to_all:
@@ -2146,12 +2144,12 @@ class AscendDSACPImpl(AttentionImplBase[Any]):
         else:
             q = self.inderxer_wq_b(qr)
         q = q.view(-1, self.indexer_heads, self.indexcom_head_dim)
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
+        DeviceOperator.apply_partial_rotary_inplace(
             q.unsqueeze(1),
             cos,
             sin,
-            rotary_mode="interleave",
-            partial_slice=[self.indexcom_head_dim - self.rope_head_dim, self.indexcom_head_dim],
+            start=self.indexcom_head_dim - self.rope_head_dim,
+            end=self.indexcom_head_dim,
         )
         q = rotate_activation(q, indexer_kv_scale_metadata.hadamard)
         weights = self.weights_proj(x) * (self.indexer_softmax_scale * self.indexer_heads**-0.5)
@@ -2884,12 +2882,12 @@ class AscendDSAPCPImpl(dsa_v1.AscendDSAImpl):
         # cos/sin/slot_mapping are built at the restored batch length -- padded
         # for FULL graphs, actual tokens otherwise -- so they already match the
         # kv rows and need no trimming here.
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
+        DeviceOperator.apply_partial_rotary_inplace(
             kv.unsqueeze(1),
             req_metadata.cos[layer_name],
             req_metadata.sin[layer_name],
-            rotary_mode="interleave",
-            partial_slice=[self.nope_head_dim, self.head_dim],
+            start=self.nope_head_dim,
+            end=self.head_dim,
         )
         get_dsa_attn_kv_plan(self.vllm_config).dsa_kv_compress_scatter(
             swa_kv_cache,
