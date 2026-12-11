@@ -9,17 +9,19 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
+from vllm.config import CacheConfig, DeviceConfig, ModelConfig, SchedulerConfig, VllmConfig
+from vllm.model_executor.models import ModelRegistry
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
+from tests.ut.kv_offload.utils import _fake_opt_model_info
 from vllm_ascend.core.exclusive_scheduler import ExclusiveLongPrefillAsyncScheduler
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, register_all_kvcache_specs
 
 
 @dataclass(eq=False)
@@ -117,8 +119,13 @@ def native_scheduler(tmp_path):
             }
         )
     )
+    # Model inspection is unrelated to scheduling and otherwise launches an
+    # unmocked subprocess. Reuse the CPU fixture metadata for the local OPT config.
+    model_info = _fake_opt_model_info()
+    with patch.object(ModelRegistry, "inspect_model_cls", return_value=(model_info, model_info.architecture)):
+        model_config = ModelConfig(model=str(tmp_path), max_model_len=8192, skip_tokenizer_init=True)
     config = VllmConfig(
-        model_config=ModelConfig(model=str(tmp_path), max_model_len=8192, skip_tokenizer_init=True),
+        model_config=model_config,
         scheduler_config=SchedulerConfig(
             max_num_seqs=4,
             max_num_batched_tokens=64,
@@ -129,7 +136,11 @@ def native_scheduler(tmp_path):
             watermark=0.0,
         ),
         cache_config=CacheConfig(block_size=16, enable_prefix_caching=False),
+        device_config=DeviceConfig("cpu"),
     )
+    # CPU platform setup disables asynchronous execution, but this fixture
+    # exercises the real asynchronous scheduler without launching a worker.
+    config.scheduler_config.async_scheduling = True
     config.cache_config.num_gpu_blocks = 2048
     kv_config = KVCacheConfig(
         num_blocks=2048,

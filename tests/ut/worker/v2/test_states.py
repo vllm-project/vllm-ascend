@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-from types import SimpleNamespace
+import array
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -13,17 +13,9 @@ from vllm_ascend.worker.v2.states import AscendFusedRequestState, AscendRequestS
 
 
 @pytest.mark.parametrize("dense", [False, True])
-@pytest.mark.parametrize("is_release", [False, True])
-def test_request_state_preserves_dense_history_option(dense, is_release):
-    """Forward dense history only on the main compatibility lane."""
+def test_request_state_preserves_dense_history_option(dense):
+    """Forward the dense history option to the upstream request state."""
     counts = np.zeros(2, dtype=np.int32)
-
-    # Use strict signatures so passing the new option to the old API fails.
-    def legacy_parent_init(
-        self, max_num_reqs, max_model_len, max_num_batched_tokens, num_speculative_steps, vocab_size, device
-    ):
-        self.num_computed_tokens_np = counts
-
     dense_options = []
 
     def current_parent_init(
@@ -39,44 +31,11 @@ def test_request_state_preserves_dense_history_option(dense, is_release):
         self.num_computed_tokens_np = counts
         dense_options.append(use_dense_all_token_ids)
 
-    parent_init = legacy_parent_init if is_release else current_parent_init
-    with (
-        patch.object(RequestState, "__init__", parent_init),
-        patch("vllm_ascend.worker.v2.states.vllm_version_is", return_value=is_release) as version_is,
-    ):
+    with patch.object(RequestState, "__init__", current_parent_init):
         state = AscendRequestState(2, 32, 8, 3, 16, torch.device("cpu"), use_dense_all_token_ids=dense)
-    version_is.assert_called_once_with("0.31.0")
-    if not is_release:
-        assert dense_options == [dense]
+    assert dense_options == [dense]
     state.num_computed_tokens_cpu[0] = 7
     assert counts[0] == 7
-
-
-def test_request_state_commits_lengths_and_token_history():
-    def parent_init(self, max_num_reqs, max_model_len, *args, **kwargs):
-        self.device = torch.device("cpu")
-        self.max_num_reqs = max_num_reqs
-        self.num_computed_tokens_np = np.zeros(max_num_reqs, dtype=np.int32)
-        self.prompt_len = Mock()
-        self.prefill_len = Mock()
-        self.total_len = SimpleNamespace(gpu=torch.zeros(max_num_reqs, dtype=torch.int32), apply_write=Mock())
-        self.all_token_ids = SimpleNamespace(
-            gpu=torch.zeros((max_num_reqs, max_model_len), dtype=torch.int32), apply_write=Mock()
-        )
-        self.num_computed_tokens = SimpleNamespace(gpu=torch.zeros(max_num_reqs, dtype=torch.int32), apply_write=Mock())
-
-    with (
-        patch.object(RequestState, "__init__", parent_init),
-        patch("vllm_ascend.worker.v2.states.vllm_version_is", return_value=False),
-    ):
-        state = AscendRequestState(2, 32, 8, 0, 16, torch.device("cpu"))
-        state.apply_staged_writes()
-
-    state.prompt_len.copy_to_uva.assert_called_once_with()
-    state.prefill_len.copy_to_uva.assert_called_once_with()
-    tables = (state.total_len, state.all_token_ids, state.num_computed_tokens)
-    for table in tables:
-        table.apply_write.assert_called_once_with()
 
 
 def test_fused_request_state_uploads_one_buffer_with_resumed_tokens(monkeypatch):
@@ -92,10 +51,9 @@ def test_fused_request_state_uploads_one_buffer_with_resumed_tokens(monkeypatch)
 
     monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: False)
     monkeypatch.setattr(buffer_utils, "NonUvaBuffer", HostBuffer)
-    monkeypatch.setattr("vllm_ascend.worker.v2.states.vllm_version_is", lambda _: False)
     copies = Mock(side_effect=lambda data, **kwargs: torch.from_numpy(data).clone())
     monkeypatch.setattr("vllm_ascend.worker.v2.states.async_tensor_h2d", copies)
-    buffers = {}
+    buffers: dict[int, torch.Tensor] = {}
 
     class ApplyWrites:
         def __getitem__(self, grid):
@@ -140,3 +98,12 @@ def test_fused_request_state_uploads_one_buffer_with_resumed_tokens(monkeypatch)
     assert state.prefill_len.gpu[slot] == state.total_len.gpu[slot] == 3
     assert state.num_computed_tokens.gpu[slot] == 2
     assert state.all_token_ids.gpu[slot, :3].tolist() == [2, 4, 6]
+
+    # Upstream now retains array/NumPy chunks alongside ordinary list writes.
+    state.all_token_ids.stage_write(slot, 3, np.array([8, 10], dtype=np.int64))
+    state.all_token_ids.stage_write(slot, 5, [12])
+    state.all_token_ids.stage_write(slot, 6, array.array("i", [14, 16]))
+    state.apply_staged_writes()
+    assert state.all_token_ids.gpu[slot, :8].tolist() == [2, 4, 6, 8, 10, 12, 14, 16]
+    assert copies.call_count == 3
+    assert all(not table._staged_chunks() for table in state._fused_tables)

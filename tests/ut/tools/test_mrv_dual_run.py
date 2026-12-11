@@ -12,64 +12,29 @@ import yaml
 from tools import mrv_dual_run as dual
 from tools import mrv_parity_run as parity
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parent / "fixtures/mrv_legacy"
 ENV_VAR = dual.BACKEND_ENV_VAR
 GLM_DIR = "tests/e2e/cases/models/configs/GLM"
-FEATURE_PCP = "tests/e2e/cases/features/context_parallel/glm-5.2-W4A8C8-DSpark-PCP.yaml"
-FEATURE_PP = "tests/e2e/cases/features/pp/GLM-5.3-W8A8C8-A3-200k-PP-PD.yaml"
-
+FEATURE_PCP = "tests/e2e/cases/features/context_parallel/glm-fixture.yaml"
+FEATURE_PP = f"{GLM_DIR}/external-PD.yaml"
 EXPECTED_PINS = {
-    FEATURE_PCP: (9, "1"),
-    FEATURE_PP: (72, "1"),
-    f"{GLM_DIR}/GLM-5.1-W8A8C8-128k-1k-90-50-PD.yaml": (54, "1"),
-    f"{GLM_DIR}/GLM-5.1-W8A8C8-A3_128k_90_50.yaml": (7, "1"),
-    f"{GLM_DIR}/GLM-5.1-W8A8C8-A3_198k_function.yaml": (8, "1"),
-    f"{GLM_DIR}/GLM-5.2-W4A4C8-DSpark-GQA-A5-V2.yaml": (19, "1"),
-    f"{GLM_DIR}/GLM-5.2-W4A8-DSpark-A3-V2.yaml": (15, "1"),
-    f"{GLM_DIR}/GLM-5.2-W4A8-MTP-A3-V2.yaml": (15, "1"),
-    f"{GLM_DIR}/GLM-5.2-W4A8C8-SFA-DCP.yaml": (23, "1"),
-    f"{GLM_DIR}/GLM-5.2-W8A8C8-A3_128k-static-super-kernels.yaml": (8, "1"),
-    f"{GLM_DIR}/GLM-5.2-W8A8C8-MTP-A5-dual-nodes.yaml": (29, "0"),
-    f"{GLM_DIR}/GLM-5.2-W8A8C8-layerwise-PD.yaml": (59, "0"),
-    f"{GLM_DIR}/GLM-5.3-Flash-W8A8-130k-PD.yaml": (41, "1"),
-    f"{GLM_DIR}/GLM5_1_W4A4_A5.yaml": (9, "1"),
-    f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-exclusive.yaml": (4, "1"),
-    f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-piecewise.yaml": (4, "1"),
-    f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-parity.yaml": (10, "1"),
-    f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-prefill-replay.yaml": (4, "1"),
-    f"{GLM_DIR}/GLM5_1-W4A8-A2-single-node.yaml": (22, "1"),
-    f"{GLM_DIR}/GLM5_1-W8A8-A2-single-node.yaml": (54, "1"),
-    f"{GLM_DIR}/qwen25-7b-harness-smoke.yaml": (16, "1"),
+    FEATURE_PCP: (6, "1"),
+    f"{GLM_DIR}/test-cases.yaml": (6, "1"),
+    f"{GLM_DIR}/deployment.yaml": (6, "0"),
+    f"{GLM_DIR}/external-PD.yaml": (5, "0"),
 }
 EXPECTED_CARRIERS = {
-    "test_cases": {
-        FEATURE_PCP,
-        f"{GLM_DIR}/GLM-5.2-W4A4C8-DSpark-GQA-A5-V2.yaml",
-        f"{GLM_DIR}/GLM-5.2-W4A8-DSpark-A3-V2.yaml",
-        f"{GLM_DIR}/GLM-5.2-W4A8-MTP-A3-V2.yaml",
-        f"{GLM_DIR}/GLM-5.2-W4A8C8-SFA-DCP.yaml",
-        f"{GLM_DIR}/GLM5_1_W4A4_A5.yaml",
-        f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-exclusive.yaml",
-        f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-piecewise.yaml",
-        f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-parity.yaml",
-        f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-prefill-replay.yaml",
-        f"{GLM_DIR}/GLM5_1-W4A8-A2-single-node.yaml",
-        f"{GLM_DIR}/GLM5_1-W8A8-A2-single-node.yaml",
-        f"{GLM_DIR}/qwen25-7b-harness-smoke.yaml",
-    },
-    "deployment": {
-        f"{GLM_DIR}/GLM-5.1-W8A8C8-A3_128k_90_50.yaml",
-        f"{GLM_DIR}/GLM-5.1-W8A8C8-A3_198k_function.yaml",
-        f"{GLM_DIR}/GLM-5.2-W8A8C8-A3_128k-static-super-kernels.yaml",
-        f"{GLM_DIR}/GLM-5.2-W8A8C8-MTP-A5-dual-nodes.yaml",
-    },
-    "external_templates": {
-        f"{GLM_DIR}/GLM-5.1-W8A8C8-128k-1k-90-50-PD.yaml",
-        f"{GLM_DIR}/GLM-5.2-W8A8C8-layerwise-PD.yaml",
-        f"{GLM_DIR}/GLM-5.3-Flash-W8A8-130k-PD.yaml",
-        FEATURE_PP,
-    },
+    "test_cases": {FEATURE_PCP, f"{GLM_DIR}/test-cases.yaml"},
+    "deployment": {f"{GLM_DIR}/deployment.yaml"},
+    "external_templates": {f"{GLM_DIR}/external-PD.yaml"},
 }
+
+
+@pytest.fixture(autouse=True)
+def _use_offline_carrier_fixtures(monkeypatch):
+    monkeypatch.setattr(dual, "DEFAULT_REPO_ROOT", REPO_ROOT)
+
 
 INLINE_CASE = """test_cases:
   - name: "case-a"
@@ -171,12 +136,12 @@ def cli_json(capsys, argv: list[str]) -> dict:
     return json.loads(capsys.readouterr().out)
 
 
-def test_discover_finds_all_pinned_glm_configs():
+def test_discover_finds_all_pinned_fixture_configs():
     configs = dual.discover_configs(REPO_ROOT)
     assert len(configs) == len(EXPECTED_PINS)
 
 
-def test_discover_paths_match_the_audited_matrix():
+def test_discover_paths_match_the_fixture_matrix():
     discovered = {info.rel for info in dual.discover_configs(REPO_ROOT)}
     assert discovered == set(EXPECTED_PINS)
 
@@ -185,7 +150,7 @@ def test_discover_reports_line_and_value_for_every_pin():
     assert {info.rel: (info.pin.line, info.pin.value) for info in dual.discover_configs(REPO_ROOT)} == EXPECTED_PINS
 
 
-def test_discover_carrier_counts_match_the_matrix(capsys):
+def test_discover_carrier_counts_match_the_fixture_matrix(capsys):
     payload = cli_json(capsys, ["discover", "--repo-root", str(REPO_ROOT)])
     assert payload["total"] == len(EXPECTED_PINS)
     assert payload["counts"] == {carrier: len(paths) for carrier, paths in EXPECTED_CARRIERS.items()}
@@ -198,15 +163,13 @@ def test_discover_assigns_every_config_to_the_expected_carrier():
     assert by_carrier == EXPECTED_CARRIERS
 
 
-def test_discover_classifies_the_single_quoted_layerwise_config():
-    info = next(item for item in dual.discover_configs(REPO_ROOT) if item.rel.endswith("layerwise-PD.yaml"))
-    assert (info.carrier, info.pin.value, info.pin.line) == ("external_templates", "0", 59)
+def test_discover_classifies_the_single_quoted_external_fixture():
+    info = next(item for item in dual.discover_configs(REPO_ROOT) if item.rel.endswith("external-PD.yaml"))
+    assert (info.carrier, info.pin.value, info.pin.line) == ("external_templates", "0", 5)
 
 
-def test_discover_includes_the_a2_single_node_config():
-    info = next(
-        item for item in dual.discover_configs(REPO_ROOT) if item.rel.endswith("GLM5_1-W8A8-A2-single-node.yaml")
-    )
+def test_discover_includes_the_inline_fixture():
+    info = next(item for item in dual.discover_configs(REPO_ROOT) if item.rel.endswith("test-cases.yaml"))
     assert (info.carrier, info.pin.value) == ("test_cases", "1")
 
 
@@ -271,7 +234,7 @@ def test_rewrite_reports_every_pin_line_when_a_file_has_two():
 
 
 def test_rewrite_cli_writes_a_verified_copy(tmp_path):
-    source = REPO_ROOT / GLM_DIR / "GLM-5.2-W8A8C8-layerwise-PD.yaml"
+    source = REPO_ROOT / GLM_DIR / "external-PD.yaml"
     before = source.read_text(encoding="utf-8")
     destination = tmp_path / "copy"
     assert dual.main(["rewrite", "--src", str(source), "--dest", str(destination), "--value", "1"]) == dual.EXIT_OK
@@ -524,7 +487,7 @@ def test_tool_imports_only_the_standard_library_and_the_regex_whitelist():
 def yaml_tree_status() -> str:
     """Porcelain status of the E2E yaml tree, so the suite can prove it left it alone."""
     completed = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "status", "--porcelain", "--", "tests/e2e/cases"],
+        ["git", "-C", str(PROJECT_ROOT), "status", "--porcelain", "--", "tests/ut/tools/fixtures/mrv_legacy"],
         capture_output=True,
         text=True,
         check=False,
@@ -583,32 +546,32 @@ def test_command_record_refuses_argv_and_lists_placeholders():
 
 def test_plan_keeps_test_cases_json_arguments_as_single_tokens(capsys):
     payload = cli_json(capsys, ["plan", "--print-only", "--dest", str(REPO_ROOT / "ignored")])
-    entry = next(item for item in payload["configs"] if item["path"].endswith("SFA-DCP.yaml"))
+    entry = next(item for item in payload["configs"] if item["path"].endswith("test-cases.yaml"))
     command = entry["targets"]["mrv1"]["commands"][0]
     tokens = shlex.split(command["display"])
     case = yaml.safe_load((REPO_ROOT / entry["path"]).read_text(encoding="utf-8"))["test_cases"][0]
     assert tokens == ["vllm", "serve", case["model"], *case["server_cmd"]]
-    assert len(tokens) == 45
+    assert len(tokens) == 9
     assert "--port $SERVER_PORT" in command["display"]
     assert command["requires_runner_render"] is True
 
 
 def test_requires_runner_render_covers_a_bare_variable(capsys):
     payload = cli_json(capsys, ["plan", "--print-only", "--dest", str(REPO_ROOT / "ignored")])
-    entry = next(item for item in payload["configs"] if item["path"].endswith("DSpark-PCP.yaml"))
+    entry = next(item for item in payload["configs"] if item["path"].endswith("glm-fixture.yaml"))
     command = entry["targets"]["mrv1"]["commands"][0]
     assert "$SERVER_PORT" in command["display"]
     assert command["requires_runner_render"] is True
 
 
-def test_a2_single_node_display_has_thirty_shell_tokens(capsys):
+def test_fixture_display_preserves_json_shell_tokens(capsys):
     payload = cli_json(capsys, ["plan", "--print-only", "--dest", str(REPO_ROOT / "ignored")])
-    entry = next(item for item in payload["configs"] if item["path"].endswith("GLM5_1-W8A8-A2-single-node.yaml"))
+    entry = next(item for item in payload["configs"] if item["path"].endswith("test-cases.yaml"))
     command = entry["targets"]["mrv1"]["commands"][0]
     tokens = shlex.split(command["display"])
     case = yaml.safe_load((REPO_ROOT / entry["path"]).read_text(encoding="utf-8"))["test_cases"][0]
     assert tokens == ["vllm", "serve", case["model"], *case["server_cmd"]]
-    assert len(tokens) == 30
+    assert len(tokens) == 9
     assert "--port $SERVER_PORT" in command["display"]
     assert command["requires_runner_render"] is True
     assert tokens.count("--tensor-parallel-size") == 1
@@ -617,7 +580,7 @@ def test_a2_single_node_display_has_thirty_shell_tokens(capsys):
 
 def test_deployment_and_external_display_behavior_is_unchanged(capsys):
     payload = cli_json(capsys, ["plan", "--print-only", "--dest", str(REPO_ROOT / "ignored")])
-    for name in ("GLM-5.2-W8A8C8-MTP-A5-dual-nodes.yaml", "GLM-5.1-W8A8C8-128k-1k-90-50-PD.yaml"):
+    for name in ("deployment.yaml", "external-PD.yaml"):
         command = next(item for item in payload["configs"] if item["path"].endswith(name))["targets"]["mrv1"][
             "commands"
         ][0]
@@ -626,10 +589,10 @@ def test_deployment_and_external_display_behavior_is_unchanged(capsys):
         assert command["display"].startswith("vllm serve")
 
 
-def test_plan_exposes_placeholders_for_the_four_external_configs(capsys):
+def test_plan_exposes_external_template_placeholders(capsys):
     payload = cli_json(capsys, ["plan", "--print-only", "--dest", str(REPO_ROOT / "ignored")])
     external = [entry for entry in payload["configs"] if entry["carrier"] == "external_templates"]
-    assert len(external) == 4
+    assert len(external) == 1
     for entry in external:
         for command in entry["targets"]["mrv1"]["commands"]:
             assert command["placeholders"]
@@ -694,9 +657,9 @@ def test_executor_launch_expands_the_port_variable(tmp_path):
     assert logged == ""
 
 
-def test_a2_single_node_display_expands_the_port_when_launched(tmp_path, capsys):
+def test_fixture_display_expands_the_port_when_launched(tmp_path, capsys):
     payload = cli_json(capsys, ["plan", "--print-only", "--dest", str(REPO_ROOT / "ignored")])
-    entry = next(item for item in payload["configs"] if item["path"].endswith("GLM5_1-W8A8-A2-single-node.yaml"))
+    entry = next(item for item in payload["configs"] if item["path"].endswith("test-cases.yaml"))
     display = entry["targets"]["mrv1"]["commands"][0]["display"]
     raw = display_port_token(display)
     target = tmp_path / "a2-port.txt"
@@ -705,9 +668,9 @@ def test_a2_single_node_display_expands_the_port_when_launched(tmp_path, capsys)
     assert target.read_text(encoding="utf-8").strip() == "18080"
 
 
-def test_existing_test_cases_display_expands_the_port_when_launched(tmp_path, capsys):
+def test_test_cases_display_expands_the_port_when_launched(tmp_path, capsys):
     payload = cli_json(capsys, ["plan", "--print-only", "--dest", str(REPO_ROOT / "ignored")])
-    entry = next(item for item in payload["configs"] if item["path"].endswith("SFA-DCP.yaml"))
+    entry = next(item for item in payload["configs"] if item["path"].endswith("test-cases.yaml"))
     display = entry["targets"]["mrv1"]["commands"][0]["display"]
     raw = display_port_token(display)
     target = tmp_path / "sfa-port.txt"
@@ -732,26 +695,6 @@ def test_shell_join_quotes_tokens_with_a_trailing_newline(tmp_path):
     # With a raw newline the shell would run `touch <marker>` as a second command.
     assert not marker.exists()
     assert logged.splitlines()[0] == "SAFE"
-
-
-def test_a2_single_node_config_has_no_benchmark_landmine():
-    path = REPO_ROOT / GLM_DIR / "GLM5_1-W8A8-A2-single-node.yaml"
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    assert "benchmarks" not in data
-
-    def keys(node):
-        if isinstance(node, dict):
-            for key, value in node.items():
-                yield key
-                yield from keys(value)
-        elif isinstance(node, list):
-            for item in node:
-                yield from keys(item)
-
-    present = set(keys(data))
-    assert "baseline" not in present
-    assert "threshold" not in present
-    assert "T4 tools collect" in path.read_text(encoding="utf-8")
 
 
 def test_discover_refuses_a_second_pin_it_cannot_read(tmp_path, capsys):
@@ -795,3 +738,12 @@ def test_command_record_refuses_argv_that_would_collapse_quoted_whitespace():
     # already collapsed the two spaces inside the quoted JSON argument.
     assert record["argv"] is None
     assert record["requires_runner_render"] is True
+
+
+def test_planner_refuses_current_main_without_restoring_mrv1(tmp_path, capsys):
+    root, _ = fake_repo(tmp_path, "current", INLINE_CASE)
+    (root / "vllm_ascend").mkdir()
+    out = tmp_path / "copies"
+    assert dual.main(["plan", "--repo-root", str(root), "--dest", str(out)]) == dual.EXIT_INPUT_ERROR
+    assert "no MRV1 runtime" in capsys.readouterr().err
+    assert not out.exists()

@@ -1,30 +1,46 @@
+import time
 from collections.abc import Sequence
+from itertools import count
 from typing import Any
+from uuid import uuid4
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+    get_sharded_mamba_group_ids,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
-    build_layerwise_cache_layout,
-    build_layerwise_reuse_layout,
-    get_layerwise_kv_cache_specs,
-    get_layerwise_reuse_config,
+    get_layerwise_reuse_backing_bytes,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    LAYERWISE_READ_LEASE_TTL_MS,
+    MEMCACHE_SSD_HIT_GVA,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    AscendConnectorMetadata,
+    AscendStoreKVConnectorWorkerMetadata,
     LoadSpec,
-    RequestTracker,
+    ReqMeta,
+    SchedulerGvaReadLease,
+    StoreLookupResult,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
     get_block_hashes,
-    get_group_block_size,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import RequestTracker
 
 
 class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
@@ -49,9 +65,12 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self.dspark_prefix_keys: DSparkPrefixKeys | None = None
         self.dspark_draft_only_group_ids = frozenset(getattr(kv_cache_config, "dspark_draft_only_group_ids", ()))
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        self.sharded_mamba_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
+        self.kvpp_size = (
+            KVPPConfig.from_vllm_config(vllm_config).size if getattr(vllm_config, "additional_config", None) else 1
+        )
         self.load_async = False
-        if self.use_layerwise_transfer:
-            self._init_layerwise_offload(vllm_config, kv_cache_config, extra_config)
+        self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
@@ -66,7 +85,22 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         )
         if self.use_block_key_layerwise and self.tp_mismatch:
             raise ValueError("Mooncake layerwise does not yet support prefill/decode TP mismatch")
-        self.layerwise_max_transfer_blocks = int(extra_config.get("layerwise_max_transfer_blocks", 0))
+        parallel_config = vllm_config.parallel_config
+        self.use_scheduler_lookup = (
+            extra_config.get("use_scheduler_lookup") is True
+            and self.use_layerwise_transfer
+            and backend_name == "memcache"
+            and parallel_config.distributed_executor_backend == "mp"
+        )
+        self._read_lease_ids = count()
+        self._read_lease_worker_count = parallel_config.world_size
+        # event_id -> (leased keys, remaining worker completions, local expiry on the monotonic clock).
+        self._scheduler_read_leases: dict[int, tuple[list[str], int, float]] = {}
+        if extra_config.get("use_scheduler_lookup") is True:
+            logger.info(
+                "AscendStore layerwise read leases are acquired by the %s.",
+                "scheduler when possible" if self.use_scheduler_lookup else "worker",
+            )
         cacheable_block_sizes = [self.original_block_size[i] for i in self.cacheable_group_ids]
         if (
             self.use_layerwise
@@ -76,31 +110,151 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         ):
             raise ValueError("AscendStore private KV state requires Mooncake block-key or non-layerwise transfer")
 
+    def _scheduler_read_keys(self, metadata: AscendConnectorMetadata) -> list[str]:
+        public_keys: set[str] = set()
+        seen_hashes_by_group: dict[int, set[BlockHash | str]] = {
+            group_id: set() for group_id in self.cacheable_group_ids
+        }
+        for request in metadata.requests:
+            load_spec = request.load_spec
+            if load_spec is None or not load_spec.can_load:
+                continue
+            pool_hit_tokens = load_spec.kvpool_cached_tokens if self.use_eagle else load_spec.pool_hit_tokens
+            if pool_hit_tokens <= 0:
+                continue
+            load_masks_by_group = (
+                self.cache_coordinator.load_mask(request.block_hashes, pool_hit_tokens)
+                if self.cache_coordinator is not None and pool_hit_tokens % self.cache_transfer_granularity == 0
+                else None
+            )
+            for group_id in self.cacheable_group_ids:
+                block_size = self.grouped_block_size[group_id]
+                first_block = 0 if self.layerwise_offload else load_spec.vllm_cached_tokens // block_size
+                block_hashes = get_block_hashes(request.block_hashes, block_size, self.hash_block_size)
+                end_block = min(pool_hit_tokens // block_size, len(block_hashes))
+                load_mask = load_masks_by_group[group_id] if load_masks_by_group is not None else None
+                for block_index in range(first_block, end_block):
+                    if load_mask is not None and block_index < len(load_mask) and not load_mask[block_index]:
+                        continue
+                    block_hash = block_hashes[block_index]
+                    if block_hash in seen_hashes_by_group[group_id]:
+                        continue
+                    seen_hashes_by_group[group_id].add(block_hash)
+                    public_keys.update(self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(block_hash)))
+        return list(public_keys)
+
+    def _prepare_scheduler_read_lease(self, metadata: AscendConnectorMetadata) -> SchedulerGvaReadLease | None:
+        prepare_start_monotonic = time.monotonic()
+        for event_id, (leased_keys, remaining_workers, cleanup_deadline) in list(self._scheduler_read_leases.items()):
+            if prepare_start_monotonic >= cleanup_deadline:
+                self._scheduler_read_leases.pop(event_id)
+                logger.warning(
+                    "Skipped scheduler lease release for event %d (%d keys) at its cleanup deadline "
+                    "with %d worker completions outstanding.",
+                    event_id,
+                    len(leased_keys),
+                    remaining_workers,
+                )
+
+        lookup_keys = self._scheduler_read_keys(metadata)
+        if not lookup_keys:
+            return None
+
+        try:
+            key_info_results = self.store_scheduler.batch_get_key_info(lookup_keys)
+            if key_info_results is None or len(key_info_results) != len(lookup_keys):
+                return None
+            key_gva_map: dict[str, int] = {}
+            for key, key_info in zip(lookup_keys, key_info_results, strict=True):
+                if key_info is None or key_info.size() <= 0:
+                    continue
+                gva = next((addr for addr in key_info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
+                if gva:
+                    key_gva_map[key] = gva
+            if not key_gva_map:
+                return None
+            keys_to_lease = list(key_gva_map)
+            lease_start_wall_time = time.time()
+            lease_statuses = self.store_scheduler.batch_add_lease(keys_to_lease, LAYERWISE_READ_LEASE_TTL_MS)
+            if lease_statuses is None or len(lease_statuses) != len(keys_to_lease):
+                # We cannot tell which adds succeeded. Removing a key here could release
+                # a lease an earlier step still needs. Let any successful adds expire.
+                return None
+            # The queried address must stay valid until the key's lease is acquired.
+            leased_gva_map = {
+                key: key_gva_map[key] for key, status in zip(keys_to_lease, lease_statuses, strict=True) if status == 0
+            }
+        except Exception:
+            logger.warning("Scheduler GVA read preparation failed; using worker lookup", exc_info=True)
+            return None
+        if not leased_gva_map:
+            return None
+        event_id = next(self._read_lease_ids)
+        cleanup_deadline = prepare_start_monotonic + LAYERWISE_READ_LEASE_TTL_MS / 1000
+        self._scheduler_read_leases[event_id] = (
+            list(leased_gva_map),
+            self._read_lease_worker_count,
+            cleanup_deadline,
+        )
+        return SchedulerGvaReadLease(
+            event_id,
+            leased_gva_map,
+            lease_start_wall_time + LAYERWISE_READ_LEASE_TTL_MS / 1000,
+        )
+
+    def _release_scheduler_read_keys(self, leased_keys: list[str]) -> None:
+        try:
+            release_status = self.store_scheduler.batch_remove_lease(leased_keys)
+            if release_status != 0:
+                logger.warning("Scheduler GVA read lease cleanup returned %s", release_status)
+        except Exception:
+            logger.warning("Scheduler GVA read lease cleanup failed", exc_info=True)
+
+    def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
+        super().update_connector_output(connector_output)
+        worker_meta = connector_output.kv_connector_worker_meta
+        if not self.use_scheduler_lookup or not isinstance(worker_meta, AscendStoreKVConnectorWorkerMetadata):
+            return
+        for event_id, completed_workers in worker_meta.completed_events.items():
+            pending_lease = self._scheduler_read_leases.get(event_id)
+            if pending_lease is None:
+                continue
+            leased_keys, remaining_workers, cleanup_deadline = pending_lease
+            if completed_workers >= remaining_workers:
+                self._scheduler_read_leases.pop(event_id)
+                # A late completion must not remove a newer pin on a reused key.
+                if time.monotonic() < cleanup_deadline:
+                    self._release_scheduler_read_keys(leased_keys)
+                else:
+                    logger.warning(
+                        "Skipped scheduler lease release for event %d (%d keys) because its final worker "
+                        "completion arrived after the cleanup deadline.",
+                        event_id,
+                        len(leased_keys),
+                    )
+            else:
+                self._scheduler_read_leases[event_id] = (
+                    leased_keys,
+                    remaining_workers - completed_workers,
+                    cleanup_deadline,
+                )
+
     def _process_hit_without_alloc(self, store_skip_tokens: int) -> bool:
         return store_skip_tokens > 0
 
-    def _async_load_enabled(self) -> bool:
-        return False
-
-    def _init_layerwise_offload(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, extra_config) -> Any:
-        reuse_config = get_layerwise_reuse_config(vllm_config.kv_transfer_config)
-        if kv_cache_config is not None and reuse_config is not None:
-            reuse_layout = build_layerwise_reuse_layout(
-                get_layerwise_kv_cache_specs(kv_cache_config),
-                self.num_layers,
-                reuse_config,
-            )
-            if reuse_layout.layer_cache_specs:
-                self.num_layers = max(
-                    self.num_layers,
-                    max(reuse_layout.layer_cache_specs) + 1,
-                )
-            self.layerwise_offload = reuse_layout.has_layer_reuse
-        else:
-            self.layerwise_offload = build_layerwise_cache_layout(
-                self.num_layers,
-                extra_config,
-            ).has_layer_reuse
+    def _build_req_meta(
+        self,
+        request_tracker: RequestTracker,
+        request: Request,
+        load_spec: LoadSpec | None,
+        prompt_token_ids: list[int],
+        skip_save: bool | None,
+    ) -> ReqMeta | None:
+        request_tuple = self._unfinished_requests.get(request_tracker.req_id)
+        if self.layerwise_offload and request_tuple is not None:
+            # Verifier rows have no corresponding input KV or state to snapshot.
+            request_tracker.token_len = min(request_tracker.token_len, len(request_tuple[0].all_token_ids))
+        return super()._build_req_meta(request_tracker, request, load_spec, prompt_token_ids, skip_save)
 
     def get_running_target_token_len(self, request: Request, num_new_tokens: int) -> int:
         target_token_len = request.num_computed_tokens + num_new_tokens
@@ -114,30 +268,44 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 vllm_cached_tokens=num_current_tokens,
                 kvpool_cached_tokens=num_current_tokens,
                 can_load=True,
-                layerwise_snapshot_end_token=request_tracker.last_layerwise_snapshot_end_token,
-                layerwise_snapshot_block_index=request_tracker.last_layerwise_snapshot_block_index,
-                layerwise_snapshot_start_block=request_tracker.last_layerwise_snapshot_start_block,
                 layerwise_previous_step=True,
             )
         return None
+
+    def build_connector_meta(
+        self, scheduler_output: SchedulerOutput, *, writeback_starts: dict[str, int] | None = None
+    ) -> AscendConnectorMetadata:
+        metadata = super().build_connector_meta(scheduler_output, writeback_starts=writeback_starts)
+        if self.use_block_key_layerwise and self.layerwise_offload and metadata.requests:
+            # All ranks need the same keys, including ranks that share a writer.
+            metadata.snapshot_batch_id = uuid4().hex
+        if self.use_scheduler_lookup:
+            metadata.scheduler_gva_read_lease = self._prepare_scheduler_read_lease(metadata)
+        return metadata
 
     def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
         return super()._use_hybrid(vllm_config, kv_cache_groups) or (
             self.use_block_key_layerwise and kv_cache_groups is not None and len(kv_cache_groups) > 1
         )
 
-    def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> int | None:
-        prompt_token_len = len(request.prompt_token_ids)
+    def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
+        num_prompt_tokens = len(request.prompt_token_ids)
+        prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
         if self.use_block_key_layerwise:
+            if self.layerwise_offload and getattr(request, "skip_reading_external_kv", False):
+                return None
+            # Layerwise KDA needs a checkpoint before the final prompt token.
+            if self.layerwise_offload or (
+                not self.use_eagle and len(self.cacheable_group_ids) != len(self.original_block_size)
+            ):
+                prompt_token_len = min(prompt_token_len, max(num_prompt_tokens - 1, 0))
             token_len = self._floor_to_cache_transfer_granularity(prompt_token_len)
-            if not self.use_eagle and len(self.cacheable_group_ids) != len(self.original_block_size):
-                token_len = self._floor_to_cache_transfer_granularity(max(prompt_token_len - 1, 0))
             if token_len < self.cache_transfer_granularity:
                 return None
-            return self._get_block_key_layerwise_hit_tokens(request, token_len, num_computed_tokens)
+            return StoreLookupResult(self._get_block_key_layerwise_hit_tokens(request, token_len, num_computed_tokens))
 
         if self.use_layerwise_transfer:
-            return self._get_layerwise_hit_tokens(request, prompt_token_len, num_computed_tokens)
+            return StoreLookupResult(self._get_layerwise_hit_tokens(request, prompt_token_len, num_computed_tokens))
 
         raise RuntimeError(f"Unsupported layerwise data plane: {self.layerwise_data_plane!r}")
 
@@ -148,7 +316,19 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         num_computed_tokens: int,
     ) -> int:
         self._get_or_create_request_tracker(request.request_id)
+        if self.layerwise_offload and (
+            self.num_mamba_speculative_blocks_by_group or len(self.cacheable_group_ids) != len(self.original_block_size)
+        ):
+            # Resolve a saved checkpoint at the replayable endpoint before looking up the prefix.
+            token_len = min(token_len, self._floor_to_cache_transfer_granularity(request.num_tokens - 1))
+            if token_len <= 0:
+                return 0
         if self.cache_coordinator is not None:
+            if self.use_eagle:
+                final_block_start = (request.num_tokens - 1) // self.lcm_block_size * self.lcm_block_size
+                token_len = min(token_len, final_block_start)
+                if token_len <= 0:
+                    return 0
             return self._lookup_layerwise_with_coordinator(
                 request, token_len, 0 if self.layerwise_offload else num_computed_tokens
             )
@@ -207,35 +387,39 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             hbm_hit_tokens=num_computed_tokens,
         )
 
-    def _lookup_layerwise_contiguous(
+    def _query_contiguous_group_hits(
         self,
         request: "Request",
         token_len: int,
-        num_computed_tokens: int,
-    ) -> int:
-        # Layer reuse can evict earlier layers from HBM. Otherwise, only
-        # probe blocks beyond the complete local prefix to avoid rewarming it.
+        group_block_sizes: Sequence[int],
+        skip_tokens: int,
+    ) -> list[tuple[int, int, int]]:
+        """Contiguous hit scan shared by both layerwise data planes.
+
+        For each participating group, align the request's block hashes to the
+        group's physical block size, skip the blocks below ``skip_tokens``
+        (the local prefix), probe backend readability and count leading hit
+        blocks. Returns one ``(hit_tokens, hit_blocks, probed_blocks)`` tuple
+        per participating group; groups with nothing to probe are omitted.
+
+        Deliberately no cross-request hit cache: in a tiered (DRAM+SSD) pool a
+        cached hit can outlive an eviction and over-report external hits,
+        while a cached miss can hide a freshly saved block. Every lookup
+        re-probes backend readability instead.
+        """
         num_hash_blocks = token_len // self.hash_block_size
         block_hashes_to_check = request.block_hashes[:num_hash_blocks]
-        hits_per_group: list[int] = []
+        results: list[tuple[int, int, int]] = []
 
-        for group_id in range(len(self.grouped_block_size)):
-            effective_block_size = get_group_block_size(self.grouped_block_size, group_id)
+        for group_id, effective_block_size in enumerate(group_block_sizes):
             group_block_hashes = get_block_hashes(block_hashes_to_check, effective_block_size, self.hash_block_size)
-            query_start_block = (
-                0
-                if self.layerwise_offload
-                else min(num_computed_tokens // effective_block_size, len(group_block_hashes))
-            )
+            query_start_block = min(skip_tokens // effective_block_size, len(group_block_hashes))
             group_block_hashes = group_block_hashes[query_start_block:]
             if not group_block_hashes:
-                hits_per_group.append(query_start_block * effective_block_size)
+                # Nothing left to probe: the skipped prefix stands as the hit.
+                results.append((query_start_block * effective_block_size, query_start_block, 0))
                 continue
 
-            # Deliberately no cross-request hit cache: in a tiered (DRAM+SSD)
-            # pool a cached hit can outlive an eviction and over-report
-            # external hits, while a cached miss can hide a freshly saved
-            # block. Every lookup re-probes backend readability instead.
             keys_by_block = [
                 self._make_layerwise_hit_check_keys(group_id, block_hash_to_str(bh)) for bh in group_block_hashes
             ]
@@ -249,7 +433,31 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 else:
                     break
 
-            hits_per_group.append((query_start_block + num_hit_blocks) * effective_block_size)
+            results.append(
+                (
+                    (query_start_block + num_hit_blocks) * effective_block_size,
+                    query_start_block + num_hit_blocks,
+                    len(keys_by_block),
+                )
+            )
+
+        return results
+
+    def _lookup_layerwise_contiguous(
+        self,
+        request: "Request",
+        token_len: int,
+        num_computed_tokens: int,
+    ) -> int:
+        # Layer reuse can evict earlier layers from HBM. Otherwise, only
+        # probe blocks beyond the complete local prefix to avoid rewarming it.
+        skip_tokens = 0 if self.layerwise_offload else num_computed_tokens
+        hits_per_group = [
+            hit_tokens
+            for hit_tokens, _, _ in self._query_contiguous_group_hits(
+                request, token_len, self.grouped_block_size, skip_tokens
+            )
+        ]
 
         if not hits_per_group:
             logger.debug(
@@ -274,48 +482,41 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         token_len: int,
         num_computed_tokens: int,
     ) -> int:
+        # The block-key plane stores one hash-addressed object per block and
+        # keeps no per-group local-prefix state: scan the first group only,
+        # with nothing to skip.
         del num_computed_tokens
-        num_hash_blocks = token_len // self.hash_block_size
-        block_hashes = get_block_hashes(
-            request.block_hashes[:num_hash_blocks],
-            self._block_size,
-            self.hash_block_size,
-        )
-        if not block_hashes:
+        results = self._query_contiguous_group_hits(request, token_len, [self._block_size], 0)
+        if not results:
             return 0
-        keys_by_block = [
-            self._make_layerwise_hit_check_keys(0, block_hash_to_str(block_hash)) for block_hash in block_hashes
-        ]
-        block_hits = self._query_layerwise_block_hits(keys_by_block)
-        num_hit_blocks = 0
-        for hit in block_hits:
-            if not hit:
-                break
-            num_hit_blocks += 1
+        hit_tokens, num_hit_blocks, num_probed_blocks = results[0]
         logger.info(
             "Block-key layerwise hit check request=%s hit_blocks=%d/%d",
             request.request_id,
             num_hit_blocks,
-            len(keys_by_block),
+            num_probed_blocks,
         )
-        return num_hit_blocks * self._block_size
+        return hit_tokens
 
     def _make_layerwise_hit_check_keys(self, group_id: int, block_hash_hex: str) -> list[str]:
         """All-rank keys for scheduler-side hit check, built by the
         backend's protocol module.
 
         Single-group uses PR #11585 format; multi-group includes group_id.
-        A block is a hit only when every PP stage and PCP rank has saved it,
-        so the protocol helper enumerates all stages, PCP ranks and heads.
+        The protocol helper covers every PP stage and head, and every PCP
+        rank for sharded Mamba groups. PCP replicas share one object.
         """
         assert self.layerwise_keys is not None
         draft_keys = self.dspark_prefix_keys
         if draft_keys is not None and group_id in self.dspark_draft_only_group_ids:
             # Draft-only groups have no ordinary layerwise target object.
             return draft_keys.make_hit_check_keys(block_hash_hex)
-        head_or_tp_ranks = (
-            self.tp_size if group_id in self.num_speculative_blocks_by_group else self.tp_size // self.put_step
-        )
+        if getattr(self, "kvpp_size", 1) > 1:
+            head_or_tp_ranks = self.kvpp_size
+        elif group_id in self.sharded_mamba_group_ids or group_id in self.num_mamba_speculative_blocks_by_group:
+            head_or_tp_ranks = self.tp_size
+        else:
+            head_or_tp_ranks = self.tp_size // self.put_step
         keys = self.layerwise_keys.make_hit_check_keys(group_id, block_hash_hex, head_or_tp_ranks)
         if draft_keys is not None:
             keys.extend(draft_keys.make_hit_check_keys(block_hash_hex))
@@ -327,19 +528,17 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if not all_keys:
             return []
 
-        keys_per_block = max(len(block_keys) for block_keys in keys_by_block)
-        batch_size = (
-            self.layerwise_max_transfer_blocks * keys_per_block
-            if self.layerwise_max_transfer_blocks > 0
-            else len(all_keys)
-        )
-        readable: list[bool] = []
-        for start in range(0, len(all_keys), batch_size):
-            batch = all_keys[start : start + batch_size]
-            batch_readable = self.store_scheduler.batch_is_readable(batch)
-            if len(batch_readable) != len(batch) or any(type(state) is not bool for state in batch_readable):
+        if getattr(self, "use_scheduler_lookup", False):
+            # Probe committed keys here and resolve the leased addresses once when building the step.
+            existence_statuses = self.store_scheduler.exists(all_keys)
+            if existence_statuses is None or len(existence_statuses) != len(all_keys):
+                logger.warning("MemCache existence probe failed for %d keys; treating them as misses", len(all_keys))
+                return [False] * len(keys_by_block)
+            readable = [status == 1 for status in existence_statuses]
+        else:
+            readable = self.store_scheduler.batch_is_readable(all_keys)
+            if len(readable) != len(all_keys) or any(type(state) is not bool for state in readable):
                 raise RuntimeError("Layerwise readability probe returned invalid results")
-            readable.extend(batch_readable)
 
         block_hits = []
         offset = 0

@@ -14,7 +14,11 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-"""Execute the MRV1/MRV2 parity run: serve, gate, collect, compare, manifest.
+"""Execute historical MRV1/MRV2 comparisons: serve, gate, collect, compare, manifest.
+
+Real runs require ``--repo-root`` at the exact historical comparison revision
+and its vLLM 0.33.0 environment. Current main has only MRV2. The standalone
+collector/comparator and ``rehearse --stub`` remain usable on current main.
 
 Every step guards the next one:
 
@@ -109,6 +113,11 @@ SERVER_LOG_SHA256_NOTE = "null by design: one run has two server logs, so read b
 SECTION_PATTERN = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_]*)[ \t]*:")
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
+HISTORICAL_REPO_COMMIT = "7d7cceaa1c779a5dafe6c0481f1db398f2ae6914"
+HISTORICAL_VLLM_VERSION = "0.33.0"
+HISTORICAL_VLLM_COMMIT = "4ba787ec9959e566d3b587a796dff07673324da5"
+HISTORICAL_TORCH_VERSION = "2.10.0+cpu"
+HISTORICAL_TORCH_NPU_VERSION = "2.10.0.post7"
 DUAL_TOOL = TOOLS_DIR / "mrv_dual_run.py"
 COMPARE_TOOL = TOOLS_DIR / "mrv1_mrv2_compare.py"
 DEFAULT_REQUESTS = TOOLS_DIR / "mrv1_mrv2_prompts.jsonl"
@@ -118,6 +127,7 @@ DEFAULT_READINESS_TIMEOUT = 1800.0
 CHILD_ENV_KEYS = (
     RUNNER_ENV,
     "SERVER_PORT",
+    "PYTHONPATH",
     "ASCEND_RT_VISIBLE_DEVICES",
     "VLLM_ENGINE_READY_TIMEOUT_S",
     "VLLM_USE_MODELSCOPE",
@@ -164,7 +174,7 @@ GROUP_REAP_POLL_SECONDS = 0.1
 ATEXIT_STOP_GRACE_SECONDS = 1.0
 REAP_TIMEOUT_SECONDS = 5.0
 MAX_PARENT_CHAIN_DEPTH = 64
-RESERVED_VARIABLES = (RUNNER_ENV, "SERVER_PORT", "PORT", "BACKEND", "CONFIG")
+RESERVED_VARIABLES = (RUNNER_ENV, "SERVER_PORT", "PORT", "BACKEND", "CONFIG", "PYTHONPATH")
 
 # Values substituted into a serve command end up in Popen(["sh", "-c", ...]).
 # Reject characters that can start a new command, substitute a command or
@@ -482,6 +492,12 @@ class Options:
     hardware: str | None = None
     graph_mode: str | None = None
     glm_mixed: bool = False
+    repo_root: Path | None = None
+
+    @property
+    def runtime_root(self) -> Path:
+        """Repository whose configs and runtime the historical launch uses."""
+        return self.repo_root if self.repo_root is not None else REPO_ROOT
 
 
 @dataclass
@@ -864,11 +880,11 @@ def wait_for_health(url: str, process: Any, timeout: float) -> float:
     raise Aborted(f"server was not ready within {timeout}s ({url})")
 
 
-def git_head() -> str | None:
+def git_head(repo_root: Path | None = None) -> str | None:
     """HEAD commit of the repository, or None when git cannot answer."""
     try:
         completed = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+            ["git", "-C", str(repo_root or REPO_ROOT), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
             timeout=GIT_TIMEOUT_SECONDS,
@@ -879,10 +895,10 @@ def git_head() -> str | None:
     return (completed.stdout.strip() or None) if completed.returncode == 0 else None
 
 
-def read_release_tag() -> str | None:
+def read_release_tag(repo_root: Path | None = None) -> str | None:
     """The aligned vLLM release tag, or None when unreadable."""
     try:
-        tag = (REPO_ROOT / RELEASE_TAG_FILE).read_text(encoding="utf-8").strip()
+        tag = ((repo_root or REPO_ROOT) / RELEASE_TAG_FILE).read_text(encoding="utf-8").strip()
     except OSError:
         return None
     return tag or None
@@ -1123,6 +1139,16 @@ def execute_backend(
     overrides.update({name: value for name, value in options.variables.items() if name in CHILD_ENV_KEYS})
     overrides[RUNNER_ENV] = BACKEND_VALUES[run.backend]
     overrides["SERVER_PORT"] = str(run.port)
+    if options.repo_root is not None and plan.run_mode == "real":
+        overrides["PYTHONPATH"] = str(options.runtime_root) + (
+            os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else ""
+        )
+        # Invoke the selected historical environment's interpreter, not an
+        # unrelated vllm executable found earlier on PATH.
+        if not rendered.startswith("vllm serve "):
+            raise InputError("historical configs must start their command with 'vllm serve '")
+        rendered = f"{shlex.quote(sys.executable)} -m vllm.entrypoints.cli.main " + rendered[len("vllm ") :]
+        run.rendered = rendered
     run.env_overrides = overrides
     run.resolved_from_environ = sorted(resolver.resolved_from_environ)
     run.readiness_timeout, run.readiness_source = effective_readiness_timeout(plan, options)
@@ -1145,7 +1171,7 @@ def execute_backend(
     log_path = run.log_path
     try:
         try:
-            launch = executor.launch(rendered, REPO_ROOT, env, log_path, run.port)
+            launch = executor.launch(rendered, options.runtime_root, env, log_path, run.port)
         except OSError as exc:
             # A missing sh, a refused exec or an unreadable log must abort with a
             # manifest, never with a traceback.
@@ -1154,20 +1180,27 @@ def execute_backend(
             health_url, launch.process, run.readiness_timeout or DEFAULT_READINESS_TIMEOUT
         )
         gate_argv = [sys.executable, str(DUAL_TOOL), "verify-log", "--log", str(log_path), "--expect", run.backend]
-        gate = executor.run(gate_argv, REPO_ROOT, env, GATE_TIMEOUT_SECONDS)
-        record_command(records, "verify-log", run.backend, gate_argv, REPO_ROOT, overrides, gate)
+        gate = executor.run(gate_argv, options.runtime_root, env, GATE_TIMEOUT_SECONDS)
+        record_command(records, "verify-log", run.backend, gate_argv, options.runtime_root, overrides, gate)
         run.gate_stdout = gate.stdout.strip() or None
         if gate.returncode != 0:
             detail = (gate.stderr or gate.stdout).strip() or tail_of(log_path)
             raise Aborted(f"{run.backend} log gate failed with {gate.returncode}: {detail}")
         try:
-            collected = executor.run(run.collect_argv, REPO_ROOT, env, options.collect_timeout)
+            collected = executor.run(run.collect_argv, options.runtime_root, env, options.collect_timeout)
         except subprocess.TimeoutExpired as exc:
             record_command(
-                records, "collect", run.backend, run.collect_argv, REPO_ROOT, overrides, None, timeout_s=exc.timeout
+                records,
+                "collect",
+                run.backend,
+                run.collect_argv,
+                options.runtime_root,
+                overrides,
+                None,
+                timeout_s=exc.timeout,
             )
             raise Aborted(f"{run.backend} collect timed out after {exc.timeout:g}s") from exc
-        record_command(records, "collect", run.backend, run.collect_argv, REPO_ROOT, overrides, collected)
+        record_command(records, "collect", run.backend, run.collect_argv, options.runtime_root, overrides, collected)
         run.collect_exit = collected.returncode
         if collected.returncode != 0:
             raise Aborted(f"{run.backend} collect failed with {collected.returncode}: {collected.stderr.strip()}")
@@ -1262,8 +1295,8 @@ def build_manifest(
 ) -> dict[str, Any]:
     """The manifest: the plan fields, the per backend facts and the command log."""
     manifest: dict[str, Any] = {field: None for field in MANIFEST_FIELDS}
-    manifest["repo_commit"] = git_head()
-    manifest["vllm_release_tag"] = read_release_tag()
+    manifest["repo_commit"] = git_head(options.runtime_root)
+    manifest["vllm_release_tag"] = read_release_tag(options.runtime_root)
     manifest["model_id"] = plan.model
     manifest["config_yaml"] = plan.config_yaml
     manifest["backend_expected"] = list(BACKENDS)
@@ -1359,8 +1392,8 @@ def run_compare(
         if path.exists():
             raise Aborted(f"stale {path.name} was present before compare; refusing to reuse it")
         argv = [*base, "--out", str(path)]
-        result = executor.run(argv, REPO_ROOT, None, None)
-        record_command(records, "compare", None, argv, REPO_ROOT, {}, result)
+        result = executor.run(argv, options.runtime_root, None, None)
+        record_command(records, "compare", None, argv, options.runtime_root, {}, result)
         detail = result.stderr.strip() or result.stdout.strip() or "no output"
         # Exit 0/1/2 are all verdicts the compare tool can legitimately reach;
         # any other code or a missing report is a pipeline failure.
@@ -1516,7 +1549,15 @@ def parse_variables(pairs: list[str]) -> dict[str, str]:
 
 def plan_argv(options: Options, slugs: list[str] | None = None) -> list[str]:
     """The ``mrv_dual_run.py plan`` invocation the orchestration uses to materialise copies."""
-    argv = [sys.executable, str(DUAL_TOOL), "plan", "--dest", str(options.dest), "--repo-root", str(REPO_ROOT)]
+    argv = [
+        sys.executable,
+        str(DUAL_TOOL),
+        "plan",
+        "--dest",
+        str(options.dest),
+        "--repo-root",
+        str(options.runtime_root),
+    ]
     if options.dry_run:
         argv.append("--print-only")
     if slugs and len(slugs) == 1:
@@ -1541,8 +1582,8 @@ def load_plans(
     config to run only its first command.
     """
     argv = plan_argv(options, slugs)
-    result = executor.run(argv, REPO_ROOT, None, PLAN_TIMEOUT_SECONDS)
-    record_command(records, "plan", None, argv, REPO_ROOT, {}, result)
+    result = executor.run(argv, options.runtime_root, None, PLAN_TIMEOUT_SECONDS)
+    record_command(records, "plan", None, argv, options.runtime_root, {}, result)
     if result.returncode != 0:
         raise InputError(f"mrv_dual_run.py plan failed with {result.returncode}: {result.stderr.strip()}")
     payload = json.loads(result.stdout)
@@ -1563,11 +1604,11 @@ def load_plans(
             commands[backend] = candidates[0]["display"]
             models.add(candidates[0]["model"])
             dest = entry["targets"][backend]["dest"]
-            copies[backend] = Path(dest) if dest else REPO_ROOT / entry["path"]
+            copies[backend] = Path(dest) if dest else options.runtime_root / entry["path"]
         if None in models or len(models) != 1:
             raise InputError(f"{entry['path']}: cannot determine the checkpoint model ID")
         try:
-            config_text = (REPO_ROOT / entry["path"]).read_text(encoding="utf-8")
+            config_text = (options.runtime_root / entry["path"]).read_text(encoding="utf-8")
         except OSError:
             config_text = copies["mrv1"].read_text(encoding="utf-8")
         command_count = max(command_counts.values())
@@ -1679,6 +1720,63 @@ def _residual_ports(plans: list[ConfigPlan], options: Options) -> list[int]:
     return [port_for(options.port_base, plan.index, backend) for plan in plans for backend in BACKENDS]
 
 
+def validate_historical_runtime(repo_root: Path) -> None:
+    """Refuse real dual runs unless the selected checkout and interpreter match."""
+    if not (repo_root / "vllm_ascend/worker/v1/model_runner.py").is_file():
+        raise InputError("MRV1 is absent; current main cannot run a dual-run comparison")
+    if git_head(repo_root) != HISTORICAL_REPO_COMMIT:
+        raise InputError(f"real dual runs require --repo-root at {HISTORICAL_REPO_COMMIT}")
+    status = subprocess.run(
+        ["git", "-C", str(repo_root), "status", "--porcelain", "--untracked-files=all", "--", "vllm_ascend", "csrc"],
+        capture_output=True,
+        text=True,
+        timeout=GIT_TIMEOUT_SECONDS,
+        check=False,
+    )
+    if status.returncode or status.stdout.strip():
+        raise InputError("historical runtime sources must be clean before a real dual run")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import importlib.metadata, importlib.util, json, pathlib, torch, vllm, vllm_ascend; "
+            "print(json.dumps({'vllm_version': vllm.__version__, "
+            "'plugin': str(pathlib.Path(vllm_ascend.__file__).resolve()), "
+            "'vllm_source': str(pathlib.Path(vllm.__file__).resolve().parents[1]), "
+            "'torch_version': torch.__version__, "
+            "'torch_npu_version': importlib.metadata.version('torch-npu'), "
+            "'native_extension': bool(importlib.util.find_spec('vllm_ascend.vllm_ascend_C'))}))",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=PLAN_TIMEOUT_SECONDS,
+        check=False,
+    )
+    try:
+        identity = json.loads(probe.stdout.splitlines()[-1]) if probe.returncode == 0 else {}
+    except (ValueError, IndexError):
+        identity = {}
+    if (
+        identity.get("vllm_version", "").split("+")[0] != HISTORICAL_VLLM_VERSION
+        or identity.get("plugin") != str(repo_root / "vllm_ascend/__init__.py")
+        or identity.get("torch_version") != HISTORICAL_TORCH_VERSION
+        or identity.get("torch_npu_version") != HISTORICAL_TORCH_NPU_VERSION
+    ):
+        raise InputError(
+            "activate the historical vLLM 0.33.0 environment with torch 2.10.0+cpu and "
+            "torch-npu 2.10.0.post7; the selected plugin source must be importable"
+        )
+    upstream_root = identity.get("vllm_source")
+    if not upstream_root or git_head(Path(upstream_root)) != HISTORICAL_VLLM_COMMIT:
+        raise InputError(f"historical vLLM source checkout must be at {HISTORICAL_VLLM_COMMIT}")
+    if not identity.get("native_extension"):
+        raise InputError("build the matching native plugin extension in the selected historical checkout")
+
+
 def run_real(args: argparse.Namespace) -> int:
     """Entry point of the run subcommand: the real configs, without a shell."""
     slugs = [slug.strip() for slug in args.configs.split(",") if slug.strip()]
@@ -1689,6 +1787,7 @@ def run_real(args: argparse.Namespace) -> int:
         validate_readiness_timeout(args.readiness_timeout)
         options = Options(
             dest=Path(args.dest),
+            repo_root=Path(args.repo_root).resolve(),
             requests=Path(args.requests),
             health_url=args.health_url,
             base_url=args.base_url,
@@ -1709,9 +1808,11 @@ def run_real(args: argparse.Namespace) -> int:
             hardware=args.hardware,
             graph_mode=args.graph_mode,
         )
+        if not options.dry_run:
+            validate_historical_runtime(options.runtime_root)
         records: list[dict[str, Any]] = []
         plans, problems = load_plans(slugs, Path(args.data_dir), options, Executor(), records)
-    except (InputError, OSError, SignalAbort, json.JSONDecodeError) as exc:
+    except (InputError, OSError, SignalAbort, subprocess.SubprocessError, json.JSONDecodeError) as exc:
         return fail(str(exc))
     if options.dry_run:
         exit_code = EXIT_INPUT_ERROR if problems else EXIT_OK
@@ -1893,6 +1994,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_common_options(rehearse)
     rehearse.set_defaults(handler=run_rehearse)
     run = subparsers.add_parser("run", help="run the pipeline for one or more pinned GLM configs")
+    run.add_argument("--repo-root", default=str(REPO_ROOT), help="historical checkout containing both model runners")
     run.add_argument("--configs", required=True, help="comma separated config slugs")
     run.add_argument("--data-dir", required=True, help="directory that receives the run products")
     run.add_argument("--dest", required=True, help="directory that receives the rewritten config copies")

@@ -18,18 +18,22 @@
 #
 """xlite model runner mixin and the MRV2 subclass for `vllm-ascend`"""
 
-from collections.abc import Iterable
+from collections import defaultdict
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any
 
 import torch
 import torch.nn as nn
+from vllm.config import get_layers_from_vllm_config
 from vllm.logger import logger
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.utils import is_hidden_state_cache_spec
+from vllm_ascend.worker.v2.attn_utils import _get_layer_kv_cache_specs
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner as NPUModelRunnerV2
-from vllm_ascend.xlite.utils import _TensorRepr
 from vllm_ascend.xlite.xlite import XliteWrapper
 
 
@@ -42,6 +46,9 @@ class XliteModelRunnerMixin:
     """The xlite model forward backend; consistent with :data:`runner_cls`."""
     _runner_enabled: bool = False
     """If :data:`runner_model` is the current model forward backend; otherwise, :data:`fallback_model`."""
+    # Provided by the concrete runner base.
+    kv_caches: list[torch.Tensor]
+    device: torch.device
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         assert get_ascend_config().xlite_graph_config.enabled, "xlite graph must be enabled to use XliteModelRunner"
@@ -86,31 +93,6 @@ class XliteModelRunnerMixin:
         """If the current model forward backend is the xlite runner."""
         return self._runner_enabled
 
-    def _get_flattened_kv_caches(
-        self, kv_caches: list[torch.Tensor] | list[Iterable[torch.Tensor]], /, *, check_is_contiguous: bool = True
-    ) -> list[torch.Tensor]:
-        """Flattens the KV cache list to a single list of tensors.
-
-        Args:
-            kv_caches (list[torch.Tensor] | list[Iterable[torch.Tensor]]): The KV cache list to flatten.
-            check_is_contiguous (bool, optional): If True, checks that each retrieved tensor is contiguous in memory. If
-                any tensor is not contiguous, a ValueError is raised. Default is True.
-
-        Returns:
-            list[torch.Tensor]: The flattened KV cache list.
-        """
-        flattened_kv_caches: list[torch.Tensor] = []
-        for cache in kv_caches:
-            if isinstance(cache, torch.Tensor):
-                flattened_kv_caches.append(cache)
-            elif isinstance(cache, Iterable) and all(isinstance(c, torch.Tensor) for c in cache):  # type: ignore[arg-type]
-                flattened_kv_caches.extend(cache)
-            else:
-                raise TypeError(f"Unexpected kv_cache type: {type(cache)}")
-        if check_is_contiguous and not all(tensor.is_contiguous() for tensor in flattened_kv_caches):
-            raise ValueError("xlite: Found non-contiguous tensor in the KV caches.")
-        return flattened_kv_caches
-
 
 class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: ignore[misc]
     """xlite model runner for model runner V2 (`vllm_ascend/worker/v2/model_runner.py`).
@@ -149,36 +131,54 @@ class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: igno
         # but this should be fine since they are both long-lived objects
         self.model = self.runner_model = self.runner_cls(self, self.vllm_config, device=self.device)  # type: ignore[assignment]
 
-    def _dummy_run(self, *args: Any, is_profile: bool = False, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    def _dummy_run(self, *args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
         """Route dummy/profile runs to the native runnable, bypassing the xlite wrapper.
 
         See :meth:`_bypass_xlite_wrapper` for why dummy runs must not trigger the xlite forward. Delegates every
-        argument to the base implementation unchanged.
+        argument to the base implementation unchanged. The guards read keyword arguments only; ``uniform_decode``
+        and ``is_profile`` are keyword-only in the V2 base signature, so they cannot arrive positionally here.
         """
-        if not is_profile:
-            # DP `excute_dummy_batch` must be routed to xlite forward path to avoid out of sync issues
-            return super()._dummy_run(*args, is_profile=is_profile, **kwargs)  # type: ignore[return-value]
+        if not kwargs.get("is_profile", False):
+            # DP `execute_dummy_batch` must be routed to xlite forward path to avoid out of sync issues
+            if kwargs.get("uniform_decode") and self.runner_enabled:
+                # xlite only needs one token for one request from a dummy rank
+                with self.runner_model.dummy_batch():
+                    return super()._dummy_run(*args, **kwargs)  # type: ignore[return-value]
+            return super()._dummy_run(*args, **kwargs)  # type: ignore[return-value]
 
         with self._bypass_xlite_wrapper():
-            return super()._dummy_run(*args, is_profile=is_profile, **kwargs)  # type: ignore[return-value]
+            return super()._dummy_run(*args, **kwargs)  # type: ignore[return-value]
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, kv_cache_allocation_context: AbstractContextManager | None = None
     ) -> None:
         super().initialize_kv_cache(kv_cache_config, kv_cache_allocation_context=kv_cache_allocation_context)
-        kv_caches: list[torch.Tensor] = self._get_flattened_kv_caches(self.kv_caches, check_is_contiguous=False)
-        logger.info_once("xlite: registering kv caches to runner model: %s", _TensorRepr(kv_caches, max_it=None))
-        self.runner_model.register_kv_caches(kv_caches)
+        self.runner_model.register_kv_caches(self._xlite_kv_caches(kv_cache_config))
 
-        # check attention metadata backend compatibility
-        ascend_metadata_builder = self.attn_groups[0][-1].get_metadata_builder(0)
-        ascend_metadata_cls = getattr(ascend_metadata_builder, "metadata_cls", ascend_metadata_builder)
-        xlite_expects = self.runner_model.adapter_xlite_model._attn_metadata_type
-        if ascend_metadata_cls != xlite_expects and (
-            not isinstance(xlite_expects, tuple) or ascend_metadata_cls not in xlite_expects
-        ):
-            logger.error(
-                "Attention metadata mismatch: xlite expects (one of) %s, but got %s. Be aware of runtime issues.",
-                xlite_expects,
-                ascend_metadata_cls,
-            )
+    def _xlite_kv_caches(self, kv_cache_config: KVCacheConfig) -> dict[int, dict[str, Any]]:
+        """The runner's named caches grouped by owning target layer, name-keyed.
+
+        Entries xlite must not see are dropped by the same module attributes upstream's
+        collector reads: speculator drafts (``is_draft_layer``) and kv-sharing layers
+        (``kv_sharing_target_layer_name``), plus hidden-state-only layers by spec. Every
+        entry left is exactly what its layer owns.
+        """
+        drop = {
+            name
+            for name, layer in get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase).items()
+            if layer.is_draft_layer or layer.kv_sharing_target_layer_name is not None
+        } | {
+            name
+            for name, spec in _get_layer_kv_cache_specs(kv_cache_config).items()
+            if is_hidden_state_cache_spec(spec)
+        }
+        by_layer: defaultdict[int, dict[str, Any]] = defaultdict(dict)
+        for name, cache in self.kv_caches_by_layer.items():
+            if name in drop:
+                continue
+            try:
+                layer = extract_layer_index(name)
+            except (AssertionError, ValueError) as exc:
+                raise ValueError(f"xlite: cannot resolve the owning layer from KV cache name {name!r}.") from exc
+            by_layer[layer][name] = cache
+        return by_layer

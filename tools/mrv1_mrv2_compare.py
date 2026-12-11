@@ -14,15 +14,20 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-"""Request-level parity harness for the Ascend model runner V1 vs V2.
+"""Request-level comparison of current servers or historical Ascend model runners.
 
-``VLLM_USE_V2_MODEL_RUNNER`` is read once per process, so MRV1 and MRV2 cannot
-coexist inside a single server. The comparison is therefore two-stage:
+Use ``collect --backend baseline`` and ``collect --backend candidate`` against
+two separately launched servers, then ``compare --a baseline.jsonl --b candidate.jsonl``.
+These labels identify comparison legs and do not claim which runner a server uses.
+Current main has only MRV2; no runner environment variable is needed in this mode.
+
+Historical ``mrv1``/``mrv2`` labels retain their runner-environment checks and
+must be used with a checkout that still supports both runners. The client-side
+check cannot prove server identity; the historical executor also gates server logs.
 
 1. ``collect`` replays one prompt set against a running server and stores the
-   generated token IDs plus their logprobs as JSONL. Run it twice: once
-   against a server started with ``VLLM_USE_V2_MODEL_RUNNER=0`` and once
-   against a server started with ``VLLM_USE_V2_MODEL_RUNNER=1``.
+   generated token IDs plus their logprobs as JSONL. Collect both legs with the
+   same prompts and sampling parameters.
 2. ``compare`` diffs the two JSONL files and emits a Markdown or JSON report.
 
 Only the Python standard library is imported, so ``compare`` runs on a
@@ -82,7 +87,7 @@ single-sided missing ratio, comparable position count, logprob coverage, PASS.
 
 Failure semantics:
 
-* ``collect`` unusable input or environment (``VLLM_USE_V2_MODEL_RUNNER`` missing or
+* ``collect`` unusable input or historical-runner environment (``VLLM_USE_V2_MODEL_RUNNER`` missing or
   contradicting ``--backend``, unreadable prompt file, missing ``--out``, a
   ``--timeout`` that is zero, negative or not finite) ->
   exit 2, **no output file is written**.
@@ -139,7 +144,8 @@ BACKEND_ENV_VALUES: dict[str, frozenset[str]] = {
     "mrv1": frozenset({"0", "false", "off", "no"}),
     "mrv2": frozenset({"1", "true", "on", "yes"}),
 }
-BACKENDS = ("mrv1", "mrv2")
+BACKENDS = ("mrv1", "mrv2", "baseline", "candidate")
+BACKEND_PAIRS = (("mrv1", "mrv2"), ("baseline", "candidate"))
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 DEFAULT_MAX_LOGPROB_DELTA = 0.05
 DEFAULT_MAX_TOKENS = 128
@@ -172,7 +178,15 @@ REPORT_SUFFIXES = (".md", ".json")
 
 EXAMPLES = """\
 examples:
-  # MRV1 server on :8000, MRV2 server on :8001, same weights and same serve flags
+  # Two current server configurations, with the same prompts and model weights
+  python tools/mrv1_mrv2_compare.py collect --backend baseline \
+      --base-url http://127.0.0.1:8000 --model GLM-5.1 \
+      --requests tools/mrv1_mrv2_prompts.jsonl --out baseline.jsonl
+  python tools/mrv1_mrv2_compare.py collect --backend candidate \
+      --base-url http://127.0.0.1:8001 --model GLM-5.1 \
+      --requests tools/mrv1_mrv2_prompts.jsonl --out candidate.jsonl
+  python tools/mrv1_mrv2_compare.py compare --a baseline.jsonl --b candidate.jsonl --out report.md
+  # Historical checkout only: MRV1 server on :8000, MRV2 server on :8001, same weights and same serve flags
   VLLM_USE_V2_MODEL_RUNNER=0 python tools/mrv1_mrv2_compare.py collect \
       --backend mrv1 --base-url http://127.0.0.1:8000 --model GLM-5.1 \
       --requests tools/mrv1_mrv2_prompts.jsonl --out mrv1.jsonl
@@ -496,9 +510,9 @@ def compare_record(
 
     if record_a["prompt_sha1"] != record_b["prompt_sha1"]:
         failures.append(f"{record_id}: prompt_sha1 differs, the two runs did not receive the same prompt")
-    if record_a["backend"] != "mrv1" or record_b["backend"] != "mrv2":
+    if (record_a["backend"], record_b["backend"]) not in BACKEND_PAIRS:
         failures.append(
-            f"{record_id}: expected backend mrv1 in --a and mrv2 in --b, got "
+            f"{record_id}: expected backend mrv1 in --a and mrv2 in --b, or baseline in --a and candidate in --b, got "
             f"{record_a['backend']!r}/{record_b['backend']!r}"
         )
     if (
@@ -634,6 +648,8 @@ class ComparisonReport:
     unexpected_ids: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
     thresholds: Thresholds = field(default_factory=Thresholds)
+    label_a: str = "MRV1"
+    label_b: str = "MRV2"
 
     @property
     def verdict(self) -> str:
@@ -678,15 +694,22 @@ def compare_files(
         records_b=len(records_b),
         thresholds=thresholds,
     )
+    labels_a = {record["backend"] for record in records_a}
+    labels_b = {record["backend"] for record in records_b}
+    report.label_a = "/".join(sorted(labels_a)).upper() or "A"
+    report.label_b = "/".join(sorted(labels_b)).upper() or "B"
+    if len(labels_a) > 1 or len(labels_b) > 1:
+        report.failures.append("each input archive must use one backend label; mixed comparison legs are invalid")
     report.missing_ids = [record_id for record_id in index_a if record_id not in index_b]
     report.unexpected_ids = [record_id for record_id in index_b if record_id not in index_a]
     if report.missing_ids:
         report.failures.append(
-            f"{len(report.missing_ids)} id(s) collected for MRV1 but missing from MRV2: {_preview(report.missing_ids)}"
+            f"{len(report.missing_ids)} id(s) collected for {report.label_a} but missing from {report.label_b}: "
+            f"{_preview(report.missing_ids)}"
         )
     if report.unexpected_ids:
         report.failures.append(
-            f"{len(report.unexpected_ids)} id(s) collected for MRV2 but missing from MRV1: "
+            f"{len(report.unexpected_ids)} id(s) collected for {report.label_b} but missing from {report.label_a}: "
             f"{_preview(report.unexpected_ids)}"
         )
     for record_id, record_a in index_a.items():
@@ -750,6 +773,8 @@ def report_to_dict(report: ComparisonReport, metrics: dict[str, Any]) -> dict[st
     return {
         "a": report.a_path,
         "b": report.b_path,
+        "backend_a": report.label_a.lower(),
+        "backend_b": report.label_b.lower(),
         "policy": {
             "max_logprob_delta": report.max_logprob_delta,
             "greedy_require_exact": report.greedy_require_exact,
@@ -800,10 +825,10 @@ def reason_without_id(diff: TokenDiff) -> str:
 def render_markdown(report: ComparisonReport, metrics: dict[str, Any]) -> str:
     """Render the human readable report with the summary table and the divergence list."""
     lines = [
-        "# MRV1 vs MRV2 request-level comparison",
+        f"# {report.label_a} vs {report.label_b} request-level comparison",
         "",
-        f"- MRV1 input (`--a`): `{report.a_path}` ({report.records_a} record(s))",
-        f"- MRV2 input (`--b`): `{report.b_path}` ({report.records_b} record(s))",
+        f"- {report.label_a} input (`--a`): `{report.a_path}` ({report.records_a} record(s))",
+        f"- {report.label_b} input (`--b`): `{report.b_path}` ({report.records_b} record(s))",
         f"- max logprob delta allowed: {report.max_logprob_delta}",
         f"- greedy exact tokens required: {'yes' if report.greedy_require_exact else 'no'}",
         f"- min exact match rate (non-greedy): {report.thresholds.min_exact_match_rate}",
@@ -1188,6 +1213,8 @@ def check_backend_env(backend: str) -> str | None:
     see that environment. Requiring the same variable here turns "I forgot to
     export it" into an error instead of two silently identical MRV2 runs.
     """
+    if backend in ("baseline", "candidate"):
+        return None
     raw = os.environ.get(BACKEND_ENV_VAR)
     expected = BACKEND_ENV_VALUES[backend]
     if raw is None:
@@ -1271,14 +1298,19 @@ def build_parser() -> argparse.ArgumentParser:
     """Command line definition shared by ``main`` and the unit tests."""
     parser = argparse.ArgumentParser(
         prog="mrv1_mrv2_compare",
-        description="Collect and compare MRV1 vs MRV2 generations for one prompt set.",
+        description="Collect and compare baseline/candidate or historical MRV1/MRV2 generations.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=EXAMPLES,
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     collect = subparsers.add_parser("collect", help="replay a prompt set against one running server")
-    collect.add_argument("--backend", choices=BACKENDS, required=True, help="runner the server was started with")
+    collect.add_argument(
+        "--backend",
+        choices=BACKENDS,
+        required=True,
+        help="comparison leg (baseline/candidate), or a historical runner label (mrv1/mrv2)",
+    )
     collect.add_argument("--base-url", default=DEFAULT_BASE_URL, help=f"server root URL (default: {DEFAULT_BASE_URL})")
     collect.add_argument("--model", required=True, help="served model name")
     workload = collect.add_mutually_exclusive_group(required=True)
@@ -1301,8 +1333,8 @@ def build_parser() -> argparse.ArgumentParser:
     collect.set_defaults(handler=run_collect)
 
     compare = subparsers.add_parser("compare", help="compare two JSONL files produced by collect")
-    compare.add_argument("--a", required=True, help="JSONL collected with --backend mrv1")
-    compare.add_argument("--b", required=True, help="JSONL collected with --backend mrv2")
+    compare.add_argument("--a", required=True, help="JSONL collected with --backend baseline or mrv1")
+    compare.add_argument("--b", required=True, help="JSONL collected with --backend candidate or mrv2")
     compare.add_argument("--out", required=True, help="report path; .md writes Markdown, .json writes JSON")
     compare.add_argument(
         "--max-logprob-delta",

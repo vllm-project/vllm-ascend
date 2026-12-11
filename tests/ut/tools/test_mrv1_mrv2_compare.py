@@ -1447,3 +1447,85 @@ def test_ordinary_collection_rejects_missing_or_inconsistent_id_evidence(monkeyp
 
     assert not record["parsed_ok"] and "token_ids" in record["error"]
     assert "prompt_token_ids" not in record
+
+
+@pytest.mark.parametrize("backend", ["baseline", "candidate"])
+def test_current_comparison_labels_do_not_require_a_runner_switch(monkeypatch, backend):
+    monkeypatch.delenv(ENV_VAR, raising=False)
+    assert compare_tool.check_backend_env(backend) is None
+    monkeypatch.setenv(ENV_VAR, "unrelated inherited value")
+    assert compare_tool.check_backend_env(backend) is None
+
+
+def test_current_comparison_pair_reports_its_actual_labels(tmp_path):
+    left, right = write_pair(
+        tmp_path,
+        [make_record("p1", ["a", "b"], backend="baseline")],
+        [make_record("p1", ["a", "b"], backend="candidate")],
+    )
+    code, report = run_compare(tmp_path, left, right)
+    assert code == compare_tool.EXIT_OK
+    assert "BASELINE vs CANDIDATE" in report
+    assert "MRV1" not in report and "MRV2" not in report
+    result = compare_tool.compare_files(left, right, thresholds=compare_tool.Thresholds(min_comparable_positions=0))
+    data = compare_tool.report_to_dict(result, compare_tool.summarize(result))
+    assert (data["backend_a"], data["backend_b"]) == ("baseline", "candidate")
+
+
+@pytest.mark.parametrize(
+    "left_label,right_label",
+    [
+        ("candidate", "baseline"),
+        ("baseline", "baseline"),
+        ("mrv1", "candidate"),
+        ("baseline", "mrv2"),
+    ],
+)
+def test_comparison_rejects_swapped_or_mixed_modes(tmp_path, left_label, right_label):
+    left, right = write_pair(
+        tmp_path,
+        [make_record("p1", ["a"], backend=left_label)],
+        [make_record("p1", ["a"], backend=right_label)],
+    )
+    code, report = run_compare(tmp_path, left, right)
+    assert code == compare_tool.EXIT_MISMATCH
+    assert "expected backend" in report
+
+
+def test_one_archive_cannot_mix_historical_and_current_labels(tmp_path):
+    left, right = write_pair(
+        tmp_path,
+        [make_record("p1", ["a"], backend="mrv1"), make_record("p2", ["b"], backend="baseline")],
+        [make_record("p1", ["a"], backend="mrv2"), make_record("p2", ["b"], backend="candidate")],
+    )
+    code, report = run_compare(tmp_path, left, right)
+    assert code == compare_tool.EXIT_MISMATCH
+    assert "mixed comparison legs are invalid" in report
+
+
+def test_current_collector_writes_its_label_without_runner_env(tmp_path, monkeypatch):
+    monkeypatch.delenv(ENV_VAR, raising=False)
+    prompts = write_jsonl(tmp_path / "prompts.jsonl", [{"id": "p1", "prompt": "hello"}])
+    monkeypatch.setattr(
+        compare_tool,
+        "collect_one",
+        lambda request, payload, backend, url, timeout: make_record(request["id"], ["a"], backend=backend),
+    )
+    out = tmp_path / "baseline.jsonl"
+    assert (
+        compare_tool.main(
+            [
+                "collect",
+                "--backend",
+                "baseline",
+                "--model",
+                "current-model",
+                "--requests",
+                str(prompts),
+                "--out",
+                str(out),
+            ]
+        )
+        == compare_tool.EXIT_OK
+    )
+    assert json.loads(out.read_text())["backend"] == "baseline"

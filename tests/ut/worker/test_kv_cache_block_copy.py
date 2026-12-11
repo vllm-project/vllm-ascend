@@ -5,6 +5,18 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
 
+def test_copy_paired_hybrid_slot_does_not_replay_overlapping_state_views():
+    storage = torch.arange(4 * 128, dtype=torch.int32).reshape(4, 128)
+    main = storage.view(8, 64)
+    conv_state = storage[:, :32]
+    recurrent_state = storage[:, 32:64]
+    before = storage.clone()
+    copies = [KVCacheBlockCopy(src_block_id=1, dst_block_id=2), KVCacheBlockCopy(src_block_id=2, dst_block_id=1)]
+    copy_kv_cache_blocks_inplace([main, conv_state, recurrent_state], 4, copies)
+    assert torch.equal(storage[1], before[2])
+    assert torch.equal(storage[2], before[1])
+
+
 def test_copy_kv_cache_blocks_with_segmented_storage():
     """Each state segment must use its own leading block dimension."""
     num_blocks = 4
@@ -56,6 +68,26 @@ def test_copy_kv_cache_blocks_skips_none_entries():
     )
 
     torch.testing.assert_close(cache[2], before[0])
+
+
+@pytest.mark.parametrize("pairs", [[(1, 2)], [(1, 2), (1, 3)]])
+@pytest.mark.parametrize("stride", [6, 12], ids=["contiguous", "strided"])
+def test_copy_disjoint_pages_without_staging(monkeypatch, pairs, stride):
+    pages, kernel_blocks, payload = 4, 3, 6
+    storage = torch.arange(pages * kernel_blocks * stride)
+    rows = storage.view(pages, kernel_blocks, stride)
+    cache = rows.view(-1, stride)[:, :payload]
+    expected = rows.clone()
+    for source, destination in pairs:
+        expected[destination, :, :payload] = rows[source, :, :payload]
+
+    def fail_staging(*args, **kwargs):
+        pytest.fail("Disjoint pages do not need a source snapshot")
+
+    monkeypatch.setattr(torch, "stack", fail_staging)
+    copy_kv_cache_blocks_inplace([cache], pages, [KVCacheBlockCopy(*pair) for pair in pairs])
+
+    torch.testing.assert_close(rows, expected, rtol=0, atol=0)
 
 
 def test_copy_kv_cache_blocks_copies_complete_physical_pages():

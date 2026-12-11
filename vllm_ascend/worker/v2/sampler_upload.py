@@ -52,7 +52,7 @@ class _ReadOnlySamplerUpload:
 
 
 def enable_sampler_upload_reuse(sampler: Sampler | None) -> bool:
-    """Wrap the built-in read-only scalar buffers for the pinned GLM MRV2 path."""
+    """Wrap the built-in read-only scalar buffers for the standard GLM MRV2 path."""
     if (
         type(sampler) is not Sampler
         or sampler.trace_replay_state is not None
@@ -68,6 +68,10 @@ def enable_sampler_upload_reuse(sampler: Sampler | None) -> bool:
     buffers = [(owner, name, getattr(owner, name)) for owner in owners for name in _SAMPLER_BUFFERS[type(owner)]]
     if any(type(buffer) is not UvaBackedTensor for _, _, buffer in buffers):
         return False
+    sampling_states = sampler.sampling_states
+    draft_uses_temperature = sampling_states.draft_temperature is sampling_states.temperature
     for owner, name, buffer in buffers:
         setattr(owner, name, _ReadOnlySamplerUpload(buffer))
+    if draft_uses_temperature:
+        sampling_states.draft_temperature = sampling_states.temperature
     return True

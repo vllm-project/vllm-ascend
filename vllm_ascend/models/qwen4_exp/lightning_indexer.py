@@ -3,169 +3,150 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 #
-"""BF16 LightningIndexer adapter for Qwen3.8 QSA."""
+"""Unified LightningIndexerV2 adapter for Qwen3.8 QSA (BF16 and A5 FP8 E4M3)."""
 
 from __future__ import annotations
 
-import math
+from typing import Any, Protocol
 
 import torch
+from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
-from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
+from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
+from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
+
+from .c8_formats import QSAIndexerFormat
 
 _HEAD_DIM = 128
-_COMPRESS_RATIO = 4
-_TOKEN_TOPK = 2048
-_SUPPORTED_HEAD_COUNTS = (8, 16, 24, 32, 64)
 
 
-def is_qsa_lightning_cache_compatible(cache: torch.Tensor) -> bool:
-    """Return whether a dynamically sized QSA page satisfies the LI ABI."""
-    return bool(cache.ndim == 4 and cache.shape[0] > 0 and cache.shape[1] > 0 and cache.shape[2:] == (1, _HEAD_DIM))
+def quantize_indexer_rows(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """One FP32 dequantization scale per token and index head (A5 FP8 E4M3)."""
+    if rows.device.type == "npu" and rows.dtype == torch.bfloat16 and rows.ndim == 3 and rows.shape[-1] == _HEAD_DIM:
+        return quantize_qsa_indexer_rows(rows)
+    values = rows.float()
+    scale = values.abs().amax(dim=-1, keepdim=True) / torch.finfo(torch.float8_e4m3fn).max
+    scale = torch.where(scale == 0, 1.0, scale)
+    return (values / scale).to(torch.float8_e4m3fn), scale
 
 
-def _validate_request_boundaries(
+def indexer_cache_views(
+    packet: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return E4M3 key and FP32 scale views for planar or page-packed storage."""
+    if isinstance(packet, tuple):
+        keys, scales = packet
+        return keys, scales.squeeze(-1)
+    pages, states, heads, width = packet.shape
+    if heads != 1 or width != _HEAD_DIM + 4 or packet.dtype != torch.uint8:
+        raise ValueError("Invalid FP8 indexer cache packet")
+    if packet.storage_offset() % 4 or (pages > 1 and packet.stride(0) % 4):
+        raise ValueError("FP8 indexer cache packet must be 4-byte aligned")
+    page = packet.view(pages, states * width)
+    keys, scales = page.split((states * _HEAD_DIM, states * 4), dim=-1)
+    return keys.view(torch.float8_e4m3fn).view(pages, states, 1, _HEAD_DIM), scales.view(torch.float32).view(
+        pages, states, 1
+    )
+
+
+class QSAIndexerMetadataProtocol(Protocol):
+    """Metadata fields consumed by the Ascend sparse QSA implementation."""
+
+    num_actual_tokens: int
+    block_table: torch.Tensor
+    slot_mapping: torch.Tensor
+    token_to_req: torch.Tensor
+    logical_positions: torch.Tensor
+    query_start_loc: torch.Tensor
+    seq_lens: torch.Tensor
+
+
+def qsa_select_paged_tokens_lightning_v2(
     query: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    token_to_req: torch.Tensor,
-    sequence_lengths: torch.Tensor,
-) -> None:
-    """Validate structural request metadata without synchronizing the NPU."""
-    if query_start_loc.ndim != 1:
-        raise ValueError("QSA query_start_loc must be one-dimensional")
-    if query_start_loc.shape[0] != sequence_lengths.shape[0] + 1:
-        raise ValueError("QSA query_start_loc must have one boundary per request")
-    if token_to_req.shape != (query.shape[0],):
-        raise ValueError("QSA request mapping must match query rows")
-
-
-def qsa_select_paged_tokens_lightning(
-    query: torch.Tensor,
-    compressed_key_cache: torch.Tensor,
-    block_table: torch.Tensor,
-    token_to_req: torch.Tensor,
-    query_positions: torch.Tensor,
-    sequence_lengths: torch.Tensor,
-    query_start_loc: torch.Tensor,
+    compressed_key_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    attn_metadata: QSAIndexerMetadataProtocol,
     token_topk: int,
     compress_ratio: int,
     out: torch.Tensor | None = None,
+    *,
+    indexer_format: QSAIndexerFormat | None = None,
 ) -> torch.Tensor:
-    """Select compressed groups with BF16 LightningIndexer.
-
-    Every packed query row is represented as an independent TND sequence.
-    Request ownership and causal visibility come directly from QSA metadata;
-    neither decode length nor speculative-token count is used as a phase
-    heuristic.
-
-    The upstream 2051-column output ABI is preserved while the compact
-    515-column group selection occupies its prefix.
-    """
-    _validate_request_boundaries(
-        query,
-        query_start_loc,
-        token_to_req,
-        sequence_lengths,
-    )
-    if query.dtype != torch.bfloat16 or query.ndim != 3:
-        raise ValueError("QSA LightningIndexer query must be three-dimensional BF16")
-    if query.shape[1] > 64 or query.shape[2] != _HEAD_DIM:
-        raise ValueError("QSA LightningIndexer requires at most 64 heads of width 128")
-    if not is_qsa_lightning_cache_compatible(compressed_key_cache):
-        raise ValueError(
-            "QSA LightningIndexer requires a [pages,page_size,1,128] cache "
-            "with positive pages and page_size, "
-            f"got shape={tuple(compressed_key_cache.shape)} "
-            f"stride={compressed_key_cache.stride()}"
-        )
-    if compress_ratio != _COMPRESS_RATIO or token_topk != _TOKEN_TOPK:
-        raise ValueError("QSA LightningIndexer requires ratio=4 and token_topk=2048")
-    if block_table.ndim != 2 or sequence_lengths.shape != (block_table.shape[0],):
-        raise ValueError("QSA LightningIndexer request metadata has invalid shapes")
-    if query_positions.shape != token_to_req.shape:
-        raise ValueError("QSA LightningIndexer positions must match query rows")
-
+    """Select QSA groups with BF16 LightningIndexerV2 or FP8 QuantLightningIndexerV2."""
+    # CANN checks even singleton-axis strides strictly. Cache views may have
+    # an arbitrary stride on the size-one head axis; normalize metadata only,
+    # preserving storage, storage offset and the physical stride between pages.
+    if isinstance(compressed_key_cache, torch.Tensor):
+        compressed_key_cache = canonicalize_singleton_dim_strides(compressed_key_cache)
     rows = query.shape[0]
+    requests = attn_metadata.seq_lens.shape[0]
     output_width = token_topk + compress_ratio - 1
     if out is None:
         out = torch.empty((rows, output_width), dtype=torch.int32, device=query.device)
-    elif out.shape != (rows, output_width):
-        raise ValueError("QSA LightningIndexer output has an invalid shape")
+    out.fill_(-1)
     if not rows:
         return out
 
-    # Keep unused ABI columns deterministic; MTP copies complete rows.
-    out.fill_(-1)
+    # Register CANN Torch operators lazily in the executing worker.
+    import cann_ops_transformer  # noqa: F401
+
+    lengths = attn_metadata.seq_lens[:requests]
+    weights, cu_query, compressed_lengths, residual_lengths = prepare_qsa_lightning_v2_inputs(
+        query, lengths, attn_metadata.query_start_loc, compress_ratio
+    )
+    common: dict[str, Any] = dict(
+        cu_seqlens_q=cu_query,
+        seqused_k=compressed_lengths,
+        cmp_residual_k=residual_lengths,
+        layout_q="TND",
+        layout_k="PA_BBND",
+        mask_mode=3,
+        cmp_ratio=compress_ratio,
+    )
     block_topk = token_topk // compress_ratio
-    packed_width = block_topk + compress_ratio - 1
-    score_weight = 1.0 / math.sqrt(query.shape[2])
-    row_requests = token_to_req.to(torch.int64)
-    row_sequence_lengths = sequence_lengths[row_requests]
-    visible_groups = torch.minimum(
-        (query_positions + 1).floor_divide(compress_ratio),
-        row_sequence_lengths.floor_divide(compress_ratio),
-    ).to(torch.int32)
-    row_block_table = block_table[row_requests]
-    query_cu_seqlens = torch.arange(
-        1,
-        rows + 1,
-        dtype=torch.int32,
-        device=query.device,
+    fp8_quantized = (
+        indexer_format is QSAIndexerFormat.FP8_E4M3
+        or isinstance(compressed_key_cache, tuple)
+        or compressed_key_cache.dtype == torch.uint8
     )
-    original_heads = query.shape[1]
-    padded_heads = next(heads for heads in _SUPPORTED_HEAD_COUNTS if heads >= original_heads)
-    weights = torch.full(
-        (rows, original_heads),
-        score_weight,
-        dtype=query.dtype,
-        device=query.device,
-    )
-    if padded_heads != original_heads:
-        query = torch.cat(
-            (
-                query,
-                torch.zeros(
-                    (rows, padded_heads - original_heads, query.shape[2]),
-                    dtype=query.dtype,
-                    device=query.device,
-                ),
-            ),
-            dim=1,
-        )
-        weights = torch.cat(
-            (
-                weights,
-                torch.zeros(
-                    (rows, padded_heads - original_heads),
-                    dtype=query.dtype,
-                    device=query.device,
-                ),
-            ),
-            dim=1,
-        )
-    groups, _ = torch.ops.npu.npu_lightning_indexer.default(
+    quant_args: tuple[torch.Tensor, ...] = ()
+    quant_kwargs: dict[str, Any] = {}
+    ops = torch.ops.cann_ops_transformer
+    if fp8_quantized:
+        compressed_key_cache, key_scale = indexer_cache_views(compressed_key_cache)
+        query, query_scale = quantize_indexer_rows(query)
+        quant_args = (query_scale.squeeze(-1), key_scale)
+        quant_kwargs = {"quant_mode": 1}
+        metadata_op = ops.quant_lightning_indexer_metadata
+        indexer_op = ops.quant_lightning_indexer
+    else:
+        metadata_op = ops.lightning_indexer_metadata
+        indexer_op = ops.lightning_indexer
+
+    field = "qsa_quant_lightning_v2_metadata" if fp8_quantized else "qsa_lightning_v2_metadata"
+    metadata = getattr(attn_metadata, field, None)
+    if metadata is None or rows != attn_metadata.num_actual_tokens:
+        meta_kwargs = {"quant_mode": 1} if fp8_quantized else {}
+        metadata = metadata_op(query.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common)
+    groups, _ = indexer_op(
         query,
         compressed_key_cache,
         weights,
-        actual_seq_lengths_query=query_cu_seqlens,
-        actual_seq_lengths_key=visible_groups,
-        block_table=row_block_table,
-        layout_query="TND",
-        layout_key="PA_BSND",
-        sparse_count=block_topk,
-        sparse_mode=0,
-        pre_tokens=9223372036854775807,
-        next_tokens=9223372036854775807,
-        return_value=False,
+        *quant_args,
+        block_topk,
+        **quant_kwargs,
+        block_table=attn_metadata.block_table[:requests],
+        metadata=metadata,
+        return_value=0,
+        **common,
     )
-    groups = groups.squeeze(1)
+    packed_width = block_topk + compress_ratio - 1
     pack_qsa_group_indices_npu(
-        groups,
-        query_positions,
-        sequence_lengths,
-        token_to_req,
+        groups.squeeze(1),
+        attn_metadata.logical_positions[:rows],
+        lengths,
+        attn_metadata.token_to_req[:rows],
         compress_ratio,
         token_topk,
-        out[:, :packed_width],
+        out[:rows, :packed_width],
     )
     return out

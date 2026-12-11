@@ -1,0 +1,15 @@
+# Offline parser fixture; this is not a runnable model configuration.
+test_name: fixture
+model: org/model
+num_nodes: 2
+env_common: &env_common
+  VLLM_USE_V2_MODEL_RUNNER: "0"
+deployment:
+  - envs:
+      <<: *env_common
+    server_cmd: >
+      vllm serve org/model --port $SERVER_PORT --data-parallel-address $MASTER_IP
+  - envs:
+      <<: *env_common
+    server_cmd: >
+      vllm serve org/model --port $SERVER_PORT --headless --data-parallel-address $MASTER_IP

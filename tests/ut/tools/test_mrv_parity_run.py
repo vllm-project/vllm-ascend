@@ -14,9 +14,10 @@ import pytest
 
 from tools import mrv_parity_run as parity
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parent / "fixtures/mrv_legacy"
 GLM_DIR = "tests/e2e/cases/models/configs/GLM"
-DEPLOYMENT_CONFIG = f"{GLM_DIR}/GLM-5.2-W8A8C8-MTP-A5-dual-nodes.yaml"
+DEPLOYMENT_CONFIG = f"{GLM_DIR}/deployment.yaml"
 PROMPTS = (
     '{"id":"p1","prompt":"hello","max_tokens":4,"temperature":0}\n'
     '{"id":"p2","prompt":"world","max_tokens":4,"temperature":0}\n'
@@ -56,6 +57,11 @@ test_cases:
       - "--port"
       - "$SERVER_PORT"
 """
+
+
+@pytest.fixture(autouse=True)
+def _use_offline_carrier_fixtures(monkeypatch):
+    monkeypatch.setattr(parity, "REPO_ROOT", REPO_ROOT)
 
 
 def write_prompts(tmp_path: Path) -> Path:
@@ -426,10 +432,10 @@ def test_parse_variables_rejects_a_pair_without_a_name():
 
 
 def test_matches_slug_accepts_a_stem_or_a_suffix():
-    rel = f"{GLM_DIR}/GLM-5.2-W8A8C8-MTP-A5-dual-nodes.yaml"
-    assert parity.matches_slug(rel, "GLM-5.2-W8A8C8-MTP-A5-dual-nodes")
+    rel = f"{GLM_DIR}/deployment.yaml"
+    assert parity.matches_slug(rel, "deployment")
     assert parity.matches_slug(rel, rel)
-    assert not parity.matches_slug(rel, "GLM-5.2-W8A8C8-layerwise-PD")
+    assert not parity.matches_slug(rel, "external-PD")
 
 
 def test_stub_runner_lines_cover_the_three_modes():
@@ -600,14 +606,14 @@ def test_readiness_timeout_aborts_and_kills_the_server(tmp_path):
     assert not parity.port_is_open(port)
 
 
-def test_run_dry_run_on_a_real_config_writes_nothing(tmp_path, capsys):
+def test_run_dry_run_on_a_fixture_writes_nothing(tmp_path, capsys):
     data = tmp_path / "data"
     assert (
         parity.main(
             [
                 "run",
                 "--configs",
-                "glm-5.2-W4A8C8-DSpark-PCP",
+                "glm-fixture",
                 "--dest",
                 str(tmp_path / "dest"),
                 "--data-dir",
@@ -623,10 +629,10 @@ def test_run_dry_run_on_a_real_config_writes_nothing(tmp_path, capsys):
     assert payload["single_command_override"] is False
     assert payload["ignored_commands"] == {"mrv1": 0, "mrv2": 0}
     assert payload["unresolved_variables"] == []
-    assert payload["config_yaml"].endswith("glm-5.2-W4A8C8-DSpark-PCP.yaml")
+    assert payload["config_yaml"].endswith("glm-fixture.yaml")
     assert len(payload["backends"]) == 2
     assert payload["backends"][0]["env_overrides"]["SERVER_PORT"] == str(payload["backends"][0]["port"])
-    assert payload["backends"][0]["serve_command"].startswith("vllm serve Eco-Tech/GLM-5.2-w4a8c8")
+    assert " -m vllm.entrypoints.cli.main serve org/model" in payload["backends"][0]["serve_command"]
     assert not data.exists()
 
 
@@ -636,7 +642,7 @@ def test_run_dry_run_reports_missing_placeholders(tmp_path, capsys):
             [
                 "run",
                 "--configs",
-                "GLM-5.2-W8A8C8-layerwise-PD",
+                "external-PD",
                 "--dest",
                 str(tmp_path / "dest"),
                 "--data-dir",
@@ -750,7 +756,7 @@ def test_real_multi_command_dry_run_reports_the_truncation(tmp_path, capsys):
             [
                 "run",
                 "--configs",
-                "GLM-5.2-W8A8C8-MTP-A5-dual-nodes",
+                "deployment",
                 "--dest",
                 str(tmp_path / "dest"),
                 "--data-dir",
@@ -772,7 +778,7 @@ def test_allow_single_command_still_refuses_multi_node(tmp_path, capsys):
             [
                 "run",
                 "--configs",
-                "GLM-5.2-W8A8C8-MTP-A5-dual-nodes",
+                "deployment",
                 "--dest",
                 str(tmp_path / "dest"),
                 "--data-dir",
@@ -792,7 +798,7 @@ def test_allow_single_command_still_refuses_external_templates(tmp_path, capsys)
             [
                 "run",
                 "--configs",
-                "GLM-5.2-W8A8C8-layerwise-PD",
+                "external-PD",
                 "--dest",
                 str(tmp_path / "dest"),
                 "--data-dir",
@@ -807,10 +813,10 @@ def test_allow_single_command_still_refuses_external_templates(tmp_path, capsys)
 
 
 def test_pd_and_multinode_detection():
-    assert parity.is_pd_config("GLM-5.2-W8A8C8-layerwise-PD.yaml", "")
+    assert parity.is_pd_config("external-PD.yaml", "")
     assert parity.is_pd_config("x.yaml", "kv-transfer-config: {}")
     assert parity.is_pd_config("x.yaml", "env_prefill: &env_prefill")
-    assert not parity.is_pd_config("GLM-5.2-W8A8C8-MTP-A5-dual-nodes.yaml", "env_common: &env_common")
+    assert not parity.is_pd_config("deployment.yaml", "env_common: &env_common")
     assert parity.config_num_nodes("num_nodes: 4\nmodel: x\n") == 4
     assert parity.config_num_nodes("model: x\n") is None
     assert parity.single_command_problem("a.yaml", 1, None, None, False, True) is None
@@ -881,7 +887,7 @@ def test_real_layerwise_dry_run_lists_the_env_variable(tmp_path, capsys):
             [
                 "run",
                 "--configs",
-                "GLM-5.2-W8A8C8-layerwise-PD",
+                "external-PD",
                 "--dest",
                 str(tmp_path / "dest"),
                 "--data-dir",
@@ -980,7 +986,7 @@ def test_var_cannot_override_a_reserved_name(tmp_path, capsys):
     argv = [
         "run",
         "--configs",
-        "glm-5.2-W4A8C8-DSpark-PCP",
+        "glm-fixture",
         "--dest",
         str(tmp_path / "dest"),
         "--data-dir",
@@ -1104,89 +1110,6 @@ def test_collector_uses_first_http_alias_and_manifest_keeps_checkpoint(tmp_path,
     collects = [cmd["argv"] for cmd in manifest["commands"] if cmd["stage"] == "collect"]
     assert len(collects) == 2
     assert all(cmd[cmd.index("--model") + 1] == "glm-5.1" for cmd in collects)
-
-
-def test_glm_w4a8_dry_run_uses_the_local_checkpoint_for_serve_and_collect(tmp_path, capsys):
-    checkpoint = str(tmp_path / "GLM-5.1-w4a8")
-    result = parity.main(
-        [
-            "run",
-            "--configs",
-            "GLM5_1-W4A8-A2-MRV-parity",
-            "--dest",
-            str(tmp_path / "dest"),
-            "--data-dir",
-            str(tmp_path / "data"),
-            "--dry-run",
-            "--var",
-            f"GLM51_CHECKPOINT={checkpoint}",
-        ]
-    )
-    assert result == parity.EXIT_OK
-    plan = json.loads(capsys.readouterr().out)
-    assert not plan["unresolved_variables"]
-    for backend in plan["backends"]:
-        assert checkpoint in backend["serve_command"]
-        argv = backend["collect_argv"]
-        assert argv[argv.index("--model") + 1] == checkpoint
-        assert backend["child_env_subset"]["HCCL_DETERMINISTIC"] == "true"
-        assert backend["child_env_subset"]["VLLM_ASCEND_MRV2_SEEDED_SAMPLING"] == "1"
-
-
-def test_glm_w4a8_piecewise_plans_use_standard_scheduling_and_pinned_graph_sizes(tmp_path, capsys):
-    checkpoint = str(tmp_path / "GLM-5.1-w4a8")
-    prompt_file = REPO_ROOT / GLM_DIR / "GLM5_1-W4A8-A2-MRV-prompts.jsonl"
-    result = parity.main(
-        [
-            "run",
-            "--configs",
-            "GLM5_1-W4A8-A2-MRV-piecewise",
-            "--requests",
-            str(prompt_file),
-            "--var",
-            f"GLM51_CHECKPOINT={checkpoint}",
-            "--dest",
-            str(tmp_path / "configs"),
-            "--data-dir",
-            str(tmp_path / "results"),
-            "--dry-run",
-        ]
-    )
-    assert result == parity.EXIT_OK
-    plan = json.loads(capsys.readouterr().out)
-    assert not plan["unresolved_variables"]
-    assert [backend["backend"] for backend in plan["backends"]] == ["mrv1", "mrv2"]
-    for backend in plan["backends"]:
-        command = shlex.split(backend["serve_command"])
-        graph = json.loads(command[command.index("--compilation-config") + 1])
-        assert graph == {"cudagraph_mode": "PIECEWISE", "cudagraph_capture_sizes": [1, 2, 4]}
-        assert "--cudagraph-metrics" in command
-        assert "--scheduler-cls" not in command
-        assert "--long-prefill-token-threshold" not in command
-        assert "--async-scheduling" not in command
-        assert backend["child_env_subset"]["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
-        assert command[command.index("--max-num-batched-tokens") + 1] == "64"
-        assert command[command.index("--served-model-name") + 1 : command.index("--revision")] == ["glm-5.1"]
-        collect = backend["collect_argv"]
-        assert collect[collect.index("--model") + 1] == "glm-5.1"
-        assert str(prompt_file) in collect
-        assert backend["child_env_subset"]["VLLM_ASCEND_CANONICAL_SFA_INDICES"] == "1"
-        assert backend["child_env_subset"]["VLLM_ASCEND_UNFUSED_ADD_RMS_NORM"] == "1"
-        assert backend["child_env_subset"]["VLLM_ASCEND_MRV2_SEEDED_SAMPLING"] == "1"
-
-
-def test_glm_w4a8_qualification_fixture_covers_glm_and_generic_prompts():
-    path = REPO_ROOT / GLM_DIR / "GLM5_1-W4A8-A2-MRV-prompts.jsonl"
-    cases = [json.loads(line) for line in path.read_text().splitlines()]
-    repository_cases = [json.loads(line) for line in parity.DEFAULT_REQUESTS.read_text().splitlines()]
-    assert [row["id"] for row in cases[:4]] == ["greedy-zh", "greedy-en", "greedy-code", "sampled-en"]
-    assert all(row["max_tokens"] == 24 for row in cases)
-    assert {row["id"] for row in cases[4:]} == {f"matrix-{row['id']}" for row in repository_cases}
-    assert len(cases) == 16
-    assert sum(row["temperature"] == 0 for row in cases) == 10
-    assert all(row["seed"] is not None for row in cases if row["temperature"] > 0)
-    expected = [{**row, "id": f"matrix-{row['id']}", "max_tokens": 24} for row in repository_cases]
-    assert cases[4:] == expected
 
 
 def test_manifest_records_cli_identity_and_stub_warning(tmp_path, monkeypatch):
@@ -1464,6 +1387,7 @@ def test_signal_abort_during_load_plans_exits_cleanly(tmp_path, monkeypatch, cap
         raise parity.SignalAbort("terminated by SIGINT")
 
     monkeypatch.setattr(parity, "load_plans", explode)
+    monkeypatch.setattr(parity, "validate_historical_runtime", lambda root: None)
     code = parity.main(
         ["run", "--configs", "x", "--dest", str(tmp_path / "dest"), "--data-dir", str(tmp_path / "data")]
     )
@@ -1822,7 +1746,7 @@ def test_glm_mixed_dry_run_forwards_the_workload_to_both_backend_collectors(tmp_
             "run",
             "--glm-mixed",
             "--configs",
-            "GLM5_1-W4A8-A2-MRV-parity",
+            "test-cases",
             "--dest",
             str(tmp_path / "dest"),
             "--data-dir",
@@ -1839,3 +1763,179 @@ def test_glm_mixed_dry_run_forwards_the_workload_to_both_backend_collectors(tmp_
         cmd = lane["collect_argv"]
         assert "--glm-mixed" in cmd and "--requests" not in cmd
         assert cmd[cmd.index("--backend") + 1] == lane["backend"]
+
+
+def test_current_main_cannot_launch_a_historical_comparison(tmp_path, capsys):
+    assert (
+        parity.main(
+            [
+                "run",
+                "--repo-root",
+                str(PROJECT_ROOT),
+                "--configs",
+                "anything",
+                "--dest",
+                str(tmp_path / "copies"),
+                "--data-dir",
+                str(tmp_path / "results"),
+            ]
+        )
+        == parity.EXIT_INPUT_ERROR
+    )
+    assert "MRV1 is absent" in capsys.readouterr().err
+    assert not (tmp_path / "copies").exists()
+    assert not (tmp_path / "results").exists()
+
+
+def historical_layout(tmp_path):
+    runner = tmp_path / "vllm_ascend/worker/v1/model_runner.py"
+    runner.parent.mkdir(parents=True)
+    runner.write_text("# fixture\n")
+    return tmp_path
+
+
+def test_historical_runtime_rejects_another_revision(tmp_path, monkeypatch):
+    root = historical_layout(tmp_path)
+    monkeypatch.setattr(parity, "git_head", lambda path: "another-commit")
+    with pytest.raises(parity.InputError, match=parity.HISTORICAL_REPO_COMMIT):
+        parity.validate_historical_runtime(root)
+
+
+def test_historical_runtime_rejects_dirty_sources(tmp_path, monkeypatch):
+    root = historical_layout(tmp_path)
+    monkeypatch.setattr(
+        parity,
+        "git_head",
+        lambda path: parity.HISTORICAL_REPO_COMMIT if path == root else parity.HISTORICAL_VLLM_COMMIT,
+    )
+    monkeypatch.setattr(
+        parity.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, " M runtime.py", "")
+    )
+    with pytest.raises(parity.InputError, match="sources must be clean"):
+        parity.validate_historical_runtime(root)
+
+
+@pytest.mark.parametrize(
+    "version,source,returncode",
+    [
+        ("0.34.0", "selected", 0),
+        ("0.33.0", "other", 0),
+        ("0.33.0", "selected", 1),
+    ],
+)
+def test_historical_runtime_rejects_mismatched_python(tmp_path, monkeypatch, version, source, returncode):
+    root = historical_layout(tmp_path)
+    monkeypatch.setattr(
+        parity,
+        "git_head",
+        lambda path: parity.HISTORICAL_REPO_COMMIT if path == root else parity.HISTORICAL_VLLM_COMMIT,
+    )
+
+    def probe(argv, **kwargs):
+        if argv[0] == "git":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        plugin = str(root / "vllm_ascend/__init__.py") if source == "selected" else "/other/vllm_ascend/__init__.py"
+        return subprocess.CompletedProcess(
+            argv, returncode, json.dumps({"vllm_version": version, "plugin": plugin}), ""
+        )
+
+    monkeypatch.setattr(parity.subprocess, "run", probe)
+    with pytest.raises(parity.InputError, match="historical vLLM 0.33.0 environment"):
+        parity.validate_historical_runtime(root)
+
+
+def test_historical_runtime_probes_the_selected_checkout(tmp_path, monkeypatch):
+    root = historical_layout(tmp_path)
+    monkeypatch.setattr(
+        parity,
+        "git_head",
+        lambda path: parity.HISTORICAL_REPO_COMMIT if path == root else parity.HISTORICAL_VLLM_COMMIT,
+    )
+    calls = []
+
+    def probe(argv, **kwargs):
+        calls.append((argv, kwargs))
+        payload = {
+            "vllm_version": "0.33.0+cpu",
+            "plugin": str(root / "vllm_ascend/__init__.py"),
+            "vllm_source": str(root / "upstream"),
+            "torch_version": "2.10.0+cpu",
+            "torch_npu_version": "2.10.0.post7",
+            "native_extension": True,
+        }
+        return subprocess.CompletedProcess(argv, 0, "" if argv[0] == "git" else json.dumps(payload), "")
+
+    monkeypatch.setattr(parity.subprocess, "run", probe)
+    parity.validate_historical_runtime(root)
+    argv, kwargs = calls[-1]
+    assert argv[0] == sys.executable
+    assert kwargs["cwd"] == root
+    assert kwargs["env"]["PYTHONPATH"].split(os.pathsep)[0] == str(root)
+
+
+def test_historical_server_uses_selected_interpreter_and_plugin(tmp_path, monkeypatch):
+    no_http(monkeypatch)
+    plan = make_plan(tmp_path)
+    options = replace(make_options(tmp_path), repo_root=REPO_ROOT)
+    executor = FakeExecutor()
+    assert parity.execute_config(plan, options, executor) == parity.EXIT_OK
+    assert all(
+        command.startswith(shlex.quote(sys.executable) + " -m vllm.entrypoints.cli.main serve ")
+        for command, _ in executor.launches
+    )
+    assert all(env["PYTHONPATH"].split(os.pathsep)[0] == str(REPO_ROOT) for env in executor.launch_envs)
+    manifest = read_manifest(plan)
+    assert manifest["vllm_release_tag"] == "v0.33.0"
+    assert all(
+        backend["child_env_subset"]["PYTHONPATH"].split(os.pathsep)[0] == str(REPO_ROOT)
+        for backend in manifest["backends"].values()
+    )
+
+
+def test_pythonpath_cannot_override_historical_plugin_selection():
+    with pytest.raises(parity.InputError, match="reserved"):
+        parity.parse_variables(["PYTHONPATH=/another/plugin"])
+
+
+@pytest.mark.parametrize(
+    "mismatch,message",
+    [
+        ("upstream", "historical vLLM source checkout"),
+        ("torch_version", "torch 2.10.0"),
+        ("torch_npu_version", "torch-npu 2.10.0.post7"),
+        ("native_extension", "matching native plugin extension"),
+    ],
+)
+def test_historical_runtime_rejects_false_release_identity(tmp_path, monkeypatch, mismatch, message):
+    root = historical_layout(tmp_path)
+    identity = {
+        "vllm_version": "0.33.0",
+        "plugin": str(root / "vllm_ascend/__init__.py"),
+        "vllm_source": str(root / "upstream"),
+        "torch_version": "2.10.0+cpu",
+        "torch_npu_version": "2.10.0.post7",
+        "native_extension": True,
+    }
+    if mismatch == "native_extension":
+        identity[mismatch] = False
+    elif mismatch != "upstream":
+        identity[mismatch] = "another-version"
+    monkeypatch.setattr(
+        parity,
+        "git_head",
+        lambda path: parity.HISTORICAL_REPO_COMMIT
+        if path == root
+        else ("verified-main-with-stale-release-metadata" if mismatch == "upstream" else parity.HISTORICAL_VLLM_COMMIT),
+    )
+    monkeypatch.setattr(
+        parity.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv,
+            0,
+            "" if argv[0] == "git" else json.dumps(identity),
+            "",
+        ),
+    )
+    with pytest.raises(parity.InputError, match=message):
+        parity.validate_historical_runtime(root)

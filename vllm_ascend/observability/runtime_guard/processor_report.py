@@ -68,7 +68,7 @@ class RuntimeGuardReportMixin:
         if not should_dump_kv_on_rank():
             return
         cfg = self.runtime_config
-        remaining = cfg.manual_trigger_count()
+        remaining = cfg.manual_dump_remaining()
         if remaining <= 0:
             return
         if not cfg.dump_enabled():
@@ -87,7 +87,7 @@ class RuntimeGuardReportMixin:
 
         wave = self.wave_tracker.current_wave()
         arm_id = uuid4().hex
-        continuous = cfg.manual_trigger_continuous()
+        continuous = cfg.manual_dump_continuous()
         # Sequence for this wave (1-based) before consume bumps done.
         dump_seq = int(cfg.manual_dumps_done()) + 1 if not continuous else None
         target = cfg.manual_dump_target()
@@ -135,7 +135,7 @@ class RuntimeGuardReportMixin:
         if jobs:
             self._run_kv_dumps(jobs)
 
-        if cfg.consume_manual_trigger():
+        if cfg.consume_manual_dump():
             logger.info(
                 "[runtime_guard manual_trigger] manual_dump consumed done=%d target=%d",
                 cfg.manual_dumps_done(),
@@ -154,12 +154,14 @@ class RuntimeGuardReportMixin:
         if not write_report and action_override is None:
             return
         if alert.block_ids is None or not alert.block_ids:
+            start = self.wave_tracker.current_wave()
             alert.block_ids = block_ids_for_request(
                 self.runner,
                 alert.req_id,
                 alert.req_idx,
                 input_batch=self._last_input_batch,
             )
+            alert.block_ids_read_waves = (start, self.wave_tracker.current_wave())
         if arm_wave is not None:
             alert.wave = arm_wave
         elif alert.wave is None:
@@ -180,11 +182,13 @@ class RuntimeGuardReportMixin:
             scheduler_output=self._scheduler_output_for_step,
         )
         detail = io_mgr.merge_into_detail(detail, snap)
-        detail = self._enrich_detail_with_block_meta(
-            detail,
-            alert.req_id,
-            alert.req_idx,
-        )
+        # The next sample can append tokens while a repeat alert is queued.
+        if alert.incident_type == "token_repeat" and "output_token_count" in alert.detail:
+            end = alert.detail["output_token_count"]
+            detail["output_token_count"] = end
+            if snap.output_token_ids is not None and len(snap.output_token_ids) > end:
+                detail["output_token_ids"] = snap.output_token_ids[:end]
+        detail["block_ids"] = list(alert.block_ids)
         self.action_executor.handle(
             alert,
             detail=detail,
@@ -283,7 +287,7 @@ class RuntimeGuardReportMixin:
                 inject_manual_dump_kv=True,
             )
 
-        if consume and self.runtime_config.consume_manual_trigger():
+        if consume and self.runtime_config.consume_manual_dump():
             logger.info(
                 "[runtime_guard manual_trigger] manual_dump consumed done=%d target=%d",
                 self.runtime_config.manual_dumps_done(),

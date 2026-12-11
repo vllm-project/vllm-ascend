@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Isolate long sparse-attention prefills in the GLM parity configuration."""
+"""Isolate long sparse-attention prefills in the GLM precision configuration."""
 
 from itertools import chain, takewhile
 

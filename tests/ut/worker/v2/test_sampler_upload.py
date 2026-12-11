@@ -8,13 +8,9 @@ import numpy as np
 import pytest
 import torch
 
-from vllm_ascend.utils import vllm_version_is
-
 
 @pytest.fixture
 def sampler_upload():
-    if not vllm_version_is("0.33.0"):
-        pytest.skip("Sampler upload reuse is limited to the verified vLLM 0.33 API")
     from vllm_ascend.worker.v2 import sampler_upload
 
     return sampler_upload
@@ -74,6 +70,7 @@ def test_sampler_upload_reuse_validates_all_buffers_before_installing(sampler_up
         for cls in (sampler_upload.LogitBiasState, sampler_upload.PenaltiesState, sampler_upload.BadWordsState)
     ]
     sampler.logprob_token_ids_state = owners[sampler_upload.LogprobTokenIdsState]
+    sampler.sampling_states.draft_temperature = sampler.sampling_states.temperature
     original_temperature = sampler.sampling_states.temperature
     original_logprob_counts = sampler.logprob_token_ids_state.num_token_ids
     sampler.logprob_token_ids_state.num_token_ids = object()
@@ -84,5 +81,6 @@ def test_sampler_upload_reuse_validates_all_buffers_before_installing(sampler_up
     assert sampler_upload.enable_sampler_upload_reuse(sampler)
     installed = sampler.sampling_states.temperature
     assert isinstance(installed, sampler_upload._ReadOnlySamplerUpload)
+    assert sampler.sampling_states.draft_temperature is installed
     assert not sampler_upload.enable_sampler_upload_reuse(sampler)
     assert sampler.sampling_states.temperature is installed

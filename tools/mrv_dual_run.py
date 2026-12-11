@@ -14,7 +14,12 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-"""Offline planner for the MRV1/MRV2 dual runs of the pinned GLM E2E configs.
+"""Offline planner for historical MRV1/MRV2 GLM comparisons.
+
+Current main supports only MRV2. Use ``--repo-root`` to inspect a historical
+checkout with both runners; this planner does not restore MRV1 on current main.
+Small standalone carrier fixtures can also be inspected without a runtime.
+Real execution is guarded separately by ``mrv_parity_run.py``.
 
 ``VLLM_USE_V2_MODEL_RUNNER`` is read once per server process, so a parity run
 needs two launches whose configs pin it in opposite directions. The pinned GLM
@@ -231,6 +236,11 @@ def discover_configs(repo_root: Path) -> list[ConfigInfo]:
     readable pin would leave the copy carrying two contradictory values, so a
     silently incomplete parity matrix is worse than a failing command.
     """
+    if (repo_root / "vllm_ascend").is_dir() and not (repo_root / "vllm_ascend/worker/v1/model_runner.py").is_file():
+        raise InputError(
+            "this checkout has no MRV1 runtime; use --repo-root with the historical "
+            "7d7cceaa1 checkout. Current main cannot run an MRV1/MRV2 comparison"
+        )
     model_dir, feature_dir = repo_root / GLM_MODEL_CONFIG_DIR, repo_root / FEATURE_CONFIG_DIR
     paths = sorted(model_dir.glob("*.yaml")) if model_dir.is_dir() else []
     if feature_dir.is_dir():

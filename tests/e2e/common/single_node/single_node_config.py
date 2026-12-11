@@ -9,7 +9,7 @@ from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.kv_pool.config import KVPoolConfig, parse_kv_pool_config
 
-CONFIG_BASE_PATH = os.getenv("CONFIG_BASE_PATH") or "tests/e2e/cases/models/configs/Kimi"
+CONFIG_BASE_PATH = os.getenv("CONFIG_BASE_PATH") or "tests/SIT/cases/models/configs/Kimi"
 
 logger = logging.getLogger(__name__)
 
@@ -197,6 +197,14 @@ class SingleNodeConfigLoader:
                         f"pd_server_envs has {len(per_instance_envs)} entries "
                         f"pd_server_envs has {len(per_instance_envs)} entries but pd_server_cmds has {len(cmds)}"
                     )
+
+            test_content = case.get("test_content") or []
+            if "prefix_cache" in test_content and mode != "openai":
+                raise ValueError("prefix_cache test requires service_mode='openai'")
+            if "prefix_cache_args" in case:
+                from tests.e2e.common.prefix_cache import validate_prefix_cache_args
+
+                validate_prefix_cache_args(case["prefix_cache_args"])
 
     @classmethod
     def _parse_test_cases(cls, cases: list[dict[str, Any]]) -> list[SingleNodeConfig]:

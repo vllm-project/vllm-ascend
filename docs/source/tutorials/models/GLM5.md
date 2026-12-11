@@ -12,7 +12,7 @@ GLM-5 model has been discontinued since vLLM Ascend v0.30.0 and will no longer r
 
 [GLM-5.1](https://huggingface.co/zai-org/GLM-5.1) uses a Mixture-of-Experts (MoE) architecture and targets complex systems engineering and long-horizon agentic tasks.
 
-To use the latest features (e.g., PD separation, MTP), use a vLLM-Ascend release that supports GLM-5.1. The version of transformers needs to be 5.2.0 or later.
+To use the latest features (e.g., PD separation, MTP), use a vLLM Ascend release that supports GLM-5.1. The version of transformers needs to be 5.2.0 or later.
 
 This document will show the main verification steps of the model, including supported features, feature configuration, environment preparation, single-node and multi-node deployment, accuracy and performance evaluation.
 
@@ -45,11 +45,15 @@ If multi-node deployment is required, please follow the [Verify Multi-node Commu
 
 ### 4.1 Docker Image Installation
 
-You can use our official docker image to run GLM-5.1 directly.
+{% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
+You can use our official Docker image to run GLM-5.1 directly.
 
 === "950DT Products"
 
-    Start the docker image on each node.
+    Start the Docker image on each node.
 
     ```shell
 
@@ -57,31 +61,16 @@ You can use our official docker image to run GLM-5.1 directly.
     export NAME=vllm-ascend
 
     docker run --rm \
+    -e ASCEND_VISIBLE_DEVICES=0-7 \
     --name $NAME \
     --net=host \
     --shm-size=1g \
-    --device /dev/davinci0 \
-    --device /dev/davinci1 \
-    --device /dev/davinci2 \
-    --device /dev/davinci3 \
-    --device /dev/davinci4 \
-    --device /dev/davinci5 \
-    --device /dev/davinci6 \
-    --device /dev/davinci7 \
-    --device /dev/davinci_manager \
-    --device /dev/hisi_hdc \
-    --device /dev/ummu \
-    --device /dev/uburma \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-    -v /etc/ascend_install.info:/etc/ascend_install.info \
     -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
     -v /etc/hixlep/:/etc/hixlep/ \
     -v /root/.cache:/root/.cache \
     -v /usr/local/sbin:/usr/local/sbin \
-    -v /usr/local/dcmi:/usr/local/dcmi \
-    -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
     -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
-    -v /usr/bin/urma_admin:/usr/bin/urma_admin \
     -v /lib/route.conf:/lib/route.conf \
     -v /usr/lib64:/usr/lib64 \
     -itd $IMAGE bash
@@ -97,36 +86,13 @@ You can use our official docker image to run GLM-5.1 directly.
     export NAME=vllm-ascend
 
     # Run the container using the defined variables
-    # Note: If you are running bridge network with docker, please expose available ports for multiple nodes communication in advance
+    # Note: If you are running bridge network with Docker, please expose available ports for multiple nodes communication in advance
     docker run --rm \
+    -e ASCEND_VISIBLE_DEVICES=0-15 \
     --name $NAME \
     --net=host \
     --shm-size=1g \
-    --device /dev/davinci0 \
-    --device /dev/davinci1 \
-    --device /dev/davinci2 \
-    --device /dev/davinci3 \
-    --device /dev/davinci4 \
-    --device /dev/davinci5 \
-    --device /dev/davinci6 \
-    --device /dev/davinci7 \
-    --device /dev/davinci8 \
-    --device /dev/davinci9 \
-    --device /dev/davinci10 \
-    --device /dev/davinci11 \
-    --device /dev/davinci12 \
-    --device /dev/davinci13 \
-    --device /dev/davinci14 \
-    --device /dev/davinci15 \
-    --device /dev/davinci_manager \
-    --device /dev/devmm_svm \
-    --device /dev/hisi_hdc \
-    -v /usr/local/dcmi:/usr/local/dcmi \
     -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-    -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-    -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-    -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-    -v /etc/ascend_install.info:/etc/ascend_install.info \
     -v /root/.cache:/root/.cache \
     -it $IMAGE bash
     ```
@@ -139,26 +105,11 @@ You can use our official docker image to run GLM-5.1 directly.
 
     export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
     docker run --rm \
+        -e ASCEND_VISIBLE_DEVICES=0-7 \
         --name vllm-ascend \
         --shm-size=1g \
         --net=host \
-        --device /dev/davinci0 \
-        --device /dev/davinci1 \
-        --device /dev/davinci2 \
-        --device /dev/davinci3 \
-        --device /dev/davinci4 \
-        --device /dev/davinci5 \
-        --device /dev/davinci6 \
-        --device /dev/davinci7 \
-        --device /dev/davinci_manager \
-        --device /dev/devmm_svm \
-        --device /dev/hisi_hdc \
-        -v /usr/local/dcmi:/usr/local/dcmi \
         -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-        -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-        -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-        -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-        -v /etc/ascend_install.info:/etc/ascend_install.info \
         -v /root/.cache:/root/.cache \
         -it $IMAGE bash
     ```
@@ -169,7 +120,7 @@ You can use our official docker image to run GLM-5.1 directly.
 
 ### 4.2 Source Code Installation
 
-In addition, if you don't want to use the docker image as above, you can also build all from source:
+In addition, if you don't want to use the Docker image as above, you can also build all from source:
 
 - Install `vllm-ascend` from source, refer to [installation](../../getting_started/installation.md).
 
@@ -181,7 +132,7 @@ If you want to deploy multi-node environment, you need to set up environment on 
 
 === "950DT Products"
 
-    - Quantized model `GLM-5.1-w4a4c8-mxfp4` can be deployed on 1 950DT Product (96GB × 8) .
+    - Quantized model `GLM-5.1-w4a4c8-mxfp4` can be deployed on 1 950DT Product (96GB × 8).
 
     Run the following script to execute online inference.
 
@@ -201,7 +152,6 @@ If you want to deploy multi-node environment, you need to set up environment on 
     export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_SOCKET_IFNAME=$nic_name
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-    export DYNAMIC_EPLB="true"
     export GLOO_SOCKET_IFNAME=$nic_name
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
@@ -233,12 +183,12 @@ If you want to deploy multi-node environment, you need to set up environment on 
     --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
     --hf-overrides '{"use_index_cache": true, "index_topk_freq": 4}' \
     --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}' \
-    --additional-config '{"enable_cpu_binding": "True", "multistream_overlap_shared_expert": "True", "eplb_config": {"dynamic_eplb": true, "expert_heat_collection_interval": 50, "algorithm_execution_interval": 5, "eplb_policy_type": 2, "num_redundant_experts": 0}, "enable_flashcomm1": true}'
+    --additional-config '{"enable_cpu_binding": "True", "multistream_overlap_shared_expert": "True", "enable_flashcomm1": true}'
     ```
 
 === "A3 series"
 
-    - Quantized model `glm-5.1-w4a8` can be deployed on 1 Atlas 800 A3 (128GB × 8) .
+    - Quantized model `GLM-5.1-w4a8` can be deployed on 1 Atlas 800 A3 (128GB × 8).
 
     Run the following script to execute online inference.
 
@@ -277,7 +227,7 @@ If you want to deploy multi-node environment, you need to set up environment on 
 
 === "A2 series"
 
-    - Quantized model `glm-5.1-w4a8` can be deployed on 1 Atlas 800 A2 (64GB × 8) .
+    - Quantized model `GLM-5.1-w4a8` can be deployed on 1 Atlas 800 A2 (64GB × 8).
 
     Run the following script to execute online inference.
 
@@ -328,19 +278,18 @@ Only the key parameters specific to this model/scenario are described below. `ma
 **Key `--additional-config` fields:**
 
 - `"enable_flashcomm1": true`: Enables FlashComm optimization to reduce communication overhead (mainly benefits the prefill path). With FlashComm enabled, `layer_sharding` cannot include `o_proj`.
-- `"enable_mlapo": true`: Enables the MLA preprocess fusion operator (MlaPreprocessOperation). Enabled by default for w8a8 models — significantly improves Decode performance but consumes more NPU memory; set `"enable_mlapo": false` if memory is a priority. Recommended for w8a8; w4a8 may not benefit.
-- `"enable_balance_scheduling": true`: Enables balance scheduling to improve output throughput and reduce TPOT in the v1 scheduler.
+- `"enable_balance_scheduling": true`: Deprecated as of v0.33.0 and planned for removal in a future release. Enabled configurations remain active with a startup warning. Set `scheduler_config.enable_balance_scheduling=false` and remove the legacy top-level key to disable the global admission gate across DP ranks. This can change throughput, TTFT, and TPOT; remeasure them for your workload. See [RFC #23229](https://github.com/vllm-project/vllm-ascend/issues/23229).
 
 **Performance tuning notes for single-node:**
 
 - For low-latency scenarios, use `dp1tp16` (data-parallel-size 1, tensor-parallel-size 16) and consider reducing `--max-num-seqs` and `--max-num-batched-tokens`.
 - For high-throughput scenarios, increase `--max-num-seqs` and enable `--enable-prefix-caching`.
 - For long-context scenarios (e.g., 200k), use w4a8 weight (more memory for KV cache) and set `--max-model-len` to the desired context length. Consider enabling `--enable-chunked-prefill`.
-- If you encounter OOM, reduce `--gpu-memory-utilization`, `--max-num-seqs`, or `--max-model-len`. Disabling `"enable_mlapo"` can also reduce memory usage (at the cost of performance).
+- If you encounter OOM, reduce `--gpu-memory-utilization`, `--max-num-seqs`, or `--max-model-len`.
 
 ### 5.2 Multi-node Deployment
 
-If you want to deploy multi-node environment, you need to verify multi-node communication according to [verify multi-node communication environment](../../getting_started/installation.md#installation-multi-node-interconnect).
+If you want to deploy multi-node environment, you need to verify multi-node communication according to [Verify Multi-node Communication Environment](../../getting_started/installation.md#installation-multi-node-interconnect).
 
 Common Issues Tip: If you encounter issues, Refer to [FAQs](../../faqs.md).
 
@@ -390,7 +339,7 @@ Common Issues Tip: If you encounter issues, Refer to [FAQs](../../faqs.md).
     --async-scheduling \
     --kv-cache-dtype int8 \
     --attention_config.indexer_kv_dtype int8 \
-    --additional-config '{"enable_balance_scheduling": true, "ascend_compilation_config": {"fuse_muls_add": true}, "enable_flashcomm1": true, "enable_fused_mc2": true, "enable_mlapo": true}' \
+    --additional-config '{"enable_balance_scheduling": true, "ascend_compilation_config": {"fuse_muls_add": true}, "enable_flashcomm1": true, "enable_fused_mc2": true}' \
     --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
     --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp","enforce_eager":true}'
     ```
@@ -438,7 +387,7 @@ Common Issues Tip: If you encounter issues, Refer to [FAQs](../../faqs.md).
     --async-scheduling \
     --kv-cache-dtype int8 \
     --attention_config.indexer_kv_dtype int8 \
-    --additional-config '{"enable_balance_scheduling": true, "ascend_compilation_config": {"fuse_muls_add": true}, "enable_flashcomm1": true, "enable_fused_mc2": true, "enable_mlapo": true}' \
+    --additional-config '{"enable_balance_scheduling": true, "ascend_compilation_config": {"fuse_muls_add": true}, "enable_flashcomm1": true, "enable_fused_mc2": true}' \
     --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
     --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp","enforce_eager":true}'
     ```
@@ -545,8 +494,8 @@ In addition to all single-node parameters described in [Single-Node Online Deplo
 **Network and data parallel configuration:**
 
 - `HCCL_IF_IP`, `GLOO_SOCKET_IFNAME`, `HCCL_SOCKET_IFNAME`: Network interface configuration for multi-node communication. Set `nic_name` to the network interface name (obtained via `ifconfig`) and `local_ip` to the current node's IP address. These must be correctly configured on each node for successful multi-node communication.
-- `--data-parallel-size`: Total number of data parallel ranks across all nodes. For 2-node deployment, typically set to `2`.
-- `--data-parallel-size-local`: Number of data parallel ranks on the current node. Usually set to `1` (one DP rank per node).
+- `--data-parallel-size`: Total number of data parallel ranks across all nodes. Use `2` for the A2 two-node deployment and `8` for the A3 two-node deployment.
+- `--data-parallel-size-local`: Number of data parallel ranks on the current node. Use `1` for the A2 DP2 deployment and `4` for the A3 DP8 deployment.
 - `--data-parallel-address`: IP address of the data parallel master node (node 0). Must match the `local_ip` of the master node.
 - `--data-parallel-rpc-port`: RPC port for data parallel master communication. Must be the same across all nodes.
 - `--headless`: Indicates this is a non-master node. Do not use on node 0.
@@ -554,7 +503,7 @@ In addition to all single-node parameters described in [Single-Node Online Deplo
 
 **Multi-node performance tuning:**
 
-- For low-latency multi-node scenarios, keep `--data-parallel-size-local 1` to minimize cross-node communication.
+- Keep `--data-parallel-size-local` consistent with the selected topology; changing it also changes the number of engines and device allocation per node.
 - `--max-num-seqs` should be tuned based on available KV cache memory after model loading. For the w8a8c8 198K scenarios on A3, `6` is a starting point for the high-throughput layout and `16` for the low-latency layout. These layouts use different parallelism and have different per-engine KV cache capacity; their sequence counts are not directly comparable. For w4a8 on A2 multi-node with long context, start with `2` and increase if memory permits.
 - All nodes in a multi-node deployment must use identical `--tensor-parallel-size`, `--enable-expert-parallel`, and model weight path configurations.
 
@@ -573,9 +522,7 @@ In the PD disaggregation scenario, Mooncake is used as the KV cache transfer con
 
 #### 5.3.1 Prefill-Decode Disaggregation (950DT Products)
 
-Before you start, please
-
-prepare the script `launch_online_dp.py` on each node:
+Before you start, please prepare the script `launch_online_dp.py` on each node:
 
 ```python
 import argparse
@@ -980,9 +927,7 @@ Once the preparation is done, you can start the server with the following comman
 
 The high-throughput (198K context) scenario is validated on 4 Atlas 800 A3 (128GB × 8): 2 prefill nodes (`PP2 TP1 PCP16`, 78 layers partitioned as `41/37`, one PP rank per node) and 2 decode nodes (`DP8 TP4`, 4 DP ranks per node). The same scripts serve both the high-throughput and low-latency cases.
 
-Before you start, please
-
-prepare the script `launch_online_dp.py` on each node:
+Before you start, please prepare the script `launch_online_dp.py` on each node:
 
 ```python
 import argparse
@@ -1069,7 +1014,8 @@ if __name__ == "__main__":
         node_rank=0
 
         export VLLM_PP_LAYER_PARTITION="41,37"
-        export HCCL_BUFFSIZE=400
+        export HCCL_BUFFSIZE=2400
+        export VLLM_USE_V2_MODEL_RUNNER=1
         export HCCL_IF_IP=$local_ip
         export HCCL_OP_EXPANSION_MODE="AIV"
         export HCCL_SOCKET_IFNAME=$nic_name
@@ -1113,7 +1059,7 @@ if __name__ == "__main__":
             "kv_port": "30000",
             "kv_connector_extra_config": {
                 "use_ascend_direct": true,
-                "prefill": {"dp_size": 1, "pp_size": 2, "tp_size": 16, "pp_layer_partition": "41,37"},
+                "prefill": {"dp_size": 1, "pp_size": 2, "tp_size": 1, "pcp_size": 16, "pp_layer_partition": "41,37"},
                 "decode": {"dp_size": 8, "tp_size": 4}
             }
         }'
@@ -1131,7 +1077,8 @@ if __name__ == "__main__":
         node_rank=1
 
         export VLLM_PP_LAYER_PARTITION="41,37"
-        export HCCL_BUFFSIZE=400
+        export HCCL_BUFFSIZE=2400
+        export VLLM_USE_V2_MODEL_RUNNER=1
         export HCCL_IF_IP=$local_ip
         export HCCL_OP_EXPANSION_MODE="AIV"
         export HCCL_SOCKET_IFNAME=$nic_name
@@ -1175,7 +1122,7 @@ if __name__ == "__main__":
             "kv_port": "30000",
             "kv_connector_extra_config": {
                 "use_ascend_direct": true,
-                "prefill": {"dp_size": 1, "pp_size": 2, "tp_size": 16, "pp_layer_partition": "41,37"},
+                "prefill": {"dp_size": 1, "pp_size": 2, "tp_size": 1, "pcp_size": 16, "pp_layer_partition": "41,37"},
                 "decode": {"dp_size": 8, "tp_size": 4}
             }
         }'
@@ -1217,7 +1164,7 @@ if __name__ == "__main__":
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-            --additional-config '{"ascend_compilation_config": {"fuse_muls_add": true}, "recompute_scheduler_enable": true, "multistream_overlap_shared_expert": true, "enable_fused_mc2": true, "enable_mlapo": true}' \
+            --additional-config '{"ascend_compilation_config": {"fuse_muls_add": true}, "recompute_scheduler_enable": true, "multistream_overlap_shared_expert": true, "enable_fused_mc2": true}' \
             --trust-remote-code \
             --max-num-seqs 32 \
             --gpu-memory-utilization 0.92 \
@@ -1233,7 +1180,7 @@ if __name__ == "__main__":
             "kv_port": "30200",
             "kv_connector_extra_config": {
                 "use_ascend_direct": true,
-                "prefill": {"dp_size": 1, "pp_size": 2, "tp_size": 16, "pp_layer_partition": "41,37"},
+                "prefill": {"dp_size": 1, "pp_size": 2, "tp_size": 1, "pcp_size": 16, "pp_layer_partition": "41,37"},
                 "decode": {"dp_size": 8, "tp_size": 4}
             }
         }'
@@ -1275,7 +1222,7 @@ if __name__ == "__main__":
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-            --additional-config '{"ascend_compilation_config": {"fuse_muls_add": true}, "recompute_scheduler_enable": true, "multistream_overlap_shared_expert": true, "enable_fused_mc2": true, "enable_mlapo": true}' \
+            --additional-config '{"ascend_compilation_config": {"fuse_muls_add": true}, "recompute_scheduler_enable": true, "multistream_overlap_shared_expert": true, "enable_fused_mc2": true}' \
             --trust-remote-code \
             --max-num-seqs 32 \
             --gpu-memory-utilization 0.92 \
@@ -1291,7 +1238,7 @@ if __name__ == "__main__":
             "kv_port": "30200",
             "kv_connector_extra_config": {
                 "use_ascend_direct": true,
-                "prefill": {"dp_size": 1, "pp_size": 2, "tp_size": 16, "pp_layer_partition": "41,37"},
+                "prefill": {"dp_size": 1, "pp_size": 2, "tp_size": 1, "pcp_size": 16, "pp_layer_partition": "41,37"},
                 "decode": {"dp_size": 8, "tp_size": 4}
             }
         }'
@@ -1332,7 +1279,7 @@ Once the preparation is done, you can start the server with the following comman
 
 #### 5.3.3 Request Forwarding and Key Parameter Descriptions
 
-To set up request forwarding, run the following script on any machine. You can get the proxy program in the repository's examples: [load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
+To set up request forwarding, run the following script on any machine. You can get the proxy program in the repository's examples: [load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py).
 
 **950DT Products:**
 
@@ -1413,12 +1360,11 @@ In addition to the single-node and multi-node parameters described above, the fo
 
 **Prefill node-specific configurations:**
 
-- `--additional-config '{"enable_fused_mc2": true}'`: Enables fused MC2 operators (`dispatch_ffn_combine`/`mega_moe`) to optimize MoE communication. Constraints: `dispatch_ffn_combine` only for w8a8 and EP≤32; `mega_moe` works for w8a8/w4a8/bf16 with EP≤64. Both are incompatible with MTP and dynamic EPLB.
-- `--prefill-context-parallel-size`: Enables PCP on prefill nodes to accelerate long-context prefill. Required for handling prompts up to 128K tokens.
+- `--additional-config '{"enable_fused_mc2": true}'`: Enables fused MC2 operators (`dispatch_ffn_combine`/`mega_moe`) to optimize MoE communication. Constraints: `dispatch_ffn_combine` only for w8a8 and EP≤32; `mega_moe` works for w8a8/w4a8/bf16 with EP≤64. Both are incompatible with MTP. For EPLB compatibility and validation limits, see [EPLB weight formats](../../user_guide/feature_guide/expert_parallelism_load_balancer.md#weight-formats).
+- `--prefill-context-parallel-size`: Enables PCP on prefill nodes to accelerate long-context prefill. Required for handling prompts up to 128k tokens.
 
 **Decode node-specific configurations:**
 
-- `--additional-config '{"enable_mlapo": true}'`: Enables MLA preprocess operation fusion on decode nodes to significantly improve decode performance. Consumes more NPU memory. In PD scenarios, enable MLAPO only on decode nodes.
 - On decode nodes, size `--max-num-batched-tokens` for both active sequences and MTP speculative tokens, rather than matching it to `--max-num-seqs`. The scripts use a budget of `164` tokens for `32` sequences on A3 and `240` tokens for `60` sequences on 950DT Products, with three speculative tokens per sequence.
 - `--additional-config '{"recompute_scheduler_enable": true}'`: Enables the recomputation scheduler. When decode node KV cache is insufficient, requests are sent back to prefill nodes for KV cache recomputation. In this deployment: `true` on decode nodes; on prefill nodes `true` in the 950DT Products scenario and `false` in the A3 scenario (see the scripts above).
 
@@ -1452,7 +1398,7 @@ curl http://<node0_ip>:<port>/v1/chat/completions \
 Expected Result:
 
 ```shell
-{"id": "chatcmlib-bc44ad093dec79a2", "object": "chat.completion", "created": "1770903266", "model": "glm-5.1", "choices": [{ "index": 0, "message": {"role": "assistant", "content": "The future of AI is not one thing, but a convergence of several powerful trends.", "annotations": "null", "audio": "null", "function_call": "null", "tool_calls": [], "reasoning": "null"}, "logprobs": "null", "finish_reason": "length", "stop_reason": "null", "token_ids": null}], "service_tier": "null", "system fingerprint": "null", "usage": {"prompt_tokens": 5, "total_tokens": 20, "completion_tokens": 15, "prompt_tokens_details": null}, "prompt_logprobs": "null", "prompt_token_ids": "null", "kv_transfer_params": null}
+{"id": "chatcmpl-bc44ad093dec79a2", "object": "chat.completion", "created": "1770903266", "model": "glm-5.1", "choices": [{ "index": 0, "message": {"role": "assistant", "content": "The future of AI is not one thing, but a convergence of several powerful trends.", "annotations": "null", "audio": "null", "function_call": "null", "tool_calls": [], "reasoning": "null"}, "logprobs": "null", "finish_reason": "length", "stop_reason": "null", "token_ids": null}], "service_tier": "null", "system_fingerprint": "null", "usage": {"prompt_tokens": 5, "total_tokens": 20, "completion_tokens": 15, "prompt_tokens_details": null}, "prompt_logprobs": "null", "prompt_token_ids": "null", "kv_transfer_params": null}
 ```
 
 ## 7 Accuracy Evaluation
@@ -1463,44 +1409,62 @@ Expected Result:
 
 2. After execution, you can get the result.
 
-### 7.2 Comparing model runners on one Atlas A2 node
+### 7.2 GLM-5.1 W4A8 validation on one Atlas A2 node
 
-The single-node W4A8 parity configuration uses eight 64 GiB Ascend 910B3 NPUs with TP8, DP1 and expert parallelism. It serves up to four sequences with an 8192-token context limit, including generated tokens. Both runners use the same seeded sampler, separate residual addition and RMS normalization, and canonical ordering of sparse attention indices. Both runners compile PIECEWISE graphs with capture sizes 1, 2, 4, 32, 33 and 64 and record graph metrics. Prefix caching and speculative decoding are disabled.
+Current main supports Model Runner V2 only. The [single-node configuration](https://github.com/vllm-project/vllm-ascend/blob/main/tests/SIT/cases/models/configs/GLM/GLM5_1-W4A8-A2-exclusive-piecewise.yaml) targets eight 64 GiB Ascend 910B3 NPUs with TP8, DP1 and expert parallelism. It compiles PIECEWISE graphs for capture sizes 1, 2, 4, 32, 33 and 64, allows four sequences with an 8192-token context limit, and uses a 64-token batch budget. Prefix caching and speculative decoding are disabled.
 
-The `GLM5_1-W4A8-A2-MRV-prefill-replay` configuration is the reference for the recorded parity and performance runs. It enables `TASK_QUEUE_ENABLE=1`, uses a 64-token batch budget and isolates ordinary text prefills longer than the model's sparse index limit of 2048 tokens. Each long prefill step serves one request. Long requests take turns, and ready requests can still decode together. Prefill isolation can increase time to first token when several long requests arrive together. The `GLM5_1-W4A8-A2-MRV-exclusive` configuration captures only sizes 1, 2 and 4; it is a separate scheduler comparison and does not reproduce the reference prefill graph coverage. The `GLM5_1-W4A8-A2-MRV-piecewise` configuration uses the standard scheduler for comparison.
+The optional exclusive scheduler isolates ordinary text prefills longer than the model's sparse index limit (2048 tokens for this checkpoint). Long requests take turns with ordinary requests, while ready requests can decode together. This can increase time to first token when several long prompts arrive together. The scheduler requires the configuration's batch budget, sequence limit and topology; it rejects unsupported prefix caching, speculative decoding, connector and other scheduling combinations.
 
-Use the local `Eco-Tech/GLM-5.1-w4a8` snapshot at revision `9e6baebede169f2daee1d1d73850c3cc479c75d4`. The reference environment uses vLLM 0.33.0 at `4ba787ec9959e566d3b587a796dff07673324da5`, PyTorch 2.10.0+cpu, torch-npu 2.10.0.post7 and CANN 9.2.1. Activate CANN and ATB, then expose the matching custom operator package and native plugin library. Run from the vLLM Ascend repository root.
+The configuration opts into `precision_config.unfused_add_rms_norm` and `precision_config.canonical_sfa_indices` through `--additional-config`, and sets `ascend_compilation_config.fuse_norm_quant` to false. These precision options do not replace the current sampler or establish token parity with a previous vLLM version. See [Additional Configuration](../../user_guide/configuration/additional_config.md) for their defaults and scope.
+
+Install main with the vLLM revision in `.github/vllm-main-verified.commit`, CANN and matching custom operators as described above. The configuration uses `Eco-Tech/GLM-5.1-w4a8` at revision `9e6baebede169f2daee1d1d73850c3cc479c75d4`. To use a local snapshot, copy the YAML outside the checkout and change its `model` field to that snapshot path. From the current checkout, run the completion smoke test:
 
 ```bash
+CONFIG_BASE_PATH=tests/SIT/cases/models/configs/GLM \
+CONFIG_YAML_PATH=GLM5_1-W4A8-A2-exclusive-piecewise.yaml \
+python -m pytest -sv tests/e2e/common/single_node/test_single_node.py
+```
+
+This checks service startup and completion output. For output comparisons between separately launched current servers, collect each leg with `tools/mrv1_mrv2_compare.py collect --backend baseline` or `--backend candidate`, then pass those archives to `compare --a baseline.jsonl --b candidate.jsonl --out comparison.md`. These labels compare API responses independently of runner selection and do not require the old runner environment variable. Use `--help` for the endpoint, model, prompt and output arguments. Generated token IDs are required for exact token evidence, and logprobs are aligned by ID. Decoded text is retained for display. Compare throughput and latency under the same input lengths, output budgets and concurrency, retaining the server logs, runtime versions and graph metrics.
+
+#### Replaying the historical two-runner comparison
+
+The historical MRV1/MRV2 experiment belongs to vLLM Ascend commit `7d7cceaa1c779a5dafe6c0481f1db398f2ae6914`, with vLLM 0.33.0 at `4ba787ec9959e566d3b587a796dff07673324da5`, PyTorch 2.10.0+cpu, torch-npu 2.10.0.post7 and CANN 9.2.1. Its seeded sampler and environment switches belong to that checkout. Current main does not reproduce the historical numerical results, and setting its old runner switch does not restore MRV1.
+
+Keep the historical checkout separate and activate that historical Python environment, CANN, ATB and the matching native plugin/custom operator libraries before running it. The tools in the current checkout accept `--repo-root` to select the old configuration and plugin sources. A real dual run requires the exact historical plugin and vLLM source commits, clean plugin runtime sources, PyTorch 2.10.0+cpu, torch-npu 2.10.0.post7 and the matching native plugin extension. Build the historical plugin in that checkout so its Python package can find `vllm_ascend_C` and custom operator assets; `LD_LIBRARY_PATH` alone cannot expose an extension from another installation. Both servers use that selected checkout and the active Python interpreter.
+
+```bash
+current_checkout=$PWD
+legacy_checkout=/path/to/vllm-ascend-25718-history
+git worktree add --detach "$legacy_checkout" 7d7cceaa1c779a5dafe6c0481f1db398f2ae6914
+# With the historical dependencies and CANN/ATB environment already activated:
+python -m pip install --no-deps --no-build-isolation -e "$legacy_checkout"
 export GLM51_CHECKPOINT=/path/to/GLM-5.1-w4a8
-export ASCEND_PLUGIN_LIB_DIR=/path/to/installed/vllm_ascend
+export ASCEND_PLUGIN_LIB_DIR="$legacy_checkout/vllm_ascend"
 vendor="$ASCEND_PLUGIN_LIB_DIR/_cann_ops_custom/vendors/custom_transformer"
 export ASCEND_CUSTOM_OPP_PATH="$vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
 export LD_LIBRARY_PATH="$ASCEND_PLUGIN_LIB_DIR:$vendor/op_api/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-
 results=$(mktemp -d)
+
 run_glm_parity() {
     local suite=$1
     shift
-    python tools/mrv_parity_run.py run \
+    python "$current_checkout/tools/mrv_parity_run.py" run \
+        --repo-root "$legacy_checkout" \
         --configs GLM5_1-W4A8-A2-MRV-prefill-replay \
         --dest "$results/$suite-configs" --data-dir "$results/$suite" \
         --var "GLM51_CHECKPOINT=$GLM51_CHECKPOINT" \
         --model-revision 9e6baebede169f2daee1d1d73850c3cc479c75d4 \
-        --hardware '8 x Ascend 910B3 (64 GiB each)' --graph-mode 'Compiled PIECEWISE, capture sizes 1, 2, 4, 32, 33, 64' \
+        --hardware '8 x Ascend 910B3 (64 GiB each)' \
+        --graph-mode 'Compiled PIECEWISE, capture sizes 1, 2, 4, 32, 33, 64' \
         --cann-version 9.2.1 --torch-version 2.10.0+cpu --torch-npu-version 2.10.0.post7 "$@"
 }
-
-run_glm_parity fixed --requests tests/e2e/cases/models/configs/GLM/GLM5_1-W4A8-A2-MRV-prompts.jsonl
-run_glm_parity original --requests tools/mrv1_mrv2_prompts.jsonl
+run_glm_parity fixed --requests "$legacy_checkout/tests/e2e/cases/models/configs/GLM/GLM5_1-W4A8-A2-MRV-prompts.jsonl"
+run_glm_parity original --requests "$current_checkout/tools/mrv1_mrv2_prompts.jsonl"
 run_glm_parity mixed --glm-mixed
 ```
 
-Each invocation starts MRV1 and MRV2 sequentially and writes their server logs, JSONL responses, comparison and manifest under the suite directory. Append `--dry-run` to inspect the two launch commands. The fixed suite contains four GLM-specific prompts and the repository's twelve Chinese, English and code prompts with a 24-token output budget. The original suite retains its 64–512-token budgets. The mixed suite submits five cohorts of four concurrent requests with 16- and 512-token inputs.
-
-All three suites request and compare generated token IDs, with logprobs aligned by ID. Decoded completion text is retained only for display. Older response archives without token IDs cannot establish exact token parity and must be collected again; the comparison reports them as failed evidence.
-
-The collector sends `glm-5.1` as the API model name. Each manifest records the local checkpoint path in `model_id`. Use `/v1/chat/completions` to check GLM reasoning in a separate response field with the `glm45` parser and named tool arguments in `tool_calls` with the `glm47` parser. For an eager comparison, select `GLM5_1-W4A8-A2-MRV-parity` and record `--graph-mode eager`. Compare performance using the same runner configuration, input lengths and concurrency on each leg.
+Append `--dry-run` to inspect the commands without launching servers. Each real invocation starts MRV1 and MRV2 sequentially and archives the logs, JSONL responses, comparisons and manifest. The fixed suite combines four GLM-specific prompts with twelve Chinese, English and code prompts at a 24-token output budget. The original suite retains its 64–512-token budgets; the mixed suite uses five cohorts of four concurrent requests with 16- and 512-token inputs. `rehearse --stub` validates the tool pipeline on a CPU host and produces no model accuracy or NPU performance evidence.
 
 ## 8 Performance Evaluation
 
@@ -1510,7 +1474,7 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 
 ### 8.2 Using vLLM Benchmark
 
-Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
 
 ## 9 Performance Tuning
 
@@ -1525,7 +1489,7 @@ The tables below provide recommended parameter configurations for the `GLM-5.1-w
 - **Prefill-Decode Disaggregation 198K (PP2)**: prefill `PP2 TP1 PCP16` + decode `DP8 TP4`, see [Prefill-Decode Disaggregation (A3 series)](#532-prefill-decode-disaggregation-a3-series).
 - **Prefill-Decode Disaggregation 198K (950DT Products)**: prefill `TP1 PCP8` + decode `DP16 TP1`, see [Prefill-Decode Disaggregation (950DT Products)](#531-prefill-decode-disaggregation-950dt-products).
 
-Test cases use the notation `input/output`, e.g., `128k/1k` means 128K input tokens and 1K output tokens; `@50%/90%` marks the prefix cache hit rate. When the prefix cache hit rate is > 0, add `--enable-prefix-caching`; when the hit rate is 0, add `--no-enable-prefix-caching` instead (for the PD scenario, this applies to the prefill nodes).
+Test cases use the notation `input/output`, e.g., `128k/1k` means 128k input tokens and 1k output tokens; `@50%/90%` marks the prefix cache hit rate. When the prefix cache hit rate is > 0, add `--enable-prefix-caching`; when the hit rate is 0, add `--no-enable-prefix-caching` instead (for the PD scenario, this applies to the prefill nodes).
 
 #### 9.1.1 Table 1: Detailed Node Configuration
 
@@ -1539,9 +1503,9 @@ Test cases use the notation `input/output`, e.g., `128k/1k` means 128K input tok
 |Dual-Node Co-Located 198K Low Latency (A3)|w8a8c8|Dual-Node Co-Located Node (0/1)|16|1|16|1|16|4096|202752|3|
 |PD 198K High Throughput (A3)|w8a8c8|PD — Server-P Node (PP2, PCP16)|16|1|16|1|64|16384|202752|1|
 |PD 198K High Throughput (A3)|w8a8c8|PD — Server-D Node|16|4|1|4|32|164|202752|3|
-|PD 135K High Throughput (950DT Products)|w4a4|PD — Server-P Node (PCP 8)|8|1|8|1|20|8192|135000|1|
+|PD 135K High Throughput (950DT Products)|w4a4|PD — Server-P Node (PCP 8)|8|1|8|1|8|8192|135000|1|
 |PD 135K High Throughput (950DT Products)|w4a4|PD — Server-D Node|8|1|1|8|60|240|135000|3|
-|PD 135K Low Latency (950DT Products)|w4a4|PD — Server-P Node (PCP 8)|8|1|8|1|20|8192|135000|1|
+|PD 135K Low Latency (950DT Products)|w4a4|PD — Server-P Node (PCP 8)|8|1|8|1|8|8192|135000|1|
 |PD 135K Low Latency (950DT Products)|w4a4|PD — Server-D Node|8|1|1|8|60|240|135000|3|
 
 #### 9.1.2 Table 2: Optimizations Requiring Explicit Enablement
@@ -1551,9 +1515,8 @@ The following optimizations must be explicitly enabled to take effect. They appl
 |Optimization|Scenario|Enablement|Principle (Benefits)|Notes|
 |------------|--------|----------|---------------------|-----|
 |FlashComm_v1|A3 prefill nodes / co-located nodes|`--additional-config '{"enable_flashcomm1": true}'`|Splits AllReduce into Reduce-Scatter and All-Gather, improving prefill throughput and reducing communication latency|Not available when `layer_sharding` includes `o_proj`|
-|Fused MC2|A3 prefill nodes|`--additional-config '{"enable_fused_mc2": true}'`|Replaces ALLTOALL+MC2 with the `dispatch_ffn_combine`/`dispatch_gmm_combine_decode` operators, reducing MoE communication overhead and improving MoE inference performance|`dispatch_ffn_combine` only for w8a8, EP≤32, non-MTP, non-dynamic-EPLB; conflicts with `multistream_overlap_shared_expert` (the latter is auto-disabled)|
-|MLAPO|A3 co-located high-throughput / PD decode nodes|`--additional-config '{"enable_mlapo": true}'`|Fuses the MLA preprocess operations, significantly improving decode performance|Consumes more NPU memory; in PD scenarios enable on decode nodes only|
-|PCP|A3 prefill nodes; long context (≥128K)|`--prefill-context-parallel-size`|PCP accelerates long-context prefill, reducing TTFT for long prompts|In the reference configs, enabled on co-located nodes and PD prefill nodes|
+|Fused MC2|A3 prefill nodes|`--additional-config '{"enable_fused_mc2": true}'`|Replaces ALLTOALL+MC2 with the `dispatch_ffn_combine`/`dispatch_gmm_combine_decode` operators, reducing MoE communication overhead and improving MoE inference performance|`dispatch_ffn_combine` only for w8a8, EP≤32, non-MTP; EPLB compatibility follows the [weight-format support table](../../user_guide/feature_guide/expert_parallelism_load_balancer.md#weight-formats); conflicts with `multistream_overlap_shared_expert` (the latter is auto-disabled)|
+|PCP|A3 prefill nodes; long context (≥128k)|`--prefill-context-parallel-size`|PCP accelerates long-context prefill, reducing TTFT for long prompts|In the reference configs, enabled on co-located nodes and PD prefill nodes|
 |Balance Scheduling|A3 single-node / co-located / non-PD scenarios|`--additional-config '{"enable_balance_scheduling": true}'`|Improves output throughput and reduces TPOT in the v1 scheduler|TTFT may degrade; not recommended when Prefill-Decode is separated|
 |Sparse SFA C8|A3 (w8a8c8); long-context prefill|`--additional-config '{"enable_sparse_sfa_c8": true}'`|Sparse Flash Attention skips unnecessary attention computation of the C8 quantized model, accelerating long-context prefill|Experimental in v0.23.0. In the reference configs, enabled in the high-throughput and PD scenarios; disabled in the low-latency scenario|
 |Sparse LI C8|A3 (w8a8c8)|`--attention_config.indexer_kv_dtype int8`|Sparse attention optimization reduces computation of the C8 quantized model, improving throughput|Independent of `enable_sparse_sfa_c8`; the reference low-latency config disables both|
@@ -1567,7 +1530,7 @@ The following optimizations must be explicitly enabled to take effect. They appl
 |Parameter|Low Latency|High Throughput|Long Context|Description|
 |---------|-----------|---------------|-------------|-----------|
 |`--max-num-seqs`|16 in the reference layout|6–64, depending on the layout|32–64, subject to KV cache capacity|Limits concurrent sequences. Tune within the selected parallel layout; sequence counts across different layouts are not directly comparable.|
-|`--max-model-len`|198K|Longer (128K–198K)|Maximum (198K)|Maximum context length. Must accommodate your longest input+output. Larger values consume more KV cache memory.|
+|`--max-model-len`|198K|Longer (128k–198k)|Maximum (198k)|Maximum context length. Must accommodate your longest input+output. Larger values consume more KV cache memory.|
 |`--max-num-batched-tokens`|Lower (4096)|Higher for prefill (4096–16384)|Higher for prefill (16384); account for MTP tokens on decode nodes|Controls batch size per step. Lower values reduce per-step latency; higher values improve prefill throughput.|
 |`--gpu-memory-utilization`|0.92|0.92|0.92|NPU memory fraction. The reference configs in this document use 0.92. Reduce if OOM.|
 |`--enable-chunked-prefill`|Enable (co-located)|Enable (co-located)|Enable (co-located)|Splits long prompts into chunks to prevent prefill from blocking decode. `--enforce-eager` controls graph execution and does not replace chunked prefill; configure the two independently.|
@@ -1588,14 +1551,18 @@ For environment variable descriptions and constraints, refer to [envs.py](https:
 
 - **Q: How to solve ValueError: Tokenizer class TokenizersBackend does not exist or is not currently imported?**
 
-  A: Please update the version of transformers to 5.2.0
+  A: Please update the version of transformers to 5.2.0.
 
 - **Q: How to enable function calling for GLM-5.1?**
 
-  A: Please add following configurations in vLLM startup command
+  A: Please add following configurations in vLLM startup command.
 
   ```shell
   --tool-call-parser glm47 \
   --reasoning-parser glm45 \
   --enable-auto-tool-choice \
   ```
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
