@@ -713,15 +713,7 @@ jobs:
             exit 1
           fi
 
-          # A merge commit already contains this base. Replaying the branch
-          # commit-by-commit drops that resolution and fails on the same files.
-          if git merge-base --is-ancestor "$BASE_SHA" HEAD; then
-            echo "HEAD already contains $BASE_SHA; skip rebase."
-          elif ! git rebase "$BASE_SHA"; then
-            echo "Rebase onto $BASE_SHA hit conflicts; merging the base snapshot instead."
-            git rebase --abort
-            git merge --no-edit "$BASE_SHA"
-          fi
+          git rebase "$BASE_SHA"
           echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
 
       # Split in two so the failing items reach ci-gate through a job output:
@@ -784,10 +776,12 @@ jobs:
             # recommendation cannot be used: select the whole suite instead.
             MODE="all"
           elif [ "${CI_PIPELINE_LOGIC}" = "true" ]; then
-            # The PR changes the test selection/execution pipeline itself,
-            # so the precise recommendation can no longer be trusted. Select
-            # the full suite without requiring a label. E2E still waits for
-            # ready-precise or main2main; this path runs the selected CPU UT.
+            # The PR changes the test selection/execution pipeline logic
+            # itself, so the precise recommendation can no longer be trusted.
+            # Select the full suite without requiring a label. E2E still waits
+            # for ready-precise or main2main; this path runs the selected
+            # CPU UT. Config-only pipeline files (ci_pipeline_config, e.g.
+            # runner_label.json) keep the precise selection path.
             MODE="all"
           elif [ "${HAS_READY_PRECISE}" = "true" ] || [ "${HAS_NO_RUN_LABEL}" = "true" ]; then
             if [ "${RECOMMEND_RESULT}" != "success" ]; then
