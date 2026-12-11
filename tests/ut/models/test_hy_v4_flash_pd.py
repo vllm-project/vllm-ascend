@@ -5,8 +5,16 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
+from vllm.sampling_params import SamplingParams
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheGroup
+from vllm.v1.request import Request
 
+from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import MooncakePullConnectorScheduler
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 from vllm_ascend.models.hy_v4_flash import model
+from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT
 
 
 @pytest.mark.parametrize(
@@ -129,40 +137,72 @@ def test_nonfirst_stage_uses_global_engram_index_and_its_own_layers(monkeypatch)
     torch.testing.assert_close(captured[0][0], hashes[1])
 
 
-@pytest.mark.parametrize("handoff", [True, False])
-def test_flash_pd_prefix_hit_requires_complete_handoff(handoff):
-    from unittest.mock import Mock
-
-    from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-
-    from vllm_ascend.models.hy_v4_flash.scheduler import FlashPDScheduler
-
-    coordinator = Mock(spec=HybridKVCacheCoordinator)
-    coordinator.scheduler_block_size = 16
-    coordinator.find_longest_cache_hit_per_group.return_value = (([1, 2, 3], [4, 5], [6]), (48, 32, 16))
-    groups = [
-        SimpleNamespace(manager_cls=cls, block_size=16)
-        for cls in (FullAttentionManager, FullAttentionManager, SlidingWindowManager)
-    ]
-    scheduler = FlashPDScheduler.__new__(FlashPDScheduler)
-    scheduler.kv_cache_manager = SimpleNamespace(
-        coordinator=coordinator,
-        prefix_cache_lookup_enabled=lambda request: True,
-        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
-        create_kv_cache_blocks=lambda blocks: blocks,
+@pytest.mark.parametrize("prompt_tokens", [1, 17, 64, 65, 512, 513, 705])
+@pytest.mark.parametrize("cached_pages", [0, 1, 8])
+def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens, cached_pages):
+    spec = SlidingWindowMLASpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=1000,
+        dtype=torch.uint8,
+        cache_dtype_str=PACKED_CACHE_FORMAT,
+        sliding_window=512,
+        extra_retained_tokens=1,
     )
-    scheduler.connector = SimpleNamespace(
-        can_restore_sliding_window=lambda request: handoff, supports_divergent_local_hybrid_hits=True
+    group = KVCacheGroup.from_layers({"attn": SlidingWindowManager.layer_config(spec, sliding_window=512)})
+    producer = MooncakePullConnectorScheduler.__new__(MooncakePullConnectorScheduler)
+    producer.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="hy_v4_flash"))
     )
-    request = SimpleNamespace(block_hashes=[1, 2, 3], get_max_cache_hit_length=lambda limit: limit, num_tokens=49)
-    original = (None, 16, 0, False)
-    scheduler.kv_cache_manager.get_computed_blocks_for_connector = Mock(return_value=original)
-    result = scheduler._get_local_prefix_cache_hit(request, 48)
-    if handoff:
-        assert result == (([1, 2], [4, 5], []), 32, 0, True)
-        coordinator.find_longest_cache_hit_per_group.assert_called_once_with(request.block_hashes, 48, 49)
-    else:
-        assert result is original
-        scheduler.kv_cache_manager.get_computed_blocks_for_connector.assert_called_once_with(request, 48)
-        coordinator.find_longest_cache_hit_per_group.assert_not_called()
+    producer.kv_cache_groups = [group]
+    producer.group_unique_specs = [[spec]]
+    producer.group_block_size = [64]
+    producer.dcp_size = 1
+    producer.kv_cache_config = SimpleNamespace(hash_block_size=64)
+    producer.vllm_config.num_hash_lookahead_tokens = 0
+    producer._heartbeat_thread = None
+    producer.need_truncate = producer._needs_prefill_token_truncation()
+    request = Request(
+        "request",
+        list(range(prompt_tokens)),
+        SamplingParams(max_tokens=10, extra_args={"kv_transfer_params": {"do_remote_decode": True}}),
+        None,
+    )
+    producer.on_new_request(request)
+    transferred_tokens = max(1, prompt_tokens - 1)
+    assert request.num_prompt_tokens == transferred_tokens
+    assert list(request.prompt_token_ids) == list(range(transferred_tokens))
+    assert producer._state_prefill_token_count(prompt_tokens) == transferred_tokens
+    producer.on_new_request(request)
+    assert request.num_prompt_tokens == transferred_tokens
+
+    pages = (transferred_tokens + 63) // 64
+    first_required = max(0, transferred_tokens - 512) // 64
+    remote_full = [0] * first_required + list(range(200 + first_required, 200 + pages))
+    remote_suffix = producer._get_transfer_block_ids((remote_full,), transferred_tokens)[0]
+    local_pages = (prompt_tokens + 63) // 64 + 1  # Include Decode lookahead allocation.
+    start = min(pages, max(first_required, cached_pages))
+    local_full = list(range(100, 100 + local_pages))
+    consumer = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
+    consumer.dcp_size = 1
+    consumer.dcp_rank = 0
+    result = consumer._compute_group_block_ids(
+        "request",
+        [[0]],
+        1,
+        0,
+        64,
+        64,
+        local_full[start:],
+        local_full,
+        remote_suffix,
+        prompt_tokens,
+        transferred_tokens,
+        start * 64,
+        1,
+        1,
+        spec,
+        0,
+        remote_interleave_size=64,
+    )
+    assert result == [(0, list(range(100 + start, 100 + pages)), list(range(200 + start, 200 + pages)))]

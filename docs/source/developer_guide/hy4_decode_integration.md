@@ -144,23 +144,19 @@ through P, retain the P-to-D route, then measure steady-state ITL at the
 requested concurrency. Pin P and D to the same revision and record graph
 replay and the optimized operator paths actually executed.
 
-## KV handoff contract
+## PD cache transfer
 
-The HY4 cache adapter supplies a model-neutral `KVHandoffDescriptor` through
-`cache_config.kv_handoff`. It declares prompt-tail retention and each group's
-layer ownership, page geometry and required history. Page publication and
-address mapping use the common Mooncake V2 full-table/sliding-suffix protocol.
-The producer publishes the versioned `kv_handoff` descriptor with the required
-logical page ranges for that prompt. The consumer checks the complete contract
-before admitting remote KV. An absent or incompatible descriptor, a missing
-required page or a prompt-length mismatch uses local computation instead.
-Sliding-window tables contain the retained suffix, including any boundary-page
-placeholders. Its logical start is inferred from the prompt length and table
-length, as for other models using the common connector.
+HY4 uses the unmodified common `MooncakeConnectorV2` pull implementation and
+upstream scheduler. The connector's standard sliding-window handling leaves
+the final prompt token for Decode to recompute. Prefill publishes its retained
+window suffix through the common page-table protocol. No HY4 handoff descriptor,
+tail-retention override or model-specific prefix-hit scheduler is installed.
 
-Both PD endpoints must use this contract. Older producers that publish only
-`hy4_cache_layout` are not accepted for remote restore. Deploy matching P and D
-versions together; the earlier absolute-table descriptor is incompatible.
-PP producers keep the full descriptor before projecting cache groups onto
-workers. Mooncake's scheduler validates the generic contract without importing
-the HY4 model. Its worker uses the existing shared page-mapping implementation.
+Both endpoints must agree on the packed KV layout and page geometry. Use
+matching plugin versions; the common connector does not validate a HY4-specific
+layout signature. Existing public hybrid-prefix admission rules apply.
+
+Communication resource discovery also follows the common implementation. If
+explicit per-device resources are required, configure `ASCEND_LOCAL_COMM_RES`
+in the rank launch environment before initializing the transfer engine. This
+PR does not load `ascend_local_comm_res_path` inside the connector.

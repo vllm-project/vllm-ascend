@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import json
 import logging
 import threading
 import time
@@ -13,17 +12,13 @@ import pytest
 import torch
 import zmq
 from cachetools import TTLCache
-from vllm.config import CacheConfig, KVTransferConfig
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_utils
-from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher
-from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 from vllm.v1.request import Request, RequestStatus
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowMLASpec
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import heartbeat as heartbeat_module
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
@@ -46,7 +41,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
     MooncakeSchedulerSendingThread,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill
-from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, hy4_kv_handoff
 
 from .helpers import (
     make_blocks,
@@ -85,7 +79,6 @@ def make_sending_thread(
 
 def make_pull_scheduler(*, scheduler_cls=MooncakePullConnectorScheduler) -> MooncakePullConnectorScheduler:
     scheduler = scheduler_cls.__new__(scheduler_cls)
-    scheduler._kv_handoff = None
     scheduler.need_truncate = False
     scheduler._logged_mamba_allocation = False
     scheduler.num_speculative_tokens = 0
@@ -647,110 +640,6 @@ def test_pull_swa_tail_covers_all_windows_in_uniform_group(extra_retained_tokens
     assert scheduler._get_transfer_block_ids(partial, 256) == partial
 
 
-@pytest.mark.parametrize(
-    "missing_group",
-    [None, 0, 1, 2, 6, "ranges", "tail", "layout", "missing", "length", "swa_length", "page_layout"],
-)
-def test_hy4_handoff_requires_all_groups(missing_group: int | str | None) -> None:
-    scheduler = make_pull_scheduler()
-    layout_kwargs = dict(
-        block_size=64, num_kv_heads=1, head_size=1000, dtype=torch.uint8, cache_dtype_str=PACKED_CACHE_FORMAT
-    )
-    dsa = MLAAttentionSpec(**layout_kwargs)
-    swa = SlidingWindowMLASpec(**layout_kwargs, sliding_window=512, extra_retained_tokens=1)
-    specs = [dsa, dsa] + [swa] * 5
-    scheduler.kv_cache_groups = [KVCacheGroupSpec([f"attn.{i}"], spec) for i, spec in enumerate(specs)]
-    scheduler._kv_handoff = hy4_kv_handoff(scheduler.kv_cache_groups)
-    scheduler.group_block_size = [64] * len(specs)
-    scheduler.group_unique_specs = [[spec] for spec in specs]
-    # Common publication clips SWA tables to the retained suffix.
-    tables = [list(range(1, 13)) for _ in range(2)] + [[0, 0, 0, *range(4, 13)] for _ in range(5)]
-    if isinstance(missing_group, int):
-        tables[missing_group][3] = 0
-    producer_request = make_request(
-        prompt_token_ids=list(range(705)),
-        num_prompt_tokens=705,
-        status=RequestStatus.FINISHED_LENGTH_CAPPED,
-        output_token_ids=[123],
-        kv_transfer_params={"do_remote_decode": True},
-    )
-    scheduler._sending_thread = MagicMock()
-    delayed, published = scheduler.request_finished(producer_request, tuple(tables))
-    assert delayed and published is not None
-    assert published["kv_handoff"] == scheduler._kv_handoff.wire(705)
-    request = make_request(
-        prompt_token_ids=list(range(705)),
-        num_prompt_tokens=705,
-        kv_transfer_params=json.loads(json.dumps(published)),
-    )
-    params = request.kv_transfer_params
-    if missing_group == "ranges":
-        params["kv_handoff"]["groups"][2]["required_pages"][0] += 1
-    elif missing_group == "tail":
-        params["kv_handoff"]["retain_prompt_tail"] = False
-    elif missing_group == "layout":
-        params["kv_handoff"]["groups"][0]["page_bytes"] += 1
-    elif missing_group == "missing":
-        params.pop("kv_handoff")
-    elif missing_group == "length":
-        params["remote_block_ids"][0].pop()
-    elif missing_group == "swa_length":
-        params["remote_block_ids"][2] = params["remote_block_ids"][2][-8:]
-    elif missing_group == "page_layout":
-        params["kv_handoff"]["absolute_block_ids"] = True
-    assert scheduler.can_restore_sliding_window(request) == (missing_group is None)
-    expected = (449, True) if missing_group is None else (0, False)
-    assert scheduler.get_num_new_matched_tokens(request, 256) == expected
-
-
-def test_hy4_pp_producer_uses_full_cache_layout(monkeypatch) -> None:
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-
-    transfer = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_producer")
-    config = SimpleNamespace(
-        cache_config=CacheConfig(),
-        speculative_config=None,
-        kv_transfer_config=transfer,
-        model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(model_type="hy_v4_flash"),
-            hf_text_config=SimpleNamespace(num_hidden_layers=6),
-        ),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-    )
-    spec_args = dict(
-        block_size=64, num_kv_heads=1, head_size=1000, dtype=torch.uint8, cache_dtype_str=PACKED_CACHE_FORMAT
-    )
-    dsa = MLAAttentionSpec(**spec_args)
-    swa = SlidingWindowMLASpec(**spec_args, sliding_window=512)
-    full_config = FullAttentionManager.layer_config(dsa)
-    sliding_config = SlidingWindowManager.layer_config(swa, sliding_window=512)
-    stage_zero_specs = {"attn.0": full_config, "attn.1": sliding_config, "attn.2": full_config}
-    builder = AscendKVCacheConfigBuilder()
-    full_groups = builder.get_kv_cache_groups(
-        config,
-        {**stage_zero_specs, "attn.3": full_config, "attn.4": sliding_config, "attn.5": full_config},
-        resolve_dcp_interleave=False,
-    )
-    assert [group.layer_names for group in full_groups] == [
-        ["attn.0", "attn.2"],
-        ["attn.3", "attn.5"],
-        ["attn.1", "attn.4"],
-    ]
-    stage_zero_groups = _project_kv_cache_groups_to_worker(full_groups, stage_zero_specs)
-    builder.get_kv_cache_groups(config, stage_zero_specs, resolve_dcp_interleave=False)
-    assert hy4_kv_handoff(stage_zero_groups) != hy4_kv_handoff(full_groups)
-
-    def init_base(scheduler, vllm_config, engine_id, kv_cache_config):
-        scheduler.engine_id = engine_id
-        scheduler.kv_transfer_config = vllm_config.kv_transfer_config
-
-    monkeypatch.setattr(MooncakeBaseConnectorScheduler, "__init__", init_base)
-    scheduler = MooncakePullConnectorScheduler(config, "producer", KVCacheConfig(32, [], stage_zero_groups))
-    assert scheduler._kv_handoff == hy4_kv_handoff(full_groups)
-    assert not scheduler.need_truncate
-
-
 def test_get_num_new_matched_tokens_records_local_prefix() -> None:
     scheduler = make_pull_scheduler()
     request = make_request(kv_transfer_params={"do_remote_prefill": True})
@@ -1172,7 +1061,6 @@ def test_set_worker_metadata_is_ignored_on_consumer() -> None:
 def prefix_connector():
     result = MooncakePullConnector.__new__(MooncakePullConnector)
     result.connector_scheduler = MooncakePullConnectorScheduler.__new__(MooncakePullConnectorScheduler)
-    result.connector_scheduler._kv_handoff = None
     result.connector_scheduler.need_truncate = True
     result.connector_scheduler.kv_cache_config = SimpleNamespace(hash_block_size=128)
     result.connector_scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
@@ -2260,68 +2148,3 @@ def test_default_producer_lease_lasts_120_seconds_and_renews_for_80(monkeypatch)
     assert thread.get_and_clear_finished_requests() == set()
     clock.return_value = 140.0
     assert thread.get_and_clear_finished_requests() == {"renewed"}
-
-
-@pytest.mark.parametrize("prompt_tokens", [17, 64, 512, 513, 705, 768])
-@pytest.mark.parametrize("cached_pages", [0, 1, 8])
-@pytest.mark.parametrize("lookahead_pages", [0, 1])
-def test_handoff_uses_common_sliding_suffix_mapping(prompt_tokens, cached_pages, lookahead_pages):
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
-
-    scheduler = make_pull_scheduler()
-    spec = SlidingWindowMLASpec(
-        block_size=64,
-        num_kv_heads=1,
-        head_size=1000,
-        dtype=torch.uint8,
-        cache_dtype_str=PACKED_CACHE_FORMAT,
-        sliding_window=512,
-        extra_retained_tokens=1,
-    )
-    scheduler.kv_cache_groups = [KVCacheGroupSpec(["attn"], spec)]
-    scheduler._kv_handoff = hy4_kv_handoff(scheduler.kv_cache_groups)
-    scheduler.group_block_size = [64]
-    scheduler.group_unique_specs = [[spec]]
-    pages = (prompt_tokens + 63) // 64
-    first_required = max(0, prompt_tokens - 512) // 64
-    remote_full = [0] * first_required + list(range(200 + first_required, 200 + pages))
-    remote_suffix = scheduler._get_transfer_block_ids((remote_full,), prompt_tokens)[0]
-    request = make_request(
-        num_prompt_tokens=prompt_tokens,
-        kv_transfer_params=dict(
-            do_remote_prefill=True,
-            remote_num_prompt_tokens=prompt_tokens,
-            remote_engine_id="producer",
-            remote_host="host",
-            remote_port=1234,
-            remote_request_id="request-p",
-            remote_block_ids=[remote_suffix],
-            kv_handoff=scheduler._kv_handoff.wire(prompt_tokens),
-        ),
-    )
-    assert scheduler.can_restore_sliding_window(request)
-    start = min(pages, max(first_required, cached_pages))
-    local_full = list(range(100, 100 + pages + lookahead_pages))
-    thread = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
-    thread.dcp_size = 1
-    thread.dcp_rank = 0
-    result = thread._compute_group_block_ids(
-        "request",
-        [[0]],
-        1,
-        0,
-        64,
-        64,
-        local_full[start:],
-        local_full,
-        remote_suffix,
-        prompt_tokens,
-        prompt_tokens,
-        start * 64,
-        1,
-        1,
-        spec,
-        0,
-        remote_interleave_size=64,
-    )
-    assert result == [(0, list(range(100 + start, 100 + pages)), list(range(200 + start, 200 + pages)))]

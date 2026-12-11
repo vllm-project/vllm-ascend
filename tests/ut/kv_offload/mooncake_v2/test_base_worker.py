@@ -725,7 +725,6 @@ def make_worker_config(
             kv_role="kv_consumer" if is_consumer else "kv_producer",
             kv_port=6000,
             kv_connector_extra_config={},
-            get_from_extra_config=lambda key, default: default,
         ),
         cache_config=SimpleNamespace(block_size=16),
         parallel_config=SimpleNamespace(
@@ -785,7 +784,7 @@ def test_worker_qos_at_engine_initialization(monkeypatch, is_producer, extra, ex
     monkeypatch.setenv(env, json.dumps(initial))
     global_te, _ = patch_worker_runtime(monkeypatch)
 
-    def get_engine(host, device_name, local_comm_res_path=None):
+    def get_engine(host, device_name):
         assert json.loads(os.environ[env]) == {**initial, "comm_resource_config.qos": expected_qos}
         return global_te.get_transfer_engine.return_value
 
@@ -808,15 +807,10 @@ def test_dp_workers_publish_distinct_handshake_ports(monkeypatch, independent_dp
     assert len(set(ports)) == 2
 
 
-@pytest.mark.parametrize("resource_path", [None, "/resources"])
 def test_base_worker_initializes_parallel_ranks_and_handshake_port(
     monkeypatch: pytest.MonkeyPatch,
-    resource_path,
 ) -> None:
     config = make_worker_config()
-    config.kv_transfer_config.get_from_extra_config = lambda key, default: (
-        resource_path if key == "ascend_local_comm_res_path" else default
-    )
     kv_cache_config = SimpleNamespace(num_blocks=32)
     global_te, tp_group = patch_worker_runtime(monkeypatch)
 
@@ -843,9 +837,7 @@ def test_base_worker_initializes_parallel_ranks_and_handshake_port(
     assert worker.te_rpc_port == 9000
     assert worker.xfer_handshake_metadata is None
     assert worker.xfer_stats.is_empty()
-    global_te.get_transfer_engine.assert_called_once_with(
-        "10.0.0.2", device_name="7", local_comm_res_path=resource_path
-    )
+    global_te.get_transfer_engine.assert_called_once_with("10.0.0.2", device_name="7")
 
 
 @pytest.mark.parametrize(("is_consumer", "is_producer"), [(False, False), (True, True)])

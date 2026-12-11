@@ -1897,20 +1897,6 @@ def _setup_worker_and_scheduler(
                 "vllm_ascend.core.batch_job_aware_scheduler.BatchJobAwareScheduler"
             )
 
-    # Only the HY4 consumer can restore a sliding window while retaining local
-    # full-attention blocks. Respect explicitly selected schedulers.
-    scheduler = vllm_config.scheduler_config
-    transfer = vllm_config.kv_transfer_config
-    if (
-        scheduler.scheduler_cls is None
-        and transfer is not None
-        and transfer.kv_role == "kv_consumer"
-        and transfer.kv_connector == "MooncakeConnectorV2"
-        and getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "hy_v4_flash"
-    ):
-        cls = "FlashPDAsyncScheduler" if scheduler.async_scheduling else "FlashPDScheduler"
-        scheduler.scheduler_cls = f"vllm_ascend.models.hy_v4_flash.scheduler.{cls}"
-
     _downgrade_swa_bounded_replay(vllm_config, ascend_config)
 
 

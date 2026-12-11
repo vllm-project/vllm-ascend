@@ -80,7 +80,6 @@ from vllm_ascend.models.glm5next.cache_config import (
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
 from vllm_ascend.models.hy_v4_flash.config import (
     group_hy4_packed_cache,
-    hy4_kv_handoff,
     is_hy4_packed_cache,
 )
 from vllm_ascend.models.kimi_k3.cache_config import (
@@ -203,14 +202,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return [legacy_group_view(group) for group in native]
 
         if specs and all(is_hy4_packed_cache(s) for s in specs.values()):
-            groups = group_hy4_packed_cache(configs)
-            # Preserve the full producer contract across later PP-stage projections.
-            if (
-                getattr(vllm_config.cache_config, "kv_handoff", None) is None
-                or len(specs) == vllm_config.model_config.hf_text_config.num_hidden_layers
-            ):
-                vllm_config.cache_config.kv_handoff = hy4_kv_handoff(groups)
-            return groups
+            return group_hy4_packed_cache(configs)
         if is_step5_kv_cache_spec(specs):
             groups = get_step5_kv_cache_groups(vllm_config, specs, default_groups)
         elif vllm_config.model_config.hf_config.model_type == "kimi_k31":

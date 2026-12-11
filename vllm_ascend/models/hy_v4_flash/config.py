@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from functools import lru_cache
 from math import gcd
 from typing import TYPE_CHECKING
 
@@ -15,7 +15,14 @@ from vllm_ascend.device.device_config import is_950
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, KVCacheSpec
 
-    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+
+@lru_cache
+def has_cann_prefill_operators(*names: str) -> bool:
+    try:
+        from cann_ops_transformer import ops
+    except ImportError:
+        return False
+    return all(hasattr(ops, name) for name in names)
 
 
 def uses_prefill_ops(vllm_config) -> bool:
@@ -56,28 +63,6 @@ def is_hy4_packed_cache(spec: KVCacheSpec) -> bool:
     from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
 
     return isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) and spec.cache_dtype_str == PACKED_CACHE_FORMAT
-
-
-def hy4_kv_handoff(groups: Sequence[KVCacheGroupSpec | KVCacheGroup]):
-    """Declare HY4's packed page handoff without coupling transports to the model."""
-    from vllm_ascend.core.kv_cache_compat import get_group_layout
-    from vllm_ascend.core.kv_cache_interface import KVHandoffDescriptor, KVHandoffGroup
-
-    layout = []
-    for group in groups:
-        spec = get_group_layout(group)
-        if not is_hy4_packed_cache(spec):
-            return None
-        layout.append(
-            KVHandoffGroup(
-                layers=tuple(group.layer_names),
-                block_size=spec.block_size,
-                page_bytes=spec.page_size_bytes,
-                dtype=str(spec.dtype),
-                window=getattr(spec, "sliding_window", None),
-            )
-        )
-    return KVHandoffDescriptor(tuple(layout)) if layout else None
 
 
 def group_hy4_packed_cache(configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:

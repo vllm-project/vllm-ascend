@@ -692,7 +692,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         transfer_block_ids_by_spec: dict[
             str,
             dict[
-                tuple[int, int, int, tuple[tuple[int, ...], ...], int, tuple[int, ...]],
+                tuple[int, int, tuple[tuple[int, ...], ...], int, tuple[int, ...]],
                 list[tuple[int, list[int], list[int]]],
             ],
         ] = {}
@@ -752,7 +752,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         transfer_block_ids_by_spec: dict[
             str,
             dict[
-                tuple[int, int, int, tuple[tuple[int, ...], ...], int, tuple[int, ...]],
+                tuple[int, int, tuple[tuple[int, ...], ...], int, tuple[int, ...]],
                 list[tuple[int, list[int], list[int]]],
             ],
         ],
@@ -781,7 +781,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             request_block_ids_by_spec = transfer_block_ids_by_spec.setdefault(request_id, {})
             for local_layer_index, remote_layer_index in layer_pairs:
                 spec_index = self.spec_indices[local_layer_index]
-                group_index = self.group_indices[local_layer_index]
                 spec = self.kv_cache_specs[spec_index]
                 layer_pair = (local_layer_index, remote_layer_index)
                 remote_tp_rank_groups = tp_rank_groups_by_layer[layer_pair]
@@ -790,7 +789,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 )
                 cache_key = (
                     spec_index,
-                    group_index,
                     layer_remote_dcp_size,
                     tuple(tuple(group) for group in remote_tp_rank_groups),
                     remote_metadata.group_indices[remote_layer_index],
@@ -806,6 +804,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 )
                 transfer_block_ids = request_block_ids_by_spec.get(cache_key)
                 if transfer_block_ids is None:
+                    group_index = self.group_indices[local_layer_index]
                     if not isinstance(spec, MambaSpec):
                         local_kernel_block_size = (
                             self.layer_block_sizes[local_layer_index] // self.block_size_scales[local_layer_index][0]

@@ -34,66 +34,6 @@ if not vllm_version_is("0.34.0"):
     from vllm_ascend.core.kv_cache_compat import legacy_allocation_blocks, legacy_block_table_width
 
 
-@dataclass(frozen=True)
-class KVHandoffGroup:
-    """Adapter-declared page geometry and the history needed to resume Decode."""
-
-    layers: tuple[str, ...]
-    block_size: int
-    page_bytes: int
-    dtype: str
-    window: int | None = None
-
-    def required_pages(self, prompt_tokens: int) -> range:
-        first_token = max(0, prompt_tokens - self.window) if self.window is not None else 0
-        return range(first_token // self.block_size, cdiv(prompt_tokens, self.block_size))
-
-
-@dataclass(frozen=True)
-class KVHandoffDescriptor:
-    """Model-neutral contract supplied by an adapter, never inferred by a transport.
-
-    Use the common connector's suffix tables for sliding-window groups.
-    Only declared ranges must contain valid physical IDs. The descriptor is
-    internal; its wire representation contains only JSON-compatible values.
-    """
-
-    groups: tuple[KVHandoffGroup, ...]
-    retain_prompt_tail: bool = True
-
-    def __post_init__(self) -> None:
-        names = [name for group in self.groups for name in group.layers]
-        if (
-            not self.groups
-            or not names
-            or len(names) != len(set(names))
-            or any(
-                group.block_size <= 0 or group.page_bytes <= 0 or (group.window is not None and group.window <= 0)
-                for group in self.groups
-            )
-        ):
-            raise ValueError("Invalid KV handoff page geometry or layer ownership")
-
-    def wire(self, prompt_tokens: int) -> dict[str, Any]:
-        return {
-            "version": 1,
-            "retain_prompt_tail": self.retain_prompt_tail,
-            "absolute_block_ids": False,
-            "groups": [
-                {
-                    "layers": list(group.layers),
-                    "block_size": group.block_size,
-                    "page_bytes": group.page_bytes,
-                    "dtype": group.dtype,
-                    "window": group.window,
-                    "required_pages": [pages.start, pages.stop],
-                }
-                for group in self.groups
-                for pages in [group.required_pages(prompt_tokens)]
-            ],
-        }
-
-
 @dataclass(kw_only=True)
 class AlignedKVCacheTensor(KVCacheTensor):
     """Allocator padding carried explicitly through copies of the base descriptor."""

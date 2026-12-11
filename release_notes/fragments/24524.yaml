@@ -6,8 +6,9 @@ entries:
       Model Runner V2, FP8 KV caching, Mooncake disaggregated serving and
       DFly speculative decoding. ModelSlim W4A8 weights support both Prefill
       and Decode. Dedicated Prefill also supports W4A4 weights with a W4A8
-      Decode service. Use matching Prefill and Decode plugin versions for
-      packed KV handoff; incompatible or incomplete handoffs compute KV locally.
+      Decode service. PD serving uses the common MooncakeConnectorV2 pull
+      implementation and scheduler. Use matching Prefill and Decode plugin
+      versions with the same packed KV layout and page geometry.
     highlight: true
     model: hy4-flash
     hardware:
