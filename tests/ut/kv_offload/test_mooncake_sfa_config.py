@@ -224,3 +224,23 @@ def test_selection_retains_sparse_config_validation(isolated_selection, connecto
     cfg.additional_config = {"sparse_kv_offload_config": settings}
     with pytest.raises(ValueError, match=message):
         sfa_connector.MooncakeSFACompatibleConnector._uses_sparse_offload(cfg)
+
+
+def test_decode_pipeline_parallel_remains_rejected():
+    vllm_config = config()
+    vllm_config.parallel_config.pipeline_parallel_size = 2
+    with pytest.raises(ValueError, match="pipeline parallel"):
+        SparseKVOffloadConfig.from_additional_config(vllm_config, {"enabled": True})
+
+
+def test_producer_role_remains_rejected_without_keep_device_kv_cache():
+    vllm_config = config()
+    vllm_config.kv_transfer_config.is_kv_consumer = False
+    with pytest.raises(AssertionError, match="PD disaggregate"):
+        SparseKVOffloadConfig.from_additional_config(vllm_config, {"enabled": True})
+
+
+@pytest.mark.parametrize("store_port_base", [0, -1, 65536])
+def test_store_port_base_out_of_range_is_rejected(store_port_base):
+    with pytest.raises(ValueError, match="store_port_base"):
+        SparseKVOffloadConfig.from_additional_config(config(), {"enabled": True, "store_port_base": store_port_base})

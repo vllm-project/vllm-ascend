@@ -2,6 +2,7 @@
 # Extracted with vllm-project/recipes@b08ad73889f9e33319d8ac9c887dec6a0975c55d.
 variants:
   ascend_w4a8:
+    hub: modelscope
     # https://www.modelscope.cn/models/Eco-Tech/Kimi-K3-w4a8
     model_id: Eco-Tech/Kimi-K3-w4a8
     precision: int4
@@ -35,7 +36,6 @@ variants:
       - '--allowed-local-media-path'
       - /
     extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       OMP_PROC_BIND: 'false'
       OMP_NUM_THREADS: '1'

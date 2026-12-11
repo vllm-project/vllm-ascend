@@ -1,0 +1,8 @@
+pr: 24210
+entries:
+  - category: feature
+    text: >-
+      Eligible MLA target layers now use PrologV3 for sharded
+      PCP decode while prefill keeps its native query projections.
+      Static W8A8 projections automatically use per-token dynamic activation
+      quantization on this decode path, which can change model outputs.

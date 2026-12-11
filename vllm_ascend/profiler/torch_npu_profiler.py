@@ -31,22 +31,44 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
 
     def __init__(self, profiler_config: ProfilerConfig, trace_name: str) -> None:
         super().__init__(profiler_config)
-        self.profiler: Any = self._create_profiler(profiler_config, trace_name)
-
-    @staticmethod
-    def _create_profiler(profiler_config: ProfilerConfig, trace_name: str) -> Any:
         if profiler_config.profiler != "torch":
             raise RuntimeError(f"Unrecognized profiler: {profiler_config.profiler}")
         if not profiler_config.torch_profiler_dir:
             raise RuntimeError("torch_profiler_dir cannot be empty.")
         msmonitor_use_daemon = False
+        with_op_stack = False
         with suppress(RuntimeError):
-            msmonitor_use_daemon = get_ascend_config().msmonitor_use_daemon
+            ascend_config = get_ascend_config()
+            msmonitor_use_daemon = ascend_config.msmonitor_use_daemon
+            with_op_stack = ascend_config.torch_npu_profiler_with_stack
         if msmonitor_use_daemon:
             raise RuntimeError(
                 "additional_config.msmonitor_use_daemon and torch profiler cannot be enabled at the same time."
             )
+        self._profiler_config = profiler_config
+        self._trace_name = trace_name
+        self._default_with_stack = bool(profiler_config.torch_profiler_with_stack and with_op_stack)
+        self._with_stack_override: bool | None = None
+        self.profiler: Any = None
 
+    def set_output_name(self, worker_name: str) -> None:
+        if not self._active:
+            self._trace_name = worker_name
+
+    def set_profiler_kwargs(self, profiler_kwargs: dict | None) -> None:
+        # An accepted session is active even before its delayed start.
+        if self._active:
+            return
+        if profiler_kwargs is None or "with_stack" not in profiler_kwargs:
+            self._with_stack_override = None
+            return
+        with_stack = profiler_kwargs["with_stack"]
+        if not isinstance(with_stack, bool):
+            raise ValueError("profiler_kwargs.with_stack must be a boolean.")
+        self._with_stack_override = with_stack
+
+    def _create_profiler(self, with_stack: bool) -> Any:
+        profiler_config = self._profiler_config
         experimental_config = torch_npu.profiler._ExperimentalConfig(
             export_type=torch_npu.profiler.ExportType.Text,
             profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
@@ -64,23 +86,54 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
                 torch_npu.profiler.ProfilerActivity.CPU,
                 torch_npu.profiler.ProfilerActivity.NPU,
             ],
-            with_stack=False,
+            with_stack=with_stack,
             profile_memory=profiler_config.torch_profiler_with_memory,
-            # NOTE: torch_npu.profiler.with_modules is equivalent to torch.profiler.with_stack.
-            # The with_stack option in torch_npu.profiler introduces significant time overhead.
+            # Preserve the mapping from the vLLM flag to Ascend module hierarchy collection.
             with_modules=profiler_config.torch_profiler_with_stack,
             experimental_config=experimental_config,
             on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(
                 profiler_config.torch_profiler_dir,
-                worker_name=trace_name,
+                worker_name=self._trace_name,
             ),
         )
 
     def _start(self) -> None:
-        self.profiler.start()
+        with_stack = self._with_stack_override
+        self._with_stack_override = None
+        profiler = self._create_profiler(self._default_with_stack if with_stack is None else with_stack)
+        try:
+            profiler.start()
+        except Exception:
+            with suppress(Exception):
+                profiler.stop()
+            raise
+        self.profiler = profiler
+
+    def _call_start(self) -> None:
+        if self._delay_iters:
+            # The worker step logs start failures and continues inference.
+            super()._call_start()
+            if not self.is_running:
+                self.stop()
+            return
+        try:
+            self._start()
+        except Exception:
+            # For an immediate start, let the engine report the failure to the caller.
+            self._active = False
+            raise
+        self._running = True
 
     def _stop(self) -> None:
-        self.profiler.stop()
+        profiler = self.profiler
+        self.profiler = None
+        if profiler is not None:
+            profiler.stop()
+
+    def stop(self) -> None:
+        super().stop()
+        # A delayed session may be stopped before _start consumes its override.
+        self._with_stack_override = None
 
     def _profiler_step(self) -> bool:
         return True

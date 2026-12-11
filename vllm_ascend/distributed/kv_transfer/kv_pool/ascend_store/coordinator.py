@@ -25,10 +25,12 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+    infer_cacheable_group_ids,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_bytes,
     get_block_hashes,
-    infer_cacheable_group_ids,
 )
 from vllm_ascend.utils import vllm_version_is
 
@@ -148,8 +150,8 @@ class AscendStoreCoordinator:
         self.kv_cache_groups = kv_cache_groups
         self.hash_block_size = hash_block_size
         self.lcm_block_size = scheduler_block_size
-        self.use_eagle = vllm_version_is("0.34.0") and use_eagle
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
+        self.use_eagle = vllm_version_is("0.34.0") and use_eagle and not num_hash_lookahead_tokens
         self.retention_interval = retention_interval
         # Internal capability resolved from Core's cache plan, never an extra
         # connector option. IO still addresses physical pages.
@@ -171,7 +173,7 @@ class AscendStoreCoordinator:
             )
 
         self.eagle_group_ids: set[int] = set()
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.34.0") and not num_hash_lookahead_tokens:
             self.eagle_group_ids = {i for i, group in enumerate(kv_cache_groups) if group.is_eagle_group}
         if self.use_eagle and not self.eagle_group_ids:
             self.eagle_group_ids = set(range(len(kv_cache_groups)))
@@ -264,9 +266,12 @@ class AscendStoreCoordinator:
         *,
         hbm_hit_tokens: int,
     ) -> int:
+        """Find a partial hit given the original prompt length."""
         core_hashes = _HBMPrefixBlockHashes(block_hashes, hbm_hit_tokens // self.hash_block_size)
-        _, hit = self.find_longest_cache_hit(core_hashes, self.align_lookup_length(token_len), cached_block_pool)
-        if hit >= token_len:
+        lookahead_tokens = self.num_hash_lookahead_tokens
+        lookup_length = max(0, token_len - lookahead_tokens) if lookahead_tokens else token_len
+        _, hit = self.find_longest_cache_hit(core_hashes, self.align_lookup_length(lookup_length), cached_block_pool)
+        if not lookahead_tokens and hit >= token_len:
             # Leave the last token for recomputation at a recoverable boundary.
             _, hit = self.find_longest_cache_hit(
                 core_hashes,
@@ -305,14 +310,18 @@ class AscendStoreCoordinator:
         if num_prompt_tokens is None:
             reachable_boundaries = range(self.lcm_block_size, aligned_token_len + 1, self.lcm_block_size)
         elif vllm_version_is("0.34.0"):
-            reachable_boundaries = replay_boundaries(
-                num_prompt_tokens,
-                self.lcm_block_size,
-                use_eagle=bool(self.eagle_reachable_group_ids),
-            )
-            if not self.enable_partial_hash_hits:
-                # Whole-page lookups apply the EAGLE trim in the scheduler.
-                reachable_boundaries = tuple(sorted({*reachable_boundaries, max(0, num_prompt_tokens - 1)}))
+            if self.num_hash_lookahead_tokens:
+                # The matched hash proves the draft KV at the block boundary.
+                reachable_boundaries = (max(0, num_prompt_tokens - self.num_hash_lookahead_tokens),)
+            else:
+                reachable_boundaries = replay_boundaries(
+                    num_prompt_tokens,
+                    self.lcm_block_size,
+                    use_eagle=bool(self.eagle_reachable_group_ids),
+                )
+                if not self.enable_partial_hash_hits:
+                    # Whole-page lookups apply the EAGLE trim in the scheduler.
+                    reachable_boundaries = tuple(sorted({*reachable_boundaries, max(0, num_prompt_tokens - 1)}))
         else:
             reachable_boundaries = replay_boundaries(num_prompt_tokens, self.num_hash_lookahead_tokens)
         masks: list[tuple[int, list[bool] | None]] = []

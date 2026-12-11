@@ -304,7 +304,9 @@ class TestMooncakeHybrid(unittest.TestCase):
         scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [True] * len(keys)
         for eagle in (False, True):
             scheduler.use_eagle = vllm_version_is("0.34.0") and eagle
-            scheduler.vllm_config.num_hash_lookahead_tokens = 2 if eagle else 0
+            lookahead_tokens = 2 if eagle and not vllm_version_is("0.34.0") else 0
+            scheduler.vllm_config.num_hash_lookahead_tokens = lookahead_tokens
+            scheduler.num_hash_lookahead_tokens = lookahead_tokens
             request = SimpleNamespace(
                 request_id="full-hit", num_tokens=64, prompt_token_ids=list(range(64)), block_hashes=[b"h"] * 4
             )
@@ -357,10 +359,7 @@ class TestMooncakeHybrid(unittest.TestCase):
                 assert worker.layer_save_finished_events is not None
                 self.assertTrue(worker.layer_save_finished_events[layer].wait(timeout=2))
                 self.assertEqual(len(store.complete), 4, "Group 0 completes before the last physical layer")
-        # The deferred last-layer drain (see PERF-TUNE(2) in pool_worker)
-        # normally runs at the next step's start_load_kv; synchronize here so
-        # the final group commits are observable.
-        worker._drain_deferred_last_save()
+        worker.wait_for_previous_save()
         self.assertEqual(len(store.complete), 7)
         self.assertFalse(worker._put_started_keys)
         for array in arrays.values():
@@ -504,10 +503,7 @@ class TestMooncakeHybrid(unittest.TestCase):
             with attention_transfer_window():
                 pass
             worker.save_kv_layer(meta)
-        # The deferred last-layer drain (see PERF-TUNE(2) in pool_worker)
-        # normally runs at the next step's start_load_kv; synchronize here so
-        # callers observe the fully committed saves.
-        worker._drain_deferred_last_save()
+        worker.wait_for_previous_save()
         return request
 
     def test_unequal_cache_entries_in_one_physical_layer(self):
