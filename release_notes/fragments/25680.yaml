@@ -1,0 +1,8 @@
+pr: 25680
+entries:
+  - category: performance
+    text: >-
+      Users of fused-copy SFA prefill/decode disaggregation have lower CPU
+      slot-allocation overhead with large --max-num-seqs values because
+      admitting requests no longer shifts the remaining free slots.
+      No configuration changes are required.
