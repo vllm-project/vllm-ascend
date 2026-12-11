@@ -14,6 +14,7 @@ import vllm_ascend.ops.kda as kda_ops
 
 def test_glm_cache_binding_registers_only_the_serving_layout(monkeypatch):
     from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.v1.worker.utils import clear_layer_kv_caches
 
     from vllm_ascend.ascend_forward_context import override_mrv2_in_profile_run
     from vllm_ascend.models.glm5next import kda as model_kda
@@ -58,6 +59,10 @@ def test_glm_cache_binding_registers_only_the_serving_layout(monkeypatch):
     register_warmup.assert_called_once_with(state.device, 8, 128, stride, torch.bfloat16)
     assert registry._registrations[kernel] == [((stride,), {})]
     assert layer.tilelang_kda_prefill is launch
+
+    clear_layer_kv_caches([layer])
+    assert layer.kv_cache == []
+    assert layer.tilelang_kda_prefill is None
 
 
 @pytest.mark.parametrize(

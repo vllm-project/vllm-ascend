@@ -590,9 +590,16 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # op's own output and skip a hidden_size-wide copy per layer.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
 
-    def bind_materialized_kv_cache(self, kv_cache) -> None:
-        self.kv_cache = kv_cache
+    @property
+    def kv_cache(self):
+        return self._kv_cache
+
+    @kv_cache.setter
+    def kv_cache(self, kv_cache) -> None:
+        self._kv_cache = kv_cache
         self.tilelang_kda_prefill = None
+        if not isinstance(kv_cache, (tuple, list)) or len(kv_cache) != 2:
+            return
 
         registry = JitWarmupRegistry._active.get()
         if registry is None or get_mrv2_in_profile_run():
@@ -603,8 +610,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             dtype != torch.bfloat16
             or not _supports_tilelang_kda_prefill()
             or not getattr(kernel_config, "enable_jit_warmup", True)
-            or not isinstance(kv_cache, (tuple, list))
-            or len(kv_cache) != 2
         ):
             return
 
