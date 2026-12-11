@@ -1,0 +1,8 @@
+pr: 25596
+entries:
+  - category: feature
+    text: >-
+      GDN internal prefill checkpoints use native FLA when the recurrent-state
+      cache is BF16 and the installed FLA prefill operator can return
+      intermediate states. Other cache dtypes keep the Triton checkpoint path.
+    hardware: [A2, A3, A5]
