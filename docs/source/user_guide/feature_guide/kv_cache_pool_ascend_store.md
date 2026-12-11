@@ -730,7 +730,6 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
         -e ASCEND_VISIBLE_DEVICES=0-7 \
         -v /usr/bin/urma_admin:/usr/bin/urma_admin \
         -v /lib/route.conf:/lib/route.conf \
-        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
         -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
         -v /usr/local/sbin:/usr/local/sbin \
         -v /usr/local/dcmi:/usr/local/dcmi \
