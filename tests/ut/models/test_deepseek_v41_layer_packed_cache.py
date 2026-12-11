@@ -27,7 +27,6 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_cache_groups,
 )
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2.utils import LayerPackedKVBlockOps
 
 
 def _cache_specs(layer_packed=False):
@@ -271,7 +270,7 @@ def test_layer_packed_ring_dummy_and_block_copy():
         for gid, group in enumerate(groups)
         for name, spec in group.kv_cache_spec.kv_cache_specs.items()
     ]
-    ops = LayerPackedKVBlockOps(cfg, owners, [g.kv_cache_spec.block_size for g in groups], layers, torch.device("cpu"))
+    ops = cfg.create_block_ops(torch.device("cpu"), owners, [g.kv_cache_spec.block_size for g in groups], layers)
     addrs, strides, sizes, *_ = ops._meta
     slot_stride = (128 << 10) // 4  # The zeroer measures page widths and strides in 32-bit words.
     assert sorted(addrs.tolist()) == [raw.data_ptr(), raw.data_ptr() + cfg.num_blocks * (128 << 10)]

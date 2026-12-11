@@ -111,8 +111,8 @@ from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import (
-    LayerPackedKVCacheConfig,
     is_deepseek_v41_cache,
+    is_layer_packed_v41_cache,
     uses_a5_packed_cache,
 )
 from vllm_ascend.models.host_offload import track_host_offload_owners
@@ -165,7 +165,7 @@ from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     C8KVBlockZeroer,
     C8VScaleCacheEntry,
-    LayerPackedKVBlockOps,
+    KVCacheBlockOps,
     communicator_switch,
     prepare_v41_dummy_ring_state,
     prepare_v41_source_rope,
@@ -543,13 +543,13 @@ class NPUModelRunner(GPUModelRunner):
 
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
-        if isinstance(self.kv_cache_config, LayerPackedKVCacheConfig):
-            self.kv_block_zeroer = LayerPackedKVBlockOps(
-                self.kv_cache_config,
+        create_block_ops = getattr(self.kv_cache_config, "create_block_ops", None)
+        if create_block_ops is not None:
+            self.kv_block_zeroer = create_block_ops(
+                self.device,
                 (g for groups in self.attn_groups for g in groups),
                 self.kernel_block_sizes,
                 self.compilation_config.static_forward_context,
-                self.device,
             )
             return
         offload_manager = getattr(self, "sparse_kv_offload_manager", None)
@@ -573,7 +573,7 @@ class NPUModelRunner(GPUModelRunner):
             )
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
-        if scheduler_output.kv_cache_block_copies and isinstance(self.kv_block_zeroer, LayerPackedKVBlockOps):
+        if scheduler_output.kv_cache_block_copies and isinstance(self.kv_block_zeroer, KVCacheBlockOps):
             # The parent stages requests and clears newly allocated pages first.
             super().update_requests(replace(scheduler_output, kv_cache_block_copies=None))
             self.kv_block_zeroer.copy_blocks(scheduler_output.kv_cache_block_copies)
@@ -866,7 +866,7 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(zeroer, C8KVBlockZeroer):
             zeroer.entries.clear()
             self.kv_block_zeroer = zeroer.delegate
-        if isinstance(zeroer, LayerPackedKVBlockOps):
+        if isinstance(zeroer, KVCacheBlockOps):
             self.kv_block_zeroer = None
         self._shared_engram_shutdown_pending = shared_embeddings
         if not getattr(self, "_shared_engram_parent_stopped", False):
@@ -1454,7 +1454,7 @@ class NPUModelRunner(GPUModelRunner):
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-        if isinstance(self.kv_cache_config, LayerPackedKVCacheConfig) and self.pcp_manager is not None:
+        if is_layer_packed_v41_cache(self.kv_cache_config) and self.pcp_manager is not None:
             # PCP dummy metadata masks persistent ring updates. Use its local
             # tables and rank-major slot buffer, leaving all live pages intact.
             num_reqs = input_batch.num_reqs if vllm_version_is("0.34.0") else input_batch.num_reqs_after_padding

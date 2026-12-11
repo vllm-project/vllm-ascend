@@ -19,10 +19,7 @@ from vllm_ascend.compilation.acl_graph import (
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-from vllm_ascend.models.deepseek_v41.cache_config import (
-    LayerPackedKVCacheConfig,
-    dummy_ring_pages_per_group,
-)
+from vllm_ascend.models.deepseek_v41.cache_config import dummy_ring_pages_per_group
 from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
@@ -121,27 +118,20 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
             zeroer.warmup(num_kv_blocks)
 
 
-class LayerPackedKVBlockOps(KVBlockZeroer):
-    """Clear and copy both physical slots for each shared block ID."""
+class KVCacheBlockOps(KVBlockZeroer):
+    """Clear and copy the physical block views provided by a cache layout."""
 
     def __init__(
-        self, config: LayerPackedKVCacheConfig, attn_groups_iter, kernel_block_sizes, static_forward_context, device
-    ):
-        self.num_blocks = config.num_blocks
-        self.pages: list[torch.Tensor] = []
-        groups = []
-        context = {}
-        group_by_name = {name: group for group in attn_groups_iter for name in group.layer_names}
-        placements = {desc.layers[0]: desc for desc in config.kv_cache_tensors}
-        for name in config.page_owners:
-            # The owner starts at byte zero of its slot, including all aliased components.
-            owner = static_forward_context[name].kv_cache
-            width = placements[name].block_stride // owner.element_size()
-            page = owner.as_strided((config.num_blocks, width), (width, 1)).view(torch.uint8)
-            self.pages.append(page)
-            context[name] = SimpleNamespace(kv_cache=page)
-            groups.append(replace(group_by_name[name], layer_names=[name], kernel_block_stride=0))
-        super().__init__(device, groups, kernel_block_sizes, context, config.num_blocks)
+        self,
+        device: torch.device,
+        page_groups: Iterable[AttentionGroup],
+        kernel_block_sizes: list[int],
+        page_context: dict[str, SimpleNamespace],
+        num_blocks: int,
+    ) -> None:
+        self.num_blocks = num_blocks
+        self.pages: list[torch.Tensor] = [layer.kv_cache for layer in page_context.values()]
+        super().__init__(device, page_groups, kernel_block_sizes, page_context, num_blocks)
 
     def copy_blocks(self, copies: list[KVCacheBlockCopy]) -> None:
         copy_kv_cache_blocks_inplace(self.pages, self.num_blocks, copies)

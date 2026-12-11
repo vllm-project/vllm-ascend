@@ -18,6 +18,8 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set_offloader
 from vllm.model_executor.offloader.base import create_offloader as create_vllm_offloader
 from vllm.sequence import IntermediateTensors
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -43,7 +45,7 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
-from vllm_ascend.worker.v2.utils import C8KVBlockZeroer, C8VScaleCacheEntry
+from vllm_ascend.worker.v2.utils import C8KVBlockZeroer, C8VScaleCacheEntry, KVCacheBlockOps
 
 
 def _make_runner(*args, **kwargs):
@@ -2594,6 +2596,49 @@ def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages():
     assert torch.equal(dense[1], expected)
     assert not dense[0].any()
     assert torch.all(dedicated == 37)
+
+
+@pytest.mark.parametrize("use_layout_ops", [False, True], ids=["default", "layout"])
+def test_kv_block_copy_runs_after_zeroing(monkeypatch, use_layout_ops):
+    runner = _make_runner()
+    runner.device = torch.device("cpu")
+    runner.kernel_block_sizes = []
+    runner.compilation_config.static_forward_context = {}
+    runner.cache_config = SimpleNamespace(cache_dtype="auto")
+    runner.kv_cache_config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
+    counts = np.zeros(1, dtype=np.int32)
+    runner.req_states = SimpleNamespace(
+        num_computed_tokens_np=counts,
+        prefill_len=SimpleNamespace(np=counts),
+        num_computed_prefill_tokens=counts.copy(),
+    )
+    default_pages = torch.arange(12, dtype=torch.uint8).view(3, 4)
+    physical_pages = default_pages + 16
+    runner.kv_caches = [default_pages]
+    runner.replayssm_block_copy_tensors = []
+    if use_layout_ops:
+        runner.kv_cache_config = SimpleNamespace(
+            num_blocks=3,
+            create_block_ops=lambda device, groups, sizes, context: KVCacheBlockOps(
+                device, groups, sizes, {"slot": SimpleNamespace(kv_cache=physical_pages)}, 3
+            ),
+        )
+    runner._init_kv_zero_meta()
+    active, inactive = (physical_pages, default_pages) if use_layout_ops else (default_pages, physical_pages)
+    original_inactive = inactive.clone()
+
+    def zero_block_ids(block_ids):
+        active[block_ids] = 0
+
+    monkeypatch.setattr(runner.kv_block_zeroer, "zero_block_ids", zero_block_ids)
+    output = SchedulerOutput.make_empty()
+    output.new_block_ids_to_zero = [1]
+    output.kv_cache_block_copies = [KVCacheBlockCopy(0, 1)]
+    runner.update_requests(output)
+
+    torch.testing.assert_close(active[1], active[0])
+    torch.testing.assert_close(inactive, original_inactive)
+    assert output.kv_cache_block_copies == [KVCacheBlockCopy(0, 1)]
 
 
 def test_init_kv_zero_meta_uses_tuple_aware_zeroer_without_mxfp8():
