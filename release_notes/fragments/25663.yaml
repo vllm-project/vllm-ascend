@@ -3,7 +3,7 @@ entries:
   - category: performance
     text: >-
       DeepSeek V4.1 on Ascend 950 can use MQA and DeepSelect for eager, causal
-      prefill with the deep_select indexer backend and a compatible DeepGEMM
-      wheel.
+      prefill with the deep_select indexer backend and the same paged
+      DeepGEMM APIs as decode.
     model: DeepSeek V4.1
     hardware: [A5]
