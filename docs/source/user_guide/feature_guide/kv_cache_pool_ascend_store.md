@@ -1670,6 +1670,9 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `prefill_pp_size` | int | 1 | Required when Prefill PP + consumer writes | Positive integer | Prefill PP size. |
 | `prefill_pp_layer_partition` | str | No default | No | Comma-separated layer numbers, e.g., "30,31" | Prefill PP layer partition. If not configured, layers are evenly divided by `prefill_pp_size`. |
 | `qos_priority` | int | Unset | No | [0, 7] (integer, larger = higher priority) | KV Pool transfer QoS priority. |
+| `store_tp_size` | int | Unset | No | Positive integer multiple of local TP (e.g., 4) | Logical TP shard count for cross-TP shared pool in `AscendStoreConnector` (`backend=mooncake`, `load_async=true`, `use_layerwise=false`). Peers with different local TP sizes share Full-Attention / MLA (including chunk-aligned compressed indexer) KV and Mamba/GDN/KDA checkpoints when they use the same `store_tp_size`, `cache_prefix`, and `--prefix-match-unit`. |
+| `cache_prefix` | str | Unset | Required when `store_tp_size` is set | Non-empty namespace string | Explicit key namespace prefix for shared pool objects so independent deployments, model weights, or KV layouts stay isolated. |
+| `max_in_flight_save_jobs` | int | `128` | No | Positive integer | Maximum number of in-flight async save jobs tracked per scheduler before Mooncake shared-pool saves apply backpressure without advancing saved-token cursors. |
 
 Existing configurations must replace `consumer_is_to_load` with `enable_lookup` and `consumer_is_to_put` with `save_decode_cache`. The latter saves complete Decode KV blocks and fills missing Prefill ancestors when Decode saving starts; it does not save transferred Prefill KV during Prefill. The old options raise an error at startup.
 
@@ -1829,3 +1832,31 @@ RuntimeError: No device metadata submission is in flight
     For how this environment variable and the `CompilationConfig.use_breakable_cudagraph` field are resolved at startup, see the upstream [CompilationConfig.use_breakable_cudagraph](https://docs.vllm.ai/en/v0.34.0/api/vllm/config/compilation/#vllm.config.compilation.CompilationConfig.use_breakable_cudagraph) documentation.
 
 2. Verify after restart: the startup log shows `Breakable CUDAGraph on Ascend is opt-in; using VLLM_USE_BREAKABLE_CUDAGRAPH=1`, PIECEWISE graph capture reaches 100%, and the service becomes ready without the `RuntimeError` above.
+
+## Cross-TP Hybrid Decode-History Reuse (Mooncake Shared Pool)
+
+`AscendStoreConnector` supports sharing Full-Attention / MLA KV caches (including chunk-aligned compressed indexers) and recurrent Mamba/GDN/KDA checkpoints (including speculative-decoding MTP lookahead states and KDA RecoverSSM) across peers running with different tensor-parallel sizes when `backend="mooncake"` and `store_tp_size` are configured in `kv_connector_extra_config`:
+
+```json
+{
+  "kv_connector": "AscendStoreConnector",
+  "kv_role": "kv_both",
+  "kv_load_failure_policy": "fail",
+  "kv_connector_extra_config": {
+    "backend": "mooncake",
+    "store_tp_size": 4,
+    "save_decode_cache": true,
+    "load_async": true,
+    "cache_prefix": "shared-hybrid-v1",
+    "lookup_rpc_port": "0"
+  }
+}
+```
+
+Key configuration requirements and supported envelope:
+
+- **Matched Store topology**: All participating peers must use the same `store_tp_size`, explicit non-empty `cache_prefix`, and `--prefix-match-unit` (for example, `128`), with `store_tp_size` a positive integer multiple of each peer's local `tensor_parallel_size` and `PP=PCP=DCP=1`.
+- **Supported transfer mode**: Requires `backend="mooncake"`, `load_async=true`, `use_layerwise=false`, `discard_partial_chunks=true`, and KV cache events disabled. ReplaySSM ring trackers (`use_replayssm=true` without KDA RecoverSSM) are unsupported, while KDA RecoverSSM (`use_kda_recoverssm=true`) persists committed `(conv, recurrent)` checkpoints and leaves verification records request-local so peers with otherwise identical committed layouts, model identity, draft configuration, and vLLM Core version share keys regardless of RecoverSSM. Peers sharing a pool should run a common vLLM version. On vLLM `0.34.0`, an unfenced `kv_producer` reader with lookup enabled (`is_kv_consumer=false`, standalone or under `MultiConnector` with no `kv_consumer`/`kv_both` child) requires `max_concurrent_batches=1`.
+- **Head-major Attention & MLA layout**: Non-MLA models require `HND` (or `LBHNC`) KV cache layout so head-sharded Attention KV slices transfer cleanly across TP topologies without per-request repacking copies; export `VLLM_KV_CACHE_LAYOUT=HND` on every non-MLA peer (required by the Ascend attention backend to allocate HND KV tensors; `AscendStoreConnector.get_required_kvcache_layout()` also advertises `HND` to vLLM's layout resolver). MLA models (including compressed indexers whose `tokens_per_state` divides `--prefix-match-unit`, such as GLM-5.3-Flash) do not require `VLLM_KV_CACHE_LAYOUT=HND` and share unified `--prefix-match-unit` chunks even when peers have different HMA block sizes. Always use a fresh `cache_prefix` when changing weights or KV cache layouts.
+- **Hybrid Mamba/GDN/KDA alignment**: Enable `--enable-prefix-caching` (plus `--mamba-cache-mode align` on vLLM `0.34.0`) so vLLM maintains block-aligned recurrent checkpoints during prefill and decode. When `save_decode_cache: true` is set, dense checkpoint retention is automatically enabled if `--prefix-cache-retention-interval` is at its default `0`, and decode-origin checkpoints (including MTP lookahead-hashed boundaries flushed on completion when needed) are persisted for subsequent cross-TP reuse.
+- **Zero-copy HBM registration**: Compatible KV/Mamba cache slabs are registered directly with Mooncake (`mooncake-transfer-engine-npu == 0.3.14.post1`) via batched multi-buffer PUT/GET (`batch_put_from_multi_buffers` / `batch_get_into_multi_buffers`), with automatic KV head replication when `store_tp_size` exceeds the total KV head count (GQA) and bounded async save backpressure via `max_in_flight_save_jobs` (default `128`).

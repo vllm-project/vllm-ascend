@@ -18,6 +18,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_layout,
 )
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -168,6 +169,27 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             role=role,
             kv_cache_config=kv_cache_config,
         )
+        # vLLM 0.34.0 only enables deferred block-reuse fencing when the top-level
+        # transfer config reports is_kv_consumer=True (any kv_consumer/kv_both
+        # role). Reject an unfenced MultiConnector that composes an async
+        # Mooncake shared-pool reader under concurrent batches.
+        if (
+            vllm_version_is("0.34.0")
+            and getattr(transfer, "is_kv_consumer", True) is False
+            and getattr(vllm_config, "max_concurrent_batches", 1) > 1
+        ):
+            for child in self._connectors:
+                if (
+                    getattr(child, "shared_pool_enabled", False)
+                    and getattr(child, "backend_name", "") == "mooncake"
+                    and not getattr(child, "use_layerwise", False)
+                    and getattr(child, "load_async", False) is True
+                    and getattr(child, "enable_lookup", False)
+                ):
+                    raise ValueError(
+                        "MultiConnector with kv_producer role and async Mooncake shared-pool lookup "
+                        "on vLLM 0.34.0 requires max_concurrent_batches == 1"
+                    )
         # Only standalone Push can keep WRITEs in flight across the step boundary.
         for child in self._connectors:
             impl = getattr(

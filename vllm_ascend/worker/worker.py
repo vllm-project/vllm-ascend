@@ -408,6 +408,7 @@ class NPUWorker(GPUWorker):
         # sleep() and wake_up() do not call super() yet, so they repeat the KV
         # connector hooks of upstream's GPUWorker by hand; RFC #22572 P6
         # converges both to super(), which drops these copies.
+        self._drain_store_send_queues()
         global_te.unregister_buffer()
         if has_kv_transfer_group():
             get_kv_transfer_group().unregister_kv_caches()
@@ -432,12 +433,20 @@ class NPUWorker(GPUWorker):
     def _drain_store_send_queues(self) -> None:
         if not has_kv_transfer_group():
             return
-        connector = get_kv_transfer_group()
-        children = getattr(connector, "_connectors", None)
-        targets = children if children is not None else (connector,)
-        for target in targets:
+
+        def _iter_connectors(current: Any) -> Iterator[Any]:
+            children = getattr(current, "sub_connectors", None)
+            if not isinstance(children, (list, tuple)):
+                children = getattr(current, "_connectors", None)
+            if isinstance(children, (list, tuple)):
+                for child in children:
+                    yield from _iter_connectors(child)
+            else:
+                yield current
+
+        for target in _iter_connectors(get_kv_transfer_group()):
             drain = getattr(target, "drain_queued_saves", None)
-            if drain is not None:
+            if callable(drain):
                 drain()
 
     def wake_up(self, tags: list[str] | None = None) -> None:
@@ -482,6 +491,7 @@ class NPUWorker(GPUWorker):
             # reads. Unregister them before the memory is released, as sleep
             # does; wake_up(["kv_cache"]) registers them again.
             self.synchronize_device()
+            self._drain_store_send_queues()
             global_te.unregister_buffer()
         super().discard(tags)
         if "kv_cache" in tags:

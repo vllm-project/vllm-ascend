@@ -71,6 +71,9 @@ class RequestTracker:
 
     # Publish-once gate for partial-hash prefix hits (Qwen4Exp prefill offload).
     partial_tail_sent: bool = False
+    saved_mamba_boundaries: set[tuple[int, int]] = field(default_factory=set)
+    active_mamba_block_ids: dict[tuple[int, int], int] = field(default_factory=dict)
+    mamba_saved_prefix_idx: dict[int, int] = field(default_factory=dict)
 
     def __init__(
         self,
@@ -107,6 +110,9 @@ class RequestTracker:
         self.last_block_gva = last_block_gva
         self.block_sizes = block_sizes
         self.partial_tail_sent = partial_tail_sent
+        self.saved_mamba_boundaries = set()
+        self.active_mamba_block_ids = {}
+        self.mamba_saved_prefix_idx = {}
 
     @property
     def allocated_block_ids(self) -> list[int]:

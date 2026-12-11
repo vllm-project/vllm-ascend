@@ -8,6 +8,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -50,6 +51,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state impo
     normalize_block_ids_by_group,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_key_suffixes, transfers_mtp_cache
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import (
+    DEFAULT_MAX_IN_FLIGHT_SAVE_JOBS,
+    is_mooncake_shared_pool,
+    maybe_enable_dense_mamba_retention,
+)
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -117,6 +123,10 @@ class BaseKVPoolScheduler(ABC):
             "save_decode_cache", False
         )
         self.can_put = self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
+        # Bulk Mooncake shared-pool decode-history reuse requires dense Mamba
+        # checkpoint retention so full decode pages publish boundary offloads.
+        if maybe_enable_dense_mamba_retention(vllm_config, kv_cache_config) and self.retention_interval == 0:
+            self.retention_interval = None
         # request_id -> (vllm cached tokes, kvpool cached tokens)
         self.load_specs: dict[str, LoadSpec] = {}
         self.pcp_size = getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1)
@@ -157,7 +167,7 @@ class BaseKVPoolScheduler(ABC):
         # Layerwise and HiSparse external transfers use complete pages.
         self.enable_partial_hash_hits = (
             not use_layerwise
-            and self.shared_groups is None
+            and (self.shared_groups is None or self.backend_name == "mooncake")
             and not has_hisparse_cache_layout(kv_cache_config)
             and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
@@ -167,7 +177,7 @@ class BaseKVPoolScheduler(ABC):
         self.cache_coordinator = self._build_cache_coordinator()
         # request_id -> full_token_ids
         self._request_trackers: dict[str, RequestTracker] = {}
-        self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
+        self._finished_partial_tail_metas: dict[Any, ReqMeta] = {}
         self._preempted_req_ids: set[str] = set()
         # Whether to discard partial chunks
         self._discard_partial_chunks = vllm_config.kv_transfer_config.get_from_extra_config(
@@ -225,6 +235,20 @@ class BaseKVPoolScheduler(ABC):
         self.model_name = model_config.model.split("/")[-1]
 
         self.client: LookupKeyClient | None = None
+
+    def _is_mooncake_shared_pool(self) -> bool:
+        vllm_config = getattr(self, "vllm_config", None)
+        if vllm_config is not None and getattr(vllm_config, "kv_transfer_config", None) is not None:
+            return is_mooncake_shared_pool(vllm_config)
+        return (
+            getattr(self, "shared_pool_enabled", False)
+            and getattr(self, "backend_name", "") == "mooncake"
+            and not getattr(self, "use_layerwise", False)
+            and getattr(self, "load_async", False) is True
+        )
+
+    def _save_backpressured(self, pending_new_saves: int = 0) -> bool:
+        return False
 
     def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
         return uses_hybrid_kv_cache(vllm_config.scheduler_config, kv_cache_groups)
@@ -344,9 +368,11 @@ class BaseKVPoolScheduler(ABC):
                 )
         if num_external_hit_tokens == request.num_tokens:
             num_external_hit_tokens -= 1
-        if len(self.cacheable_group_ids) != len(self.original_block_size):
+        if len(self.cacheable_group_ids) != len(self.original_block_size) and not self._is_mooncake_shared_pool():
             # Private compressor state is rebuilt locally. Recompute the last
             # whole token page rather than resume inside a compressed block.
+            # Mooncake shared-pool lookup already validates alignment and exact
+            # recurrent-state existence on the worker.
             num_external_hit_tokens = self._floor_to_cache_transfer_granularity(num_external_hit_tokens)
 
         if num_external_hit_tokens < num_computed_tokens:
@@ -435,7 +461,8 @@ class BaseKVPoolScheduler(ABC):
 
         if num_external_tokens == 0:
             # Preserve the hit policy chosen before allocation. Layerwise may
-            # still need the hit metadata even when no new blocks were allocated.
+            # still need the hit metadata even when no new blocks were allocated;
+            # blockwise skips non-loadable specs in _process_async_load_request.
             load_spec = self.load_specs[request.request_id]
             logger.debug(
                 "KV pool load spec retained req=%s because num_external_tokens=0 "
@@ -604,6 +631,7 @@ class BaseKVPoolScheduler(ABC):
         cached_reqs,
         scheduler_output: SchedulerOutput,
         force_skip_save: bool,
+        save_backpressured: bool = False,
     ) -> ReqMeta | None:
         # Reused buffers must save every step; otherwise only explicit
         # save_decode_cache keeps Decode increments.
@@ -634,7 +662,7 @@ class BaseKVPoolScheduler(ABC):
         load_spec = self._running_load_spec(request_tracker, num_current_tokens)
         # A consumer skips Prefill writes, including KV received over PD.
         # Its first Decode save may restore missing Prefill ancestors in the pool.
-        skip_save = force_skip_save and not (is_decoding and self.save_decode_cache)
+        skip_save = save_backpressured or (force_skip_save and not (is_decoding and self.save_decode_cache))
         meta = self._build_req_meta(
             request_tracker,
             request,
@@ -663,7 +691,7 @@ class BaseKVPoolScheduler(ABC):
         block_ids: list[list[int]],
     ) -> ReqMeta | None:
         load_spec = self.load_specs.pop(request_id, None)
-        if not load_spec:
+        if not load_spec or (not load_spec.can_load and not self.use_layerwise):
             return None
         num_tokens_to_compute = load_spec.kvpool_cached_tokens
         if (num_tokens_to_compute % self._block_size != 0) and (
@@ -733,12 +761,19 @@ class BaseKVPoolScheduler(ABC):
         )
 
         writeback_starts = writeback_starts or {}
+        pending_new_saves = 0
         for request in scheduler_output.scheduled_new_reqs:
+            save_backpressured = self._save_backpressured(pending_new_saves)
             req_meta = self._process_new_request(
-                request, scheduler_output, force_skip_save, writeback_starts.get(request.req_id, 0)
+                request,
+                scheduler_output,
+                force_skip_save or save_backpressured,
+                writeback_starts.get(request.req_id, 0),
             )
             if req_meta is not None:
                 meta.add_request(req_meta)
+                if req_meta.can_save:
+                    pending_new_saves += 1
 
         cached_reqs = scheduler_output.scheduled_cached_reqs
         if self.can_put:
@@ -756,6 +791,7 @@ class BaseKVPoolScheduler(ABC):
                     and not self.enable_partial_hash_hits
                 ):
                     continue
+                save_backpressured = self._save_backpressured(pending_new_saves)
                 if req_id in self._preempted_req_ids:
                     if not new_block_ids:
                         continue
@@ -765,7 +801,7 @@ class BaseKVPoolScheduler(ABC):
                         i,
                         cached_reqs,
                         scheduler_output,
-                        force_skip_save,
+                        force_skip_save or save_backpressured,
                     )
                 else:
                     req_meta = self._process_running_cached_request(
@@ -775,9 +811,12 @@ class BaseKVPoolScheduler(ABC):
                         cached_reqs,
                         scheduler_output,
                         force_skip_save,
+                        save_backpressured=save_backpressured,
                     )
                 if req_meta is not None:
                     meta.add_request(req_meta)
+                    if req_meta.can_save:
+                        pending_new_saves += 1
 
         if self._unfinished_requests:
             # Index unfinished IDs instead of copying a potentially large decode
@@ -807,9 +846,40 @@ class BaseKVPoolScheduler(ABC):
             return meta
 
         state = getattr(scheduler_output, "kv_connector_block_state", None)
+        resolved_block_ids: dict[str, Any] = {}
+        if self.can_put and self.num_mamba_speculative_blocks_by_group and self._is_mooncake_shared_pool():
+            state_req_ids = state.req_ids if state is not None else ()
+            for req_id, tracker in self._request_trackers.items():
+                if req_id in state_req_ids:
+                    cur_ids = state.get_block_ids(req_id) if state is not None else None
+                    resolved_block_ids[req_id] = cur_ids
+                    if cur_ids is None:
+                        tracker.active_mamba_block_ids.clear()
+                        continue
+                    saved = tracker.saved_mamba_boundaries
+                    prefix_idx = tracker.mamba_saved_prefix_idx
+                    active: dict[tuple[int, int], int] = {}
+                    for gid in self.num_mamba_speculative_blocks_by_group:
+                        if gid >= len(cur_ids):
+                            continue
+                        group_ids = cur_ids[gid]
+                        bs = self.grouped_block_size[gid]
+                        start_idx = prefix_idx.get(gid, 0)
+                        while start_idx < len(group_ids) and (gid, (start_idx + 1) * bs) in saved:
+                            start_idx += 1
+                        prefix_idx[gid] = start_idx
+                        for idx in range(start_idx, len(group_ids)):
+                            bid = group_ids[idx]
+                            if bid != NULL_BLOCK_ID and (gid, (idx + 1) * bs) not in saved:
+                                active[(gid, idx)] = bid
+                    tracker.active_mamba_block_ids = active
+                else:
+                    tracker.active_mamba_block_ids.clear()
         if state is not None and state.boundary_state_offloads and self.can_put:
-            self._handle_boundary_state_offloads(state.boundary_state_offloads, meta)
-        self._apply_current_save_block_ids(meta, scheduler_output)
+            self._handle_boundary_state_offloads(
+                state.boundary_state_offloads, meta, pending_new_saves=pending_new_saves
+            )
+        self._apply_current_save_block_ids(meta, scheduler_output, resolved_block_ids=resolved_block_ids)
         # Finish-time sources were pinned before request cleanup and do not
         # require a current block table.
         for req_meta in self._finished_partial_tail_metas.values():
@@ -820,28 +890,40 @@ class BaseKVPoolScheduler(ABC):
         return meta
 
     def _handle_boundary_state_offloads(
-        self, offloads: dict[str, list[tuple[int, int, int]]], meta: AscendConnectorMetadata
+        self,
+        offloads: dict[str, list[tuple[int, int, int]]],
+        meta: AscendConnectorMetadata,
+        *,
+        pending_new_saves: int = 0,
     ) -> None:
         """Attach Core's exact checkpoint sources, creating boundary-only jobs as needed."""
         coord = self.cache_coordinator
         assert coord is not None
         save_metas = {req.req_id: req for req in meta.requests if req.can_save}
+        allow_decode_boundary = getattr(self, "save_decode_cache", False) and self._is_mooncake_shared_pool()
+        kv_role = getattr(self, "kv_role", "kv_both")
         for req_id, entries in offloads.items():
             tracker = self._request_trackers.get(req_id)
             request = self._unfinished_requests.get(req_id)
             if tracker is None or request is None or not self.can_put:
                 continue
+            prefill_end = tracker.prefill_end_tokens or tracker.num_prompt_tokens or 0
             accepted = [
                 BoundaryPut(group, block, boundary)
                 for group, block, boundary in entries
                 if group in coord.mamba_group_ids
                 and block > 0
-                and boundary <= (tracker.prefill_end_tokens or tracker.num_prompt_tokens or 0)
+                and (
+                    (boundary <= prefill_end and kv_role != "kv_consumer")
+                    or (boundary > prefill_end and allow_decode_boundary)
+                )
             ]
             if not accepted:
                 continue
             req_meta = save_metas.get(req_id)
             if req_meta is None:
+                if self._save_backpressured(pending_new_saves):
+                    continue
                 req_meta = ReqMeta(
                     req_id=req_id,
                     token_len_chunk=0,
@@ -852,9 +934,16 @@ class BaseKVPoolScheduler(ABC):
                 )
                 meta.add_request(req_meta)
                 save_metas[req_id] = req_meta
+                pending_new_saves += 1
             req_meta.boundary_puts = accepted
 
-    def _apply_current_save_block_ids(self, meta: AscendConnectorMetadata, output: SchedulerOutput) -> None:
+    def _apply_current_save_block_ids(
+        self,
+        meta: AscendConnectorMetadata,
+        output: SchedulerOutput,
+        *,
+        resolved_block_ids: dict[str, Any] | None = None,
+    ) -> None:
         """Replace tracker mirrors with Core's current tables for save jobs."""
         save_metas = [req for req in meta.requests if req.can_save]
         if not save_metas:
@@ -862,7 +951,10 @@ class BaseKVPoolScheduler(ABC):
         state = output.kv_connector_block_state
         assert state is not None, "Current block tables are required for AscendStore jobs"
         for req_meta in save_metas:
-            block_ids = state.get_block_ids(req_meta.req_id)
+            if resolved_block_ids is not None and req_meta.req_id in resolved_block_ids:
+                block_ids = resolved_block_ids[req_meta.req_id]
+            else:
+                block_ids = state.get_block_ids(req_meta.req_id)
             assert block_ids is not None, f"Missing Core save block table: {req_meta.req_id}"
             req_meta.block_ids_by_group = [list(group) for group in block_ids]
 
@@ -942,13 +1034,47 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         kv_cache_config: KVCacheConfig | None = None,
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        self.max_in_flight_save_jobs = (
+            int(extra_config.get("max_in_flight_save_jobs", DEFAULT_MAX_IN_FLIGHT_SAVE_JOBS))
+            if self._is_mooncake_shared_pool()
+            else DEFAULT_MAX_IN_FLIGHT_SAVE_JOBS
+        )
         self._failed_external_load_req_ids: set[str] = set()
         self._in_flight_save_blocks = InFlightSaveBlockTracker(
-            vllm_config.parallel_config.world_size, self.swa_group_ids
+            vllm_config.parallel_config.world_size,
+            self.swa_group_ids,
+            pin_all_save_groups=self._is_mooncake_shared_pool(),
+            mamba_group_ids=set(self.num_mamba_speculative_blocks_by_group),
+            cacheable_group_ids=self.cacheable_group_ids,
+            grouped_block_size=self.grouped_block_size,
         )
 
+    def _save_backpressured(self, pending_new_saves: int = 0) -> bool:
+        tracker = getattr(self, "_in_flight_save_blocks", None)
+        if tracker is None or not self._is_mooncake_shared_pool():
+            return False
+        limit = getattr(self, "max_in_flight_save_jobs", DEFAULT_MAX_IN_FLIGHT_SAVE_JOBS)
+        return len(tracker.sending_events) + pending_new_saves >= limit
+
+    def _record_admitted_mamba_boundaries(self, req_id: str, boundary_puts: list[BoundaryPut] | None) -> None:
+        if not boundary_puts or self.cache_coordinator is None:
+            return
+        tracker = self._request_trackers.get(req_id)
+        if tracker is None:
+            return
+        saved = getattr(tracker, "saved_mamba_boundaries", None)
+        if saved is None:
+            return
+        mamba_gids = self.cache_coordinator.mamba_group_ids
+        for put in boundary_puts:
+            if put.group_id in mamba_gids:
+                saved.add((put.group_id, put.num_tokens))
+
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
-        if connector_output.failed_recving and has_hisparse_cache_layout(self.kv_cache_config):
+        if connector_output.failed_recving and (
+            has_hisparse_cache_layout(self.kv_cache_config) or self.shared_pool_enabled
+        ):
             for request_id in self._async_loading_req_ids & connector_output.failed_recving:
                 request_and_blocks = self._unfinished_requests.get(request_id)
                 if request_and_blocks is not None and not request_and_blocks[0].is_finished():
@@ -958,14 +1084,109 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         if isinstance(meta, AscendStoreKVConnectorWorkerMetadata) and self._block_pool is not None:
             self._in_flight_save_blocks.complete(meta.completed_events, self._block_pool)
 
+    def _enqueue_mooncake_finish_flush(self, request: Request, block_ids: tuple[list[int], ...]) -> None:
+        req_id = request.request_id
+        mamba_gids = (
+            set(self.cache_coordinator.mamba_group_ids)
+            if self.cache_coordinator is not None
+            else set(self.num_mamba_speculative_blocks_by_group)
+        )
+        if (
+            not self._is_mooncake_shared_pool()
+            or not self.can_put
+            or not (self.num_hash_lookahead_tokens > 0 or bool(mamba_gids))
+        ):
+            return
+        if (
+            req_id in self._async_loading_req_ids
+            or req_id in self._failed_external_load_req_ids
+            or req_id not in self._request_trackers
+            or self._save_backpressured()
+        ):
+            return
+        tracker = self._request_trackers[req_id]
+        processed_computed_tokens = max(0, request.num_computed_tokens - getattr(request, "num_in_flight_tokens", 0))
+        prefill_end = tracker.prefill_end_tokens or tracker.num_prompt_tokens or 0
+        if self.kv_role == "kv_consumer" and processed_computed_tokens <= prefill_end:
+            return
+        save_limit = request.num_tokens if self.save_decode_cache else prefill_end
+        max_hashed_tokens = len(request.block_hashes) * self.hash_block_size
+        target = min(processed_computed_tokens, save_limit, max_hashed_tokens)
+        if target <= 0:
+            return
+
+        non_mamba_gids = [gid for gid in self.cacheable_group_ids if gid not in mamba_gids]
+        attn_align = self.hash_block_size if self.enable_partial_hash_hits else self.cache_transfer_granularity
+        attn_end = target // attn_align * attn_align
+        save_start = tracker.num_saved_tokens
+        token_len_chunk = 0
+        if attn_end > save_start and non_mamba_gids:
+            valid_attn = True
+            for gid in non_mamba_gids:
+                bs = self.grouped_block_size[gid]
+                start_idx = save_start // bs
+                end_idx = cdiv(attn_end, bs)
+                if gid >= len(block_ids) or end_idx > len(block_ids[gid]):
+                    valid_attn = False
+                    break
+                if any(bid == NULL_BLOCK_ID for bid in block_ids[gid][start_idx:end_idx]):
+                    valid_attn = False
+                    break
+            if valid_attn:
+                token_len_chunk = attn_end - save_start
+
+        mamba_puts: list[BoundaryPut] = []
+        if mamba_gids and self._block_pool is not None:
+            for gid in sorted(mamba_gids):
+                bs = self.grouped_block_size[gid]
+                for boundary in range(bs, target + 1, bs):
+                    if (gid, boundary) in tracker.saved_mamba_boundaries:
+                        continue
+                    idx = boundary // bs - 1
+                    bid: int | None = None
+                    if gid < len(block_ids) and idx < len(block_ids[gid]) and block_ids[gid][idx] != NULL_BLOCK_ID:
+                        bid = block_ids[gid][idx]
+                    else:
+                        bid = tracker.active_mamba_block_ids.get((gid, idx))
+                    if bid is None or bid <= 0 or bid >= len(self._block_pool.blocks):
+                        continue
+                    blk = self._block_pool.blocks[bid]
+                    expected_hash = make_block_hash_with_group_id(
+                        request.block_hashes[boundary // self.hash_block_size - 1], gid
+                    )
+                    if not blk.is_null and blk.block_hash == expected_hash and blk.block_hash_num_tokens == boundary:
+                        mamba_puts.append(BoundaryPut(gid, bid, boundary))
+
+        if token_len_chunk <= 0 and not mamba_puts:
+            return
+        req_meta = ReqMeta(
+            req_id=req_id,
+            token_len_chunk=token_len_chunk,
+            can_save=True,
+            block_ids_by_group=[list(group) for group in block_ids],
+            block_hashes=list(request.block_hashes),
+            num_prompt_tokens=request.num_prompt_tokens,
+            completed_token_len=processed_computed_tokens,
+            save_start_token=save_start if token_len_chunk > 0 else 0,
+            save_end_token=attn_end if token_len_chunk > 0 else 0,
+            boundary_puts=mamba_puts or None,
+        )
+        self._in_flight_save_blocks.retain(req_meta, self._block_pool)
+        if req_meta.event_id is not None:
+            self._record_admitted_mamba_boundaries(req_id, mamba_puts)
+            self._finished_partial_tail_metas[(req_id, "lookahead")] = req_meta
+
     def request_finished_all_groups(
         self, request: Request, block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
+        self._enqueue_mooncake_finish_flush(request, block_ids)
         self._failed_external_load_req_ids.discard(request.request_id)
         return super().request_finished_all_groups(request, block_ids)
 
     def has_pending_push_work(self) -> bool:
-        return self._in_flight_save_blocks.has_pending_work()
+        return self._in_flight_save_blocks.has_pending_work() or bool(
+            getattr(self, "_finished_partial_tail_metas", None)
+        )
 
     def reset_store(self) -> bool:
         tracker = self._in_flight_save_blocks
@@ -980,6 +1201,11 @@ class KVPoolScheduler(BaseKVPoolScheduler):
 
     def retain_blocks_for_save(self, req_meta: ReqMeta) -> None:
         """Retain checkpoint sources and live SWA blocks for the bulk save."""
+        if req_meta.can_save and req_meta.event_id is None and self._save_backpressured():
+            req_meta.can_save = False
+            req_meta.token_len_chunk = 0
+            req_meta.boundary_puts = None
+            return
         if req_meta.can_save and req_meta.event_id is None and self.cache_coordinator is not None:
             if tail := self._partial_tail_non_mamba_puts(req_meta):
                 req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]
@@ -987,6 +1213,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             req_meta,
             self._block_pool,
         )
+        if req_meta.can_save and req_meta.boundary_puts:
+            self._record_admitted_mamba_boundaries(req_meta.req_id, req_meta.boundary_puts)
 
     def _partial_tail_non_mamba_puts(self, req_meta: ReqMeta) -> list[BoundaryPut]:
         """Locate the non-Mamba blocks a partial-tail save publishes.
@@ -1103,8 +1331,11 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         )
         req_meta.boundary_puts = [*self._partial_tail_non_mamba_puts(req_meta), *mamba_puts]
         assert request.request_id not in self._finished_partial_tail_metas
+        if self._save_backpressured():
+            return False
         # This job has no normal save range. Pin only its exact boundary sources.
         self._in_flight_save_blocks.retain(req_meta, self._block_pool)
+        self._record_admitted_mamba_boundaries(request.request_id, mamba_puts)
         self._finished_partial_tail_metas[request.request_id] = req_meta
         # The store job owns exact block refs, so request cleanup need not wait.
         return False
@@ -1115,9 +1346,13 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         if request.request_id in self._failed_external_load_req_ids:
             return None
         num_prompt_tokens = len(request.prompt_token_ids)
-        if self.enable_partial_hash_hits:
+        if self._is_mooncake_shared_pool():
+            token_len = num_prompt_tokens
+            min_lookup = self.hash_block_size if self.enable_partial_hash_hits else self.cache_transfer_granularity
+        elif self.enable_partial_hash_hits:
             # The coordinator reserves lookahead from the original prompt length.
             token_len = num_prompt_tokens
+            min_lookup = self.cache_transfer_granularity
         else:
             token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
             if len(self.cacheable_group_ids) != len(self.original_block_size):
@@ -1125,7 +1360,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
                 token_len = self._floor_to_cache_transfer_granularity(min(token_len, max(num_prompt_tokens - 1, 0)))
             elif self._discard_partial_chunks or self.num_hash_lookahead_tokens:
                 token_len = self._floor_to_cache_transfer_granularity(token_len)
-        if token_len < self.cache_transfer_granularity or num_computed_tokens >= token_len:
+            min_lookup = self.cache_transfer_granularity
+        if token_len < min_lookup or num_computed_tokens >= token_len:
             return None
         if self.client is None or self.client.closed:
             self.client = LookupKeyClient(self.vllm_config)

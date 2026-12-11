@@ -359,7 +359,10 @@ class SharedPoolLayout:
             "ascend_shared_v1",
             tuple(self.specs),
             fingerprint,
-            self.chunk_size,
+            # Recurrent checkpoints are point-in-time snapshots independent of
+            # each peer's HMA block_size (which diverges across TP when GQA
+            # replicates KV heads while GDN stays sharded).
+            None if self.state else self.chunk_size,
             self.hash_block_size,
             self.store_tp,
             self.cache_prefix,

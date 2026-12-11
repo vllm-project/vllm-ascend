@@ -3,6 +3,7 @@ import functools
 import json
 import os
 import threading
+from bisect import bisect_right
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -23,6 +24,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     QOS_WARNING_THRESHOLD,
     Backend,
     BatchResultShapeError,
+    StoreCapacityError,
+    TransferCompletionUnknown,
     parse_qos_from_extra_config,
     require_aligned_batch_results,
     set_scheduler_device,
@@ -40,6 +43,11 @@ from vllm_ascend.distributed.parallel_state import get_global_rank
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_TENANT_ID = "default"
+# Mooncake store ErrorCode values pinned to mooncake-transfer-engine-npu 0.3.14.post1:
+# -200 (NO_AVAILABLE_HANDLE): store capacity exhaustion before transfer starts.
+# -704 (OBJECT_NOT_FOUND): key missing/evicted during GET without writing destination.
+MOONCAKE_ERR_NO_AVAILABLE_HANDLE = -200
+MOONCAKE_ERR_OBJECT_NOT_FOUND = -704
 MOONCAKE_LAYERWISE_CLIENT_METHODS = (
     "batch_put_session_start",
     "batch_put_from_multi_buffer_ranges",
@@ -431,6 +439,7 @@ class MooncakeBackend(Backend):
         # releases and restores its own registrations in the worker hooks.
         self._device_regions: dict[int, int] = {}
         self._released_regions: set[int] = set()
+        self._completion_unknown: bool = False
         self.local_seg: str | None = None
         self._configure_transfer_engine(extra_config)
         self.device_id = torch.npu.current_device()
@@ -444,8 +453,18 @@ class MooncakeBackend(Backend):
             self.store = self._setup_store()
             self._store_initialized = True
 
+    def _assert_completion_known(self, operation: str) -> None:
+        if getattr(self, "_completion_unknown", False):
+            raise TransferCompletionUnknown(
+                f"Mooncake {operation} refused because a prior transfer ended with unknown completion status."
+            )
+
     def close(self) -> None:
         """Release the store's engine reference after its transfer threads exit."""
+        if getattr(self, "_completion_unknown", False):
+            raise TransferCompletionUnknown(
+                "Mooncake close refused because a prior transfer ended with unknown completion status."
+            )
         with self._store_init_lock:
             if self.store is not None:
                 result = self.store.close()
@@ -666,7 +685,140 @@ class MooncakeBackend(Backend):
             global_te.get_transfer_engine(local_hostname, device_name=None)
             global_te.register_buffer(ptrs, sizes)
 
+    @staticmethod
+    def _is_covered_by_regions(
+        addr: int,
+        size: int,
+        sorted_starts: list[int],
+        sorted_ends: list[int],
+    ) -> bool:
+        idx = bisect_right(sorted_starts, addr) - 1
+        return idx >= 0 and addr + size <= sorted_ends[idx]
+
+    @staticmethod
+    def _merge_sorted_extents(extents: list[tuple[int, int]]) -> tuple[list[int], list[int]]:
+        if not extents:
+            return [], []
+        ordered = sorted((ptr, ptr + length) for ptr, length in extents if length > 0)
+        starts: list[int] = []
+        ends: list[int] = []
+        for start, end in ordered:
+            if starts and start <= ends[-1]:
+                ends[-1] = max(ends[-1], end)
+            else:
+                starts.append(start)
+                ends.append(end)
+        return starts, ends
+
+    def _active_registered_extents(self) -> tuple[list[int], list[int]] | None:
+        if self._use_store_independent_te or self._prefetch_conf.use_dict_setup:
+            raw = [(ptr, length) for ptr, length in self._device_regions.items() if ptr not in self._released_regions]
+            return self._merge_sorted_extents(raw)
+        if not self._use_fabric_mem:
+            with global_te.register_buffer_lock:
+                raw = [
+                    (ptr, length)
+                    for ptr, length in global_te.registered_buffers
+                    if ptr not in global_te._unregistered_ptrs
+                ]
+            return self._merge_sorted_extents(raw)
+        return None
+
+    def register_buffer_checked(self, ptrs: list[int], lengths: list[int]) -> None:
+        """Register shared-pool device regions with fail-fast coverage and checked rollback."""
+        self._assert_completion_known("register_buffer_checked")
+        self.ensure_initialized()
+        if len(ptrs) != len(lengths):
+            raise ValueError(f"register_buffer_checked ptr/length mismatch: {len(ptrs)} vs {len(lengths)}")
+        for ptr, length in zip(ptrs, lengths):
+            if (
+                isinstance(ptr, bool)
+                or not isinstance(ptr, int)
+                or ptr <= 0
+                or isinstance(length, bool)
+                or not isinstance(length, int)
+                or length <= 0
+            ):
+                raise ValueError(f"Invalid register_buffer_checked range: ptr={ptr!r}, length={length!r}")
+        if not ptrs:
+            return
+        if self._use_store_independent_te or self._prefetch_conf.use_dict_setup:
+            assert self.store is not None
+            newly_registered: list[int] = []
+            try:
+                for ptr, length in zip(ptrs, lengths):
+                    if (
+                        ptr in self._device_regions
+                        and ptr not in self._released_regions
+                        and self._device_regions[ptr] >= length
+                    ):
+                        continue
+                    ret = self.store.register_buffer(ptr, length)
+                    if type(ret) is not int or ret != 0:
+                        raise RuntimeError(
+                            f"Mooncake store.register_buffer failed for ptr={ptr:#x}, length={length}, ret={ret!r}"
+                        )
+                    self._device_regions[ptr] = length
+                    self._released_regions.discard(ptr)
+                    newly_registered.append(ptr)
+            except Exception as reg_exc:
+                rollback_failed: list[int] = []
+                for prev_ptr in reversed(newly_registered):
+                    try:
+                        unreg_ret = self.store.unregister_buffer(prev_ptr)
+                    except Exception:
+                        logger.warning(
+                            "Failed to roll back Mooncake store registration for ptr=%#x; retaining tracked region",
+                            prev_ptr,
+                        )
+                        rollback_failed.append(prev_ptr)
+                        continue
+                    if type(unreg_ret) is not int or unreg_ret != 0:
+                        logger.warning(
+                            "Mooncake store rollback unregister_buffer returned %r for ptr=%#x; retaining region",
+                            unreg_ret,
+                            prev_ptr,
+                        )
+                        rollback_failed.append(prev_ptr)
+                        continue
+                    self._device_regions.pop(prev_ptr, None)
+                    self._released_regions.discard(prev_ptr)
+                if rollback_failed:
+                    self._completion_unknown = True
+                    raise TransferCompletionUnknown(
+                        f"Mooncake registration failed and rollback left {len(rollback_failed)} region(s) registered"
+                    ) from reg_exc
+                raise
+        elif not self._use_fabric_mem:
+            local_hostname = get_ip()
+            global_te.get_transfer_engine(local_hostname, device_name=None)
+            global_te.register_buffer(ptrs, lengths)
+            extents = self._active_registered_extents()
+            starts, ends = extents if extents is not None else ([], [])
+            for ptr, length in zip(ptrs, lengths):
+                if not self._is_covered_by_regions(ptr, length, starts, ends):
+                    raise RuntimeError(
+                        f"Mooncake GlobalTE registered_buffers do not cover shared-pool region "
+                        f"[{ptr:#x}, {ptr + length:#x})"
+                    )
+
+    def unregister_buffer_checked(self, ptrs: list[int]) -> None:
+        """Unregister store-owned device regions unless transfer completion is unknown."""
+        self._assert_completion_known("unregister_buffer_checked")
+        if not (self._use_store_independent_te or self._prefetch_conf.use_dict_setup):
+            return
+        for ptr in ptrs:
+            if ptr not in self._device_regions or ptr in self._released_regions:
+                continue
+            assert self.store is not None
+            ret = self.store.unregister_buffer(ptr)
+            if type(ret) is not int or ret != 0:
+                raise RuntimeError(f"Mooncake unregister_buffer failed for {ptr:#x} with code {ret!r}")
+            self._device_regions.pop(ptr, None)
+            self._released_regions.discard(ptr)
+
     def unregister_kv_caches(self) -> None:
+        self._assert_completion_known("unregister_kv_caches")
         for ptr in self._device_regions:
             if ptr in self._released_regions:
                 continue
@@ -677,6 +829,7 @@ class MooncakeBackend(Backend):
             self._released_regions.add(ptr)
 
     def restore_kv_caches(self) -> None:
+        self._assert_completion_known("restore_kv_caches")
         for ptr, size in self._device_regions.items():
             if ptr not in self._released_regions:
                 continue
@@ -803,6 +956,121 @@ class MooncakeBackend(Backend):
         if not callable(method):
             raise RuntimeError("Mooncake client does not support batch_get_session_end")
         return int(method(keys))
+
+    def _validate_checked_batch(
+        self,
+        operation: str,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        *,
+        require_unique_keys: bool,
+    ) -> list[int]:
+        self._assert_completion_known(operation)
+        self.ensure_initialized()
+        if self.store is None:
+            raise RuntimeError(f"Mooncake store is unavailable for {operation}")
+        if not keys:
+            raise ValueError(f"{operation} requires at least one key")
+        if len(keys) != len(addrs) or len(keys) != len(sizes):
+            raise ValueError(
+                f"{operation} batch length mismatch: keys={len(keys)}, addrs={len(addrs)}, sizes={len(sizes)}"
+            )
+        if require_unique_keys and len(set(keys)) != len(keys):
+            raise ValueError(f"{operation} requires unique keys per batch")
+        extents = self._active_registered_extents()
+        expected_totals: list[int] = []
+        for idx, (part_addrs, part_sizes) in enumerate(zip(addrs, sizes)):
+            if not part_addrs or len(part_addrs) != len(part_sizes):
+                raise ValueError(
+                    f"{operation} row {idx} has invalid descriptor lengths: "
+                    f"addrs={len(part_addrs)}, sizes={len(part_sizes)}"
+                )
+            row_total = 0
+            for addr, size in zip(part_addrs, part_sizes):
+                if (
+                    isinstance(addr, bool)
+                    or not isinstance(addr, int)
+                    or addr <= 0
+                    or isinstance(size, bool)
+                    or not isinstance(size, int)
+                    or size <= 0
+                ):
+                    raise ValueError(f"{operation} row {idx} has invalid segment ({addr!r}, {size!r})")
+                if extents is not None and not self._is_covered_by_regions(addr, size, extents[0], extents[1]):
+                    raise ValueError(
+                        f"{operation} row {idx} segment [{addr:#x}, {addr + size:#x}) "
+                        "is outside registered Mooncake buffers"
+                    )
+                row_total += size
+            expected_totals.append(row_total)
+        return expected_totals
+
+    def put_checked(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+    ) -> list[int]:
+        """Submit a checked multi-buffer PUT under npu-v0.3.14.post1 settlement semantics."""
+        self._validate_checked_batch("put_checked", keys, addrs, sizes, require_unique_keys=False)
+        assert self.store is not None
+        replicate_cfg = self._build_replicate_config()
+        single_mem_replica = getattr(replicate_cfg, "replica_num", 1) == 1 and not getattr(
+            replicate_cfg, "with_soft_pin", False
+        )
+        try:
+            _emit_whole_key_debug_event("put", len(keys))
+            raw = self.store.batch_put_from_multi_buffers(keys, addrs, sizes, replicate_cfg)
+            statuses = require_aligned_batch_results("batch_put_from_multi_buffers", keys, raw)
+        except Exception as exc:
+            self._completion_unknown = True
+            raise TransferCompletionUnknown(
+                f"Mooncake put_checked failed with uncertain transfer completion: {exc}"
+            ) from exc
+
+        releasable = (0, MOONCAKE_ERR_NO_AVAILABLE_HANDLE) if single_mem_replica else (0,)
+        if any(status not in releasable for status in statuses):
+            self._completion_unknown = True
+            raise TransferCompletionUnknown(
+                f"Mooncake put_checked returned non-releasable statuses {sorted(set(statuses))} "
+                f"(single_mem_replica={single_mem_replica})"
+            )
+        if MOONCAKE_ERR_NO_AVAILABLE_HANDLE in statuses:
+            failed = sum(status == MOONCAKE_ERR_NO_AVAILABLE_HANDLE for status in statuses)
+            raise StoreCapacityError(
+                f"Mooncake put_checked hit store capacity ({MOONCAKE_ERR_NO_AVAILABLE_HANDLE}) "
+                f"for {failed}/{len(statuses)} keys",
+                results=statuses,
+            )
+        return statuses
+
+    def get_checked(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+    ) -> list[int]:
+        """Submit a checked single-request unique-key multi-buffer GET."""
+        expected_totals = self._validate_checked_batch("get_checked", keys, addrs, sizes, require_unique_keys=True)
+        assert self.store is not None
+        try:
+            _emit_whole_key_debug_event("get", len(keys))
+            raw = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
+            counts = require_aligned_batch_results("batch_get_into_multi_buffers", keys, raw)
+        except Exception as exc:
+            self._completion_unknown = True
+            raise TransferCompletionUnknown(
+                f"Mooncake get_checked failed with uncertain transfer completion: {exc}"
+            ) from exc
+
+        for count, expected in zip(counts, expected_totals):
+            if (count < 0 and count != MOONCAKE_ERR_OBJECT_NOT_FOUND) or count > expected:
+                self._completion_unknown = True
+                raise TransferCompletionUnknown(
+                    f"Mooncake get_checked returned unexpected byte count {count} (expected <= {expected})"
+                )
+        return counts
 
     def put(
         self,

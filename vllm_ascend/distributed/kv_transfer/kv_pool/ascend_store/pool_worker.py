@@ -36,6 +36,11 @@ from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+    DRAIN_QUEUED_SAVES_POLL_INTERVAL_S,
+    DRAIN_QUEUED_SAVES_TIMEOUT_S,
+    TransferCompletionUnknown,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT, BufferDescriptor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_group_cache_family,
@@ -97,8 +102,6 @@ from vllm_ascend.distributed.utils import (
 from vllm_ascend.utils import vllm_version_is
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
-DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
-DRAIN_QUEUED_SAVES_POLL_INTERVAL_S = 1.0
 
 
 class BaseKVPoolWorker(ABC):
@@ -236,6 +239,12 @@ class BaseKVPoolWorker(ABC):
         self.use_hybrid = self._compute_use_hybrid(vllm_config, kv_cache_groups)
         self._attention_saved_layers: set[int] = set()
         self.use_mamba = self._uses_mamba_kv_cache(self.use_hybrid, kv_cache_config)
+        if "store_tp_size" in extra_config:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import (
+                maybe_enable_dense_mamba_retention,
+            )
+
+            maybe_enable_dense_mamba_retention(vllm_config, kv_cache_config)
         speculative_config = getattr(vllm_config, "speculative_config", None)
         self.use_eagle = False
         if vllm_version_is("0.34.0"):
@@ -989,6 +998,9 @@ class BaseKVPoolWorker(ABC):
         return invalid_blocks
 
     def wait_for_previous_save(self) -> None:
+        if self.shared_pool is not None:
+            self.shared_pool.raise_if_failed()
+            return
         save_batch = self._previous_save_batch
         if save_batch is None:
             return
@@ -1038,7 +1050,9 @@ class BaseKVPoolWorker(ABC):
 
         done_recving: set[str] = set()
         failed: set[str] = set()
-        if self.kv_recv_thread is not None:
+        if self.shared_pool is not None and getattr(self.shared_pool, "uses_async_load", False):
+            done_recving, failed = self.shared_pool.get_and_clear_receive_results()
+        elif self.kv_recv_thread is not None:
             if self.load_async and not self.use_layerwise:
                 assert isinstance(self.kv_recv_thread, KVCacheStoreRecvingThread)
                 done_recving, failed = self.kv_recv_thread.get_and_clear_receive_results(
@@ -1360,9 +1374,13 @@ class BaseKVPoolWorker(ABC):
         :param tokens: the input tokens, with shape [seq_len]
         :return: Recoverable prefix length and per-group tail-key boundaries.
         """
-        if self.shared_pool is not None:
-            return StoreLookupResult(self.shared_pool.lookup(token_len, block_hashes, draft_suffixes or ()))
         try:
+            if self.shared_pool is not None:
+                return StoreLookupResult(
+                    self.shared_pool.lookup(
+                        token_len, block_hashes, draft_suffixes or (), hbm_hit_tokens=hbm_hit_tokens
+                    )
+                )
             hits: list[list[int]] = []
             max_hit_position = self.max_model_len
             kv_cache_group_ids = kv_cache_group_ids or [0]
@@ -1430,6 +1448,8 @@ class BaseKVPoolWorker(ABC):
                     max_hit_position,
                     token_len,
                 )
+        except TransferCompletionUnknown:
+            raise
         except Exception as e:
             logger.error(
                 "Remote connection failed in lookup. type=%s, error=%s. Check network and remote store.",
@@ -1511,8 +1531,12 @@ class BaseKVPoolWorker(ABC):
 
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
         if self.shared_pool is not None:
-            events = self.shared_pool.completed_events
-            self.shared_pool.completed_events = {}
+            pop_events = getattr(self.shared_pool, "pop_completed_events", None)
+            if callable(pop_events):
+                events = pop_events()
+            else:
+                events = self.shared_pool.completed_events
+                self.shared_pool.completed_events = {}
             return AscendStoreKVConnectorWorkerMetadata(events) if events else None
         if isinstance(self.kv_send_thread, KVCacheStoreSendingThread):
             if ce := self.kv_send_thread.get_completed_events():
@@ -1808,6 +1832,9 @@ class KVPoolWorker(BaseKVPoolWorker):
         raises. A live thread still blocked in the SDK send at the deadline
         also raises, so disconnect is skipped and registrations stay intact.
         """
+        if self.shared_pool is not None:
+            self.shared_pool.drain_queued_saves(timeout=timeout)
+            return
         send_thread = self.kv_send_thread
         if not isinstance(send_thread, KVCacheStoreSendingThread):
             return
