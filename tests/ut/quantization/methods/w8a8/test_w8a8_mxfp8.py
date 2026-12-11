@@ -656,9 +656,11 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.assertIs(weight_views[2], weights.w1_scale)
 
     def test_per_expert_nz_weights_casts_each_npu_expert(self):
+        npu_clone = Mock()
+        npu_clone.device.type = "npu"
         npu_expert = Mock()
         npu_expert.device.type = "npu"
-        npu_expert.clone.return_value = npu_expert
+        npu_expert.clone.return_value = npu_clone
         cpu_expert = torch.zeros(4, 8, dtype=torch.float8_e4m3fn)
         batched = Mock()
         batched.unbind.return_value = [npu_expert, cpu_expert]
@@ -666,8 +668,13 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         with patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.mxfp8_nz", return_value=cast_spec):
             weight_list = _per_expert_nz_weights(batched)
         batched.unbind.assert_called_once_with(dim=0)
-        cast_spec.cast_.assert_called_once_with(npu_expert)
-        self.assertIs(weight_list[0], npu_expert)
+        # The in-place NZ cast must run on a clone, never on the storage view
+        # returned by unbind(): npu_format_cast cannot resize a non-zero
+        # storage_offset view and fails with setStorage "out of bounds".
+        cast_spec.cast_.assert_called_once_with(npu_clone)
+        self.assertIs(weight_list[0], npu_clone)
+        self.assertIsNot(weight_list[0], npu_expert)
+        self.assertIsNot(weight_list[1], cpu_expert)
         torch.testing.assert_close(weight_list[1], cpu_expert)
 
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config")
