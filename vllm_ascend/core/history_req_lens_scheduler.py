@@ -370,6 +370,18 @@ class RetractOrderRunningList(list):
         super().__init__(*args)
         self.db = db
         self._pinned_request: Request | None = None
+        # Request ids already scheduled into the current step (decode batch or
+        # admission). Updated by the allocate_slots tracker; see
+        # _select_victim for why the victim must come from outside this set.
+        self._scheduled_this_step: set[str] = set()
+
+    def clear_step_schedule(self) -> None:
+        """Reset the scheduled-this-step set at the start of each schedule()."""
+        self._scheduled_this_step.clear()
+
+    def note_scheduled(self, request_id: str) -> None:
+        """Record a request as scheduled into the current step."""
+        self._scheduled_this_step.add(request_id)
 
     def _select_victim(self) -> Request | None:
         if not self:
@@ -377,12 +389,29 @@ class RetractOrderRunningList(list):
         victim: Request | None = None
         victim_key = -1.0
         for request in self:
+            # Upstream's FCFS preemption branch (0.33.0: ``running[-1]`` +
+            # ``running.pop()``) has NO scheduled-victim cleanup -- only the
+            # PRIORITY branch un-schedules its victim from
+            # ``scheduled_running_reqs``. A victim already scheduled into this
+            # step's batch would therefore stay in SchedulerOutput while its
+            # blocks are freed -> model runner KeyError on req_id_to_index.
+            # The stock LIFO victim is always unscheduled (it sits after the
+            # scheduling loop's current position), so the victim is restricted
+            # to the unscheduled set here.
+            if request.request_id in self._scheduled_this_step:
+                continue
             key = retraction_key(request)
             # ``>=`` keeps the newest request on ties: without history (or with
             # equal keys) the choice degrades to the stock LIFO victim.
             if key >= victim_key:
                 victim = request
                 victim_key = key
+        if victim is None:
+            # Every running request is already scheduled this step: fall back
+            # to the stock LIFO victim (the element upstream would have
+            # picked, whose blocks are then rejected by
+            # _request_blocks_can_be_freed exactly as in stock).
+            return list.__getitem__(self, -1)
         return victim
 
     def __getitem__(self, index):
@@ -482,9 +511,33 @@ def _install_retraction_rewrap_hook(scheduler: Scheduler, db: HistoryReqLensDB) 
         running = scheduler.running
         if not (isinstance(running, RetractOrderRunningList) and running.db is db):
             scheduler.running = RetractOrderRunningList(db, running)
+        # The scheduled-this-step set is only meaningful within one step.
+        scheduler.running.clear_step_schedule()
         return original_schedule(*args, **kwargs)
 
     scheduler.schedule = schedule_with_retraction_order
+
+
+def _install_step_schedule_tracker(scheduler: Scheduler) -> None:
+    """Track which requests are already scheduled into the current step.
+
+    A successful ``kv_cache_manager.allocate_slots`` marks exactly the requests
+    scheduled into the current step (both admission and the decode loop), which
+    is the observable the retraction victim selection needs: the victim must
+    not be part of this step's batch (see
+    :meth:`RetractOrderRunningList._select_victim`).
+    """
+    kv_cache_manager = scheduler.kv_cache_manager
+    original_allocate_slots = kv_cache_manager.allocate_slots
+
+    def allocate_slots_with_tracker(request, *args, **kwargs):
+        result = original_allocate_slots(request, *args, **kwargs)
+        running = scheduler.running
+        if result is not None and isinstance(running, RetractOrderRunningList):
+            running.note_scheduled(request.request_id)
+        return result
+
+    kv_cache_manager.allocate_slots = allocate_slots_with_tracker
 
 
 def install_history_req_lens_waiting_queue(
@@ -515,6 +568,7 @@ def install_history_req_lens_waiting_queue(
         scheduler.running = RetractOrderRunningList(db, scheduler.running)
     _install_record_hook(scheduler, db)
     _install_retraction_rewrap_hook(scheduler, db)
+    _install_step_schedule_tracker(scheduler)
     logger.info(
         "HistoryReqLens waiting queue and retract ordering installed: "
         "max_db_size=%d, window_size=%d",

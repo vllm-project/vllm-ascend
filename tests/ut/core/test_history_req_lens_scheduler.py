@@ -44,6 +44,7 @@ def make_scheduler(policy: SchedulingPolicy = SchedulingPolicy.FCFS):
         requests={},
         schedule=lambda *a, **k: None,
         _free_request=lambda *a, **k: None,
+        kv_cache_manager=SimpleNamespace(allocate_slots=lambda *a, **k: None),
     )
 
 
@@ -460,6 +461,9 @@ def test_async_scheduler_only_installs_queue_when_enabled(enabled):
         scheduler.requests = {}
         scheduler.schedule = lambda *args, **kwargs: None
         scheduler._free_request = lambda *args, **kwargs: None
+        scheduler.kv_cache_manager = SimpleNamespace(
+            allocate_slots=lambda *args, **kwargs: None
+        )
 
     with (
         patch.object(AsyncScheduler, "__init__", initialize_async_scheduler),
@@ -521,6 +525,60 @@ def test_retraction_ties_keep_stock_lifo_victim():
     running = make_running_list(db, first, second)
 
     assert running[-1] is second  # upstream baseline choice
+
+
+def test_victim_excludes_requests_scheduled_this_step():
+    db = HistoryReqLensDB(max_size=16, window_size=6)
+    scheduled_long = make_request("scheduled-long", [1])
+    scheduled_long.last_decode_len = 5000
+    eligible = make_request("eligible", [2])
+    eligible.last_decode_len = 100
+    running = make_running_list(db, scheduled_long, eligible)
+    running.note_scheduled("scheduled-long")  # already in this step's batch
+
+    # Picking the scheduled request would leave it inside SchedulerOutput
+    # while its blocks are freed -> model runner KeyError on req_id_to_index.
+    assert running[-1] is eligible
+
+
+def test_victim_falls_back_to_lifo_when_all_scheduled():
+    db = HistoryReqLensDB(max_size=16, window_size=6)
+    first = make_request("first", [1])
+    second = make_request("second", [2])
+    running = make_running_list(db, first, second)
+    running.note_scheduled("first")
+    running.note_scheduled("second")
+
+    assert running[-1] is second  # stock LIFO victim: the real last element
+    assert running.pop() is second
+
+
+def test_allocate_tracker_records_scheduled_requests():
+    scheduler = make_scheduler()
+    scheduled = make_request("scheduled", [1])
+    failed = make_request("failed", [2])
+    # A successful allocate_slots marks the request as scheduled this step; a
+    # None return (allocation failure -> preemption point) does not.
+    scheduler.kv_cache_manager = SimpleNamespace(
+        allocate_slots=lambda request, *a, **k: None if request is failed else object()
+    )
+    install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
+    running = scheduler.running
+
+    scheduler.kv_cache_manager.allocate_slots(scheduled, 0, 1)
+    scheduler.kv_cache_manager.allocate_slots(failed, 0, 1)
+
+    assert running._scheduled_this_step == {"scheduled"}
+
+
+def test_rewrap_hook_clears_step_schedule_each_call():
+    scheduler = make_scheduler()
+    install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
+
+    scheduler.running.note_scheduled("stale")
+    scheduler.schedule()
+
+    assert scheduler.running._scheduled_this_step == set()
 
 
 def test_pop_removes_the_pinned_victim():
