@@ -20,32 +20,25 @@ from vllm_ascend.models.deepseek_v41.dcp_prefill import DCPReadLayout
         ("kv_producer", 2, True),
     ],
 )
-def test_cache_spec_and_worker_validation_follow_producer_role(role, dcp, sharded):
+def test_cache_spec_follows_producer_role(role, dcp, sharded):
     from vllm.config import KVTransferConfig
 
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
     from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
-    from vllm_ascend.patch.worker.patch_model_runner import _cp_validation_config
 
-    projection = SimpleNamespace(projection_only_in_dcp_prefill=True)
-    context = {"projection": projection}
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
         kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role) if role else None,
-        compilation_config=SimpleNamespace(static_forward_context=context),
+        compilation_config=SimpleNamespace(static_forward_context={}),
         model_config=SimpleNamespace(architecture="DeepseekV41ForCausalLM"),
     )
     spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=2, dtype=torch.float32)
     layer = DeepseekV41CacheLayer(config, "cache", spec)
     assert layer.supports_dcp is sharded
     assert (layer.spec is spec) is (not sharded)
-    validated = _cp_validation_config(config)
     if sharded:
         assert layer.spec.dcp_sharded
-        assert validated.compilation_config.static_forward_context == {"cache": layer}
-    else:
-        assert validated is config
-    assert context == {"projection": projection, "cache": layer}
+    assert config.compilation_config.static_forward_context == {"cache": layer}
 
 
 def test_ragged_rank_major_pages():

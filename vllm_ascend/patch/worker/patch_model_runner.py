@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 
 from contextlib import AbstractContextManager
-from copy import copy
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -11,7 +10,6 @@ from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-from vllm_ascend.models.producer_dcp import uses_producer_dcp
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
@@ -36,19 +34,6 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
             get_ascend_config().enable_shared_expert_dp,
         )
     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
-
-
-def _cp_validation_config(config):
-    if not uses_producer_dcp(config):
-        return config
-    context = config.compilation_config.static_forward_context
-    executing = {k: v for k, v in context.items() if not getattr(v, "projection_only_in_dcp_prefill", False)}
-    if len(executing) == len(context):
-        return config
-    validation = copy(config)
-    validation.compilation_config = copy(config.compilation_config)
-    validation.compilation_config.static_forward_context = executing
-    return validation
 
 
 # Adapted from vLLM ced6857afa GPUModelRunner.initialize_kv_cache.
@@ -214,7 +199,7 @@ def initialize_kv_cache(
     )
     if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
         self.fast_prefill = upstream.FastPrefillHelper(self.cudagraph_manager, self.max_num_tokens)
-    upstream.check_attention_cp_compatibility(_cp_validation_config(self.vllm_config), target_attn_layer_names)
+    upstream.check_attention_cp_compatibility(self.vllm_config, target_attn_layer_names)
     if isinstance(self.speculator, upstream.DraftModelSpeculator):
         # HACK(woosuk)
         self.speculator.set_attn(

@@ -22,13 +22,11 @@ def _producer_layout_path(config: VllmConfig, model_config: ModelConfig | None =
     return path if transfer is not None and transfer.is_kv_producer and not transfer.is_kv_consumer else None
 
 
-def uses_producer_dcp(config: VllmConfig) -> bool:
+def uses_producer_dcp(config: VllmConfig, model_config: ModelConfig | None = None) -> bool:
     """Use the producer read path only for registered, producer-only models."""
-    return _producer_layout_path(config) is not None
+    return _producer_layout_path(config, model_config) is not None
 
 
-def get_producer_dcp_layout_validator(
-    config: VllmConfig, model_config: ModelConfig
-) -> Callable[[VllmConfig], None] | None:
-    path = _producer_layout_path(config, model_config)
+def get_producer_dcp_layout_validator(config: VllmConfig) -> Callable[[VllmConfig], None] | None:
+    path = _producer_layout_path(config)
     return resolve_obj_by_qualname(path) if path is not None else None

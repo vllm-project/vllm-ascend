@@ -2484,6 +2484,8 @@ def _get_dyntra_lb_scheduler_cls(*, async_scheduling: bool) -> str:
 
 
 def _validate_engram_config(vllm_config: VllmConfig) -> None:
+    from vllm_ascend.models.producer_dcp import uses_producer_dcp
+
     engram_config = getattr(vllm_config, "engram_config", None)
     model_config = vllm_config.model_config
     spec = vllm_config.speculative_config
@@ -2533,9 +2535,7 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
             raise ValueError("Engram embedding_across_dp is supported on Ascend 950.")
     if parallel_config.enable_elastic_ep or parallel_config.tensor_parallel_size not in (1, 2, 4, 8):
         raise ValueError("Ascend Engram requires TP=1/2/4/8.")
-    if parallel_config.decode_context_parallel_size > 1 and not _validate_producer_dcp_config(
-        vllm_config, model_config
-    ):
+    if parallel_config.decode_context_parallel_size > 1 and not uses_producer_dcp(vllm_config, model_config):
         raise ValueError("Ascend Engram requires DCP=1 outside supported producer configurations.")
     load_format = vllm_config.load_config.load_format
     if load_format not in ("auto", "safetensors", "rfork", "dummy"):
@@ -2574,33 +2574,24 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
             )
 
 
-def _validate_producer_dcp_config(vllm_config: VllmConfig, model_config: ModelConfig) -> bool:
-    from vllm_ascend.models.producer_dcp import get_producer_dcp_layout_validator
-
-    validate_layout = get_producer_dcp_layout_validator(vllm_config, model_config)
-    if validate_layout is None:
-        return False
-    parallel = vllm_config.parallel_config
-    if (
-        parallel.pipeline_parallel_size != 1
-        or not model_config.enforce_eager
-        or vllm_config.speculative_config is not None
-    ):
-        raise ValueError("Producer DCP requires eager MRV2, PP=1 and no speculation. Otherwise use DCP=1.")
-    validate_layout(vllm_config)
-    return True
-
-
-def _validate_target_dcp_config(vllm_config: VllmConfig, *, target_model_config: ModelConfig | None = None) -> None:
+def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
     """Validate DCP support for the target model."""
     if vllm_config.parallel_config.decode_context_parallel_size <= 1:
         return
 
-    if target_model_config is None:
-        target_model_config = vllm_config.model_config
-    if _validate_producer_dcp_config(vllm_config, target_model_config):
-        return
-    if not model_supports_dcp(target_model_config):
+    from vllm_ascend.models.producer_dcp import get_producer_dcp_layout_validator
+
+    model_config = vllm_config.model_config
+    validate_layout = get_producer_dcp_layout_validator(vllm_config)
+    if validate_layout is not None:
+        if (
+            vllm_config.parallel_config.pipeline_parallel_size != 1
+            or not model_config.enforce_eager
+            or vllm_config.speculative_config is not None
+        ):
+            raise ValueError("Producer DCP requires eager MRV2, PP=1 and no speculation. Otherwise use DCP=1.")
+        validate_layout(vllm_config)
+    elif not model_supports_dcp(model_config):
         raise ValueError(
             "Decode Context Parallelism (DCP) is not supported for GQA/MQA models. Only MLA and SFA models support DCP."
         )

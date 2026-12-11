@@ -74,6 +74,8 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        *,
+        register_inner_attention: bool = True,
     ) -> None:
         nn.Module.__init__(self)
         self.dim = dim
@@ -124,6 +126,7 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
+            register_attention=register_inner_attention,
             # extra
             wq_a=self.wq_a,
             wq_b=self.wq_b,

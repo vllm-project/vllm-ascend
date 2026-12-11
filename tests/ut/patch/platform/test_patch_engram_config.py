@@ -6,6 +6,7 @@ import importlib.util
 import runpy
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -114,9 +115,10 @@ def test_engram_dcp_exception_is_producer_only(engram_config, role, monkeypatch)
     from vllm.config import KVTransferConfig
 
     from vllm_ascend.models.deepseek_v41 import cache_config
-    from vllm_ascend.platform import _validate_engram_config
+    from vllm_ascend.platform import _validate_engram_config, _validate_target_dcp_config
 
-    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    validate_layout = Mock()
+    monkeypatch.setattr(cache_config, "validate_producer_dcp_cache_layout", validate_layout)
     engram_config.parallel_config.decode_context_parallel_size = 2
     engram_config.model_config.use_mla = True
     engram_config.model_config.enforce_eager = True
@@ -124,11 +126,14 @@ def test_engram_dcp_exception_is_producer_only(engram_config, role, monkeypatch)
     engram_config.kv_transfer_config = (
         KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role) if role else None
     )
+    _validate_target_dcp_config(engram_config)
     if role == "kv_producer":
         _validate_engram_config(engram_config)
+        validate_layout.assert_called_once_with(engram_config)
     else:
         with pytest.raises(ValueError, match="Engram requires DCP=1"):
             _validate_engram_config(engram_config)
+        validate_layout.assert_not_called()
 
 
 def test_engram_patch_retains_layer_check(engram_config):

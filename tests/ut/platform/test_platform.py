@@ -429,9 +429,8 @@ def test_producer_dcp_dispatch_uses_registered_target_adapter(monkeypatch):
     monkeypatch.setitem(producer_dcp._PRODUCER_DCP_LAYOUT_VALIDATORS, "TestProducer", "test.adapter")
     resolve = Mock(return_value=adapter)
     monkeypatch.setattr(producer_dcp, "resolve_obj_by_qualname", resolve)
-    target = SimpleNamespace(architecture="TestProducer", enforce_eager=True)
     config = SimpleNamespace(
-        model_config=SimpleNamespace(architecture="OtherModel"),
+        model_config=SimpleNamespace(architecture="TestProducer", enforce_eager=True),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
             prefill_context_parallel_size=2,
@@ -441,11 +440,11 @@ def test_producer_dcp_dispatch_uses_registered_target_adapter(monkeypatch):
         kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
         speculative_config=None,
     )
-    _validate_target_dcp_config(config, target_model_config=target)
+    _validate_target_dcp_config(config)
     resolve.assert_not_called()
 
     config.parallel_config.decode_context_parallel_size = 2
-    _validate_target_dcp_config(config, target_model_config=target)
+    _validate_target_dcp_config(config)
     resolve.assert_called_once_with("test.adapter")
     adapter.assert_called_once_with(config)
 
@@ -470,41 +469,6 @@ def test_v41_roles_outside_pure_producer_keep_model_dcp_validation(role, use_mla
     resolve.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "tp,pcp,dcp,valid",
-    [
-        (4, 1, 2, True),
-        (2, 1, 4, False),
-        (4, 1, 3, False),
-        (1, 2, 2, True),
-        (2, 2, 4, True),
-        (4, 2, 4, False),
-        (1, 4, 2, False),
-    ],
-)
-def test_v41_producer_topology(tp, pcp, dcp, valid, monkeypatch):
-    from vllm_ascend.models.deepseek_v41 import cache_config
-
-    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(architecture="DeepseekV41ForCausalLM", enforce_eager=True),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=tp,
-            prefill_context_parallel_size=pcp,
-            decode_context_parallel_size=dcp,
-            pipeline_parallel_size=1,
-        ),
-        kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_producer"),
-        attention_config=SimpleNamespace(backend=None),
-        speculative_config=None,
-    )
-    if valid:
-        _validate_target_dcp_config(config)
-    else:
-        with pytest.raises(ValueError, match=f"TP={tp}, PCP={pcp}, DCP={dcp}"):
-            _validate_target_dcp_config(config)
-
-
 def test_v41_producer_dcp_requires_packed_cache(monkeypatch):
     from vllm_ascend.models.deepseek_v41 import cache_config
 
@@ -526,8 +490,6 @@ def test_v41_dcp_interleave_checked_after_block_size_refresh(monkeypatch, interl
     config.attention_config.backend = None
     config.scheduler_config.enable_chunked_prefill = True
     config.speculative_config = None
-    config.parallel_config.tensor_parallel_size = 8
-    config.parallel_config.prefill_context_parallel_size = 1
     assert config.cache_config.block_size == 64
     cache_config.validate_producer_dcp_cache_layout(config)
     refresh_block_size(config)
@@ -567,28 +529,30 @@ def test_validate_target_dcp_config_rejects_gqa_dcp(pcp_size):
         _validate_target_dcp_config(config)
 
 
-@pytest.mark.parametrize("dcp_size", [2, 16])
-def test_parallel_config_preserves_upstream_pcp_dcp_sizes(dcp_size):
+@pytest.mark.parametrize("pcp_size,dcp_size", [(1, 2), (2, 2), (2, 16)])
+def test_parallel_config_preserves_upstream_pcp_dcp_sizes(pcp_size, dcp_size):
     from vllm.config.parallel import ParallelConfig
 
     import vllm_ascend.patch.platform.patch_parallel_config  # noqa: F401
 
     config = ParallelConfig(
         tensor_parallel_size=8,
-        prefill_context_parallel_size=2,
+        prefill_context_parallel_size=pcp_size,
         decode_context_parallel_size=dcp_size,
     )
     assert config.decode_context_parallel_size == dcp_size
 
 
-@pytest.mark.parametrize("dcp_size", [4, 8])
-def test_parallel_config_rejects_partial_tp_pcp_groups(dcp_size):
+@pytest.mark.parametrize(
+    "pcp_size,dcp_size,error", [(1, 3, "divisible"), (2, 4, "valid DCP sizes"), (2, 8, "valid DCP sizes")]
+)
+def test_parallel_config_rejects_unsupported_dcp_groups(pcp_size, dcp_size, error):
     from vllm.config.parallel import ParallelConfig
 
-    with pytest.raises(ValueError, match="valid DCP sizes"):
+    with pytest.raises(ValueError, match=error):
         ParallelConfig(
             tensor_parallel_size=8,
-            prefill_context_parallel_size=2,
+            prefill_context_parallel_size=pcp_size,
             decode_context_parallel_size=dcp_size,
         )
 

@@ -56,15 +56,6 @@ def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
         raise ValueError("V4.1 producer DCP requires the A5 packed cache layout.")
     if config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
         raise ValueError("V4.1 producer DCP is incompatible with the FlashMLA backend.")
-    parallel = config.parallel_config
-    tp = parallel.tensor_parallel_size
-    pcp = parallel.prefill_context_parallel_size
-    dcp = parallel.decode_context_parallel_size
-    if (pcp == 1 and tp % dcp != 0) or (pcp > 1 and dcp not in (pcp, tp * pcp)):
-        raise ValueError(
-            f"Unsupported V4.1 producer topology (TP={tp}, PCP={pcp}, DCP={dcp}). "
-            "DCP must divide TP for PCP=1, or equal PCP or TP*PCP for PCP>1."
-        )
 
 
 def make_swa_cache_spec(
