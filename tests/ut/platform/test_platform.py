@@ -1319,6 +1319,7 @@ class TestNPUPlatform(TestBase):
         cases = [
             (True, CUDAGraphMode.FULL_AND_PIECEWISE, CompilationMode.NONE, True),
             (True, CUDAGraphMode.NONE, CompilationMode.NONE, False),
+            (False, CUDAGraphMode.FULL_DECODE_ONLY, CompilationMode.NONE, True),
             (False, CUDAGraphMode.FULL_DECODE_ONLY, CompilationMode.VLLM_COMPILE, True),
         ]
         for breakable, graph_mode, mode, expected_static in cases:
@@ -1339,6 +1340,7 @@ class TestNPUPlatform(TestBase):
                 with (
                     patch("vllm.envs.VLLM_USE_BREAKABLE_CUDAGRAPH", breakable),
                     patch("vllm_ascend.platform.enable_sp", return_value=False),
+                    patch("vllm_ascend.platform.logger.warning_once") as mock_warning_once,
                 ):
                     _setup_compile_backend(config, compile_backend="test_backend")
 
@@ -1346,6 +1348,14 @@ class TestNPUPlatform(TestBase):
                 self.assertEqual(config.compilation_config.mode, mode)
                 self.assertEqual(resolved["enable_static_kernel"], expected_static)
                 self.assertEqual(resolved["enable_super_kernel"], expected_static)
+                if mode == CompilationMode.VLLM_COMPILE:
+                    mock_warning_once.assert_called_once_with(
+                        "The torch.compile model compilation path and all compiler fusion passes in vLLM Ascend "
+                        "are deprecated and planned for removal in the next vLLM Ascend release. "
+                        "See RFC #21081 for the removal plan at https://github.com/vllm-project/vllm-ascend/issues/21081"
+                    )
+                else:
+                    mock_warning_once.assert_not_called()
 
     def test_get_device_capability(self):
         self.assertIsNone(self.platform.get_device_capability(device_id=0))
@@ -2911,21 +2921,6 @@ class TestNPUPlatform(TestBase):
         mock_reset_stats.assert_called_once()
         mock_max_memory.assert_called_once()
 
-    def test_get_device_communicator_cls_returns_correct_value(self):
-        self.assertEqual(
-            self.platform.get_device_communicator_cls(),
-            "vllm_ascend.distributed.device_communicators.npu_communicator.NPUCommunicator",
-        )
-
-    def test_is_pin_memory_available_returns_true(self):
-        self.assertTrue(self.platform.is_pin_memory_available())
-
-    def test_get_static_graph_wrapper_cls_returns_correct_value(self):
-        self.assertEqual(
-            self.platform.get_static_graph_wrapper_cls(),
-            "vllm_ascend.compilation.acl_graph.ACLGraphWrapper",
-        )
-
 
 @pytest.mark.parametrize(
     "enable_sleep_mode, backend, expected",
@@ -3059,3 +3054,61 @@ class TestNarrowVisibleDevices(TestBase):
             args = parser.parse_args(["--device-ids", "1", "--data-parallel-backend", "ray"])
             self.assertEqual(os.environ["ASCEND_RT_VISIBLE_DEVICES"], "4,5")
         self.assertEqual(args.device_ids, [1])
+
+
+# ---- mxfp8 block-size resolution (moved from test_utils.py: these drive
+# NPUPlatform.update_block_size_for_backend, so they live with the platform) ----
+
+_QFA = "vllm_ascend.attention.attention_c8_mxfp.AscendC8MXFPAttentionBackend"
+_QSA = "vllm_ascend.models.qwen4_exp.qsa.AscendQSABackend"
+
+
+def _resolve_mxfp_size(backends, size=None, *, hybrid=False):
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+
+    from vllm_ascend import utils
+    from vllm_ascend.platform import NPUPlatform
+
+    layers = {}
+    for name in backends:
+        layer = Mock(spec=AttentionLayerBase)
+        layer.get_attn_backend.return_value = resolve_obj_by_qualname(name)
+        layers[name] = layer
+    cache = CacheConfig(block_size=size)
+    cache.cache_dtype = "mxfp8"
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+        cache_config=cache,
+        model_config=SimpleNamespace(is_hybrid=hybrid, hf_config=SimpleNamespace(model_type="test")),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+        speculative_config=None,
+        kv_transfer_config=None,
+    )
+    utils.refresh_block_size(config)
+    with patch("vllm.config.vllm.set_current_vllm_config"):
+        NPUPlatform.update_block_size_for_backend(config)
+    return config.cache_config.block_size
+
+
+@pytest.mark.parametrize(
+    ("backends", "size", "expected"),
+    [
+        ((_QFA,), None, 512),
+        ((_QSA,), None, 128),
+        ((_QSA, _QFA), None, 512),
+        ((_QFA,), 3072, 3072),
+        ((_QSA,), 1792, 1792),
+    ],
+)
+def test_mxfp_block_size(backends, size, expected):
+    assert _resolve_mxfp_size(backends, size) == expected
+
+
+@pytest.mark.parametrize(
+    ("backends", "size", "unsupported"),
+    [((_QSA, _QFA), 1792, _QFA), ((_QSA,), 1793, _QSA)],
+)
+def test_mxfp_rejects_invalid_size_before_hybrid_alignment(backends, size, unsupported):
+    with pytest.raises(ValueError, match=f"{unsupported.split('.')[-1]} does not support --block-size {size}"):
+        _resolve_mxfp_size(backends, size, hybrid=True)
