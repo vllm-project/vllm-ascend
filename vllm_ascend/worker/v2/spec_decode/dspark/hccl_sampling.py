@@ -200,7 +200,7 @@ class DSparkHCCLSamplingMixin:
         send_hidden = head_hidden[self.sample_indices[rows.flatten()]]
         partial = self.model.compute_draft_logits_local(send_hidden)
         base = exchange_logits(partial, p, capacity * k, group.device_group)
-        base = base.view(capacity, k, -1)[..., :self.model.logits_processor.org_vocab_size]
+        base = base.view(capacity, k, -1)[..., : self.model.logits_processor.org_vocab_size]
 
         local_requests, local_rows = requests[rank], rows[rank]
         mapping = self.sample_idx_mapping[local_rows]

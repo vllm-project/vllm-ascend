@@ -437,11 +437,8 @@ def _categorical_sample_main(
     logits_cache_row_mapping: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    # Upstream may shard the logits cache across TP ranks and expose the
-    # per-row mapping. The NPU kernels index the cache by request state and
-    # support neither sharding nor a row mapping.
-    if logits_cache_row_mapping is not None:
-        raise NotImplementedError("Batch-sharded draft logits are not supported on NPU.")
+    # The prepare kernel maps request states to local cache rows. Temperature
+    # and RNG indexing continue to use the original request states.
     if logits_cache_source is not None:
         raise NotImplementedError("A separate draft-logits cache source is not supported on NPU.")
     if bias is not None:

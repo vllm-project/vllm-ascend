@@ -86,3 +86,8 @@ Coverage is provided by
 scalar/per-token cache columns, unmapped request states, padded requests,
 seeded output parity and untouched cache guard rows. Hardware validation is
 required; these cases are not established by CPU tests.
+
+The mapped and unmapped reference calls use the same fixed logits, request
+seeds, positions and cache columns. A cache column also selects the draft-step
+RNG salt, so both calls supply a cache and identical columns to isolate the
+effect of row mapping.

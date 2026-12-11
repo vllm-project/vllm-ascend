@@ -833,9 +833,10 @@ def test_categorical_sample_use_fp64_is_not_supported():
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_categorical_sample_mapped_cache_writes_preserve_rng_and_guards(per_token_col, dtype):
     """Mapped writes must not alter request RNG or write unmapped/padded rows."""
-    logits = torch.randn(4, 1031, dtype=dtype, device=DEVICE)
+    generator = torch.Generator().manual_seed(22341)
+    logits = torch.randn(4, 1031, dtype=dtype, generator=generator).to(DEVICE)
     slots = torch.tensor([7, 2, 5, -1], dtype=torch.int32, device=DEVICE)
-    temperature = torch.ones(8, dtype=torch.float32, device=DEVICE)
+    temperature = torch.linspace(0.5, 2.0, 8, dtype=torch.float32, device=DEVICE)
     seeds, pos = _seed_and_pos(4, 8)
     mapping = torch.full((8,), -1, dtype=torch.int32, device=DEVICE)
     mapping[7], mapping[5] = 2, 0
@@ -844,8 +845,19 @@ def test_categorical_sample_mapped_cache_writes_preserve_rng_and_guards(per_toke
     expected = cache.clone()
     expected[2, 1] = logits[0].float()
     expected[0, 2 if per_token_col else 1] = logits[2].float()
+    # Cache columns also select the draft-step RNG salt. Keep the columns
+    # identical in both calls so only the cache-row mapping differs.
+    reference_cache = torch.full((8, 3, 1031), -12345.0, dtype=torch.float32, device=DEVICE)
     reference = categorical_sample(
-        logits, slots, temperature, seeds, pos, apply_temperature=True, is_drafting=True
+        logits,
+        slots,
+        temperature,
+        seeds,
+        pos,
+        apply_temperature=True,
+        is_drafting=True,
+        logits_cache=reference_cache,
+        logits_cache_col=cols,
     )
     sampled = categorical_sample(
         logits,
@@ -862,3 +874,6 @@ def test_categorical_sample_mapped_cache_writes_preserve_rng_and_guards(per_toke
     torch.npu.synchronize()
     torch.testing.assert_close(sampled, reference, rtol=0, atol=0)
     torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+    torch.testing.assert_close(cache[2, 1], reference_cache[7, 1], rtol=0, atol=0)
+    col = 2 if per_token_col else 1
+    torch.testing.assert_close(cache[0, col], reference_cache[5, col], rtol=0, atol=0)

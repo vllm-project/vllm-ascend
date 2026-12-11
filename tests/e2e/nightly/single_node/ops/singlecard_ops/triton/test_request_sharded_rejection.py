@@ -41,12 +41,17 @@ def _case(dtype, vocab):
     mapping = torch.tensor([-1, -1, 0, -1, -1, 1, -1, -1], dtype=torch.int32, device="npu")
     temperature = torch.tensor([1, 1, 1.3, 0, 1, 0.7, 1, 0.9], device="npu", dtype=torch.float32)
     seeds = torch.arange(8, device="npu", dtype=torch.int64) * 104729 + 17
-    expanded = torch.tensor([s for s, n in zip(states, lengths) for _ in range(n)],
-                            device="npu", dtype=torch.int32)
+    expanded = torch.tensor([s for s, n in zip(states, lengths) for _ in range(n)], device="npu", dtype=torch.int32)
     positions = torch.arange(sum(lengths), device="npu", dtype=torch.int64) * 7 + 19
     return dict(
-        q=q, dense=dense, mapping=mapping, temperature=temperature, seed=seeds,
-        target=target, expanded=expanded, positions=positions,
+        q=q,
+        dense=dense,
+        mapping=mapping,
+        temperature=temperature,
+        seed=seeds,
+        target=target,
+        expanded=expanded,
+        positions=positions,
         cu=torch.tensor([0, 3, 6, 9, 10], device="npu", dtype=torch.int32),
         idx=torch.tensor(states, device="npu", dtype=torch.int32),
         local_pos=torch.tensor([0, 1, 2] * 3 + [0], device="npu", dtype=torch.int32),
@@ -62,28 +67,39 @@ def test_resample_reads_mapped_rows_and_preserves_request_rng(dtype, vocab):
     rejected = torch.tensor([0, 1, 0, 0], device="npu", dtype=torch.int32)
     starts = [0, 3, 6, 9]
     states = [5, 2, 7, 3]
-    target_lse = torch.stack([
-        torch.logsumexp(c["target"][start + step].float(), dim=0)
-        for start, step in zip(starts, [0, 1, 0, 0])
-    ])
-    draft_lse = torch.stack([
-        torch.logsumexp(c["dense"][state, step].float() / c["temperature"][state].clamp(min=1e-6), dim=0)
-        for state, step in zip(states, [0, 1, 0, 0])
-    ])
+    target_lse = torch.stack(
+        [torch.logsumexp(c["target"][start + step].float(), dim=0) for start, step in zip(starts, [0, 1, 0, 0])]
+    )
+    draft_lse = torch.stack(
+        [
+            torch.logsumexp(c["dense"][state, step].float() / c["temperature"][state].clamp(min=1e-6), dim=0)
+            for state, step in zip(states, [0, 1, 0, 0])
+        ]
+    )
     # State 7 has no local q row. Its mapped call must use target recovery,
     # matching an explicitly invalidated draft in the replicated reference.
     invalid_reference = c["drafts"].clone()
     invalid_reference[7] = -1
     outputs = []
     before = c["q"].clone()
-    for q, mapping, draft in [(c["dense"], None, invalid_reference),
-                              (c["q"], c["mapping"], c["drafts"])]:
+    for q, mapping, draft in [(c["dense"], None, invalid_reference), (c["q"], c["mapping"], c["drafts"])]:
         sampled = torch.full((4, 3), -123, device="npu", dtype=torch.int64)
         counts = rejected.clone()
         resample(
-            sampled, counts, c["target"], target_lse, q, draft_lse, c["cu"],
-            c["expanded"], draft, c["temperature"], c["seed"], c["positions"],
-            has_draft_logits=True, draft_logits_row_mapping=mapping,
+            sampled,
+            counts,
+            c["target"],
+            target_lse,
+            q,
+            draft_lse,
+            c["cu"],
+            c["expanded"],
+            draft,
+            c["temperature"],
+            c["seed"],
+            c["positions"],
+            has_draft_logits=True,
+            draft_logits_row_mapping=mapping,
         )
         outputs.append((sampled, counts))
     torch.npu.synchronize()
@@ -109,12 +125,23 @@ def test_complete_rejection_preserves_stale_ownership_and_bonus(dtype, block_ver
     outputs = []
     before = cache.values.clone()
     for q, draft in [(c["dense"], reference_drafts), (cache, c["drafts"])]:
-        outputs.append(rejection_sample(
-            c["target"], q, draft, c["cu"], c["positions"], c["idx"],
-            c["expanded"], c["local_pos"], c["temperature"], c["seed"],
-            num_speculative_steps=2, use_block_verification=block_verification,
-            use_entropy_verify=False,
-        ))
+        outputs.append(
+            rejection_sample(
+                c["target"],
+                q,
+                draft,
+                c["cu"],
+                c["positions"],
+                c["idx"],
+                c["expanded"],
+                c["local_pos"],
+                c["temperature"],
+                c["seed"],
+                num_speculative_steps=2,
+                use_block_verification=block_verification,
+                use_entropy_verify=False,
+            )
+        )
     torch.npu.synchronize()
     ref_tokens, ref_counts = outputs[0]
     actual_tokens, actual_counts = outputs[1]

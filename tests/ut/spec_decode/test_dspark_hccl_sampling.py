@@ -141,7 +141,10 @@ def test_replicated_rejection_cache_does_not_allocate_or_check_owners():
     sampled = torch.tensor([9, 10])
     cache = SimpleNamespace(values=values, row_mapping=None, stale_drafts=MagicMock())
     q, mapping, masked = prepare_rejection_cache(
-        cache, sampled, torch.tensor([1, 1]), torch.tensor([0, 1]),
+        cache,
+        sampled,
+        torch.tensor([1, 1]),
+        torch.tensor([0, 1]),
     )
     assert q is values
     assert mapping is None

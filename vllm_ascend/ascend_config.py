@@ -393,8 +393,7 @@ class DraftSamplingConfig:
         threshold = tp_size if self.shard_min_reqs is None else self.shard_min_reqs
         if not 1 <= threshold <= max_num_reqs:
             raise ValueError(
-                "draft_sampling_config.shard_min_reqs must be between 1 and max_num_seqs "
-                "(the default is the TP size)"
+                "draft_sampling_config.shard_min_reqs must be between 1 and max_num_seqs (the default is the TP size)"
             )
         return threshold
 

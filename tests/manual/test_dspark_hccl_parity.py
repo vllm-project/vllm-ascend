@@ -14,6 +14,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 import torch_npu  # noqa: F401
+from vllm import __version__ as vllm_version
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
@@ -71,9 +72,9 @@ def _make_spec(n, rank, tp_size, device, slots, probabilistic, sharded_cache, th
     spec.draft_tokens = torch.full((spec.max_num_reqs, _STEPS), -1, dtype=torch.int64, device=device)
     spec.sample_indices = torch.arange(n * _STEPS, device=device).flip(0)
     spec.sample_idx_mapping = slots[:, None].expand(-1, _STEPS).reshape(-1).contiguous()
-    spec.sample_pos = (
-        torch.arange(n, dtype=torch.int64, device=device)[:, None] * 13 + spec._step_cols + 19
-    ).reshape(-1)
+    spec.sample_pos = (torch.arange(n, dtype=torch.int64, device=device)[:, None] * 13 + spec._step_cols + 19).reshape(
+        -1
+    )
     spec._anchor_idx = torch.arange(n, device=device) * _STEPS
     spec.input_buffers = SimpleNamespace(input_ids=torch.arange(n * _STEPS, device=device) % _VOCAB_SIZE)
     state_count = 2 * n + 8
@@ -138,11 +139,16 @@ def main():
                 for n in (tp_size - 1, tp_size, tp_size + 1):
                     _run_case(n, rank, tp_size, device, probabilistic, threshold=1)
                 _run_case(tp_size - 1, rank, tp_size, device, probabilistic, threshold=tp_size)
+                dist.barrier()
+                if rank == 0:
+                    mode = "probabilistic" if probabilistic else "greedy"
+                    print(
+                        f"PASS: vLLM={vllm_version}, TP={tp_size}, mode={mode}; "
+                        "uneven/even batches, padding, restore order and small-batch fallback"
+                    )
             dist.barrier()
-            if rank == 0:
-                print("PASS: greedy/probabilistic paths available in this version; uneven batches and cache guards")
-                if vllm_version_is("0.33.0"):
-                    print("0.33.0: greedy only; probabilistic coverage requires the newer Core API")
+            if rank == 0 and vllm_version_is("0.33.0"):
+                print("SKIP: probabilistic drafting on 0.33.0; requires the newer Core API")
     finally:
         dist.destroy_process_group()
 
