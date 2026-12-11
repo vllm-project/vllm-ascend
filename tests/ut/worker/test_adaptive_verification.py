@@ -423,9 +423,15 @@ def test_adaptive_verification_estimator_lifecycle(monkeypatch, speculator_cls, 
         assert kernel.call_count == int(enabled)
     if enabled:
         prediction_args = kernels["_predict_kernel"].call_args.args
-        assert prediction_args[4] is speculator.draft_token_confidence_probs
-        torch.testing.assert_close(prediction_args[12], prediction_mapping)
-        torch.testing.assert_close(prediction_args[14], prediction_step)
+        if vllm_version_is("0.34.0"):
+            assert prediction_args[4] is speculator.draft_token_confidence_probs
+            torch.testing.assert_close(prediction_args[12], prediction_mapping)
+            torch.testing.assert_close(prediction_args[14], prediction_step)
+        else:
+            assert prediction_args[4] is speculator.acceptance_estimator.valid
+            assert prediction_args[6] is speculator.draft_token_confidence_probs
+            torch.testing.assert_close(prediction_args[14], prediction_mapping)
+            torch.testing.assert_close(prediction_args[16], prediction_step)
         feedback_args = kernels["_accumulate_kernel"].call_args.args
         assert feedback_args[2] is mapping
         assert feedback_args[3] is sampled
