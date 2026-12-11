@@ -2,6 +2,8 @@
 
 ## Version Specific FAQs
 
+- [[v0.34.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/23465)
+- [[v0.32.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/19888)
 - [[v0.30.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/17748)
 - [[v0.26.0rc1] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/14766)
 - [[v0.23.0] FAQ & Feedback](https://github.com/vllm-project/vllm-ascend/issues/12916)
@@ -423,3 +425,7 @@ For this workload, try adding [`--prefix-cache-retention-interval None`](https:/
 to the serving command (Prefill in a PD deployment). Denser retention can
 increase cache use. Compare against the default using fresh prefixes in each
 run. Record prefix-cache hits, time to first token (TTFT), and cache usage.
+
+### 28. Why does the container fail to start with a GLIBC version error? {: #faq-glibc-version-error }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

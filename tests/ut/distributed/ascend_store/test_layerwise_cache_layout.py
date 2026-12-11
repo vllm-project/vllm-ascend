@@ -9,6 +9,7 @@ import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec
 
+import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,

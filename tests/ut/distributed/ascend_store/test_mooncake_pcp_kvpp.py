@@ -137,7 +137,6 @@ class TestMooncakePCPKVPP(unittest.TestCase):
                 is_last_chunk=True,
             )
             pipeline_tests.TestMooncakePipeline.run_step(worker, request)
-            worker._drain_deferred_last_save()
             # An incomplete owner snapshot must stay a miss: no partial restore.
             self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [index == len(workers) - 1])
 
@@ -176,7 +175,6 @@ class TestMooncakePCPKVPP(unittest.TestCase):
                 is_last_chunk=True,
             )
             pipeline_tests.TestMooncakePipeline.run_step(worker, request)
-            worker._drain_deferred_last_save()
             self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [False])
         self.assertEqual(len(set(keys)), KVPP_SIZE)
 

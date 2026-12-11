@@ -484,8 +484,9 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         if mlp_compute_input.activation == MoEActivation.SITU:
             # SituAndMul: run the dequantized gmm1 first, then fuse the situ
             # activation with MXFP output quantization (Kimi K3 SITU activation).
+            from cann_ops_nn import situ_mx_quant
 
-            hidden_states, swiglu_out_scale = torch.ops._C_ascend.situ_mx_quant(
+            hidden_states, swiglu_out_scale = situ_mx_quant(
                 x=hidden_states,
                 beta=1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta,
                 linear_beta=mlp_compute_input.activation_situ_linear_beta or 0.0,
@@ -522,7 +523,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         hidden_states = torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=w1,
-            scale=w1_scale,
+            scale=None,
+            antiquant_scale=w1_scale,
             per_token_scale=[pertoken_scale],
             bias=None,
             split_item=2,
@@ -530,8 +532,10 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             group_list=mlp_compute_input.group_list,
             group_list_type=mlp_compute_input.group_list_type,
             output_dtype=torch.bfloat16,
-            scale_dtype=torch_npu.float8_e8m0fnu,
+            scale_dtype=None,
             per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+            x_dtype=torch.float8_e4m3fn,
+            weight_dtype=torch_npu.float4_e2m1fn_x2,
         )[0]
         dispose_tensor(mlp_compute_input.hidden_states)
         return hidden_states

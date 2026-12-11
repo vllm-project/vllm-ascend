@@ -1,0 +1,428 @@
+#
+# Copyright (c) 2026 vLLM Ascend contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+
+name: Main2Main PR Job
+
+# Shared executor for the scheduled patrol and the /main2main command.  The
+# caller has already checked that the PR is a submitter-dev main2main PR; this
+# workflow only performs the requested action and publishes the outcome.
+#
+# mode = rebase | resolve-review
+#   One CPU job (``run``) that applies the action and pushes the result
+#   straight to the PR head.
+#
+# mode = fix
+#   The repair chain behind ``/main2main --fix``.  The PR head only moves
+#   after the fix has been verified on the runners CI itself would use:
+#
+#   scan       Collect the failing jobs of the PR head (round 1) or of the
+#              previous round's verification run (round 2, source-run-id),
+#              download their logs and selected-test-logs artifacts, classify
+#              them with the daily watcher's signatures (rebase / csrc /
+#              infra / content) and publish the evidence as the fix-evidence
+#              artifact.  Rebase and csrc signatures stop the chain with a
+#              pointer to /main2main --rebase; infra failures are reported
+#              only (reruns have their own commands).
+#   apply      One agent round over the evidence on a fork checkout, CI
+#              configuration snapshotted and restored around it, ruff and
+#              the repo's pre-commit hooks verified locally, then the tree
+#              is published to the fork's main2main/fix/{pr}/r{round}
+#              verification branch and the failed targets are routed through
+#              the repo's own select_tests.py (UT -> CPU groups, E2E -> the
+#              hardware each test belongs to).
+#   verify     _selected_tests.yaml over those groups, matrixed only over
+#              the vLLM versions the failures were seen on, rebased onto the
+#              upstream main sha the apply job pinned.
+#   write-back On a green (or skipped) verification, push the branch onto the
+#              PR head with a lease against the head the scan saw, write the
+#              fork's main2main_baseline and re-arm the full CI.  On a red
+#              verification, report and dispatch one more round (round 2
+#              starts from round 1's verification branch, so the earlier fix
+#              is never lost).
+on:
+  workflow_call:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: string
+      mode:
+        description: rebase, resolve-review or fix
+        required: true
+        type: string
+      findings:
+        description: Space-separated AI review finding ids for resolve-review
+        required: false
+        type: string
+        default: ""
+      actor:
+        description: User who triggered the command
+        required: false
+        type: string
+        default: ""
+      force:
+        description: Rebase even when the PR is not conflicting
+        required: false
+        type: boolean
+        default: false
+      round:
+        description: Fix chain round (1-2)
+        required: false
+        type: string
+        default: '1'
+      source-run-id:
+        description: 'Round 2+: the run whose verification failed (empty scans the PR head)'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      DEV_SUBMITTER_TOKEN:
+        required: true
+      PAT_TOKEN:
+        required: true
+      AI_REVIEW_KEY:
+        required: true
+      AI_REVIEW_API:
+        required: false
+
+permissions:
+  contents: read
+  # Ceiling for _selected_tests.yaml (the verify job's callee), which
+  # requests pull-requests: read: a callee may not request a scope absent
+  # here, or the whole workflow fails to parse. Every write in this workflow
+  # (comments, pushes) runs on PAT_TOKEN / DEV_SUBMITTER_TOKEN, never on
+  # the GITHUB_TOKEN.
+  pull-requests: read
+
+jobs:
+  run:
+    if: inputs.mode != 'fix'
+    runs-on: linux-amd64-cpu-2-hk
+    timeout-minutes: 120
+    # One action per PR at a time; a second request waits instead of racing.
+    concurrency:
+      group: main2main-pr-${{ inputs.pr }}
+      cancel-in-progress: false
+    container:
+      image: quay.io/ascend-ci/vllm-ascend:ai-review
+    env:
+      # PAT_TOKEN drives the GitHub API, comments and the AI review allowlist.
+      GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+      # DEV_SUBMITTER_TOKEN is only swapped in for git push inside the script.
+      MAIN2MAIN_PUSH_TOKEN: ${{ secrets.DEV_SUBMITTER_TOKEN }}
+      DEEPSEEK_API_KEY: ${{ secrets.AI_REVIEW_KEY }}
+      AI_REVIEW_API: ${{ secrets.AI_REVIEW_API }}
+      MAIN2MAIN_MODEL: deepseek/deepseek-v4.1-flash
+      MAIN2MAIN_GIT_NAME: submitter-dev
+      MAIN2MAIN_GIT_EMAIL: 339081302+submitter-dev@users.noreply.github.com
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout the install script
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/scripts/install_main2main_flow.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Install opencode
+        run: |
+          set -euxo pipefail
+          # The ai-review image already carries git, gh, jq, curl and Node.
+          npm install --global --prefix "$HOME/.opencode" \
+            --registry https://repo.huaweicloud.com/repository/npm/ opencode-ai
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+
+          # models.dev does not list deepseek-v4.1-flash yet; extend the
+          # built-in provider with the AI review gateway base URL.
+          if [ -n "${AI_REVIEW_API:-}" ]; then
+            PROVIDER_OPTIONS="\"options\": { \"baseURL\": \"${AI_REVIEW_API}\" },"
+          else
+            PROVIDER_OPTIONS=""
+          fi
+          mkdir -p "$HOME/.config/opencode"
+          cat > "$HOME/.config/opencode/opencode.json" <<EOF
+          {
+            "provider": {
+              "deepseek": {
+                ${PROVIDER_OPTIONS}
+                "models": { "deepseek-v4.1-flash": {} }
+              }
+            }
+          }
+          EOF
+
+          git config --global credential.helper "!gh auth git-credential"
+          git config --global --add safe.directory '*'
+
+      - name: Install main2main_flow
+        run: bash .github/workflows/scripts/install_main2main_flow.sh
+
+      - name: Run main2main PR action
+        env:
+          PR: ${{ inputs.pr }}
+          MODE: ${{ inputs.mode }}
+          FINDINGS: ${{ inputs.findings }}
+          ACTOR: ${{ inputs.actor }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.opencode/bin:$PATH"
+          args=(--pr "$PR" --workspace /tmp/main2main-pr/repo --actor "$ACTOR")
+          if [ -n "$FINDINGS" ]; then
+            read -r -a finding_args <<< "$FINDINGS"
+            args+=(--findings "${finding_args[@]}")
+          fi
+          if [ "$FORCE" = "true" ]; then
+            args+=(--force)
+          fi
+          python3 -m main2main_flow.pr_maintenance "$MODE" "${args[@]}"
+
+  scan:
+    name: "main2main fix: scan"
+    if: inputs.mode == 'fix'
+    runs-on: linux-amd64-cpu-2-hk
+    timeout-minutes: 45
+    # Serialized against the patrol's rebase and the other command executor
+    # for the same PR: a rebase racing this chain would invalidate the
+    # scan-time head.
+    concurrency:
+      group: main2main-pr-${{ inputs.pr }}
+      cancel-in-progress: false
+    container:
+      image: quay.io/ascend-ci/vllm-ascend:ai-review
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+    outputs:
+      has-fixables: ${{ steps.scan.outputs.has_fixables }}
+      head-sha: ${{ steps.scan.outputs.head_sha }}
+    steps:
+      - name: Checkout the install script
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/scripts/install_main2main_flow.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Install main2main_flow
+        run: bash .github/workflows/scripts/install_main2main_flow.sh
+
+      - name: Collect and classify the failures
+        id: scan
+        env:
+          PR: ${{ inputs.pr }}
+          ROUND: ${{ inputs.round }}
+          SOURCE_RUN_ID: ${{ inputs.source-run-id }}
+        run: |
+          set -euo pipefail
+          ARGS=(--pr "$PR" --round "$ROUND")
+          if [ -n "$SOURCE_RUN_ID" ]; then
+            ARGS+=(--source-run-id "$SOURCE_RUN_ID")
+          fi
+          RESULT=$(python3 -m main2main_flow.pr_maintenance fix-scan "${ARGS[@]}")
+          echo "has_fixables=$(printf '%s' "$RESULT" | jq -r '.has_fixables')" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$(printf '%s' "$RESULT" | jq -r '.head_sha')" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the failure evidence
+        if: steps.scan.outputs.has_fixables == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: fix-evidence
+          path: /tmp/main2main-fix
+          if-no-files-found: error
+          retention-days: 3
+
+  fix:
+    name: "main2main fix: apply"
+    needs: scan
+    if: needs.scan.outputs.has-fixables == 'true'
+    runs-on: linux-amd64-cpu-2-hk
+    timeout-minutes: 120
+    concurrency:
+      group: main2main-pr-${{ inputs.pr }}
+      cancel-in-progress: false
+    container:
+      image: quay.io/ascend-ci/vllm-ascend:ai-review
+    defaults:
+      run:
+        shell: bash
+    env:
+      # PAT_TOKEN drives the GitHub API, comments and the artifact downloads.
+      GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+      # DEV_SUBMITTER_TOKEN is only swapped in for git push inside the script.
+      MAIN2MAIN_PUSH_TOKEN: ${{ secrets.DEV_SUBMITTER_TOKEN }}
+      DEEPSEEK_API_KEY: ${{ secrets.AI_REVIEW_KEY }}
+      AI_REVIEW_API: ${{ secrets.AI_REVIEW_API }}
+      MAIN2MAIN_MODEL: deepseek/deepseek-v4.1-flash
+      MAIN2MAIN_GIT_NAME: submitter-dev
+      MAIN2MAIN_GIT_EMAIL: 339081302+submitter-dev@users.noreply.github.com
+    outputs:
+      has-targets: ${{ steps.apply.outputs.has_targets }}
+      head-sha: ${{ steps.apply.outputs.head_sha }}
+      verify-branch: ${{ steps.apply.outputs.verify_branch }}
+      verify-sha: ${{ steps.apply.outputs.verify_sha }}
+      base-sha: ${{ steps.apply.outputs.base_sha }}
+      vllm-versions: ${{ steps.apply.outputs.vllm_versions }}
+      test-groups: ${{ steps.apply.outputs.test_groups }}
+    steps:
+      - name: Checkout the install script
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/scripts/install_main2main_flow.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Install opencode
+        run: |
+          set -euxo pipefail
+          # The ai-review image already carries git, gh, jq, curl and Node.
+          npm install --global --prefix "$HOME/.opencode" \
+            --registry https://repo.huaweicloud.com/repository/npm/ opencode-ai
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+
+          # models.dev does not list deepseek-v4.1-flash yet; extend the
+          # built-in provider with the AI review gateway base URL.
+          if [ -n "${AI_REVIEW_API:-}" ]; then
+            PROVIDER_OPTIONS="\"options\": { \"baseURL\": \"${AI_REVIEW_API}\" },"
+          else
+            PROVIDER_OPTIONS=""
+          fi
+          mkdir -p "$HOME/.config/opencode"
+          cat > "$HOME/.config/opencode/opencode.json" <<EOF
+          {
+            "provider": {
+              "deepseek": {
+                ${PROVIDER_OPTIONS}
+                "models": { "deepseek-v4.1-flash": {} }
+              }
+            }
+          }
+          EOF
+
+          git config --global credential.helper "!gh auth git-credential"
+          git config --global --add safe.directory '*'
+
+      - name: Install main2main_flow
+        run: bash .github/workflows/scripts/install_main2main_flow.sh
+
+      - name: Download the failure evidence
+        uses: actions/download-artifact@v8
+        with:
+          name: fix-evidence
+          path: /tmp/main2main-fix
+
+      - name: Fix the failures and publish the verification branch
+        id: apply
+        env:
+          PR: ${{ inputs.pr }}
+          ROUND: ${{ inputs.round }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.opencode/bin:$PATH"
+          RESULT=$(python3 -m main2main_flow.pr_maintenance fix-apply \
+            --pr "$PR" --round "$ROUND" --workspace /tmp/main2main-pr/repo)
+          # The JSON contract: booleans/strings directly, the arrays as
+          # compact JSON strings for fromJSON on the workflow side.
+          {
+            echo "has_targets=$(printf '%s' "$RESULT" | jq -r '.has_targets')"
+            echo "head_sha=$(printf '%s' "$RESULT" | jq -r '.head_sha')"
+            echo "verify_branch=$(printf '%s' "$RESULT" | jq -r '.verify_branch')"
+            echo "verify_sha=$(printf '%s' "$RESULT" | jq -r '.verify_sha')"
+            echo "base_sha=$(printf '%s' "$RESULT" | jq -r '.base_sha')"
+            echo "vllm_versions=$(printf '%s' "$RESULT" | jq -c '.vllm_versions | fromjson')"
+            echo "test_groups=$(printf '%s' "$RESULT" | jq -r '.test_groups')"
+          } >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: "main2main fix: verify (vllm@${{ matrix.vllm_version }})"
+    needs: fix
+    if: needs.fix.outputs.has-targets == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        vllm_version: ${{ fromJSON(needs.fix.outputs.vllm-versions) }}
+    uses: ./.github/workflows/_selected_tests.yaml
+    with:
+      # The verification branch lives on the submitter-dev fork (public, so
+      # no token plumbing is needed); its main was fast-forwarded to upstream
+      # main by the apply job, which is what the rebase below checks out.
+      repository: submitter-dev/vllm-ascend
+      ref: ${{ needs.fix.outputs.verify-branch }}
+      base_sha: ${{ needs.fix.outputs.base-sha }}
+      vllm: ${{ matrix.vllm_version }}
+      test_groups: ${{ needs.fix.outputs.test-groups }}
+    secrets: inherit
+
+  writeback:
+    name: "main2main fix: write-back"
+    needs: [fix, verify]
+    # !cancelled() keeps the write-back alive when the verification failed:
+    # that path reports the failure and dispatches the retry round.
+    if: ${{ !cancelled() && needs.fix.result == 'success' }}
+    runs-on: linux-amd64-cpu-2-hk
+    timeout-minutes: 30
+    concurrency:
+      group: main2main-pr-${{ inputs.pr }}
+      cancel-in-progress: false
+    container:
+      image: quay.io/ascend-ci/vllm-ascend:ai-review
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+      MAIN2MAIN_PUSH_TOKEN: ${{ secrets.DEV_SUBMITTER_TOKEN }}
+      MAIN2MAIN_GIT_NAME: submitter-dev
+      MAIN2MAIN_GIT_EMAIL: 339081302+submitter-dev@users.noreply.github.com
+    steps:
+      - name: Checkout the install script
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/scripts/install_main2main_flow.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Install main2main_flow
+        run: bash .github/workflows/scripts/install_main2main_flow.sh
+
+      - name: Write the verified branch back or dispatch the retry
+        env:
+          PR: ${{ inputs.pr }}
+          ROUND: ${{ inputs.round }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          HEAD_SHA: ${{ needs.fix.outputs.head-sha }}
+          VERIFY_BRANCH: ${{ needs.fix.outputs.verify-branch }}
+          VERIFY_SHA: ${{ needs.fix.outputs.verify-sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 -m main2main_flow.pr_maintenance fix-writeback \
+            --pr "$PR" --round "$ROUND" --verify-result "$VERIFY_RESULT" \
+            --head-sha "$HEAD_SHA" --verify-branch "$VERIFY_BRANCH" \
+            --verify-sha "$VERIFY_SHA" --run-id "$RUN_ID"

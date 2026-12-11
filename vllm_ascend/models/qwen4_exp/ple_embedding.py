@@ -155,6 +155,8 @@ def shared_ple_config(vllm_config):
     shared = get_ascend_config().shared_engram
     if shared is None:
         return None
+    if len(shared.endpoints) != 1:
+        raise ValueError("Shared PLE supports exactly one owner endpoint")
     from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 
     if "filter_unused_per_tensor" not in DefaultModelLoader.Source.__dataclass_fields__ and not getattr(
@@ -296,12 +298,13 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         if model_layer is None or checkpoint_layer is None or model_layer.group(1) != checkpoint_layer.group(1):
             raise ValueError("Shared PLE checkpoint prefix does not match the model layer")
         self._shared_checkpoint = checkpoint
+        endpoint = self._shared.endpoints[0]
         device = torch.device("npu", torch.npu.current_device())
         if self._shared.backend == "a3":
             from vllm_ascend.models.deepseek_v41.engram.common import warmup_shared_engram_aicpu
 
             warmup_shared_engram_aicpu()
-            self._shared_client = SharedPoolClient(self._shared.endpoint, checkpoint.identity, device=device)
+            self._shared_client = SharedPoolClient(endpoint, checkpoint.identity, device=device)
             self._shared_client.view(
                 checkpoint.prefix, 0, 1, rows=checkpoint.backing_rows, width=checkpoint.width, dtype=torch.bfloat16
             )
@@ -321,7 +324,7 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
                 raise ValueError("Shared PLE HIXL row capacity is insufficient")
             self._shared_client = RemoteReader(
                 config.model_config.model,
-                self._shared.endpoint,
+                endpoint,
                 capacity=self._shared.capacity,
                 library_path=self._shared.library_path,
                 listen_port=self._shared.listen_port,

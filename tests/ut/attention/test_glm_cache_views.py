@@ -424,6 +424,97 @@ def test_glm_with_full_attention_draft_uses_unified_pool(head_size_v, kernel_blo
 
 
 @pytest.mark.parametrize(
+    "backend_kind,logical_head_size,expected_head_size",
+    [
+        ("fa_v1", 128, 128),
+        ("fa_v1", 192, 256),
+        ("fa3", 128, 128),
+    ],
+)
+def test_glm_with_flash_attention_draft_uses_unified_pool(
+    monkeypatch,
+    backend_kind,
+    logical_head_size,
+    expected_head_size,
+):
+    import sys
+
+    if backend_kind == "fa_v1":
+        from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend as DraftBackend
+    else:
+        monkeypatch.setitem(
+            sys.modules,
+            "flash_attn_npu_3",
+            SimpleNamespace(flash_attn_with_kvcache=None, get_scheduler_metadata=None),
+        )
+        from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend as DraftBackend
+
+    runtime = _make_glm_runtime()
+    main = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        num_query_heads=16,
+        dtype=torch.bfloat16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+    )
+    indexer = AscendSFAIndexerCacheSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.int8,
+        scale_dim=1,
+        scale_dtype=torch.float32,
+        cache_sparse_li_c8=True,
+    )
+    draft = FullAttentionSpec(
+        block_size=128,
+        num_kv_heads=2,
+        head_size=logical_head_size,
+        dtype=torch.bfloat16,
+        is_draft=True,
+    )
+    if hasattr(DraftBackend, "customize_spec"):
+        draft = DraftBackend.customize_spec(draft)
+    specs = {
+        "model.layers.0.self_attn.attn": main,
+        "model.layers.0.self_attn.indexer.k_cache": indexer,
+        "draft.layers.0.self_attn.attn": draft,
+    }
+    config = _build_glm_plan(runtime, specs, num_blocks=3)
+    raw, caches = _allocate_unified(
+        config,
+        runtime,
+        extra_layers={
+            "draft.layers.0.self_attn.attn": SimpleNamespace(get_attn_backend=lambda: DraftBackend, num_heads=1)
+        },
+        kernel_block_sizes=[128, 128, 128],
+    )
+
+    assert {part.untyped_storage().data_ptr() for components in caches.values() for part in components} == {
+        raw.untyped_storage().data_ptr()
+    }
+    draft_k, draft_v = caches["draft.layers.0.self_attn.attn"]
+    assert draft_k.shape == (3, 128, 2, expected_head_size)
+    assert draft_v.shape == (3, 128, 2, expected_head_size)
+    assert draft_k.is_contiguous() and draft_v.is_contiguous()
+    assert draft_v.data_ptr() == draft_k.data_ptr() + draft_k.nbytes
+
+    snapshot = raw.clone()
+    for name, parts in caches.items():
+        for part in parts:
+            part.view(torch.uint8).fill_(77)
+            for other_name, other_parts in caches.items():
+                for other_part in other_parts:
+                    if other_part.data_ptr() != part.data_ptr():
+                        assert bool((other_part.view(torch.uint8) == 33).all()), (
+                            f"Write into {name} bled into {other_name}"
+                        )
+            raw.copy_(snapshot)
+
+
+@pytest.mark.parametrize(
     "scenario",
     [
         "kimi_linear",
