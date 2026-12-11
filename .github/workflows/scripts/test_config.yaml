@@ -156,8 +156,6 @@ runner_mapping:
   tests/e2e/pull_request/one_card:
     default: a2-1
     310p: 310p-1
-  tests/e2e/pull_request/two_card/rlhf/weight_transfer/test_deepseek_v4_mxfp8_disk_reload\.py$:
-    default: a5-4
   tests/e2e/pull_request/two_card:
     default: a3-2
     310p: 310p-2
