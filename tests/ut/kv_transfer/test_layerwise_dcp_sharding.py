@@ -20,6 +20,8 @@ GVA_ALIGN = 2 * 1024 * 1024
 
 def _bare_worker(**attrs) -> LayerwiseKVPoolWorker:
     """Construct a LayerwiseKVPoolWorker without running __init__."""
+    attrs.setdefault("pcp_size", 1)
+    attrs.setdefault("use_block_key_layerwise", False)
     worker = object.__new__(LayerwiseKVPoolWorker)
     for key, value in attrs.items():
         setattr(worker, key, value)
@@ -60,6 +62,15 @@ class TestSaveLeader:
         for r in range(4):
             worker = _bare_worker(tp_rank=r, tp_size=4, put_step=2, dcp_size=2, dcp_rank=r % 2)
             assert worker._is_layerwise_save_leader() is True, f"rank {r}"
+
+    def test_stacked_dcp_election_is_specific_to_block_keys(self):
+        worker = _bare_worker(tp_rank=1, tp_size=2, put_step=2, pcp_size=4, dcp_size=4, dcp_rank=2)
+        # The original GVA election falls back to this rank when there is no matching TP peer.
+        assert worker._is_layerwise_save_leader() is True
+
+        worker.use_block_key_layerwise = True
+        # Mooncake elects TP rank 0 for DCP shard 2.
+        assert worker._is_layerwise_save_leader() is False
 
 
 class TestGlobalGroupAllocSize:

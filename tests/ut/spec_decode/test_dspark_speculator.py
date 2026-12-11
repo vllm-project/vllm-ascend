@@ -321,10 +321,8 @@ def test_non_dcp_draft_does_not_copy_lengths_to_host(architecture, use_flashmla)
     spec.use_flashmla = use_flashmla
     spec.input_buffers = MagicMock()
     spec.input_buffers.seq_lens.__getitem__.side_effect = AssertionError("unexpected host length access")
-    lengths, prefilling = spec._prepare_draft_dcp_metadata_inputs(2, 3, 7)
+    lengths = spec._prepare_draft_dcp_metadata_inputs(2, 3)
     assert lengths is None
-    assert prefilling.shape == (3,)
-    assert not prefilling.any()
 
 
 def test_non_dcp_fia_mla_copies_exact_lengths_and_zeros_padding():
@@ -333,9 +331,8 @@ def test_non_dcp_fia_mla_copies_exact_lengths_and_zeros_padding():
     spec.use_flashmla = False
     spec.attn_architecture = "MLA"
     spec.input_buffers = SimpleNamespace(seq_lens=torch.tensor([11, 23, 99], dtype=torch.int32))
-    lengths, prefilling = spec._prepare_draft_dcp_metadata_inputs(2, 3, 7)
+    lengths = spec._prepare_draft_dcp_metadata_inputs(2, 3)
     torch.testing.assert_close(lengths, torch.tensor([11, 23, 0], dtype=torch.int32))
-    assert not prefilling.any()
 
 
 @pytest.mark.parametrize("use_flashmla", [False, True])
@@ -348,10 +345,9 @@ def test_mla_dcp_draft_uses_exact_device_lengths(monkeypatch, use_flashmla):
     spec.input_buffers = SimpleNamespace(seq_lens=torch.tensor([11, 23, 99], dtype=torch.int32))
     monkeypatch.setattr(AscendDSparkSpeculator, "max_model_len", 1024, raising=False)
     spec.dcp_manager = MagicMock()
-    lengths, prefilling = spec._prepare_draft_dcp_metadata_inputs(2, 3, 7)
+    lengths = spec._prepare_draft_dcp_metadata_inputs(2, 3)
     if use_flashmla:
         assert lengths is None
     else:
         torch.testing.assert_close(lengths, torch.tensor([11, 23, 0], dtype=torch.int32))
-    assert not prefilling.any()
     spec.dcp_manager.prepare_draft_dcp_metadata_inputs.assert_not_called()

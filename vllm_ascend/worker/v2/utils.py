@@ -8,6 +8,7 @@ import torch
 from vllm.compilation import breakable_cudagraph
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.utils import AttentionGroup, KVBlockZeroer
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -124,14 +125,27 @@ class KVCacheBlockOps(KVBlockZeroer):
     def __init__(
         self,
         device: torch.device,
-        page_groups: Iterable[AttentionGroup],
+        kv_cache_config: KVCacheConfig,
+        page_owners: tuple[str, ...],
+        attn_groups: Iterable[AttentionGroup],
         kernel_block_sizes: list[int],
-        page_context: dict[str, SimpleNamespace],
-        num_blocks: int,
+        static_forward_context: dict[str, Any],
     ) -> None:
-        self.num_blocks = num_blocks
-        self.pages: list[torch.Tensor] = [layer.kv_cache for layer in page_context.values()]
-        super().__init__(device, page_groups, kernel_block_sizes, page_context, num_blocks)
+        self.num_blocks = kv_cache_config.num_blocks
+        self.pages: list[torch.Tensor] = []
+        group_by_name = {name: group for group in attn_groups for name in group.layer_names}
+        placements = {desc.layers[0]: desc for desc in kv_cache_config.kv_cache_tensors}
+        page_groups: list[AttentionGroup] = []
+        page_context: dict[str, SimpleNamespace] = {}
+        for name in page_owners:
+            # Runtime cache binding already validates alignment of the page stride.
+            owner = static_forward_context[name].kv_cache
+            width = placements[name].block_stride // owner.element_size()
+            page = owner.as_strided((self.num_blocks, width), (width, 1)).view(torch.uint8)
+            self.pages.append(page)
+            page_context[name] = SimpleNamespace(kv_cache=page)
+            page_groups.append(replace(group_by_name[name], layer_names=[name], kernel_block_stride=0))
+        super().__init__(device, page_groups, kernel_block_sizes, page_context, self.num_blocks)
 
     def copy_blocks(self, copies: list[KVCacheBlockCopy]) -> None:
         copy_kv_cache_blocks_inplace(self.pages, self.num_blocks, copies)
@@ -272,11 +286,7 @@ def torch_npu_graph_wrapper(*args, **kwargs):
         with torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
             yield
         if enable_super_kernel and graph is not None:
-            graph.super_kernel_optimize(
-                optimize_options={
-                    "dcci_after_kernel_end": [".*"],
-                },
-            )
+            graph.super_kernel_optimize()
             logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
     finally:
         weak_ref_workspaces(get_graph_params())

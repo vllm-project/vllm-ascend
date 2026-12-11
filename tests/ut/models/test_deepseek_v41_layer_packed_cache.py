@@ -243,6 +243,7 @@ def test_layer_packed_ring_dummy_and_block_copy():
 
     from tests.deepseek_v41_utils import allocate_cache_views
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
     from vllm_ascend.worker.v2.utils import prepare_v41_dummy_ring_state
 
     groups = make_cache_groups(group_cache_specs(_cache_specs(layer_packed=True)))
@@ -251,11 +252,10 @@ def test_layer_packed_ring_dummy_and_block_copy():
     (raw,), caches = allocate_cache_views(cfg)
     layers = {n: NS(kv_cache=v) for n, v in caches.items()}
     tables = [torch.zeros((2, 1), dtype=torch.int32) for _ in groups]
-    runner = NS(
-        kv_cache_config=cfg,
-        block_tables=NS(input_block_tables=tables, v41_shared_ring_groups=(1, 2)),
-        compilation_config=NS(static_forward_context=layers),
-    )
+    runner = object.__new__(NPUModelRunner)
+    runner.kv_cache_config = cfg
+    runner.block_tables = NS(input_block_tables=tables, v41_shared_ring_groups=(1, 2))
+    runner.compilation_config = NS(static_forward_context=layers)
     raw.fill_(1)
     prepare_v41_dummy_ring_state(runner, 2)
     assert tables[1].flatten().tolist() == [7, 8]
@@ -270,7 +270,11 @@ def test_layer_packed_ring_dummy_and_block_copy():
         for gid, group in enumerate(groups)
         for name, spec in group.kv_cache_spec.kv_cache_specs.items()
     ]
-    ops = cfg.create_block_ops(torch.device("cpu"), owners, [g.kv_cache_spec.block_size for g in groups], layers)
+    runner.device = torch.device("cpu")
+    runner.attn_groups = [owners]
+    runner.kernel_block_sizes = [g.kv_cache_spec.block_size for g in groups]
+    runner._init_kv_zero_meta()
+    ops = runner.kv_block_zeroer
     addrs, strides, sizes, *_ = ops._meta
     slot_stride = (128 << 10) // 4  # The zeroer measures page widths and strides in 32-bit words.
     assert sorted(addrs.tolist()) == [raw.data_ptr(), raw.data_ptr() + cfg.num_blocks * (128 << 10)]

@@ -103,7 +103,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     allocate_kv_cache_tensors_for_sparse_kv_offload,
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
-from vllm_ascend.models.deepseek_v41.cache_config import LayerPackedKVCacheConfig
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
 from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
@@ -479,7 +478,7 @@ def build_attn_metadata(
     common_v41_batch_metadata: dict[Hashable, Any] = {}
     flashmla_swa_groups: list[SWAGroup] = []
     kv_cache_groups = kv_cache_config.kv_cache_groups
-    batch_v41_swa = isinstance(kv_cache_config, LayerPackedKVCacheConfig)
+    batch_v41_swa = getattr(kv_cache_config, "batch_swa_slot_mapping", False)
     batch_tq_slots = uses_turboquant_groups(kv_cache_groups)
     formatted_slot_mappings = None
     if batch_tq_slots:
@@ -2161,7 +2160,7 @@ def build_attn_metadata_wrapper():
 def build_attn_metadata_factory(
     positions,
     pad,
-    is_prefilling,
+    is_prefilling=None,
     seq_lens_cpu=None,
     *,
     attn_state=None,
@@ -2180,7 +2179,8 @@ def build_attn_metadata_factory(
 
     def build_attn_metadata(*args, **kwargs):
         kwargs["positions"] = positions[:pad]
-        kwargs["is_prefilling"] = is_prefilling
+        if is_prefilling is not None:
+            kwargs["is_prefilling"] = is_prefilling
         kwargs["attn_state"] = attn_state
         kwargs["parallel_config"] = parallel_config
         if seq_lens_cpu is not None:

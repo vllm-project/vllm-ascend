@@ -2,11 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Framework-side V4.1 cache placements within a shared allocation."""
 
-from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from itertools import chain, zip_longest
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import ClassVar
 
 import torch
 from vllm.config import VllmConfig
@@ -34,11 +32,6 @@ from vllm_ascend.device.hardware_profile import (
 )
 from vllm_ascend.models.deepseek_v41.long_kv import LONG_KV_INT8_GROUP
 from vllm_ascend.utils import vllm_version_is
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.utils import AttentionGroup
-
-    from vllm_ascend.worker.v2.utils import KVCacheBlockOps
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.kv_cache_interface import KVCacheGroup
@@ -228,31 +221,8 @@ class LayerPackedKVCacheConfig(KVCacheConfig):
     # Each owner starts at byte zero of its physical slot.
     page_owners: tuple[str, ...]
 
-    def create_block_ops(
-        self,
-        device: torch.device,
-        attn_groups: Iterable["AttentionGroup"],
-        kernel_block_sizes: list[int],
-        static_forward_context: dict[str, Any],
-    ) -> "KVCacheBlockOps":
-        """Expose each complete physical slot once, including its aliased components."""
-        from vllm_ascend.worker.v2.utils import KVCacheBlockOps
-
-        group_by_name = {name: group for group in attn_groups for name in group.layer_names}
-        placements = {desc.layers[0]: desc for desc in self.kv_cache_tensors}
-        page_groups: list[AttentionGroup] = []
-        page_context: dict[str, SimpleNamespace] = {}
-        for name in self.page_owners:
-            owner = static_forward_context[name].kv_cache
-            width = placements[name].block_stride // owner.element_size()
-            page = owner.as_strided((self.num_blocks, width), (width, 1)).view(torch.uint8)
-            page_context[name] = SimpleNamespace(kv_cache=page)
-            page_groups.append(replace(group_by_name[name], layer_names=[name], kernel_block_stride=0))
-        return KVCacheBlockOps(device, page_groups, kernel_block_sizes, page_context, self.num_blocks)
-
-
-def is_layer_packed_v41_cache(config: KVCacheConfig) -> bool:
-    return isinstance(config, LayerPackedKVCacheConfig)
+    batch_swa_slot_mapping: ClassVar[bool] = True
+    use_pcp_local_dummy_tables: ClassVar[bool] = True
 
 
 def dummy_ring_pages_per_group(num_blocks: int, num_reqs: int, num_ring_groups: int) -> int:

@@ -22,10 +22,13 @@ from collections.abc import Callable, Hashable
 from typing import Any
 
 import torch
+from tqdm import tqdm
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.distributed.parallel_state import is_global_first_rank
 from vllm.forward_context import get_forward_context
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.compilation.acl_graph import (
     get_draft_graph_params,
@@ -67,6 +70,19 @@ class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
             forward_context.capturing = True
 
         output = super()._capture(entry, args, kwargs)
+
+        if get_ascend_config().ascend_compilation_config.enable_super_kernel:
+            capture = entry.capture
+            # Only publish the capture for replay once every segment is optimized.
+            entry.capture = None
+            # Upstream interleaves graph.replay methods and eager callbacks.
+            for replay in tqdm(
+                capture.segments[::2],
+                desc="Optimizing SuperKernel graph segments",
+                disable=not is_global_first_rank(),
+            ):
+                replay.__self__.super_kernel_optimize()
+            entry.capture = capture
 
         if is_full_capture:
             # Keep the same workspace lifetime contract as ACLGraphWrapper.
