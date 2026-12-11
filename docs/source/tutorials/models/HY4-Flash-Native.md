@@ -36,15 +36,17 @@ Paired vLLM: `9d86a6a39254f81fc16a0d45b6c1c4c6162f9d27`.
 points without overwriting the minimal adapter's `model.py`/`attention.py`.
 Engram and draft implementations are reused from the two prerequisites. Kernels
 remain in `ops/triton/hy_v4_flash` and `ops/catlass/hy_v4_flash`.
-No setup, build dependencies, CODEOWNERS, DeepSeek model or common HiSparse C8
-implementation is changed. Public changes are the existing guarded cache/graph
+No setup script, CODEOWNERS, DeepSeek model or common HiSparse C8 implementation
+is changed. Fastokens is aligned to 0.3.6, the paired vLLM's minimum for
+`VLLM_USE_FASTOKENS=1`; no kernel toolchain dependency is added.
+Public changes are the existing guarded cache/graph
 extension hooks, packed-cache budgeting/grouping, model-opted vocabulary/MoE
 hooks, prepared linear inputs and quantization fusion support.
 
 ## Deployment and qualification
 
 Use the current model-specific deployment environment, including CANN 9.3 and a
-compatible Ascend CATLASS 2.3 runtime. This draft requires both preceding PRs;
+compatible Ascend CATLASS 2.3 runtime and Fastokens 0.3.6. This draft requires both preceding PRs;
 installing this split alone does not provide a complete target model.
 
 For the joint validation, use eight 950DT devices: P TP1/DP4 on 0–3 with
@@ -86,5 +88,6 @@ page permutations, FP8 block scales, BF16 rotary fields and all-padding rows:
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_native_c8_cache.py
 ```
 
-It is unexecuted at draft creation. Whole-model accuracy, same-workload ITL/TTFT
-comparisons, PP and multimodal qualification must be reported independently.
+All four operator cases passed on the composed snapshot. Whole-model accuracy,
+same-workload ITL/TTFT comparisons, PP and multimodal qualification must be
+reported independently.
