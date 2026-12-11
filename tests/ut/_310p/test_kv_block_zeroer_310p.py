@@ -68,7 +68,7 @@ class TestAscendKVBlockZeroer310(TestBase):
         with (
             patch.object(kv_block_zeroer, "_can_use_direct_memset", return_value=(True, block_bytes)),
             patch.object(kv_block_zeroer, "_get_acl_memset") as get_memset,
-            patch("torch.npu.current_stream", return_value=SimpleNamespace(npu_stream=123)) as current_stream,
+            patch.object(torch.npu, "current_stream", return_value=SimpleNamespace(npu_stream=123)) as current_stream,
         ):
             # K and V alias the same storage, so only one memset is needed.
             self._init_kv_cache(kv, kv)
@@ -87,12 +87,14 @@ class TestAscendKVBlockZeroer310(TestBase):
         with (
             patch.object(kv_block_zeroer, "_can_use_direct_memset", return_value=(True, block_bytes)),
             patch.object(kv_block_zeroer, "_get_acl_memset") as get_memset,
-            patch("torch.npu.current_stream", return_value=SimpleNamespace(npu_stream=123)),
+            patch.object(torch.npu, "current_stream", return_value=SimpleNamespace(npu_stream=123)),
         ):
             self._init_kv_cache(kv, kv)
-            get_memset.return_value.return_value = 1
+            memset = get_memset.return_value
+            memset.return_value = 1
             self.zeroer.zero_block_ids([1])
 
+        memset.assert_called_once_with(kv.data_ptr() + 2 * block_bytes, 4 * block_bytes, 0, 2 * block_bytes, 123)
         self.assertTrue(torch.all(kv[:2] == 1))
         self.assertTrue(torch.all(kv[2:4] == 0))
         self.assertTrue(torch.all(kv[4:] == 1))
@@ -105,7 +107,7 @@ class TestAscendKVBlockZeroer310(TestBase):
         with (
             patch.dict(sys.modules, {"acl": None}),
             patch.object(kv_block_zeroer, "_can_use_direct_memset", return_value=(True, block_bytes)),
-            patch("torch.npu.current_stream") as current_stream,
+            patch.object(torch.npu, "current_stream") as current_stream,
         ):
             self._init_kv_cache(kv, kv)
             self.zeroer.zero_block_ids([1])
