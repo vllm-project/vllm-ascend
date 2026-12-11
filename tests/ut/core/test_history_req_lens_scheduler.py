@@ -28,6 +28,7 @@ from vllm_ascend.core.history_req_lens_scheduler import (
     HistoryReqLensDB,
     HistoryReqLensRequestQueue,
     RetractOrderRunningList,
+    _install_record_hook,
     install_history_req_lens_waiting_queue,
     prompt_key,
     retraction_key,
@@ -41,7 +42,8 @@ def make_scheduler(policy: SchedulingPolicy = SchedulingPolicy.FCFS):
         running=[],
         finished_req_ids=set(),
         requests={},
-        update_from_output=lambda *a, **k: None,
+        schedule=lambda *a, **k: None,
+        _free_request=lambda *a, **k: None,
     )
 
 
@@ -301,6 +303,10 @@ def test_pop_counts_hit_and_miss_once_each():
     assert queue.pop_request() is miss
     assert db.hit_count == 1
     assert db.miss_count == 1
+    # Admission records the prediction on the request (SGLang's
+    # req.last_decode_len): the retraction path reads it without re-hashing.
+    assert hit.last_decode_len == pytest.approx(100.0)
+    assert not hasattr(miss, "last_decode_len")
 
 
 def test_pop_and_peek_raise_on_empty_queue():
@@ -338,42 +344,33 @@ def test_record_hook_backfills_finished_requests():
     scheduler = make_scheduler()
     db = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6).db
 
-    finished = make_request("done", [1, 2, 3], num_output_tokens=3000)
-    scheduler.requests["done"] = finished
-    scheduler.finished_req_ids = {"done"}
+    finished = make_request("done", [1, 2, 3], num_output_tokens=3000, status=RequestStatus.FINISHED_STOPPED)
+    scheduler._free_request(finished)
 
-    recorded = []
-    sentinel = object()
-    scheduler.update_from_output = lambda *args, **kwargs: (
-        recorded.append(args),
-        sentinel,
-    )[1]
-    scheduler._history_req_lens_db = db
-    from vllm_ascend.core.history_req_lens_scheduler import _install_record_hook
-
-    _install_record_hook(scheduler, db)
-    result = scheduler.update_from_output(SimpleNamespace(), SimpleNamespace())
-
-    # The original call ran exactly once, its return value was propagated,
-    # and the finished request's decode length was backfilled.
-    assert len(recorded) == 1
-    assert result is sentinel
     assert db.predict(prompt_key([1, 2, 3])) == pytest.approx(3000.0)
+
+
+def test_record_hook_skips_aborted_and_ignored_requests():
+    scheduler = make_scheduler()
+    db = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6).db
+
+    scheduler._free_request(make_request("aborted", [1], num_output_tokens=50, status=RequestStatus.FINISHED_ABORTED))
+    scheduler._free_request(make_request("ignored", [2], num_output_tokens=50, status=RequestStatus.FINISHED_IGNORED))
+
+    # Censored (aborted) and ignored decodes are not natural lengths; SGLang
+    # does not record them either.
+    assert db.predict(prompt_key([1])) is None
+    assert db.predict(prompt_key([2])) is None
+    assert db.record_count == 0
 
 
 def test_record_hook_never_double_records():
     scheduler = make_scheduler()
     db = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6).db
 
-    finished = make_request("done", [4], num_output_tokens=100)
-    scheduler.requests["done"] = finished
-    scheduler.finished_req_ids = {"done"}
-
-    from vllm_ascend.core.history_req_lens_scheduler import _install_record_hook
-
-    _install_record_hook(scheduler, db)
-    scheduler.update_from_output(SimpleNamespace(), SimpleNamespace())
-    scheduler.update_from_output(SimpleNamespace(), SimpleNamespace())
+    finished = make_request("done", [4], num_output_tokens=100, status=RequestStatus.FINISHED_STOPPED)
+    scheduler._free_request(finished)
+    scheduler._free_request(finished)
 
     assert db.record_count == 1
 
@@ -381,16 +378,13 @@ def test_record_hook_never_double_records():
 def test_record_hook_swallows_errors():
     scheduler = make_scheduler()
     db = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6).db
-    from vllm_ascend.core.history_req_lens_scheduler import _install_record_hook
 
     # A raising requests access must not break the wrapped call, and the
-    # wrapped call must still return the original method's output.
-    sentinel = object()
-    scheduler.update_from_output = lambda *args, **kwargs: sentinel
-    _install_record_hook(scheduler, db)
-    scheduler.finished_req_ids = {"gone"}
-    scheduler.requests = None
-    assert scheduler.update_from_output(SimpleNamespace(), SimpleNamespace()) is sentinel
+    # wrapped call must still run (the original method's behavior surfaced).
+    broken = SimpleNamespace(request_id="broken")  # no prompt_token_ids/status
+    scheduler._free_request(broken)
+
+    assert db.record_count == 0
 
 
 def test_hook_propagates_original_method_errors():
@@ -398,20 +392,19 @@ def test_hook_propagates_original_method_errors():
     db = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6).db
 
     def failing_original(*args, **kwargs):
-        raise RuntimeError("engine step failed")
+        raise RuntimeError("free failed")
 
-    scheduler.update_from_output = failing_original
-    from vllm_ascend.core.history_req_lens_scheduler import _install_record_hook
-
+    scheduler._free_request = failing_original
     _install_record_hook(scheduler, db)
-    scheduler.finished_req_ids = set()
-    scheduler.requests = {}
 
-    # The catch-all guards recording only; engine errors must surface.
-    with pytest.raises(RuntimeError, match="engine step failed"):
-        scheduler.update_from_output(SimpleNamespace(), SimpleNamespace())
+    finished = make_request("done", [1], status=RequestStatus.FINISHED_STOPPED)
 
-    assert db.record_count == 0
+    # The catch-all guards recording only; scheduler errors must surface.
+    # Recording itself happens before the original call and still succeeds.
+    with pytest.raises(RuntimeError, match="free failed"):
+        scheduler._free_request(finished)
+
+    assert db.record_count == 1
 
 
 # ---------------------------------------------------------------------------
@@ -465,7 +458,8 @@ def test_async_scheduler_only_installs_queue_when_enabled(enabled):
         scheduler.running = []
         scheduler.finished_req_ids = set()
         scheduler.requests = {}
-        scheduler.update_from_output = lambda *args, **kwargs: None
+        scheduler.schedule = lambda *args, **kwargs: None
+        scheduler._free_request = lambda *args, **kwargs: None
 
     with (
         patch.object(AsyncScheduler, "__init__", initialize_async_scheduler),
@@ -485,43 +479,38 @@ def make_running_list(db: HistoryReqLensDB, *requests) -> RetractOrderRunningLis
     return RetractOrderRunningList(db, list(requests))
 
 
-def test_retraction_key_uses_max_of_prediction_and_output_len():
-    db = HistoryReqLensDB(max_size=16, window_size=6)
-    seed_history(db, [1], [100])
+def test_retraction_key_uses_max_of_stored_prediction_and_output_len():
+    predicted_long = make_request("a", [1])
+    predicted_long.last_decode_len = 100  # recorded at admission (history hit)
+    decoded_long = make_request("b", [2], num_output_tokens=3000)  # current length dominates
+    no_history = make_request("c", [3])  # admission miss: no attribute at all
 
-    predicted_long = make_request("a", [1])  # key = max(100, 0)
-    decoded_long = make_request("b", [2], num_output_tokens=3000)  # key = max(None, 3000)
-
-    assert retraction_key(predicted_long, db) == pytest.approx(100.0)
-    assert retraction_key(decoded_long, db) == pytest.approx(3000.0)
+    assert retraction_key(predicted_long) == pytest.approx(100.0)
+    assert retraction_key(decoded_long) == pytest.approx(3000.0)
+    assert retraction_key(no_history) == 0.0
 
 
 def test_retraction_victim_is_largest_predicted_decoder():
     db = HistoryReqLensDB(max_size=16, window_size=6)
-    seed_history(db, [1], [100])
-    seed_history(db, [2], [5000])
+    short = make_request("short", [1])
+    short.last_decode_len = 100  # admission-time prediction
+    long = make_request("long", [2])
+    long.last_decode_len = 5000
 
-    running = make_running_list(
-        db,
-        make_request("short", [1]),
-        make_request("long", [2]),
-    )
+    running = make_running_list(db, short, long)
 
-    assert running[-1] is running[1]  # predicted 5000
+    assert running[-1] is long  # predicted 5000
 
 
 def test_retraction_victim_follows_current_output_len_past_prediction():
     db = HistoryReqLensDB(max_size=16, window_size=6)
-    seed_history(db, [1], [100])
-    seed_history(db, [2], [50])
+    predicted_100 = make_request("predicted-100", [1])
+    predicted_100.last_decode_len = 100
+    decoded_3000 = make_request("decoded-3000", [2], num_output_tokens=3000)
 
-    running = make_running_list(
-        db,
-        make_request("predicted-100", [1]),
-        make_request("decoded-3000", [2], num_output_tokens=3000),
-    )
+    running = make_running_list(db, predicted_100, decoded_3000)
 
-    assert running[-1] is running[1]  # max(50, 3000) beats max(100, 0)
+    assert running[-1] is decoded_3000  # max(100, 0) vs max(0, 3000)
 
 
 def test_retraction_ties_keep_stock_lifo_victim():
@@ -536,10 +525,10 @@ def test_retraction_ties_keep_stock_lifo_victim():
 
 def test_pop_removes_the_pinned_victim():
     db = HistoryReqLensDB(max_size=16, window_size=6)
-    seed_history(db, [2], [5000])
 
     short = make_request("short", [1])
     long = make_request("long", [2])
+    long.last_decode_len = 5000
     running = make_running_list(db, short, long)
 
     assert running[-1] is long
@@ -549,7 +538,6 @@ def test_pop_removes_the_pinned_victim():
 
 def test_pop_without_pin_keeps_stock_fifo_drain_order():
     db = HistoryReqLensDB(max_size=16, window_size=6)
-    seed_history(db, [1], [5000])
 
     old = make_request("old", [1])
     newest = make_request("newest", [2])
@@ -563,9 +551,10 @@ def test_pop_without_pin_keeps_stock_fifo_drain_order():
 
 def test_append_invalidates_stale_pin():
     db = HistoryReqLensDB(max_size=16, window_size=6)
-    seed_history(db, [1], [5000])
 
-    running = make_running_list(db, make_request("predicted-long", [1]))
+    predicted_long = make_request("predicted-long", [1])
+    predicted_long.last_decode_len = 5000
+    running = make_running_list(db, predicted_long)
 
     assert running[-1] is running[0]  # pins the predicted-long request
     late = make_request("late", [2])
@@ -576,9 +565,9 @@ def test_append_invalidates_stale_pin():
 
 def test_other_mutations_clear_the_pin():
     db = HistoryReqLensDB(max_size=16, window_size=6)
-    seed_history(db, [1], [5000])
 
     victim = make_request("victim", [1])
+    victim.last_decode_len = 5000
     other = make_request("other", [2])
     running = make_running_list(db, victim, other)
 
@@ -606,3 +595,40 @@ def test_install_wraps_running_list():
 
     assert isinstance(scheduler.running, RetractOrderRunningList)
     assert scheduler.running.db is scheduler._history_req_lens_db
+
+
+def test_rewrap_hook_restores_wrapper_after_wholesale_replacement():
+    scheduler = make_scheduler()
+    install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
+    db = scheduler._history_req_lens_db
+
+    first = make_request("first", [1])
+    second = make_request("second", [2])
+    scheduler.running.extend([first, second])
+
+    # update_from_output removing >=2 finished requests goes through
+    # self.running = remove_all(...), which returns a NEW plain list and
+    # silently discards the wrapper (the LIFO fallback regression).
+    scheduler.running = [first, second]
+    assert type(scheduler.running) is list
+
+    scheduler.schedule()  # victim selection happens inside schedule()
+
+    assert isinstance(scheduler.running, RetractOrderRunningList)
+    assert scheduler.running.db is db
+    assert list(scheduler.running) == [first, second]
+    # victim selection works again after the restore
+    second.last_decode_len = 5000
+    assert scheduler.running[-1] is second
+
+
+def test_rewrap_hook_is_noop_while_wrapper_is_intact():
+    scheduler = make_scheduler()
+    install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
+    db = scheduler._history_req_lens_db
+
+    wrapped = scheduler.running
+    scheduler.schedule()
+
+    assert scheduler.running is wrapped
+    assert scheduler.running.db is db

@@ -34,8 +34,9 @@ The strategy has two parts:
   preemption frees the most memory and fewer retraction rounds are needed
   (SGLang's ``cal_kvcache_free_req``).
 
-Decode-length records are backfilled when requests finish, via a per-scheduler
-``update_from_output`` wrapper installed by :func:`install_history_req_lens_waiting_queue`.
+Decode-length records are backfilled the moment a request is freed, via a
+per-scheduler ``_free_request`` wrapper installed by
+:func:`install_history_req_lens_waiting_queue`.
 """
 
 from __future__ import annotations
@@ -67,21 +68,22 @@ def request_output_len(request) -> int:
     return int(num_output_tokens)
 
 
-def retraction_key(request, db: HistoryReqLensDB) -> float:
+def retraction_key(request) -> float:
     """Estimated KV footprint of a running request (SGLang's ``per_token_num``).
 
-    ``max(last_decode_len, current_decode_len)``: the predicted total decode
-    length dominates once the request is known to be a long decoder, the
-    actual output length takes over once it has decoded past the prediction.
+    ``max(last_decode_len, current_decode_len)``, where ``last_decode_len`` is
+    the predicted total decode length recorded on the request at admission
+    (:meth:`HistoryReqLensRequestQueue._record_admission`). The prediction
+    dominates once the request is known to be a long decoder, the actual
+    output length takes over once it has decoded past the prediction.
     Preempting the largest key frees the most KV tokens per retraction round,
     and killing a known-long request early minimizes the tokens that later
-    have to be recomputed.
+    have to be recomputed. The stored value keeps the preempt path free of
+    prompt hashing -- SGLang stores ``req.last_decode_len`` for the same
+    reason; the preempt path can select victims O(running) times per step.
     """
-    predicted = db.predict(prompt_key(request.prompt_token_ids))
-    current = request_output_len(request)
-    if predicted is None:
-        return float(current)
-    return max(predicted, current)
+    stored = getattr(request, "last_decode_len", 0) or 0
+    return max(float(stored), request_output_len(request))
 
 
 class HistoryReqLensDB:
@@ -181,12 +183,21 @@ class HistoryReqLensRequestQueue(RequestQueue):
                 best_pred = pred
         return best_request
 
-    def _count_hit_or_miss(self, request: Request) -> None:
-        """Count exactly once per dispatched request (pop semantics, not scans)."""
-        if self.db.predict(prompt_key(request.prompt_token_ids)) is None:
+    def _record_admission(self, request: Request) -> None:
+        """Count the hit/miss once per dispatched request and cache the prediction.
+
+        The prediction is stored on ``request.last_decode_len`` (SGLang's
+        admission-time write) so the retraction victim selection can read it
+        without re-hashing prompts. Re-admission after a retraction overwrites
+        the value on a fresh hit and keeps the old prediction on a miss,
+        mirroring SGLang.
+        """
+        predicted = self.db.predict(prompt_key(request.prompt_token_ids))
+        if predicted is None:
             self.db.miss_count += 1
         else:
             self.db.hit_count += 1
+            request.last_decode_len = predicted
 
     def _remove_from_waiting(self, request: Request) -> None:
         for index, candidate in enumerate(self._waiting):
@@ -249,7 +260,7 @@ class HistoryReqLensRequestQueue(RequestQueue):
         if pinned_id is not None:
             request = self._find_request(pinned_id)
             if request is not None:
-                self._count_hit_or_miss(request)
+                self._record_admission(request)
                 self._pop_specific(request)
                 self._pinned_request_id = None
                 self._maybe_log_stats()
@@ -258,7 +269,7 @@ class HistoryReqLensRequestQueue(RequestQueue):
         request = self._select_best_request()
         if request is None:
             raise IndexError("pop from empty HistoryReqLens queue")
-        self._count_hit_or_miss(request)
+        self._record_admission(request)
         self._pop_specific(request)
         self._pinned_request_id = None
         self._maybe_log_stats()
@@ -366,7 +377,7 @@ class RetractOrderRunningList(list):
         victim: Request | None = None
         victim_key = -1.0
         for request in self:
-            key = retraction_key(request, self.db)
+            key = retraction_key(request)
             # ``>=`` keeps the newest request on ties: without history (or with
             # equal keys) the choice degrades to the stock LIFO victim.
             if key >= victim_key:
@@ -416,29 +427,64 @@ class RetractOrderRunningList(list):
 
 
 def _install_record_hook(scheduler: Scheduler, db: HistoryReqLensDB) -> None:
-    """Wrap the scheduler's ``update_from_output`` to backfill decode lengths.
+    """Wrap the scheduler's ``_free_request`` to backfill decode lengths.
 
-    Instance-level wrapping (instead of class-level patching) covers both the
-    async path and the DP BalanceScheduler path (which overrides ``schedule``
-    but inherits ``update_from_output``). Finished Request objects are still
-    alive after ``update_from_output`` returns; the scheduler frees them on
-    the next ``schedule()`` call. Recording failures must never break
-    inference, hence the catch-all.
+    ``update_from_output`` frees each finished request immediately: it calls
+    ``_free_request(request)``, which adds the id to ``finished_req_ids`` and
+    deletes the request from ``scheduler.requests`` in the same call. Scanning
+    ``finished_req_ids`` after ``update_from_output`` would only find ids whose
+    request objects are already gone (records would silently stay at 0), so the
+    observation is captured at the exact free moment instead, while the Request
+    object is still alive.
+
+    ``_free_request`` also serves the abort path (``finish_requests``); aborted
+    decodes are censored observations, not natural lengths, and SGLang does not
+    record them either -- skipped, like ignored requests.
+
+    Instance-level wrapping covers the sync, async and DP BalanceScheduler
+    paths (all inherit ``update_from_output`` unchanged). Recording failures
+    must never break inference, hence the catch-all.
     """
-    original_update_from_output = scheduler.update_from_output
+    original_free_request = scheduler._free_request
 
-    def update_from_output_with_record(*args, **kwargs):
-        outputs = original_update_from_output(*args, **kwargs)
+    def free_request_with_record(request, *args, **kwargs):
         try:
-            for request_id in scheduler.finished_req_ids:
-                request = scheduler.requests.get(request_id)
-                if request is not None:
-                    db.record_request(request_id, request)
+            # Natural completions only: aborted, ignored, errored and
+            # repetition-cut decodes are censored observations, not natural
+            # lengths (SGLang records the same population -- requests that
+            # finished inside decode results).
+            status = getattr(request, "status", None)
+            if status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
+                db.record_request(request.request_id, request)
         except Exception:
             logger.exception("HistoryReqLens decode-length backfill failed; ignoring.")
-        return outputs
+        return original_free_request(request, *args, **kwargs)
 
-    scheduler.update_from_output = update_from_output_with_record
+    scheduler._free_request = free_request_with_record
+
+
+def _install_retraction_rewrap_hook(scheduler: Scheduler, db: HistoryReqLensDB) -> None:
+    """Re-wrap ``scheduler.running`` before every ``schedule()`` call.
+
+    Upstream drops the wrapper: finished requests are removed with
+    ``self.running = remove_all(self.running, ...)`` (update_from_output and
+    finish_requests), and ``remove_all`` returns a NEW plain list when more
+    than one request is removed -- in RL rollout a batch of requests typically
+    finishes in the same step, so ``scheduler.running`` silently degrades to
+    ``list`` and the retraction victim choice falls back to LIFO. Instance-level
+    schedule wrapping (same pattern as :func:`_install_record_hook`) restores
+    the wrapper before the preemption code can run. Re-wrapping also covers any
+    other upstream mechanism that reassigns ``self.running`` wholesale.
+    """
+    original_schedule = scheduler.schedule
+
+    def schedule_with_retraction_order(*args, **kwargs):
+        running = scheduler.running
+        if not (isinstance(running, RetractOrderRunningList) and running.db is db):
+            scheduler.running = RetractOrderRunningList(db, running)
+        return original_schedule(*args, **kwargs)
+
+    scheduler.schedule = schedule_with_retraction_order
 
 
 def install_history_req_lens_waiting_queue(
@@ -468,6 +514,7 @@ def install_history_req_lens_waiting_queue(
     if not isinstance(scheduler.running, RetractOrderRunningList):
         scheduler.running = RetractOrderRunningList(db, scheduler.running)
     _install_record_hook(scheduler, db)
+    _install_retraction_rewrap_hook(scheduler, db)
     logger.info(
         "HistoryReqLens waiting queue and retract ordering installed: "
         "max_db_size=%d, window_size=%d",
