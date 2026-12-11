@@ -397,14 +397,18 @@ def test_validate_target_dcp_config_accepts_supported_configs(use_mla, pcp_size,
 
 @pytest.mark.parametrize(
     "pp,eager,speculation,valid",
-    [(1, True, False, True), (2, True, False, False), (1, False, False, False), (1, True, True, False)],
+    [(1, True, False, True), (2, True, False, False), (1, False, False, False), (1, True, True, True)],
 )
 def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, monkeypatch):
     from vllm_ascend.models.deepseek_v41 import cache_config
 
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
     config = SimpleNamespace(
-        model_config=SimpleNamespace(architecture="DeepseekV41ForCausalLM", enforce_eager=eager),
+        model_config=SimpleNamespace(
+            architecture="DeepseekV41ForCausalLM",
+            hf_config=SimpleNamespace(model_type="deepseek_v41"),
+            enforce_eager=eager,
+        ),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
             prefill_context_parallel_size=2,
@@ -413,10 +417,18 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
         ),
         kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
         attention_config=SimpleNamespace(backend=None),
-        speculative_config=SimpleNamespace() if speculation else None,
+        speculative_config=(
+            SimpleNamespace(
+                method="dspark", enable_adaptive_verification=False, num_speculative_tokens_per_batch_size=None
+            )
+            if speculation
+            else None
+        ),
     )
     if valid:
         _validate_target_dcp_config(config)
+        _validate_deepseek_v41_adaptive_config(config)
+        _validate_draft_decode_context_parallel_config(config)
     else:
         with pytest.raises(ValueError, match="Producer DCP requires"):
             _validate_target_dcp_config(config)
