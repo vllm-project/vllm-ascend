@@ -164,7 +164,7 @@ def test_bilateral_chunks_copy_each_token_once(
         return 0
 
     def submit_inline(fn, *args):
-        future = Future()
+        future: Future[object] = Future()
         future.set_result(fn(*args))
         return future
 
