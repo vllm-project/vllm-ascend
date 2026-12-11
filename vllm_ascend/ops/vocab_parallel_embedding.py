@@ -229,9 +229,10 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         self.tp_size = plan.shard_world_size
 
         if self.token_exchange_group is not None:
+            vllm_config = get_current_vllm_config()
             self.embedding_tp_capacity = max(
-                get_potential_max_tokens(),
-                get_current_vllm_config().scheduler_config.max_num_batched_tokens,
+                get_potential_max_tokens(vllm_config),
+                vllm_config.scheduler_config.max_num_batched_tokens,
             )
 
         self.num_embeddings = num_embeddings

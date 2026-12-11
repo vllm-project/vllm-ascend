@@ -45,7 +45,7 @@ def engram_gathered_num_tokens() -> int:
         scheduler = config.scheduler_config
         query_len = 1 + config.speculative_config.num_speculative_tokens if config.speculative_config else 1
         return max(
-            get_potential_max_tokens(),
+            get_potential_max_tokens(config),
             min(scheduler.max_num_batched_tokens, scheduler.max_num_seqs * query_len),
         )
     dp_metadata = context.dp_metadata

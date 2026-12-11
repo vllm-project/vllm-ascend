@@ -230,7 +230,7 @@ def _make_vllm_config(num_speculative_tokens: int | None = None) -> SimpleNamesp
         speculative_config=(
             None if num_speculative_tokens is None else SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
         ),
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE, cudagraph_capture_sizes=[]),
         parallel_config=SimpleNamespace(tensor_parallel_size=2),
     )
 
@@ -2775,7 +2775,11 @@ def test_o_proj_capacity_tracks_decode_graph_not_profile_budget(tp_size, decode_
     impl.wo_a = SimpleNamespace(weight=torch.ones(1, 2, 2))
     impl.wo_b = lambda x: x
     impl.vllm_config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=scheduler_capacity, max_num_seqs=4)
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=scheduler_capacity, max_num_seqs=4),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[decode_capacity], max_cudagraph_capture_size=decode_capacity
+        ),
+        speculative_config=None,
     )
     group = SimpleNamespace(world_size=tp_size, device_group=object())
     capacity = decode_capacity
@@ -2792,7 +2796,6 @@ def test_o_proj_capacity_tracks_decode_graph_not_profile_budget(tp_size, decode_
     with (
         patch("vllm_ascend.attention.dsa_v1.oproj_tp_enable", return_value=True),
         patch("vllm_ascend.attention.dsa_v1.get_otp_group", return_value=group),
-        patch("vllm_ascend.attention.dsa_v1.get_potential_max_tokens", return_value=decode_capacity),
         patch("vllm_ascend.attention.dsa_v1.dist.all_to_all_single", side_effect=exchange) as a2a,
         patch("vllm_ascend.attention.dsa_v1.dist.reduce_scatter_tensor", side_effect=reduce_scatter) as rs,
         patch("vllm_ascend.attention.dsa_v1.torch_npu.npu_transpose_batchmatmul", side_effect=matmul),
@@ -2858,6 +2861,7 @@ def test_forward_empty_rank_still_participates_in_otp_collectives():
 
 def test_reserve_oproj_buffers_initializes_missing_pool():
     impl = AscendDSAImpl.__new__(AscendDSAImpl)
+    impl.vllm_config = _make_vllm_config()
     impl.n_local_groups = 2
     impl.n_local_heads = 2
     impl.head_dim = 2
@@ -2867,7 +2871,6 @@ def test_reserve_oproj_buffers_initializes_missing_pool():
     with (
         patch("vllm_ascend.attention.dsa_v1.oproj_tp_enable", return_value=True),
         patch("vllm_ascend.attention.dsa_v1.get_otp_group", return_value=group),
-        patch("vllm_ascend.attention.dsa_v1.get_potential_max_tokens", return_value=4),
     ):
         impl.reserve_oproj_buffers(torch.device("cpu"), torch.float32)
 

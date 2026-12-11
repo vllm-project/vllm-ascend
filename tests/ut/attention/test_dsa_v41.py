@@ -12,6 +12,7 @@ import torch
 from vllm_ascend import utils as ascend_utils
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_v41_cp
+from vllm_ascend.attention.dsa_v1 import AscendDSAImpl
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl, DeepseekV41PreparedIndexer
 from vllm_ascend.models.deepseek_v41 import indexer as v41_indexer
 from vllm_ascend.models.deepseek_v41 import mixed_quant_attention as a5_indexer
@@ -38,7 +39,7 @@ def test_profile_initializes_sharded_o_proj(monkeypatch, otp_enabled, pcp_shardi
         projected.zero_()
         return projected
 
-    projector = SimpleNamespace(_forward_o_proj=project_o_proj)
+    projector = SimpleNamespace(_forward_o_proj=project_o_proj, get_oproj_exchange_capacity=lambda: num_tokens)
     if pcp_sharding is not None:
         projector.enable_pcp_o_proj_weight_sharding = pcp_sharding
     attn = SimpleNamespace(
@@ -48,7 +49,6 @@ def test_profile_initializes_sharded_o_proj(monkeypatch, otp_enabled, pcp_shardi
     )
     monkeypatch.setattr(dsa_v41, "get_forward_context", lambda: SimpleNamespace(attn_metadata=None))
     monkeypatch.setattr(dsa_v41, "oproj_tp_enable", lambda: otp_enabled)
-    monkeypatch.setattr(dsa_v41, "get_potential_max_tokens", lambda: num_tokens)
 
     result = impl.forward(attn, None, hidden_states, output)
 
@@ -73,11 +73,10 @@ def test_v41_otp_profile_exercises_only_decode_capacity(monkeypatch):
         seen.append((inputs.shape, outputs.shape, torch.count_nonzero(inputs).item()))
         outputs.fill_(1)
 
-    projector = SimpleNamespace(
-        _oproj_send_buf=torch.empty((2, capacity, 1, 2)),
-        _forward_o_proj=project,
-        enable_pcp_o_proj_weight_sharding=False,
-    )
+    projector = AscendDSAImpl.__new__(AscendDSAImpl)
+    projector._oproj_send_buf = torch.empty((2, capacity, 1, 2))
+    projector._forward_o_proj = project
+    projector.enable_pcp_o_proj_weight_sharding = False
     attn = SimpleNamespace(
         n_local_heads=2,
         head_dim=2,

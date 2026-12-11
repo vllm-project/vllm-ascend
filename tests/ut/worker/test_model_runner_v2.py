@@ -1466,7 +1466,6 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
             patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
             patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", side_effect=cuda_wrapper),
             patch.object(GPUModelRunner, "__init__", parent_init),
-            patch("vllm_ascend.worker.v2.model_runner.set_potential_max_tokens"),
             patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController"),
             patch("vllm_ascend.worker.v2.model_runner.AscendRequestState"),
             patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
@@ -1553,7 +1552,6 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
 
     with (
         patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
-        patch("vllm_ascend.worker.v2.model_runner.set_potential_max_tokens"),
         patch("vllm_ascend.worker.v2.model_runner.resolve_spec_pp_support", return_value=None),
         patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", return_value=nullcontext()),
         patch.object(GPUModelRunner, "__init__", parent_init),
@@ -1631,7 +1629,6 @@ def test_init_spec_pp_full_graph_and_speculator(method):
 
     with (
         patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
-        patch("vllm_ascend.worker.v2.model_runner.set_potential_max_tokens"),
         patch("vllm_ascend.worker.v2.model_runner.resolve_spec_pp_support", return_value=spec_pp),
         patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", return_value=nullcontext()),
         patch.object(

@@ -58,7 +58,6 @@ from vllm_ascend.ops.rope_dsv4 import (
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
 from vllm_ascend.utils import (
     get_config_value,
-    get_potential_max_tokens,
     npu_stream_switch,
     oproj_tp_enable,
     use_deepselect_indexer,
@@ -949,11 +948,7 @@ class AscendDSAV41Impl:
             projector = attn.dsa_attn.dsa_attn.impl
             output.zero_()
             if oproj_tp_enable():
-                capacity = (
-                    projector._oproj_send_buf.shape[1]
-                    if hasattr(projector, "_oproj_send_buf")
-                    else get_potential_max_tokens()
-                )
+                capacity = projector.get_oproj_exchange_capacity()
                 profile_tokens = min(hidden_states.shape[0], capacity)
                 o_proj_input = hidden_states.new_zeros((profile_tokens, attn.n_local_heads, attn.head_dim))
                 projector._forward_o_proj(o_proj_input, output[:profile_tokens])

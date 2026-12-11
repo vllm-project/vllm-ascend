@@ -15,6 +15,7 @@ def runtime(monkeypatch):
     config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(is_kv_consumer=True, is_kv_producer=False),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=1024, max_num_seqs=16),
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[]),
         speculative_config=SimpleNamespace(num_speculative_tokens=5),
     )
     ascend = SimpleNamespace(scheduler_config=SimpleNamespace(recompute_scheduler_enable=True))
@@ -24,7 +25,6 @@ def runtime(monkeypatch):
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(parallel, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(parallel, "get_forward_context", lambda: context)
-    monkeypatch.setattr(parallel, "get_potential_max_tokens", lambda: 96)
     monkeypatch.setattr(parallel, "get_dp_group", lambda: group)
     monkeypatch.setattr(parallel, "get_engram_dp_group", lambda: group)
     return config, ascend, context
@@ -55,21 +55,21 @@ def test_synchronized_paths_keep_metadata_slot(runtime, mode):
 
 
 @pytest.mark.parametrize(
-    "max_batched,max_seqs,spec,potential,expected",
+    "max_batched,max_seqs,spec,capture_size,expected",
     [
-        (2048, 128, 5, 512, 768),
-        (640, 128, 5, 512, 640),
+        (2048, 128, 5, None, 768),
+        (640, 128, 5, None, 640),
         (1024, 16, None, 32, 32),
     ],
 )
-def test_fixed_slot_covers_eager_decode_and_graph_padding(
-    runtime, monkeypatch, max_batched, max_seqs, spec, potential, expected
-):
+def test_fixed_slot_covers_eager_decode_and_graph_padding(runtime, max_batched, max_seqs, spec, capture_size, expected):
     config, _, _ = runtime
     config.scheduler_config.max_num_batched_tokens = max_batched
     config.scheduler_config.max_num_seqs = max_seqs
     config.speculative_config = None if spec is None else SimpleNamespace(num_speculative_tokens=spec)
-    monkeypatch.setattr(parallel, "get_potential_max_tokens", lambda: potential)
+    if capture_size is not None:
+        config.compilation_config.cudagraph_capture_sizes = [capture_size]
+        config.compilation_config.max_cudagraph_capture_size = capture_size
     assert parallel.engram_gathered_num_tokens() == expected
 
 
@@ -86,7 +86,8 @@ def test_overflow_fails_before_collective_and_bypasses_do_not_need_metadata(runt
 def test_dp_pcp_split_table_round_trip_preserves_query_and_head_order(runtime, monkeypatch, counts):
     config, _, _ = runtime
     config.scheduler_config.max_num_batched_tokens = 8
-    monkeypatch.setattr(parallel, "get_potential_max_tokens", lambda: 8)
+    config.scheduler_config.max_num_seqs = 8
+    config.speculative_config = None
     hashes = [torch.arange(count, dtype=torch.int32).view(-1, 1, 1) + rank * 10 for rank, count in enumerate(counts)]
     padded = torch.cat([torch.cat((ids, ids.new_full((8 - len(ids), 1, 1), parallel.DEAD_ID))) for ids in hashes])
 
