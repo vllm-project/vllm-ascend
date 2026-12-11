@@ -65,6 +65,8 @@ def harness():
         patch.object(mmrs, "get_forward_context", return_value=context),
         patch.object(mmrs, "get_current_vllm_config", return_value=make_config()),
         patch.object(mmrs, "get_current_hardware_profile", return_value=profile),
+        patch.object(mmrs, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)),
+        patch.object(mmrs, "is_mega_moe_supported", return_value=False),
         patch.object(
             mmrs.torch_npu, "get_npu_format", return_value=mmrs.ACL_FORMAT_FRACTAL_ND, create=True
         ) as weight_format,
@@ -300,6 +302,35 @@ def test_non_parallel_input_is_split_before_fallback(harness):
     torch.testing.assert_close(applied, x[:, :256].contiguous())
     torch.testing.assert_close(output, h.scatter(h.projection(h.layer, x[:, :256], None)))
     h.fused.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("enable_fused_mc2", "mega_moe_supported", "fused"),
+    [
+        # CANN MegaMoe keeps the AI CPU (KFC) resources; a second MC2 operator
+        # in the same process fails HcclAllocComResourceByTiling (507018).
+        # MegaMoe is requested with 2/3 and rolled back to 1 internally, so
+        # the runtime marker is is_mega_moe_supported().
+        (1, True, False),
+        # Plain dispatch-FFN-combine does not hold those resources, so an
+        # otherwise identical prefill batch keeps the fused path.
+        (1, False, True),
+        (0, False, True),
+    ],
+)
+def test_only_mega_moe_owns_the_ai_cpu_communication_resources(harness, enable_fused_mc2, mega_moe_supported, fused):
+    h = harness
+    with (
+        patch.object(mmrs, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=enable_fused_mc2)),
+        patch.object(mmrs, "is_mega_moe_supported", return_value=mega_moe_supported),
+    ):
+        op = make_op(h.layer)
+    assert (op._static_reason is None) is fused
+    assert op.enabled is fused
+    x = torch.ones(4, 256, dtype=torch.bfloat16)
+    torch.testing.assert_close(op.run(x), h.scatter(h.projection(h.layer, x, None)))
+    assert h.fused.called is fused
+    assert h.reduce_scatter.called is not fused
 
 
 @pytest.mark.parametrize("gate", ["lora", "decode_node", "pcp", "dcp", "hardware"])
