@@ -1409,6 +1409,63 @@ Expected Result:
 
 2. After execution, you can get the result.
 
+### 7.2 GLM-5.1 W4A8 validation on one Atlas A2 node
+
+Current main supports Model Runner V2 only. The [single-node configuration](https://github.com/vllm-project/vllm-ascend/blob/main/tests/SIT/cases/models/configs/GLM/GLM5_1-W4A8-A2-exclusive-piecewise.yaml) targets eight 64 GiB Ascend 910B3 NPUs with TP8, DP1 and expert parallelism. It compiles PIECEWISE graphs for capture sizes 1, 2, 4, 32, 33 and 64, allows four sequences with an 8192-token context limit, and uses a 64-token batch budget. Prefix caching and speculative decoding are disabled.
+
+The optional exclusive scheduler isolates ordinary text prefills longer than the model's sparse index limit (2048 tokens for this checkpoint). Long requests take turns with ordinary requests, while ready requests can decode together. This can increase time to first token when several long prompts arrive together. The scheduler requires the configuration's batch budget, sequence limit and topology; it rejects unsupported prefix caching, speculative decoding, connector and other scheduling combinations.
+
+The configuration opts into `precision_config.unfused_add_rms_norm` and `precision_config.canonical_sfa_indices` through `--additional-config`, and sets `ascend_compilation_config.fuse_norm_quant` to false. These precision options do not replace the current sampler or establish token parity with a previous vLLM version. See [Additional Configuration](../../user_guide/configuration/additional_config.md) for their defaults and scope.
+
+Install main with the vLLM revision in `.github/vllm-main-verified.commit`, CANN and matching custom operators as described above. The configuration uses `Eco-Tech/GLM-5.1-w4a8` at revision `9e6baebede169f2daee1d1d73850c3cc479c75d4`. To use a local snapshot, copy the YAML outside the checkout and change its `model` field to that snapshot path. From the current checkout, run the completion smoke test:
+
+```bash
+CONFIG_BASE_PATH=tests/SIT/cases/models/configs/GLM \
+CONFIG_YAML_PATH=GLM5_1-W4A8-A2-exclusive-piecewise.yaml \
+python -m pytest -sv tests/e2e/common/single_node/test_single_node.py
+```
+
+This checks service startup and completion output. For output comparisons between separately launched current servers, collect each leg with `tools/mrv1_mrv2_compare.py collect --backend baseline` or `--backend candidate`, then pass those archives to `compare --a baseline.jsonl --b candidate.jsonl --out comparison.md`. These labels compare API responses independently of runner selection and do not require the old runner environment variable. Use `--help` for the endpoint, model, prompt and output arguments. Generated token IDs are required for exact token evidence, and logprobs are aligned by ID. Decoded text is retained for display. Compare throughput and latency under the same input lengths, output budgets and concurrency, retaining the server logs, runtime versions and graph metrics.
+
+#### Replaying the historical two-runner comparison
+
+The historical MRV1/MRV2 experiment belongs to vLLM Ascend commit `7d7cceaa1c779a5dafe6c0481f1db398f2ae6914`, with vLLM 0.33.0 at `4ba787ec9959e566d3b587a796dff07673324da5`, PyTorch 2.10.0+cpu, torch-npu 2.10.0.post7 and CANN 9.2.1. Its seeded sampler and environment switches belong to that checkout. Current main does not reproduce the historical numerical results, and setting its old runner switch does not restore MRV1.
+
+Keep the historical checkout separate and activate that historical Python environment, CANN, ATB and the matching native plugin/custom operator libraries before running it. The tools in the current checkout accept `--repo-root` to select the old configuration and plugin sources. A real dual run requires the exact historical plugin and vLLM source commits, clean plugin runtime sources, PyTorch 2.10.0+cpu, torch-npu 2.10.0.post7 and the matching native plugin extension. Build the historical plugin in that checkout so its Python package can find `vllm_ascend_C` and custom operator assets; `LD_LIBRARY_PATH` alone cannot expose an extension from another installation. Both servers use that selected checkout and the active Python interpreter.
+
+```bash
+current_checkout=$PWD
+legacy_checkout=/path/to/vllm-ascend-25718-history
+git worktree add --detach "$legacy_checkout" 7d7cceaa1c779a5dafe6c0481f1db398f2ae6914
+# With the historical dependencies and CANN/ATB environment already activated:
+python -m pip install --no-deps --no-build-isolation -e "$legacy_checkout"
+export GLM51_CHECKPOINT=/path/to/GLM-5.1-w4a8
+export ASCEND_PLUGIN_LIB_DIR="$legacy_checkout/vllm_ascend"
+vendor="$ASCEND_PLUGIN_LIB_DIR/_cann_ops_custom/vendors/custom_transformer"
+export ASCEND_CUSTOM_OPP_PATH="$vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+export LD_LIBRARY_PATH="$ASCEND_PLUGIN_LIB_DIR:$vendor/op_api/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+results=$(mktemp -d)
+
+run_glm_parity() {
+    local suite=$1
+    shift
+    python "$current_checkout/tools/mrv_parity_run.py" run \
+        --repo-root "$legacy_checkout" \
+        --configs GLM5_1-W4A8-A2-MRV-prefill-replay \
+        --dest "$results/$suite-configs" --data-dir "$results/$suite" \
+        --var "GLM51_CHECKPOINT=$GLM51_CHECKPOINT" \
+        --model-revision 9e6baebede169f2daee1d1d73850c3cc479c75d4 \
+        --hardware '8 x Ascend 910B3 (64 GiB each)' \
+        --graph-mode 'Compiled PIECEWISE, capture sizes 1, 2, 4, 32, 33, 64' \
+        --cann-version 9.2.1 --torch-version 2.10.0+cpu --torch-npu-version 2.10.0.post7 "$@"
+}
+run_glm_parity fixed --requests "$legacy_checkout/tests/e2e/cases/models/configs/GLM/GLM5_1-W4A8-A2-MRV-prompts.jsonl"
+run_glm_parity original --requests "$current_checkout/tools/mrv1_mrv2_prompts.jsonl"
+run_glm_parity mixed --glm-mixed
+```
+
+Append `--dry-run` to inspect the commands without launching servers. Each real invocation starts MRV1 and MRV2 sequentially and archives the logs, JSONL responses, comparisons and manifest. The fixed suite combines four GLM-specific prompts with twelve Chinese, English and code prompts at a 24-token output budget. The original suite retains its 64–512-token budgets; the mixed suite uses five cohorts of four concurrent requests with 16- and 512-token inputs. `rehearse --stub` validates the tool pipeline on a CPU host and produces no model accuracy or NPU performance evidence.
+
 ## 8 Performance Evaluation
 
 ### 8.1 Using AISBench

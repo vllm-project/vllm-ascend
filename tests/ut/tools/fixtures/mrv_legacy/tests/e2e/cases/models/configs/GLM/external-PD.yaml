@@ -1,0 +1,22 @@
+# Offline parser fixture; this is not a runnable model configuration.
+test_name: fixture
+model: org/model
+env_common: &env_common
+  VLLM_USE_V2_MODEL_RUNNER: '0'
+env_prefill: &env_prefill
+  <<: *env_common
+templates:
+  - node_index: 0
+    envs: *env_prefill
+    server_cmd_template:
+      - --port
+      - ${PORT}
+      - --data-parallel-size
+      - ${DP_SIZE}
+      - --load-format
+      - ${PYTHON_LIB_DIR}
+  - node_index: 1
+    envs: *env_prefill
+    server_cmd_template:
+      - --port
+      - ${PORT}

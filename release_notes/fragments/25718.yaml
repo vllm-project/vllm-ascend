@@ -1,0 +1,12 @@
+pr: 25718
+entries:
+  - category: performance
+    text: Reduced request-state and sampling uploads for GLM-5.1 W4A8 inference with Model Runner V2 on Ascend A2.
+    model: glm-5.1
+    hardware: [A2]
+  - category: config
+    text: Added opt-in `precision_config.unfused_add_rms_norm` and `precision_config.canonical_sfa_indices` under `--additional-config` for separate residual addition and RMS normalization and consistent sparse-attention index ordering. Both default to false; existing configurations keep their current behavior.
+  - category: feature
+    text: Added an opt-in exclusive long-prefill scheduler for GLM sparse-attention workloads using TP8, DP1, four sequences and a 64-token batch budget. Long text prefills run separately and take turns with ordinary requests; isolation can increase time to first token when several long prompts arrive together.
+    model: glm-5.1
+    hardware: [A2]

@@ -1,0 +1,14 @@
+# Offline parser fixture; this is not a runnable model configuration.
+test_cases:
+  - name: fixture
+    model: org/model
+    envs:
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      SERVER_PORT: "8080"
+    server_cmd:
+      - --port
+      - $SERVER_PORT
+      - --tensor-parallel-size
+      - "8"
+      - --compilation-config
+      - '{"cudagraph_mode": "PIECEWISE", "cudagraph_capture_sizes": [1, 2, 4]}'
