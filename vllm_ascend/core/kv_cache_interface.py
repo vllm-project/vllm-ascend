@@ -3,7 +3,7 @@
 
 import inspect
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Any
 
 import torch
@@ -443,6 +443,15 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
             alignment=specs[0].alignment,
             indexes_kv_by_block_stride=specs[0].indexes_kv_by_block_stride,
         )
+
+
+@dataclass(frozen=True, kw_only=True)
+class AscendContiguousSlidingWindowSpec(SlidingWindowSpec):
+    """Sliding-window cache with separate contiguous K and V regions."""
+
+    @classmethod
+    def from_spec(cls, spec: SlidingWindowSpec) -> Self:
+        return cls(**{field.name: getattr(spec, field.name) for field in fields(SlidingWindowSpec) if field.init})
 
 
 @dataclass(frozen=True, kw_only=True)

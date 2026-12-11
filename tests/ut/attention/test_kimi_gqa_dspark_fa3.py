@@ -78,6 +78,7 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
     )
     monkeypatch.setattr("vllm.compilation.backends.model_tag", options["model_tag"])
     monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr("vllm_ascend.device.device_op.get_ascend_device_type", lambda: options["device"])
     monkeypatch.setattr(
         platform, "util", SimpleNamespace(find_spec=lambda _: object() if options["has_wheel"] else None)
     )
@@ -108,11 +109,6 @@ def test_sliding_draft_kv_layout_follows_selected_backend(monkeypatch, hnd, use_
         block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, sliding_window=256, is_draft=True
     )
     num_blocks = 3
-    cache_config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=spec)],
-    )
     item_shape = (2, 128, 64) if hnd else (128, 2, 64)
     raw = torch.zeros((2, num_blocks, *item_shape), dtype=spec.dtype)
     backend_name = (
@@ -124,6 +120,15 @@ def test_sliding_draft_kv_layout_follows_selected_backend(monkeypatch, hnd, use_
         full_cls_name=lambda: backend_name,
         uses_contiguous_cache_components=True,
         get_kv_cache_shape=lambda *_: raw.shape,
+    )
+    spec = attn_utils._set_sliding_draft_cache_layout(spec, SimpleNamespace(get_attn_backend=lambda: backend))
+    assert isinstance(spec, attn_utils.AscendContiguousSlidingWindowSpec) is use_fa3
+    grouped_spec = attn_utils.UniformTypeKVCacheSpecs.from_specs({layer_name: spec})
+    assert grouped_spec is not None
+    cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=grouped_spec)],
     )
     group = attn_utils.AttentionGroup(
         backend=backend, layer_names=[layer_name], kv_cache_spec=spec, kv_cache_group_id=0
