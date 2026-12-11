@@ -12,11 +12,12 @@
 #include <cstdint>
 #include <limits>
 
-extern "C" void launch_paged_raw_verify(
+extern "C" void launch_paged_raw_verify_strided(
     void *checkpoint, void *pages, void *starts, void *q, void *k, void *v, void *gate,
     void *beta, void *log_a, void *bias, void *out, void *correction, void *key_gate,
     void *probes, void *projection, uint32_t tasks, uint32_t heads, uint32_t qkv_stride,
-    uint32_t beta_stride, uint32_t page_stride, float lower_bound, uint32_t blocks,
+    uint32_t beta_stride, uint32_t page_stride, uint64_t checkpoint_page_stride,
+    float lower_bound, uint32_t blocks,
     void *stream);
 
 namespace {
@@ -62,7 +63,9 @@ void verify(
                     && log_a.is_contiguous() && bias.is_contiguous(),
                 "Unsupported A3 Verify gate parameters");
     TORCH_CHECK(checkpoint.dim() == 4 && checkpoint.sizes().slice(1) == at::IntArrayRef({kHeads, kDim, kDim})
-                    && checkpoint.is_contiguous() && checkpoint.scalar_type() == at::kFloat,
+                    && checkpoint.strides().slice(1) == at::IntArrayRef({kDim * kDim, kDim, 1})
+                    && checkpoint.stride(0) >= kHeads * kDim * kDim
+                    && checkpoint.scalar_type() == at::kFloat,
                 "Unsupported A3 Verify checkpoint");
     TORCH_CHECK(starts.sizes() == at::IntArrayRef({batch + 1}) && starts.is_contiguous()
                     && starts.scalar_type() == at::kInt && pages.scalar_type() == at::kInt,
@@ -87,11 +90,12 @@ void verify(
     at_npu::native::OpCommand command;
     command.Name("A3KDAVerify");
     command.SetCustomHandler([=]() -> int {
-        launch_paged_raw_verify(
+        launch_paged_raw_verify_strided(
             checkpoint.data_ptr(), pages.data_ptr(), starts.data_ptr(), q.data_ptr(), k.data_ptr(),
             v.data_ptr(), gate.data_ptr(), beta.data_ptr(), log_a.data_ptr(), bias.data_ptr(), out.data_ptr(),
             correction.data_ptr(), key_gate.data_ptr(), probes.data_ptr(), projection.data_ptr(), tasks, kHeads,
-            q.stride(1), beta.stride(1), pages.stride(0), static_cast<float>(lower_bound), blocks, stream);
+            q.stride(1), beta.stride(1), pages.stride(0), checkpoint.stride(0),
+            static_cast<float>(lower_bound), blocks, stream);
         return 0;
     });
     command.Run();

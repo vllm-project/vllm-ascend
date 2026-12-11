@@ -799,10 +799,10 @@ def kda_recoverssm_verify(
         and query_start_loc.ndim == state_indices.ndim == 1
         and q.stride(1) == k.stride(1) == v.stride(1)
         and min(q.stride(1), raw_beta.stride(1), state_indices.stride(0)) > 0
-        and all(
-            tensor.is_contiguous()
-            for tensor in (raw_g, out, checkpoint_state, correction_cache, kg_cache, query_start_loc)
-        )
+        # Hybrid cache pages may include padding around the dense recurrent state.
+        and checkpoint_state.stride()[1:] == (key_dim * value_dim, value_dim, 1)
+        and checkpoint_state.stride(0) >= num_heads * key_dim * value_dim
+        and all(tensor.is_contiguous() for tensor in (raw_g, out, correction_cache, kg_cache, query_start_loc))
     )
     if use_a3_verify:
         torch.ops._C_ascend.a3_kda_verify(
