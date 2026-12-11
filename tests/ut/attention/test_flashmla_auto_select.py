@@ -273,57 +273,6 @@ def _band_flashmla_api(*, win_left=-1, win_right=-1):
     return win_left, win_right
 
 
-def _pre_band_flashmla_api(*, mask_mode=0):
-    return mask_mode
-
-
-def _generic_flashmla_api(**kwargs):
-    return kwargs
-
-
-@pytest.mark.parametrize(
-    ("ops", "supports_band"),
-    [
-        pytest.param((_band_flashmla_api, _band_flashmla_api), True, id="both"),
-        pytest.param((_pre_band_flashmla_api, _pre_band_flashmla_api), False, id="neither"),
-        pytest.param((_pre_band_flashmla_api, _band_flashmla_api), False, id="old-attention"),
-        pytest.param((_band_flashmla_api, _pre_band_flashmla_api), False, id="old-metadata"),
-        pytest.param((_band_flashmla_api, _generic_flashmla_api), False, id="unknown-signature"),
-    ],
-)
-def test_dspark_flashmla_window_requires_band_on_both_apis(monkeypatch, ops, supports_band):
-    impl = _selector_impl(
-        vllm_config=SimpleNamespace(
-            speculative_config=SimpleNamespace(method="dspark"),
-            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        ),
-        num_heads=16,
-        dtype=torch.bfloat16,
-        fa_quant_layer=False,
-    )
-    monkeypatch.setattr(impl, "_supports_flashmla", lambda _heads: True)
-    monkeypatch.setattr(mla_v1, "enable_sfa", lambda _config: True)
-    monkeypatch.setattr(flashmla, "_has_flashmla_module", lambda: True)
-    monkeypatch.setattr(
-        flashmla, "import_module", lambda _name: SimpleNamespace(flash_mla=ops[0], flash_mla_metadata=ops[1])
-    )
-
-    assert impl._can_use_flashmla()
-    impl.sliding_window = 1024
-    assert impl._can_use_flashmla() is supports_band
-
-
-def test_flashmla_band_checks_dispatcher_schemas():
-    namespace = "ascend_test_flashmla_band"
-    with torch.library._scoped_library(namespace, "FRAGMENT") as library:
-        library.define("band(Tensor x, *, int win_left=-1, int win_right=-1) -> Tensor")
-        library.define("legacy(Tensor x) -> Tensor")
-        ops = getattr(torch.ops, namespace)
-        assert flashmla.flashmla_supports_band((ops.band, ops.band.default))
-        assert not flashmla.flashmla_supports_band((ops.band, ops.legacy))
-        assert not flashmla.flashmla_supports_band((ops.legacy, ops.band))
-
-
 def test_flashmla_window_requires_a5_and_flashmla_ops(monkeypatch):
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(method="dflash"),

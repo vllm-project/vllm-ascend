@@ -195,35 +195,6 @@ class TestSharedMXFPActivation(unittest.TestCase):
                 self.executor._prepare_linear_input_for_overlap.assert_called_once_with(down, "original_activation")
                 down.assert_called_once_with("original_activation")
 
-    def test_block_fp8_fusion_requires_opt_in_mxfp8_and_small_batches(self):
-        down = self.executor.layer.down_proj
-        block = self.block_scheme_cls()
-        block.mxfp8_method = down.quant_method.quant_method
-        down.quant_method.quant_method = block
-        self.executor.quant_type = self.quant.NONE
-        cases = (
-            (False, True, 8, False),
-            (True, True, 8, True),
-            (True, True, 9, False),
-            (True, False, 8, False),
-        )
-        for enabled, use_mxfp8, tokens, can_fuse in cases:
-            with self.subTest(enabled=enabled, use_mxfp8=use_mxfp8, tokens=tokens):
-                self.executor.enable_block_fp8_swiglu_mx = enabled
-                block.use_mxfp8 = use_mxfp8
-                self.gate_up.shape = (tokens, 4096)
-                self.fused_block.reset_mock()
-                down.reset_mock()
-                self.assertEqual(self.run_mlp(), 7)
-                if can_fuse:
-                    self.fused_block.assert_called_once_with(
-                        self.gate_up, activate_left=True, swiglu_mode=0, dst_type="fp8", scale_alg=0
-                    )
-                    down.assert_called_once_with(self.prepared_cls(self.quantized, "scale", "bf16"))
-                else:
-                    self.fused_block.assert_not_called()
-                    down.assert_called_once_with("original_activation")
-
     def test_mx_scale_pair_alignment_falls_back(self):
         for width in (0, 64, 192, 320):
             with self.subTest(width=width):

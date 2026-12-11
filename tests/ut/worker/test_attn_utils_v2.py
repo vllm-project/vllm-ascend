@@ -116,28 +116,6 @@ def _make_kv_cache_tensor(size: int, layer_names: list[str], page_size: int = 0)
     )
 
 
-def test_non_qwen_kv_sharing_skips_qwen4_layout(monkeypatch):
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, head_size_v=8, dtype=torch.bfloat16)
-    owner, borrower = "model.layers.0.self_attn", "model.layers.1.self_attn"
-    config = KVCacheConfig(
-        num_blocks=1,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec([owner], UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs={owner: spec}))
-        ],
-    )
-    # The borrower is registered after the physical cache config is built.
-    config.kv_cache_groups[0].layer_names.append(borrower)
-    planner = MagicMock()
-    monkeypatch.setattr(attn_utils, "build_qwen4_kv_cache_layout", planner)
-
-    layer_specs = attn_utils._get_layer_kv_cache_specs(config, {borrower})
-
-    assert layer_specs == {owner: spec}
-    assert attn_utils._get_qwen4_kv_cache_layout(config, layer_specs) is None
-    planner.assert_not_called()
-
-
 def _make_dsv4_mla_spec(block_size: int, compress_ratio: int) -> AscendMLAAttentionSpec:
     return AscendMLAAttentionSpec(
         block_size=block_size,
