@@ -256,12 +256,12 @@ def test_kda_prefill_matches_cann_for_ragged_batch(monkeypatch):
     state_indices = torch.tensor([3, 1], dtype=torch.int32, device=device)
     has_initial = torch.tensor([True, False], device=device)
     metadata = _build_non_spec_chunked_prefill_metadata(
-        SimpleNamespace(_kda_prefill_shape=(heads, dim)),
+        SimpleNamespace(),
         offsets,
         device,
         build_device_metadata=False,
-        kda_prefill_offsets=offsets.to(device),
     )
+    prefill_query_start_loc = offsets.to(device)
 
     registry = JitWarmupRegistry(None)
     with registry.activate():
@@ -286,6 +286,7 @@ def test_kda_prefill_matches_cann_for_ragged_batch(monkeypatch):
             dt_bias,
             -5.0,
             tilelang_prefill=tilelang_prefill,
+            prefill_query_start_loc=prefill_query_start_loc,
             output_buffer=dst,
         )
         if tilelang_prefill is not None:

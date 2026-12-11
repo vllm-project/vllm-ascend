@@ -507,6 +507,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
         chunk,
         *args,
         tilelang_prefill=None,
+        prefill_query_start_loc=None,
         output_buffer=None,
     ):
         events.append("state_write")
@@ -609,11 +610,13 @@ def test_pure_glm_prefill_qkv_layout_and_output(
     metadata.num_actual_tokens = tokens
     metadata.num_spec_decodes = metadata.num_decodes = metadata.num_decode_tokens = 0
     metadata.num_prefills = 1
+    offsets = (0, tokens if tilelang_admitted else tokens + 1)
+    metadata.prefill_query_start_loc = torch.tensor(offsets, dtype=torch.int32)
     metadata.non_spec_prefill_metadata = SimpleNamespace(
         causal_conv1d=Mock(),
         chunk=SimpleNamespace(
-            tilelang_cu_tokens=torch.tensor([0, tokens], dtype=torch.int32) if tilelang_admitted else None,
-            cu_seqlens_host=(0, tokens),
+            cu_seqlens_host=offsets,
+            cu_seqlens_kern=None,
         ),
     )
     for field in (
@@ -652,7 +655,8 @@ def test_pure_glm_prefill_qkv_layout_and_output(
     destination = torch.full((1, tokens + pad, heads, dim), float("nan"))
     version = destination._version
 
-    def prefill(*args, tilelang_prefill, output_buffer):
+    def prefill(*args, tilelang_prefill, prefill_query_start_loc, output_buffer):
+        assert prefill_query_start_loc is (metadata.prefill_query_start_loc if tilelang_admitted else None)
         assert output_buffer.data_ptr() == destination.data_ptr()
         assert output_buffer.shape == result.shape
         if direct_write:
@@ -676,7 +680,7 @@ def test_pure_glm_prefill_qkv_layout_and_output(
     torch.testing.assert_close(output[:, :tokens], result, rtol=0, atol=0)
     assert torch.isnan(destination[:, tokens:]).all()
     model_kda.maybe_save_kv_layer_to_connector.assert_called_once_with("layer", [])
-    assert chunk.call_args.kwargs["tilelang_prefill"] is layer.tilelang_kda_prefill
+    assert chunk.call_args.kwargs["tilelang_prefill"] is (layer.tilelang_kda_prefill if tilelang_admitted else None)
     if tilelang_admitted:
         assert len({tensor.untyped_storage().data_ptr() for tensor in chunk.call_args.args[:3]}) == 1
     for actual, expected in zip(chunk.call_args.args[:3], conv.split(width, dim=-1), strict=True):

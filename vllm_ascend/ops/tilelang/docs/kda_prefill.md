@@ -19,9 +19,11 @@ by request. Each head has dimension 128. The state stores value by key.
 
 The shared policy in `kda_prefill_policy.py` admits batches with 2, 4, 8, 16,
 32 or 64 local heads and positive request lengths. It uses the sequence bounds
-after any PCP gather and compaction of empty sequences. The GDN metadata
-builder supplies cumulative token offsets on device and the host chunk indices
-used by CANN. All admitted batches use precompiled `npu_chunk_kda_fwd_prepare`.
+after any PCP gather and compaction of empty sequences. The GLM KDA layer
+selects TileLang and reuses the prefill token offsets and host chunk indices
+from batch metadata. When empty sequences are present, the GLM KDA dispatch
+prepares compact device offsets once per batch. All admitted batches use
+precompiled `npu_chunk_kda_fwd_prepare`.
 Single requests use the fixed-length interface. Multi-request batches supply
 host sequence boundaries and chunk indices, including for ragged requests.
 For pure prefill, the GLM layer packs Q, K and V together so CANN can consume

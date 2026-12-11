@@ -28,7 +28,6 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
@@ -48,6 +47,7 @@ from vllm_ascend.models.glm5next.ops.kda import (
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
 from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.ops.tilelang.kda_prefill_policy import use_tilelang_kda_direct_state
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
@@ -80,14 +80,6 @@ def prepare_glm_pcp_config(vllm_config):
 
 def _supports_tilelang_kda_prefill() -> bool:
     return HAS_TILELANG and get_current_hardware_profile().supports(HardwareCapability.TILELANG)
-
-
-def glm_tilelang_kda_prefill_shape(kv_cache_spec: MambaSpec) -> tuple[int, int] | None:
-    if not _supports_tilelang_kda_prefill():
-        return None
-    _, recurrent_state_shape = kv_cache_spec.shapes
-    heads, head_dim, _ = recurrent_state_shape
-    return heads, head_dim
 
 
 class Glm5NextPCPMetadataMixin:
@@ -879,13 +871,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 initial_state_mode=conv_meta.initial_state_mode,
             )
             chunk_metadata = prefill_metadata.chunk
-            if (
-                self.tilelang_kda_prefill is not None
-                and not use_spec
-                and attn_metadata_narrowed.num_decodes == 0
-                and chunk_metadata.tilelang_cu_tokens is not None
-                and qkv_ns.shape[0] == chunk_metadata.cu_seqlens_host[-1]
+            tilelang_prefill = self.tilelang_kda_prefill
+            if tilelang_prefill is not None and not use_tilelang_kda_direct_state(
+                qkv_ns.shape[0] - attn_metadata_narrowed.num_decode_tokens,
+                self.local_num_heads,
+                self.head_dim,
+                chunk_metadata.cu_seqlens_kern or chunk_metadata.cu_seqlens_host,
             ):
+                tilelang_prefill = None
+            if tilelang_prefill is not None and not use_spec and attn_metadata_narrowed.num_decodes == 0:
                 qkv_ns = qkv_ns.unflatten(-1, (3, self.local_projection_size)).transpose(0, 1).contiguous()
                 q_ns, k_ns, v_ns = qkv_ns.unbind(0)
             else:
@@ -999,7 +993,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.A_log,
                 self.dt_bias,
                 lower_bound,
-                tilelang_prefill=self.tilelang_kda_prefill,
+                tilelang_prefill=tilelang_prefill,
+                prefill_query_start_loc=metadata.prefill_query_start_loc if tilelang_prefill is not None else None,
                 output_buffer=prefill_buffer,
             )
             if output is None:

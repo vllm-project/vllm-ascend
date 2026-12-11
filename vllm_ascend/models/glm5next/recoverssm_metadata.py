@@ -4,6 +4,7 @@
 
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import lru_cache
 
 import torch
 from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAMetadataBuilder
@@ -17,18 +18,27 @@ if not vllm_version_is("0.34.0"):
 
 from vllm_ascend.attention.gdn_attn_builder import (
     GDNCausalConv1dMetadata,
+    GDNChunkedPrefillMetadata,
     GDNDecodeMetadata,
     GDNPrefillMetadata,
     GDNSpecCausalConv1dMetadata,
     GDNSpecDecodeMetadata,
     _build_actual_seq_lengths,
     _build_non_spec_chunked_prefill_metadata,
+    _compact_empty_segments,
 )
-from vllm_ascend.models.glm5next.kda import (
-    Glm5NextPCPMetadataMixin,
-    glm_tilelang_kda_prefill_shape,
-    prepare_glm_pcp_config,
-)
+from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
+from vllm_ascend.ops.kda import KDA_CHUNK_SIZE
+from vllm_ascend.ops.triton.fla.utils import prepare_chunk_indices
+
+
+@lru_cache(maxsize=16)
+def _kda_host_chunk_indices(offsets: tuple[int, ...]) -> tuple[int, ...]:
+    # PCP cache groups often build the same chunk schedule in a single step.
+    if len(offsets) < 2:
+        return ()
+    starts = torch.tensor(offsets, dtype=torch.int64, device="cpu")
+    return tuple(prepare_chunk_indices(starts, KDA_CHUNK_SIZE).reshape(-1).tolist())
 
 
 @contextmanager
@@ -163,12 +173,14 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         metadata.prefill_query_start_loc = prefill_starts
         metadata.prefill_state_indices = metadata.non_spec_state_indices_tensor[metadata.num_decodes :]
         metadata.prefill_has_initial_state = metadata.has_initial_state[metadata.num_decodes :]
+        return self._build_prefill_chunks(cpu_starts, m.query_start_loc.device)
+
+    def _build_prefill_chunks(self, cpu_starts, device):
         return _build_non_spec_chunked_prefill_metadata(
             self,
             cpu_starts,
-            m.query_start_loc.device,
+            device,
             build_device_metadata=False,
-            kda_prefill_offsets=prefill_starts if metadata.num_spec_decodes == 0 else None,
         )
 
     def _non_spec_cpu_starts(self, m, metadata, draft_counts):
@@ -214,8 +226,26 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self._kda_prefill_shape = glm_tilelang_kda_prefill_shape(kv_cache_spec)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
 
     def build(self, *args, **kwargs):
         return self._attach_pcp_permutation(super().build(*args, **kwargs))
+
+    def _build_prefill_chunks(self, cpu_starts, device):
+        offsets = tuple(cpu_starts.tolist())
+        compact_offsets = keep_meta = None
+        if any(end <= start for start, end in zip(offsets, offsets[1:])):
+            compact, _, keep_meta = _compact_empty_segments(offsets, None, device=device)
+            compact_offsets = tuple(compact)
+        return GDNChunkedPrefillMetadata(
+            cu_seqlens_host=offsets,
+            cu_seqlens_kern=compact_offsets,
+            keep_meta=keep_meta,
+            chunk_indices_chunk64_host=_kda_host_chunk_indices(offsets),
+            chunk_indices_chunk64=None,
+            chunk_offsets_chunk64=None,
+            update_chunk_offsets_chunk64=None,
+            final_chunk_indices_chunk64=None,
+            chunk_indices_large_block=None,
+            block_indices_cumsum=None,
+        )

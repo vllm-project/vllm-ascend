@@ -8,7 +8,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata, KimiK3KDAMetadataBuilder
-from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.models.glm5next.recoverssm_metadata import (
@@ -342,25 +341,12 @@ def test_prefill_chunk_offsets_exclude_ordinary_decode(monkeypatch):
     assert metadata.non_spec_decode_metadata is None and metadata.spec_decode_metadata is None
     args, kwargs = prepare_chunk.call_args
     assert args[0] is builder and args[1].tolist() == [0, 4, 10] and args[2] == starts.device
-    assert kwargs == {"build_device_metadata": False, "kda_prefill_offsets": metadata.prefill_query_start_loc}
-
-
-def _make_tilelang_recoverssm_builder(monkeypatch):
-    def init_base(self, *_):
-        self.decode_cudagraph_max_bs = 0
-
-    monkeypatch.setattr(KimiK3KDAMetadataBuilder, "__init__", init_base)
-    monkeypatch.setattr("vllm_ascend.models.glm5next.kda._supports_tilelang_kda_prefill", lambda: True)
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, pcp_shard_decode_requests=False)
-    )
-    spec = MambaSpec(block_size=16, shapes=((3, 3072), (8, 128, 128)), dtypes=(torch.bfloat16, torch.float32))
-    return Glm5NextRecoverSSMMetadataBuilder(spec, ["layer"], config, torch.device("cpu"))
+    assert kwargs == {"build_device_metadata": False}
 
 
 @pytest.mark.parametrize("offsets", [[0, 1, 8193, 16385], [0, 1, 8193, 8193]])
-def test_recoverssm_prefill_provides_tilelang_token_offsets(monkeypatch, offsets):
-    builder = _make_tilelang_recoverssm_builder(monkeypatch)
+def test_glm_recoverssm_prefill_preserves_host_chunk_plan(offsets):
+    builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
     starts = torch.tensor(offsets, dtype=torch.int32)
     metadata = SimpleNamespace(
         num_spec_decodes=0,
@@ -378,20 +364,19 @@ def test_recoverssm_prefill_provides_tilelang_token_offsets(monkeypatch, offsets
     chunk = metadata.non_spec_prefill_metadata.chunk
     expected_starts = starts[1:] - 1
     assert chunk.cu_seqlens_host == tuple(expected_starts.tolist())
+    torch.testing.assert_close(metadata.prefill_query_start_loc, expected_starts)
     assert metadata.prefill_state_indices.tolist() == [5, 6]
     assert metadata.prefill_has_initial_state.tolist() == [False, True]
     if chunk.keep_meta is None:
-        assert chunk.tilelang_cu_tokens is metadata.prefill_query_start_loc
-        torch.testing.assert_close(chunk.tilelang_cu_tokens, expected_starts)
+        assert chunk.cu_seqlens_kern is None
         assert len(chunk.chunk_indices_chunk64_host) == 2 * (256 + int(offsets[2] == 8192))
     else:
-        assert chunk.tilelang_cu_tokens.tolist() == [0, 8192]
+        assert chunk.cu_seqlens_kern == (0, 8192)
         assert chunk.chunk_indices_chunk64_host[-2:] == (0, 127)
 
 
 def test_recoverssm_reuses_host_schedule_with_current_step_offsets():
-    builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
-    builder._kda_prefill_shape = (8, 128)
+    builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
     starts = torch.tensor([0, 8192, 16384], dtype=torch.int32)
     states = torch.arange(2, dtype=torch.int32)
 
@@ -407,14 +392,13 @@ def test_recoverssm_reuses_host_schedule_with_current_step_offsets():
         )
         common = SimpleNamespace(query_start_loc_cpu=starts, query_start_loc=current)
         chunk = builder._build_prefill_chunk_metadata(common, metadata, None)
-        assert chunk.tilelang_cu_tokens is current
+        assert metadata.prefill_query_start_loc is current
         assert chunk.chunk_indices_chunk32_host is None
         return chunk
 
     first = build()
     second = build()
     assert first.chunk_indices_chunk64_host is second.chunk_indices_chunk64_host
-    assert first.tilelang_cu_tokens is not second.tilelang_cu_tokens
     starts[1] += 64
     changed = build()
     assert first.chunk_indices_chunk64_host[256:258] == (1, 0)

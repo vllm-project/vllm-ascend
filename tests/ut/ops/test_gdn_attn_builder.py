@@ -1240,13 +1240,7 @@ def test_fla_prefill_supports_host_metadata(monkeypatch):
     assert AscendGatedDeltaNetAttention._supports_host_metadata_prefill()
 
 
-@pytest.mark.parametrize("supports_chunk32", [False, True])
-def test_host_metadata_skips_unused_chunk_helpers(monkeypatch, supports_chunk32):
-    monkeypatch.setattr(
-        ascend_gdn_attn_builder,
-        "get_current_hardware_profile",
-        lambda: SimpleNamespace(supports=lambda capability: supports_chunk32),
-    )
+def test_host_metadata_skips_unused_chunk_helpers(monkeypatch):
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
@@ -1266,13 +1260,11 @@ def test_host_metadata_skips_unused_chunk_helpers(monkeypatch, supports_chunk32)
         )
     original_prepare_indices = ascend_gdn_attn_builder.prepare_chunk_indices
 
-    calls = []
-
-    def prepare_indices(cu, chunk_size):
-        calls.append(chunk_size)
+    def prepare_indices_once(cu, chunk_size):
+        assert chunk_size == ascend_gdn_attn_builder._GDN_CHUNK_SIZE
         return original_prepare_indices(cu, chunk_size)
 
-    monkeypatch.setattr(ascend_gdn_attn_builder, "prepare_chunk_indices", prepare_indices)
+    monkeypatch.setattr(ascend_gdn_attn_builder, "prepare_chunk_indices", prepare_indices_once)
     chunk_meta = ascend_gdn_attn_builder._build_non_spec_chunked_prefill_metadata(
         builder,
         cu_seqlens,
@@ -1288,14 +1280,6 @@ def test_host_metadata_skips_unused_chunk_helpers(monkeypatch, supports_chunk32)
     assert chunk_meta.block_indices_cumsum is None
     expected = original_prepare_indices(cu_seqlens, ascend_gdn_attn_builder._GDN_CHUNK_SIZE)
     assert chunk_meta.chunk_indices_chunk64_host == tuple(expected.to(torch.int64).flatten().tolist())
-    expected_calls = [ascend_gdn_attn_builder._GDN_CHUNK_SIZE]
-    if supports_chunk32:
-        expected_calls.append(ascend_gdn_attn_builder._GDN_CHUNK32_SIZE)
-        indices = original_prepare_indices(cu_seqlens, ascend_gdn_attn_builder._GDN_CHUNK32_SIZE)
-        assert chunk_meta.chunk_indices_chunk32_host == tuple(indices.to(torch.int64).flatten().tolist())
-    else:
-        assert chunk_meta.chunk_indices_chunk32_host is None
-    assert calls == expected_calls
 
 
 @pytest.mark.parametrize("has_pcp_context", [False, True])
@@ -3030,26 +3014,3 @@ def test_checkpoint_rows_match_non_spec_prefill_inputs(speculative):
     assert metadata.num_prefills == len(expected_rows)
     assert metadata.prefill_state_indices.numel() == len(expected_rows)
     assert metadata.prefill_query_start_loc.tolist() == expected_starts
-
-
-def test_glm_host_builder_provides_tilelang_token_offsets(monkeypatch):
-    monkeypatch.setattr("vllm_ascend.models.glm5next.kda._supports_tilelang_kda_prefill", lambda: True)
-    device = torch.device("cpu")
-    heads, dim = 8, 128
-    lengths = (65, 47, 129)
-    tokens = sum(lengths)
-    config = _make_vllm_config(num_heads=heads, max_model_len=tokens, max_num_batched_tokens=tokens)
-    spec = MambaSpec(
-        block_size=16, shapes=((3, 3 * heads * dim), (heads, dim, dim)), dtypes=(torch.bfloat16, torch.float32)
-    )
-    builder = Glm5NextGDNHostMetadataBuilder(spec, ["layer0"], config, device)
-    common = create_common_attn_metadata(
-        BatchSpec(seq_lens=list(lengths), query_lens=list(lengths)), block_size=16, device=device
-    )
-    metadata = builder.build(0, common, num_actual_reqs=len(lengths))
-    chunk = metadata.non_spec_prefill_metadata.chunk
-
-    assert chunk.chunk_indices_chunk64 is None
-    torch.testing.assert_close(chunk.tilelang_cu_tokens, torch.tensor(chunk.cu_seqlens_host, dtype=torch.int32))
-    torch.testing.assert_close(chunk.tilelang_cu_tokens, metadata.prefill_query_start_loc)
-    assert chunk.tilelang_cu_tokens.is_contiguous()

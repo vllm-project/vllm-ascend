@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Admission policy shared by the KDA metadata builder and TileLang operator."""
+"""Admission policy shared by the GLM KDA layer and TileLang operator."""
 
 KDA_PREFILL_HEAD_DIM = 128
 KDA_PREFILL_HEADS = (2, 4, 8, 16, 32, 64)
