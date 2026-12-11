@@ -2,10 +2,9 @@ pr: 23607
 entries:
   - category: feature
     text: >-
-      Added `--kv-cache-dtype fp4` for GLM-5.3-Flash on Ascend 950DT.
-      The 512-wide MLA latent is stored as packed FP4 with inline group
-      scales, halving the main KV cache footprint, and the full-attention
-      layers run as CMP-only sparse MLA over the indexer's selected top-k
-      token positions.
+      Added `--kv-cache-dtype fp4` for GLM-5.3-Flash on Ascend 950DT, storing
+      the MLA latent KV cache in packed FP4. The mode is opt-in and the
+      default cache behaviour is unchanged. It requires an ops-transformer
+      build that provides the mixed FP8/FP4 sparse MLA (`quant_mode=4`).
     model: glm-5.3-flash
     hardware: [A5]
