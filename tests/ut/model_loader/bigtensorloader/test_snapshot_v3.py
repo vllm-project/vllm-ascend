@@ -19,6 +19,7 @@ These tests pin the reviewer-driven correctness upgrades of PR #16734:
 
 import json
 import os
+import shutil
 import tempfile
 import time
 import unittest
@@ -572,181 +573,56 @@ class TestSnapshotV3(unittest.TestCase):
         self.assertTrue(torch.equal(returned.w.data, model.w.data))
 
 
+def _make_module(params: dict[str, torch.Tensor], buffers: dict[str, torch.Tensor] | None = None, loader=None):
+    mod = torch.nn.Module()
+    for name, tensor in params.items():
+        param = torch.nn.Parameter(tensor.clone(), requires_grad=False)
+        if loader is not None:
+            param.weight_loader = loader
+        mod.register_parameter(name, param)
+    for name, tensor in (buffers or {}).items():
+        mod.register_buffer(name, tensor.clone())
+    return mod
+
+
 class TestSnapshotParamLifecycle(unittest.TestCase):
     """CPU roundtrip tests for move_parameter aliases, retired params, and empty params."""
 
+    _BTL = "vllm_ascend.model_loader.bigtensorloader.bigtensorloader"
+
     def setUp(self):
         self._tmpdir = tempfile.mkdtemp(prefix="snapshot_v3_param_lifecycle_")
-        # DefaultModelLoader.__init__ rejects BigTensorLoader-specific extra_config
-        # keys on upstream main/v0.34.0 (pre-existing); construct with an empty
-        # extra_config and assign BigTensorConfig directly for snapshot v3 tests.
-        self.loader = BigTensorLoader(LoadConfig(load_format="bigtensorloader"))
-        self.loader._config = BigTensorConfig(
-            checkpoint_path=self._tmpdir,
-            bulk_h2d=True,
-            bulk_chunk_mb=1,
+        self.addCleanup(shutil.rmtree, self._tmpdir)
+        for target, value in (("torch.distributed.get_rank", 0), ("torch.distributed.get_world_size", 1)):
+            patcher = patch(target, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.loader = self._make_loader()
+
+    def _make_loader(self, directory: str | None = None, fast_restore: bool = False) -> BigTensorLoader:
+        loader = BigTensorLoader(LoadConfig(load_format="bigtensorloader"))
+        loader._config = BigTensorConfig(
+            fast_restore=fast_restore, checkpoint_path=directory or self._tmpdir, bulk_h2d=True, bulk_chunk_mb=1
         )
+        return loader
 
-    def tearDown(self):
-        for fname in os.listdir(self._tmpdir):
-            os.remove(os.path.join(self._tmpdir, fname))
-        os.rmdir(self._tmpdir)
+    def _write_manifest(self, manifest: dict, directory: str | None = None) -> None:
+        with open(os.path.join(directory or self._tmpdir, "0.json"), "w") as f:
+            json.dump(manifest, f)
 
-    def _save_and_restore(self, src_model: torch.nn.Module, dst_model: torch.nn.Module) -> dict:
-        with (
-            patch("torch.distributed.get_rank", return_value=0),
-            patch("torch.distributed.get_world_size", return_value=1),
-        ):
-            self.loader._save_snapshot_async(src_model)
-            with open(os.path.join(self._tmpdir, "0.json")) as f:
-                manifest = json.load(f)
-            self.loader.restore_snapshot(dst_model, torch.device("cpu"))
+    def _read_manifest(self, directory: str | None = None) -> dict:
+        with open(os.path.join(directory or self._tmpdir, "0.json")) as f:
+            return json.load(f)
+
+    def _save_and_restore(self, src: torch.nn.Module, dst: torch.nn.Module) -> dict:
+        self.loader._save_snapshot_async(src)
+        manifest = self._read_manifest()
+        self.loader.restore_snapshot(dst, torch.device("cpu"))
         return manifest
 
-    def test_roundtrip_move_parameter_alias_and_retired_param(self):
-        def build_model() -> torch.nn.Module:
-            root = torch.nn.Module()
-            root.linear = torch.nn.Module()
-            root.linear.register_parameter(
-                "weight", torch.nn.Parameter(torch.arange(32, dtype=torch.int8).reshape(4, 8), requires_grad=False)
-            )
-            root.linear.register_parameter(
-                "weight_scale_inv",
-                torch.nn.Parameter(torch.arange(6, dtype=torch.float32).reshape(2, 3), requires_grad=False),
-            )
-            root.linear.register_parameter(
-                "absorbed_scale_inv",
-                torch.nn.Parameter(torch.tensor([1.5, 2.5], dtype=torch.float32), requires_grad=False),
-            )
-            return root
-
-        src = build_model()
-        packed = torch.tensor([[11], [22], [33], [44]], dtype=torch.int32)
-        move_parameter(src.linear, "weight", "weight_packed")
-        src.linear.weight_packed.data = packed
-        transposed_scale = src.linear.weight_scale_inv.data.t().contiguous().clone()
-        move_parameter(src.linear, "weight_scale_inv", "weight_scale")
-        set_kernel_parameter(src.linear, "weight_scale", transposed_scale)
-        retire_parameter(src.linear, "absorbed_scale_inv")
-
-        dst = build_model()
-        weight_loader = object()
-        dst.linear.weight.weight_loader = weight_loader
-
-        manifest = self._save_and_restore(src, dst)
-
-        self.assertTrue(manifest["tensors"]["linear.weight_packed"]["same_param"])
-        self.assertEqual(manifest["tensors"]["linear.weight_packed"]["alias_of"], "linear.weight")
-        self.assertIs(dst.linear.weight_packed, dst.linear.weight)
-        self.assertIs(dst.linear.weight_packed.weight_loader, weight_loader)
-        self.assertEqual(dst.linear.weight_packed.runtime_name, "weight_packed")
-        self.assertTrue(torch.equal(dst.linear.weight_packed.data, packed))
-
-        self.assertIs(dst.linear.weight_scale, dst.linear.weight_scale_inv)
-        self.assertEqual(dst.linear.weight_scale.runtime_name, "weight_scale")
-        self.assertTrue(torch.equal(dst.linear.weight_scale.data, transposed_scale))
-
-        self.assertTrue(getattr(dst.linear.absorbed_scale_inv, "retired", False))
-        self.assertIsNone(get_live_param(dst.linear, "absorbed_scale_inv"))
-        self.assertTrue(torch.equal(dst.linear.absorbed_scale_inv.data, src.linear.absorbed_scale_inv.data))
-        self.assertEqual(set(kernel_parameters(dst.linear)), {"weight_packed", "weight_scale"})
-
-    def test_roundtrip_independent_and_aliased_empty_params(self):
-        def build_model() -> torch.nn.Module:
-            root = torch.nn.Module()
-            root.moe = torch.nn.Module()
-            root.moe.register_parameter(
-                "w13_weight", torch.nn.Parameter(torch.ones(2, 4, 4, dtype=torch.bfloat16), requires_grad=False)
-            )
-            root.moe.register_parameter(
-                "w2_weight", torch.nn.Parameter(torch.full((2, 4, 4), 2.0, dtype=torch.bfloat16), requires_grad=False)
-            )
-            root.packed_moe = torch.nn.Module()
-            root.packed_moe.register_parameter(
-                "w13_weight_packed", torch.nn.Parameter(torch.ones(2, 4, dtype=torch.uint8), requires_grad=False)
-            )
-            root.packed_moe.register_parameter(
-                "w2_weight_packed", torch.nn.Parameter(torch.full((2, 4), 2, dtype=torch.uint8), requires_grad=False)
-            )
-            return root
-
-        src = build_model()
-        src.moe.w13_weight_list = [t.clone() for t in src.moe.w13_weight.data.unbind(dim=0)]
-        replace_parameter(src.moe, "w13_weight", src.moe.w13_weight.new_empty(0))
-        replace_parameter(src.moe, "w2_weight", src.moe.w2_weight.new_empty(0))
-
-        move_parameter(src.packed_moe, "w13_weight_packed", "w13_weight")
-        move_parameter(src.packed_moe, "w2_weight_packed", "w2_weight")
-        replace_parameter(src.packed_moe, "w13_weight", src.packed_moe.w13_weight.new_empty(0))
-        replace_parameter(src.packed_moe, "w2_weight", src.packed_moe.w2_weight.new_empty(0))
-
-        dst = build_model()
-        orig_w13 = dst.moe.w13_weight
-        orig_w2 = dst.moe.w2_weight
-
-        manifest = self._save_and_restore(src, dst)
-
-        self.assertNotIn("alias_of", manifest["tensors"]["moe.w13_weight"])
-        self.assertNotIn("alias_of", manifest["tensors"]["moe.w2_weight"])
-        self.assertIs(dst.moe.w13_weight, orig_w13)
-        self.assertIs(dst.moe.w2_weight, orig_w2)
-        self.assertIsNot(dst.moe.w13_weight, dst.moe.w2_weight)
-        self.assertEqual(dst.moe.w13_weight.numel(), 0)
-        self.assertEqual(dst.moe.w2_weight.numel(), 0)
-        self.assertIsNone(get_live_param(dst.moe, "w13_weight"))
-        self.assertIsNone(get_live_param(dst.moe, "w2_weight"))
-        self.assertEqual(kernel_parameters(dst.moe), {})
-        self.assertEqual(len(dst.moe.w13_weight_list), 2)
-
-        self.assertIs(dst.packed_moe.w13_weight, dst.packed_moe.w13_weight_packed)
-        self.assertIs(dst.packed_moe.w2_weight, dst.packed_moe.w2_weight_packed)
-        self.assertIsNot(dst.packed_moe.w13_weight, dst.packed_moe.w2_weight)
-        self.assertEqual(dst.packed_moe.w13_weight.numel(), 0)
-        self.assertEqual(dst.packed_moe.w2_weight.numel(), 0)
-
-    def test_roundtrip_same_param_alias_on_shared_storage(self):
-        def build_model() -> torch.nn.Module:
-            root = torch.nn.Module()
-            root.anchor = torch.nn.Module()
-            root.anchor.register_buffer("shared_buf", torch.arange(6, dtype=torch.float32).reshape(2, 3))
-            root.layer = torch.nn.Module()
-            root.layer.register_parameter(
-                "weight_scale_inv",
-                torch.nn.Parameter(torch.zeros(2, 3, dtype=torch.float32), requires_grad=False),
-            )
-            root.layer.register_parameter(
-                "retired_shared",
-                torch.nn.Parameter(torch.zeros(2, 3, dtype=torch.float32), requires_grad=False),
-            )
-            return root
-
-        src = build_model()
-        # Distinct nn.Parameter objects sharing storage with an earlier buffer entry.
-        src.layer.weight_scale_inv.data = src.anchor.shared_buf
-        move_parameter(src.layer, "weight_scale_inv", "weight_scale")
-        src.layer.retired_shared.data = src.anchor.shared_buf
-        retire_parameter(src.layer, "retired_shared")
-
-        dst = build_model()
-        manifest = self._save_and_restore(src, dst)
-
-        self.assertEqual(manifest["tensors"]["layer.weight_scale_inv"]["alias_of"], "anchor.shared_buf")
-        self.assertNotIn("same_param", manifest["tensors"]["layer.weight_scale_inv"])
-        self.assertEqual(manifest["tensors"]["layer.weight_scale"]["alias_of"], "layer.weight_scale_inv")
-        self.assertTrue(manifest["tensors"]["layer.weight_scale"]["same_param"])
-
-        self.assertIs(dst.layer.weight_scale, dst.layer.weight_scale_inv)
-        self.assertIsNot(dst.layer.weight_scale, dst.layer.retired_shared)
-        self.assertEqual(dst.layer.weight_scale.data_ptr(), dst.anchor.shared_buf.data_ptr())
-        self.assertEqual(dst.layer.weight_scale.runtime_name, "weight_scale")
-        self.assertTrue(torch.equal(dst.layer.weight_scale.data, src.anchor.shared_buf))
-        self.assertTrue(getattr(dst.layer.retired_shared, "retired", False))
-        self.assertIsNone(get_live_param(dst.layer, "retired_shared"))
-        self.assertEqual(kernel_parameters(dst.layer), {"weight_scale": dst.layer.weight_scale})
-
     @staticmethod
-    def _flatquant_configs(model_name: str) -> tuple[SimpleNamespace, SimpleNamespace, dict]:
-        vllm_config = SimpleNamespace(
+    def _configs(model_name: str) -> tuple[SimpleNamespace, SimpleNamespace, dict]:
+        vc = SimpleNamespace(
             device_config=SimpleNamespace(device="cpu"),
             load_config=SimpleNamespace(device=None),
             parallel_config=SimpleNamespace(
@@ -755,157 +631,46 @@ class TestSnapshotParamLifecycle(unittest.TestCase):
             additional_config={},
             compilation_config=None,
         )
-        model_config = SimpleNamespace(model=model_name, dtype=torch.float32, quantization="ascend")
-        return vllm_config, model_config, BigTensorLoader._fingerprint(vllm_config, model_config)
-
-    @staticmethod
-    def _build_flatquant_model(scale: torch.Tensor | None = None) -> torch.nn.Module:
-        root = torch.nn.Module()
-        root.linear = torch.nn.Module()
-        weight = torch.nn.Parameter(torch.arange(32, dtype=torch.int8).reshape(4, 8), requires_grad=False)
-        weight.weight_loader = object()
-        root.linear.register_parameter("weight", weight)
-        if scale is not None:
-            root.linear.register_parameter("weight_scale", torch.nn.Parameter(scale.clone(), requires_grad=False))
-        return root
-
-    @staticmethod
-    def _apply_flatquant_pwal(model: torch.nn.Module, packed: torch.Tensor) -> None:
-        move_parameter(model.linear, "weight", "weight_packed")
-        model.linear.weight_packed.data = packed.clone()
-        model.linear.weight_packed.__dict__.pop("retired", None)
-
-    def _rebuild_and_reload_flatquant(
-        self,
-        vllm_config: SimpleNamespace,
-        model_config: SimpleNamespace,
-        packed: torch.Tensor,
-        scale: torch.Tensor | None = None,
-    ) -> tuple[torch.nn.Module, torch.nn.Module, list[object], dict]:
-        manifest_path = os.path.join(self._tmpdir, "0.json")
-        self.loader._config = BigTensorConfig(
-            fast_restore=True, checkpoint_path=self._tmpdir, bulk_h2d=True, bulk_chunk_mb=1
+        mc = SimpleNamespace(
+            model=model_name, dtype=torch.float32, quantization="ascend", word_embeddings_untied_by_checkpoint=False
         )
-        created, loaders, processed = [], [], []
+        return vc, mc, BigTensorLoader._fingerprint(vc, mc)
 
-        def fake_init(**_):
-            model = self._build_flatquant_model(scale)
-            created.append(model)
-            loaders.append(model.linear.weight.weight_loader)
-            return model
-
-        def fake_process(model, *_):
-            processed.append(model)
-            self._apply_flatquant_pwal(model, packed)
-
-        btl = "vllm_ascend.model_loader.bigtensorloader.bigtensorloader"
+    def _rebuild_and_hit(
+        self,
+        vc: SimpleNamespace,
+        mc: SimpleNamespace,
+        init_fn,
+        ckpt: dict[str, torch.Tensor],
+        directory: str | None = None,
+    ) -> tuple[torch.nn.Module, torch.nn.Module, dict]:
+        target_dir = directory or self._tmpdir
+        manifest_path = os.path.join(target_dir, "0.json")
+        self.loader = self._make_loader(target_dir, fast_restore=True)
+        items = list(ckpt.items())
         with (
-            patch(f"{btl}.initialize_model", side_effect=fake_init),
-            patch(f"{btl}.process_weights_after_loading", side_effect=fake_process),
-            patch.object(BigTensorLoader, "load_weights", return_value=None),
+            patch(f"{self._BTL}.initialize_model", side_effect=init_fn),
+            patch.object(BigTensorLoader, "load_weights", side_effect=lambda m, _: m.load_weights(items)),
         ):
-            fallback = self.loader.load_model(vllm_config, model_config)
+            fallback = self.loader.load_model(vc, mc)
             deadline = time.monotonic() + 10
             while not os.path.exists(manifest_path) and time.monotonic() < deadline:
                 time.sleep(0.05)
-            self.assertTrue(os.path.exists(manifest_path))
-            with open(manifest_path) as f:
-                regenerated = json.load(f)
-            restored = self.loader.load_model(vllm_config, model_config)
+            regenerated = self._read_manifest(target_dir)
+            restored = self.loader.load_model(vc, mc)
+        return fallback, restored, regenerated
 
-        self.assertEqual((len(created), processed), (3, [created[1]]))
-        return fallback, restored, loaders, regenerated
-
-    @patch("torch.distributed.get_world_size", return_value=1)
-    @patch("torch.distributed.get_rank", return_value=0)
-    def test_pre_change_v3_flatquant_manifest_invalidated_and_regenerated(self, _r, _w):
-        packed = torch.tensor([[11], [22], [33], [44]], dtype=torch.int32)
-        vllm_config, model_config, fp = self._flatquant_configs("flatquant-test")
-
-        # Persist a pre-change FlatQuant snapshot (schema v3, `weight` in removed_params).
-        legacy_model = self._build_flatquant_model()
-        delattr(legacy_model.linear, "weight")
-        legacy_model.linear.register_parameter("weight_packed", torch.nn.Parameter(packed.clone(), requires_grad=False))
-        self.loader._save_snapshot_async(legacy_model, fingerprint=fp, removed_params=["linear.weight"])
-        manifest_path = os.path.join(self._tmpdir, "0.json")
-        with open(manifest_path) as f:
-            legacy_manifest = json.load(f)
-        legacy_manifest["schema_version"] = 3
-        with open(manifest_path, "w") as f:
-            json.dump(legacy_manifest, f)
-
-        # Direct restore rejects the stale v3 manifest without deleting `weight`.
-        direct_target = self._build_flatquant_model()
-        direct_loader = direct_target.linear.weight.weight_loader
-        with self.assertRaisesRegex(RuntimeError, "schema_version"):
-            self.loader.restore_snapshot(direct_target, torch.device("cpu"), fingerprint=fp)
-        self.assertIn("weight", direct_target.linear._parameters)
-        self.assertIs(direct_target.linear.weight.weight_loader, direct_loader)
-
-        fallback, restored, loaders, regenerated = self._rebuild_and_reload_flatquant(vllm_config, model_config, packed)
-        self.assertEqual(regenerated["schema_version"], 4)
-        self.assertEqual(regenerated["removed_params"], [])
-        self.assertTrue(regenerated["tensors"]["linear.weight_packed"]["same_param"])
-        self.assertEqual(regenerated["tensors"]["linear.weight_packed"]["alias_of"], "linear.weight")
-        for model, expected_loader in ((fallback, loaders[1]), (restored, loaders[2])):
-            named = dict(model.named_parameters(remove_duplicate=False))
-            self.assertIn("linear.weight", named)
-            self.assertIn("linear.weight_packed", named)
-            self.assertIs(model.linear.weight, model.linear.weight_packed)
-            self.assertIs(model.linear.weight.weight_loader, expected_loader)
-            self.assertEqual(model.linear.weight.runtime_name, "weight_packed")
-            self.assertEqual(kernel_parameters(model.linear), {"weight_packed": model.linear.weight_packed})
-            self.assertTrue(torch.equal(model.linear.weight_packed.data, packed))
-
-    @patch("torch.distributed.get_world_size", return_value=1)
-    @patch("torch.distributed.get_rank", return_value=0)
-    def test_same_param_alias_descriptor_mismatch_rejected_and_rebuilt(self, _r, _w):
-        packed = torch.tensor([[11], [22], [33], [44]], dtype=torch.int32)
-        scale = torch.tensor([[0.5], [0.25], [0.75], [1.0]], dtype=torch.float32)
-        vllm_config, model_config, fp = self._flatquant_configs("flatquant-alias-check")
-
-        src = self._build_flatquant_model(scale)
-        self._apply_flatquant_pwal(src, packed)
-        self.loader._save_snapshot_async(src, fingerprint=fp)
-        manifest_path = os.path.join(self._tmpdir, "0.json")
-        with open(manifest_path) as f:
-            valid_manifest = f.read()
-
-        for label, fields in (
-            ("shape_mismatch", {"shape": [2, 2]}),
-            ("bool_shape_dim", {"shape": [4, True]}),
-            ("float_shape_dim", {"shape": [4, 1.0]}),
-            ("dtype_mismatch", {"dtype": "float32"}),
-            ("wrong_primary_target", {"alias_of": "linear.weight_scale"}),
-        ):
-            with self.subTest(case=label):
-                tampered = json.loads(valid_manifest)
-                tampered["tensors"]["linear.weight_packed"].update(fields)
-                with open(manifest_path, "w") as f:
-                    json.dump(tampered, f)
-                target = self._build_flatquant_model(scale)
-                with self.assertRaisesRegex(RuntimeError, "manifest has"):
-                    self.loader.restore_snapshot(target, torch.device("cpu"), fingerprint=fp)
-                self.assertNotIn("weight_packed", target.linear._parameters)
-
-        # Reuse the last tampered manifest (wrong_primary_target) to verify load_model() rebuild.
-        fallback, restored, _, regenerated = self._rebuild_and_reload_flatquant(
-            vllm_config, model_config, packed, scale
-        )
-        self.assertEqual(regenerated["tensors"]["linear.weight_packed"]["alias_of"], "linear.weight")
-        for model in (fallback, restored):
-            self.assertIs(model.linear.weight, model.linear.weight_packed)
-            self.assertTrue(torch.equal(model.linear.weight_packed.data, packed))
-
-    @patch("torch.distributed.get_world_size", return_value=1)
-    @patch("torch.distributed.get_rank", return_value=0)
-    def test_v3_rebuild_followed_by_two_production_refits_with_retired_and_alias(self, _r, _w):
-        cpu = torch.device("cpu")
-        btl = "vllm_ascend.model_loader.bigtensorloader.bigtensorloader"
-        processed: list[torch.nn.Module] = []
+    @staticmethod
+    def _make_reloadable_model_factory(processed: list[torch.nn.Module]):
+        base_specs = {
+            "weight": torch.zeros((2, 4), dtype=torch.float32),
+            "absorbed_scale_inv": torch.zeros((2,), dtype=torch.float32),
+            "weight_scale_inv": torch.zeros((1, 3), dtype=torch.float32),
+            "alt_scale": torch.ones((3, 1), dtype=torch.int32),
+        }
 
         class _Method(QuantizeMethodBase):
-            def create_weights(self, layer, *weight_args, **extra_weight_attrs):
+            def create_weights(self, layer, *args, **kwargs):
                 pass
 
             def apply(self, layer, *args, **kwargs):
@@ -923,12 +688,8 @@ class TestSnapshotParamLifecycle(unittest.TestCase):
         class _Model(torch.nn.Module):
             def __init__(self):
                 super().__init__()
-                self.layer = torch.nn.Module()
+                self.layer = _make_module(base_specs, loader=default_weight_loader)
                 self.layer.quant_method = quant_method
-                for name, shape in (("weight", (2, 4)), ("absorbed_scale_inv", (2,)), ("weight_scale_inv", (2, 3))):
-                    p = torch.nn.Parameter(torch.zeros(shape, dtype=torch.float32), requires_grad=False)
-                    p.weight_loader = default_weight_loader
-                    self.layer.register_parameter(name, p)
 
             def load_weights(self, weights):
                 params = dict(self.named_parameters(remove_duplicate=False))
@@ -936,59 +697,191 @@ class TestSnapshotParamLifecycle(unittest.TestCase):
                     params[name].weight_loader(params[name], tensor)
                 return {name for name, _ in weights}
 
+        return _Model
+
+    @staticmethod
+    def _make_ckpt(base: float, scale: float, inv: float) -> dict[str, torch.Tensor]:
+        return {
+            "layer.weight": torch.arange(8, dtype=torch.float32).reshape(2, 4) + base,
+            "layer.absorbed_scale_inv": torch.tensor([scale, scale + 1.0], dtype=torch.float32),
+            "layer.weight_scale_inv": torch.arange(3, dtype=torch.float32).reshape(1, 3) + inv,
+        }
+
+    def test_roundtrip_move_parameter_alias_and_retired_param(self):
+        specs = {
+            "weight": torch.arange(32, dtype=torch.int8).reshape(4, 8),
+            "weight_scale_inv": torch.arange(6, dtype=torch.float32).reshape(2, 3),
+            "absorbed_scale_inv": torch.tensor([1.5, 2.5], dtype=torch.float32),
+        }
+        src, dst, loader = torch.nn.Module(), torch.nn.Module(), object()
+        src.linear, dst.linear = _make_module(specs), _make_module(specs, loader=loader)
+        packed = torch.tensor([[11], [22], [33], [44]], dtype=torch.int32)
+        transposed = src.linear.weight_scale_inv.data.t().contiguous().clone()
+        move_parameter(src.linear, "weight", "weight_packed")
+        src.linear.weight_packed.data = packed
+        move_parameter(src.linear, "weight_scale_inv", "weight_scale")
+        set_kernel_parameter(src.linear, "weight_scale", transposed)
+        retire_parameter(src.linear, "absorbed_scale_inv")
+
+        manifest = self._save_and_restore(src, dst)
+        entry = manifest["tensors"]["linear.weight_packed"]
+        self.assertEqual((entry["same_param"], entry["alias_of"]), (True, "linear.weight"))
+        self.assertIs(dst.linear.weight_packed.weight_loader, loader)
+        for src_name, dst_name, expected in (
+            ("weight", "weight_packed", packed),
+            ("weight_scale_inv", "weight_scale", transposed),
+        ):
+            param = getattr(dst.linear, dst_name)
+            self.assertIs(param, getattr(dst.linear, src_name))
+            self.assertEqual(param.runtime_name, dst_name)
+            self.assertTrue(torch.equal(param.data, expected))
+        self.assertTrue(getattr(dst.linear.absorbed_scale_inv, "retired", False))
+        self.assertIsNone(get_live_param(dst.linear, "absorbed_scale_inv"))
+        self.assertTrue(torch.equal(dst.linear.absorbed_scale_inv.data, specs["absorbed_scale_inv"]))
+        self.assertEqual(set(kernel_parameters(dst.linear)), {"weight_packed", "weight_scale"})
+
+    def test_roundtrip_independent_and_aliased_empty_params(self):
+        moe_specs = {
+            "w13_weight": torch.ones(2, 4, 4, dtype=torch.bfloat16),
+            "w2_weight": torch.full((2, 4, 4), 2.0, dtype=torch.bfloat16),
+        }
+        packed_specs = {
+            "w13_weight_packed": torch.ones(2, 4, dtype=torch.uint8),
+            "w2_weight_packed": torch.full((2, 4), 2, dtype=torch.uint8),
+        }
+        src, dst = torch.nn.Module(), torch.nn.Module()
+        for root in (src, dst):
+            root.moe, root.packed_moe = _make_module(moe_specs), _make_module(packed_specs)
+        src.moe.w13_weight_list = [t.clone() for t in src.moe.w13_weight.data.unbind(dim=0)]
+        for name in ("w13_weight", "w2_weight"):
+            replace_parameter(src.moe, name, getattr(src.moe, name).new_empty(0))
+            move_parameter(src.packed_moe, f"{name}_packed", name)
+            replace_parameter(src.packed_moe, name, getattr(src.packed_moe, name).new_empty(0))
+        orig = {name: getattr(dst.moe, name) for name in ("w13_weight", "w2_weight")}
+
+        manifest = self._save_and_restore(src, dst)
+        for name in ("w13_weight", "w2_weight"):
+            self.assertNotIn("alias_of", manifest["tensors"][f"moe.{name}"])
+            self.assertIs(getattr(dst.moe, name), orig[name])
+            self.assertEqual(getattr(dst.moe, name).numel(), 0)
+            self.assertIsNone(get_live_param(dst.moe, name))
+            self.assertIs(getattr(dst.packed_moe, name), getattr(dst.packed_moe, f"{name}_packed"))
+            self.assertEqual(getattr(dst.packed_moe, name).numel(), 0)
+        self.assertIsNot(dst.moe.w13_weight, dst.moe.w2_weight)
+        self.assertIsNot(dst.packed_moe.w13_weight, dst.packed_moe.w2_weight)
+        self.assertEqual((kernel_parameters(dst.moe), len(dst.moe.w13_weight_list)), ({}, 2))
+
+    def test_roundtrip_same_param_alias_on_shared_storage(self):
+        buf = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+        zeros = {"weight_scale_inv": torch.zeros_like(buf), "retired_shared": torch.zeros_like(buf)}
+        src, dst = torch.nn.Module(), torch.nn.Module()
+        for root in (src, dst):
+            root.anchor, root.layer = _make_module({}, {"shared_buf": buf}), _make_module(zeros)
+        src.layer.weight_scale_inv.data = src.anchor.shared_buf
+        move_parameter(src.layer, "weight_scale_inv", "weight_scale")
+        src.layer.retired_shared.data = src.anchor.shared_buf
+        retire_parameter(src.layer, "retired_shared")
+
+        manifest = self._save_and_restore(src, dst)
+        inv_entry = manifest["tensors"]["layer.weight_scale_inv"]
+        scale_entry = manifest["tensors"]["layer.weight_scale"]
+        self.assertEqual(inv_entry["alias_of"], "anchor.shared_buf")
+        self.assertNotIn("same_param", inv_entry)
+        self.assertEqual((scale_entry["alias_of"], scale_entry["same_param"]), ("layer.weight_scale_inv", True))
+        self.assertIs(dst.layer.weight_scale, dst.layer.weight_scale_inv)
+        self.assertIsNot(dst.layer.weight_scale, dst.layer.retired_shared)
+        self.assertEqual(dst.layer.weight_scale.data_ptr(), dst.anchor.shared_buf.data_ptr())
+        self.assertEqual(dst.layer.weight_scale.runtime_name, "weight_scale")
+        self.assertTrue(getattr(dst.layer.retired_shared, "retired", False))
+        self.assertIsNone(get_live_param(dst.layer, "retired_shared"))
+        self.assertTrue(torch.equal(dst.layer.weight_scale.data, buf))
+        self.assertEqual(kernel_parameters(dst.layer), {"weight_scale": dst.layer.weight_scale})
+
+    def test_same_param_alias_descriptor_mismatch_rejected_and_rebuilt(self):
+        processed: list[torch.nn.Module] = []
+        model_cls = self._make_reloadable_model_factory(processed)
+        ckpt = self._make_ckpt(1.0, 2.0, 10.0)
+        vc, mc, fp = self._configs("alias-descriptor-check")
+
+        src = model_cls()
+        src.load_weights(list(ckpt.items()))
+        src.layer.quant_method.process_weights_after_loading(src.layer)
+        processed.clear()
+        self.loader._save_snapshot_async(src, fingerprint=fp)
+        valid_json = json.dumps(self._read_manifest())
+
+        for label, fields in (
+            ("shape_mismatch", {"shape": [1, 3]}),
+            ("bool_shape_dim", {"shape": [3, True]}),
+            ("float_shape_dim", {"shape": [3, 1.0]}),
+            ("dtype_mismatch", {"dtype": "int32"}),
+            ("wrong_primary_target", {"alias_of": "layer.alt_scale"}),
+        ):
+            with self.subTest(case=label):
+                tampered = json.loads(valid_json)
+                tampered["tensors"]["layer.weight_scale"].update(fields)
+                self._write_manifest(tampered)
+                target = model_cls()
+                with self.assertRaisesRegex(RuntimeError, "manifest has"):
+                    self.loader.restore_snapshot(target, torch.device("cpu"), fingerprint=fp)
+                self.assertNotIn("weight_scale", target.layer._parameters)
+
+        fallback, restored, regen = self._rebuild_and_hit(vc, mc, lambda **_: model_cls(), ckpt)
+        self.assertEqual(processed, [fallback.layer])
+        self.assertEqual(regen["tensors"]["layer.weight_scale"]["alias_of"], "layer.weight_scale_inv")
+        expected = ckpt["layer.weight_scale_inv"].t().contiguous()
+        for model in (fallback, restored):
+            self.assertIs(model.layer.weight_scale_inv, model.layer.weight_scale)
+            self.assertTrue(torch.equal(model.layer.weight_scale.data, expected))
+
+    def test_v3_manifest_rejected_rebuilt_and_refit_twice(self):
+        processed: list[torch.nn.Module] = []
+        model_cls = self._make_reloadable_model_factory(processed)
         ckpt_a, ckpt_b, ckpt_c = (
-            {
-                "layer.weight": torch.arange(8, dtype=torch.float32).reshape(2, 4) + base,
-                "layer.absorbed_scale_inv": torch.tensor([s, s + 1.0], dtype=torch.float32),
-                "layer.weight_scale_inv": torch.arange(6, dtype=torch.float32).reshape(2, 3) + inv,
-            }
-            for base, s, inv in ((1.0, 2.0, 10.0), (100.0, 4.0, 20.0), (200.0, 6.0, 30.0))
+            self._make_ckpt(1.0, 2.0, 10.0),
+            self._make_ckpt(100.0, 4.0, 20.0),
+            self._make_ckpt(200.0, 6.0, 30.0),
         )
 
         def assert_state(model, ckpt, orig_scale=None, orig_ptr=None):
             ly = model.layer
             self.assertIs(ly.weight_scale_inv, ly.weight_scale)
-            self.assertIs(ly.weight_scale if orig_scale is None else orig_scale, ly.weight_scale)
-            self.assertEqual(ly.weight_scale.data_ptr(), ly.weight_scale.data_ptr() if orig_ptr is None else orig_ptr)
+            if orig_scale is not None:
+                self.assertIs(ly.weight_scale, orig_scale)
+                self.assertEqual(ly.weight_scale.data_ptr(), orig_ptr)
             self.assertIs(ly.weight_scale_inv.weight_loader, default_weight_loader)
-            self.assertEqual(
-                (ly.weight_scale.runtime_name, getattr(ly.absorbed_scale_inv, "retired", False)), ("weight_scale", True)
-            )
+            self.assertEqual(ly.weight_scale.runtime_name, "weight_scale")
+            self.assertTrue(getattr(ly.absorbed_scale_inv, "retired", False))
             self.assertIsNone(get_live_param(ly, "absorbed_scale_inv"))
-            self.assertEqual(set(kernel_parameters(ly)), {"weight", "weight_scale"})
+            self.assertEqual(set(kernel_parameters(ly)), {"weight", "weight_scale", "alt_scale"})
             self.assertTrue(torch.equal(ly.weight_scale.data, ckpt["layer.weight_scale_inv"].t().contiguous()))
-            self.assertTrue(
-                torch.equal(ly.weight.data, ckpt["layer.weight"] * ckpt["layer.absorbed_scale_inv"][:, None])
-            )
+            expected_w = ckpt["layer.weight"] * ckpt["layer.absorbed_scale_inv"][:, None]
+            self.assertTrue(torch.equal(ly.weight.data, expected_w))
 
-        def refit_twice(model, model_config, expect_direct: bool):
-            orig_scale, orig_ptr = model.layer.weight_scale, model.layer.weight_scale.data_ptr()
-            snaps = []
+        def refit_twice(model, mc, expect_direct: bool):
+            orig_scale, orig_ptr, snaps = model.layer.weight_scale, model.layer.weight_scale.data_ptr(), []
             for ckpt in (ckpt_b, ckpt_c):
                 start_reload(model)
                 self.assertEqual(direct_reload_active(model), expect_direct)
                 model.load_weights(list(ckpt.items()))
-                finish_reload(model, model_config, cpu)
+                finish_reload(model, mc, torch.device("cpu"))
                 assert_state(model, ckpt, orig_scale, orig_ptr)
                 snaps.append((model.layer.weight.data.clone(), model.layer.weight_scale.data.clone()))
             self.assertFalse(torch.equal(snaps[0][0], snaps[1][0]))
             self.assertFalse(torch.equal(snaps[0][1], snaps[1][1]))
 
         def init_model(**_):
-            m = _Model()
-            record_metadata_for_reloading(m)
-            return m
+            model = model_cls()
+            record_metadata_for_reloading(model)
+            return model
 
         for mode in ("layerwise", "direct"):
             is_direct = mode == "direct"
             with self.subTest(reload_mode=mode), tempfile.TemporaryDirectory() as mode_dir:
                 processed.clear()
-                vc, mc, fp = self._flatquant_configs(f"retired-alias-{mode}")
-                mc.word_embeddings_untied_by_checkpoint = False
-                self.loader._config = BigTensorConfig(
-                    fast_restore=True, checkpoint_path=mode_dir, bulk_h2d=True, bulk_chunk_mb=1
-                )
-                legacy = _Model()
+                vc, mc, fp = self._configs(f"retired-alias-{mode}")
+                self.loader = self._make_loader(mode_dir, fast_restore=True)
+                legacy = model_cls()
                 legacy.load_weights(list(ckpt_a.items()))
                 del legacy.layer.absorbed_scale_inv, legacy.layer.weight_scale_inv
                 legacy.layer.register_parameter(
@@ -997,35 +890,29 @@ class TestSnapshotParamLifecycle(unittest.TestCase):
                 self.loader._save_snapshot_async(
                     legacy, fingerprint=fp, removed_params=["layer.absorbed_scale_inv", "layer.weight_scale_inv"]
                 )
-                mp = os.path.join(mode_dir, "0.json")
-                with open(mp, "r+") as f:
-                    manifest = {**json.load(f), "schema_version": 3}
-                    f.seek(0)
-                    json.dump(manifest, f)
-                    f.truncate()
-                with (
-                    patch.dict(os.environ, {"VLLM_RELOAD_MODE": mode}),
-                    patch(f"{btl}.initialize_model", side_effect=init_model),
-                    patch.object(
-                        BigTensorLoader, "load_weights", side_effect=lambda m, _: m.load_weights(list(ckpt_a.items()))
-                    ),
-                ):
+                self._write_manifest({**self._read_manifest(mode_dir), "schema_version": 3}, mode_dir)
+
+                if not is_direct:
+                    direct_target = model_cls()
+                    with self.assertRaisesRegex(RuntimeError, "schema_version"):
+                        self.loader.restore_snapshot(direct_target, torch.device("cpu"), fingerprint=fp)
+                    self.assertIn("weight_scale_inv", direct_target.layer._parameters)
+                    self.assertIs(direct_target.layer.weight_scale_inv.weight_loader, default_weight_loader)
+
+                with patch.dict(os.environ, {"VLLM_RELOAD_MODE": mode}):
                     self.assertEqual(direct_reload_enabled(), is_direct)
-                    fallback = self.loader.load_model(vc, mc)
-                    deadline = time.monotonic() + 10
-                    while not os.path.exists(mp) and time.monotonic() < deadline:
-                        time.sleep(0.05)
-                    with open(mp) as f:
-                        self.assertEqual(json.load(f)["schema_version"], 4)
-                    restored = self.loader.load_model(vc, mc)
+                    fallback, restored, regen = self._rebuild_and_hit(vc, mc, init_model, ckpt_a, directory=mode_dir)
+                    self.assertEqual((regen["schema_version"], regen["removed_params"]), (4, []))
+                    entry = regen["tensors"]["layer.weight_scale"]
+                    self.assertEqual((entry["same_param"], entry["alias_of"]), (True, "layer.weight_scale_inv"))
                     self.assertEqual(processed, [fallback.layer])
                     assert_state(fallback, ckpt_a)
                     assert_state(restored, ckpt_a)
                     self.assertEqual(hasattr(fallback, "_ckpt_param_names"), is_direct)
                     self.assertEqual(hasattr(fallback.layer.weight_scale_inv, "_ckpt"), is_direct)
                     refit_twice(fallback, mc, is_direct)
-                    # Fast restore skips PWAL and omits direct-reload checkpoint layouts.
                     if not is_direct:
+                        # Fast restore skips PWAL and omits direct-reload checkpoint layouts.
                         refit_twice(restored, mc, False)
 
 

@@ -800,50 +800,34 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
 
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config")
     def test_reload_clears_standard_guard_and_refreshes_expert_lists(self, mock_vllm):
+        names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
         for use_mega_moe in (False, True):
             with (
                 self.subTest(use_mega_moe=use_mega_moe),
-                patch(
-                    "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.use_cann_megamoe",
-                    return_value=use_mega_moe,
-                ),
+                patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.use_cann_megamoe", return_value=use_mega_moe),
             ):
                 layer = create_mxfp_moe_layer(
-                    num_experts=self.num_experts,
-                    hidden_size=self.hidden_size,
-                    intermediate_size=self.intermediate_size,
+                    num_experts=self.num_experts, hidden_size=self.hidden_size, intermediate_size=self.intermediate_size
                 )
-                w13_shape = tuple(layer.w13_weight.shape)
-                w2_shape = tuple(layer.w2_weight.shape)
-                w13_scale_shape = tuple(layer.w13_weight_scale.shape)
-                w2_scale_shape = tuple(layer.w2_weight_scale.shape)
-                layer.w13_weight.data.fill_(1.0)
-                layer.w2_weight.data.fill_(1.0)
-                layer.w13_weight_scale.data.fill_(1)
-                layer.w2_weight_scale.data.fill_(1)
+                shapes = {name: tuple(getattr(layer, name).shape) for name in names}
+                for name in names:
+                    getattr(layer, name).data.fill_(1)
 
                 self.scheme.process_weights_after_loading(layer)
                 self.assertTrue(layer._already_called_process_weights_after_loading)
-                prefix = "cann_mega_moe_" if use_mega_moe else ""
-                w13_list = getattr(layer, f"{prefix}w13_weight_list")
+                w13_list = getattr(layer, f"{'cann_mega_moe_' if use_mega_moe else ''}w13_weight_list")
                 w13_ptrs = [t.data_ptr() for t in w13_list]
 
-                # Simulate vLLM layerwise/direct reload clearing the standard guard
-                # and restoring checkpoint-layout values before rerunning PWAL.
                 delattr(layer, "_already_called_process_weights_after_loading")
-                layer.w13_weight.data = torch.full(w13_shape, 2.0, dtype=layer.w13_weight.dtype)
-                layer.w2_weight.data = torch.full(w2_shape, 2.0, dtype=layer.w2_weight.dtype)
-                layer.w13_weight_scale.data = torch.full(w13_scale_shape, 2, dtype=layer.w13_weight_scale.dtype)
-                layer.w2_weight_scale.data = torch.full(w2_scale_shape, 2, dtype=layer.w2_weight_scale.dtype)
+                for name in names:
+                    param = getattr(layer, name)
+                    param.data = torch.full(shapes[name], 2, dtype=param.dtype)
 
                 self.scheme.process_weights_after_loading(layer)
-
                 self.assertTrue(layer._already_called_process_weights_after_loading)
                 self.assertEqual([t.data_ptr() for t in w13_list], w13_ptrs)
-                for expert in w13_list:
-                    self.assertTrue(torch.all(expert.float() == 2.0))
-                for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
-                    self.assertEqual(getattr(layer, name).numel(), 0)
+                self.assertTrue(all(torch.all(expert.float() == 2.0) for expert in w13_list))
+                self.assertTrue(all(getattr(layer, name).numel() == 0 for name in names))
 
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8._EXTRA_CTX")
