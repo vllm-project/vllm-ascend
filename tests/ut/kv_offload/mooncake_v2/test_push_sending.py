@@ -150,9 +150,12 @@ def drive(worker, predicate):
 
 
 def wait_for_writes(worker):
+    # Parallel CPU UTs can delay the mock WRITE threads. This helper waits
+    # for correctness checks, not a transfer-latency guarantee.
+    timeout = 15
     while worker._pending_sends:
-        _, pending = wait([future for _, future in worker._pending_sends], timeout=3)
-        assert not pending
+        _, pending = wait([future for _, future in worker._pending_sends], timeout=timeout)
+        assert not pending, f"{len(pending)} Mooncake WRITE future(s) still pending after {timeout} seconds"
         # The next step collects completed WRITEs and submits any deferred tail.
         worker.wait_for_save()
 
