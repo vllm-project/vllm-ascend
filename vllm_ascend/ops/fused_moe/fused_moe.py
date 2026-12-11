@@ -136,6 +136,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # construct runners via ``__new__`` to exercise single helpers); ``__init__``
     # overrides it with the mode resolved from the compilation config.
     _plain_tail_add: bool = False
+    should_overlap_shared_activation = None
     _explicit_muls_add: bool = False
     # The value the router's gating kernel was constructed with; ``None`` when
     # the router does not take a routed_scaling_factor at all.
@@ -859,6 +860,16 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     router_logits,
                 )
             )
+            if (
+                submitted_gate_up is not None
+                and self.should_overlap_shared_activation is not None
+                and _EXTRA_CTX.moe_comm_type is MoECommType.ALLGATHER
+                and self.should_overlap_shared_activation()
+            ):
+                # SwiGLU and input quantization depend only on the local
+                # Gate-Up. The Down matmul retains its routed-combine wait.
+                submitted_gate_up = self.ascend_shared_experts.enqueue_activation_before_routed(submitted_gate_up)
+
             routed_out, milestones = self.routed_experts.forward_impl(
                 hidden_states=hidden_states,
                 router_logits=router_logits,

@@ -11,6 +11,41 @@ from vllm.v1.worker.gpu.block_table import _load_ptr
 
 
 @triton.jit
+def _slots_from_positions(
+    block_table_row,
+    block_table_stride,
+    kv_block_size,
+    local_positions,
+    valid,
+    is_local,
+    is_real_req,
+    block_table_offsets,
+):
+    # Public block tables and flat slots use manager-block units.
+    block_indices = local_positions // kv_block_size
+    # Replace the remainder with multiply/subtract to avoid scalar fallback
+    # on Ascend.
+    block_offsets = local_positions - kv_block_size * block_indices
+
+    # Stage only the contiguous portion of this request row used by the
+    # current token tile. The window bound is selected at launch from the
+    # smallest group block size.
+    INT32_MAX = 2147483647
+    valid_block_indices = tl.where(valid, block_indices, INT32_MAX)
+    block_idx_base = tl.min(valid_block_indices, axis=0)
+    window_offsets = block_idx_base + block_table_offsets
+    block_table_window = tl.load(
+        block_table_row + window_offsets,
+        mask=(window_offsets < block_table_stride) & is_real_req,
+        other=0,
+    ).to(tl.float32)
+    relative_block_indices = tl.where(valid & is_local, block_indices - block_idx_base, 0)
+    block_numbers = tl.gather(block_table_window, relative_block_indices, 0).to(tl.int32)
+
+    return block_numbers * kv_block_size + block_offsets
+
+
+@triton.jit
 def _compute_slot_mappings_kernel(
     max_num_tokens,
     idx_mapping,
@@ -88,28 +123,16 @@ def _compute_slot_mappings_kernel(
             local_positions = tl.where(group_dcp_sharded, local_positions, positions)
             is_local = tl.where(group_dcp_sharded, is_local, True)
 
-        # Public block tables and flat slots use manager-block units.
-        block_indices = local_positions // kv_block_size
-        # Replace the remainder with multiply/subtract to avoid scalar fallback
-        # on Ascend.
-        block_offsets = local_positions - kv_block_size * block_indices
-
-        # Stage only the contiguous portion of this request row used by the
-        # current token tile. The window bound is selected at launch from the
-        # smallest group block size.
-        INT32_MAX = 2147483647
-        valid_block_indices = tl.where(valid, block_indices, INT32_MAX)
-        block_idx_base = tl.min(valid_block_indices, axis=0)
-        window_offsets = block_idx_base + block_table_offsets
-        block_table_window = tl.load(
-            block_table_ptr + req_state_idx * block_table_stride + window_offsets,
-            mask=(window_offsets < block_table_stride) & is_real_req,
-            other=0,
-        ).to(tl.float32)
-        relative_block_indices = tl.where(valid & is_local, block_indices - block_idx_base, 0)
-        block_numbers = tl.gather(block_table_window, relative_block_indices, 0).to(tl.int32)
-
-        slot_ids = block_numbers * kv_block_size + block_offsets
+        slot_ids = _slots_from_positions(
+            block_table_ptr + req_state_idx * block_table_stride,
+            block_table_stride,
+            kv_block_size,
+            local_positions,
+            valid,
+            is_local,
+            is_real_req,
+            block_table_offsets,
+        )
         if CP_SIZE != 1:
             slot_ids = tl.where(is_local, slot_ids, PAD_ID)
         slot_ids = tl.where(is_real_req, slot_ids, PAD_ID)

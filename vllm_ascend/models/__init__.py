@@ -155,3 +155,18 @@ def register_model():
         "Step5MTP",
         "vllm_ascend.models.step5.mtp:AscendStep5MTP",
     )
+
+    # The minimal HY4 target owns checkpoint/Engram loading. When both split
+    # components are installed, select the native backend by default. Keeping
+    # this registration last makes the selection independent of merge order.
+    from importlib.util import find_spec
+
+    if find_spec("vllm_ascend.models.hy_v4_flash.engram") is not None:
+        ModelRegistry.register_model(
+            "HYV4FlashForCausalLM",
+            "vllm_ascend.models.hy_v4_flash.native_model:AscendHYV4FlashForCausalLM",
+        )
+        ModelRegistry.register_model(
+            "HYV4FlashVLForConditionalGeneration",
+            "vllm_ascend.models.hy_v4_flash.vl_model:HYV4FlashVLForConditionalGeneration",
+        )

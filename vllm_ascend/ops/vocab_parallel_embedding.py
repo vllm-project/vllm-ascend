@@ -19,6 +19,7 @@
 from dataclasses import dataclass
 from enum import Enum, auto
 from math import lcm
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -28,6 +29,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -303,6 +305,9 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
 
         self.update_param_tp_status()
 
+    # A model can provide a lookup for standard vocabulary shards.
+    sharded_lookup: Any = None
+
     def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
         """Publish the padded batch length for lookup outside model forward."""
         # Empty batches still use a nonzero collective size; output rows are
@@ -339,6 +344,8 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
     def forward(self, input_):
         if self.token_exchange_group is not None:
             return self._forward_with_token_exchange(input_)
+        if self.sharded_lookup is not None:
+            return self.sharded_lookup(self, input_)
         return self._forward_standard(input_)
 
     def _forward_with_token_exchange(self, input_):
@@ -426,7 +433,6 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
 
     def _forward_standard(self, input_):
         if self.tp_size > 1:
-            # Build the mask.
             masked_input, input_mask = self._mask_input_for_vocab_range(
                 input_,
                 self.shard_indices.org_vocab_start_index,
@@ -436,15 +442,13 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 self.shard_indices.added_vocab_end_index,
             )
         else:
-            masked_input = input_
-        # Get the embeddings.
-        output_parallel = self.quant_method.embedding(self, masked_input.long())
-        # Mask the output embedding.
-        if self.tp_size > 1:
-            output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
-        else:
-            return output_parallel
+            return self.quant_method.embedding(self, input_.long())
 
+        output_parallel = self.quant_method.embedding(self, masked_input.long())
+        output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
+        return self._reduce_standard_embedding(output_parallel)
+
+    def _reduce_standard_embedding(self, output_parallel):
         reduce_group = self.output_reduce_group
         if reduce_group is None or reduce_group.world_size == 1:
             return output_parallel
@@ -599,6 +603,24 @@ class AscendLogitsProcessor(LogitsProcessor):
             logits = projection_hook(lm_head, hidden_states, self.head_dtype)
             if logits is not None:
                 return logits
+        if (
+            getattr(self, "use_npu_fp32_head", False)
+            and self.head_dtype == torch.float32
+            and hidden_states.device.type == "npu"
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim >= 2
+            and hidden_states.numel() > 0
+            and isinstance(lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod))
+            and lm_head.weight.dtype == torch.bfloat16
+            and lm_head.weight.device == hidden_states.device
+            and lm_head.weight.is_contiguous()
+        ):
+            # Preserve FP32 accumulation and output without expanding vocabulary weights every step.
+            flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+            logits = torch.mm(flat, lm_head.weight.t(), out_dtype=torch.float32)
+            if embedding_bias is not None:
+                logits = logits + embedding_bias.to(torch.float32)
+            return logits.reshape(*hidden_states.shape[:-1], -1)
         return super()._apply_head(lm_head, hidden_states, embedding_bias)
 
     def _get_logits(
