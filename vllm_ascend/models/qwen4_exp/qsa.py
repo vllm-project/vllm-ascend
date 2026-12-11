@@ -497,19 +497,29 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     ) -> torch.Tensor:
         keys = self.compressed_key_cache.kv_cache
         indexer_format = getattr(self, "qsa_indexer_format", None)
-        read_block_table = (
-            getattr(metadata, "qsa_qli_read_block_table", None) if getattr(self, "use_qli_read64", False) else None
-        )
-        selected = qsa_select_paged_tokens_lightning_v2(
-            query,
-            keys,
-            metadata,
-            self.token_topk,
-            self.compress_ratio,
-            out,
-            indexer_format=indexer_format,
-            read_block_table=read_block_table,
-        )
+        if indexer_format is None:
+            selected = qsa_select_paged_tokens_lightning_v2(
+                query,
+                keys,
+                metadata,
+                self.token_topk,
+                self.compress_ratio,
+                out,
+            )
+        else:
+            read_block_table = (
+                getattr(metadata, "qsa_qli_read_block_table", None) if getattr(self, "use_qli_read64", False) else None
+            )
+            selected = qsa_select_paged_tokens_lightning_v2(
+                query,
+                keys,
+                metadata,
+                self.token_topk,
+                self.compress_ratio,
+                out,
+                indexer_format=indexer_format,
+                read_block_table=read_block_table,
+            )
         if indexer_format is QSAIndexerFormat.MXFP4:
             logger.info_once("QSA QuantLightningIndexerV2 executed: MXFP4 E2M1, E8M0 scales, mode 5.")
         elif isinstance(keys, tuple) or keys.dtype == torch.uint8:
