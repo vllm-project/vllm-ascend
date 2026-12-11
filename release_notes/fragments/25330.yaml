@@ -1,0 +1,4 @@
+pr: 25330
+entries:
+  - category: feature
+    text: Kimi K3.1 text models can load language-model LoRA adapters with packed KDA and native expert names. Attention residual scores use the selected adapter.
