@@ -2,6 +2,6 @@ pr: 25665
 entries:
   - category: dependency
     text: >-
-      The standard and A3 images include FlashInfer Ascend A3.
-      If you use FlashInfer Ascend A3 in a source installation, install
-      flashinfer-ascend-a3===0.1.0.dev0 from the Ascend nightly index.
+      The standard and A3 images include the FlashInfer Ascend wheel for their
+      respective devices. For source installations, install flashinfer-ascend-a2
+      or flashinfer-ascend-a3 for your device from the Ascend nightly index.
