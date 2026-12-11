@@ -62,6 +62,7 @@ def _resample_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
+    SKIP_MASKED_BLOCKS: tl.constexpr = False,
 ):
     """Compute one probability-mass statistic per request/vocabulary block."""
     worker_id = tl.program_id(0)
@@ -99,7 +100,15 @@ def _resample_kernel(
                 other=float("-inf"),
             ).to(tl.float32)
 
-            if is_bonus or not is_valid_rejected_draft:
+            if SKIP_MASKED_BLOCKS and tl.max(target_block_logits, axis=0) == float("-inf"):
+                if is_bonus or not is_valid_rejected_draft:
+                    tl.store(
+                        local_argmax_ptr + req_idx * local_argmax_stride + block_idx,
+                        block_idx * BLOCK_SIZE,
+                    )
+                    tl.store(local_max_ptr + req_idx * local_max_stride + block_idx, float("-inf"))
+                tl.store(local_mass_ptr + req_idx * local_mass_stride + block_idx, 0.0)
+            elif is_bonus or not is_valid_rejected_draft:
                 block_max, block_argmax = tl.max(target_block_logits, axis=0, return_indices=True)
                 has_mass = block_max > float("-inf")
                 safe_block_max = tl.where(has_mass, block_max, 0.0)
@@ -398,6 +407,7 @@ def resample(
     cumulative_log_p: torch.Tensor | None = None,
     use_block_verification: bool = False,
     draft_temperature: torch.Tensor | None = None,
+    skip_masked_vocab_blocks: bool = False,
 ) -> None:
     """Resample the first rejected token or the bonus token in place.
 
@@ -419,6 +429,11 @@ def resample(
     Block verification scales full-draft residuals by the accepted prefix's
     joint ratio from ``cumulative_log_p``. For one-hot drafts that factor
     cancels under normalization, as in upstream.
+
+    When ``skip_masked_vocab_blocks`` is ``True``, ``_resample_kernel`` checks
+    each vocabulary block's target logits and writes zero probability mass
+    directly whenever all lanes are ``-inf`` (e.g. masked by top-k/top-p or a
+    logits processor), skipping draft-logit loads, exponentials, and reductions.
     """
     if draft_temperature is None:
         draft_temperature = temperature
@@ -485,6 +500,7 @@ def resample(
         BLOCK_SIZE=_RESAMPLE_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
         USE_BLOCK_VERIFICATION=use_block_verification,
+        SKIP_MASKED_BLOCKS=bool(skip_masked_vocab_blocks),
         has_auto_blockify_blacklist_op=True,
     )
 
