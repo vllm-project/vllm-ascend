@@ -2,28 +2,34 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Common Model Runner V2 pipeline-parallel utilities."""
 
+from __future__ import annotations
+
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
-from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend.utils import should_reuse_topk
-
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
+    from vllm.config import VllmConfig
+
+    from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 
 _PP_TRANSPORT_PREFIX = "pp_transport"
+PP_SEND_MAX_INFLIGHT_BATCHES = 2
+PP_RECV_MAX_INFLIGHT_BATCHES = 2
 
 
 class _PPTransportModel(Protocol):
-    config: "PretrainedConfig"
+    config: PretrainedConfig
     start_layer: int
     end_layer: int
     aux_hidden_state_layers: tuple[int, ...]
@@ -257,6 +263,8 @@ def add_pp_transport_buffers(
 
 def pp_stage_requires_topk_indices(config: object, start_layer: int) -> bool:
     """Return whether a PP stage needs Top-K indices from its predecessor."""
+    from vllm_ascend.utils import should_reuse_topk
+
     num_hidden_layers = getattr(config, "num_hidden_layers", 0)
     if start_layer <= 0 or start_layer >= num_hidden_layers:
         return False
@@ -447,3 +455,178 @@ class PPDependencyTransport(torch.nn.Module):
         )
         intermediate.tensors.update(payload)
         return intermediate
+
+
+def supports_pp_send_overlap(graph_manager: ModelAclGraphManager | None, model: Any) -> bool:
+    """Select eager PP stages eligible for asynchronous output sends.
+
+    Graph replay, microbatch execution, and shared Top-K buffers need separate
+    synchronization before output storage is overwritten. The last stage has
+    no intermediate outputs to send to a downstream PP stage.
+    """
+    if graph_manager is None:
+        return False
+
+    return (
+        not getattr(getattr(model, "model", model), "send_pp_topk_indices", False)
+        and not graph_manager.is_last_pp_rank
+        and graph_manager.ubatch_runner is None
+        and graph_manager.cudagraph_mode == CUDAGraphMode.NONE
+    )
+
+
+class PPSendRuntime:
+    """Submit eager PP sends with at most two in-flight batches.
+
+    Call wait_for_slot() before computing the next batch. Completion events
+    bound queued sends; the coordinator retains the payload tensors.
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        self._stream = torch.npu.Stream(device=device)
+        self._pending: deque[Any] = deque()
+
+    def wait_for_slot(self) -> None:
+        """Leave one slot for the batch about to compute."""
+        while self._pending and self._pending[0].query():
+            self._pending.popleft()
+        if len(self._pending) == PP_SEND_MAX_INFLIGHT_BATCHES:
+            self._pending[0].synchronize()
+            self._pending.popleft()
+
+    def send(self, tensors: Mapping[str, Any], submit) -> None:
+        """Submit a tensor dictionary after its producer.
+
+        Args:
+            tensors: Payload retained by the coordinator until transfer completion.
+            submit: Tensor-dict send callable returning the metadata handle
+                first, followed by device transfer handles.
+        """
+        self._stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(self._stream):
+            # Skip CPU metadata; order the completion event after device transfers.
+            for work in submit(tensors)[1:]:
+                work.wait()
+            done = torch.npu.Event()
+            done.record(self._stream)
+        self._pending.append(done)
+
+    def drain(self) -> None:
+        """Wait for all work on the send stream."""
+        self._stream.synchronize()
+        self._pending.clear()
+
+
+class _PendingReceive:
+    """Hold one batch's receive work until the runner consumes its inputs.
+
+    Expose wait() as the handle used by AsyncIntermediateTensors. The first
+    wait establishes transport dependencies, records consumer-stream usage,
+    and runs reconstruction callbacks; subsequent waits do nothing.
+    The done event tracks compute-stream input reads for receive backpressure.
+    """
+
+    def __init__(self, device_module, tensors, handles, postprocess):
+        self.device_module = device_module
+        self.tensors = tensors
+        self.handles = handles
+        self.postprocess = postprocess
+        self.transport_waited = False
+        self.consumed = False
+        self.failure = None
+        self.done = device_module.Event()
+
+    def wait_transport(self):
+        """Wait on transport handles once, without running reconstruction."""
+        if self.failure is not None:
+            raise RuntimeError("A PP receive previously failed") from self.failure
+        if not self.transport_waited:
+            try:
+                for handle in self.handles:
+                    handle.wait()
+            except Exception as error:
+                self.failure = error
+                raise
+            self.transport_waited = True
+
+    def wait(self):
+        """Make received tensors ready for use on the current compute stream."""
+        if self.consumed:
+            return
+        self.wait_transport()
+        try:
+            consumer = self.device_module.current_stream()
+            for tensor in self.tensors.values():
+                if hasattr(tensor, "device") and tensor.device.type == "npu":
+                    tensor.record_stream(consumer)
+            for callback in self.postprocess:
+                callback()
+        except Exception as error:
+            self.failure = error
+            raise
+        self.handles = ()
+        self.postprocess = ()
+        self.consumed = True
+
+
+class PPRecvRuntime:
+    """Submit PP receives on a dedicated stream with at most two live batches.
+
+    Receive storage is allocated from transport metadata. The limit includes
+    the active batch and earlier batches still used by device computation.
+    Call mark_consumed() after submitting each batch's input reads.
+    """
+
+    def __init__(
+        self,
+        device_module: Any,
+        pp_group: Any,
+    ):
+        self._device_module = device_module
+        self._pp = pp_group
+        self._comm_stream = device_module.Stream()
+        self._pending: deque[Any] = deque()
+        self._active: _PendingReceive | None = None
+
+    def receive(self, all_gather_group):
+        """Reclaim finished batches and submit this batch's receive.
+
+        The returned handle waits for transport and reconstruction when
+        AsyncIntermediateTensors is consumed on the compute stream.
+        """
+        if self._active is not None:
+            raise RuntimeError("Mark the preceding PP input consumed before receiving again")
+        while self._pending and self._pending[0].query():
+            self._pending.popleft()
+        if len(self._pending) == PP_RECV_MAX_INFLIGHT_BATCHES:
+            self._pending[0].synchronize()
+            self._pending.popleft()
+        # Allocation and HCCL submission must not inherit the compute stream tail.
+        with self._device_module.stream(self._comm_stream):
+            tensors, handles, postprocess = self._pp.irecv_tensor_dict(all_gather_group=all_gather_group)
+        assert tensors is not None
+        self._active = _PendingReceive(self._device_module, tensors, handles, postprocess)
+        return tensors, [self._active], []
+
+    def mark_consumed(self):
+        """Track input-read completion without retaining the consumed batch.
+
+        The caller must have waited for the active receive before submitting
+        computation. record_stream() protects input storage after references
+        are released; completion events bound the number of live batches.
+        """
+        if self._active is None:
+            return
+        if not self._active.consumed:
+            raise RuntimeError("Wait for the PP receive before marking it consumed")
+        self._active.done.record(self._device_module.current_stream())
+        self._pending.append(self._active.done)
+        self._active = None
+
+    def drain(self):
+        """Finish active transport and device work before releasing inputs."""
+        if self._active is not None:
+            self._active.wait_transport()
+        self._device_module.synchronize()
+        self._active = None
+        self._pending.clear()

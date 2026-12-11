@@ -135,6 +135,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
+from vllm_ascend.worker.v2.pp_transport import PPRecvRuntime, PPSendRuntime
 
 if vllm_version_is("0.34.0"):
     from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
@@ -284,6 +285,8 @@ class NPUWorker(GPUWorker):
 
         self._static_kernel_runtime_initialized = False
         self._kvpp_cache_allocation_plan: KVPPPhysicalCachePlan | None = None
+        self._pp_send_runtime: PPSendRuntime | None = None
+        self._pp_recv_runtime: PPRecvRuntime | None = None
 
         ascend_compilation_config = get_ascend_config().ascend_compilation_config
         if ascend_compilation_config.enable_npugraph_ex and ascend_compilation_config.enable_static_kernel:
@@ -387,6 +390,11 @@ class NPUWorker(GPUWorker):
         # Resolve the backend before cleanup or KV unregistration so a bad
         # backend configuration leaves the worker state intact.
         backend = self.sleep_mode_backend
+        # Drain PP communication before offloading or releasing tensor storage.
+        if pp_recv_runtime := getattr(self, "_pp_recv_runtime", None):
+            pp_recv_runtime.drain()
+        if pp_send_runtime := getattr(self, "_pp_send_runtime", None):
+            pp_send_runtime.drain()
         self.synchronize_device()
         free_bytes_before_sleep = torch.npu.mem_get_info()[0]
         # Level 2 keeps everything the weight update does not rewrite; the
@@ -514,6 +522,11 @@ class NPUWorker(GPUWorker):
                 close_engram()
             except Exception as exc:
                 engram_error = exc
+        # Drain PP communication before shutting down worker resources.
+        if pp_recv_runtime := getattr(self, "_pp_recv_runtime", None):
+            pp_recv_runtime.drain()
+        if pp_send_runtime := getattr(self, "_pp_send_runtime", None):
+            pp_send_runtime.drain()
         state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
@@ -1021,14 +1034,17 @@ class NPUWorker(GPUWorker):
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
+        pp_send_runtime = getattr(self, "_pp_send_runtime", None)
+        pp_recv_runtime = getattr(self, "_pp_recv_runtime", None)
         if forward_pass and not get_pp_group().is_first_rank:
             if enable_sp(self.vllm_config):
                 all_gather_group = None
             else:
                 all_gather_group = get_tp_group()
-            tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
-                all_gather_group=all_gather_group
-            )
+            assert pp_recv_runtime is not None
+            # Submit receives independently of the compute stream; wait for them
+            # when the runner accesses AsyncIntermediateTensors.
+            tensor_dict, comm_handles, comm_postprocess = pp_recv_runtime.receive(all_gather_group)
             assert tensor_dict is not None
             intermediate_tensors = AsyncIntermediateTensors(
                 tensor_dict,
@@ -1039,7 +1055,13 @@ class NPUWorker(GPUWorker):
         if (profiler := self.profiler) is not None:  # type: ignore[has-type]
             profiler.step()
 
+        if forward_pass and pp_send_runtime is not None:
+            # Wait for send capacity before computing; receives are already queued.
+            pp_send_runtime.wait_for_slot()
         output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        if pp_recv_runtime is not None:
+            # Record input-read completion on the compute stream for receive capacity.
+            pp_recv_runtime.mark_consumed()
         if self.model_runner.is_pooling_model and output is None:
             output = self.model_runner.pool()  # type: ignore
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
@@ -1052,10 +1074,18 @@ class NPUWorker(GPUWorker):
             all_gather_group = None
         else:
             all_gather_group = get_tp_group()
-        self._pp_send_work = get_pp_group().isend_tensor_dict(
-            output.tensors,
-            all_gather_group=all_gather_group,
-        )
+        if pp_send_runtime is not None:
+            # Send outputs on a separate stream after their producing computation.
+            pp_send_runtime.send(
+                output.tensors,
+                lambda tensors: get_pp_group().isend_tensor_dict(tensors, all_gather_group=all_gather_group),
+            )
+            logger.info_once("Using PP send and compute overlap.")
+        else:
+            self._pp_send_work = get_pp_group().isend_tensor_dict(
+                output.tensors,
+                all_gather_group=all_gather_group,
+            )
 
         # Model Runner V2 has no kv_connector_output to propagate from
         # non-last PP ranks.
@@ -1109,6 +1139,10 @@ class NPUWorker(GPUWorker):
 
         if self.worker_sentinel is not None:
             self.worker_sentinel.init_num_local_experts()
+
+        pp_group = get_pp_group()
+        if not pp_group.is_first_rank:
+            self._pp_recv_runtime = PPRecvRuntime(torch.npu, pp_group)
 
         if self.vllm_config.weight_transfer_config is not None:
             from vllm.distributed.weight_transfer.factory import (
@@ -1415,6 +1449,12 @@ class NPUWorker(GPUWorker):
             kv_cache_config,
             kv_cache_allocation_context=self._maybe_get_memory_pool_context(tag="kv_cache"),
         )
+        from vllm_ascend.worker.v2.pp_transport import supports_pp_send_overlap
+
+        graph_manager = getattr(self.model_runner, "cudagraph_manager", None)
+        # Enable send/compute overlap for supported eager execution paths.
+        if supports_pp_send_overlap(graph_manager, self.model_runner.model):
+            self._pp_send_runtime = PPSendRuntime(self.device)
 
         from vllm_ascend.worker.v2.kv_connector import maybe_wrap_c8_v_scale_connector
 

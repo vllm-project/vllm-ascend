@@ -973,6 +973,12 @@ class NPUModelRunner(GPUModelRunner):
                     valid_dummy_state_slots=valid_dummy_state_slots,
                     **profile_kwargs,
                 )
+                if isinstance(output, IntermediateTensors) and intermediate_tensors is not None:
+                    assert self.pp_handler is not None
+                    # Forward upstream aux from received storage to avoid next-batch
+                    # input overwrites, keeping the output's token count unchanged.
+                    for key in self.pp_handler.upstream_aux_keys:
+                        output.tensors[key] = intermediate_tensors[key][: output[key].shape[0]]
                 forward_failed = False
             finally:
                 finish_execution = getattr(self.model_state, "finish_execution", None)

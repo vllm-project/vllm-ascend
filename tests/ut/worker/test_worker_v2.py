@@ -1,6 +1,6 @@
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 import torch
@@ -275,7 +275,8 @@ class TestNPUWorkerV2(TestBase):
             mock_pp_group = MagicMock()
             mock_pp_group.is_first_rank = False
             mock_pp_group.is_last_rank = False
-            mock_pp_group.irecv_tensor_dict.return_value = ({"tensor": "data"}, None, None)
+            worker._pp_recv_runtime = MagicMock()
+            worker._pp_recv_runtime.receive.return_value = ({"tensor": "data"}, [], [])
             mock_pp_group.isend_tensor_dict.return_value = []
             mock_get_pp_group.return_value = mock_pp_group
 
@@ -287,8 +288,10 @@ class TestNPUWorkerV2(TestBase):
 
             result = worker.execute_model(scheduler_output)
 
-            mock_pp_group.irecv_tensor_dict.assert_called_once_with(all_gather_group=mock_get_tp_group.return_value)
-            worker.model_runner.execute_model.assert_called_once()
+            worker._pp_recv_runtime.receive.assert_called_once_with(mock_get_tp_group.return_value)
+            worker._pp_recv_runtime.mark_consumed.assert_called_once_with()
+            mock_pp_group.irecv_tensor_dict.assert_not_called()
+            worker.model_runner.execute_model.assert_called_once_with(scheduler_output, ANY)
             mock_pp_group.isend_tensor_dict.assert_called_once_with(
                 intermediate_output.tensors,
                 all_gather_group=mock_get_tp_group.return_value,

@@ -33,7 +33,6 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
         ascend_config.return_value.msmonitor_use_daemon = False
         pp_group.return_value.is_first_rank = False
         pp_group.return_value.is_last_rank = False
-        pp_group.return_value.irecv_tensor_dict.return_value = ({"hidden_states": torch.ones(2, 4)}, [], [])
         for sp_enabled in (False, True):
             for forward_pass in (False, True):
                 with self.subTest(sp=sp_enabled, forward=forward_pass):
@@ -47,6 +46,8 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
                     )
                     worker.log_memory_stats = MagicMock()
                     worker._pp_send_work = []
+                    worker._pp_recv_runtime = MagicMock()
+                    worker._pp_recv_runtime.receive.return_value = ({"hidden_states": torch.ones(2, 4)}, [], [])
                     worker.profiler = None
                     output = IntermediateTensors({"hidden_states": torch.ones(2, 4)})
                     output.kv_connector_output = None
@@ -58,9 +59,10 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
 
                     group = None if sp_enabled else tp_group.return_value
                     if forward_pass:
-                        pp_group.return_value.irecv_tensor_dict.assert_called_once_with(all_gather_group=group)
+                        worker._pp_recv_runtime.receive.assert_called_once_with(group)
                     else:
-                        pp_group.return_value.irecv_tensor_dict.assert_not_called()
+                        worker._pp_recv_runtime.receive.assert_not_called()
+                    pp_group.return_value.irecv_tensor_dict.assert_not_called()
                     pp_group.return_value.isend_tensor_dict.assert_called_once_with(
                         output.tensors, all_gather_group=group
                     )
@@ -1337,69 +1339,6 @@ class TestNPUWorker(TestBase):
             worker.model_runner.execute_model.assert_called_once_with(mock_scheduler_output, None)
             self.assertEqual(call_order, ["step", "execute"])
             self.assertEqual(result, mock_model_output)
-
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    @patch("vllm_ascend.worker.worker.enable_sp", return_value=False)
-    @patch("vllm_ascend.worker.worker.get_pp_group")
-    @patch("vllm_ascend.worker.worker.get_tp_group")
-    def test_execute_model_middle_rank(
-        self, mock_get_tp_group, mock_get_pp_group, mock_enable_sp, mock_get_ascend_config
-    ):
-        """Test execute_model method - middle rank case"""
-        from vllm.sequence import IntermediateTensors
-
-        mock_ascend_config = MagicMock()
-        mock_ascend_config.msmonitor_use_daemon = False
-        mock_get_ascend_config.return_value = mock_ascend_config
-
-        from vllm_ascend.worker.worker import NPUWorker
-
-        # Create worker mock
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker.model_runner = MagicMock()
-            worker.vllm_config = MagicMock()
-            worker.vllm_config.parallel_config = MagicMock()
-            worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
-            worker.profiler = None
-            worker._pp_send_work = []
-
-            # Set as middle rank (not first, not last)
-            mock_pp_group = MagicMock()
-            mock_pp_group.is_first_rank = False
-            mock_pp_group.is_last_rank = False
-            mock_get_pp_group.return_value = mock_pp_group
-
-            # Setup tensor reception data
-            mock_pp_group.irecv_tensor_dict.return_value = ({"tensor": "data"}, None, None)
-            mock_pp_group.isend_tensor_dict.return_value = []
-
-            # Mock return IntermediateTensors - use real type
-            mock_intermediate_output = MagicMock(spec=IntermediateTensors)
-            mock_intermediate_output.tensors = {"output_tensor": "data"}
-            mock_intermediate_output.kv_connector_output = None  # Set to None to trigger return None
-            worker.model_runner.execute_model.return_value = mock_intermediate_output
-
-            mock_scheduler_output = MagicMock()
-            mock_scheduler_output.total_num_scheduled_tokens = 1
-
-            # Test execute_model
-            result = worker.execute_model(mock_scheduler_output)
-
-            # Verify tensor reception
-            mock_pp_group.irecv_tensor_dict.assert_called_once()
-
-            # Verify model execution with intermediate_tensors
-            # Second parameter should be AsyncIntermediateTensors instance
-            worker.model_runner.execute_model.assert_called_once()
-            args, kwargs = worker.model_runner.execute_model.call_args
-            self.assertEqual(args[0], mock_scheduler_output)
-
-            # Verify tensor sending
-            mock_pp_group.isend_tensor_dict.assert_called_once()
-
-            # Middle rank without kv_transfer_group should return None
-            self.assertIsNone(result)
 
     def test_execute_model_external_launcher(self):
         """Test execute_model method - external_launcher mode"""
