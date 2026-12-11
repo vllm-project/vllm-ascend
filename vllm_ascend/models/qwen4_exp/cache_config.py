@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from itertools import groupby
 from typing import Any, Final
@@ -354,6 +354,17 @@ def _qsa_main_page_bytes(spec: FullAttentionSpec) -> tuple[int, int]:
 
 def _real_page_size_bytes(spec: KVCacheSpec) -> int:
     return int(getattr(spec, "real_page_size_bytes", spec.page_size_bytes))
+
+
+def get_qwen4_worker_cache_layout(
+    kv_cache_config: KVCacheConfig, layer_specs: Mapping[str, KVCacheSpec]
+) -> Qwen4KVCacheLayout | None:
+    # A worker stage needs this layout only if it owns a QSA raw-key ring.
+    if not any(
+        name.endswith(".raw_key_cache") and isinstance(spec, CircularBufferSpec) for name, spec in layer_specs.items()
+    ):
+        return None
+    return build_qwen4_kv_cache_layout(kv_cache_config.kv_cache_groups, kv_cache_config.num_blocks)
 
 
 def build_qwen4_kv_cache_layout(
