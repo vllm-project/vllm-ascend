@@ -300,6 +300,18 @@
 #       model types or resolves MLA from the config contents instead of a
 #       model_type whitelist.
 #
+# ** File: platform/patch_kimi_k3_reasoning.py**
+#    Why:
+#       The v0.30.0 Kimi-K3 parser exposes truncated reasoning as content
+#       after a consumed generation prefix and inherits a zero token count.
+#    How:
+#       Backport XTML channel extraction and count generated reasoning tokens.
+#    Related PRs:
+#       https://github.com/vllm-project/vllm/pull/57098
+#       https://github.com/vllm-project/vllm/pull/58372
+#    Future Plan:
+#       Remove when the pinned vLLM includes both fixes.
+#
 # ** 9. File: platform/patch_kv_cache_coordinator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.core.kv_cache_coordinator.HybridKVCacheCoordinator.find_longest_cache_hit_per_group`
@@ -1773,3 +1785,22 @@
 #       Merged upstream: https://github.com/vllm-project/vllm/pull/63165
 #    Future Plan:
 #       Remove once the supported vLLM version includes upstream PR #63165.
+
+# ** File: worker/patch_mm_input_norm.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.model_executor.models.vision.FusedInputNorm`
+#    Why:
+#       Processor-derived normalization buffers must not be required in legacy
+#       sharded checkpoints or overwritten by dummy weight initialization
+#       and layerwise weight updates. Qwen3.5-VL uses this v0.30 class through
+#       Ascend's device-preprocessing mixin (model.input_norm).
+#    How:
+#       Apply the buffer-persistence fix from vllm-ascend #20008 to the older
+#       FusedInputNorm class: wrap construction once and register weight/bias
+#       as nonpersistent buffers, preserving values, device and identity mode.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/62767
+#       https://github.com/vllm-project/vllm-ascend/pull/20008
+#    Future Plan:
+#       Remove when the supported vLLM baseline registers FusedInputNorm's
+#       constants as nonpersistent, or migrates to the fixed FusedMMInputNorm.
