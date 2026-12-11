@@ -14,7 +14,6 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
 
 from vllm.config import VllmConfig
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
     unify_hybrid_kv_cache_specs,
@@ -72,6 +71,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     is_deepseek_v41_cache,
     make_cache_groups,
     place_deepseek_v41_cache,
+    uses_v41_flashmla_planner,
 )
 from vllm_ascend.models.glm5next.cache_config import (
     _get_glm5_next_cache_layout,
@@ -125,11 +125,6 @@ def _is_hisparse_enabled(vllm_config: VllmConfig) -> bool:
     return getattr(attention, "hisparse_config", None) is not None
 
 
-def _uses_v41_flashmla_planner(vllm_config: VllmConfig) -> bool:
-    attention = getattr(vllm_config, "attention_config", None)
-    return getattr(attention, "backend", None) is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
-
-
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -146,7 +141,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         mixed-page-size shared slots, then the Kimi-K3 DSpark mixed grouping,
         then vLLM's generic grouping.
         """
-        if _uses_v41_flashmla_planner(vllm_config):
+        if uses_v41_flashmla_planner(vllm_config):
             groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
         elif vllm_version_is("0.34.0"):
             groups = self._get_release_groups(vllm_config, kv_cache_spec)
@@ -266,7 +261,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         with host_pool_plan:
             if (
                 hisparse_enabled
-                or _uses_v41_flashmla_planner(vllm_config)
+                or uses_v41_flashmla_planner(vllm_config)
                 or (
                     vllm_version_is("0.34.0")
                     and self._get_native_pool_bytes_per_block(vllm_config, kv_cache_groups) is None
@@ -337,7 +332,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups,
     ) -> int | None:
         """Return the pool cost used to build the native descriptors."""
-        if _uses_v41_flashmla_planner(vllm_config):
+        if uses_v41_flashmla_planner(vllm_config):
             return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
         native_groups = kv_cache_groups
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
