@@ -142,7 +142,7 @@ def test_sfa_prefill_decode_and_profile_share_one_mode(sfa_impl, monkeypatch):
         (AscendAttentionState.ChunkedPrefill, False, True, True, OProjectionMode.FULL_WEIGHT),
         (AscendAttentionState.DecodeOnly, True, True, True, OProjectionMode.FULL_WEIGHT),
         (None, False, True, True, OProjectionMode.LOCAL_WEIGHT),
-        (AscendAttentionState.ChunkedPrefill, False, True, False, OProjectionMode.LOCAL_WEIGHT),
+        (AscendAttentionState.DecodeOnly, True, True, False, OProjectionMode.LOCAL_WEIGHT),
     ],
     ids=[
         "replicated_decode",

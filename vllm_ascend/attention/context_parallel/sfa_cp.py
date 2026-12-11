@@ -592,6 +592,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         # The query route merges the same rows on all PCP ranks, including draft verification.
         assert isinstance(attn_metadata, AscendSFADCPMetadata)
         context = attn_metadata.dcp_context
+        # For global prefill the DCP builder sets kv_gather_block_ids on every PCP rank so their weight modes agree.
         return context is not None and context.kv_gather_block_ids is not None
 
     def _prefetch_o_proj_in_preprocess(self) -> None:
@@ -607,6 +608,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         # Shared-index layers can still have an outstanding main KV gather.
         if context.gather_context is not None:
             context.gather_context.wait()
+        # Every PCP rank must contribute its weight shard, even if it has no local query rows.
         projection.all_gather_weights()
 
     def _before_indexer(self, attn_metadata: M) -> None:
