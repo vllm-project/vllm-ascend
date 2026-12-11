@@ -12,27 +12,23 @@ hardware_notes:
   ascend_910b:
     title: W4A8 prefill/decode disaggregation on Atlas 800I A2 (910B4)
     body: |
-      Only W4A8 (Ascend) is supported on this hardware. Keep KV Offload at Off
-      and the A2 W4A8 two-node preset selected: Simple KV Offload does not compose
-      with this PD lane, and the Baseline command has no Ascend PD wiring.
+      Only W4A8 (Ascend) is supported. Keep KV Offload off and the A2 W4A8
+      two-node preset selected: Simple KV Offload does not compose with this PD
+      lane, and the Baseline command has no Ascend PD wiring.
 
-      The rendered `docker run` covers the NPU device nodes and the driver,
-      DCMI and `npu-smi` mounts. A validated A2 host also needs the entries
-      below, which the renderer does not emit.
+      The rendered `docker run` already covers the NPU device nodes, the
+      driver, DCMI, `--ipc=host` and `npu-smi` at `/usr/local/bin/npu-smi`,
+      which is on the image's `PATH`. On both nodes, also:
 
-      **Both nodes**
-      - add `--ipc=host`; the command pins 512g of shared memory for the Engram
-        CPU offload and the local DP shared memory, and the renderer emits only
-        one of the two IPC flags
+      - keep at least 512 GiB free in the host `/dev/shm`; `--ipc=host` uses
+        that tmpfs instead of a private one
       - add `--device /dev/devmm_svm`
-      - add `-v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi`
-      - add `-v /etc/hccn.conf:/etc/hccn.conf` so HCCL can read the RoCE
-        configuration
-      - add `-v /var/log/npu:/var/log/npu`
-      - mount the checkpoint directory read-only at the same path on both
-        nodes, and serve that path instead of the repository id
-      - do not `pkill vllm` inside the container; restart it with `docker
-        restart` so the NPU processes exit with their parent
+      - add `-v /etc/hccn.conf:/etc/hccn.conf` for the HCCL RoCE config, and
+        `-v /var/log/npu:/var/log/npu` for the host-side logs
+      - mount the checkpoint read-only at the same path on both nodes, and
+        serve that path instead of the repository id
+      - restart with `docker restart`, never `pkill vllm`, so the NPU processes
+        exit with their parent
     link:
       label: vLLM Ascend DeepSeek-V4.1-Flash tutorial
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html
@@ -137,7 +133,7 @@ variants:
     hardware_overrides:
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
-        docker_shm_size: "512g"
+        docker_ipc: host
         docker_serve_command: vllm serve
         install:
           pip: false
@@ -151,7 +147,6 @@ variants:
           - '0.97'
           - '--served-model-name'
           - dsv41
-          - Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8
           - '--reasoning-parser'
           - deepseek_v41
           - '--tool-call-parser'
@@ -587,4 +582,5 @@ guide_sections:
        **Decode** tab commands on their respective hosts. Each command starts
        all local DP ranks.
     3. Check the workers' `/health` endpoints, then run the **Router** command
-       and send a request through port 1999.
+       and send requests to the port it binds, shown in the **Router** tab
+       (9050 on A2, 1999 on A3 and 950DT).
