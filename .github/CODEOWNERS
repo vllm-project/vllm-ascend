@@ -316,6 +316,7 @@
 
 # observability
 /vllm_ascend/observability @wenjinhust @djh95
+/vllm_ascend/observability/ms_metrics @wenjinhust @djh95 @ChaseChe77
 
 # profiler
 # /vllm_ascend/profiler
