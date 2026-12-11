@@ -1747,11 +1747,13 @@ that includes that change to get the optimization with the same serving flags.
     - Both roles set `enable_flashcomm1` to `false`; on Prefill this is required
       for compatibility with SWA bounded replay. Prefill sets
       `enable_fused_mc2: 2`, which selects CANN MegaMoE on A2, and
-      `enable_shared_expert_dp: true`. A2 does not support
-      `enable_fused_mc2: 3` (MegaMoE with shared-expert fusion); it fails at
-      startup. Mode `1` selects the legacy dispatch/FFN-combine path and does
-      not enable MegaMoE. Decode does not enable fused MC2 and uses
-      `multistream_overlap_shared_expert` instead.
+      `enable_shared_expert_dp: true`. `enable_fused_mc2: 3` (MegaMoE with
+      shared-expert fusion) is supported on A2 since commit `4320bd804`
+      (PR #24640) but is not part of the validated matrix below; the
+      validated Prefill configuration uses mode `2`. Mode `1` selects the
+      legacy dispatch/FFN-combine path and does not enable MegaMoE. Decode
+      does not enable fused MC2 and uses `multistream_overlap_shared_expert`
+      instead.
     - Both roles use `MooncakeConnectorV2` with
       `"pull_transfer_mode": "batch"`. The default `request` mode can trigger
       `507001` on idle DP-rank dummy-batch graph replay; batch mode was used
@@ -3111,6 +3113,19 @@ to enable local prefix reuse for serving.
     `FULL_DECODE_ONLY` ACL Graph. This configuration has been validated for
     startup, text and image smoke requests, and 16k-input serving; long-context
     and high-concurrency performance has not been qualified.
+
+    !!! warning "EP16 topology scope"
+        Plain MC2 (`MoeDistributeDispatchV2`/`CombineV2`) selects itself on A2
+        once `num_experts_per_device <= 24`, `ep_world_size >= 16`, and the
+        batch fits `mc2_tokens_capacity` — the selector has no topology input.
+        Only the **two-node** EP16 layout above is validated for plain MC2.
+        A **single-host** EP16 layout that spans two HCCS rings (16 NPUs in one
+        Atlas server, e.g. DP2/TP8/EP16 on one chassis) is known to hang with
+        `vector core timeout (507034)` during graph capture
+        ([#20051](https://github.com/vllm-project/vllm-ascend/issues/20051)).
+        On such a layout prefer `enable_fused_mc2: 2` (CANN MegaMoE) or fall
+        back to a smaller EP size; `mc2_comm_alg: "hierarchy"` may also work
+        around it at some throughput cost.
 
     Run this script on both A2 servers. Set `NODE_RANK` to `0` or
     `1` on the corresponding node. Set `NODE0_IP` to the IP address of Node 0 and
