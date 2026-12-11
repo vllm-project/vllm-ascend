@@ -358,6 +358,19 @@ def _require_prefill_metadata(metadata: AscendDSAMetadata) -> AscendDSAPrefillMe
     return metadata.prefill
 
 
+def _dbo_ub_slice(fc):
+    """Absolute token slice of the current micro-batch inside the step (None if not dual-batch)."""
+    try:
+        ub = getattr(fc, "dbo_ubatch_num", None)
+        sl = getattr(fc, "dbo_slices", None)
+        if ub is None or not sl:
+            return None
+        s = sl[int(ub)]
+        return (int(s[0]), int(s[1]))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _require_decode_metadata(metadata: AscendDSAMetadata) -> AscendDSADecodeMetadata:
     assert metadata.decode is not None
     return metadata.decode
@@ -2079,6 +2092,12 @@ class AscendDSAImpl(DSAAttentionImpl):
                 # because dsa_v1 forward splits hidden_states as
                 # [decode | prefill]. See AscendDSAImpl.forward.
                 prefill_offset = attn_metadata[0].num_decode_tokens
+                # DBO: topk_indices_buffer is shared by both micro-batches; the
+                # step-level num_decode_tokens is 0 for pure prefill, so ub0 would
+                # read ub1's indices. Use this micro-batch's absolute start.
+                _ub = _dbo_ub_slice(get_forward_context())
+                if _ub is not None:
+                    prefill_offset = int(_ub[0])
                 prefill_num_tokens = hidden_states.shape[0]
                 if self.skip_topk:
                     compress_topk_idxs = self._get_indexcache_topk_indices(prefill_num_tokens, offset=prefill_offset)
