@@ -18,7 +18,7 @@ The xxx feature is supported since vLLM-Ascend x.x.x / MindIE x.x.x. Through the
 | Core Function | Description |
 |----------|------|
 | Multi-medium awareness | Supports NPU HBM / CPU / Disk three-tier cache hit query, with weighted scoring by medium weight |
-| Dynamic probe interval | Dynamically adjusts the probe period based on NPU AI Cube utilization (20s when busy, 5s when idle) |
+| Dynamic probe interval | Dynamically adjusts the probe period based on NPU AI Core utilization (20s when busy, 5s when idle) |
 
 ### Working Principle (Optional)
 
