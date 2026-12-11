@@ -29,9 +29,12 @@ from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
-from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
-from vllm_ascend.quantization.nz import fp4_packed_nz
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, COMPRESSED_TENSORS_METHOD, dispose_tensor
+from vllm_ascend.ops.fused_moe.routed_experts import (
+    AscendRoutedExperts,  # noqa: F401
+    EplbExpertTensorList,
+)
+from vllm_ascend.quantization.nz import NzCastSpec, fp4_packed_nz
+from vllm_ascend.utils import COMPRESSED_TENSORS_METHOD, dispose_tensor
 
 from ..base import (
     AscendLinearScheme,
@@ -317,7 +320,15 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             )
 
     @staticmethod
-    def get_eplb_weight_views(layer: torch.nn.Module) -> list[torch.Tensor]:
+    def get_eplb_weight_views(layer: torch.nn.Module) -> list:
+        if hasattr(layer, "cann_mega_moe_w13_weight_list"):
+            # EPLB must migrate the same tensors MegaMoe reads after the batched weights are released.
+            return [
+                EplbExpertTensorList(layer.cann_mega_moe_w13_weight_list, NzCastSpec()),
+                EplbExpertTensorList(layer.cann_mega_moe_w2_weight_list, fp4_packed_nz()),
+                layer.cann_mega_moe_w13_weight_scale_list,
+                layer.cann_mega_moe_w2_weight_scale_list,
+            ]
         return [
             layer.w13_weight.transpose(1, 2),
             layer.w2_weight.transpose(1, 2),
@@ -349,13 +360,11 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         # transposes everything below.
         if use_cann_megamoe(get_current_vllm_config()):
             # MegaMoe (FUSED_MC2) on A5 uses the packed FP4 weight format directly
-            layer.cann_mega_moe_w13_weight_list = [
-                torch_npu.npu_format_cast(weight.clone(), ACL_FORMAT_FRACTAL_NZ) for weight in layer.w13_weight.data
-            ]
+            w13_cast = NzCastSpec()
+            w2_cast = fp4_packed_nz()
+            layer.cann_mega_moe_w13_weight_list = [w13_cast.cast(weight.clone()) for weight in layer.w13_weight.data]
 
-            layer.cann_mega_moe_w2_weight_list = [
-                fp4_packed_nz().cast(weight.clone()) for weight in layer.w2_weight.data
-            ]
+            layer.cann_mega_moe_w2_weight_list = [w2_cast.cast(weight.clone()) for weight in layer.w2_weight.data]
             # Checkpoint E8M0 scales are stored as bytes; CANN requires their semantic dtype.
             layer.cann_mega_moe_w13_weight_scale_list = [
                 w13_weight_scale.clone().view(torch.float8_e8m0fnu)

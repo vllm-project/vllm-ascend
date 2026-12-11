@@ -1,11 +1,16 @@
 from unittest.mock import MagicMock, Mock, patch
 
+import numpy as np
 import torch
 import torch.nn as nn
+from vllm.distributed.eplb.rebalance_execute import TransferMetadata, move_from_buffer
 from vllm.model_executor.layers.linear import RowParallelLinear
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
+from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MegamoeSharedExpertFusion, MegamoeSharedWeights
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import (
     AscendW4A4MXFP4DynamicFusedMoEMethod,
     AscendW4A4MXFP4DynamicLinearMethod,
@@ -173,14 +178,9 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
 
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.use_cann_megamoe", return_value=True)
-    @patch(
-        "vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.torch_npu.npu_format_cast",
-        side_effect=lambda weight, _fmt, **_kwargs: weight.clone(),
-    )
-    # The w2 experts go through the shared FP4 recipe, which casts in its own
-    # module and reads torch_npu's FP4 enum there.
     @patch("vllm_ascend.quantization.nz.torch_npu")
-    def test_megamoe_uses_semantic_e8m0_scale_dtype(self, mock_nz_npu, _mock_cast, _mock_use_megamoe, mock_vllm):
+    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4._EXTRA_CTX", use_mega_moe=True)
+    def test_megamoe_exposes_runtime_weights_to_eplb(self, _mock_ctx, mock_nz_npu, _mock_use_megamoe, mock_vllm):
         mock_nz_npu.npu_format_cast.side_effect = lambda weight, _fmt, **_kwargs: weight.clone()
         mock_vllm.return_value = create_mock_vllm_config()
         layer = nn.Module()
@@ -218,6 +218,55 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
                 expected = expected.reshape(expected.shape[0], -1, 2)
                 self.assertEqual(expert_scale.dtype, torch.float8_e8m0fnu)
                 torch.testing.assert_close(expert_scale.view(torch.uint8), expected, rtol=0, atol=0)
+
+        layer.quant_method = AscendFusedMoEMethod(self.scheme, MagicMock())
+        layer.local_num_experts = self.num_experts
+        shared_weights = MegamoeSharedWeights(
+            w1=[torch.ones((2, 4), dtype=torch.uint8)],
+            w2=[torch.ones((4, 1), dtype=torch.uint8)],
+            w1_scale=[torch.ones((2, 1, 2), dtype=torch.uint8)],
+            w2_scale=[torch.ones((4, 1, 2), dtype=torch.uint8)],
+        )
+        layer.ascend_megamoe_shared_fusion = MegamoeSharedExpertFusion(weights=shared_weights)
+        views = AscendRoutedExperts.get_expert_weights(layer)
+        runtime = self.scheme.get_fused_mc2_weights(layer)
+        routed_weights = (runtime.w1, runtime.w2, runtime.w1_scale, runtime.w2_scale)
+        for view, experts in zip(views, routed_weights, strict=True):
+            for exposed, expert in zip(view, experts, strict=True):
+                self.assertIs(exposed, expert)
+
+        raw_views = [view.view(torch.uint8) for view in views]
+        staging_views = [torch.empty_like(view) for view in raw_views]
+        for raw_view, staging in zip(raw_views, staging_views, strict=True):
+            staging[0].copy_(raw_view[1])
+
+        new_indices = np.arange(self.num_experts, dtype=np.int32)
+        received_locally = new_indices == 0
+        new_indices[0] = 1
+        move_from_buffer(
+            expert_weights=raw_views,
+            expert_weights_buffers=staging_views,
+            transfer_metadata=TransferMetadata(
+                is_unchanged=~received_locally,
+                is_received_locally=received_locally,
+                recv_primary_mask=np.zeros(self.num_experts, dtype=bool),
+                recv_count=0,
+                recv_expert_ids=np.empty(0, dtype=np.int32),
+                recv_dst_rows=np.empty(0, dtype=np.int32),
+            ),
+            new_indices=new_indices,
+            ep_rank=0,
+        )
+        for experts in routed_weights:
+            torch.testing.assert_close(experts[0].view(torch.uint8), experts[1].view(torch.uint8))
+
+        casts = mock_nz_npu.npu_format_cast.call_args_list[:: self.num_experts]
+        for staging, cast in zip(staging_views[:2], casts, strict=True):
+            self.assertEqual(staging.nz_cast_spec.cast_kwargs(), cast.kwargs)
+        self.assertIs(runtime.shared_w1, shared_weights.w1)
+        self.assertIs(runtime.shared_w2, shared_weights.w2)
+        self.assertIs(runtime.shared_w1_scale, shared_weights.w1_scale)
+        self.assertIs(runtime.shared_w2_scale, shared_weights.w2_scale)
 
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.use_cann_megamoe", return_value=False)
