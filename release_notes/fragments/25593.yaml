@@ -1,0 +1,4 @@
+pr: 25593
+entries:
+  - category: feature
+    text: Use --kv-cache-dtype mxfp4 to reduce the QSA KV-cache footprint for Qwen3.8-Flash-Next on Ascend 950 with a compatible ModelSlim checkpoint.
