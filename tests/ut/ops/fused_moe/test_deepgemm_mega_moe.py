@@ -44,6 +44,7 @@ def context(backend_module):
         lora_config=None,
         rl_config=SimpleNamespace(enabled=False, sleep_mode_extra_cleanup=False),
         kv_transfer_config=None,
+        enable_optimized_deep_gemm=False,
     )
     group = SimpleNamespace(world_size=8, device_group=object(), cpu_group=object())
     backend.get_current_vllm_config = lambda: config
@@ -251,6 +252,51 @@ def test_target_draft_share_one_allocation_and_keep_layouts(context):
     assert dependency._C.set_dry_run.call_args_list == [call(True), call(False)] * 2
     assert torch.distributed.barrier.call_args_list == [call(group=group.cpu_group)] * 2
     assert torch.npu.synchronize.call_count == 2
+
+
+def test_optimized_deep_gemm_uses_the_pod_activation_and_weight_buffers(context):
+    backend, config, group, original = context
+    config.enable_optimized_deep_gemm = True
+    config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
+    group.world_size = 64
+    item = layer(ep_size=64)
+    pod = MagicMock()
+    pod._C.get_dry_run.return_value = False
+    allocate = original.SymmBuffer.side_effect
+
+    def pod_buffer(*args, input_dtype, **kwargs):
+        assert input_dtype is torch.int8
+        buffer = allocate(*args, **kwargs)
+        capacity, hidden = buffer.x.shape
+        buffer.x_A4 = torch.empty((capacity, hidden // 2), dtype=torch.int8)
+        scales = torch.empty_like(buffer.x_sf)
+        buffer.transform_weights = MagicMock(side_effect=lambda a, b: (a, b))
+        buffer.mhc_outputs = lambda n, use_a4: {
+            "y_fp8": buffer.x[:n],
+            "y_fp8_routed_sf": buffer.x_sf[:n],
+            "y_fp4": buffer.x_A4[:n],
+            "y_routed_sf": scales[:n],
+        }
+        return buffer
+
+    pod.SymmBuffer.side_effect = pod_buffer
+    with patch.dict(sys.modules, {"deep_gemm_pod": pod}):
+        adapter = backend.DeepGemmExperts(item)
+    original.SymmBuffer.assert_not_called()
+    original.transform_weights_for_mega_moe.assert_not_called()
+    adapter.buffer.transform_weights.assert_called_once()
+    call_args = pod.fp8_fp4_mega_moe.call_args
+    assert call_args.args[3] is adapter.buffer
+    assert call_args.kwargs["low_latency"] is True
+    assert call_args.kwargs["y_fp4"].shape == (0, adapter.hidden // 2)
+
+    x = torch.empty((2, adapter.hidden), dtype=torch.bfloat16)
+    fp8, fp8_scale, fp4, fp4_scale = adapter.mx_activation_output(x)
+    assert fp8.data_ptr() == adapter.buffer.x.data_ptr()
+    assert fp8_scale.data_ptr() == adapter.buffer.x_sf.data_ptr()
+    assert fp4.data_ptr() == adapter.buffer.x_A4.data_ptr()
+    assert fp4_scale.shape == (2, adapter.hidden // 64)
+    assert adapter.mega_gate is original.bf16_mega_gate
 
 
 @pytest.mark.parametrize("previous_dry_run", [False, True])
@@ -922,8 +968,8 @@ def test_routed_experts_delivers_mhc_buffers_to_megamoe(draft_route, rows_change
     assert ascend_forward_context._EXTRA_CTX.moe_comm_type is ctx.additional_kwargs["moe_comm_type"]
 
 
-@pytest.mark.parametrize("use_direct_write", [False, True])
-def test_mega_mhc_and_moe_share_one_graph_op(use_direct_write, monkeypatch):
+@pytest.mark.parametrize("activation_format", [None, "fp8", "fp4"])
+def test_mega_mhc_and_moe_share_one_graph_op(activation_format, monkeypatch):
     from torch.fx.experimental.proxy_tensor import make_fx
     from vllm.model_executor.layers.fused_moe.runner import moe_runner
 
@@ -935,11 +981,18 @@ def test_mega_mhc_and_moe_share_one_graph_op(use_direct_write, monkeypatch):
     post = torch.empty_like(pre)
     comb = torch.empty((2, 4, 4), dtype=torch.float32)
     mx = (torch.empty_like(x, dtype=torch.float8_e4m3fn), torch.empty((2, 1), dtype=torch.int16))
+    if activation_format == "fp4":
+        mx += (torch.empty((2, 32), dtype=torch.int8), torch.empty((2, 1), dtype=torch.int16))
+    use_direct_write = activation_format is not None
     input_ids = torch.tensor([10, 20], dtype=torch.int64)
     hidden = torch.full_like(x, 1)
     calls = []
 
-    def producer(*args, out_fp8, out_scale):
+    def producer(*args, out_fp8, out_scale, out_fp4, out_fp4_scale):
+        if activation_format == "fp4":
+            assert out_fp4 is mx[2] and out_fp4_scale is mx[3]
+        else:
+            assert out_fp4 is out_fp4_scale is None
         calls.append("mhc")
         if use_direct_write:
             assert out_fp8 is mx[0] and out_scale is mx[1]
