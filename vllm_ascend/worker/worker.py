@@ -1232,10 +1232,15 @@ class NPUWorker(GPUWorker):
                     # remove_request is a no-op for ids that are already gone.
                     req_states = getattr(self.model_runner, "req_states", None)
                     registered = getattr(req_states, "req_id_to_index", None)
+                    # Covers _warmup*, _context_warmup* and _v2_mixed_warmup*,
+                    # the prefixes the upstream warmup helpers build.
+                    warmup_req_id_prefixes = (
+                        "_warmup",
+                        "_context_warmup",
+                        "_v2_mixed_warmup",
+                    )
                     if isinstance(registered, dict):
-                        for req_id in [
-                            req_id for req_id in registered if req_id.startswith(("_warmup", "_context_warmup"))
-                        ]:
+                        for req_id in [req_id for req_id in registered if req_id.startswith(warmup_req_id_prefixes)]:
                             try:
                                 req_states.remove_request(req_id)
                             except Exception:

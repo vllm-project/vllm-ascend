@@ -675,7 +675,8 @@ class TestNPUWorkerV2(TestBase):
                 req_id_to_index={
                     "_warmup_0_": 0,
                     "_context_warmup_1_": 1,
-                    "real-request": 2,
+                    "_v2_mixed_warmup_2_": 2,
+                    "real-request": 3,
                 },
                 remove_request=MagicMock(),
             )
@@ -696,7 +697,11 @@ class TestNPUWorkerV2(TestBase):
             worker.compile_or_warm_up_model()
 
             released = [call.args[0] for call in worker.model_runner.req_states.remove_request.call_args_list]
-            assert sorted(released) == ["_context_warmup_1_", "_warmup_0_"]
+            assert sorted(released) == [
+                "_context_warmup_1_",
+                "_v2_mixed_warmup_2_",
+                "_warmup_0_",
+            ]
 
 
 class TestNPUWorkerV2WeightUpdate(TestBase):
