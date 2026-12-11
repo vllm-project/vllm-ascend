@@ -564,10 +564,3 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
-
-## HY4 automatic execution paths
-
-HY4 DFly graph capture, CPU-offloaded Decode Engram UVA and supported sparse C8
-CATLASS attention do not require additional-config switches. See
-[HY4 automatic optimization selection](../../developer_guide/hy4_decode_integration.md#automatic-optimization-selection)
-for hardware, layout, dependency and execution-mode requirements.
