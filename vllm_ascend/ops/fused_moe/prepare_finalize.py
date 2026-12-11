@@ -455,6 +455,17 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             and _EXTRA_CTX.max_tokens_across_pcp <= _EXTRA_CTX.max_tokens_across_dp * self.moe_config.dp_size
         )
 
+    def can_use_owner_routes(self) -> bool:
+        # With TP=PCP=1 and DP=EP, DP and EP share the same ranks in order,
+        # so owner routing can reuse the EP gather and reduce-scatter path.
+        return self.can_use_flat_ep() or (
+            getattr(self.moe_config, "tp_size", 0) == 1
+            and getattr(self.moe_config, "dp_size", 0) > 1
+            and getattr(self.moe_config, "pcp_size", 0) == 1
+            and getattr(self.moe_config, "ep_size", 0) == self.moe_config.dp_size
+            and self.lora_context is None
+        )
+
     def prepare_owner_routes(
         self,
         hidden_states: torch.Tensor,
