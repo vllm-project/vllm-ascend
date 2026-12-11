@@ -50,6 +50,9 @@ import vllm_ascend.patch.platform.patch_engram_config  # noqa
 
 import vllm_ascend.patch.platform.patch_example_connector  # noqa
 
+# See the Responses min_tokens entry in vllm_ascend/patch/__init__.py for the PD handoff details.
+import vllm_ascend.patch.platform.patch_responses_min_tokens  # noqa
+
 # ** File: platform/patch_example_connector.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.distributed.ec_transfer.ec_connector.example_connector.ECExampleConnector.start_load_caches`
