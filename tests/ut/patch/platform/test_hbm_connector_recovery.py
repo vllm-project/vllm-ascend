@@ -67,7 +67,12 @@ def test_pool_close_releases_shared_engine_and_rebinds():
     restore_pool = load_method(SENTINEL, None, "_restore_pool_transfers")
     release_pool.__globals__["time"] = time
     calls = Mock()
-    backend = NS(store=calls.store, _store_init_lock=threading.Lock())
+    backend = NS(
+        store=calls.store,
+        _store_init_lock=threading.Lock(),
+        _device_regions={100: 20},
+        _released_regions={100},
+    )
     calls.store.close.return_value = None
     backend.release_for_recovery = lambda: release(backend)
     manager = calls.manager
@@ -99,6 +104,7 @@ def test_pool_close_releases_shared_engine_and_rebinds():
         )
         if name.startswith("release"):
             regions = method([pool, pd], 1)
+            assert not backend._device_regions and not backend._released_regions
         else:
             method(NS(), [pool, pd], regions)
     assert backend.store.engine is manager.transfer_engine

@@ -122,11 +122,7 @@ class Backend(ABC):
         return None
 
     def release_for_recovery(self) -> None:
-        """Release backend resources before an in-place worker recovery.
-
-        Normal shutdown only needs close(); a recovering worker stays alive and
-        must release shared resources before the backend is rebuilt.
-        """
+        """Release backend resources before an in-place worker recovery."""
         self.close()
 
     def ensure_initialized(self) -> None:
