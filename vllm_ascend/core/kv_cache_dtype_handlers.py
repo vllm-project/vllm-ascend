@@ -43,6 +43,19 @@ class Fp8AscendHandler:
         return KVQuantMode.CUSTOM
 
 
+@register_kv_cache_dtype("fp8_ds_mla")
+class Fp8DsMlaAscendHandler:
+    """Expose the native FP8 storage dtype for packed SFA KV cache."""
+
+    name = "fp8_ds_mla"
+
+    def torch_dtype(self) -> torch.dtype:
+        return torch.float8_e4m3fn
+
+    def quant_mode(self) -> KVQuantMode:
+        return KVQuantMode.FP8_PER_TENSOR
+
+
 @register_kv_cache_dtype("int8")
 class Int8AscendHandler:
     """int8 KV cache stored as ``torch.int8`` on Ascend."""

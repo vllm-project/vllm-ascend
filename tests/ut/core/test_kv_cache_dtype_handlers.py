@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The hif8 KV cache dtype registration must expose uint8 storage.
+"""Storage dtype and quantization mode checks for Ascend KV cache handlers.
 
 The whole HIF8 C8 cache layout contract rides on ``--kv-cache-dtype hif8``
 resolving to ``torch.uint8`` (raw HIFLOAT8 bytes, one byte per latent
@@ -12,7 +12,7 @@ wrong dtype and the attention kernel would read garbage.
 import torch
 from vllm.config.cache import KV_CACHE_DTYPES
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
-from vllm.v1.kv_cache_interface import KVQuantMode
+from vllm.v1.kv_cache_interface import KVQuantMode, get_kv_quant_mode
 
 # Importing registers every Ascend handler (including hif8) in the
 # process-global tables the config layer consults.
@@ -33,3 +33,8 @@ def test_hif8_handler_reports_custom_quant_mode():
     assert handler.name == "hif8"
     assert handler.torch_dtype() is torch.uint8
     assert handler.quant_mode() == KVQuantMode.CUSTOM
+
+
+def test_fp8_ds_mla_resolves_to_native_fp8_with_upstream_quant_mode():
+    assert STR_DTYPE_TO_TORCH_DTYPE["fp8_ds_mla"] is torch.float8_e4m3fn
+    assert get_kv_quant_mode("fp8_ds_mla") == KVQuantMode.FP8_PER_TENSOR
