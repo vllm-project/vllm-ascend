@@ -29,6 +29,7 @@ from vllm.models.hy_v4_flash.common.engram import head_range
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_decode_batch, is_prefill_batch
 
 from .attention_metadata import get_flash_attention_metadata
@@ -36,6 +37,40 @@ from .config import is_decode_consumer, uses_decode_fusions, uses_prefill_ops
 
 _CANN_ENGRAM_MAX_TOKENS = 512
 _CANN_RMS_ALIGNMENT = 32
+_ACL_HOST_REG_READONLY = 0x8
+
+
+class _ReadOnlyHostLibrary:
+    """Add the read-only bit to this HY4 instance's host registration only."""
+
+    def __init__(self, library):
+        self._library = library
+
+    def aclrtHostRegisterV2(self, pointer, size, flags):
+        return self._library.aclrtHostRegisterV2(pointer, size, flags | _ACL_HOST_REG_READONLY)
+
+    def __getattr__(self, name):
+        return getattr(self._library, name)
+
+
+class _ReadOnlyRegistration:
+    @property
+    def lib(self):
+        return self._registration_library
+
+    @lib.setter
+    def lib(self, library):
+        # Base constructors bind their runtime here. Wrap it per instance;
+        # never replace a function on the shared CDLL or DeviceOperator.
+        self._registration_library = _ReadOnlyHostLibrary(library)
+
+
+class ReadOnlyHostUvaBuffer(_ReadOnlyRegistration, HostUvaBuffer):
+    """HY4 read-only registration with the inherited private-buffer lifetime."""
+
+
+class ReadOnlySharedUvaBuffer(_ReadOnlyRegistration, SharedUvaBuffer):
+    """HY4 read-only registration with the inherited shared-buffer lifetime."""
 
 
 def decode_e4m3fn(bits: torch.Tensor) -> torch.Tensor:
@@ -482,16 +517,14 @@ class FlashEmbedding(nn.Module):
             if not map_weight:
                 buffer = PageableEngramBuffer(shape, dtype, self._shared_group)
             else:
-                from vllm_ascend.models.deepseek_v41.engram.npu import SharedUvaBuffer
-
-                buffer = SharedUvaBuffer(
+                buffer_cls = ReadOnlySharedUvaBuffer if read_only else SharedUvaBuffer
+                buffer = buffer_cls(
                     shape,
                     dtype,
                     torch.device("npu", torch.npu.current_device()),
                     self._shared_group,
                     f"_host_{leaf}",
                     self,
-                    read_only=read_only,
                 )
             self._host_buffers[leaf] = buffer
             logger.info(
@@ -505,16 +538,14 @@ class FlashEmbedding(nn.Module):
             )
             return buffer.tensor
         if map_weight and shape[0]:
-            from vllm_ascend.models.deepseek_v41.engram.npu import HostUvaBuffer
-
+            buffer_cls = ReadOnlyHostUvaBuffer if read_only else HostUvaBuffer
             try:
-                buffer = HostUvaBuffer(
+                buffer = buffer_cls(
                     shape,
                     dtype,
                     torch.device("npu", torch.npu.current_device()),
                     f"_host_{leaf}",
                     self,
-                    read_only=read_only,
                 )
             except RuntimeError as exc:
                 # HostUvaBuffer cleans up before re-raising registration errors.
@@ -665,7 +696,6 @@ class FlashEmbedding(nn.Module):
         if self.int8:
             return self._prefetch_int8(hashes)
 
-        from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
         from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import gather_flash_engram_rows
 
         weight = self._host_buffers["weight"]

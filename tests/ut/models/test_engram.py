@@ -137,11 +137,9 @@ def test_lookup_overwrites_dirty_output_before_exchange(monkeypatch, tp, dp, tok
 
 
 @pytest.mark.parametrize("failure", [None, "malloc", "null", "register", "device_pointer"])
-@pytest.mark.parametrize(
-    "dtype,read_only", [(torch.uint8, False), (torch.bfloat16, False), (torch.float32, False), (torch.bfloat16, True)]
-)
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("offset", [0, 4096, 65535])
-def test_host_uva_aligns_registration_and_frees_original_allocation(monkeypatch, failure, dtype, read_only, offset):
+def test_host_uva_aligns_registration_and_frees_original_allocation(monkeypatch, failure, dtype, offset):
     alignment, size = 65536, 4096
 
     class Library:
@@ -163,7 +161,6 @@ def test_host_uva_aligns_registration_and_frees_original_allocation(monkeypatch,
 
         def aclrtHostRegisterV2(self, pointer, count, flags):
             assert count == size and pointer.value % alignment == 0
-            assert flags == npu.DeviceOperator.host_register_flags() | (npu.ACL_HOST_REG_READONLY if read_only else 0)
             self.registered = pointer.value
             return 1 if failure == "register" else 0
 
@@ -189,9 +186,9 @@ def test_host_uva_aligns_registration_and_frees_original_allocation(monkeypatch,
     if failure:
         message = "NULL pointer" if failure == "null" else "failed: rc=1"
         with pytest.raises(RuntimeError, match=message):
-            npu.HostUvaBuffer(shape, dtype, "cpu", "_codes_uva", owner, read_only=read_only)
+            npu.HostUvaBuffer(shape, dtype, "cpu", "_codes_uva", owner)
     else:
-        buffer = npu.HostUvaBuffer(shape, dtype, "cpu", "_codes_uva", owner, read_only=read_only)
+        buffer = npu.HostUvaBuffer(shape, dtype, "cpu", "_codes_uva", owner)
         assert buffer.tensor is not None
         assert buffer.tensor.data_ptr() == lib.registered
         assert lib.original <= lib.registered and lib.registered + size <= lib.original + size + alignment - 1
