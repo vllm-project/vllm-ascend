@@ -191,6 +191,26 @@ def test_dispatch_preserves_sharded_pcp_request_count():
     pad.assert_not_called()
 
 
+def test_dispatch_applies_zero_lora_override_during_idle_dummy_run():
+    from vllm_ascend.worker.utils import dummy_run_num_active_loras
+
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        parallel_config=SimpleNamespace(
+            pcp_shard_decode_requests=False,
+            prefill_context_parallel_size=1,
+        ),
+    )
+    manager = SimpleNamespace(vllm_config=config)
+    with patch.object(patch_model_runner, "_dispatch_cg_and_sync_dp", return_value=("desc", None)) as parent:
+        with dummy_run_num_active_loras(0):
+            patch_model_runner.dispatch_cg_and_sync_dp(manager, 1, 1, 1, 4, 1, num_active_loras=5)
+        patch_model_runner.dispatch_cg_and_sync_dp(manager, 1, 1, 1, 4, 1, num_active_loras=5)
+
+    assert parent.call_args_list[0].kwargs["num_active_loras"] == 0
+    assert parent.call_args_list[1].kwargs["num_active_loras"] == 5
+
+
 @pytest.mark.parametrize("is_profiling", [False, True])
 @pytest.mark.parametrize("has_trackers", [False, True])
 def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_profiling, has_trackers):

@@ -35,6 +35,7 @@ from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
+from vllm.lora.layers import LoRAMappingType
 from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
@@ -136,7 +137,11 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.utils import disable_compilation
+from vllm_ascend.worker.utils import (
+    disable_compilation,
+    dummy_run_num_active_loras,
+    get_dummy_run_num_active_loras,
+)
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
@@ -1551,12 +1556,18 @@ class NPUModelRunner(GPUModelRunner):
                 "the profile-run marker, which makes XLite bypass its graph path."
             )
         load_balance_ctx = override_mrv2_in_profile_run(True) if profile_adaptive_tail else nullcontext()
+        # Idle DP / probe dummy runs request num_active_loras=0: keep loaded
+        # adapters intact and dispatch the zero-LoRA graph bucket instead of
+        # max_loras + 1. Profile/capture runs keep num_active_loras=None.
+        zero_lora_dummy = kwargs.get("num_active_loras") == 0 and not is_profile
+        dummy_lora_ctx = dummy_run_num_active_loras(0) if zero_lora_dummy else nullcontext()
         with (
             # Preserve scheduled query tokens before PIECEWISE graph padding.
             self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
             skip_ring_state_update(skip_ring),
             load_balance_ctx,
             recording_ctx,
+            dummy_lora_ctx,
         ):
             output = super()._dummy_run(
                 num_tokens,
@@ -1574,6 +1585,39 @@ class NPUModelRunner(GPUModelRunner):
         # _dummy_run).
         self._finalize_dump_data(dump=False)
         return output
+
+    @contextmanager
+    def maybe_dummy_run_with_lora(
+        self,
+        lora_config,
+        num_scheduled_tokens: np.ndarray,
+        num_sampled_tokens: np.ndarray | None,
+        remove_lora: bool = True,
+        num_active_loras: int = 0,
+        mapping_type: LoRAMappingType = LoRAMappingType.LANGUAGE,
+    ):
+        # vLLM 0.34.0 ignores num_active_loras in GPUModelRunner._dummy_run and
+        # unconditionally rebuilds/tears down warmup LoRAs on every idle DP
+        # step. Mirror upstream main's num_active_loras=0 path on 0.34.0.
+        if vllm_version_is("0.34.0") and get_dummy_run_num_active_loras() == 0:
+            with self.maybe_select_dummy_loras(
+                lora_config,
+                num_scheduled_tokens,
+                mapping_type,
+                num_sampled_tokens,
+                num_active_loras=0,
+            ):
+                yield
+            return
+        with super().maybe_dummy_run_with_lora(
+            lora_config,
+            num_scheduled_tokens,
+            num_sampled_tokens,
+            remove_lora=remove_lora,
+            num_active_loras=num_active_loras,
+            mapping_type=mapping_type,
+        ):
+            yield
 
     def initialize_spec_cpu_length_sync(self) -> None:
         """Initialize model-specific and draft length policies after attention setup."""

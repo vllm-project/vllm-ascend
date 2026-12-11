@@ -11,7 +11,7 @@ from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
-from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace, get_dummy_run_num_active_loras
 
 
 # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
@@ -19,6 +19,9 @@ from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs):
     vllm_config = getattr(cudagraph_manager, "vllm_config", None)
     parallel_config = vllm_config.parallel_config if vllm_config is not None else None
+    override_loras = get_dummy_run_num_active_loras()
+    if override_loras is not None and "num_active_loras" in kwargs:
+        kwargs["num_active_loras"] = override_loras
     if uniform_token_count and parallel_config is not None and parallel_config.pcp_shard_decode_requests:
         # num_tokens is already the largest rank-local count, and each sharded
         # decode request stays whole on one rank.

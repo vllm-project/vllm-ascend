@@ -1,5 +1,6 @@
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 
 import torch
@@ -286,3 +287,20 @@ def disable_compilation(model: torch.nn.Module) -> Iterator[None]:
     finally:
         for module, previous in reversed(previous_states):
             module.do_not_compile = previous
+
+
+_DUMMY_RUN_NUM_ACTIVE_LORAS: ContextVar[int | None] = ContextVar("_DUMMY_RUN_NUM_ACTIVE_LORAS", default=None)
+
+
+@contextmanager
+def dummy_run_num_active_loras(num_active_loras: int | None) -> Iterator[None]:
+    """Scope an explicit num_active_loras override for runtime dummy forwards."""
+    token = _DUMMY_RUN_NUM_ACTIVE_LORAS.set(num_active_loras)
+    try:
+        yield
+    finally:
+        _DUMMY_RUN_NUM_ACTIVE_LORAS.reset(token)
+
+
+def get_dummy_run_num_active_loras() -> int | None:
+    return _DUMMY_RUN_NUM_ACTIVE_LORAS.get()
