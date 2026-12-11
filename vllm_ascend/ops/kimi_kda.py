@@ -48,7 +48,7 @@ from vllm_ascend.ops.head_parallel import (
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
-from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
 )
@@ -58,6 +58,12 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import npu_stream_switch
+
+if HAS_TILELANG:
+    from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import kda_recoverssm_verify
+else:
+    from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _F_PROJ_SHARD_ID = 1
@@ -977,7 +983,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     self.num_spec + 1,
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
-                    store_raw_gate=records.decay_cache is None,
                 )
             else:
                 core_spec = self._run_recurrent(

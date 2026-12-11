@@ -11,12 +11,12 @@ from copy import copy
 from typing import Any
 
 from vllm.config.utils import hash_config
-from vllm.distributed.utils import get_pp_indices
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, UniformTypeKVCacheSpecs, get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
 
 
 def make_block_key(
@@ -28,6 +28,11 @@ def make_block_key(
     if pp_rank:
         raise ValueError("Mooncake PP keys require a layout namespace")
     return f"{model_name}@{block_hash_or_tail}@{head_or_tp_rank}"
+
+
+def stacked_cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
+    digest = layerwise_cp_layout_digest(vllm_config, kv_cache_config, block_sizes)
+    return f"mooncake-cp-v1:{digest}"
 
 
 def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) -> str:
@@ -49,18 +54,11 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
     model = vllm_config.model_config
     partitions = []
     previous_end = 0
-    pcp_size = getattr(parallel, "prefill_context_parallel_size", 1)
+    stage_stride = parallel.tensor_parallel_size * parallel.prefill_context_parallel_size
     for stage in range(parallel.pipeline_parallel_size):
-        if pcp_size > 1:
-            # vLLM 0.33.0 derives the PP stage from rank // TP, ignoring PCP.
-            # Fixed upstream: https://github.com/vllm-project/vllm/pull/65539
-            # TODO: Remove with BaseKVPoolWorker's PP/PCP workaround once vLLM
-            # 0.33.0 support is dropped.
-            start, end = get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
-        else:
-            stage_config = copy(parallel)
-            stage_config.rank = stage * parallel.tensor_parallel_size
-            start, end = model.get_layers_start_end_indices(stage_config)
+        stage_config = copy(parallel)
+        stage_config.rank = stage * stage_stride
+        start, end = model.get_layers_start_end_indices(stage_config)
         if start != previous_end or end <= start:
             raise ValueError("Mooncake PP requires contiguous, nonempty model layer partitions")
         partitions.append((start, end))

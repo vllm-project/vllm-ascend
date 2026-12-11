@@ -67,6 +67,9 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
 WorkerRank = tuple[int, int, int]
 TransferPartition = tuple[int, int, int]
 
+_DONE_MAX_WORKERS = 4
+_DONE_EXECUTOR_IDLE_TIMEOUT = 60.0
+
 
 @dataclass
 class _ReceiveState:
@@ -274,6 +277,13 @@ class SendReqInfo:
     inference_finished: bool = False
     report_finished_sending: bool = True
     error: str | None = None
+    done_executor_address: str | None = None
+
+
+@dataclass
+class _DoneExecutor:
+    executor: ThreadPoolExecutor
+    idle_since: float | None = None
 
 
 class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
@@ -306,6 +316,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             str, tuple[MooncakeTransferMetadataGroups, dict[WorkerRank, dict[str, TransferPartition]]]
         ] = LRUCache(maxsize=self._remote_metadata.maxsize)
         self._sender_executor: ThreadPoolExecutor | None = None
+        self._done_executors: dict[str, _DoneExecutor] = {}
         self._zmq_context: Context | None = None
 
     @property
@@ -1109,7 +1120,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 transfers_by_request.setdefault(request.request_id, []).append(future)
                 pending_tokens = pending_by_request.setdefault(request.request_id, {})
                 pending_tokens.setdefault(batch.remote_rank, {})[batch.layer_name] = request.end_token
-        batches: dict[tuple[str, str, WorkerRank, tuple[Future, ...]], list[tuple[RemoteReqInfo, str | None]]] = {}
+        batches: dict[tuple[str, str, str, WorkerRank, tuple[Future, ...]], list[tuple[RemoteReqInfo, str | None]]] = {}
         for request_id, state in self._reqs_send_state.items():
             transfers = tuple(transfers_by_request.get(request_id, ()))
             pending_tokens = pending_by_request.get(request_id, {})
@@ -1126,20 +1137,48 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     for layer in destination.required_layers
                 )
                 if state.error or complete:
+                    if state.done_executor_address is None:
+                        # All requests to this decoder share its first worker address.
+                        state.done_executor_address = state.destinations[min(state.destinations)].transfer_params[
+                            "completion_address"
+                        ]
                     params = destination.transfer_params
                     # Identical dependencies avoid holding a ready request behind
                     # another request's WRITEs. Completed WRITEs need no waiting.
-                    key = (params["completion_address"], params["consumer_engine_id"], rank, transfers)
+                    key = (
+                        state.done_executor_address,
+                        params["completion_address"],
+                        params["consumer_engine_id"],
+                        rank,
+                        transfers,
+                    )
                     batches.setdefault(key, []).append((destination, state.error))
-        for (_, _, _, transfers), destinations in batches.items():
-            assert self._sender_executor is not None
-            future = self._sender_executor.submit(
+        for (address, _, _, _, transfers), destinations in batches.items():
+            pool = self._done_executors.get(address)
+            if pool is None:
+                pool = _DoneExecutor(
+                    ThreadPoolExecutor(max_workers=_DONE_MAX_WORKERS, thread_name_prefix="MooncakePushDone")
+                )
+                self._done_executors[address] = pool
+            pool.idle_since = None
+            future = pool.executor.submit(
                 self._send_done_after_transfers,
                 [(destination.transfer_params, error) for destination, error in destinations],
                 transfers,
             )
             for destination, _ in destinations:
                 destination.completion = future
+
+    def _retire_idle_done_executors(self, active_addresses: set[str]) -> None:
+        now = time.monotonic()
+        for address, pool in list(self._done_executors.items()):
+            if address in active_addresses:
+                continue
+            if pool.idle_since is None:
+                pool.idle_since = now
+            elif now - pool.idle_since >= _DONE_EXECUTOR_IDLE_TIMEOUT:
+                pool.executor.shutdown(wait=False)
+                del self._done_executors[address]
 
     def _submit_shared_layer_writes(self, shared_names: list[str]) -> None:
         # Wait for D metadata and submit WRITEs while this layer still owns the slot.
@@ -1257,6 +1296,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self.maybe_raise_thread_error()
         results = KVConnectorTransferResults()
         if self.kv_transfer_config.is_kv_producer:
+            active_addresses: set[str] = set()
             for request_id, send_state in list(self._reqs_send_state.items()):
                 if send_state.inference_finished and all(
                     not dest.pending_layers and dest.completion is not None and dest.completion.done()
@@ -1265,6 +1305,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     if send_state.report_finished_sending:
                         results.finished_sending.add(send_state.local_request_id)
                     del self._reqs_send_state[request_id]
+                elif send_state.done_executor_address is not None:
+                    active_addresses.add(send_state.done_executor_address)
+            if self._done_executors:
+                self._retire_idle_done_executors(active_addresses)
         else:
             for kind, request_id, payload in self._drain_completion_events():
                 if request_id in self._finished_requests:
@@ -1326,6 +1370,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         if self._sender_executor is not None:
             self._sender_executor.shutdown(wait=True)
             self._sender_executor = None
+        for pool in self._done_executors.values():
+            pool.executor.shutdown(wait=True, cancel_futures=True)
+        self._done_executors.clear()
         if self._zmq_context is not None:
             self._zmq_context.destroy(linger=0)
             self._zmq_context = None

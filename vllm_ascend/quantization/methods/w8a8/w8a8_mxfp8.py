@@ -49,6 +49,7 @@ from vllm_ascend.utils import (
     maybe_trans_nz,
     maybe_trans_nz_with_scale,
 )
+from vllm_ascend.weight_switch import WeightLoadPartition, WeightSwitchConfig, WeightSwitchLoadState
 
 from ..base import (
     AscendLinearScheme,
@@ -91,6 +92,20 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
         self.group_size = quant_description.get("group_size", 32)
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
+
+    def prepare_layer_for_parallel_weight_load(
+        self,
+        layer: torch.nn.Module,
+        config: WeightSwitchConfig,
+        load_partition: WeightLoadPartition,
+    ) -> WeightSwitchLoadState:
+        state = super().prepare_layer_for_parallel_weight_load(layer, config, load_partition)
+        if config.world_size > 1:
+            # PCP O-proj gathers along K after post-processing. Keep the local
+            # compute weight in ND too, so HCCL can use the same storage without
+            # an NZ-to-ND conversion or a separate communication copy.
+            layer.skip_weight_nz_conversion = True
+        return state
 
     def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
         params_dict = {"weight": torch.empty(output_size, input_size, dtype=torch.float8_e4m3fn)}
@@ -297,9 +312,11 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         target_scale = reshaped_scale.transpose(0, 1)
 
         transposed_weight = padded_weight.transpose(0, 1).contiguous()
+        skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
         layer._mxfp8_gmm_nz_layout = (
             getattr(layer, "_single_group_gmm_nz", False)
             and not getattr(layer, "_fused_preprocess_managed", False)
+            and not skip_weight_nz_conversion
             and _should_trans_nz(transposed_weight)
         )
         if layer._mxfp8_gmm_nz_layout:
@@ -312,7 +329,6 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             # First call: allocate the persistent transformed buffers.
             layer._mxfp8_weight_buf = transposed_weight
             fused_preprocess_managed = getattr(layer, "_fused_preprocess_managed", False)
-            skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
             if not fused_preprocess_managed and not skip_weight_nz_conversion:
                 layer._mxfp8_weight_buf = maybe_trans_nz(layer._mxfp8_weight_buf, **mxfp8_nz().cast_kwargs())
             layer._mxfp8_scale_buf = target_scale.contiguous()
