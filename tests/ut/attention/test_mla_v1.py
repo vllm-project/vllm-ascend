@@ -15,6 +15,7 @@ from vllm.v1.worker.utils import AttentionGroup
 from tests.ut.base import TestBase
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.mla_draft_window import MLADraftWindow
 from vllm_ascend.attention.mla_v1 import (
     AscendMLABackend,
     AscendMLADecodeMetadata,
@@ -29,6 +30,7 @@ from vllm_ascend.attention.mla_v1 import (
     _mla_nope_zero_rope,
 )
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, PreprocessType, mark_fused_preprocess_weights
+from vllm_ascend.compilation.updatable_graph import ContextSource, UpdatableGraph
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
@@ -38,6 +40,45 @@ from vllm_ascend.quantization.methods.w8a8.w8a8fp8_dynamic import AscendW8A8FP8D
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+
+def test_windowed_draft_provider_registers_and_keeps_replay_state():
+    graph = UpdatableGraph()
+
+    def attention(**kwargs):
+        pass
+
+    providers = [
+        MLAParamProvider(
+            layer_name="layer_0",
+            is_draft_model=True,
+            num_tokens=2,
+            draft_window=MLADraftWindow(window_size=7, block_size=4, query_width=2),
+        )
+        for _ in range(2)
+    ]
+    npu = MagicMock()
+    with patch("vllm_ascend.compilation.updatable_graph.torch", SimpleNamespace(npu=npu)):
+        for provider in providers:
+            graph.register_task(attention, {"block_table": None, "atten_mask": None}, provider)
+
+    assert graph.provider_sizes == dict.fromkeys(providers, 1)
+    assert len(graph.provider_sizes) == 2
+    decode = SimpleNamespace(
+        actual_seq_lengths_q=[2],
+        seq_lens_list=[16],
+        block_table=torch.tensor([[5, 7, 11, 13, 17]], dtype=torch.int32),
+    )
+    source = ContextSource({"layer_0": SimpleNamespace(decode=decode)})
+    initial = graph.resolve_tasks(source)
+    decode.seq_lens_list = [4]
+    updated = graph.resolve_tasks(source)
+
+    for name in ("block_table", "atten_mask"):
+        assert initial[0].kwargs[name].data_ptr() != initial[1].kwargs[name].data_ptr()
+        for before, after in zip(initial, updated):
+            assert before.kwargs[name].data_ptr() == after.kwargs[name].data_ptr()
+    torch.testing.assert_close(updated[0].kwargs["block_table"], decode.block_table[:, :3])
 
 
 def test_mla_block_table_uses_actual_native_padding_default():

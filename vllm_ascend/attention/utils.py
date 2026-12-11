@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from importlib import import_module
 from importlib.util import find_spec
+from inspect import Parameter, signature
 from math import prod
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +12,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import torch_npu
+from torch._ops import OpOverload, OpOverloadPacket
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.speculative import SpeculativeConfig
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group, is_v1_kv_transfer_group
@@ -188,6 +190,32 @@ def get_flashmla_ops() -> tuple[Callable, Callable] | None:
     if callable(attention_op) and callable(metadata_op):
         return attention_op, metadata_op
     return None
+
+
+def flashmla_supports_band(ops: tuple[Callable, Callable]) -> bool:
+    """Check the window keyword contract of both FlashMLA APIs.
+
+    Pre-BAND wheels can export both APIs as well. The CANN PyTorch operator
+    packets have generic Python signatures, so use their registered schemas.
+    """
+    for op in ops:
+        if isinstance(op, OpOverloadPacket):
+            op = getattr(op, "default", op)
+        if isinstance(op, OpOverload):
+            keywords = {argument.name for argument in op._schema.arguments}
+        else:
+            try:
+                parameters = signature(op).parameters
+            except (TypeError, ValueError):
+                return False
+            keywords = {
+                name
+                for name, parameter in parameters.items()
+                if parameter.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+            }
+        if not {"win_left", "win_right"} <= keywords:
+            return False
+    return True
 
 
 def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:

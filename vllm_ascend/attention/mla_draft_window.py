@@ -6,7 +6,8 @@ from dataclasses import dataclass
 import torch
 
 
-@dataclass
+# Graph providers key this mutable replay state by identity.
+@dataclass(eq=False)
 class MLADraftWindow:
     """Prepare the same right-aligned KV window for every query in a draft block."""
 

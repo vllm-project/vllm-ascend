@@ -62,6 +62,7 @@ from vllm_ascend.attention.utils import (
     apply_prefill_as_decode_mask,
     ascend_chunked_prefill_workspace_size,
     enabling_mlapo,
+    flashmla_supports_band,
     get_quant_flashmla_ops,
     is_dcp_enabled,
     maybe_save_kv_layer_to_connector,
@@ -1391,7 +1392,11 @@ class AscendMLAImpl(MLAAttentionImpl):
         # gathers only distinct TP heads, as _dcp_all_gather_fragments does.
         pcp_size = get_pcp_group().world_size if dcp_size > 1 else 1
         query_gather_size = max(1, dcp_size // pcp_size)
-        return self.num_heads * query_gather_size in MLA_FLASH_SUPPORTED_Q_HEADS and get_flashmla_ops() is not None
+        if self.num_heads * query_gather_size not in MLA_FLASH_SUPPORTED_Q_HEADS:
+            return False
+        ops = get_flashmla_ops()
+        # This selection fixes the physical KV layout before allocation.
+        return ops is not None and (self.sliding_window is None or flashmla_supports_band(ops))
 
     def _v_up_proj(self, x):
         # Convert from (N, B, L)/(N, B, 1, L) to (N, B, L)
