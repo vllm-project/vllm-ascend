@@ -39,7 +39,9 @@ import catlass.execution as catlass_exec
 import catlass.tla as tla
 from catlass.base_dsl.core import BaseDSL
 from filelock import FileLock
-from vllm.logger import logger
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 _FAST_INDEX_DIRNAME = "vllm-ascend-fast-index-v1"
 _LOCKS_DIRNAME = "vllm-ascend-locks-v1"

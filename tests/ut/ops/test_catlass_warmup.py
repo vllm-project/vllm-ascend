@@ -205,9 +205,53 @@ def test_resolve_local_shard_topology(monkeypatch):
     )
     assert _resolve_local_shard_topology(pcp_worker) == (5, 8)
 
-    # DP=8 (local=8), TP=1 -> 8 local shards
+    # DP=8 (local=8), TP=1 with pre-offset local_rank -> 8 local shards
     dp_worker = SimpleNamespace(
         local_rank=3,
         vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(world_size=1, data_parallel_size_local=8)),
     )
     assert _resolve_local_shard_topology(dp_worker) == (3, 8)
+
+    # DP=8 (local=8), TP=1 where each DP engine exposes local_rank=0 + data_parallel_rank_local
+    for dp_idx in range(8):
+        dp_engine_worker = SimpleNamespace(
+            local_rank=0,
+            vllm_config=SimpleNamespace(
+                parallel_config=SimpleNamespace(
+                    world_size=1,
+                    data_parallel_size_local=8,
+                    data_parallel_rank_local=dp_idx,
+                )
+            ),
+        )
+        assert _resolve_local_shard_topology(dp_engine_worker) == (dp_idx, 8)
+
+
+def test_is_catlass_warmup_enabled_handles_enforce_eager_and_env(monkeypatch):
+    from vllm_ascend.ops.catlass.warmup import _is_catlass_warmup_enabled
+
+    monkeypatch.delenv("VLLM_CATLASS_WARMUP", raising=False)
+    # Prefill with --enforce-eager auto-clears enable_jit_warmup=False in vLLM,
+    # but CATLASS CPU precompilation should still run by default.
+    eager_prefill = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=True),
+            kernel_config=SimpleNamespace(enable_jit_warmup=False),
+        )
+    )
+    assert _is_catlass_warmup_enabled(eager_prefill) is True
+
+    # Non-eager worker respects explicit enable_jit_warmup=False unless overridden by env.
+    non_eager_disabled = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=False),
+            kernel_config=SimpleNamespace(enable_jit_warmup=False),
+        )
+    )
+    assert _is_catlass_warmup_enabled(non_eager_disabled) is False
+
+    monkeypatch.setenv("VLLM_CATLASS_WARMUP", "1")
+    assert _is_catlass_warmup_enabled(non_eager_disabled) is True
+
+    monkeypatch.setenv("VLLM_CATLASS_WARMUP", "0")
+    assert _is_catlass_warmup_enabled(eager_prefill) is False

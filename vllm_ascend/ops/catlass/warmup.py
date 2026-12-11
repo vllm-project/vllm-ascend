@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch_npu
 from vllm.config import CUDAGraphMode
-from vllm.logger import logger
+from vllm.logger import init_logger
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.catlass_qli import (
@@ -51,6 +51,8 @@ from vllm_ascend.attention.catlass_qsfa import (
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.worker import NPUWorker
+
+logger = init_logger(__name__)
 
 
 def _flatten_groups(items: Any) -> Iterable[Any]:
@@ -655,6 +657,17 @@ def _resolve_local_shard_topology(worker: NPUWorker) -> tuple[int, int]:
         dev_count = 1
     num_shards = max(1, min(dev_count, world_size * dp_local))
     local_rank = max(0, int(getattr(worker, "local_rank", 0) or 0))
+    # DP engines with assigned physical devices can each expose local_rank=0.
+    # Include the local DP index while also accepting workers whose local_rank
+    # has already been shifted by the DP engine's device offset.
+    dp_rank_local = getattr(par_cfg, "data_parallel_rank_local", None)
+    if dp_rank_local is None:
+        dp_rank_local = getattr(par_cfg, "data_parallel_index", None)
+    if dp_rank_local is None:
+        dp_rank_local = getattr(par_cfg, "data_parallel_rank", None)
+    if dp_local > 1 and dp_rank_local is not None:
+        workers_per_dp = max(1, num_shards // dp_local)
+        local_rank = (int(dp_rank_local) % dp_local) * workers_per_dp + local_rank % workers_per_dp
     return local_rank % num_shards, num_shards
 
 
@@ -687,12 +700,32 @@ def run_sharded_warmup_tasks(
     return pass1_count, pass2_count, t1 - t0, t2 - t1
 
 
+def _is_catlass_warmup_enabled(worker: NPUWorker) -> bool:
+    """Return whether startup CATLASS precompilation should run."""
+    raw = os.environ.get("VLLM_CATLASS_WARMUP", "").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    # vLLM's `--enforce-eager` unconditionally resets
+    # `kernel_config.enable_jit_warmup = False` to skip torch.compile / GPU
+    # autotuning, whereas CATLASS TLA kernels still require CPU `hivmc-a5`
+    # compilation in eager Prefill (PCP) mode. Only skip on
+    # `enable_jit_warmup=False` when not auto-cleared by `enforce_eager`.
+    model_cfg = getattr(worker.vllm_config, "model_config", None)
+    enforce_eager = bool(getattr(model_cfg, "enforce_eager", False))
+    if not enforce_eager:
+        kernel_config = getattr(worker.vllm_config, "kernel_config", None)
+        if not getattr(kernel_config, "enable_jit_warmup", True):
+            return False
+    return True
+
+
 def warmup_catlass_kernels(worker: NPUWorker) -> None:
     """Precompile and populate in-memory caches for CATLASS QSFA and QLI kernels."""
     if getattr(worker, "_catlass_kernels_warmed_up", False):
         return
-    kernel_config = getattr(worker.vllm_config, "kernel_config", None)
-    if not getattr(kernel_config, "enable_jit_warmup", True):
+    if not _is_catlass_warmup_enabled(worker):
         return
 
     fusion = get_ascend_config().ascend_fusion_config
