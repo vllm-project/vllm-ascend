@@ -49,23 +49,8 @@ class Glm5NextKDAPrefillBuffers:
             rows = self._copy_prefix(self.active_rows, packed[offset_count:])
         metadata.kda_prefill_query_start_loc = offsets
         metadata.kda_prefill_rows = rows
-        return self._bind_state(metadata)
-
-    def rebind(self, metadata):
-        if metadata.non_spec_prefill_metadata is None:
-            return metadata
-
-        # A group can build its own metadata at capture and reuse another group's
-        # build at replay. Both paths must publish this group's device addresses.
-        metadata.kda_prefill_query_start_loc = self._copy_prefix(self.offsets, metadata.kda_prefill_query_start_loc)
-        if metadata.kda_prefill_rows is not None:
-            metadata.kda_prefill_rows = self._copy_prefix(self.active_rows, metadata.kda_prefill_rows)
-        return self._bind_state(metadata)
-
-    def _bind_state(self, metadata):
         indices = metadata.prefill_state_indices
         has_initial_state = metadata.prefill_has_initial_state
-        rows = metadata.kda_prefill_rows
         count = indices.numel() if rows is None else rows.numel()
         staged_indices = self.state_indices.narrow(0, 0, count)
         staged_flags = self.has_initial_state.narrow(0, 0, count)
@@ -90,10 +75,6 @@ class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMeta
     def build(self, *args, **kwargs):
         metadata = self._attach_pcp_permutation(super().build(*args, **kwargs))
         return self._kda_prefill_buffers.prepare(metadata)
-
-    def update_block_table(self, metadata, blk_table, slot_mapping=None, graph_state_updates=None):
-        metadata = super().update_block_table(metadata, blk_table, slot_mapping, graph_state_updates)
-        return self._kda_prefill_buffers.rebind(metadata)
 
 
 class Glm5NextGDNHostMetadataBackend(AscendGDNHostMetadataBackend):

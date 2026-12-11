@@ -21,11 +21,10 @@ The shared policy in `kda_prefill_policy.py` admits batches with 2, 4, 8, 16,
 32 or 64 local heads and positive request lengths. It uses the sequence bounds
 after any PCP gather and compaction of empty sequences. The GLM KDA layer
 selects TileLang and reuses the prefill token offsets and host chunk indices
-from batch metadata. Each GLM builder refreshes its persistent offsets,
-active rows, state indices and initial-state flags. Cache groups that reuse
-batch metadata copy the offsets and row map and stage the state views after
-binding their block tables. The compiled PIECEWISE split runs KDA on each
-invocation with the current batch metadata. All admitted batches use precompiled
+from batch metadata. Each GLM cache group builds its own metadata and refreshes
+the builder's persistent offsets, active rows, state indices and initial-state
+flags. The compiled PIECEWISE split runs KDA on each invocation with the
+current batch metadata. All admitted batches use precompiled
 `npu_chunk_kda_fwd_prepare`.
 Single requests use the fixed-length interface. Multi-request batches supply
 host sequence boundaries and chunk indices, including for ragged requests.
@@ -90,7 +89,8 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q \
 pytest -q tests/e2e/pull_request/one_card/test_tilelang_integration.py -k kda_prefill
 ```
 
-The A5 test compares the GLM operator with CANN for a ragged batch with one
-continued request. It checks exact equality of the BF16 output and the
-entire padded FP32 state cache and verifies that prefill uses a compiled
-TileLang launcher.
+The A5 test captures the compiled PIECEWISE segments around GLM KDA and
+replays them with different compact lengths and metadata contents. It
+checks stable buffer addresses, exact equality with CANN for the BF16
+output and the entire padded FP32 cache, and reuse of the warmed TileLang
+launcher.

@@ -7,11 +7,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from vllm_ascend.attention.gdn_attn_builder import (
-    AscendGDNHostMetadataBuilder,
-    GDNCausalConv1dMetadata,
-    GDNPrefillMetadata,
-)
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
 from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextKDAPrefillBuffers
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder, Glm5NextPCPMetadataMixin
 from vllm_ascend.models.glm5next.recoverssm_metadata import (
@@ -150,63 +146,6 @@ def test_glm_build_attaches_permutation_and_kda_offsets(builder_cls, base_cls, o
     assert live.kda_prefill_rows.tolist() == [1]
     assert live.kda_prefill_state_indices.tolist() == [12]
     assert live.kda_prefill_has_initial_state.tolist() == [True]
-
-
-def test_glm_follower_compacts_state_after_block_table_update():
-    builder = Glm5NextGDNHostMetadataBuilder.__new__(Glm5NextGDNHostMetadataBuilder)
-    builder.supports_update_block_table = True
-    builder.use_full_cuda_graph = False
-    builder._spec_conv_indices = builder._conv_output_buffer = None
-    device = torch.device("cpu")
-    builder._kda_prefill_buffers = Glm5NextKDAPrefillBuffers(3, device)
-    builder.vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none")
-    )
-    starts = torch.tensor([0, 64, 64, 129], dtype=torch.int32)
-    slots = torch.tensor([11, 12, 13], dtype=torch.int32)
-    flags = torch.tensor([True, False, True])
-    chunk = SimpleNamespace(cu_seqlens_host=(0, 64, 64, 129), cu_seqlens_kern=(0, 64, 129))
-    batch = SimpleNamespace(
-        gdn_num_reqs=3,
-        num_prefills=2,
-        num_decodes=0,
-        prefill_query_start_loc=starts,
-        non_spec_query_start_loc=starts,
-        prefill_state_indices=slots,
-        prefill_has_initial_state=flags,
-        spec_sequence_masks=None,
-        spec_decode_metadata=None,
-        non_spec_decode_metadata=None,
-        non_spec_prefill_metadata=GDNPrefillMetadata(GDNCausalConv1dMetadata(starts, slots[:, None], flags), chunk),
-    )
-    capture_chunk = SimpleNamespace(cu_seqlens_host=(0, 65, 129, 129), cu_seqlens_kern=(0, 65, 129))
-    captured = builder._kda_prefill_buffers.prepare(
-        SimpleNamespace(
-            **(
-                vars(batch)
-                | {"non_spec_prefill_metadata": replace(batch.non_spec_prefill_metadata, chunk=capture_chunk)}
-            )
-        )
-    )
-    metadata = Glm5NextKDAPrefillBuffers(3, device).prepare(batch)
-    block_table = torch.tensor([[21], [22], [23]], dtype=torch.int32)
-    with (
-        patch.object(builder, "_ensure_conv_index_buffers"),
-        patch.object(builder, "_ensure_conv_output_buffer"),
-    ):
-        follower = builder.update_block_table(metadata, block_table, graph_state_updates=[])
-        refreshed = builder.update_block_table(metadata, block_table + 10, graph_state_updates=[])
-
-    for field in ("query_start_loc", "rows", "state_indices", "has_initial_state"):
-        name = f"kda_prefill_{field}"
-        address = getattr(captured, name).data_ptr()
-        assert getattr(metadata, name).data_ptr() != address
-        assert getattr(follower, name).data_ptr() == getattr(refreshed, name).data_ptr() == address
-    assert refreshed.kda_prefill_query_start_loc.tolist() == [0, 64, 129]
-    assert refreshed.kda_prefill_rows.tolist() == [0, 2]
-    assert refreshed.kda_prefill_state_indices.tolist() == [31, 33]
-    assert refreshed.kda_prefill_has_initial_state.tolist() == [True, True]
-    assert metadata.kda_prefill_state_indices.tolist() == [11, 13]
 
 
 def test_replicated_decode_skips_permutation_until_prefill():
