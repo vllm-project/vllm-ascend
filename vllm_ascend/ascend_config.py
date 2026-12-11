@@ -1391,9 +1391,9 @@ class AscendConfig:
     def _validate_sparse_sfa_fp4_hardware(self) -> None:
         if not self.enable_sparse_sfa_fp4:
             return
-        from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
+        from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
-        if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
+        if not get_current_hardware_profile().supports(HardwareCapability.SFA_PACKED_FP4_CACHE):
             raise NotImplementedError(
                 "--kv-cache-dtype fp4 requires the packed FP4 SFA operator, which is not supported by "
                 "the current hardware profile."
