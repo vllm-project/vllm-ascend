@@ -657,7 +657,7 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
    # (ranks on this host x (global_segment_size + local_buffer_size
    #  [+ offload/staging buffer, if enabled])) / 2MB (+ headroom).
    # e.g. 8 ranks x 25GB segments = 102400 pages; 200000 (~400GB) is the
-   # generic default used by the launch scripts below and covers a typical
+   # generic default used by the Mooncake launch scripts above and covers a typical
    # 8-rank A2 node with headroom.
    echo 200000 > /proc/sys/vm/nr_hugepages
 
@@ -673,10 +673,11 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
    export MC_STORE_USE_HUGEPAGE=1
    ```
 
-   **Note:** the example launch scripts in this page reserve pages with `echo 200000 > /proc/sys/vm/nr_hugepages` **and** export `MC_STORE_USE_HUGEPAGE=1` in their A2 / A3-RoCE branch. Both steps are required: reserving pages alone is not enough — without `MC_STORE_USE_HUGEPAGE=1` Mooncake still allocates segments from regular 4KB pages and the reserved pages go unused. The scripts' `echo` line runs inside the container, so it assumes a privileged container (or host execution); without privileges it fails with `Permission denied` and no pages are reserved.
+   **Note:** the two Mooncake-scenario launch scripts above reserve pages with `echo 200000 > /proc/sys/vm/nr_hugepages` **and** export `MC_STORE_USE_HUGEPAGE=1` in their A2 / A3-RoCE branch. Both steps are required: reserving pages alone is not enough — without `MC_STORE_USE_HUGEPAGE=1` Mooncake still allocates segments from regular 4KB pages and the reserved pages go unused. The scripts' `echo` line runs inside the container, so it assumes a privileged container (or host execution); without privileges it fails with `Permission denied` and no pages are reserved — and with the switch set but no reserved pool, segment allocation fails at startup (the store does not fall back to 4KB pages), so complete the host reservation first. The Memcache-scenario scripts below reserve pages for Memcache and intentionally do not set this Mooncake-only switch.
 
    **Caveats:**
 
+   - This whole mechanism requires a Mooncake build with hugepage store support (upstream `v0.3.14` or later; `2MB` / `512MB` / `1GB` page sizes are all available there). Earlier upstream releases do not recognize `MC_STORE_USE_HUGEPAGE` at all: the variable is silently ignored, segments stay on 4KB pages, and the reserved pages go unused — the #21406-style registration instability returns.
    - The SSD offload staging buffer only joins the HugeTLB path when `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` is also set (Mooncake [PR #5816](https://github.com/kvcache-ai/Mooncake/pull/5816)).
    - `kvpool_envcheck` (A2 `MEM-001`) only verifies free 2MB huge pages, not whether `MC_STORE_USE_HUGEPAGE` is set — a passing envcheck does not guarantee huge pages are actually used.
    - The store also honors `MC_STORE_HUGEPAGE_SIZE` (2MB / 512MB / 1GB page sizes; the cleanup guidance above also clears residual 1GB pages).
