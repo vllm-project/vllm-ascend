@@ -138,6 +138,8 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
     """Fixed per-request FP32 ring containing raw keys and gate scores."""
 
     align_kv_cache_with_mamba = False
+    # Let the Ascend binder delegate container conversion to this layer.
+    use_kv_cache_binding = True
 
     def __init__(
         self,

@@ -45,13 +45,33 @@ def test_glm_tail_binding_keeps_registered_tensor_and_wraps_model_cache():
     assert layer.kv_cache[0] is tensor
 
 
-def test_bind_kv_cache_preserves_materialized_attention_tuple() -> None:
-    """Tuple K/V views must not enter tensor-only upstream attention hooks."""
+@pytest.mark.parametrize("use_binding", [False, True])
+def test_bind_kv_cache_to_layers_honors_layer_opt_in(use_binding) -> None:
+    layer_name = "model.layers.0.self_attn"
+    layer = _TensorOnlyAttentionLayer()
+    layer.use_kv_cache_binding = use_binding
+    allocated = torch.zeros(2, 1, 4)
+    registered = {layer_name: allocated}
+
+    patch_bind_kv_cache.bind_kv_cache_to_layers(registered, {layer_name: layer})
+
+    assert registered[layer_name] is allocated
+    assert layer.bind_called is use_binding
+    if use_binding:
+        assert layer.kv_cache.shape == (2, 4)
+        assert layer.kv_cache.data_ptr() == allocated.data_ptr()
+    else:
+        assert layer.kv_cache is allocated
+
+
+@pytest.mark.parametrize("container_type", [list, tuple])
+def test_bind_kv_cache_preserves_materialized_attention_views(container_type) -> None:
+    """K/V views must not enter tensor-only hooks without opting in."""
     layer_name = "model.layers.0.self_attn"
     layer = _TensorOnlyAttentionLayer()
     key_cache = torch.zeros(2, 16, 1, 8)
     value_cache = torch.zeros(2, 16, 1, 8)
-    allocated = (key_cache, value_cache)
+    allocated = container_type((key_cache, value_cache))
 
     patch_bind_kv_cache.bind_kv_cache_to_layers(
         {layer_name: allocated},
