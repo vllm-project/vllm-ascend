@@ -1606,11 +1606,31 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             prepared_metadata_ids.add(id(main_metadata))
             return
 
+        candidate_slots = _compact_qsa_width(layer) - 3
+        geometry = None
+        if request_plan.union_batches and not self.uses_c8_cache():
+            # Share a schedule only across layers using the same local heads and paged KV layout.
+            context = self.vllm_config.compilation_config.static_forward_context
+            for name in layer_names:
+                if attn_metadata.get(name) is not main_metadata:
+                    continue
+                member = context.get(name)
+                cache = getattr(member, "kv_cache", None)
+                if not _qsa_cache_is_bound(cache) or not cache or _compact_qsa_width(member) - 3 != candidate_slots:
+                    geometry = None
+                    break
+                kv_heads, layout = resolve_qsa_kv_layout(cache[0])
+                current = (member.num_heads, kv_heads, member.head_dim, layout)
+                if geometry is not None and geometry != current:
+                    geometry = None
+                    break
+                geometry = current
         main_metadata.qsa_request_plan = prepare_qsa_union_batches(
             request_plan,
             compressed_metadata.seq_lens,
             main_metadata.block_table,
-            candidate_slots=_compact_qsa_width(layer) - 3,
+            candidate_slots=candidate_slots,
+            geometry=geometry,
         )
         self._prepare_request_layout(layer, main_metadata, attn_metadata)
         prepared_metadata_ids.add(id(main_metadata))
