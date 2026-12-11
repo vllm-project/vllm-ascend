@@ -1154,17 +1154,6 @@ class NPUWorker(GPUWorker):
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()
 
-        if not self.model_runner.is_pooling_model:
-            # Warm up sampler buffers at max batch after capture_model() empty_cache (vllm#62560).
-            max_num_reqs = min(
-                self.scheduler_config.max_num_seqs,
-                self.scheduler_config.max_num_batched_tokens,
-            )
-            _, sample_hidden_states = self.model_runner._dummy_run(num_tokens=max_num_reqs, skip_eplb=True)
-            if get_pp_group().is_last_rank:
-                self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
-            del sample_hidden_states
-
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
         # pre-specified) so that peak_activation_memory etc. are available.
