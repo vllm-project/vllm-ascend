@@ -735,21 +735,6 @@ jobs:
             test -s test_case_map.json
             du -h test_case_map.json
 
-        # TEMP: keep the generated map and coverage package for inspection.
-        - name: Upload generated coverage map
-          continue-on-error: true
-          uses: actions/upload-artifact@v7
-          with:
-            name: test-case-map-${{ inputs.coverage-file-suffix || 'main' }}-${{ inputs.vllm }}
-            path: |
-              test_case_map.json
-              coverage.tar
-              coverage_version.txt
-              coverage/
-              all-coverage/
-            if-no-files-found: error
-            retention-days: 7
-
         - name: Record current release coverage branch
           run: |
             python3 - <<'PY'
