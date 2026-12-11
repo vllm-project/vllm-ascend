@@ -4,6 +4,7 @@
 import contextlib
 import os
 import threading
+import time
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -42,10 +43,6 @@ def _dbo_graph_probe(mode, num_tokens):
 
         if not fr.enabled():
             return
-        import time
-
-        import torch
-
         fr.event(
             "GRAPH_MODE",
             mode=str(mode),
@@ -251,11 +248,15 @@ class AscendUBatchWrapper(UBatchWrapper):
                 # in the thread if this torch_npu build does not expose it.
                 current_blas_handle = getattr(torch.npu, "current_blas_handle", None)
                 if current_blas_handle is None:
-                    raise RuntimeError("torch.npu.current_blas_handle is not available in this torch_npu build")
-                with torch.npu.stream(ubatch_context.compute_stream):
-                    _ = current_blas_handle()
-                with torch.npu.stream(ubatch_context.comm_stream):
-                    _ = current_blas_handle()
+                    logger.warning(
+                        "[DBO-CAP] torch.npu.current_blas_handle is not available; "
+                        "skipping the CUDA BLAS-handle warm-up on this build"
+                    )
+                else:
+                    with torch.npu.stream(ubatch_context.compute_stream):
+                        _ = current_blas_handle()
+                    with torch.npu.stream(ubatch_context.comm_stream):
+                        _ = current_blas_handle()
                 logger.info("[DBO-CAP] thread %s: before ubatch_context (barrier/event wait)", ubatch_id)
                 with ubatch_context:
                     if abort_event.is_set():
@@ -274,7 +275,7 @@ class AscendUBatchWrapper(UBatchWrapper):
                 _record_thread_error(ubatch_id, exc)
 
         compute_stream = ubatch_metadata[0].context.compute_stream
-        num_tokens = ubatch_metadata[0].num_tokens + ubatch_metadata[1].num_tokens
+        num_tokens = sum(m.num_tokens for m in ubatch_metadata)
 
         # Ubatches will manually manage the forward context, so we override
         # it to None here so we can have it restored correctly later
@@ -501,7 +502,7 @@ class AscendUBatchWrapper(UBatchWrapper):
                 ubatch_threads.append(thread)
                 thread.start()
             with contextlib.suppress(Exception):
-                self.ready_barrier.wait()  # Wait for both threads to be ready
+                self.ready_barrier.wait(timeout=60.0)  # avoid an unbounded hang
             ubatch_metadata[0].context.cpu_wait_event.set()
             join_timeout = float(os.getenv("DBO_DIAG_JOIN_TIMEOUT_S", "300") or 300)
             for thread in ubatch_threads:
@@ -738,7 +739,7 @@ class AscendUBatchWrapper(UBatchWrapper):
                 return self.cudagraph_wrapper(*args, **kwargs)
 
         attn_metadata = forward_context.attn_metadata
-        num_tokens = (ubatch_slices[0].token_slice.stop - ubatch_slices[0].token_slice.start) * 2
+        num_tokens = sum(s.token_slice.stop - s.token_slice.start for s in ubatch_slices)
         input_ids = kwargs["input_ids"]
         positions = kwargs["positions"]
         intermediate_tensors = kwargs["intermediate_tensors"]

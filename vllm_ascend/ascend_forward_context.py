@@ -406,7 +406,7 @@ def create_ascend_forward_context(
 
     if ubatch_slices and ubatch_slices[ubatch_num]:
         token_slice = ubatch_slices[ubatch_num].token_slice
-        positions = positions[: ubatch_slices[0].num_tokens + ubatch_slices[1].num_tokens]
+        positions = positions[: sum(s.num_tokens for s in ubatch_slices)]
 
         update_cos_sin(positions)
         cos_slice, sin_slice = get_cos_and_sin_slice()

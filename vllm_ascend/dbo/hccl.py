@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import time
 
+import torch
+
 
 def _fr():
     try:
@@ -55,8 +57,6 @@ def hccl_begin(op, x, *, group="TP", layer=None, do_comm=True):
     if not _enabled():
         return None
     try:
-        import torch
-
         ts = time.time()
         capturing = bool(torch.npu.is_current_stream_capturing())
         ev = None
@@ -73,8 +73,6 @@ def hccl_end(ctx, *, op=None, x=None):
     if ctx is None or not _enabled():
         return
     try:
-        import torch
-
         ev, ts, capturing, group, layer, op0, shape0, nbytes0, do_comm = ctx
         fr = _fr()
         ms = None

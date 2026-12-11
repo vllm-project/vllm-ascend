@@ -2740,10 +2740,9 @@ class NPUModelRunner(GPUModelRunner):
                     copy_len = (num_tokens + tp - 1) // tp if enable_sp() else num_tokens
                 else:
                     copy_len = (
-                        ((self.ubatch_slices[0].num_tokens + tp - 1) // tp)
-                        + ((self.ubatch_slices[1].num_tokens + tp - 1) // tp)
+                        sum((s.num_tokens + tp - 1) // tp for s in self.ubatch_slices)
                         if enable_sp()
-                        else (self.ubatch_slices[0].num_tokens + self.ubatch_slices[1].num_tokens)
+                        else sum(s.num_tokens for s in self.ubatch_slices)
                     )
                     intermediate_tensor_size = next(iter(self.intermediate_tensors.tensors.values())).size(0)
                     if intermediate_tensor_size < copy_len:
