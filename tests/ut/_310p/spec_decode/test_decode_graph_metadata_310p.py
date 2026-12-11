@@ -52,7 +52,8 @@ def test_decode_capture_retains_only_recorded_metadata(is_vllm_034, warmup_kwarg
         draft_logits=None,
         sample_draft=MagicMock(return_value=draft_tokens),
         _prepare_eplb_forward=MagicMock(),
-        _run_model=MagicMock(return_value=(hidden_states, hidden_states)),
+        # A mock would retain warmup metadata in its call history.
+        _run_model=lambda *_: (hidden_states, hidden_states),
         _build_draft_attn_metadata=build_metadata,
     )
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=2, num_reqs=2)
