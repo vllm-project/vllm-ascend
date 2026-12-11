@@ -38,6 +38,9 @@ def test_delayed_pods_use_their_jobs_scripts(tmp_path):
             check=True,
         )
         outputs = dict(line.split("=", 1) for line in (tmp_path / output).read_text().splitlines())
+        script_dir = tmp_path / outputs["script_dir"]
+        staged_files = {path.name for path in script_dir.iterdir() if path.is_file()}
+        assert {"run.sh", "download_archive.sh", "bisect_args.sh", "collect_download.py"} <= staged_files
         manifest = template.render(script_dir=outputs["script_dir"], profile_env={}, log_prefix="/logs")
         lws, _service = yaml.safe_load_all(manifest)
         manifests.append((job, lws["spec"]["leaderWorkerTemplate"]))
