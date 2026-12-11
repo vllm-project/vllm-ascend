@@ -12,6 +12,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
@@ -150,6 +151,10 @@ class AscendHYV4FlashAttention(nn.Module):
             quant_config=quant,
             prefix=f"{prefix}.kv_b_proj",
         )
+        if vllm_config.model_config.quantization == "ascend" and not isinstance(
+            self.kv_b_proj.quant_method, UnquantizedLinearMethod
+        ):
+            raise ValueError("HY4 Flash ModelSlim requires FLOAT kv_b_proj for absorbed MLA weights")
         self.linear_gate = ColumnParallelLinear(
             hidden, heads * self.value_dim, bias=False, quant_config=quant, prefix=f"{prefix}.linear_gate"
         )

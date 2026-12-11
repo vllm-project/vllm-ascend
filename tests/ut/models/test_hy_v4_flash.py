@@ -11,14 +11,26 @@ from torch import nn
 
 pytest.importorskip("vllm.models.hy_v4_flash.common.model")
 
+from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.model_executor.models.extract_hidden_states import basic_cache
 from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashForCausalLM
 
 from vllm_ascend.models.hy_v4_flash import attention
 from vllm_ascend.models.hy_v4_flash.engram import FlashNgramHashState
-from vllm_ascend.models.hy_v4_flash.model import AscendHYV4FlashForCausalLM, validate_runtime
+from vllm_ascend.models.hy_v4_flash.model import (
+    AscendHYV4FlashForCausalLM,
+    AscendHYV4FlashVLForConditionalGeneration,
+    preserve_expert_clamp,
+    validate_runtime,
+)
+from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp
 from vllm_ascend.ops.hy_v4_flash import gated_engram_update, gather_cache, hash_ngrams, lookup_norm, sparse_mla
+from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
+from vllm_ascend.quantization.methods.registry import get_scheme_class
 
 
 class _TupleLinear(nn.Linear):
@@ -27,6 +39,13 @@ class _TupleLinear(nn.Linear):
 
 
 class TestHYV4Flash(unittest.TestCase):
+    def setUp(self):
+        self.ascend = SimpleNamespace(enable_fused_mc2=0, multistream_overlap_shared_expert=False)
+        for target in ("vllm_ascend.models.hy_v4_flash.model", "vllm_ascend.ops.fused_moe.moe_mlp"):
+            mocked = patch(f"{target}.get_ascend_config", return_value=self.ascend)
+            mocked.start()
+            self.addCleanup(mocked.stop)
+
     def test_attention_rejects_unimplemented_geometry_before_allocation(self):
         for changed in ({"kv_lora_rank": 128}, {"gated_mla": False}, {"full_nope": True}):
             fields = dict(
@@ -230,7 +249,7 @@ class TestHYV4Flash(unittest.TestCase):
         self.assertEqual(loaded[0][1].data_ptr(), weight.data_ptr())
         self.assertEqual(loaded[0][1].dtype, torch.float8_e4m3fn)
 
-    def test_runtime_accepts_fp8_but_rejects_unimplemented_features(self):
+    def test_runtime_accepts_supported_weights_but_rejects_unimplemented_features(self):
         config = SimpleNamespace(
             model_config=SimpleNamespace(enforce_eager=True, dtype=torch.bfloat16, quantization="fp8"),
             parallel_config=SimpleNamespace(
@@ -254,5 +273,94 @@ class TestHYV4Flash(unittest.TestCase):
         for feature in ("speculative_config", "kv_transfer_config"):
             with self.subTest(feature=feature), patch.object(config, feature, object()), self.assertRaises(ValueError):
                 validate_runtime(config)
-        with patch.object(config.model_config, "quantization", "ascend"), self.assertRaises(ValueError):
+        for recipe, group in (("W4A8_MXFP", 32), ("W4A4_MXFP4", 32), ("W4A8_MXFP", 16), ("W8A8_DYNAMIC", 32)):
+            quant = SimpleNamespace(quant_description={"model_quant_type": recipe, "group_size": group})
+            with (
+                self.subTest(recipe=recipe, group=group),
+                patch.object(config, "quant_config", quant),
+                patch.object(config.model_config, "quantization", "ascend"),
+            ):
+                if group == 32 and recipe in ("W4A8_MXFP", "W4A4_MXFP4"):
+                    validate_runtime(config)
+                else:
+                    with self.assertRaises(ValueError):
+                        validate_runtime(config)
+        self.ascend.enable_fused_mc2 = 2
+        with self.assertRaises(ValueError):
             validate_runtime(config)
+
+    def test_modelslim_resolves_mixed_recipes_and_preserves_clamped_activation(self):
+        # Exercise the public mapper/config and MLP dispatcher. Substitute
+        # matrix/quantization compute on CPU; keep the actual gate/up clamp.
+        prefix = "model.layers.1"
+        for recipe in ("W4A8_MXFP", "W4A4_MXFP4"):
+            for model_class in (AscendHYV4FlashForCausalLM, AscendHYV4FlashVLForConditionalGeneration):
+                description = {
+                    "model_quant_type": recipe,
+                    "group_size": 32,
+                    f"{prefix}.self_attn.q_a_proj.weight": "W8A8_MXFP8",
+                    f"{prefix}.self_attn.kv_a_proj_with_mqa.weight": "W8A8_MXFP8",
+                    f"{prefix}.self_attn.kv_b_proj.weight": "FLOAT",
+                    f"{prefix}.mlp.shared_experts.gate_proj.weight": "W8A8_MXFP8",
+                    f"{prefix}.mlp.shared_experts.up_proj.weight": "W8A8_MXFP8",
+                    **{
+                        f"{prefix}.mlp.experts.0.{proj}.weight": recipe
+                        for proj in ("gate_proj", "up_proj", "down_proj")
+                    },
+                }
+                quant = AscendModelSlimConfig(description)
+                configure_quant_config(quant, model_class)
+                root = "language_model." if model_class is AscendHYV4FlashVLForConditionalGeneration else ""
+                runtime = SimpleNamespace(
+                    quant_config=quant,
+                    kernel_config=SimpleNamespace(linear_backend="torch"),
+                    model_config=SimpleNamespace(
+                        hf_config=SimpleNamespace(model_type="hy_v4_flash_vl" if root else "hy_v4_flash"),
+                        hf_text_config=None,
+                    ),
+                    parallel_config=SimpleNamespace(enable_eplb=False),
+                )
+                linear = LinearBase.__new__(LinearBase)
+                nn.Module.__init__(linear)
+                routed = RoutedExperts.__new__(RoutedExperts)
+                nn.Module.__init__(routed)
+                routed.moe_config = SimpleNamespace()
+                with self.subTest(recipe=recipe, model=model_class.__name__):
+                    with (
+                        patch("vllm.config.vllm._current_vllm_config", runtime),
+                        patch("vllm_ascend.quantization.methods.base.get_current_hardware_profile") as profile,
+                    ):
+                        profile.return_value.supports_weight_format.return_value = True
+                        for name in ("self_attn.fused_qkv_a_proj", "mlp.shared_experts.gate_up_proj"):
+                            method = quant.get_quant_method(linear, f"{root}{prefix}.{name}")
+                            self.assertIsInstance(method.quant_method, get_scheme_class("W8A8_MXFP8", "linear"))
+                        self.assertIsInstance(
+                            quant.get_quant_method(linear, f"{root}{prefix}.self_attn.kv_b_proj"),
+                            UnquantizedLinearMethod,
+                        )
+                        routed.quant_method = quant.get_quant_method(routed, f"{root}{prefix}.mlp.experts")
+                        mlp = SimpleNamespace(experts=SimpleNamespace(routed_experts=routed))
+                        preserve_expert_clamp(mlp)
+                    scheme = routed.quant_method.quant_method
+                    self.assertIsInstance(scheme, get_scheme_class(recipe, "moe"))
+                    values = torch.tensor([[20.0, -20.0, 30.0, -30.0]], dtype=torch.bfloat16)
+                    inputs = SimpleNamespace(
+                        activation=MoEActivation.SILU,
+                        swiglu_limit=10.0,
+                        quant=SimpleNamespace(is_quant=True),
+                        lora_context=None,
+                    )
+
+                    def silu(value):
+                        gate, up = value.chunk(2, -1)
+                        return torch.nn.functional.silu(gate) * up
+
+                    expected = silu(torch.tensor([[10.0, -20.0, 10.0, -10.0]], dtype=torch.bfloat16))
+                    with (
+                        patch.object(scheme, "apply_gmm1", return_value=values),
+                        patch("torch_npu.npu_swiglu", side_effect=silu, create=True),
+                        patch.object(scheme, "apply_act_quant", side_effect=lambda _, x: (x, None)),
+                        patch.object(scheme, "apply_gmm2", side_effect=lambda _, x, scale: x),
+                    ):
+                        actual, _ = apply_moe_mlp(inputs, scheme)
+                    torch.testing.assert_close(actual, expected)

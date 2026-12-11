@@ -18,6 +18,9 @@ from vllm.models.hy_v4_flash.common.vl_model import HYV4FlashVLProcessingInfo
 from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashForCausalLM, HYV4FlashModel
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import AscendW4A4MXFP4DynamicFusedMoEMethod
+from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
 
@@ -32,6 +35,8 @@ def validate_runtime(config):
         raise ValueError("The minimal HY4 Flash implementation requires --enforce-eager")
     if config.speculative_config is not None or config.kv_transfer_config is not None:
         raise ValueError("This HY4 Flash implementation supports colocated autoregressive serving only")
+    if get_ascend_config().enable_fused_mc2:
+        raise ValueError("HY4 Flash minimal serving requires additional_config.enable_fused_mc2=0")
     if (
         parallel.pipeline_parallel_size != 1
         or parallel.prefill_context_parallel_size != 1
@@ -40,10 +45,17 @@ def validate_runtime(config):
         raise ValueError("HY4 Flash minimal serving requires PP=PCP=DCP=1")
     if parallel.use_sequence_parallel_moe or parallel.enable_eplb or parallel.enable_dbo:
         raise ValueError("HY4 Flash minimal serving does not enable sequence parallelism, EPLB or DBO")
-    if model.dtype != torch.bfloat16 or model.quantization not in (None, "fp8"):
-        raise ValueError("HY4 Flash requires BF16 compute with BF16 or block-FP8 weights")
+    if model.dtype != torch.bfloat16 or model.quantization not in (None, "fp8", "ascend"):
+        raise ValueError("HY4 Flash requires BF16 compute with BF16, block-FP8 or ModelSlim MXFP4 weights")
     if model.quantization == "fp8" and tuple(config.quant_config.weight_block_size or ()) != (128, 128):
         raise ValueError("HY4 Flash requires 128x128 block-FP8 checkpoint scales")
+    if model.quantization == "ascend":
+        description = config.quant_config.quant_description
+        if (
+            description.get("model_quant_type") not in ("W4A8_MXFP", "W4A4_MXFP4")
+            or description.get("group_size", 32) != 32
+        ):
+            raise ValueError("HY4 Flash ModelSlim requires W4A8_MXFP or W4A4_MXFP4 with group size 32")
     if config.cache_config.cache_dtype not in ("auto", "bfloat16"):
         raise ValueError("HY4 Flash minimal serving uses BF16 KV cache")
     storage = config.engram_config
@@ -62,6 +74,26 @@ class _ClampedMXFP8MoE(AscendW8A8MXFP8DynamicFusedMoEMethod):
         # Use the shared explicit activation/clamp path. The fused MXFP8 SiLU
         # path has no pre-SiLU clamp argument, which changes this model's math.
         return False
+
+
+class _ClampedW4A8MoE(AscendW4A8MXFPDynamicFusedMoEMethod):
+    # Keep the public GMM/quantization methods, with explicit pre-SiLU clamp.
+    fused_activations: frozenset[str] = frozenset()
+
+
+class _ClampedW4A4MoE(AscendW4A4MXFP4DynamicFusedMoEMethod):
+    fused_activations: frozenset[str] = frozenset()
+
+
+def preserve_expert_clamp(mlp):
+    method = mlp.experts.routed_experts.quant_method
+    scheme = getattr(method, "quant_method", None)
+    if isinstance(scheme, AscendFp8BlockFusedMoEMethod):
+        scheme.mxfp8_method = _ClampedMXFP8MoE()
+    elif isinstance(scheme, AscendW4A8MXFPDynamicFusedMoEMethod):
+        method.quant_method = _ClampedW4A8MoE()
+    elif isinstance(scheme, AscendW4A4MXFP4DynamicFusedMoEMethod):
+        method.quant_method = _ClampedW4A4MoE()
 
 
 class AscendFlashDecoderLayer(HYV4DecoderLayer):
@@ -87,9 +119,7 @@ class AscendFlashDecoderLayer(HYV4DecoderLayer):
         self.mlp = (HYV4FlashFeedForward if dense else HYV4FlashMoE)(config, quant_config, f"{prefix}.mlp")
         self.block_type = "feedforward" if dense else "moe"
         if not dense and config.swiglu_limit > 0:
-            scheme = getattr(self.mlp.experts.routed_experts.quant_method, "quant_method", None)
-            if isinstance(scheme, AscendFp8BlockFusedMoEMethod):
-                scheme.mxfp8_method = _ClampedMXFP8MoE()
+            preserve_expert_clamp(self.mlp)
         self.hc_attn_layer = HYV4HCLayer(config, self.layer_idx, prefix=f"{prefix}.hc_attn_layer")
         self.hc_mlp_layer = HYV4HCLayer(config, self.layer_idx, prefix=f"{prefix}.hc_mlp_layer")
         self.ihc_attn_boundary = self.ihc_mlp_boundary = None
