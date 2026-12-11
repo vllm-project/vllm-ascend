@@ -372,6 +372,7 @@ def compiled_replay_model(monkeypatch, request, replay_cpu_kernel):
 
     model = DeepseekV41Model.__new__(DeepseekV41Model)
     torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(vision_n_layers=0)
     model.hc_mult = 1
     model.use_sequence_parallel = request.param
     model._mtp_hidden_buffer = None
