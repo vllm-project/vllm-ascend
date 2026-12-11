@@ -118,7 +118,8 @@ class MemoryBackend:
         if self.fail_copy:
             return -1
         for gva, address, size in zip(gvas, addresses, sizes):
-            ctypes.memmove(gva if direction == 0 else address, address if direction == 0 else gva, size)
+            dst, src = (gva, address) if direction == 0 else (address, gva)
+            ctypes.memmove(int(dst), int(src), int(size))
         return 0
 
 

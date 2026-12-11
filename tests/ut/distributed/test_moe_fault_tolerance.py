@@ -98,12 +98,16 @@ def test_mc2_elastic_info_stays_dense_and_keeps_its_address():
     assert manager.get_elastic_info().data_ptr() == address
 
 
-def test_mega_moe_retry_synchronizes_before_leaving_quarantine():
+@pytest.mark.parametrize("instruction", ["retry", "scale_down"])
+def test_mega_moe_retry_synchronizes_before_leaving_quarantine(instruction):
     sentinel = object.__new__(WorkerSentinel)
-    sentinel.worker = SimpleNamespace(vllm_config=object())
+    sentinel.worker = SimpleNamespace(vllm_config=object(), rank=0)
+    sentinel._requires_restart = False
     sentinel.worker_faulted = True
     sentinel.reset_device = Mock()
-    request = object()
+    sentinel._agree_retry_and_release_transfers = Mock(return_value=(False, False, ([], [])))
+    sentinel._restore_after_retry = Mock()
+    request = SimpleNamespace(request_id="recovery-test", instruction=instruction)
 
     def synchronize_while_quarantined():
         retry.assert_called_once_with(request)

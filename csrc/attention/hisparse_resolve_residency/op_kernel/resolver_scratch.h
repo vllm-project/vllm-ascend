@@ -6,7 +6,7 @@
 namespace vllm_ascend::hisparse {
 // SIMT kernels must reserve DCache space out of the UB capacity reported by
 // GetCoreMemSize before declaring local memory via SetLocalMemorySize (the
-// same pattern as k2q_csr / scatter_nd_update_sk on this target).
+// same pattern as scatter_nd_update_sk on this target).
 inline constexpr uint64_t kResolverDcacheReserveBytes = 32 * 1024;
 // Host-side static upper bound: A5 reports 256 KiB of UB per AIV, minus the
 // DCache reservation. Used only where the platform API is unavailable.
@@ -97,6 +97,15 @@ HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint
     uint64_t lower = union_rows + 1;
     uint64_t upper = 1;
     while (upper <= union_rows) upper <<= 1;
+    // Grow power-of-2 hash table up to 16384 when UB easily allows it while
+    // keeping >= 36 KiB extra scratch for 512/1024-wide vectorized kernels.
+    // Eliminates 50% load-factor collisions on small-union shapes (e.g. MTP0/draft).
+    constexpr uint64_t kPreferredExtraBytes = 36 * 1024;
+    constexpr uint64_t kMaxAutoPow2Hash = 16384;
+    while (upper < kMaxAutoPow2Hash &&
+           resolver_arch22_scratch_bytes(hot, upper << 1) + kPreferredExtraBytes <= ub_budget) {
+        upper <<= 1;
+    }
     // The caller already validated that lower fits; keep the largest usable hash.
     while (lower < upper) {
         const uint64_t middle = (lower + upper + 1) / 2;

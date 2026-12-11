@@ -67,6 +67,15 @@ class EngramOffloadConfig:
         return self
 
 
+def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    if vllm_config is None:
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none() or _INIT_VLLM_CONFIG
+    kernel_config = getattr(vllm_config, "kernel_config", None)
+    return getattr(kernel_config, "moe_backend", None) == "deep_gemm_mega_moe"
+
+
 def is_mega_moe_supported() -> bool:
     """Whether the megamoe op is available at runtime.
 
@@ -646,6 +655,7 @@ class AscendConfig:
             "enable_mlapo": true,
             "mlapo_keep_prefill_weights": false,
             "msmonitor_use_daemon": false,
+            "torch_npu_profiler_with_stack": false,
             "enable_transpose_kv_cache_by_block": true,
             "weight_nz_mode": 1,
             "fp8_mode": "mxfp8",
@@ -813,6 +823,10 @@ class AscendConfig:
     # existing memory-saving behavior).
     mlapo_keep_prefill_weights: bool = False
     msmonitor_use_daemon: bool = False
+    # Opt in to torch_npu.profiler's with_stack (operator-level call stacks) in
+    # addition to with_modules. Off by default because of its time overhead;
+    # only takes effect when profiler_config.torch_profiler_with_stack is true.
+    torch_npu_profiler_with_stack: bool = False
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
@@ -835,7 +849,6 @@ class AscendConfig:
     xlite_graph_config: XliteGraphConfig = dataclasses.field(default_factory=lambda: XliteGraphConfig())
     finegrained_tp_config: FinegrainedTPConfig = dataclasses.field(default_factory=lambda: FinegrainedTPConfig())
     scheduler_config: SchedulerConfig = dataclasses.field(default_factory=lambda: SchedulerConfig())
-    # Still factory-injected: construction depends on vllm_config.
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
@@ -878,11 +891,6 @@ class AscendConfig:
             # with the shared expert fused into the operator.
             self.megamoe_shared_expert_fusion = self.enable_fused_mc2 == 3
             self._megamoe_supported = importlib.util.find_spec("cann_ops_transformer") is not None
-            if self.enable_fused_mc2 == 3 and not self._megamoe_supported:
-                logger.warning_once(
-                    "enable_fused_mc2=3 requires the cann_ops_transformer package; "
-                    "MegaMoe (and its shared-expert fusion) will be disabled."
-                )
             self.enable_fused_mc2 = 1
         else:
             raise ValueError(
@@ -1043,11 +1051,18 @@ class AscendConfig:
         if fallback_for_swiglu_limits:
             self.enable_fused_mc2 = 0
             logger.warning_once("Disabling fused MC2 because per-layer SwiGLU limits require regular MoE.")
-        if self.enable_fused_mc2 == 1 and self.multistream_overlap_shared_expert:
+        if self.megamoe_shared_expert_fusion and not self._megamoe_supported and not is_deepgemm_mega_moe_requested(vc):
+            logger.warning_once(
+                "enable_fused_mc2=3 requires the cann_ops_transformer package; "
+                "MegaMoe (and its shared-expert fusion) will be disabled."
+            )
+        if (
+            self.enable_fused_mc2 == 1 or is_deepgemm_mega_moe_requested(vc)
+        ) and self.multistream_overlap_shared_expert:
             self.multistream_overlap_shared_expert = False
             logger.warning_once(
-                "enable_fused_mc2 and multistream_overlap_shared_expert "
-                "cannot be enabled at the same time. Setting multistream_overlap_shared_expert to False."
+                "Fused MoE is incompatible with multistream_overlap_shared_expert. "
+                "Setting multistream_overlap_shared_expert to False."
             )
         if self.enable_fused_mc2 == 1 and self._megamoe_supported and not self._is_megamoe_supported_by_config(vc):
             self.enable_fused_mc2 = 0
@@ -1757,6 +1772,11 @@ class FinegrainedTPConfig:
             self.qkv_iproj_tensor_parallel_size,
             self.gproj_tensor_parallel_size,
         ]
+        if any(size > 1 for size in module_tp_sizes) and vc.parallel_config.pipeline_parallel_size > 1:
+            raise ValueError(
+                "finegrained_tp_config is not supported with pipeline_parallel_size > 1. "
+                "Set pipeline_parallel_size to 1 or disable fine-grained TP."
+            )
         for module_tp_size in module_tp_sizes:
             # If it is a dense model, then expert parallel is not needed,
             # and data parallel is also not needed. If the data parallel size is set
@@ -2249,6 +2269,9 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
             unknown_keys,
         )
         kwargs = {k: v for k, v in kwargs.items() if k not in unknown_keys}
+
+    if is_deepgemm_mega_moe_requested(vllm_config):
+        kwargs["enable_fused_mc2"] = 3
 
     new_config = AscendConfig(  # type: ignore[call-arg]
         scheduler_config=sched,
