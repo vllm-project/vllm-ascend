@@ -852,17 +852,17 @@ jobs:
       - name: Select A5 tests
         id: scope-a5
         # Temporarily keep A5 allocation opt-in while runner capacity is limited.
-        if: contains(github.event.pull_request.labels.*.name, 'ready-a5') && needs.pre-commit.outputs.src == 'true'
+        if: contains(github.event.pull_request.labels.*.name, 'ready-a5') && (needs.pre-commit.outputs.src == 'true' || needs.pre-commit.outputs.ci_pipeline_logic == 'true')
         run: |
           git config --global --add safe.directory /__w/vllm-ascend/vllm-ascend
           pip install regex
           python3 .github/workflows/scripts/select_tests.py \
             --curated a5 \
-            --runner-label-override linux-aarch64-a5-4
+            --runner-label-override linux-aarch64-a5-wlcb002-4
 
-      - name: Set no-tests output for A5 when not requested or source paths unchanged
+      - name: Set no-tests output for A5 when not requested or relevant paths unchanged
         id: noop-a5
-        if: ${{ !contains(github.event.pull_request.labels.*.name, 'ready-a5') || needs.pre-commit.outputs.src != 'true' }}
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'ready-a5') || (needs.pre-commit.outputs.src != 'true' && needs.pre-commit.outputs.ci_pipeline_logic != 'true') }}
         run: |
           {
             echo "has_tests=false"
