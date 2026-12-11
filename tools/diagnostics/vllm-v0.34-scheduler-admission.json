@@ -1,0 +1,9 @@
+{
+  "base_commit": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+  "target": "vllm/v1/core/sched/scheduler.py",
+  "original_schedule_ast_sha256": "bc1a5cd80636746c202c9f52df3889ddfffacfa5fe70f5e806fdd75b25ee1de2",
+  "patched_schedule_ast_sha256": "7fc8c9dcd1f3bac94c462ddd0f838a350a8fa4b2b691bf7cd69b4883425a11a9",
+  "original_file_sha256": "8f5bd5d0a4ee344d23466fdb842716042673f6c9a081d5c80bae565a9d514b41",
+  "patched_file_sha256": "d7ebbfe2019db750a332d9c76e1775c87a4834c49fb2c64a0defa35677348d6d",
+  "patch": "vllm-v0.34-scheduler-admission.patch"
+}
