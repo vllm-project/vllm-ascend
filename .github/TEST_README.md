@@ -93,14 +93,13 @@ test_selector.py (coverage + AST) ──► recommended pytest targets
 | `.github/workflows/scripts/test_selector.py` | Recommends tests from coverage data and the PR diff (AST based) |
 | `.github/workflows/scripts/select_tests.py` | Routes test targets to runners and emits the matrix |
 | `.github/workflows/scripts/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, partitions |
+| `.github/workflows/scripts/a5_tests.yaml` | A5-only allowlist: exact routes and curated A5 membership |
 | `.github/workflows/scripts/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |
 | `.github/workflows/scripts/runner_label.json` | Defines runner labels, chip types, NPU count, and image tags |
 
 `runner_mapping` maps test paths to default logical partitions such as
-`a3-2` or `a3-4`. After selection, skip filtering, and containment-aware
-deduplication, `pinned_routes` can move selected files into dedicated logical
-partitions without changing their technical directory structure. A file-level
-pin also applies when only one of its `::nodeid` targets is selected. If both a
+`a3-2` or `a3-4`. An exact path in `a5_tests.yaml` takes precedence over the
+patterns and also applies to the file's `::nodeid` targets. If both a
 bare file and one of its nodeids are selected, the bare file wins to prevent
 duplicate execution. Each entry in `partition` selects an exact key from
 `runner_label.json` and sets the load-balanced group count.
@@ -111,7 +110,7 @@ GitHub jobs render them as `a3-2 card-(part 1-3)` while the numeric
 
 Workflows that temporarily reroute selected tests can use
 `--runner-label-override` with an exact label from `runner_label.json`. This
-override is applied after pinned routes, has the highest priority, and creates
+override is applied after routing, has the highest priority, and creates
 a transient single-shard partition for that invocation.
 
 ## `select_tests.py` Modes
@@ -137,12 +136,11 @@ branch's pinned `.github/vllm-main-verified.commit` for the static checks
 | `curated_tests` | Named test lists selected via `--curated <name>` |
 | `skip_tests` | Test files removed from any selection after scanning |
 | `runner_mapping` | Regex patterns mapping test paths to logical partitions |
-| `pinned_routes` | Files moved to dedicated partitions after selection |
 | `partition` | Logical partition → runner label + load-balanced group count |
 
 `estimated_times.yaml` holds per-test estimated seconds for load-balanced
-partitioning. It is a separate file so timing-only PRs do not trigger the
-full suite; changes to `test_config.yaml` still do.
+partitioning. Changes to it or to `a5_tests.yaml` do not force full-suite
+selection; changes to `test_config.yaml` still do.
 
 ## Runner Routing
 
@@ -163,7 +161,7 @@ All E2E tests run on NPU. E2E routing is determined by the `runner_mapping` patt
 | `tests/e2e/pull_request/two_card/_310p/` | 310P NPU x2 |
 | `tests/e2e/pull_request/four_card/_310p/` | 310P NPU x4 |
 
-Individual files pinned by their own pattern (for example A5-only tests routed to `a5-4`) take precedence over the directory rows. `tests/e2e/pull_request/eight_card/` has no routing rule and holds no test files. The rendered documentation keeps the user-facing copy of these rules in `docs/source/developer_guide/contribution/ci.md`.
+Individual overrides and A5-only allowlist entries take precedence over the directory rows. `tests/e2e/pull_request/eight_card/` has no routing rule and holds no test files. The rendered documentation keeps the user-facing copy of these rules in `docs/source/developer_guide/contribution/ci.md`.
 
 ## Adding a New UT Test
 
@@ -181,9 +179,7 @@ No configuration change is needed: the precision-testing recommendation and `--a
 
 2. Add one line for the file under `estimated_times:` in `estimated_times.yaml`. A rough estimate in seconds is enough. `coverage.py` fails the `select-tests` job when a PR E2E test file has no entry.
 
-3. For a test that runs only on A5, add a `runner_mapping` rule with `default: a5-4` and append the file to `curated_tests.a5` in `test_config.yaml`.
-
-The directory decides the default runner. The routing metadata needs no other change.
+3. For a test that runs only on A5, append its file path under `a5_only` in `a5_tests.yaml`. That entry routes the test to `a5-4` and includes it in the curated A5 suite without a separate `runner_mapping` rule.
 
 ## Adding a Curated Suite
 
@@ -196,7 +192,8 @@ curated_tests:
 ```
 
 Then run it with `select_tests.py --curated a5` (optionally combined with
-`--runner-label-override`).
+`--runner-label-override`). For the `a5` suite, `curated_tests.a5` is for
+additional shared tests that keep their normal routing outside this suite.
 
 ## Running Selective Tests Locally
 

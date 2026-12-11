@@ -110,14 +110,12 @@ To run a nightly multi-node model test locally, follow [Multi-node CI tests](./m
 
 ### Add a test to the PR suite
 
-Place the file in the directory for its hardware and name it `test_*.py`. CI picks it up from the test tree, and no routing metadata needs to change.
+Place the file in the directory for its card count and name it `test_*.py`. CI picks it up from the test tree.
 
 Then register it in the CI metadata, in the same pull request:
 
 - **Every new file under `tests/e2e/pull_request/`** needs one line under `estimated_times:` in [`.github/workflows/scripts/estimated_times.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/estimated_times.yaml). The value is the run time in seconds. A rough estimate is enough: CI divides the tests of each runner into balanced groups by this value, and a daily workflow replaces it with the measured time. A PR E2E test file without an entry fails the configuration check in the `select-tests` job.
-- **A test that runs only on A5 (Ascend 950)** needs two entries in [`.github/workflows/scripts/test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/test_config.yaml). The directory defaults route `one_card` to A2 and `two_card` and `four_card` to A3, so without these entries the test is scheduled on the wrong hardware:
-    - A `runner_mapping` rule for the file with `default: a5-4`, with a comment that says why the test needs A5.
-    - The file path appended to `curated_tests.a5`, so that it is part of the A5 suite.
+- **A test that runs only on A5 (Ascend 950)** also needs its file path under `a5_only` in [`.github/workflows/scripts/a5_tests.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/a5_tests.yaml). This routes the file to `a5-4` and includes it in the curated A5 suite. No per-file routing rule is needed, and editing the allowlist does not force full-suite selection.
 - Do not add entries for files under `tests/ut/`. They run on CPU and are not divided by time.
 - Leave the entries of other test files alone. The daily workflow owns their measured values.
 

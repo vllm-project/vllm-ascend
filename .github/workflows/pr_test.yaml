@@ -294,6 +294,7 @@ jobs:
               # Requires a run-enabling label, but stays out of ci_pipeline so
               # ready-precise is not escalated to the full suite.
               - '.github/workflows/scripts/test_selector.py'
+              - '.github/workflows/scripts/a5_tests.yaml'
               - '!**/*.md'
               # Comment-only patch catalog; editing it does not affect runtime code.
               - '!vllm_ascend/patch/__init__.py'
@@ -330,6 +331,7 @@ jobs:
               - 'pyproject.toml'
             ci_pipeline_config:
               # Pure data files — also in WAIVABLE_GITHUB_PATHS.
+              - '.github/workflows/scripts/a5_tests.yaml'
               - '.github/workflows/scripts/runner_label.json'
               - '.github/workflows/scripts/csrc_cache_targets.json'
             # Paths the recommender does not map onto CPU UT, plus csrc/.

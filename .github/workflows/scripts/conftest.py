@@ -56,5 +56,5 @@ def _load_runner_mapping():
     config_path = _SCRIPT_DIR / "test_config.yaml"
     if config_path.exists():
         meta = yaml.safe_load(config_path.read_text()) or {}
-        select_tests._load_runner_mapping(meta)
+        select_tests._load_runner_mapping(meta, select_tests.load_a5_tests(config_path))
     yield

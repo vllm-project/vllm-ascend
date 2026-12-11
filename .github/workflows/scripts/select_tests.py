@@ -34,7 +34,8 @@ Test selection is driven by the coverage/AST based precision testing pipeline
   Used for full-suite runs and scheduled full scans.
 
 - ``--curated``: Curated-suite mode. Reads the named test list from
-  ``curated_tests:`` in the routing config and routes each path.
+  ``curated_tests:`` in the routing config and routes each path. The A5 suite
+  also includes every file in ``a5_tests.yaml``.
 
 Pipeline (all modes):
   1. Collect    -- gather test paths (always resolved to individual files).
@@ -44,7 +45,8 @@ Pipeline (all modes):
   5. Partition  -- select exact runner labels and split groups by estimated time.
   6. Output     -- write test_groups / has_tests / matched_modules.
 
-Routing is driven by ``test_config.yaml`` ``runner_mapping:`` (regex patterns).
+Exact A5-only routes from ``a5_tests.yaml`` take precedence over the
+``runner_mapping:`` regex patterns in ``test_config.yaml``.
 Each entry in ``partition:`` selects an exact label from runner_label.json and
 defines the number of load-balanced groups. Per-file estimated times come from
 ``estimated_times.yaml``.
@@ -60,13 +62,14 @@ import sys
 from collections import defaultdict
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import regex as re
 import yaml
 
 _SCRIPT_DIR = Path(__file__).parent
 _CONFIG_PATH = _SCRIPT_DIR / "test_config.yaml"
+_A5_TESTS_FILENAME = "a5_tests.yaml"
 _RUNNER_LABEL_PATH = _SCRIPT_DIR / "runner_label.json"
 
 
@@ -95,6 +98,7 @@ class PartitionInfo:
 
 PartitionKey = str
 _DEFAULT_KEY: PartitionKey = "cpu-0"
+A5_PARTITION: PartitionKey = "a5-4"
 
 # The coverage-based recommendation emits this batch label (not a real pytest
 # path) to represent the CPU UT suite. Map it to ``tests/ut`` so the
@@ -130,7 +134,7 @@ _A3_560T_LABEL_MAP = {
 _RUNNER_MAPPING: list[tuple[re.Pattern, dict[str, PartitionKey]]] = []
 
 
-def _load_runner_mapping(meta: dict) -> None:
+def _load_runner_mapping(meta: dict, a5_tests: list[str] | None = None) -> None:
     """Load runner mapping from the config meta dict into ``_RUNNER_MAPPING``.
 
     Config format::
@@ -140,10 +144,11 @@ def _load_runner_mapping(meta: dict) -> None:
             default: <partition_key>
             "310p": <partition_key>   # optional override for 310P files
 
-    Patterns are sorted longest first so more specific patterns match first.
+    Exact A5-only paths come first. The remaining patterns are sorted longest
+    first so more specific patterns match first.
     """
     global _RUNNER_MAPPING
-    _RUNNER_MAPPING = []
+    _RUNNER_MAPPING = [(re.compile(rf"^{re.escape(path)}$"), {"default": A5_PARTITION}) for path in a5_tests or []]
     raw = list((meta.get("runner_mapping", {}) or {}).items())
     raw.sort(key=lambda x: -len(x[0]))
     for pattern_str, runner_config in raw:
@@ -445,6 +450,35 @@ def _load_curated_tests(meta: dict) -> dict[str, list[str]]:
             raise ValueError(f"Curated suite {name!r} must define a non-empty list of test paths")
         result[str(name)] = [_as_posix_path(t.rstrip("/")) for t in tests]
     return result
+
+
+def load_a5_tests(config_path: Path) -> list[str]:
+    """Load exact A5-only PR E2E file paths from a sibling allowlist."""
+    path = config_path.with_name(_A5_TESTS_FILENAME)
+    if not path.exists() and config_path.resolve() != _CONFIG_PATH.resolve():
+        return []  # Custom routing configs without an allowlist still work.
+    meta = yaml.safe_load(path.read_text(encoding="utf-8"))
+    tests = meta.get("a5_only") if isinstance(meta, dict) else None
+    if not isinstance(tests, list):
+        raise ValueError(f"{path}: a5_only must be a list of PR E2E test files")
+    for target in tests:
+        if not isinstance(target, str):
+            raise ValueError(f"{path}: expected a test file path, got {target!r}")
+        file = PurePosixPath(target)
+        if (
+            file.as_posix() != target
+            or file.parts[:3] != ("tests", "e2e", "pull_request")
+            or len(file.parts) < 5
+            or file.parts[3] not in ("one_card", "two_card", "four_card")
+            or not file.name.startswith("test_")
+            or file.suffix != ".py"
+            or ".." in file.parts
+            or "\\" in target
+            or "::" in target
+            or not Path(file).is_file()
+        ):
+            raise ValueError(f"{path}: {target!r} must name an existing one-, two-, or four-card PR E2E test file")
+    return list(dict.fromkeys(tests))
 
 
 def _load_skip_tests(meta: dict) -> set[str]:
@@ -763,7 +797,7 @@ def main():
         "--curated",
         type=str,
         metavar="SUITE",
-        help="Run a curated test suite by name from curated_tests in test_config.yaml",
+        help="Run a curated suite by name; the a5 suite includes the a5_tests.yaml allowlist",
     )
     parser.add_argument(
         "--config",
@@ -813,9 +847,15 @@ def main():
     partition_config = _load_partition_config(meta)
     estimated_times_path = args.estimated_times or args.config.parent / "estimated_times.yaml"
     estimated_times = _load_estimated_times(estimated_times_path)
-    _load_runner_mapping(meta)
+    try:
+        a5_tests = load_a5_tests(args.config)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        parser.error(str(exc))
+    _load_runner_mapping(meta, a5_tests)
     accuracy_tests = _load_accuracy_tests(meta)
     curated_tests = _load_curated_tests(meta)
+    if a5_tests:
+        curated_tests.setdefault("a5", []).extend(a5_tests)
     skip_tests = _load_skip_tests(meta)
     _validate_runner_config(runners, partition_config)
 
