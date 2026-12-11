@@ -777,7 +777,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
 **A3 series key parameters:**
 
-- Prefill runs TP1 × PP2 × DP1 on devices `0,1`. Decode runs TP1 × PP1 × DP2 on devices `2,3`. Keep `--max-num-seqs 32` on both roles for the configured HCCL buffer sizes (`HCCL_BUFFSIZE=512` for Prefill and `768` for Decode). Both roles use `--enable-expert-parallel`, `--block-size 1024`, `--max-model-len 1048576`, and `--max-num-batched-tokens 8192`.
+- Prefill runs TP1 × PP2 × DP1 on devices `0,1`. Decode runs TP1 × PP1 × DP2 on devices `2,3`. Both roles use `--enable-expert-parallel`, `--block-size 1024`, `--max-model-len 1048576`, `--max-num-seqs 32`, and `--max-num-batched-tokens 8192`.
 - Prefill uses `--enforce-eager`, `--enable-chunked-prefill`, and `--enable-prefix-caching`; Decode disables prefix caching and uses `FULL_DECODE_ONLY` with `decode_cudagraph_capture_request_sizes=[1,2,4,8,16,32]`.
 - Both roles enable Model Runner V2, Engram CPU offload (`dp_shared_memory=false` for Prefill and `true` for Decode), three-token MTP, and shared expert multistream overlap. Both set `enable_shared_expert_dp=true` and `enable_fused_mc2=0`, with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt).
 - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
