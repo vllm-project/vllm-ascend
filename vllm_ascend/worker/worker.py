@@ -1231,7 +1231,6 @@ class NPUWorker(GPUWorker):
                     # Dropping whatever is still registered keeps the pool usable;
                     # remove_request is a no-op for ids that are already gone.
                     req_states = getattr(self.model_runner, "req_states", None)
-                    registered = getattr(req_states, "req_id_to_index", None)
                     # Covers _warmup*, _context_warmup* and _v2_mixed_warmup*,
                     # the prefixes the upstream warmup helpers build.
                     warmup_req_id_prefixes = (
@@ -1239,16 +1238,20 @@ class NPUWorker(GPUWorker):
                         "_context_warmup",
                         "_v2_mixed_warmup",
                     )
-                    if isinstance(registered, dict):
-                        for req_id in [req_id for req_id in registered if req_id.startswith(warmup_req_id_prefixes)]:
-                            try:
-                                req_states.remove_request(req_id)
-                            except Exception:
-                                logger.warning(
-                                    "Failed to release V2 warmup request slot %s.",
-                                    req_id,
-                                    exc_info=True,
-                                )
+                    if req_states is not None:
+                        registered = getattr(req_states, "req_id_to_index", None)
+                        if isinstance(registered, dict):
+                            for req_id in [
+                                req_id for req_id in registered if req_id.startswith(warmup_req_id_prefixes)
+                            ]:
+                                try:
+                                    req_states.remove_request(req_id)
+                                except Exception:
+                                    logger.warning(
+                                        "Failed to release V2 warmup request slot %s.",
+                                        req_id,
+                                        exc_info=True,
+                                    )
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
