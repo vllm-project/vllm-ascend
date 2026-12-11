@@ -21,6 +21,16 @@ _FP8_STATIC_CAST_P = 5  # CANN quant mode: FP8 inputs with static probability ca
 _NO_QUANT = 0  # CANN quant mode: unquantized attention.
 
 
+def union_counts_match_indices(counts: torch.Tensor, indices: torch.Tensor) -> bool:
+    """Check the per-query count layout without reading device data."""
+    return (
+        counts.dtype == torch.int32
+        and counts.shape == indices.shape[:-1]
+        and counts.device == indices.device
+        and counts.is_contiguous()
+    )
+
+
 def prefill_topk_counts_cpu(
     query_lens: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -129,12 +139,7 @@ def minimax_m3_sparse_attn_union(
     counts = select_num_idx
     if counts is None:
         counts = (topk_idx >= 0).sum(dim=-1, dtype=torch.int32)
-    if (
-        counts.dtype != torch.int32
-        or counts.shape != topk_idx.shape[:-1]
-        or counts.device != topk_idx.device
-        or not counts.is_contiguous()
-    ):
+    if not union_counts_match_indices(counts, topk_idx):
         raise ValueError("Union counts must be contiguous int32 with one count per query")
     if indices_are_sorted:
         if topk_idx.dtype != torch.int32 or not topk_idx.is_contiguous():

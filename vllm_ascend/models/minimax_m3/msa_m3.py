@@ -68,6 +68,7 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_union import (
     minimax_m3_sparse_attn_union,
     prefill_topk_counts_cpu,
     prepare_union_gbsa_metadata,
+    union_counts_match_indices,
 )
 from vllm_ascend.ops.linear import AscendColumnParallelLinear
 from vllm_ascend.ops.linear_op import get_parallel_op
@@ -847,6 +848,8 @@ class AscendMiniMaxM3SparsePrefillMetadata:
             if self.pin_union_topk_counts:
                 counts_cpu = counts_cpu.pin_memory()
             self.union_topk_counts_cpu[topk] = counts_cpu
+            # UNIFORM_BATCH leaves Union prefill attention eager. Full-graph prefill
+            # would need to refresh this shared buffer before each batch's replay.
             counts.copy_(counts_cpu, non_blocking=True)
         return counts
 
@@ -914,6 +917,8 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         # The CANN fused TopK has a layer-independent number of causally visible
         # blocks per row. Reserve stable fallback buffers; fill them only when
         # the operator does not supply device counts.
+        # Main and index KV caches share a layer dtype, so Union excludes the INT8
+        # separate-TopK path. If the dtypes diverge, check the producer before skipping the sort.
         self.union_topk_count_buffers = {
             topk: torch.empty((1, self.context_len_buffer.numel()), dtype=torch.int32, device=device)
             for topk in {topk for _, topk in union_configs}
@@ -1269,6 +1274,9 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                 counts = prefill_counts
                 if counts is None:
                     counts = p.get_union_topk_counts(self.topk_blocks, prefill_topk)
+                elif not union_counts_match_indices(counts, prefill_topk):
+                    # Recount and sort the actual selections when CANN returns incompatible counts.
+                    counts = None
                 minimax_m3_sparse_attn_union(
                     q[num_decode_tokens:],
                     kv_cache,

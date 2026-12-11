@@ -1007,6 +1007,42 @@ def test_prefill_operator_counts_reach_attention_without_cpu_preparation(
         union.assert_not_called()
 
 
+@pytest.mark.parametrize("invalid", ["dtype", "shape", "device", "stride"])
+def test_union_recounts_and_sorts_indices_when_native_counts_are_invalid(monkeypatch, mock_union_ops, invalid):
+    union_gen, _, attention, _ = mock_union_ops
+    monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
+    monkeypatch.setattr(msa_m3_module, "_can_use_index_score_topk_fusion", lambda topk: True)
+    impl = AscendMiniMaxM3SparseImpl(16, 128, 0.5, 1, "bfloat16", topk_blocks=16, sparse_block_size=128)
+    common = _create_common_attn_metadata(BatchSpec([384], [9]), 128, torch.device("cpu"))
+    md = _make_sparse_builder(torch.device("cpu"), impl=impl).build(0, common)
+    monkeypatch.setattr(msa_m3_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"attn": md}))
+    # Unsorted IDs and different valid lengths distinguish recount+sort from both fast paths.
+    indices = torch.full((1, 9, 16), -1, dtype=torch.int32)
+    indices[0, 0, :2] = torch.tensor([2, 0])
+    indices[0, 1, 0] = 1
+    counts = torch.zeros((1, 9), dtype=torch.int32)
+    if invalid == "dtype":
+        counts = counts.long()
+    elif invalid == "shape":
+        counts = counts[:, :2]
+    elif invalid == "device":
+        counts = counts.to("meta")
+    else:
+        counts = torch.zeros((1, 18), dtype=torch.int32)[:, ::2]
+    q = torch.zeros(9, 16 * 128)
+    kv = (torch.empty(3, 128, 1, 128), torch.empty(3, 128, 1, 128))
+    attention.return_value = (q.view(9, 16, 128), None)
+
+    impl.forward(SimpleNamespace(layer_name="attn"), q, kv, (None, (indices, counts), None), torch.empty_like(q))
+
+    normalized, recounted = union_gen.call_args.args[:2]
+    expected = indices.clone()
+    expected[0, 0, :2] = torch.tensor([0, 2])
+    torch.testing.assert_close(normalized, expected)
+    torch.testing.assert_close(recounted, torch.tensor([[2, 1] + [0] * 7], dtype=torch.int32))
+    assert md.prefill.union_topk_counts_cpu == {}
+
+
 def test_lazy_union_count_inputs_survive_runner_cpu_buffer_reuse(monkeypatch, mock_union_ops):
     monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
     monkeypatch.setattr(msa_m3_module, "_can_use_index_score_topk_fusion", lambda topk: True)
