@@ -7,8 +7,8 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-from .mooncake_sfa_helpers import make_thread
-from .mooncake_v2.helpers import make_pp_metadata
+from ..mooncake.helpers import make_pp_metadata
+from .helpers import make_thread
 
 
 @pytest.mark.parametrize(

@@ -7,8 +7,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.ut.kv_offload.mooncake_v2 import test_push_scheduler, test_push_worker
-from tests.ut.kv_offload.mooncake_v2.test_push_worker import (
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake import test_push_scheduler, test_push_worker
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_push_worker import (
     completion,
     send,
 )

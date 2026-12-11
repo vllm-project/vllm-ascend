@@ -17,7 +17,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p import hisparse_pd
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.config import validate_mooncake_sfa_config
 from vllm_ascend.utils import vllm_version_is
 
-ROOT = Path(__file__).resolve().parents[4]
+ROOT = Path(__file__).resolve().parents[5]
 PREFIX = "vllm_ascend/distributed/kv_transfer/"
 
 

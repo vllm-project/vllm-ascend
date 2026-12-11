@@ -15,7 +15,7 @@ import pytest
 
 from vllm_ascend.utils import get_mamba_cache_mode
 
-SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py"
+SOURCE = Path(__file__).resolve().parents[5] / "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py"
 
 
 @pytest.fixture(

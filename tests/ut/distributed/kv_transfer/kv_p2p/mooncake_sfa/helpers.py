@@ -6,8 +6,8 @@ from types import SimpleNamespace
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.scheduler import MooncakeSFAConnectorScheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.worker import MooncakeSFAPullRecvingThread
 
-from .mooncake_v2.test_pull_scheduler import make_pull_scheduler as make_base_scheduler
-from .mooncake_v2.test_pull_worker import make_thread as make_base_thread
+from ..mooncake.test_pull_scheduler import make_pull_scheduler as make_base_scheduler
+from ..mooncake.test_pull_worker import make_thread as make_base_thread
 
 
 def make_thread(**overrides):

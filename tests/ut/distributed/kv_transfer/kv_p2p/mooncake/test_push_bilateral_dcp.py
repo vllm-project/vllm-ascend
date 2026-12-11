@@ -9,8 +9,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.ut.kv_offload.mooncake_v2 import test_push_sending
-from tests.ut.kv_offload.mooncake_v2.helpers import vllm_dcp_ranks_by_worker
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake import test_push_sending
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import vllm_dcp_ranks_by_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
 

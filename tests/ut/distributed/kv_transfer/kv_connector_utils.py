@@ -95,7 +95,7 @@ def create_vllm_config(
     num_speculative_tokens: int = 3,
 ) -> VllmConfig:
     """Initialize VllmConfig For Testing."""
-    fake_weight_path = os.path.join(os.path.dirname(__file__), "..", "_fake_weight")
+    fake_weight_path = os.path.join(os.path.dirname(__file__), "..", "..", "_fake_weight")
     model_info = _fake_opt_model_info()
     parallel_config = ParallelConfig()
     speculative_config = None

@@ -17,9 +17,9 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.worker import (
     MooncakeSFAPullRecvingThread,
 )
 
-from .mooncake_sfa_helpers import make_thread
-from .mooncake_v2.helpers import make_pp_metadata, make_transfer_metadata
-from .mooncake_v2.test_pull_worker import make_req_meta
+from ..mooncake.helpers import make_pp_metadata, make_transfer_metadata
+from ..mooncake.test_pull_worker import make_req_meta
+from .helpers import make_thread
 
 
 @pytest.mark.parametrize("remote", [False, True])

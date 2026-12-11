@@ -10,8 +10,8 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa import worker as pull_worker
 
-from ..mooncake_sfa_helpers import make_thread
-from .helpers import make_full_spec, make_pp_metadata
+from ..mooncake.helpers import make_full_spec, make_pp_metadata
+from .helpers import make_thread
 
 
 def expand_transfers(src, dst, lengths, targets):

@@ -18,8 +18,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa import transfer_tar
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.adapter import MooncakeSFAHostKV
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.staging import MooncakeSFAStagingReader
 
-from .mooncake_sfa_helpers import make_thread
-from .mooncake_v2.helpers import make_pp_metadata
+from ..mooncake.helpers import make_pp_metadata
+from .helpers import make_thread
 
 registry = registry_module.MooncakeKVRegistry()
 

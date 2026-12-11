@@ -26,7 +26,7 @@ class TestGlobalTE(unittest.TestCase):
 
         # ascend_store tests replace the canonical module during collection.
         # Load the real source privately without changing their mocked module.
-        source = Path(__file__).parents[4] / "vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py"
+        source = Path(__file__).parents[5] / "vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py"
         spec = importlib.util.spec_from_file_location("_test_global_te", source)
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)

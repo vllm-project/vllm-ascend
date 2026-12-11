@@ -239,7 +239,7 @@ def test_sender_rejection_keeps_original_error_and_does_not_retry(monkeypatch, s
     ],
 )
 def test_per_request_dspark_transfer_log_is_debug(class_name, method_name, message):
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/distributed/kv_transfer/kv_p2p/sfa_pd_rd2h/worker.py"
+    path = Path(__file__).resolve().parents[6] / "vllm_ascend/distributed/kv_transfer/kv_p2p/sfa_pd_rd2h/worker.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
     method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == method_name)
