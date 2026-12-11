@@ -10,10 +10,16 @@ from vllm import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec, ManagerConfig, MLAAttentionSpec, PrefixLookupGroup
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroup,
+    MambaSpec,
+    ManagerConfig,
+    MLAAttentionSpec,
+    PrefixLookupGroup,
+)
 from vllm.v1.request import Request
 
-from tests.ut.kvpp_utils import release_pcp_kwargs
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
@@ -432,8 +438,6 @@ def _compressed_prefix_request(request_id: str, token_ids: list[int], hash_block
 
 
 def test_hybrid_coordinator_rejects_partial_compressed_prefix_hit() -> None:
-    if vllm_version_is("0.34.0"):
-        single_type_kv_cache_manager.register_all_kvcache_specs(None)
     init_none_hash(sha256)
     physical_block_size = 128
     logical_block_size = physical_block_size * 4
@@ -468,7 +472,6 @@ def test_hybrid_coordinator_rejects_partial_compressed_prefix_hit() -> None:
         ),
         max_model_len=logical_block_size,
         max_in_flight_tokens=logical_block_size,
-        **release_pcp_kwargs(use_eagle=False),
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
@@ -507,8 +510,6 @@ def test_hybrid_coordinator_rejects_partial_compressed_prefix_hit() -> None:
 
 
 def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
-    if vllm_version_is("0.34.0"):
-        single_type_kv_cache_manager.register_all_kvcache_specs(None)
     init_none_hash(sha256)
     hash_block_size = 2
     block_size = 2 * hash_block_size
@@ -548,12 +549,11 @@ def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
         ),
         max_model_len=8192,
         max_in_flight_tokens=8192,
-        **release_pcp_kwargs(use_eagle=False),
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
         hash_block_size=hash_block_size,
-        scheduler_block_size=block_size if vllm_version_is("0.34.0") else 2 * block_size,
+        scheduler_block_size=2 * block_size,
     )
     request = _compressed_prefix_request(
         "a",
