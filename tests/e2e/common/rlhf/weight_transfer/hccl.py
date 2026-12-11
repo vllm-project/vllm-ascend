@@ -138,7 +138,6 @@ def run_draft_hccl_weight_transfer(
     tmp_path,
     monkeypatch,
     packed: bool,
-    enforce_eager: bool,
     speculative_case,
     *,
     reload_mode: str = "layerwise",
@@ -165,7 +164,6 @@ def run_draft_hccl_weight_transfer(
     run_draft_weight_transfer(
         tmp_path,
         monkeypatch,
-        enforce_eager,
         speculative_case,
         backend="hccl",
         tensor_parallel_size=INFERENCE_WORLD_SIZE,

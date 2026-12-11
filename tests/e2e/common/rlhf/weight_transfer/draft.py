@@ -136,7 +136,6 @@ def collect_draft_observation(
 def run_draft_weight_transfer(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
-    enforce_eager: bool,
     speculative_case: DraftWeightUpdateCase,
     *,
     backend: str,
@@ -146,7 +145,7 @@ def run_draft_weight_transfer(
     transfer_context: TransferContext,
     reload_mode: str = "layerwise",
 ) -> None:
-    """Compare draft update and restoration with startup loading."""
+    """Compare ACLGraph draft update and restoration with startup loading."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     torch.npu.set_device(trainer_device_index)
     device = torch.device("npu", trainer_device_index)
@@ -184,7 +183,6 @@ def run_draft_weight_transfer(
                     Path(checkpoint),
                     speculative_case,
                     port,
-                    enforce_eager=enforce_eager,
                     live=live,
                     backend=backend,
                     tensor_parallel_size=tensor_parallel_size,
@@ -207,23 +205,21 @@ def run_draft_weight_transfer(
     ):
         architectures = _worker_results(server, "draft_model_architecture", tensor_parallel_size)
         assert all(name.endswith(speculative_case.draft_architecture) for name in architectures), architectures
-        if not enforce_eager:
-            previous_graph_execution = _worker_results(server, "start_graph_execution_capture", tensor_parallel_size)
+        previous_graph_execution = _worker_results(server, "start_graph_execution_capture", tensor_parallel_size)
         try:
             before, references["initial"], original_runtime = collect_draft_observation(
-                server, case, tensor_parallel_size=tensor_parallel_size, capture_graphs=not enforce_eager
+                server, case, tensor_parallel_size=tensor_parallel_size, capture_graphs=True
             )
             (tmp_path / "initial-reference.json").write_text(json.dumps(references["initial"], indent=2))
-            if not enforce_eager:
-                (tmp_path / "initial-graph-execution.json").write_text(
-                    json.dumps(original_runtime["graph_execution"], indent=2)
-                )
-                assert_graph_execution_reused(
-                    previous_graph_execution,
-                    original_runtime["graph_execution"],
-                    tensor_parallel_size=tensor_parallel_size,
-                )
-                previous_graph_execution = original_runtime["graph_execution"]
+            (tmp_path / "initial-graph-execution.json").write_text(
+                json.dumps(original_runtime["graph_execution"], indent=2)
+            )
+            assert_graph_execution_reused(
+                previous_graph_execution,
+                original_runtime["graph_execution"],
+                tensor_parallel_size=tensor_parallel_size,
+            )
+            previous_graph_execution = original_runtime["graph_execution"]
             original_addresses = [parameter_addresses(snapshot) for snapshot in before]
             (tmp_path / "initial-snapshot.json").write_text(json.dumps(before, indent=2))
             assert all(
@@ -248,19 +244,18 @@ def run_draft_weight_transfer(
                 send_update(role, source)
                 post_control(server, "resume")
                 after, observation, runtime = collect_draft_observation(
-                    server, case, tensor_parallel_size=tensor_parallel_size, capture_graphs=not enforce_eager
+                    server, case, tensor_parallel_size=tensor_parallel_size, capture_graphs=True
                 )
                 assert runtime["projection_addresses"] == original_runtime["projection_addresses"], (
                     f"{speculative_case.id}: {role} update {update_round} changed derived tensor storage"
                 )
-                if not enforce_eager:
-                    (tmp_path / f"update-{update_round}-{role}-graph-execution.json").write_text(
-                        json.dumps(runtime["graph_execution"], indent=2)
-                    )
-                    assert_graph_execution_reused(
-                        previous_graph_execution, runtime["graph_execution"], tensor_parallel_size=tensor_parallel_size
-                    )
-                    previous_graph_execution = runtime["graph_execution"]
+                (tmp_path / f"update-{update_round}-{role}-graph-execution.json").write_text(
+                    json.dumps(runtime["graph_execution"], indent=2)
+                )
+                assert_graph_execution_reused(
+                    previous_graph_execution, runtime["graph_execution"], tensor_parallel_size=tensor_parallel_size
+                )
+                previous_graph_execution = runtime["graph_execution"]
                 (tmp_path / f"update-{update_round}-{role}-snapshot.json").write_text(json.dumps(after, indent=2))
                 (tmp_path / f"update-{update_round}-{role}-generation.json").write_text(
                     json.dumps(observation["generation"], indent=2)
@@ -277,5 +272,4 @@ def run_draft_weight_transfer(
                     f"{speculative_case.id}: {role} update {update_round} changed parameter storage"
                 )
         finally:
-            if not enforce_eager:
-                _worker_results(server, "finish_graph_execution_capture", tensor_parallel_size)
+            _worker_results(server, "finish_graph_execution_capture", tensor_parallel_size)

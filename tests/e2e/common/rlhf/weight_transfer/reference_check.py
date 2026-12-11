@@ -497,7 +497,6 @@ def draft_serve_args(
     speculative_case,
     port: int,
     *,
-    enforce_eager: bool,
     live: bool,
     backend: str = "hccl",
     tensor_parallel_size: int = 1,
@@ -536,14 +535,9 @@ def draft_serve_args(
         ),
         "--worker-extension-cls",
         "tests.e2e.common.rlhf.weight_transfer.reference_check.WeightUpdateTestWorkerExtension",
+        "--compilation-config",
+        '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4, 8]}',
     ]
-    if enforce_eager:
-        args.append("--enforce-eager")
-    else:
-        args += [
-            "--compilation-config",
-            '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4, 8]}',
-        ]
     if live:
         args += ["--weight-transfer-config", json.dumps({"backend": backend})]
     return args

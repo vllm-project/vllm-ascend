@@ -325,7 +325,6 @@ def run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, speculative_case):
     run_draft_weight_transfer(
         tmp_path,
         monkeypatch,
-        enforce_eager=False,
         speculative_case=speculative_case,
         backend="npu_ipc",
         tensor_parallel_size=INFERENCE_WORLD_SIZE,
