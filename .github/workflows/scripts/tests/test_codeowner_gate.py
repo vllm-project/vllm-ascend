@@ -5,14 +5,9 @@
 """Unit tests for .github/workflows/scripts/codeowner_gate.py."""
 
 import json
-import os
-import sys
 
+import codeowner_gate as gate  # noqa: E402  (path set in conftest.py)
 import pytest
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-import codeowner_gate as gate  # noqa: E402
 
 SAMPLE = """
 # comment, ignored

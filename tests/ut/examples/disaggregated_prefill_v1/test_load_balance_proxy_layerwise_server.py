@@ -30,7 +30,7 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-EXAMPLES_DIR = Path(__file__).resolve().parents[3] / "examples" / "disaggregated_prefill_v1"
+EXAMPLES_DIR = Path(__file__).resolve().parents[4] / "examples" / "disaggregated_prefill_v1"
 sys.path.insert(0, str(EXAMPLES_DIR))
 
 from examples.disaggregated_prefill_v1 import (  # noqa: E402

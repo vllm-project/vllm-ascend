@@ -22,7 +22,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOL_PATH = REPO_ROOT / "tools" / "ai_qos.py"
 MODULE_NAME = "vllm_ascend_tools_ai_qos"
 

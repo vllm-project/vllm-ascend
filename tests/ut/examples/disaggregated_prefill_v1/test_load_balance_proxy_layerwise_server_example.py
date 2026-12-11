@@ -20,7 +20,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from tests.ut.proxy.test_load_balance_proxy_server import (
+from tests.ut.examples.disaggregated_prefill_v1.test_load_balance_proxy_server import (
     DONE,
     MODEL,
     _chat_req,
@@ -31,7 +31,7 @@ from tests.ut.proxy.test_load_balance_proxy_server import (
     _worker_port,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parents[4]
 PROXY_SCRIPT = REPO_ROOT / "examples" / "disaggregated_prefill_v1" / "load_balance_proxy_layerwise_server_example.py"
 MOCK_BACKEND_SCRIPT = Path(__file__).resolve().parent / "test_load_balance_proxy_server.py"
 

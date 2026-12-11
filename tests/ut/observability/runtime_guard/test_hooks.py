@@ -16,7 +16,7 @@ from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_step,
 )
 
-_WORKER_ROOT = Path(__file__).resolve().parents[3] / "vllm_ascend" / "worker"
+_WORKER_ROOT = Path(__file__).resolve().parents[4] / "vllm_ascend" / "worker"
 _PENDING_SO_ATTR = "_pending_scheduler_output"
 
 

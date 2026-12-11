@@ -24,7 +24,7 @@ import pytest
 # --------------------------------------------------------------------------- #
 # Paths and constants
 # --------------------------------------------------------------------------- #
-REPO_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parents[4]
 PROXY_SCRIPT = REPO_ROOT / "examples" / "disaggregated_prefill_v1" / "load_balance_proxy_server_example.py"
 
 

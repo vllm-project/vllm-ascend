@@ -13,7 +13,7 @@ import pytest
 
 @pytest.fixture(scope="module")
 def helper():
-    path = Path(__file__).resolve().parents[2] / "e2e/doctests/scripts/doctest_helper.py"
+    path = Path(__file__).resolve().parents[2] / "tests/e2e/doctests/scripts/doctest_helper.py"
     spec = importlib.util.spec_from_file_location("doctest_helper", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
