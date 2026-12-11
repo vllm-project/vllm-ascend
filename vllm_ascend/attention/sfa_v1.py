@@ -1570,6 +1570,8 @@ class AscendSFAImpl(MLAAttentionImpl):
                 perm_y=(1, 0, 2),
             )
         else:
+            # Fall back to torch.bmm if torch_npu lacks the fused op
+            # or the input dtype is neither FP16 nor BF16.
             # Convert from (B, N, P) to (N, B, P)
             q_nope = q_nope.transpose(0, 1)
             # Multiply (N, B, P) x (N, P, L) -> (N, B, L)
