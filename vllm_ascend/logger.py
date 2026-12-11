@@ -315,8 +315,9 @@ def _setup_file_logging_by_cfg(log_cfg: "LogFileConfig") -> None:
         return
     target_dir = log_cfg.path
     os.makedirs(target_dir, exist_ok=True)
+    _, log_file = generate_log_filename(target_dir)
     file_handler = RotatingFileHandler(
-        generate_log_filename(target_dir),
+        log_file,
         maxBytes=log_cfg.max_bytes,
         backupCount=log_cfg.backup_count,
         encoding="utf-8",

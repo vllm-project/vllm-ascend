@@ -221,7 +221,12 @@ def test_configure_console_after_file_logging(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(logger_module, "_file_handler", None)
     monkeypatch.setenv("VLLM_LOGGING_LEVEL", "INFO")
 
-    logger_module.configure_ascend_file_logging(str(tmp_path))
+    from types import SimpleNamespace
+
+    logger_module.configure_ascend_file_logging(
+        SimpleNamespace(use="v1", file=None),
+        str(tmp_path),
+    )
     try:
         logger_module.configure_ascend_logging()
         logger_module.configure_ascend_logging()
@@ -236,6 +241,95 @@ def test_configure_console_after_file_logging(tmp_path, monkeypatch, capsys):
         for handler in ascend_logger.handlers:
             handler.close()
         ascend_logger.setLevel(original_level)
+
+
+def _close_file_handler():
+    import vllm_ascend.logger as logger_module
+
+    handler = logger_module._file_handler
+    if handler is not None:
+        logging.getLogger("vllm").removeHandler(handler)
+        logging.getLogger("vllm_ascend").removeHandler(handler)
+        handler.close()
+    logger_module._file_handler = None
+    logger_module._file_logging_configured = False
+
+
+def test_v1_file_logging_keeps_the_original_handler(tmp_path):
+    from types import SimpleNamespace
+
+    import vllm_ascend.logger as logger_module
+    from vllm_ascend.logger import RotatingAscendFileHandler
+
+    other = tmp_path / "vllm_ascend_other.log"
+    other.write_text("keep\n", encoding="utf-8")
+    _close_file_handler()
+    try:
+        logger_module.configure_ascend_file_logging(
+            SimpleNamespace(use="v1", file=None),
+            str(tmp_path),
+        )
+        handler = logger_module._file_handler
+        assert isinstance(handler, RotatingAscendFileHandler)
+        assert handler.baseFilename.endswith(".log")
+        assert other.read_text(encoding="utf-8") == "keep\n"
+    finally:
+        _close_file_handler()
+
+
+def test_v2_rotates_only_its_own_backups(tmp_path):
+    import os
+    from datetime import datetime
+    from logging.handlers import RotatingFileHandler
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import vllm_ascend.logger as logger_module
+
+    other = tmp_path / "vllm_ascend_other.log"
+    other.write_text("keep\n", encoding="utf-8")
+    file_cfg = SimpleNamespace(
+        enable=True,
+        path=str(tmp_path),
+        level=logging.INFO,
+        max_bytes=64,
+        backup_count=1,
+    )
+    _close_file_handler()
+    try:
+        with patch("vllm_ascend.logger.datetime") as mock_datetime:
+            mock_datetime.now.return_value = datetime(2026, 8, 6, 0, 27, 15)
+            logger_module.configure_ascend_file_logging(
+                SimpleNamespace(use="v2", file=file_cfg),
+                str(tmp_path),
+            )
+        handler = logger_module._file_handler
+        assert isinstance(handler, RotatingFileHandler)
+        assert isinstance(handler.baseFilename, str)
+        active = os.path.basename(handler.baseFilename)
+        assert active == "vllm_ascend_20260806_002715_%d.log" % os.getpid()
+        assert handler.maxBytes == 64
+        assert handler.backupCount == 1
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        for i in range(40):
+            handler.handle(
+                logging.LogRecord(
+                    "vllm_ascend",
+                    logging.INFO,
+                    __file__,
+                    1,
+                    "line %04d padding-padding-padding" % i,
+                    (),
+                    None,
+                )
+            )
+        names = {path.name for path in tmp_path.iterdir()}
+        assert active in names
+        assert active + ".1" in names
+        assert active + ".2" not in names
+        assert other.read_text(encoding="utf-8") == "keep\n"
+    finally:
+        _close_file_handler()
 
 
 def test_rotating_handler_keeps_current_file_on_open_failure(tmp_path):
