@@ -26,8 +26,6 @@ import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device import utils as device_utils
-from vllm_ascend.device.device_config import get_ascend_device_type
-from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
@@ -58,11 +56,6 @@ else:
 
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
-
-    @staticmethod
-    def supports_paged_gqa_fa3() -> bool:
-        """Use the Ascend 910 FA3 paged GQA operator on A3."""
-        return get_ascend_device_type() is AscendDeviceType.A3
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":

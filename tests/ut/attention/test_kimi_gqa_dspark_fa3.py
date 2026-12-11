@@ -78,7 +78,7 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
     )
     monkeypatch.setattr("vllm.compilation.backends.model_tag", options["model_tag"])
     monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr("vllm_ascend.device.device_op.get_ascend_device_type", lambda: options["device"])
+    monkeypatch.setattr("vllm_ascend.device.device_config.get_ascend_device_type", lambda: options["device"])
     monkeypatch.setattr(
         platform, "util", SimpleNamespace(find_spec=lambda _: object() if options["has_wheel"] else None)
     )

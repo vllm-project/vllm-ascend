@@ -2273,9 +2273,10 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         model_tag == "dspark_head"
         and getattr(target_hf_config, "supports_dspark_device_length_flash_attn", False) is True
     ):
-        from vllm_ascend.device.device_op import DeviceOperator
+        from vllm_ascend.device.device_config import get_ascend_device_type
+        from vllm_ascend.device.hardware import AscendDeviceType
 
-        if DeviceOperator.supports_paged_gqa_fa3():
+        if get_ascend_device_type() is AscendDeviceType.A3:
             # Validate the draft layer independently of the target's C8 cache.
             return _validate_fa3_common_constraints(config, selector)
 
