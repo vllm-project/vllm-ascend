@@ -8,7 +8,7 @@ This document covers two model versions verified on Ascend NPUs:
 
 | Version | Description | Verified by |
 | --- | --- | --- |
-| `CohereLabs/cohere-transcribe-03-2026` | Base multilingual model (14 languages) | Verified on Atlas A2 products (see Section 7.1) |
+| `CohereLabs/cohere-transcribe-03-2026` | Base multilingual model (14 languages) | Colleague verification (see Section 7.1) |
 | `CohereLabs/cohere-transcribe-arabic-07-2026` | Arabic fine-tuned model | Verified on Atlas A2 products (see Section 7.2) |
 
 This document describes the supported features, environment preparation, single-node deployment, functional verification, and evaluation workflow for Cohere Transcribe on Ascend NPUs.
