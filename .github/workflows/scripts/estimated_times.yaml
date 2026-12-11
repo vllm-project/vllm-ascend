@@ -184,6 +184,8 @@ estimated_times:
   tests/e2e/pull_request/four_card/test_sequence_parallel_linear.py: 1100
   tests/e2e/pull_request/four_card/test_deepseek_v3_2_w8a8_pruning.py: 490
   tests/e2e/pull_request/four_card/test_deepseek_v4.py: 930
+  # Two full-checkpoint P/D starts, including Engram loads and graph capture.
+  tests/e2e/pull_request/four_card/test_deepseek_v41_pd_a5.py: 6000
   tests/e2e/pull_request/four_card/test_pipeline_parallel.py: 320
   tests/e2e/pull_request/four_card/test_qwen3_5.py: 450
   tests/e2e/pull_request/four_card/lora/test_qwen35_27b_multi_lora_mtp_eager.py: 1200
