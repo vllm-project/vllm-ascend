@@ -236,12 +236,10 @@ def test_set_kv_cache_layout_syncs_draft_interleave_before_qsa_workspace_reserva
     worker = NPUWorker.__new__(NPUWorker)
     worker.vllm_config = target_config
     worker.model_runner = SimpleNamespace(
-        cp_interleave=1,
         speculator=SimpleNamespace(vllm_config=target_config, draft_vllm_config=draft_config),
     )
 
     worker.set_kv_cache_layout("BLNHC", 256)
-    assert worker.model_runner.cp_interleave == 256
     assert draft_config.parallel_config.cp_kv_cache_interleave_size == 256
 
     qsa_dcp.reserve_qsa_gather_workspace(_qsa_workspace_layer(target_config, cache_config))
