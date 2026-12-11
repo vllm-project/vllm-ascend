@@ -1224,6 +1224,26 @@ class NPUWorker(GPUWorker):
                 finally:
                     self.model_runner.max_num_tokens = original_max_num_tokens
                     torch.npu.empty_cache()
+                    # The synthetic warmup requests share the runner's request-state
+                    # pool with real ones. Their release goes through the upstream
+                    # scheduler path and can leave slots behind (observed on a2
+                    # dflash: the first real step asserted "No free indices").
+                    # Dropping whatever is still registered keeps the pool usable;
+                    # remove_request is a no-op for ids that are already gone.
+                    req_states = getattr(self.model_runner, "req_states", None)
+                    registered = getattr(req_states, "req_id_to_index", None)
+                    if isinstance(registered, dict):
+                        for req_id in [
+                            req_id for req_id in registered if req_id.startswith(("_warmup", "_context_warmup"))
+                        ]:
+                            try:
+                                req_states.remove_request(req_id)
+                            except Exception:
+                                logger.warning(
+                                    "Failed to release V2 warmup request slot %s.",
+                                    req_id,
+                                    exc_info=True,
+                                )
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:

@@ -639,6 +639,65 @@ class TestNPUWorkerV2(TestBase):
             assert worker.model_runner.max_num_tokens == 8192
             assert mock_empty_cache.called
 
+    def test_compile_or_warm_up_model_releases_leftover_warmup_request_slots(self):
+        """Slots held by synthetic warmup requests must not leak.
+
+        Their cleanup runs through the upstream scheduler path, which can leave
+        ids registered; the next real request would then hit "No free indices".
+        Real requests must be left untouched.
+        """
+        from vllm_ascend.worker.worker import NPUWorker
+
+        ascend_config = SimpleNamespace(
+            ascend_compilation_config=SimpleNamespace(enable_npugraph_ex=False),
+            enable_cpu_binding=False,
+        )
+        with (
+            patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
+            patch.object(NPUWorker, "_warm_up_atb"),
+            patch.object(kw_module, "kernel_warmup"),
+            patch("vllm.triton_utils.HAS_TRITON", True),
+            patch("vllm_ascend.utils.lmhead_tp_enable", return_value=False),
+            patch("vllm.v1.worker.gpu.warmup.warmup_kernels"),
+            patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config),
+            patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
+            patch("vllm_ascend.worker.worker.set_random_seed"),
+            patch.object(torch.npu, "mem_get_info", return_value=(16 << 30, 64 << 30)),
+            patch.object(torch.npu, "empty_cache"),
+        ):
+            profile.return_value = get_hardware_profile(AscendDeviceType.A2)
+            worker = NPUWorker()
+            worker.model_runner = MagicMock()
+            worker.model_runner.supports_v2_triton_warmup.return_value = True
+            worker.model_runner._finegrained_tp_requires_graph = False
+            worker.model_runner.max_num_tokens = 8192
+            worker.model_runner.req_states = SimpleNamespace(
+                req_id_to_index={
+                    "_warmup_0_": 0,
+                    "_context_warmup_1_": 1,
+                    "real-request": 2,
+                },
+                remove_request=MagicMock(),
+            )
+            worker.vllm_config = MagicMock(attention_config=AttentionConfig())
+            worker.vllm_config.kernel_config = MagicMock()
+            worker.vllm_config.kernel_config.enable_jit_warmup = True
+            worker.model_config = MagicMock()
+            worker.model_config.enforce_eager = True
+            worker.model_config.seed = 12345
+            worker.cache_config = MagicMock()
+            worker.cache_config.kv_cache_memory_bytes = 1024
+            worker.vllm_config.compilation_config = MagicMock()
+            worker.vllm_config.compilation_config.compile_sizes = []
+            worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
+            worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+            worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
+
+            worker.compile_or_warm_up_model()
+
+            released = [call.args[0] for call in worker.model_runner.req_states.remove_request.call_args_list]
+            assert sorted(released) == ["_context_warmup_1_", "_warmup_0_"]
+
 
 class TestNPUWorkerV2WeightUpdate(TestBase):
     def setUp(self):
