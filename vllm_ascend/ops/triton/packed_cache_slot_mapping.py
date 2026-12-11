@@ -5,9 +5,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from vllm.triton_utils import tl, triton
+
+if TYPE_CHECKING:
+    from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 
 _SLOT_BLOCK_SIZE = 256
 
@@ -214,7 +218,10 @@ class PackedCacheSlotMapping:
         )
 
 
-def _outputs_may_overlap(entries: list[tuple[object, PackedCacheSlotMapping]]) -> bool:
+PackedSlotGroup = tuple["AscendDSAV41MetadataBuilder", PackedCacheSlotMapping]
+
+
+def _outputs_may_overlap(entries: list[PackedSlotGroup]) -> bool:
     intervals: dict[torch.device, list[tuple[int, int]]] = {}
     for _, job in entries:
         for tensor in (job.coordinates, job.flat_slots):
@@ -234,7 +241,7 @@ def _outputs_may_overlap(entries: list[tuple[object, PackedCacheSlotMapping]]) -
     return False
 
 
-def flush_packed_cache_slot_mappings(entries: list[tuple[object, PackedCacheSlotMapping]]) -> None:
+def flush_packed_cache_slot_mappings(entries: list[PackedSlotGroup]) -> None:
     """Publish deferred cache addresses before the first dependent metadata kernel."""
     # Grouping can reorder writes even across different dispatch buckets.
     if len(entries) < 2 or torch.npu.is_current_stream_capturing() or _outputs_may_overlap(entries):
@@ -243,7 +250,7 @@ def flush_packed_cache_slot_mappings(entries: list[tuple[object, PackedCacheSlot
         entries.clear()
         return
 
-    batches: dict[tuple, list[tuple[object, PackedCacheSlotMapping]]] = {}
+    batches: dict[tuple, list[PackedSlotGroup]] = {}
     for owner, job in entries:
         key = job.batch_key()
         if key is None:
