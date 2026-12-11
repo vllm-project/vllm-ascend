@@ -749,7 +749,8 @@ class TestNPUWorker(TestBase):
                 return_value=SimpleNamespace(
                     ascend_compilation_config=SimpleNamespace(
                         enable_static_kernel=False, enable_super_kernel=False, enable_npugraph_ex=False
-                    )
+                    ),
+                    enable_o_proj_allreduce_fusion=False,
                 ),
             ),
             patch("vllm_ascend.worker.worker.init_workspace_manager"),
@@ -1443,11 +1444,16 @@ class TestNPUWorker(TestBase):
             # In external_launcher mode, it doesn't enter middle processing logic, returns result directly
             self.assertEqual(result, mock_model_output)
 
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.CaMemAllocator")
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
-    def test_load_model_with_sleep_mode(self, _mock_shared_tp, mock_allocator_class):
+    def test_load_model_with_sleep_mode(
+        self, _mock_shared_tp, mock_allocator_class, mock_get_ascend_config
+    ):
         """Test load_model method - with sleep mode enabled"""
         from vllm_ascend.worker.worker import NPUWorker
+
+        mock_get_ascend_config.return_value.enable_o_proj_allreduce_fusion = False
 
         # Create worker mock
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
@@ -1476,10 +1482,13 @@ class TestNPUWorker(TestBase):
             mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
             worker.model_runner.load_model.assert_called_once()
 
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
-    def test_load_model_leaves_prewarm_join_to_model_runner(self, _mock_shared_tp):
+    def test_load_model_leaves_prewarm_join_to_model_runner(self, _mock_shared_tp, mock_get_ascend_config):
         """Joining prewarm threads belongs to the shared model load, not the worker."""
         from vllm_ascend.worker.worker import NPUWorker
+
+        mock_get_ascend_config.return_value.enable_o_proj_allreduce_fusion = False
 
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
@@ -1890,6 +1899,19 @@ class TestNPUWorker(TestBase):
                 weights_path="/tmp/weights", is_checkpoint_format=True
             )
 
+    def test_reload_weights_refreshes_o_proj_shmem(self):
+        """The prepacked fused o_proj weights must follow a disk reload."""
+        from vllm_ascend.worker.worker import NPUWorker
+
+        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
+            worker = NPUWorker()
+            worker.model_runner = MagicMock()
+            worker.o_proj_shmem = MagicMock()
+
+            worker.reload_weights(weights_path="/tmp/weights")
+
+            worker.o_proj_shmem.refresh_weights.assert_called_once_with()
+
 
 class TestNPUWorkerWeightUpdate(TestBase):
     def _make_worker(self, engine=None):
@@ -2084,6 +2106,46 @@ class TestNPUWorkerWeightUpdate(TestBase):
         engine.reset_weight_update_target.assert_called_once_with()
         refresh.assert_called_once_with()
         self.assertFalse(worker._weight_update_active)
+
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_finish_weight_update_refreshes_o_proj_shmem(self, mock_get_ascend_config):
+        mock_get_ascend_config.return_value.weight_nz_mode = 0
+        engine = MagicMock()
+        worker = self._make_worker(engine=engine)
+        worker.o_proj_shmem = MagicMock()
+
+        worker.start_weight_update()
+        worker.finish_weight_update()
+
+        worker.o_proj_shmem.refresh_weights.assert_called_once_with()
+
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_draft_finish_weight_update_skips_o_proj_shmem(self, mock_get_ascend_config):
+        mock_get_ascend_config.return_value.weight_nz_mode = 0
+        engine = MagicMock()
+        worker = self._make_worker(engine=engine)
+        worker.o_proj_shmem = MagicMock()
+        worker._weight_update_active = True
+        worker._weight_update_is_draft = True
+        worker.get_draft_model = lambda: None
+
+        worker.finish_weight_update()
+
+        worker.o_proj_shmem.refresh_weights.assert_not_called()
+
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_failed_finish_weight_update_skips_o_proj_shmem(self, mock_get_ascend_config):
+        mock_get_ascend_config.return_value.weight_nz_mode = 0
+        engine = MagicMock()
+        engine.finish_weight_update.side_effect = RuntimeError("finish failed")
+        worker = self._make_worker(engine=engine)
+        worker.o_proj_shmem = MagicMock()
+
+        worker.start_weight_update()
+        with self.assertRaisesRegex(RuntimeError, "finish failed"):
+            worker.finish_weight_update()
+
+        worker.o_proj_shmem.refresh_weights.assert_not_called()
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_failed_finish_can_recover(self, mock_get_ascend_config):

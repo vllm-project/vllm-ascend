@@ -502,10 +502,18 @@ class NPUWorker(GPUWorker):
 
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
+        if not getattr(self, "_weight_update_is_draft", False):
+            # A draft update leaves the target's fused o_proj weights untouched.
+            self._refresh_o_proj_shmem_weights()
         self._refresh_recurrent_gate_biases()
         self._refresh_c8_mxfp_v_scale_cpu_copies()
 
     def shutdown(self) -> None:
+        o_proj_shmem = getattr(self, "o_proj_shmem", None)
+        if o_proj_shmem is not None:
+            self.o_proj_shmem = None
+            o_proj_shmem.release()
+
         model = getattr(getattr(self, "model_runner", None), "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
         engram_error = None
@@ -721,6 +729,21 @@ class NPUWorker(GPUWorker):
         # TODO: Drop this separate call when supported vLLM FLA or Triton Ascend
         # versions fix import-time NPU init and general registration is restored.
         register_ascend_fla_customop()
+
+        # ACLSHMEM resolves its device from the process state while initialising,
+        # so it must start before the weights are resident.
+        if get_ascend_config().enable_o_proj_allreduce_fusion:
+            from vllm_ascend.distributed.device_communicators.o_proj_shmem import (
+                init_o_proj_shmem_runtime,
+            )
+
+            # The symmetric heap is sized from the decode buckets here, before
+            # the model's N is known; no user knob is needed.
+            self.o_proj_shmem_heap_bytes = init_o_proj_shmem_runtime(
+                self.device,
+                get_tp_group(),
+                self.vllm_config.scheduler_config.max_num_seqs,
+            )
 
         self._init_workspace_and_model_runner()
 
@@ -1093,6 +1116,10 @@ class NPUWorker(GPUWorker):
         with context, empty_cache_context, set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model()
 
+        # Binding inspects the final weight layout, so it must run after loading
+        # and outside the sleep-mode pool (the symmetric heap is not pool memory).
+        self._attach_o_proj_shmem()
+
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 
@@ -1121,6 +1148,24 @@ class NPUWorker(GPUWorker):
                 self.device,
                 self.model_runner.get_model(),
             )
+
+    def _attach_o_proj_shmem(self) -> None:
+        """Bind the fused W8A8 o_proj GEMM + AllReduce onto the loaded model."""
+        ascend_config = get_ascend_config()
+        if not ascend_config.enable_o_proj_allreduce_fusion:
+            return
+
+        from vllm_ascend.distributed.device_communicators.o_proj_shmem import (
+            attach_o_proj_allreduce,
+        )
+
+        self.o_proj_shmem = attach_o_proj_allreduce(
+            model=self.model_runner.get_model(),
+            device=self.device,
+            tp_group=get_tp_group(),
+            max_tokens=self.vllm_config.scheduler_config.max_num_seqs,
+            heap_bytes=getattr(self, "o_proj_shmem_heap_bytes", 0),
+        )
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: need to adapt for graph mode.
@@ -1558,6 +1603,13 @@ class NPUWorker(GPUWorker):
     def update_config(self, overrides: dict[str, Any]) -> None:
         self.model_runner.update_config(overrides)
 
+    def _refresh_o_proj_shmem_weights(self) -> None:
+        # The fused o_proj kernel reads a prepacked zN copy of each weight;
+        # repack it after the layer weights change in place.
+        o_proj_shmem = getattr(self, "o_proj_shmem", None)
+        if o_proj_shmem is not None:
+            o_proj_shmem.refresh_weights()
+
     def _refresh_recurrent_gate_biases(self) -> None:
         # TODO: Once recurrentGDN supports BF16 self.dt_bias and GDN uses it directly,
         # remove the derived FP32 bias refresh hooks from weight updates and reloads.
@@ -1584,6 +1636,7 @@ class NPUWorker(GPUWorker):
                 if validate is not None:
                     validate()
         self.model_runner.reload_weights(*args, **kwargs)
+        self._refresh_o_proj_shmem_weights()
         self._refresh_recurrent_gate_biases()
         self._refresh_c8_mxfp_v_scale_cpu_copies()
 

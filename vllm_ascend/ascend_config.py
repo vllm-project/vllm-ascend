@@ -32,6 +32,7 @@ from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
+from vllm_ascend import envs
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
@@ -700,6 +701,7 @@ class AscendConfig:
             "enable_transpose_kv_cache_by_block": true,
             "weight_nz_mode": 1,
             "fp8_mode": "mxfp8",
+            "enable_o_proj_allreduce_fusion": false,
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
             "enable_sparse_li_c8": false,
@@ -871,6 +873,15 @@ class AscendConfig:
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
+
+    # ---- fused static-W8A8 o_proj GEMM + TP AllReduce over ACLSHMEM (decode) ----
+    # Replaces the static W8A8 GEMM, the per-channel dequantisation and the
+    # trailing HCCL AllReduce of every eligible decode o_proj with one TileLang
+    # kernel over symmetric memory. The symmetric heap is sized automatically.
+    # Off by default: it needs the tilelang and shmem packages plus a
+    # power-of-two TP size.
+    enable_o_proj_allreduce_fusion: bool = False
+
     # NPU operator timeout (ms) used by fault tolerance retry; 0 = disable.
     operator_timeout_ms: int = 0
     # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
@@ -948,6 +959,10 @@ class AscendConfig:
 
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
+        if self.enable_o_proj_allreduce_fusion:
+            # Worker processes inherit this; it makes vllm_ascend load libshmem
+            # before memfabric's hybm, which exports the same symbols.
+            os.environ.setdefault(envs.SHMEM_PRELOAD_ENV, "1")
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):

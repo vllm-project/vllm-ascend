@@ -23,6 +23,7 @@ CustomLinearOp
 └── CustomRowParallelOp
 │   ├── MLPRowParallelOp
 │   ├── OProjRowParallelOp
+│   ├── W8A8OProjAllReduceOp
 └── CustomReplicatedOp
 How to extend a new linear op? Taking column parallel op as an example:
 1. Inherit from CustomColumnParallelOp and create a new class MyColumnParallelOp
@@ -457,6 +458,68 @@ class OProjRowParallelOp(CustomRowParallelOp):
         super().update_attrs()
         self.input_is_parallel = self.layer.input_is_parallel
         self.input_size_per_partition = self.layer.input_size_per_partition
+
+
+class W8A8OProjAllReduceOp(CustomRowParallelOp):
+    """Fused static-W8A8 o_proj GEMM + TP AllReduce over ACLSHMEM.
+
+    Installed after weight loading by ``attach_o_proj_allreduce`` (see
+    ``vllm_ascend/distributed/device_communicators/o_proj_shmem.py``). Decode
+    calls that fit the planned token buckets take the fused path; everything
+    else (prefill batches, over-capacity decode) falls back to the native
+    quantized GEMM followed by the regular TP AllReduce.
+    """
+
+    def __init__(
+        self,
+        layer,
+        context,
+        weight: torch.Tensor,
+        deq_scale: torch.Tensor,
+        quant_bias: torch.Tensor,
+        input_scale: torch.Tensor,
+        input_scale_reciprocal: torch.Tensor,
+        input_offset: torch.Tensor,
+    ):
+        super().__init__(layer)
+        self.update_attrs()
+        self.context = context
+        self.weight = weight
+        self.deq_scale = deq_scale
+        self.quant_bias = quant_bias
+        self.input_scale = input_scale
+        self.input_scale_reciprocal = input_scale_reciprocal
+        self.input_offset = input_offset
+        self._fused_logged = False
+
+    def apply_impl(self, input_: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        input_parallel = self.get_input_parallel(input_)
+        if self.context.supports(input_parallel):
+            if not self._fused_logged:
+                self._fused_logged = True
+                logger.info(
+                    "o_proj W8A8 SHMEM fusion took the fused path (first call: %d tokens)",
+                    input_parallel.shape[0],
+                )
+            return (
+                self.context.run(
+                    input_parallel,
+                    self.weight,
+                    self.deq_scale,
+                    self.quant_bias,
+                    self.input_scale,
+                    self.input_scale_reciprocal,
+                    self.input_offset,
+                ),
+                None,
+            )
+
+        bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
+        assert self.quant_method is not None
+        output = self.quant_method.apply(self.layer, input_parallel, bias=bias_)
+        if self.reduce_results and self.tp_size > 1:
+            output = self.comm_group.all_reduce(output)
+        return output, self.bias if self.skip_bias_add else None
 
 
 def _is_shared_expert_layer(prefix: str) -> bool:

@@ -78,6 +78,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
+| `enable_o_proj_allreduce_fusion`    | bool | `False` | Fuse the static-W8A8 `o_proj` GEMM, dequantisation and TP AllReduce of every eligible decode layer into one TileLang kernel over ACLSHMEM. Decode batches of 1-32 tokens are fused; prefill and larger batches keep the native quantized path. The symmetric heap is sized automatically. Requires the `tilelang` and `shmem` packages and a power-of-two TP size. See <a href="#o_proj_allreduce_fusion">Fused o_proj GEMM + AllReduce</a>. |
 
 The details of each configuration option are as follows:
 
@@ -564,3 +565,32 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+<span id="o_proj_allreduce_fusion"></span>**Fused o_proj GEMM + AllReduce**
+
+Enable with:
+
+```bash
+vllm serve <model> --additional-config '{"enable_o_proj_allreduce_fusion": true}'
+```
+
+The fused path replaces the static-W8A8 attention output projection (`o_proj`)
+with one TileLang kernel: the activation is quantised by the native static
+quantiser, the kernel runs an INT8 GEMM with packed NZ weights, applies
+per-channel bias/dequantisation and BF16 rounding, then reduces the partial
+sums over ACLSHMEM with a four-step butterfly AllReduce. Only decode calls of
+at most 32 tokens take this path; prefill batches and larger decode batches fall
+back to the native quantized GEMM followed by the regular TP AllReduce. The
+symmetric heap is sized automatically from the decode buckets. Online weight
+updates (`finish_weight_update`) and `reload_weights` repack the fused weights,
+so the kernel serves the updated parameters on the next decode call.
+
+Eligibility is checked after weight loading. Every eligible `o_proj` is fused
+when the model has a bias-free static-W8A8 projection with one common `(N, K)`
+shape, `N` is a multiple of 256, `K` fits one L1 panel (up to 1024 for the
+256-column tile), and the number of 256-column tiles does not exceed the AI
+core count. Fine-grained `o_proj` tensor parallelism is not supported.
+
+The `tilelang` and `shmem` packages are imported only when this option is
+enabled; disabled or ineligible deployments keep the native path and do not
+load either runtime.
