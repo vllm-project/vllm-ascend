@@ -84,6 +84,11 @@ in section 3, use the A3 MemCache settings from that guide.
     export MMC_LOCAL_CONFIG_PATH=/path/to/config/mmc-local.conf
     ```
 
+For MemCache deployments on A3, follow the
+[separated deployment guide](kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment).
+Start the standalone provider and verify that it registers capacity before
+starting vLLM. Set the vLLM worker's `ock.mmc.local_service.dram.size` to `0GB`.
+
 ### Decode Nodes
 
 When using sparse Decode offload, reserve host memory and control ports on

@@ -558,7 +558,7 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 - **Log source**: `vllm serve` stderr and CANN host `plog`.
 - **Symptom**: `vllm serve` hangs during startup when a standalone `LocalService` runs on the same A3 host ([Ascend/memcache#412](https://gitcode.com/Ascend/memcache/issues/412)).
 - **Cause**: Startup race between standalone `LocalService` and vLLM workers on NPU and HCCS resources.
-- **Fix and verify**: Wait until standalone `LocalService` finishes initialization before starting `vllm serve`, or use in-process mode.
+- **Fix and verify**: Wait until standalone `LocalService` finishes initialization and registers pool capacity before starting `vllm serve` on A3.
 
 ### 5.2 Memory, Huge Pages, and Alignment
 

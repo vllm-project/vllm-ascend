@@ -1,7 +1,13 @@
 from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
+import regex as re
+
 SUPPORTED_KV_POOL_TYPES = {"memcache", "mooncake"}
+_MEMCACHE_SIZE = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*([kmgt]?)b?", re.ASCII | re.IGNORECASE)
+_MEMCACHE_UNIT_BYTES = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}
 
 
 @dataclass(frozen=True)
@@ -36,10 +42,52 @@ class MemcacheKVPoolConfig(KVPoolConfig):
 
     meta_service_port: int
     config_store_port: int
+    standalone_dram_size: str | int | None = None
 
     @property
     def type(self) -> str:
         return "memcache"
+
+
+def format_memcache_config(config: dict[str, Any]) -> str:
+    def format_value(value: Any) -> str:
+        return str(value).lower() if isinstance(value, bool) else str(value)
+
+    return "".join(f"{key} = {format_value(value)}\n" for key, value in config.items())
+
+
+def write_standalone_memcache_config(
+    path: Path, local_config: dict[str, Any], standalone_dram_size: str | int | None = None
+) -> dict[str, Any]:
+    """Write the provider config and return the worker's zero-capacity config."""
+    provider = dict(local_config)
+    dram_key = "ock.mmc.local_service.dram.size"
+    if standalone_dram_size is not None:
+        provider[dram_key] = standalone_dram_size
+        provider["ock.mmc.local_service.max.dram.size"] = standalone_dram_size
+    dram_size = provider.get(dram_key)
+    match = _MEMCACHE_SIZE.fullmatch(str(dram_size).strip())
+    # The SDK truncates to whole bytes before applying its alignment rules.
+    if match is None or Decimal(match[1]) * _MEMCACHE_UNIT_BYTES[match[2].lower()] < 1:
+        raise ValueError(
+            "Standalone MemCache requires a positive DRAM size. "
+            f"Set kv_pool.standalone_dram_size or {dram_key} (got {dram_size!r})."
+        )
+
+    worker = {key: value for key, value in local_config.items() if not key.startswith("ubsio.")}
+    for medium in ("dram", "hbm"):
+        size = f"ock.mmc.local_service.{medium}.size"
+        maximum = f"ock.mmc.local_service.max.{medium}.size"
+        if size in provider:
+            worker[maximum] = provider.setdefault(maximum, provider[size])
+        worker[size] = "0GB"
+    storage = "ock.mmc.local_service.storage.enabled"
+    if str(provider.get(storage, False)).lower() == "true":
+        provider["ubsio.standalone.device_count"] = 1
+    worker[storage] = False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(format_memcache_config(provider), encoding="utf-8")
+    return worker
 
 
 def parse_kv_pool_config(raw_kv_pool: Any) -> KVPoolConfig | None:
@@ -65,6 +113,7 @@ def parse_kv_pool_config(raw_kv_pool: Any) -> KVPoolConfig | None:
     else:
         kv_pool = MemcacheKVPoolConfig(
             config=dict(pool_config),
+            standalone_dram_size=raw_kv_pool.get("standalone_dram_size"),
             meta_service_port=int(raw_kv_pool["meta_service_port"]),
             config_store_port=int(raw_kv_pool["config_store_port"]),
         )
