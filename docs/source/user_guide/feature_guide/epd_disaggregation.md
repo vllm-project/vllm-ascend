@@ -943,8 +943,10 @@ outbound sessions during lifespan shutdown after draining or cancellation.
   and other client-side errors do not mark an encoder unhealthy. With a single
   encoder the selection is unchanged.
 - **Exhaustion**: before the first response bytes, both request modes return
-  the last stage error (502 for connection or upstream server failures, 504
-  for timeouts). Once streaming starts, a failed stream closes.
+  the last stage error (502 for connection failures, 504 for proxy timeouts,
+  or the backend's original 4xx/5xx status). Backend 503 remains 503 so clients
+  can apply their service-unavailable backoff policy. Once streaming starts,
+  a failed stream closes.
 - **P stage failure**: a failed prefill or missing KV handoff stops the request
   before D. The reference three-stage proxy expects a pull-based connector
   that returns `kv_transfer_params`. Use the dedicated proxy for layerwise KV.

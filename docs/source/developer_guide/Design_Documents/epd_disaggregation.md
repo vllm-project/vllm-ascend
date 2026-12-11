@@ -230,8 +230,9 @@ accepts these opt-in options; the defaults keep the previous behavior:
   request-side errors and never mark an encoder unhealthy.
 - Sending the first streamed chunk also ends the retry window.
 - Before the first streamed byte, clients receive the final stage error:
-  HTTP 502 for connection and upstream server failures, 504 for timeouts,
-  or the downstream 4xx. After bytes have been sent, a failure closes the
+  HTTP 502 for connection failures, 504 for proxy timeouts,
+  or the downstream 4xx/5xx unchanged, including 503 for worker unavailability.
+  After bytes have been sent, a failure closes the
   stream. Each streaming decode attempt records one outcome and one duration.
 
 ### Timeouts

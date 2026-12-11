@@ -226,11 +226,23 @@ def test_encode_downstream_4xx_propagates(monkeypatch):
     assert error.detail["status"] == 400
 
 
-def test_encode_downstream_5xx_maps_to_502(monkeypatch):
-    error, _ = _run_single_encode(monkeypatch, FakeResponse(500, b"server exploded"))
-    assert error.status_code == 502
+@pytest.mark.parametrize("status", [500, 503, 504])
+def test_encode_preserves_downstream_server_status(monkeypatch, status):
+    error, _ = _run_single_encode(monkeypatch, FakeResponse(status, b"server unavailable"))
+    assert error.status_code == status
     assert error.detail["stage"] == "encode"
-    assert error.detail["status"] == 500
+    assert error.detail["status"] == status
+
+
+def test_fanout_preserves_backend_service_unavailable(monkeypatch):
+    session = FakeSession([FakeResponse(503), FakeResponse(503)])
+    monkeypatch.setattr(proxy, "encode_session", session)
+
+    with pytest.raises(proxy.HTTPException) as failure:
+        asyncio.run(proxy._encode_fanout(_image_request(2), [ENCODE_URL], "req-fanout"))
+
+    assert failure.value.status_code == 503
+    assert len(session.calls) == 2
 
 
 def test_encode_downstream_redirect_maps_to_502(monkeypatch):
@@ -406,7 +418,7 @@ def test_maybe_prefill_forwards_kv_transfer_params(monkeypatch):
             ),
             502,
         ),
-        (lambda: FakeResponse(status=503), 502),
+        (lambda: FakeResponse(status=503), 503),
     ],
 )
 def test_cache_consuming_requests_retry_only_before_dispatch(
@@ -435,14 +447,15 @@ def test_cache_consuming_requests_retry_only_before_dispatch(
         assert not decode.calls
 
 
-def test_maybe_prefill_downstream_5xx_maps_to_502(monkeypatch):
-    session = FakeSession([FakeResponse(500, b"prefill exploded")])
+@pytest.mark.parametrize("status", [500, 503, 504])
+def test_maybe_prefill_preserves_backend_server_status(monkeypatch, status):
+    session = FakeSession([FakeResponse(status, b"prefill unavailable")])
     monkeypatch.setattr(proxy, "prefill_session", session, raising=False)
     req_data = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": False}
 
     with pytest.raises(proxy.HTTPException) as exc_info:
         asyncio.run(proxy.maybe_prefill(req_data, PREFILL_URL, "req-1"))
-    assert exc_info.value.status_code == 502
+    assert exc_info.value.status_code == status
     assert exc_info.value.detail["stage"] == "prefill"
 
 
@@ -1067,7 +1080,7 @@ def test_chat_handler_streaming_tracks_inflight_until_response(monkeypatch):
 @pytest.mark.parametrize(
     ("failure", "status", "label"),
     [
-        (lambda: FakeResponse(503), 502, "http_5xx"),
+        (lambda: FakeResponse(503), 503, "http_5xx"),
         (lambda: FakeResponse(enter_exc=TimeoutError()), 504, "timeout"),
         (lambda: FakeResponse(422), 422, "http_4xx"),
     ],

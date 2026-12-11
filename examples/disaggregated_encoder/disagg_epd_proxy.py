@@ -289,7 +289,7 @@ def _classify_outbound_error(stage: str, url: str, exc: BaseException) -> HTTPEx
 
 
 def _downstream_status_error(stage: str, url: str, status: int, body: bytes) -> HTTPException:
-    """Map a non-2xx downstream status: keep 4xx, collapse other failures to 502."""
+    """Keep downstream HTTP errors; report unexpected non-error statuses as 502."""
     message = body.decode("utf-8", errors="replace")[:500]
     if 400 <= status < 500:
         return HTTPException(
@@ -303,7 +303,7 @@ def _downstream_status_error(stage: str, url: str, status: int, body: bytes) -> 
             },
         )
     return HTTPException(
-        status_code=502,
+        status_code=status if 500 <= status < 600 else 502,
         detail={"stage": stage, "url": url, "status": status, "error": "downstream_server_error", "message": message},
     )
 
@@ -438,7 +438,7 @@ async def _encode_fanout(
         elif 504 in statuses:
             status_code = 504
         else:
-            status_code = 502
+            status_code = statuses[0]
         raise HTTPException(
             status_code=status_code,
             detail={
