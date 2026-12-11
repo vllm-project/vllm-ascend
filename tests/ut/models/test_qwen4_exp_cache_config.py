@@ -1511,3 +1511,18 @@ def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() 
     raw_plan = builder.get_kv_cache_config_from_groups(vllm_config, raw_groups, num_blocks=5)
     aligned_plan = builder.get_kv_cache_config_from_groups(vllm_config, aligned_groups, num_blocks=5)
     assert raw_plan.kv_cache_tensors == aligned_plan.kv_cache_tensors
+
+
+def test_mtp_compressed_key_cache_block_size_aligns_with_main():
+    groups = _groups()
+    kv_cache_spec: dict[str, KVCacheSpec] = {}
+    for g in groups:
+        for name in g.layer_names:
+            kv_cache_spec[name] = g.kv_cache_spec
+    # Simulate detached MTP draft CacheConfig retaining pre-unification block_size=64.
+    mtp_cmp = "model.mtp.layers.48.self_attn.indexer.compressed_key_cache"
+    kv_cache_spec[mtp_cmp] = replace(kv_cache_spec[mtp_cmp], block_size=64)
+
+    result = _prepare_qsa_composite_groups(kv_cache_spec)
+    assert result is not None
+    assert kv_cache_spec[mtp_cmp].block_size == 256

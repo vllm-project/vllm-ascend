@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GDN backend for the shared RecoverSSM metadata lifecycle."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 
 import torch
@@ -18,6 +19,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionBackend,
     AscendGDNAttentionMetadataBuilder,
 )
+from vllm_ascend.attention.gdn_recoverssm_backend import initialize_gdn_recoverssm_layers
 from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext
 from vllm_ascend.attention.recoverssm_metadata import (
     recoverssm_request_indices,
@@ -51,6 +53,42 @@ class AscendGDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
         repr=False,
         compare=False,
     )
+    _a3_verify_step_meta_cache: dict[tuple[int, int, int, int, int], torch.Tensor] = field(
+        default_factory=dict,
+        repr=False,
+        compare=False,
+    )
+
+    def get_a3_verify_step_meta(
+        self,
+        query_start_loc: torch.Tensor,
+        state_indices: torch.Tensor,
+        *,
+        pages: int,
+        state_stride: int,
+        tokens: int,
+        prepare_fn: Callable[..., torch.Tensor] | None,
+    ) -> torch.Tensor | None:
+        if prepare_fn is None:
+            return None
+        key = (
+            query_start_loc.data_ptr(),
+            state_indices.data_ptr(),
+            pages,
+            state_stride,
+            tokens,
+        )
+        cached = self._a3_verify_step_meta_cache.get(key)
+        if cached is None:
+            cached = prepare_fn(
+                query_start_loc,
+                state_indices,
+                pages=pages,
+                state_stride=state_stride,
+                tokens=tokens,
+            )
+            self._a3_verify_step_meta_cache[key] = cached
+        return cached
 
     def commit_recoverssm_state(
         self,
@@ -108,6 +146,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         )
         self._checkpoint_indices = torch.empty_like(self._ones)
         self._context: GDNRecoverSSMCommitContext | None = None
+        self._layers_initialized = False
         self._capturing = False
 
     def build(
@@ -184,6 +223,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
                 conv_metadata.cache_indices = base["spec_state_indices_tensor"][:num_rows, 0]
                 conv_metadata.num_accepted_tokens = base["num_accepted_tokens"][:num_rows]
 
+        self._ensure_layers_initialized()
         result_meta = AscendGDNRecoverSSMMetadata(
             **base,
             recoverssm_commit=commit,
@@ -215,6 +255,17 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             return super().build_for_cudagraph_capture(common_attn_metadata)
         finally:
             self._capturing = False
+
+    def _ensure_layers_initialized(self) -> None:
+        compilation_config = getattr(self.vllm_config, "compilation_config", None)
+        layers = getattr(compilation_config, "static_forward_context", None)
+        if not layers or not self.layer_names or self._layers_initialized or not all(
+            name in layers for name in self.layer_names
+        ):
+            return
+        gdn_layers = [layers[name] for name in self.layer_names]
+        initialize_gdn_recoverssm_layers(gdn_layers, self.vllm_config)
+        self._layers_initialized = True
 
     # TODO: Once the pinned vLLM revision includes #61309, reuse upstream context
     # creation and caching. Remove this override once the upstream path can

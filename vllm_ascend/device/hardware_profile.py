@@ -214,6 +214,8 @@ class HardwareCapability(Enum):
     STANDARD_MAMBA_PATCH = auto()
     # Reserved contract for the A5 SwiGLU OAI MX-quant path; it currently has no consumer.
     SWIGLU_OAI_MX_QUANT = auto()
+    # Native AscendC GDN RecoverSSM verification, compact, and commit (Atlas A3 BF16).
+    ASCENDC_GDN_RECOVERSSM = auto()
     # Native TileLang GDN RecoverSSM on Ascend 950PR/950DT
     # (physical AIC/AIV core limits are queried dynamically per device).
     TILELANG_GDN_RECOVERSSM = auto()
@@ -492,6 +494,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_A3_CAPABILITIES
             | {
+                HardwareCapability.ASCENDC_GDN_RECOVERSSM,
                 HardwareCapability.CANN_MEGAMOE,
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                 HardwareCapability.FLASH_ATTN_NPU_3,

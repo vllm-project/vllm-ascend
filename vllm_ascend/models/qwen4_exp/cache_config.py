@@ -775,6 +775,13 @@ def _prepare_qsa_composite_groups(
         assert isinstance(compressed_spec, MLAAttentionSpec)
         assert isinstance(raw_spec, CircularBufferSpec)
         ratio = get_kv_cache_compression_ratio(compressed_spec)
+        if main_spec.block_size != compressed_spec.block_size and (
+            main_name.startswith("mtp.") or ".mtp." in main_name
+        ):
+            # Detached MTP draft CacheConfig may keep the pre-unification block_size
+            # (e.g. 64) after target QSA/GDN unification raises block_size to 1024.
+            compressed_spec = replace(compressed_spec, block_size=main_spec.block_size)
+            kv_cache_spec[compressed_name] = compressed_spec
         if main_spec.block_size != compressed_spec.block_size:
             raise ValueError(
                 f"{main_name} block_size={main_spec.block_size} does not match "

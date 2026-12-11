@@ -330,6 +330,34 @@ class GDNRecoverSSMCommitContext:
                 commit_conv=commit_conv,
             )
             return
+        self.commit_with_plan(
+            num_accepted_tokens,
+            state_indices,
+            query_start_loc,
+            mapping=request_indices,
+            table=block_table,
+            computed=num_computed_tokens,
+            block_size=mamba_block_size,
+            commit_conv=commit_conv,
+        )
+
+    def commit_with_plan(
+        self,
+        num_accepted_tokens: torch.Tensor,
+        state_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        *,
+        mapping: torch.Tensor | None,
+        table: torch.Tensor | None,
+        computed: torch.Tensor | None,
+        block_size: int | None,
+        commit_conv: bool,
+        compact: Callable[..., None] = compact_conv_state,
+        commit: Callable[..., None] = gdn_recoverssm_commit,
+    ) -> None:
+        """Run the shared request plan and dispatch the two state updates."""
+        reference = self.layer_caches[0]
+        align_mode = table is not None
         plan = self.commit_plan
         # 1. Resolve accepted lengths and both destinations once per request.
         prepare_commit_plan(
@@ -344,14 +372,14 @@ class GDNRecoverSSMCommitContext:
             plan.boundary_recovery_lens,
             spec_query_len=self.spec_query_len,
             null_block_id=NULL_BLOCK_ID,
-            request_indices=request_indices,
-            block_table=block_table,
-            num_computed_tokens=num_computed_tokens,
-            mamba_block_size=mamba_block_size,
+            request_indices=mapping,
+            block_table=table,
+            num_computed_tokens=computed,
+            mamba_block_size=block_size,
         )
         # 2. Copy final and optional boundary convolution histories.
         if commit_conv:
-            compact_conv_state(
+            compact(
                 reference.conv,
                 self._conv_table_views[0],
                 self._conv_table_views[1],
@@ -367,8 +395,9 @@ class GDNRecoverSSMCommitContext:
                 dim_stride=self.conv_shared_dim_stride,
                 null_block_id=NULL_BLOCK_ID,
             )
-        # 3. Compose accepted records backwards, then merge the checkpoint.
-        gdn_recoverssm_commit(
+        # Both commit kernels handle final and boundary writes in one launch.
+        # Pass the full lengths, including requests that cross a boundary.
+        commit(
             reference.checkpoint,
             reference.replay,
             self._state_commit_cache_address_stride_table,
