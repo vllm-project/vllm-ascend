@@ -9,12 +9,12 @@ import torch
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
 
 from vllm_ascend.attention import dsa_attn_kv_plan
+from vllm_ascend.lora.deepseek_v4_compressor import get_or_build_projected_owners
 from vllm_ascend.models.deepseek_v4.compressor import (
     AscendCompressorLinear,
     AscendCompressorMetadata,
     AscendCompressorStateCache,
     Compressor,
-    _get_or_build_projected_owners,
 )
 from vllm_ascend.ops.triton.compressor.dsv4_compressor import (
     ProjectedCompressorOwners,
@@ -152,24 +152,26 @@ class TestCompressorForward:
         )
         ctx = SimpleNamespace(additional_kwargs={})
         with (
-            patch("vllm_ascend.models.deepseek_v4.compressor.is_forward_context_available", return_value=True),
-            patch("vllm_ascend.models.deepseek_v4.compressor.get_forward_context", return_value=ctx),
+            patch("vllm_ascend.lora.deepseek_v4_compressor.is_forward_context_available", return_value=True),
+            patch("vllm_ascend.lora.deepseek_v4_compressor.get_forward_context", return_value=ctx) as get_context,
             patch(
-                "vllm_ascend.models.deepseek_v4.compressor.build_projected_compressor_owners",
-                side_effect=[c4_owners, c128_owners],
+                "vllm_ascend.lora.deepseek_v4_compressor.build_projected_compressor_owners",
+                side_effect=[c4_owners, c128_owners, c4_owners],
             ) as build,
         ):
-            first = _get_or_build_projected_owners(cu_seqlens, start_pos, num_tokens=4, num_outputs=4, compress_ratio=4)
-            second = _get_or_build_projected_owners(
-                cu_seqlens, start_pos, num_tokens=4, num_outputs=4, compress_ratio=4
-            )
-            third = _get_or_build_projected_owners(
+            first = get_or_build_projected_owners(cu_seqlens, start_pos, num_tokens=4, num_outputs=4, compress_ratio=4)
+            second = get_or_build_projected_owners(cu_seqlens, start_pos, num_tokens=4, num_outputs=4, compress_ratio=4)
+            third = get_or_build_projected_owners(
                 cu_seqlens, start_pos, num_tokens=4, num_outputs=4, compress_ratio=128
             )
-        assert first is c4_owners
-        assert second is c4_owners
-        assert third is c128_owners
-        assert build.call_count == 2
+            assert first is c4_owners
+            assert second is first
+            assert third is c128_owners
+            assert build.call_count == 2
+
+            get_context.return_value = SimpleNamespace(additional_kwargs={})
+            get_or_build_projected_owners(cu_seqlens, start_pos, num_tokens=4, num_outputs=4, compress_ratio=4)
+            assert build.call_count == 3
 
     def test_projection_keeps_fp32_accumulation(self):
         projection = AscendCompressorLinear.__new__(AscendCompressorLinear)
