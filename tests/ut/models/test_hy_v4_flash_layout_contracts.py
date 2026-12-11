@@ -173,6 +173,7 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
 @pytest.mark.parametrize("batch", [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32, 64, 128])
 @pytest.mark.parametrize("quantized,ratio,budget", [(False, 4, 511), (True, 4, 511), (True, 8, 255)])
 def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, batch, quantized, ratio, budget):
+    """Keep batched selection at validated sizes and preserve every request's output order."""
     from vllm_ascend.ops.triton.hy_v4_flash import indexpool_ops
 
     queries = 6
