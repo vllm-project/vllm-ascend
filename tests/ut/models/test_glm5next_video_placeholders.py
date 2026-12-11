@@ -109,6 +109,17 @@ def test_presampled_frames_preserve_padding_and_duplicates(processor, count, ind
     check_video(processor, 2, {"fps": 4.0}, sampled=False, frames=count, indices=indices)
 
 
+@pytest.mark.parametrize("frames", [4, 5, 6])
+def test_presampled_video_respects_token_budget(frames):
+    processor = Glm5NextVideoProcessor()
+    budget = 32
+    video = torch.zeros(frames, 3, 112, 112, dtype=torch.uint8)
+    output = processor(videos=[video], do_sample_frames=False, min_image_tokens=1, max_image_tokens=budget)
+    grid = output["video_grid_thw"][0]
+    assert int(grid[0]) == (frames + processor.temporal_patch_size - 1) // processor.temporal_patch_size
+    assert 0 < int(grid.prod()) // processor.merge_size**2 <= budget
+
+
 def test_request_overrides_do_not_leak_between_requests(processor):
     with ThreadPoolExecutor(3) as pool:
         results = list(pool.map(lambda kwargs: check_video(processor, 2, kwargs)[1], [{"fps": 1.0}, {"fps": 4.0}, {}]))
