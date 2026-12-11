@@ -1,5 +1,7 @@
 # Mooncake Layerwise KV Cache Pooling
 
+This document introduces Mooncake layerwise KV cache pooling, which transfers KV caches between Ascend NPUs and a shared Mooncake Store one layer at a time to reuse cached prefixes across requests and vLLM instances. It is intended for deployments with long shared prefixes or multiple serving instances sharing one Mooncake Store.
+
 ## Feature Introduction
 
 Mooncake layerwise KV cache pooling transfers KV caches between Ascend NPUs and
@@ -59,7 +61,7 @@ physical layer and entries with different sizes.
 
 For a single cache group and pipeline stage, `B` blocks, `L` layers, and `R`
 storing ranks require approximately `B × R` objects, compared with `B × L × R`
-objects in a per-layer object layout. This reduces metadata and lookup work;
+objects in a per-layer object layout. This reduces metadata and lookup work,
 the total KV payload remains the same.
 
 ### Computation and Transfer Overlap

@@ -210,6 +210,9 @@ jobs:
               - 'cmake/**'
               - 'tests/ut/**'
               - 'tools/**'
+              # Developer-run tooling tests; not in any CI lane (same policy
+              # as .github/workflows/scripts/tests). Mirrors pr_test.yaml.
+              - '!tools/tests/**'
               - 'CMakeLists.txt'
               - '!**/*.md'
               - '!vllm_ascend/patch/__init__.py'

@@ -1,0 +1,12 @@
+pr: 22253
+entries:
+  - category: feature
+    text: >-
+      Qwen3.8-Flash-Next / Qwen4Exp can now be served with a DFlash2 draft
+      (`--speculative-config '{"method": "dflash", "model": "<draft>", "num_speculative_tokens": N}'`)
+      under ACL graph capture. The DFlash2 draft attention runs with device-side
+      FlashAttn tiling on A3 (FA3) and A5 (CANN FlashAttn) instead of the FIA
+      host-side metadata rebuild, so speculative decoding works under
+      FULL_DECODE_ONLY graph mode on both hardware generations.
+    model: Qwen3.8-Flash-Next
+    hardware: [A3, A5]

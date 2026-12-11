@@ -18,6 +18,8 @@
 import types
 import unittest
 from itertools import product
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 # isort: off
@@ -278,6 +280,41 @@ class TestLookupKeyServer(unittest.TestCase):
 
 
 class TestAscendStoreConnector(unittest.TestCase):
+    def test_a3_memcache_worker_requires_zero_pool_capacity(self):
+        from vllm_ascend.device.hardware import AscendDeviceType
+        from vllm_ascend.device.hardware_profile import get_hardware_profile
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import ascend_store_connector as module
+
+        profile = get_hardware_profile(AscendDeviceType.A3)
+        config = self._make_vllm_config(extra_config={"backend": "memcache"})
+        config.parallel_config.rank = 1
+        zero_dram = "ock.mmc.local_service.dram.size = 0GB\n"
+        with (
+            TemporaryDirectory() as tmp_path,
+            patch.object(module, "create_kv_pool_worker") as worker,
+            patch.object(module, "get_current_hardware_profile", return_value=profile),
+        ):
+            local_config = Path(tmp_path) / "mmc-local.conf"
+            with patch.dict("os.environ", {"MMC_LOCAL_CONFIG_PATH": str(local_config)}):
+                for contents, message in (
+                    ("", r"Missing required field ock\.mmc\.local_service\.dram\.size"),
+                    ("ock.mmc.local_service.dram.size = 1GB\n", "dram.size"),
+                    (zero_dram + "ock.mmc.local_service.hbm.size = 1GB\n", "hbm.size"),
+                    (zero_dram + "ock.mmc.local_service.storage.enabled = true\n", "storage.enabled"),
+                ):
+                    local_config.write_text(contents, encoding="utf-8")
+                    with (
+                        self.subTest(message=message),
+                        self.assertRaisesRegex(
+                            ValueError, f"standalone LocalService provides the KV pool capacity.*{message}"
+                        ),
+                    ):
+                        AscendStoreConnector(config, KVConnectorRole.WORKER)
+                worker.assert_not_called()
+                local_config.write_text(zero_dram, encoding="utf-8")
+                AscendStoreConnector(config, KVConnectorRole.WORKER)
+                worker.assert_called_once()
+
     def test_sleep_wake_reaches_worker_store(self):
         connector = AscendStoreConnector.__new__(AscendStoreConnector)
         connector.connector_worker = MagicMock()

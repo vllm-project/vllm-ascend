@@ -80,8 +80,10 @@ def selector_runtime(monkeypatch):
 
 @pytest.mark.parametrize("architecture", ["MiniMaxM31FlashA3DSparkModel", "DSparkMiniMaxDraftModel"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_flash_draft_selection(selector_runtime, architecture, dtype):
+@pytest.mark.parametrize("model_type", ["minimax_m3_text", "minimax_m3_vl_text"])
+def test_flash_draft_selection(selector_runtime, architecture, dtype, model_type):
     r = selector_runtime
     r.config.speculative_config.draft_model_config.architectures = [architecture]
+    r.config.speculative_config.target_model_config.hf_text_config.model_type = model_type
     r.selector.dtype = dtype
     assert r.select((False, False, False), r.selector)
