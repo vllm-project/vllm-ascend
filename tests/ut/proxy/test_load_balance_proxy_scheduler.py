@@ -75,3 +75,24 @@ def test_failed_reassignment_releases_previous_decoder_once(monkeypatch, failure
     decoder_state = scheduler.decoders[decoder["key"]]
     assert decoder_state.active_tokens == 0.0
     assert scheduler.request_num == 0
+
+
+def test_idle_prefillers_rotate_instead_of_sticking_to_the_first():
+    """Regression test for #15249.
+
+    At low request rates every backend priority drops back to zero before the
+    next request arrives. The heap tie-break must then rotate across the idle
+    servers instead of always picking the lowest ordinal.
+    """
+    scheduler = proxy.SharedProxyScheduler(
+        prefiller_instances=[("127.0.0.1", 19101), ("127.0.0.1", 19102), ("127.0.0.1", 19103)],
+        decoder_instances=[("127.0.0.1", 19110)],
+    )
+    picks = []
+    for _ in range(6):
+        key = scheduler.begin_request(100.0)["key"]
+        picks.append(key)
+        scheduler.release_prefill_kv(key, 100.0)
+
+    assert len(set(picks[:3])) == 3
+    assert picks[3:] == picks[:3]
