@@ -10,12 +10,12 @@ range without overlapping backend services and open the callback ports in the
 firewall. With `--workers 1`, D callbacks use `--port` instead. The non-layerwise
 proxy does not need these additional callback ports.
 
-If decode is interrupted by recompute, the layerwise proxy cannot resume chat
-requests or requests with non-empty `stop` strings or nonzero frequency or
-presence penalties. It returns HTTP `503` for
-non-streaming requests, or an error event followed by `[DONE]` for streaming
-requests. The error code identifies the restriction: `chat_recompute_unsupported`,
-`stop_recompute_unsupported`, or `recompute_unsupported` for sampling penalties.
+After recompute, the layerwise proxy can only resume a single text
+Completion prompt without stop strings and with zero frequency and presence
+penalties. When it cannot resume, the proxy returns HTTP `503` for non-streaming
+requests or an error event followed by `[DONE]` for streaming requests. The error code identifies the restriction: `chat_recompute_unsupported`,
+`stop_recompute_unsupported`, or `recompute_unsupported` for unsupported
+prompts or sampling penalties.
 Resend the complete request. Previously streamed content belongs to the
 interrupted response.
 

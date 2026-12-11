@@ -731,16 +731,6 @@ def encode_response(payload: dict, is_sse: bool) -> bytes:
     return b"data: " + data + b"\n\n" if is_sse else data
 
 
-def merge_completion_logprobs(previous: dict, current: dict) -> dict:
-    # Match vLLM's token-string offset convention, including Unicode and
-    # return_tokens_as_token_ids; response text may lag buffered token strings.
-    offset = previous["text_offset"][-1] + len(previous["tokens"][-1]) if previous["tokens"] else 0
-    return {
-        "text_offset": previous["text_offset"] + [offset + value for value in current["text_offset"]],
-        **{key: previous[key] + current[key] for key in ("tokens", "token_logprobs", "top_logprobs")},
-    }
-
-
 class CompletionStreamingResponse(StreamingResponse):
     """Release the reservation even if sending the headers fails."""
 
@@ -804,13 +794,7 @@ async def _handle_completions(api: str, request: Request):
         # while the non-streaming count comes from usage.completion_tokens, so
         # the unit is spelled out in the log field name.
         completion_count = "completion_frames" if stream_flag else "completion_tokens"
-        if "prompt" in req_data:
-            origin_prompt = req_data["prompt"]
-        elif chat_flag:
-            messages = req_data["messages"]
-            origin_prompt = messages[0].get("content", "")
-        else:
-            origin_prompt = ""
+        origin_prompt = req_data.get("prompt")
         # vLLM CompletionRequest uses 16 for both omitted and null max_tokens.
         origin_max_tokens = req_data.get("max_tokens")
         if origin_max_tokens is None:
@@ -818,16 +802,6 @@ async def _handle_completions(api: str, request: Request):
 
         async def generate_stream():
             nonlocal cleanup_request_id
-            token_prompt = (
-                api == "/completions"
-                and isinstance(origin_prompt, list)
-                and len(request_ids_api) == 1
-                and (not origin_prompt or isinstance(origin_prompt[0], int))
-            )
-            replayed_ids: list[int] = []
-            completion_logprobs: dict[str, list] = {
-                key: [] for key in ("text_offset", "tokens", "token_logprobs", "top_logprobs")
-            }
             attempt_id = request_id
             public_response_id = None
             generated_token = ""
@@ -848,7 +822,6 @@ async def _handle_completions(api: str, request: Request):
                     # every attempt boundary.
                     received_document = False
                     final_document = None
-                    attempt_ids: list[int] = []
                     attempt_text_offset = next_logprob_offset
                     gen = stream_service_response_with_retry(
                         decoder.client,
@@ -873,11 +846,6 @@ async def _handle_completions(api: str, request: Request):
                                 chunk_json["id"] = public_response_id
                                 changed = True
                             usage = chunk_json.get("usage") or {}
-                            if token_prompt and retry_count and usage:
-                                usage["prompt_tokens"] = len(origin_prompt)
-                                usage["completion_tokens"] += len(replayed_ids)
-                                usage["total_tokens"] = len(origin_prompt) + usage["completion_tokens"]
-                                changed = True
                             choices = chunk_json.get("choices", [])
                             if not choices:
                                 if not stream_flag:
@@ -904,31 +872,17 @@ async def _handle_completions(api: str, request: Request):
 
                             frame_end_offset = next_logprob_offset
                             logprobs = choice.get("logprobs")
-                            if logprobs is not None:
-                                if stream_flag and not chat_flag:
-                                    offsets = logprobs.get("text_offset")
-                                    tokens = logprobs.get("tokens")
-                                    if offsets and tokens:
-                                        # Match vLLM's streaming cursor, including token_id placeholders.
-                                        frame_end_offset = attempt_text_offset + offsets[-1] + len(tokens[-1])
-                                        if attempt_text_offset:
-                                            logprobs["text_offset"] = [
-                                                attempt_text_offset + offset for offset in offsets
-                                            ]
-                                            changed = True
-                                elif token_prompt and not stream_flag:
-                                    completion_logprobs = merge_completion_logprobs(completion_logprobs, logprobs)
-                                    choice["logprobs"] = completion_logprobs
+                            if stream_flag and not chat_flag and logprobs is not None:
+                                offsets = logprobs.get("text_offset")
+                                tokens = logprobs.get("tokens")
+                                if offsets and tokens:
+                                    # Match vLLM's streaming cursor, including token_id placeholders.
+                                    frame_end_offset = attempt_text_offset + offsets[-1] + len(tokens[-1])
+                                    if attempt_text_offset:
+                                        logprobs["text_offset"] = [attempt_text_offset + offset for offset in offsets]
+                                        changed = True
 
                             stop_reason = choice.get("stop_reason")
-                            if token_prompt and req_data.get("return_token_ids"):
-                                attempt_ids.extend(choice.get("token_ids") or [])
-                                if retry_count and choice.get("prompt_token_ids") is not None:
-                                    if stream_flag:
-                                        choice.pop("prompt_token_ids")
-                                    else:
-                                        choice["prompt_token_ids"] = origin_prompt
-                                    changed = True
                             completion_tokens = (
                                 (completion_tokens + 1)
                                 if stream_flag
@@ -939,6 +893,11 @@ async def _handle_completions(api: str, request: Request):
                                     raise ChatRecomputeUnsupportedError(
                                         "Chat generation was interrupted by recompute; "
                                         "resuming chat is unsupported. Please resend the complete request."
+                                    )
+                                if not isinstance(origin_prompt, str):
+                                    raise RecomputeUnsupportedError(
+                                        "Generation was interrupted by recompute; only a single text prompt "
+                                        "can be resumed. Please resend the complete request."
                                     )
                                 if req_data.get("stop"):
                                     raise StopRecomputeUnsupportedError(
@@ -960,31 +919,8 @@ async def _handle_completions(api: str, request: Request):
                                 previous_max_tokens = req_data.get("max_tokens", origin_max_tokens)
                                 if len(request_ids_api) > 1 or (req_data.get("n") or 1) != 1:
                                     raise ValueError("Cannot replay a recomputed multi-choice or batched completion")
-                                ids = (chunk_json.get("kv_transfer_params") or {}).get("recomputed_output_token_ids")
-                                if token_prompt:
-                                    if ids is None:
-                                        if not req_data.get("return_token_ids"):
-                                            raise ValueError("Decode did not return token IDs needed for recompute")
-                                        ids = attempt_ids
-                                    req_data["prompt"] = [*origin_prompt, *replayed_ids, *ids]
-                                    if req_data.get("echo"):
-                                        req_data["echo"] = False
-                                    if stream_flag and (content or choice.get("token_ids")):
-                                        # A terminal delta can flush buffered text or token IDs.
-                                        choice["stop_reason"] = choice["finish_reason"] = None
-                                        chunk_json.pop("kv_transfer_params", None)
-                                        next_logprob_offset = frame_end_offset
-                                        yield encode_response(chunk_json, True)
-                                else:
-                                    req_data["prompt"] = origin_prompt + generated_token
-                                if ids is not None:
-                                    replayed_ids.extend(ids)
-                                    req_data["max_tokens"] = origin_max_tokens - len(replayed_ids)
-                                    if "min_tokens" in req_data:
-                                        req_data["min_tokens"] = max(0, req_data["min_tokens"] - len(ids))
-                                else:
-                                    # Older decoders only supply text on this path.
-                                    req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
+                                req_data["prompt"] = origin_prompt + generated_token
+                                req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
                                 logger.info(
                                     "[PD-RECOMPUTE] request goes back to P: request_id=%s, prefiller=%s, "
                                     "retry_count=%d, generated_chars=%d, %s=%d, max_tokens=%s->%s",
@@ -1013,13 +949,8 @@ async def _handle_completions(api: str, request: Request):
                             if not stream_flag:
                                 # Non-streaming: merge into final_document instead
                                 # of yielding a separate JSON object per frame.
-                                if retry_count > 0:
-                                    if chat_flag:
-                                        choice["message"]["content"] = generated_token
-                                    else:
-                                        choice["text"] = generated_token
-                                        if token_prompt and choice.get("token_ids") is not None:
-                                            choice["token_ids"] = replayed_ids + choice["token_ids"]
+                                if retry_count:
+                                    choice["text"] = generated_token
                                 if final_document is None:
                                     final_document = dict(chunk_json)
                                 else:
