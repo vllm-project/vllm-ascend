@@ -3,7 +3,6 @@
 """Admission policy shared by the KDA metadata builder and TileLang operator."""
 
 KDA_PREFILL_HEAD_DIM = 128
-KDA_CHUNK_SIZE = 64
 KDA_PREFILL_HEADS = (2, 4, 8, 16, 32, 64)
 
 

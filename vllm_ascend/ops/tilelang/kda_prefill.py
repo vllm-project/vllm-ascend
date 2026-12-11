@@ -18,11 +18,12 @@ import torch
 from fla_npu.ops.ascendc import npu_chunk_kda_fwd_prepare
 from tilelang.env import env as tilelang_env
 
+from vllm_ascend.ops.kda import KDA_CHUNK_SIZE
 from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
-from vllm_ascend.ops.tilelang.kda_prefill_policy import KDA_CHUNK_SIZE, KDA_PREFILL_HEADS, use_tilelang_kda_direct_state
 from vllm_ascend.ops.tilelang.kda_prefill_policy import (
     KDA_PREFILL_HEAD_DIM as _HEAD_DIM,
 )
+from vllm_ascend.ops.tilelang.kda_prefill_policy import KDA_PREFILL_HEADS, use_tilelang_kda_direct_state
 
 _VALUE_TILE = 32
 _MEDIUM_VALUE_TILE = 64
