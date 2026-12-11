@@ -355,6 +355,12 @@ jobs:
               - 'Dockerfile*'
               - '.github/workflows/*.yml'
               - '.github/workflows/*.yaml'
+              # Read by tests/ut/e2e/test_resolve_nightly_tests.py, but the
+              # coverage map never sees CI scripts or matrix YAML.
+              - '.github/workflows/scripts/resolve_nightly_tests.py'
+              - '.github/workflows/configs/nightly_config.yaml'
+              - '.github/workflows/configs/weekly_config.yaml'
+              - '.github/workflows/configs/allowed_runner_patterns.yaml'
               - '.github/vllm-main-verified.commit'
               - '.github/vllm-release-tag.commit'
               - '!**/*.md'
