@@ -993,7 +993,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             compilation = vllm_config.compilation_config
             graph_decode = (
                 compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-                and vllm_config.scheduler_config.max_num_seqs <= 2
+                and vllm_config.scheduler_config.max_num_seqs <= (4 if speculative is None else 2)
                 and (speculative is None or (
                     speculative.method == "mtp" and speculative.num_speculative_tokens == 1
                 ))
@@ -1014,7 +1014,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             ):
                 raise ValueError(
                     "310P Qwen4 requires local KV without prefix cache. Long QSA requires MTP disabled. "
-                    "Use eager with at most one MTP draft, or up to two requests with FULL_DECODE_ONLY and at most one MTP draft."
+                    "Use FULL_DECODE_ONLY with up to four requests without MTP, or up to two requests with one MTP draft."
                 )
         if vllm_config.parallel_config.prefill_context_parallel_size == 1:
             model_config = vllm_config.model_config
