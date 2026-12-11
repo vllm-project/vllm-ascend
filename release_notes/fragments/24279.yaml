@@ -7,5 +7,8 @@ entries:
       (E2M1 rows with E8M0 scales). `auto` still selects FP8 on A5 and INT8 on
       A2/A3, so existing deployments need no change; enable the option only when
       the served checkpoint's quantization recipe expects an MXFP4 indexer cache.
+      On A5 the path runs entirely on the packaged CANN operators
+      (cann_ops_transformer plus torch_npu.npu_dynamic_mx_quant); a missing
+      package fails at startup instead of falling back to a slower in-tree path.
     model: DeepSeek-V4
     hardware: [A5]
