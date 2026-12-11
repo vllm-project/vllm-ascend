@@ -1,5 +1,6 @@
 # How to use this script: in vllm-ascend directory
 # python .github/workflows/scripts/coverage.py
+import argparse
 import contextlib
 import sys
 from pathlib import Path
@@ -7,9 +8,27 @@ from pathlib import Path
 import regex as re
 import yaml
 
-with open(".github/workflows/scripts/test_config.yaml") as f:
+_parser = argparse.ArgumentParser()
+_parser.add_argument(
+    "--errors-file",
+    type=Path,
+    help="Also write each failing item, with its fix, to this file (one per line)",
+)
+_args = _parser.parse_args()
+_errors_file = _args.errors_file
+
+TEST_CONFIG = ".github/workflows/scripts/test_config.yaml"
+ESTIMATED_TIMES = ".github/workflows/scripts/estimated_times.yaml"
+# The marker report is warning-only and routinely lists hundreds of tests.
+# Printing them all pushes the errors that actually fail the job out of the
+# short output tail GitHub shows next to a failed step.
+UNMARKED_EXAMPLES = 5
+# GitHub shows at most ten annotations per step; more lines only add noise.
+ANNOTATION_LIMIT = 10
+
+with open(TEST_CONFIG) as f:
     meta = yaml.safe_load(f) or {}
-with open(".github/workflows/scripts/estimated_times.yaml") as f:
+with open(ESTIMATED_TIMES) as f:
     _et_meta = yaml.safe_load(f) or {}
 
 
@@ -190,11 +209,11 @@ else:
 
 print("\n[5] E2E marker coverage (values enforced; unmarked still transitional):")
 if _marker_unmarked:
-    print(f"    ⚠ {len(_marker_unmarked)} test(s) without e2e_coverage marker:")
-    for p in _marker_unmarked[:20]:
+    print(
+        f"    ⚠ {len(_marker_unmarked)} test(s) without e2e_coverage marker (warning only), first {UNMARKED_EXAMPLES}:"
+    )
+    for p in _marker_unmarked[:UNMARKED_EXAMPLES]:
         print(f"      - {p}")
-    if len(_marker_unmarked) > 20:
-        print(f"      ... and {len(_marker_unmarked) - 20} more")
 else:
     print("    ✓ All tests have e2e_coverage markers")
 if _marker_unknown_values:
@@ -208,16 +227,44 @@ else:
 
 print("\n" + "=" * 70)
 
-has_errors = bool(
-    broken
-    or missing_et
-    or cpu_ut_leaked
-    or rm_errors
-    or part_errors
-    # Out-of-taxonomy marker values are a hard CI failure — values must come
-    # from tests/e2e/coverage_taxonomy.py. Unmarked tests remain WARNING-only
-    # during the migration period.
-    or _marker_unknown_values
-)
-if has_errors:
+# Out-of-taxonomy marker values are a hard CI failure — values must come
+# from tests/e2e/coverage_taxonomy.py. Unmarked tests remain WARNING-only
+# during the migration period.
+errors = [
+    *(
+        f"{p}: referenced in {TEST_CONFIG} but the path does not exist. "
+        f"Fix: update or remove the entry in {TEST_CONFIG}."
+        for p in broken
+    ),
+    *(
+        f"{p}: new test file has no estimated time. "
+        f'Fix: add "{p}: <seconds>" under estimated_times in {ESTIMATED_TIMES} '
+        "(any reasonable estimate; the scheduled workflow updates it)."
+        for p in missing_et
+    ),
+    *(
+        f"{p}: CPU UT must not have an estimated time. Fix: remove the entry from {ESTIMATED_TIMES}."
+        for p in cpu_ut_leaked
+    ),
+    *(f"runner_mapping in {TEST_CONFIG}: {err}. Fix: update the pattern in {TEST_CONFIG}." for err in rm_errors),
+    *(f"partition in {TEST_CONFIG}: {err}. Fix: update the partition key in {TEST_CONFIG}." for err in part_errors),
+    *(
+        f"{w}: unknown e2e_coverage marker value. Fix: use a value from tests/e2e/coverage_taxonomy.py."
+        for w in _marker_unknown_values
+    ),
+]
+
+# Printed last so the errors stay inside the output tail GitHub shows on a
+# failed step, after the long warning-only marker section.
+if errors:
+    print(f"\nFAILED with {len(errors)} error(s):")
+    for message in errors[:ANNOTATION_LIMIT]:
+        print(f"::error::{message}")
+    if len(errors) > ANNOTATION_LIMIT:
+        print(f"::error::... and {len(errors) - ANNOTATION_LIMIT} more; see the list above.")
+
+if _errors_file:
+    _errors_file.write_text("".join(f"{message}\n" for message in errors))
+
+if errors:
     sys.exit(1)

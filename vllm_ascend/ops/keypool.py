@@ -89,6 +89,7 @@ class CannKeyPoolOp(KeyPoolOp):
     def __init__(
         self,
         *,
+        tail_cache: Any = None,
         prepare_keypool_state: Callable[..., Any] | None = None,
         key_pool: Callable[..., Any] | None = None,
         gather_retained_hidden: Callable[..., Any] | None = None,
@@ -96,10 +97,53 @@ class CannKeyPoolOp(KeyPoolOp):
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
+        self.tail_cache = tail_cache
         self._prepare_keypool_state = prepare_keypool_state
         self._key_pool = key_pool
         self._gather_retained_hidden = gather_retained_hidden
         self._write_keypool_caches = write_keypool_caches
+        self._kg_weight: torch.Tensor | None = None
+
+    def process_weights_after_loading(self) -> None:
+        # Only speculative rollback rows are projected here; plain decode
+        # keeps the tail ring at its compress ratio and never reads the
+        # stacked weight, so skip the allocation that would stay unused.
+        if getattr(self.tail_cache, "ring_capacity", 0) <= getattr(self.tail_cache, "compress_ratio", 0):
+            return
+        key = self.wk_weights_proj.weight[: self.head_dim].detach()
+        gate = self.compress_gate.detach()
+        if key.dtype == gate.dtype and key.shape == gate.shape:
+            if self._kg_weight is None:
+                self._kg_weight = torch.cat((key, gate), dim=0)
+            else:
+                # Preserve the address used by captured graphs on refit.
+                self._kg_weight[: self.head_dim].copy_(key)
+                self._kg_weight[self.head_dim :].copy_(gate)
+
+    def _project_tail_key_gate(
+        self,
+        tail_hidden: torch.Tensor,
+        norm_weight: torch.Tensor | None,
+        norm_bias: torch.Tensor | None,
+        norm_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project the MTP rollback rows into the tail key and gate halves."""
+        if self._kg_weight is not None:
+            fused = F.linear(tail_hidden, self._kg_weight).float()
+            # The kernel adds `cols - head_dim` to the gate pointer, so it must
+            # start at the second half rather than at the row start.
+            tail_gate = fused[:, self.head_dim :]
+            if norm_weight is None:
+                return fused, tail_gate
+            tail_key = F.layer_norm(fused[:, : self.head_dim], (self.head_dim,), norm_weight, norm_bias, norm_eps)
+            return tail_key, tail_gate
+        key_weight = self.wk_weights_proj.weight[: self.head_dim]
+        gate_weight = self.compress_gate
+        tail_key = F.linear(tail_hidden, key_weight).float()
+        if norm_weight is not None:
+            tail_key = F.layer_norm(tail_key, (self.head_dim,), norm_weight, norm_bias, norm_eps)
+        tail_gate = F.linear(tail_hidden, gate_weight).float()
+        return tail_key, tail_gate
 
     def bind_ops(
         self,
@@ -172,10 +216,7 @@ class CannKeyPoolOp(KeyPoolOp):
         if tail_metadata.cann_inputs.retained_indices is not None:
             # Re-project the live MTP rollback window missing from CANN state.
             tail_hidden = self._gather_retained_hidden(hidden_states, tail_metadata.cann_inputs.retained_indices)
-            tail_key = F.linear(tail_hidden, key_weight).float()
-            if norm_weight is not None:
-                tail_key = F.layer_norm(tail_key, (self.head_dim,), norm_weight, norm_bias, norm_eps)
-            tail_gate = F.linear(tail_hidden, gate_weight).float()
+            tail_key, tail_gate = self._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, norm_eps)
         self._write_keypool_caches(
             tail_cache,
             indexer_cache,
@@ -245,6 +286,10 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
         )
 
     def process_weights_after_loading(self) -> None:
+        self._fallback.process_weights_after_loading()
+        if isinstance(self._fallback, CannKeyPoolOp) and self._fallback._kg_weight is not None:
+            self._key_gate_weight = self._fallback._kg_weight
+            return
         key = self.wk_weights_proj.weight[: self.head_dim].detach()
         gate = self.compress_gate.detach()
         if key.dtype == gate.dtype and key.shape == gate.shape:
@@ -254,7 +299,6 @@ class TritonFusedKeyPoolOp(KeyPoolOp):
                 # Preserve the address used by captured decode graphs on refit.
                 self._key_gate_weight[: self.head_dim].copy_(key)
                 self._key_gate_weight[self.head_dim :].copy_(gate)
-        self._fallback.process_weights_after_loading()
 
     def is_eligible(
         self,
@@ -341,6 +385,7 @@ def build_keypool_op(
     compress_gate: torch.Tensor,
     compress_ape: torch.Tensor,
     k_norm: Any,
+    tail_cache: Any = None,
 ) -> KeyPoolOp:
     """Build the KeyPool operator chain for the active model/runtime config."""
     common = dict(
@@ -351,7 +396,7 @@ def build_keypool_op(
         compress_ape=compress_ape,
         k_norm=k_norm,
     )
-    cann_op = CannKeyPoolOp(**common)
+    cann_op = CannKeyPoolOp(tail_cache=tail_cache, **common)
     if TritonFusedKeyPoolOp.supports_config(
         head_dim=head_dim,
         pool_size=pool_size,
