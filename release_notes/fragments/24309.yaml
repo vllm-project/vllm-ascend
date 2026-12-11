@@ -1,6 +1,0 @@
-pr: 24309
-entries:
-  - category: bugfix
-    text: >-
-      Fixed multistream indexer and shared-expert execution calling SuperKernel
-      outside graph capture. Exclusions now close if a captured forward fails.
