@@ -16,16 +16,23 @@
 
 """Waiting-queue scheduling policy driven by historical decode lengths.
 
-Ported from the SGLang history-req-lens feature (MindSpeed_for_lingqu PR#6):
-during RL rollout the same prompt is sampled repeatedly (rollout.n paths and
-cross-step dataset reuse), so the observed decode length of a finished request
-is a good predictor for the next request with the same prompt.
+Ported from the SGLang history-req-lens feature (MindSpeed_for_lingqu PR#6 and
+PR#25): during RL rollout the same prompt is sampled repeatedly (rollout.n
+paths and cross-step dataset reuse), so the observed decode length of a
+finished request is a good predictor for the next request with the same prompt.
 
-The strategy lives entirely inside the waiting queue:
-- on ``pop_request``, requests are dispatched longest-predicted-first (LJF)
-  so long decoders start early and converge in parallel with short ones;
-- requests without history keep FCFS order at the tail of the ordering;
-- preempted / partially executed requests always resume first.
+The strategy has two parts:
+
+- waiting queue (PR#6): on ``pop_request``, requests are dispatched
+  longest-predicted-first (LJF) so long decoders start early and converge in
+  parallel with short ones; requests without history keep FCFS order at the
+  tail of the ordering; preempted / partially executed requests always resume
+  first.
+- retraction order (PR#25): when KV cache runs out and the scheduler must
+  preempt a running request, the victim is chosen as the one holding the most
+  tokens -- ``max(predicted_decode_len, current_output_len)`` -- so a single
+  preemption frees the most memory and fewer retraction rounds are needed
+  (SGLang's ``cal_kvcache_free_req``).
 
 Decode-length records are backfilled when requests finish, via a per-scheduler
 ``update_from_output`` wrapper installed by :func:`install_history_req_lens_waiting_queue`.
@@ -50,6 +57,31 @@ if TYPE_CHECKING:
 def prompt_key(prompt_token_ids) -> int:
     """Hash the exact prompt token sequence (same key semantics as the SGLang implementation)."""
     return hash(tuple(prompt_token_ids))
+
+
+def request_output_len(request) -> int:
+    """Current decoded length (SGLang's ``len(req.output_ids)``)."""
+    num_output_tokens = getattr(request, "num_output_tokens", None)
+    if num_output_tokens is None:
+        return len(getattr(request, "output_token_ids", ()) or ())
+    return int(num_output_tokens)
+
+
+def retraction_key(request, db: HistoryReqLensDB) -> float:
+    """Estimated KV footprint of a running request (SGLang's ``per_token_num``).
+
+    ``max(last_decode_len, current_decode_len)``: the predicted total decode
+    length dominates once the request is known to be a long decoder, the
+    actual output length takes over once it has decoded past the prediction.
+    Preempting the largest key frees the most KV tokens per retraction round,
+    and killing a known-long request early minimizes the tokens that later
+    have to be recomputed.
+    """
+    predicted = db.predict(prompt_key(request.prompt_token_ids))
+    current = request_output_len(request)
+    if predicted is None:
+        return float(current)
+    return max(predicted, current)
 
 
 class HistoryReqLensDB:
@@ -93,10 +125,7 @@ class HistoryReqLensDB:
         limit = self.max_size * self.RECORDED_IDS_LIMIT_MULTIPLIER
         while len(self._recorded_request_ids) > limit:
             self._recorded_request_ids.popitem(last=False)
-        output_len = getattr(request, "num_output_tokens", None)
-        if output_len is None:
-            output_len = len(getattr(request, "output_token_ids", ()) or ())
-        self.record(prompt_key(request.prompt_token_ids), int(output_len))
+        self.record(prompt_key(request.prompt_token_ids), request_output_len(request))
 
     def predict(self, key: int) -> float | None:
         lens = self._data.get(key)
@@ -297,6 +326,95 @@ def is_recovery_request(request: Request) -> bool:
     )
 
 
+class RetractOrderRunningList(list):
+    """Running list whose FCFS preemption victim is chosen by the history DB.
+
+    Upstream ``Scheduler.schedule()`` picks the FCFS preemption victim as
+    ``self.running[-1]`` and removes it with ``self.running.pop()`` -- both
+    inline, with no overridable hook (the same code is duplicated in the
+    BalanceScheduler / recompute / DyntraLB schedule copies, and
+    ``AsyncScheduler`` inherits ``schedule`` unchanged). Substituting this
+    list for ``scheduler.running`` therefore redirects the victim choice on
+    every scheduling path at once, without copying ``schedule()``: the newest
+    request is replaced by the request with the highest
+    :func:`retraction_key` (SGLang's ``cal_kvcache_free_req``, PR#25).
+
+    Pin protocol, mirroring the ``peek``/``pop`` contract of
+    :class:`HistoryReqLensRequestQueue`:
+
+    - ``running[-1]`` (the victim query) returns the highest-key request and
+      pins it;
+    - ``running.pop()`` removes the pinned request -- the two calls always
+      agree on the same victim;
+    - ``pop()`` without a pending pin keeps stock list semantics. This is what
+      ``Scheduler.reset_prefix_cache`` relies on: it drains ``running`` with
+      bare ``pop()`` calls and needs reverse order so preempted requests are
+      re-admitted FIFO;
+    - any other mutation clears the pin, so a victim selected by an aborted
+      preemption attempt (``_request_blocks_can_be_freed`` said no) can never
+      be popped by a later unrelated ``pop()``.
+    """
+
+    def __init__(self, db: HistoryReqLensDB, *args) -> None:
+        super().__init__(*args)
+        self.db = db
+        self._pinned_request: Request | None = None
+
+    def _select_victim(self) -> Request | None:
+        if not self:
+            return None
+        victim: Request | None = None
+        victim_key = -1.0
+        for request in self:
+            key = retraction_key(request, self.db)
+            # ``>=`` keeps the newest request on ties: without history (or with
+            # equal keys) the choice degrades to the stock LIFO victim.
+            if key >= victim_key:
+                victim = request
+                victim_key = key
+        return victim
+
+    def __getitem__(self, index):
+        if index != -1:
+            return super().__getitem__(index)
+        victim = self._select_victim()
+        if victim is None:
+            # Empty list: preserve the stock IndexError.
+            return super().__getitem__(index)
+        self._pinned_request = victim
+        return victim
+
+    def pop(self, index: int = -1):
+        pinned = self._pinned_request
+        self._pinned_request = None
+        if index == -1 and pinned is not None:
+            try:
+                return super().pop(super().index(pinned))
+            except ValueError:
+                pass  # pinned request was removed some other way
+        return super().pop(index)
+
+    def append(self, request) -> None:
+        self._pinned_request = None
+        super().append(request)
+
+    def insert(self, index, request) -> None:
+        self._pinned_request = None
+        super().insert(index, request)
+
+    def remove(self, request) -> None:
+        self._pinned_request = None
+        super().remove(request)
+
+    def __delitem__(self, index) -> None:
+        self._pinned_request = None
+        super().__delitem__(index)
+
+    def clear(self) -> None:
+        self._pinned_request = None
+        super().clear()
+
+
 def _install_record_hook(scheduler: Scheduler, db: HistoryReqLensDB) -> None:
     """Wrap the scheduler's ``update_from_output`` to backfill decode lengths.
 
@@ -329,7 +447,7 @@ def install_history_req_lens_waiting_queue(
     max_db_size: int,
     window_size: int,
 ) -> HistoryReqLensRequestQueue:
-    """Install the HistoryReqLens queue on a newly constructed FCFS scheduler."""
+    """Install the HistoryReqLens queue and retract ordering on a newly constructed FCFS scheduler."""
     policy = scheduler.policy
     if policy != SchedulingPolicy.FCFS:
         raise ValueError(f"HistoryReqLens requires FCFS scheduling policy, got {policy!s}")
@@ -347,9 +465,12 @@ def install_history_req_lens_waiting_queue(
     queue = HistoryReqLensRequestQueue(db=db, immediate_predicate=is_recovery_request)
     scheduler._history_req_lens_db = db
     scheduler.waiting = queue
+    if not isinstance(scheduler.running, RetractOrderRunningList):
+        scheduler.running = RetractOrderRunningList(db, scheduler.running)
     _install_record_hook(scheduler, db)
     logger.info(
-        "HistoryReqLens waiting queue installed: max_db_size=%d, window_size=%d",
+        "HistoryReqLens waiting queue and retract ordering installed: "
+        "max_db_size=%d, window_size=%d",
         max_db_size,
         window_size,
     )

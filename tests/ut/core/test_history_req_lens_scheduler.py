@@ -27,8 +27,10 @@ from vllm_ascend.core.history_req_lens_scheduler import (
     HistoryReqLensAsyncScheduler,
     HistoryReqLensDB,
     HistoryReqLensRequestQueue,
+    RetractOrderRunningList,
     install_history_req_lens_waiting_queue,
     prompt_key,
+    retraction_key,
 )
 
 
@@ -470,3 +472,135 @@ def test_async_scheduler_only_installs_queue_when_enabled(enabled):
         scheduler = HistoryReqLensAsyncScheduler(vllm_config=vllm_config)
 
     assert isinstance(scheduler.waiting, HistoryReqLensRequestQueue) is enabled
+
+
+# ---------------------------------------------------------------------------
+# Retraction order (running list)
+# ---------------------------------------------------------------------------
+
+
+def make_running_list(db: HistoryReqLensDB, *requests) -> RetractOrderRunningList:
+    return RetractOrderRunningList(db, list(requests))
+
+
+def test_retraction_key_uses_max_of_prediction_and_output_len():
+    db = HistoryReqLensDB(max_size=16, window_size=6)
+    seed_history(db, [1], [100])
+
+    predicted_long = make_request("a", [1])  # key = max(100, 0)
+    decoded_long = make_request("b", [2], num_output_tokens=3000)  # key = max(None, 3000)
+
+    assert retraction_key(predicted_long, db) == pytest.approx(100.0)
+    assert retraction_key(decoded_long, db) == pytest.approx(3000.0)
+
+
+def test_retraction_victim_is_largest_predicted_decoder():
+    db = HistoryReqLensDB(max_size=16, window_size=6)
+    seed_history(db, [1], [100])
+    seed_history(db, [2], [5000])
+
+    running = make_running_list(
+        db,
+        make_request("short", [1]),
+        make_request("long", [2]),
+    )
+
+    assert running[-1] is running[1]  # predicted 5000
+
+
+def test_retraction_victim_follows_current_output_len_past_prediction():
+    db = HistoryReqLensDB(max_size=16, window_size=6)
+    seed_history(db, [1], [100])
+    seed_history(db, [2], [50])
+
+    running = make_running_list(
+        db,
+        make_request("predicted-100", [1]),
+        make_request("decoded-3000", [2], num_output_tokens=3000),
+    )
+
+    assert running[-1] is running[1]  # max(50, 3000) beats max(100, 0)
+
+
+def test_retraction_ties_keep_stock_lifo_victim():
+    db = HistoryReqLensDB(max_size=16, window_size=6)  # no history at all
+
+    first = make_request("first", [1])
+    second = make_request("second", [2])
+    running = make_running_list(db, first, second)
+
+    assert running[-1] is second  # upstream baseline choice
+
+
+def test_pop_removes_the_pinned_victim():
+    db = HistoryReqLensDB(max_size=16, window_size=6)
+    seed_history(db, [2], [5000])
+
+    short = make_request("short", [1])
+    long = make_request("long", [2])
+    running = make_running_list(db, short, long)
+
+    assert running[-1] is long
+    assert running.pop() is long  # same victim as the [-1] query
+    assert list(running) == [short]
+
+
+def test_pop_without_pin_keeps_stock_fifo_drain_order():
+    db = HistoryReqLensDB(max_size=16, window_size=6)
+    seed_history(db, [1], [5000])
+
+    old = make_request("old", [1])
+    newest = make_request("newest", [2])
+    running = make_running_list(db, old, newest)
+
+    # reset_prefix_cache drains with bare pop() calls (no [-1] query) and
+    # must keep reverse order so preempted requests are re-admitted FIFO.
+    assert running.pop() is newest
+    assert running.pop() is old
+
+
+def test_append_invalidates_stale_pin():
+    db = HistoryReqLensDB(max_size=16, window_size=6)
+    seed_history(db, [1], [5000])
+
+    running = make_running_list(db, make_request("predicted-long", [1]))
+
+    assert running[-1] is running[0]  # pins the predicted-long request
+    late = make_request("late", [2])
+    running.append(late)  # aborted preemption attempt: pin must be dropped
+
+    assert running.pop() is late  # stock semantics, not the stale pin
+
+
+def test_other_mutations_clear_the_pin():
+    db = HistoryReqLensDB(max_size=16, window_size=6)
+    seed_history(db, [1], [5000])
+
+    victim = make_request("victim", [1])
+    other = make_request("other", [2])
+    running = make_running_list(db, victim, other)
+
+    assert running[-1] is victim  # pins the predicted-long request
+    running.remove(victim)  # mutation clears the pin
+    assert running.pop() is other  # stock pop, not the stale pin
+
+    running.insert(0, victim)  # list = [victim]
+    assert running[-1] is victim  # still selectable by prediction
+    assert running.pop() is victim  # pinned victim popped
+
+    running.insert(0, other)  # list = [other]
+    running.append(victim)  # list = [other, victim]
+    del running[1]  # delitem clears the pin
+    assert running.pop() is other  # stock pop: actual last element
+
+    running.clear()
+    assert len(running) == 0
+
+
+def test_install_wraps_running_list():
+    scheduler = make_scheduler()
+
+    install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
+
+    assert isinstance(scheduler.running, RetractOrderRunningList)
+    assert scheduler.running.db is scheduler._history_req_lens_db
