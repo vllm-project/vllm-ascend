@@ -5,7 +5,7 @@ import importlib.util
 import sys
 from itertools import accumulate
 from pathlib import Path
-from threading import Barrier, get_ident
+from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -32,9 +32,7 @@ def test_direct_state_admission(heads, dim, starts, admitted):
 @pytest.fixture(scope="module")
 def kda_prefill():
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/tilelang/kda_prefill.py"
-    placeholders = {
-        name: Mock() for name in ("fcntl", "tilelang", "tilelang.ascend", "tilelang.ascend.language", "tilelang.env")
-    }
+    placeholders = {name: Mock() for name in ("tilelang", "tilelang.ascend", "tilelang.ascend.language")}
     placeholders["fla_npu.ops.ascendc"] = Mock()
     with patch.dict(sys.modules, placeholders):
         spec = importlib.util.spec_from_file_location("_test_kda_prefill", path)
@@ -44,29 +42,48 @@ def kda_prefill():
     return module
 
 
-def test_compile_many_overlaps_recurrence_keys(kda_prefill, monkeypatch):
+@pytest.fixture
+def jit_runtime(kda_prefill, monkeypatch):
+    jit = Mock(_kernel_cache={})
+    jit.func.parse_args.side_effect = lambda *args: (args, {})
+    jit.side_effect = lambda *args: jit._kernel_cache[args]
+    monkeypatch.setattr(kda_prefill, "_recurrence", jit)
+    with patch.object(torch, "npu", create=True) as npu:
+        npu.current_device.return_value = 0
+        npu.is_current_stream_capturing.return_value = False
+        yield npu, jit
+
+
+def test_warmup_and_runtime_share_native_recurrence_cache(kda_prefill, monkeypatch, jit_runtime):
+    npu, jit = jit_runtime
     device = torch.device("privateuseone:0")
     prefill = kda_prefill.ChunkKdaPrefill(device)
     keys = tuple(kda_prefill._RecurrenceKey(8, tile, 131200) for tile in (32, 128))
-    barrier = Barrier(2, timeout=5)
+    caller = get_ident()
 
-    def compile_program(compile_device, program):
-        assert compile_device == device
-        barrier.wait()
-        return get_ident()
+    def compile_kernel(*args):
+        assert get_ident() == caller
+        return Mock()
 
     monkeypatch.setattr(kda_prefill, "_cube_core_count", lambda _: 32)
-    monkeypatch.setattr(kda_prefill, "_program", lambda heads, cores, value_tile, state_stride: value_tile)
-    compile_kernel = Mock(side_effect=compile_program)
-    monkeypatch.setattr(kda_prefill, "_compile_program", compile_kernel)
+    jit.compile.side_effect = compile_kernel
     registry = JitWarmupRegistry(None)
     with registry.activate():
         prefill.register_warmup((*keys, keys[0]))
     registry.warmup()
-    prefill.warmup(keys)
-    assert compile_kernel.call_count == 2
-    compiled = prefill._compiled_cache
-    assert compiled[keys[0]] != compiled[keys[1]]
+    compiled_args = [(8, 32, tile, 131200) for tile in (32, 128)]
+    assert [call.args for call in jit.compile.call_args_list] == compiled_args
+    assert list(jit._kernel_cache) == compiled_args
+    jit.assert_not_called()
+
+    npu.is_current_stream_capturing.return_value = True
+    assert prefill._warmed_recurrence(keys[0]) is jit._kernel_cache[compiled_args[0]]
+    assert prefill._warmed_recurrence(keys[0]._replace(state_stride=131328)) is None
+    npu.current_device.return_value = 1
+    with pytest.raises(RuntimeError, match="each NPU worker device"):
+        prefill._warmed_recurrence(keys[0])
+    jit.assert_called_once_with(*compiled_args[0])
+    assert jit.compile.call_count == 2
 
 
 @pytest.mark.parametrize(
@@ -81,7 +98,7 @@ def test_registration_scales_with_device_cube_cores(kda_prefill, monkeypatch, co
     state_stride = (heads * 128 + 1) * 128
     assert kda_prefill.register_kda_prefill_warmup(device, heads, 128, None, torch.bfloat16) is None
     prefill = kda_prefill.register_kda_prefill_warmup(device, heads, 128, state_stride, torch.bfloat16)
-    assert prefill is (owner if tiles else None)
+    assert prefill is (owner.prefill if tiles else None)
     if tiles:
         keys = tuple(kda_prefill._RecurrenceKey(heads, tile, state_stride) for tile in tiles)
         owner.register_warmup.assert_called_once_with(keys)
@@ -95,13 +112,24 @@ def test_registration_scales_with_device_cube_cores(kda_prefill, monkeypatch, co
         (32, 8, (64, 31, 129), (32, 128), (32,), True, True),
         (28, 8, (64, 31, 129, 17), (64, 128), (128,), True, False),
         (28, 8, (64, 31, 129, 17), (64,), (128, 64), True, True),
-        (28, 16, (65,), (), (128,), False, True),
+        (28, 16, (65,), (), (), False, True),
     ],
 )
 def test_direct_state_selects_warmed_recurrence(
-    kda_prefill, monkeypatch, cores, heads, lengths, warmed_tiles, expected_tiles, has_chunk_indices, strided
+    kda_prefill,
+    monkeypatch,
+    jit_runtime,
+    cores,
+    heads,
+    lengths,
+    warmed_tiles,
+    expected_tiles,
+    has_chunk_indices,
+    strided,
 ):
-    device = SimpleNamespace(type="npu")
+    """Check the CANN-to-TileLang handoff and the fallback on a cold cache."""
+    _, jit = jit_runtime
+    device = SimpleNamespace(type="npu", index=0)
     offsets = (0, *accumulate(lengths))
     sequences = len(lengths)
     dim = 128
@@ -138,14 +166,13 @@ def test_direct_state_selects_warmed_recurrence(
     g = npu_tensor(w.shape, torch.float32)
     aqk = npu_tensor((1, heads, offsets[-1], 64), torch.bfloat16)
     recurrence = Mock()
-    compiled = Mock(get=Mock(side_effect=lambda key: recurrence if key.value_tile in warmed_tiles else None))
+    jit._kernel_cache.update({(heads, cores, tile, cache.stride(0)): recurrence for tile in warmed_tiles})
     prefill = kda_prefill.ChunkKdaPrefill(device)
-    prefill._compiled_cache = compiled
     cann_prepare = Mock(return_value=(g, aqk, None, w, u, None, kg, qg, *([None] * 5)))
     monkeypatch.setattr(kda_prefill, "_cube_core_count", lambda _: cores)
     monkeypatch.setattr(kda_prefill, "npu_chunk_kda_fwd_prepare", cann_prepare)
 
-    result = prefill(
+    result = prefill.prefill(
         q,
         q,
         q,
@@ -162,9 +189,10 @@ def test_direct_state_selects_warmed_recurrence(
         chunk_indices_host=chunk_indices_host if has_chunk_indices else None,
         cu_tokens=cu_tokens if warmed_tiles else None,
     )
-    keys = [call.args[0] for call in compiled.get.call_args_list]
-    expected = [kda_prefill._RecurrenceKey(heads, tile, cache.stride(0)) for tile in expected_tiles]
+    keys = [call.args for call in jit.func.parse_args.call_args_list]
+    expected = [(heads, cores, tile, cache.stride(0)) for tile in expected_tiles]
     assert keys == expected
+    jit.compile.assert_not_called()
     if warmed_tiles:
         cann_prepare.assert_called_once()
         args, kwargs = cann_prepare.call_args
@@ -190,6 +218,7 @@ def test_direct_state_selects_warmed_recurrence(
         recurrence.assert_called_once()
         args = recurrence.call_args.args
         assert args[:6] == (w, u, kg, qg, g, aqk)
+        cache.view.assert_called_once_with(-1, heads * dim, dim)
         assert args[7:] == (cu_tokens, slots, has_state, out)
         assert result is out
     else:

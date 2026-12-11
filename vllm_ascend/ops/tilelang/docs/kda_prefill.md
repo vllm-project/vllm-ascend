@@ -63,15 +63,13 @@ when it is narrower.
 
 Each GLM KDA layer registers keys through `JitWarmupRegistry` when it binds its
 recurrent cache. The prefill operator implements the existing
-`AscendTileLangJitKernel` interface and compiles its PrimFuncs at startup.
-Their tensor signatures carry the dynamic dimensions, so registration needs
-no placeholder tensors. Serving calls a compiled handle only after a key
-lookup succeeds. A miss falls through to CANN without entering TileLang JIT.
-The recurrence key contains local head count, value tiling and the FP32
-page stride for direct state. For up to 16 local heads, warmup compiles the
-default tile and the 128-wide tile concurrently when they differ.
-When the default width is 128, warmup compiles only that tile. Token counts,
-request counts and tensor addresses are runtime values.
+`AscendTileLangJitKernel` interface with one lazy TileLang JIT. The inherited
+warmup compiles the default tile and the 128-wide tile in sequence when they
+differ, then stores them in the TileLang call cache. The PrimFunc signature
+uses dynamic dimensions for token counts, request counts and cache pages.
+Local head count, cube core count, value tiling and FP32 page stride select
+the specialization. Serving uses the standard device and graph checks to
+retrieve a warmed handle. A cache miss falls through to CANN.
 
 Run the CPU policy, dispatch, and registry tests and the A5 operator
 integration test in the corresponding environment. The dispatch tests cover

@@ -2,21 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CANN prepare and direct-state chunk64 KDA recurrence on Ascend A5."""
 
-import fcntl
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, suppress
 from functools import cache, lru_cache
-from hashlib import sha256
 from math import log
-from pathlib import Path
 from typing import NamedTuple
 
 import tilelang
 import tilelang.ascend.language as T
 import torch
 from fla_npu.ops.ascendc import npu_chunk_kda_fwd_prepare
-from tilelang.env import env as tilelang_env
+from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher
 
 from vllm_ascend.ops.kda import KDA_CHUNK_SIZE
 from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
@@ -54,7 +49,12 @@ def _direct_value_tile(heads: int, cores: int) -> int:
     return value_tile
 
 
-def _program(heads, cores, value_tile, *, state_stride):
+@tilelang.jit(
+    target="ascend",
+    execution_backend="tvm_ffi",
+    pass_configs={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: True},
+)
+def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int):
     state_pages = T.dynamic("state_pages")
     tokens = T.dynamic("tokens")
     sequences = T.dynamic("sequences")
@@ -369,23 +369,6 @@ def _program(heads, cores, value_tile, *, state_stride):
     return kda_chunk64_prefill_recurrence
 
 
-def _compile_program(device: torch.device, program) -> Callable:
-    with torch.npu.device(device), ExitStack() as resources:
-        if tilelang_env.is_cache_enabled():
-            digest = sha256(program.script(show_meta=True).encode()).hexdigest()
-            directory = Path(tilelang_env.TILELANG_CACHE_DIR) / ".vllm-ascend-kda-locks"
-            with suppress(OSError):
-                directory.mkdir(parents=True, exist_ok=True)
-                lock = resources.enter_context((directory / f"{digest}.lock").open("a"))
-                fcntl.flock(lock, fcntl.LOCK_EX)
-        return tilelang.compile(
-            program,
-            target="ascend",
-            execution_backend="tvm_ffi",
-            pass_configs={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: True},
-        )
-
-
 @lru_cache(maxsize=16)
 def _cube_core_count(device: torch.device) -> int:
     npu = getattr(torch, "npu", None)
@@ -438,37 +421,33 @@ class ChunkKdaPrefill(AscendTileLangJitKernel[_RecurrenceKey]):
     def __init__(self, device: torch.device):
         super().__init__()
         self.device = device
+        self._device_index = device.index
 
     def get_warmup_keys(self, keys: Iterable[_RecurrenceKey]) -> list[_RecurrenceKey]:
         return list(keys)
 
-    def warmup_inputs(self, compile_key):
-        # Explicit PrimFuncs describe their tensors without warmup inputs.
-        return {}
+    def warmup_inputs(self, compile_key: _RecurrenceKey) -> dict[str, _RecurrenceKey]:
+        return {"key": compile_key}
 
-    def compile(self, compile_key: _RecurrenceKey) -> None:
-        self.compile_many((compile_key,))
+    def kernel(self):
+        return _recurrence
 
-    def compile_many(self, compile_keys: Iterable[_RecurrenceKey]) -> None:
-        compiled = self._compiled_cache
-        keys = tuple(dict.fromkeys(key for key in compile_keys if key not in compiled))
-        if not keys:
-            return
-        cores = _cube_core_count(self.device)
-        programs = {key: _program(key.heads, cores, key.value_tile, state_stride=key.state_stride) for key in keys}
-        if len(keys) == 1:
-            key = keys[0]
-            compiled[key] = _compile_program(self.device, programs[key])
-            return
+    def _recurrence_args(self, key: _RecurrenceKey) -> tuple[int, int, int, int]:
+        return key.heads, _cube_core_count(self.device), key.value_tile, key.state_stride
 
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            futures = {key: executor.submit(_compile_program, self.device, programs[key]) for key in keys[1::2]}
-            for key in keys[::2]:
-                compiled[key] = _compile_program(self.device, programs[key])
-            for key, future in futures.items():
-                compiled[key] = future.result()
+    @kernel_launcher
+    def __call__(self, key: _RecurrenceKey):
+        return (), self._recurrence_args(key)
 
-    def __call__(
+    def _warmed_recurrence(self, key: _RecurrenceKey):
+        jit_impl = self.kernel()
+        if jit_impl._kernel_cache:
+            native_key, _ = jit_impl.func.parse_args(*self._recurrence_args(key))
+            if native_key in jit_impl._kernel_cache:
+                return self(key)
+        return None
+
+    def prefill(
         self,
         q,
         k,
@@ -515,9 +494,9 @@ class ChunkKdaPrefill(AscendTileLangJitKernel[_RecurrenceKey]):
         state_stride = cache.stride(0)
         direct_tile = _direct_value_tile(heads, cores)
         value_tile = _HEAD_DIM if sequences * heads >= cores else direct_tile
-        recurrence = self._compiled_cache.get(_RecurrenceKey(heads, value_tile, state_stride))
+        recurrence = self._warmed_recurrence(_RecurrenceKey(heads, value_tile, state_stride))
         if recurrence is None and value_tile != direct_tile:
-            recurrence = self._compiled_cache.get(_RecurrenceKey(heads, direct_tile, state_stride))
+            recurrence = self._warmed_recurrence(_RecurrenceKey(heads, direct_tile, state_stride))
         if recurrence is None:
             return None
 
@@ -568,7 +547,7 @@ def _prefill_for_device(device: torch.device) -> ChunkKdaPrefill:
     return ChunkKdaPrefill(device)
 
 
-def register_kda_prefill_warmup(device, heads, head_dim, state_stride, projected_dtype) -> ChunkKdaPrefill | None:
+def register_kda_prefill_warmup(device, heads, head_dim, state_stride, projected_dtype) -> Callable | None:
     if (
         device.type != "npu"
         or head_dim != _HEAD_DIM
@@ -586,4 +565,4 @@ def register_kda_prefill_warmup(device, heads, head_dim, state_stride, projected
         keys += (_RecurrenceKey(heads, _HEAD_DIM, state_stride),)
     prefill = _prefill_for_device(device)
     prefill.register_warmup(keys)
-    return prefill
+    return prefill.prefill
