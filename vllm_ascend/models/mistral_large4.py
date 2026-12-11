@@ -48,7 +48,7 @@ vLLM-Ascend already ships. Backend selection needs no patch: a config with
 """
 
 from collections.abc import Iterator, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from importlib.util import find_spec
 from itertools import islice
 from typing import TYPE_CHECKING, Any, cast
@@ -910,27 +910,20 @@ def _use_ascend_mistral_layers(
     from vllm.models.mistral.mistral_large4.amd import model as upstream_model
 
     quant_description = getattr(quant_config, "quant_description", None)
-    # The indexer has its own LayerNorm bias parameters.
-    norm_bias: AbstractContextManager[object] = (
-        patch.object(
-            quant_config,
-            "rms_norm_has_bias",
-            any(
-                "norm.bias" in name and not name.endswith((".indexer.k_norm.bias", ".indexer.q_input_norm.bias"))
-                for name in quant_description
-            ),
-            create=True,
-        )
-        if quant_description
-        else nullcontext()
-    )
     original_attention = upstream_model.MistralMLAAttention
     original_moe = upstream_model.MistralMoE
     try:
         upstream_model.MistralMLAAttention = AscendMistralMLAAttention
         if use_sequence_parallel_moe:
             upstream_model.MistralMoE = AscendMistralSequenceParallelMoE
-        with norm_bias:
+        with ExitStack() as stack:
+            if quant_description:
+                # The indexer has its own LayerNorm bias parameters.
+                has_bias = any(
+                    "norm.bias" in name and not name.endswith((".indexer.k_norm.bias", ".indexer.q_input_norm.bias"))
+                    for name in quant_description
+                )
+                stack.enter_context(patch.object(quant_config, "rms_norm_has_bias", has_bias, create=True))
             yield
     finally:
         upstream_model.MistralMLAAttention = original_attention
