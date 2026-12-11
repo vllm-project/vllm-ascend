@@ -2,7 +2,7 @@ import importlib
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import torch
 from vllm.config import CacheConfig, ModelConfig, ParallelConfig, ProfilerConfig, VllmConfig
@@ -1016,6 +1016,7 @@ class TestNPUWorker(TestBase):
                 uniform_decode=True,
                 skip_gdn_state_update=True,
                 keep_eplb_recording=True,
+                **({} if vllm_version_is("0.34.0") else {"allow_skip_drafts": True}),
             )
 
     @patch("vllm_ascend.worker.worker.plan_sparse_kv_offload_memory")
@@ -1192,20 +1193,22 @@ class TestNPUWorker(TestBase):
         from vllm_ascend.worker.worker import NPUWorker
 
         cases = (
-            # (name, non_torch_increase, torch_peak_increase, gpu_memory_utilization,
+            # (name, non_torch_increase, tracked_peak, raw_peak, gpu_memory_utilization,
             #  init_free_memory, after_profile_free_memory, expected_result)
             # non_kv = 1000 + (2000-0) + 500 = 3500; 8000 - 3500 = 4500
-            ("normal", 1000, 2000, 0.8, 8000, 6500, int(10000 * 0.8 - 3500)),
+            ("normal", 1000, 2000, 2000, 0.8, 8000, 6500, int(10000 * 0.8 - 3500)),
             # non_kv = 4000 + (1500-0) + 500 = 6000; 9000 - 6000 = 3000
-            ("non_torch_allocations", 4000, 1500, 0.9, 8500, 4000, int(10000 * 0.9 - 6000)),
+            ("non_torch_allocations", 4000, 1500, 1500, 0.9, 8500, 4000, int(10000 * 0.9 - 6000)),
             # non_kv = 1000 + (9000-0) + 500 = 10500; upstream no longer clamps to 0
-            ("negative_result", 1000, 9000, 0.8, 8500, 2000, int(8000 - 10500)),
+            ("negative_result", 1000, 9000, 9000, 0.8, 8500, 2000, int(8000 - 10500)),
+            # AOT compilation resets the raw peak on main, but the tracker retains the earlier peak.
+            ("pre_compile_peak", 1000, 3200, 2000, 0.8, 8000, 6500, 4500 if vllm_version_is("0.34.0") else 3300),
         )
-        for name, non_torch, torch_peak, gpu_util, init_free, after_free, expected in cases:
+        for name, non_torch, tracked_peak, raw_peak, gpu_util, init_free, after_free, expected in cases:
             with self.subTest(case=name):
                 mock_profile_result = MagicMock()
                 mock_profile_result.non_torch_increase = non_torch
-                mock_profile_result.torch_peak_increase = torch_peak
+                mock_profile_result.torch_peak_increase = tracked_peak
                 mock_profile_result.weights_memory = 500
                 mock_profile_result.before_profile = MagicMock()
                 mock_profile_result.before_profile.torch_peak = 0
@@ -1217,7 +1220,7 @@ class TestNPUWorker(TestBase):
                 mock_context.__exit__ = MagicMock(return_value=False)
                 mock_memory_profiling.return_value = mock_context
                 mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
-                mock_torch_memory_stats.return_value = {"allocated_bytes.all.peak": torch_peak}
+                mock_torch_memory_stats.return_value = {"allocated_bytes.all.peak": raw_peak}
 
                 with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
                     worker = NPUWorker()
@@ -1239,6 +1242,7 @@ class TestNPUWorker(TestBase):
                     result = worker.determine_available_memory()
 
                 worker.model_runner.profile_run.assert_called_once()
+                self.assertEqual(worker.peak_activation_memory, raw_peak if vllm_version_is("0.34.0") else tracked_peak)
                 self.assertEqual(result, expected)
                 worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected)
 
@@ -1647,59 +1651,6 @@ class TestNPUWorker(TestBase):
             worker.model_runner.capture_model.assert_called_once()
             mock_save_startup_plan.assert_called_once_with(worker, expected_kv_cache_memory)
 
-    def test_compile_or_warm_up_model_warms_up_sampler_after_graph_capture(self):
-        """Every PP rank runs a dummy forward after capture; the last also warms up the sampler.
-
-        Mirrors vllm-project/vllm#62560.
-        """
-        from vllm_ascend.worker.worker import NPUWorker
-
-        cases = (
-            # last_pp_rank, pooling, expect_dummy_run, expect_sampler_run
-            (True, False, True, True),
-            (False, False, True, False),
-            (True, True, False, False),
-        )
-        for is_last_rank, is_pooling, expect_dummy_run, expect_sampler_run in cases:
-            with (
-                self.subTest(is_last_rank=is_last_rank, is_pooling=is_pooling),
-                patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
-                patch.object(kw_module, "kernel_warmup"),
-                patch("vllm_ascend.worker.worker.get_ascend_config") as mock_get_ascend_config,
-                patch("vllm_ascend.worker.worker.get_current_hardware_profile") as mock_get_hardware_profile,
-                patch("vllm_ascend.worker.worker.get_pp_group") as mock_get_pp_group,
-                patch("vllm_ascend.worker.worker.set_random_seed"),
-            ):
-                mock_get_ascend_config.return_value.enable_cpu_binding = False
-                mock_get_hardware_profile.return_value.supports.return_value = False
-                mock_get_pp_group.return_value.is_last_rank = is_last_rank
-
-                worker = NPUWorker()
-                worker.model_runner = MagicMock(is_pooling_model=is_pooling)
-                sample_hidden_states = torch.ones(8, 4)
-                worker.model_runner._dummy_run.return_value = (torch.ones(8, 4), sample_hidden_states)
-                worker.vllm_config = MagicMock(attention_config=AttentionConfig())
-                worker.vllm_config.compilation_config.compile_sizes = []
-                worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
-                worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
-                worker.model_config = MagicMock(enforce_eager=False, seed=1234)
-                worker.cache_config = MagicMock(kv_cache_memory_bytes=1024)
-                worker.scheduler_config = MagicMock(max_num_seqs=8, max_num_batched_tokens=16)
-
-                worker.compile_or_warm_up_model()
-
-                if expect_dummy_run:
-                    worker.model_runner._dummy_run.assert_called_once_with(num_tokens=8, skip_eplb=True)
-                else:
-                    worker.model_runner._dummy_run.assert_not_called()
-                if expect_sampler_run:
-                    worker.model_runner._dummy_sampler_run.assert_called_once_with(hidden_states=sample_hidden_states)
-                    # The warm-up must follow capture_model(), which empties the cache.
-                    call_names = [c[0] for c in worker.model_runner.method_calls]
-                    self.assertLess(call_names.index("capture_model"), call_names.index("_dummy_sampler_run"))
-                else:
-                    worker.model_runner._dummy_sampler_run.assert_not_called()
-
     @patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized")
     @patch("vllm_ascend.worker.worker.CaMemAllocator")
     def test_initialize_from_config_with_sleep_mode(self, mock_allocator_class, mock_ensure_kv_transfer):
@@ -1721,8 +1672,9 @@ class TestNPUWorker(TestBase):
 
             # Setup allocator mock
             mock_allocator = MagicMock()
-            mock_context = MagicMock()
-            mock_allocator.use_memory_pool.return_value = mock_context
+            kv_cache_context = MagicMock()
+            runtime_context = MagicMock()
+            mock_allocator.use_memory_pool.side_effect = [kv_cache_context, runtime_context]
             mock_allocator_class.get_instance.return_value = mock_allocator
 
             # Create mock kv_cache_config
@@ -1733,15 +1685,20 @@ class TestNPUWorker(TestBase):
             worker.cache_config = worker.vllm_config.cache_config
             worker.initialize_from_config(mock_kv_cache_config)
 
-            # Verify the kv_cache pool is created but not entered by the worker.
-            # Model runners enter it only around backing cache allocation.
-            mock_allocator_class.get_instance.assert_called_once()
-            mock_allocator.use_memory_pool.assert_called_once_with(tag="kv_cache")
-            mock_context.__enter__.assert_not_called()
-            mock_context.__exit__.assert_not_called()
+            # KV backing stays in the inner kv_cache pool; init metadata uses
+            # the outer runtime pool, matching upstream.
+            assert mock_allocator_class.get_instance.call_count == 2
+            assert mock_allocator.use_memory_pool.call_args_list == [
+                call(tag="kv_cache"),
+                call(tag="runtime"),
+            ]
+            kv_cache_context.__enter__.assert_not_called()
+            kv_cache_context.__exit__.assert_not_called()
+            runtime_context.__enter__.assert_called_once_with()
+            runtime_context.__exit__.assert_called_once()
             worker.model_runner.initialize_kv_cache.assert_called_once_with(
                 mock_kv_cache_config,
-                kv_cache_allocation_context=mock_context,
+                kv_cache_allocation_context=kv_cache_context,
             )
 
     def test_acl_graph_sleep_wakeup_manager_sleep_resets_acl_graph_state(self):

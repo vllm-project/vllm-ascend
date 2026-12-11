@@ -262,7 +262,7 @@ def test_latent_moe_preserves_topk_event_through_route_selection(monkeypatch, ha
     routes = {layer.layer_name: MoECommType.MC2} if has_draft_route else {}
     context = SimpleNamespace(additional_kwargs={"moe_comm_type": default_comm, "draft_moe_comm_types": routes})
     monkeypatch.setattr(afc, "get_forward_context", lambda: context)
-    forward = MagicMock(side_effect=lambda *_: afc._EXTRA_CTX.moe_comm_type)
+    forward = MagicMock(side_effect=lambda *_, **__: afc._EXTRA_CTX.moe_comm_type)
     monkeypatch.setattr(layer, "_forward_with_preselected_comm", forward)
     hidden_states, router_logits = torch.empty(3, 8), torch.empty(3, 16)
     quant_done = object()
@@ -270,7 +270,9 @@ def test_latent_moe_preserves_topk_event_through_route_selection(monkeypatch, ha
     result = layer.forward_impl(hidden_states=hidden_states, router_logits=router_logits, topk_after=quant_done)
 
     assert result is MoECommType.MC2
-    forward.assert_called_once_with(hidden_states, router_logits, None, quant_done)
+    forward.assert_called_once_with(
+        hidden_states, router_logits, None, quant_done, mega_gate=None, prequantized_mx=None, image_token_mask=None
+    )
     assert afc._EXTRA_CTX.moe_comm_type is default_comm
 
 
@@ -287,7 +289,7 @@ def test_mixed_draft_experts_and_reduction_use_the_preselected_layer_route(monke
     monkeypatch.setattr(
         AscendRoutedExperts,
         "_forward_with_preselected_comm",
-        lambda self, *_: afc._EXTRA_CTX.moe_comm_type,
+        lambda self, *_, **__: afc._EXTRA_CTX.moe_comm_type,
     )
     for name in order:
         route = routes[name]
@@ -613,6 +615,241 @@ def test_runner_reduction_contract(monkeypatch, moe_comm_type, is_sequence_paral
     assert runner.use_dp_chunking is False
     assert runner._fused_output_is_reduced is expected
     assert runner._maybe_reduce_shared_expert_output(shared_output) is shared_output
+
+
+def _make_scale_sync_runner(router_factor, runner_factor):
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    runner.routed_scaling_factor = runner_factor
+    runner._router_routed_scaling_factor = router_factor
+    runner.router = SimpleNamespace(routed_scaling_factor=router_factor)
+    runner.routed_experts = SimpleNamespace()
+    return runner
+
+
+@pytest.mark.parametrize(
+    ("router_factor", "runner_factor", "shared_fused", "expected_router", "expected_fold"),
+    [
+        # apply_routed_scale_to_output=True: the router is built with 1.0 and
+        # the runner owns the real factor, so the gating kernel must apply the
+        # product while the comm-layer fold is switched off.
+        (1.0, 2.5, True, 2.5, 1.0),
+        (1.0, 2.5, False, 1.0, None),
+        # RoutedScaleMode.ROUTER: the router already owns the factor, so the
+        # product must stay 2.5 and no extra multiply may be emitted.
+        (2.5, 1.0, True, 2.5, 1.0),
+        (2.5, 1.0, False, 2.5, None),
+        # A router without a gating-kernel factor keeps the comm-layer fold.
+        (None, 2.5, True, None, 2.5),
+        (None, 2.5, False, None, None),
+    ],
+)
+def test_router_scale_sync_hands_factor_to_gating_kernel(
+    router_factor,
+    runner_factor,
+    shared_fused,
+    expected_router,
+    expected_fold,
+):
+    runner = _make_scale_sync_runner(router_factor, runner_factor)
+
+    runner._sync_router_routed_scaling_factor(shared_fused)
+
+    if expected_router is not None:
+        assert runner.router.routed_scaling_factor == expected_router
+    assert getattr(runner.routed_experts, "ascend_megamoe_fold_scale", None) == expected_fold
+
+
+def test_router_scale_sync_does_not_accumulate_across_steps():
+    runner = _make_scale_sync_runner(router_factor=1.0, runner_factor=2.5)
+
+    # The value is recomputed from the construction-time snapshot, so repeated
+    # fused steps stay at 2.5 instead of compounding to 6.25 / 15.625.
+    for _ in range(3):
+        runner._sync_router_routed_scaling_factor(True)
+        assert runner.router.routed_scaling_factor == 2.5
+
+    # A runtime fallback out of shared fusion restores the router value and
+    # lets the output-side scaling apply the factor exactly once.
+    runner._sync_router_routed_scaling_factor(False)
+    assert runner.router.routed_scaling_factor == 1.0
+    runner._sync_router_routed_scaling_factor(True)
+    assert runner.router.routed_scaling_factor == 2.5
+
+
+def test_router_scale_sync_defaults_to_comm_fold_without_init():
+    # ``__new__``-built runners (as used by these tests) keep the class-level
+    # default, which routes the factor through the comm-layer fold.
+    assert AscendMoERunner._router_routed_scaling_factor is None
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    runner.routed_scaling_factor = 2.5
+    runner.routed_experts = SimpleNamespace()
+
+    runner._sync_router_routed_scaling_factor(True)
+
+    assert runner.routed_experts.ascend_megamoe_fold_scale == 2.5
+
+
+def test_forward_impl_hands_scale_to_router_before_routing(monkeypatch):
+    """The scale hand-off must land before routing on the very same step.
+
+    ``forward`` is traced by Dynamo, so a write there is applied only after
+    the compiled graph has run, while the router reads the value inside the
+    ``moe_forward`` custom op at runtime. The hand-off therefore lives in
+    ``_forward_impl``: the first routing call after a fused-state flip must
+    already see the new factor instead of the previous step's value.
+    """
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.gate = None
+    runner.routed_scaling_factor = 2.5
+    runner._router_routed_scaling_factor = 1.0
+    runner.router = SimpleNamespace(routed_scaling_factor=1.0)
+    runner.routed_experts = SimpleNamespace()
+    runner.ascend_shared_experts = None
+    runner._sequence_parallel_context = MagicMock(return_value=nullcontext())
+
+    seen_at_routing = []
+
+    def forward_impl(**kwargs):
+        seen_at_routing.append(runner.router.routed_scaling_factor)
+        return torch.empty(2, 4)
+
+    runner.routed_experts.forward_impl = MagicMock(side_effect=forward_impl)
+
+    fused_states = iter([True, False])
+    monkeypatch.setattr(
+        AscendMoERunner,
+        "_megamoe_shared_expert_fused",
+        property(lambda _: next(fused_states)),
+    )
+
+    hidden_states = torch.randn(2, 4)
+    router_logits = torch.randn(2, 3)
+    runner._forward_impl(hidden_states, router_logits, shared_experts_input=None)
+    runner._forward_impl(hidden_states, router_logits, shared_experts_input=None)
+
+    # Fused step: base * runner applied by the gating kernel. First unfused
+    # step after the flip: restored in the same call, so the output-side
+    # scaling applies the factor exactly once (no 2.5 * 2.5).
+    assert seen_at_routing == [2.5, 1.0]
+
+
+def _require_npu():
+    """Return ``torch_npu``, skipping unless a real device can allocate.
+
+    ``torch.npu.is_available()`` is a false positive in the CPU UT container:
+    ``tests/ut/conftest.py`` installs a mocked ``torch_npu`` and the torch
+    build has no PrivateUse1 kernels, so probe with a real allocation.
+    """
+    torch_npu = pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("requires an NPU to run the gating kernel")
+    try:
+        torch.zeros(1, device="npu")
+    except (NotImplementedError, RuntimeError) as exc:
+        pytest.skip(f"NPU backend cannot allocate tensors here: {exc}")
+    return torch_npu
+
+
+def test_gating_kernel_applies_routed_scaling_factor():
+    torch_npu = _require_npu()
+
+    torch.manual_seed(0)
+    num_tokens, num_experts, top_k = 16, 128, 4
+    logits = torch.randn(num_tokens, num_experts, dtype=torch.float32, device="npu")
+    bias = torch.randn(num_experts, dtype=torch.float32, device="npu")
+    kernel_kwargs = dict(
+        k=top_k,
+        k_group=4,
+        group_count=8,
+        group_select_mode=1,
+        norm_type=1,
+        renorm=1,
+        out_flag=False,
+        eps=1e-20,
+        bias=bias,
+    )
+
+    ref_weights, ref_ids, _ = torch_npu.npu_moe_gating_top_k(logits, routed_scaling_factor=1.0, **kernel_kwargs)
+    weights, ids, _ = torch_npu.npu_moe_gating_top_k(logits, routed_scaling_factor=2.5, **kernel_kwargs)
+
+    # Folding the factor into the kernel is exact: same routing decision, and
+    # the weights are the unscaled ones times the factor.
+    assert torch.equal(ids, ref_ids)
+    torch.testing.assert_close(weights, ref_weights * 2.5, rtol=0, atol=1e-6)
+
+
+def test_fused_and_nonfused_scale_paths_agree_on_device_with_padded_rows():
+    """A/B the two scale paths on device for one MoE layer.
+
+    ``_sync_router_routed_scaling_factor`` is the only thing that changes when
+    shared fusion toggles: the fused step hands ``base x runner`` to the
+    gating kernel and zeroes the comm fold, the non-fused step keeps ``base``
+    in the router and the runner applies ``runner`` once to the routed output.
+    The two paths must agree row by row, including the rows a decode batch is
+    padded with, and the shared-expert term must stay unscaled.
+    """
+    _require_npu()
+
+    torch.manual_seed(0)
+    # A decode batch padded up to a graph bucket: 24 real rows + 8 padding
+    # rows. Hidden size 128 with 8 groups and top-4 groups keeps the grouped
+    # router on the fused kernel path for top_k=4.
+    num_rows, pad_rows = 32, 8
+    num_experts, top_k, hidden_dim = 128, 4, 128
+    base, runner_factor = 2.0, 2.5
+
+    router = AscendFusedTopKRouter(
+        top_k=top_k,
+        global_num_experts=num_experts,
+        num_expert_group=8,
+        topk_group=4,
+        scoring_func="softmax",
+        routed_scaling_factor=base,
+        e_score_correction_bias=torch.randn(num_experts, dtype=torch.float32, device="npu"),
+    )
+    hidden_states = torch.zeros((num_rows, hidden_dim), dtype=torch.float32, device="npu")
+    router_logits = torch.randn((num_rows, num_experts), dtype=torch.float32, device="npu")
+    expert_out = torch.randn((num_rows, top_k), dtype=torch.float32, device="npu")
+    shared_out = torch.randn((num_rows, 1), dtype=torch.float32, device="npu")
+
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.router = router
+    runner.routed_scaling_factor = runner_factor
+    runner._router_routed_scaling_factor = base
+    runner.routed_experts = SimpleNamespace(ascend_megamoe_fold_scale=None)
+    # Any mode other than vLLM's FP16-guard mode scales the routed output,
+    # which is the branch the runner default takes for non-FP16 outputs.
+    runner.routed_scale_mode = None
+
+    def route():
+        weights, ids = router._compute_native_routing(hidden_states, router_logits, None)
+        return (weights * expert_out).sum(dim=-1, keepdim=True), weights, ids
+
+    # Fused step: the gating kernel carries base x runner and MegaMoe adds the
+    # shared expert inside the operator, so nothing scales the output after it.
+    runner._sync_router_routed_scaling_factor(megamoe_shared_fused=True)
+    assert runner.routed_experts.ascend_megamoe_fold_scale == 1.0
+    fused_routed, fused_weights, fused_ids = route()
+    fused_out = fused_routed + shared_out
+
+    # Non-fused step: the router carries base and the runner applies runner
+    # once to the routed output.
+    runner._sync_router_routed_scaling_factor(megamoe_shared_fused=False)
+    nonfused_routed, nonfused_weights, nonfused_ids = route()
+    scaled_shared, scaled_routed = runner._maybe_apply_routed_scale_to_output(shared_out.clone(), nonfused_routed)
+    nonfused_out = scaled_shared + scaled_routed
+
+    # Same routing decision, and the fused weights carry the factor exactly
+    # once (a second application would show up as another x2.5 here).
+    assert torch.equal(fused_ids, nonfused_ids)
+    torch.testing.assert_close(fused_weights, nonfused_weights * runner_factor, rtol=0, atol=1e-5)
+    # Real rows and graph-padded rows alike produce the same layer output.
+    assert fused_routed[num_rows - pad_rows :].abs().sum() > 0
+    torch.testing.assert_close(fused_out, nonfused_out, rtol=0, atol=1e-5)
+    # The output-side scaling only ever touches the routed branch.
+    torch.testing.assert_close(scaled_shared, shared_out, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -2371,7 +2608,7 @@ def test_runner_selects_sp_multistream_custom_op(
     uses_sp_custom_op,
 ):
     upstream_forward_entry = object()
-    moe_config = SimpleNamespace(hidden_dim=4, ep_size=1)
+    moe_config = SimpleNamespace(hidden_dim=4, ep_size=1, deepgemm_mega_moe=False)
     routed_experts = SimpleNamespace(
         quant_type=QuantType.NONE,
         quant_method=object(),
@@ -2931,6 +3168,7 @@ def test_forward_impl_gathers_sp_input_before_routed_collectives(monkeypatch):
 def test_shared_expert_exclusion_stays_in_superkernel_capture(capture):
     runner = AscendMoERunner.__new__(AscendMoERunner)
     nn.Module.__init__(runner)
+    runner.routed_experts = SimpleNamespace()
     runner.routed_input_transform = None
     runner.ascend_shared_experts = SimpleNamespace(multistream_overlap=True)
     runner._sequence_parallel_context = MagicMock(return_value=nullcontext())
@@ -3410,11 +3648,13 @@ def _stub_moe_runner_init(
     fused_mc2_comm=None,
     divide_shared_output_in_fp16=False,
     routed_scale_mode=None,
+    deepgemm=False,
+    routed_scaling_factor=1.0,
 ):
     """Construct AscendMoERunner with a lightweight MoERunner.__init__ stub."""
-    moe_config = SimpleNamespace(hidden_dim=4, ep_size=1)
+    moe_config = SimpleNamespace(hidden_dim=4, ep_size=8 if deepgemm else 1, deepgemm_mega_moe=deepgemm)
     routed_experts = SimpleNamespace(
-        quant_type=QuantType.NONE,
+        quant_type=QuantType.W4A8MXFP if deepgemm else QuantType.NONE,
         quant_method=object(),
         return_with_event=False,
         router=None,
@@ -3452,8 +3692,11 @@ def _stub_moe_runner_init(
         runner.divide_shared_output_in_fp16 = divide_shared_output_in_fp16
         runner._forward_entry = object()
 
+    if deepgemm:
+        monkeypatch.setattr(fused_moe_module, "get_ep_group", MagicMock())
+        monkeypatch.setattr(fused_moe_module, "get_mc2_group", MagicMock())
     monkeypatch.setattr(fused_moe_module.MoERunner, "__init__", init_base_runner)
-    monkeypatch.setattr(fused_moe_module, "AscendSharedExperts", MagicMock(return_value=SimpleNamespace()))
+    monkeypatch.setattr(fused_moe_module, "AscendSharedExperts", MagicMock(return_value=MagicMock()))
     monkeypatch.setattr(fused_moe_module, "get_tp_group", MagicMock(return_value=object()))
     monkeypatch.setattr(fused_moe_module, "get_dp_group", MagicMock(return_value=object()))
     monkeypatch.setattr(fused_moe_module, "setup_moe_comm_method", MagicMock())
@@ -3477,6 +3720,7 @@ def _stub_moe_runner_init(
         shared_experts=shared_experts,
         divide_shared_output_in_fp16=divide_shared_output_in_fp16,
         routed_scale_mode=routed_scale_mode,
+        routed_scaling_factor=routed_scaling_factor,
     )
 
 
@@ -3496,6 +3740,23 @@ def test_runner_preserves_native_shared_scaling(monkeypatch, divide_shared, dtyp
     torch.testing.assert_close(fused, torch.full_like(fused, 3.0 if divides else 6.0), rtol=0, atol=0)
     if shared is not None:
         torch.testing.assert_close(shared, torch.full_like(shared, 1.0 if divides else 2.0), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("with_shared", [True, False])
+def test_deepgemm_runner_leaves_step_execution_to_the_backend(monkeypatch, with_shared):
+    shared = nn.Module() if with_shared else None
+    if shared is not None:
+        shared.gate_up_proj = nn.Linear(4, 8, bias=False)
+        shared.down_proj = nn.Linear(4, 4, bias=False)
+    runner = _stub_moe_runner_init(monkeypatch, shared_experts=shared, deepgemm=True, routed_scaling_factor=1.5)
+
+    if shared is not None:
+        assert dict(runner.named_parameters())["_shared_experts.gate_up_proj.weight"] is shared.gate_up_proj.weight
+        assert runner.routed_experts._deepgemm_mega_moe_shared_experts() is runner.ascend_shared_experts
+        assert runner.ascend_shared_experts is not None
+        assert runner.routed_experts.return_with_event
+    assert runner.moe_config.deepgemm_mega_moe
+    assert runner.routed_scaling_factor == 1.5
 
 
 def test_runner_keeps_mega_moe_activation_with_each_layer(monkeypatch):

@@ -32,14 +32,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import (
-    KVPPConfig,
-    StairConfig,
-    get_ascend_config,
-    init_ascend_config,
-    is_draft_config_context,
-    validate_expert_placement_path,
-)
+from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
@@ -113,9 +106,6 @@ QWEN_FA3_TARGETS = frozenset(
         "Qwen3_5MoeForConditionalGeneration",
     }
 )
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
-_V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
-
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
 
 
@@ -920,6 +910,7 @@ class NPUPlatform(Platform):
         # (fused MC2 exclusivity + scheduler extension policies)
         # ascend_config is only used for verification, this object must NOT be modified here
         ascend_config = init_ascend_config(vllm_config)
+        _fix_upstream_eplb_config(vllm_config, ascend_config)
         _validate_deepseek_v4_tp_config(vllm_config)
         _validate_direct_reload_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)
@@ -1149,6 +1140,9 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
     Check and correct parameters in VllmConfig that are incompatible with Ascend NPU.
     If GPU-specific or currently unsupported parameters are set by the user,
     log a warning and reset them to safe values.
+
+    ``additional_config`` is not modified here. It is validated and derived on the
+    typed config by ``AscendConfig.derive_and_validate``, which runs after this step.
     """
     _validate_eplb_config(vllm_config)
     model_config = vllm_config.model_config
@@ -1380,96 +1374,59 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
 
 
 def _validate_eplb_config(vllm_config: VllmConfig) -> None:
-    if vllm_config.parallel_config.enable_eplb:
-        offload = vllm_config.offload_config
-        if offload.uva.cpu_offload_gb > 0 or offload.prefetch.offload_group_size > 0:
-            raise ValueError(
-                "EPLB is incompatible with weight offload/prefetch on Ascend. "
-                "Set cpu_offload_gb=0 and offload_group_size=0, or disable EPLB."
-            )
-    additional_config = vllm_config.additional_config or {}
-    eplb_config = additional_config.get("eplb_config", {})
-    if not isinstance(eplb_config, dict):
-        raise TypeError("additional_config.eplb_config must be a dictionary.")
+    """Validate the upstream EPLB switches that do not depend on ``additional_config``.
 
-    unsupported_eplb_fields = sorted(set(eplb_config) - _V2_EPLB_CONFIG_FIELDS)
-    stair_config = eplb_config.get("stair_config")
-    unsupported_stair_fields = (
-        sorted(set(stair_config) - _V2_STAIR_CONFIG_FIELDS) if isinstance(stair_config, dict) else []
-    )
-    if unsupported_eplb_fields or unsupported_stair_fields:
-        ignored_fields = unsupported_eplb_fields + [f"stair_config.{field}" for field in unsupported_stair_fields]
+    The settings under ``additional_config.eplb_config`` are validated and derived
+    in ``AscendConfig.derive_and_validate``. The upstream fixes that depend on the
+    EPLB mode run in ``_fix_upstream_eplb_config``, once the ``AscendConfig`` exists.
+    """
+    if not vllm_config.parallel_config.enable_eplb:
+        return
+    offload = vllm_config.offload_config
+    if offload.uva.cpu_offload_gb > 0 or offload.prefetch.offload_group_size > 0:
+        raise ValueError(
+            "EPLB is incompatible with weight offload/prefetch on Ascend. "
+            "Set cpu_offload_gb=0 and offload_group_size=0, or disable EPLB."
+        )
+    if vllm_config.parallel_config.enable_elastic_ep:
+        raise ValueError("EPLB is not supported with elastic EP on Ascend.")
+
+
+def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    """Fix the upstream ``eplb_config`` for the configured Ascend EPLB mode.
+
+    ``ascend_config`` is the config that ``init_ascend_config`` returned for this
+    ``vllm_config``. The mode is read from that typed config, so
+    ``additional_config`` is neither read nor modified here.
+    """
+    if not vllm_config.parallel_config.enable_eplb:
+        return
+    upstream_eplb_config = vllm_config.parallel_config.eplb_config
+    if ascend_config.eplb_config.mode == "static":
+        upstream_eplb_config.__dict__.pop("_vllm_ascend_eplb_auto_selected", None)
+        load_format = getattr(getattr(vllm_config, "load_config", None), "load_format", None)
+        if load_format in ("sharded_state", "runai_streamer_sharded", "tensorizer", "ipc_cache", "bigtensorloader"):
+            raise ValueError(f"Static EPLB does not support load_format={load_format!r}.")
+        return
+    if not vllm_version_is("0.34.0") and not upstream_eplb_config.rebalance:
+        raise ValueError(
+            "Dynamic EPLB on Ascend requires eplb_config.rebalance=True. "
+            "For fixed placement, set additional_config.eplb_config.mode='static' "
+            "and provide additional_config.eplb_config.expert_placement_path."
+        )
+    if upstream_eplb_config.communicator not in (None, "torch_gloo", "hixl"):
+        raise ValueError(
+            "Async EPLB on Ascend requires the torch_gloo or hixl communicator "
+            f"but got {upstream_eplb_config.communicator!r}. "
+            "Set eplb_config.communicator to 'torch_gloo' or 'hixl'."
+        )
+    if not upstream_eplb_config.use_async:
         logger.warning(
-            "Model Runner V2 EPLB currently supports only these parameters: "
-            "additional_config.eplb_config fields %s; stair_config fields %s. "
-            "The following parameters are unsupported and will be ignored: %s.",
-            sorted(_V2_EPLB_CONFIG_FIELDS),
-            sorted(_V2_STAIR_CONFIG_FIELDS),
-            ignored_fields,
+            "Synchronous EPLB is not supported on Ascend; "
+            "parameter=eplb_config.use_async, value=False, "
+            "action: forcing asynchronous EPLB."
         )
-        eplb_config = {key: value for key, value in eplb_config.items() if key in _V2_EPLB_CONFIG_FIELDS}
-        if isinstance(stair_config, dict):
-            eplb_config["stair_config"] = {
-                key: value for key, value in stair_config.items() if key in _V2_STAIR_CONFIG_FIELDS
-            }
-        additional_config = dict(additional_config)
-        additional_config["eplb_config"] = eplb_config
-        vllm_config.additional_config = additional_config
-    mode = eplb_config.get("mode", "dynamic")
-    if mode not in ("dynamic", "static"):
-        raise ValueError("additional_config.eplb_config.mode must be 'dynamic' or 'static'.")
-    if mode != "dynamic" and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
-        raise ValueError("additional_config.eplb_config.mode='static' requires --enable-eplb.")
-    load_collection_phase = eplb_config.get("load_collection_phase", "all")
-    # Disabled drafts inherit this target-only setting but never collect
-    # EPLB load. Keep target validation strict and preserve other checks.
-    if load_collection_phase != "all" and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
-        raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
-    # Phase-filtered collection is not supported with data parallelism yet:
-    # owner-counted MoE paths cannot tell which DP rank sent a token, so a
-    # mixed-phase step is dropped and the other phase's windows starve. Force
-    # "all" so data-parallel deployments keep the supported behavior.
-    if load_collection_phase != "all" and vllm_config.parallel_config.data_parallel_size > 1:
-        logger.warning_once(
-            "additional_config.eplb_config.load_collection_phase=%r is not supported with "
-            "data_parallel_size=%d yet; it is forced to 'all'.",
-            load_collection_phase,
-            vllm_config.parallel_config.data_parallel_size,
-        )
-        eplb_config["load_collection_phase"] = "all"
-    expert_placement_path = eplb_config.get("expert_placement_path")
-    if expert_placement_path is not None:
-        eplb_config["expert_placement_path"] = validate_expert_placement_path(
-            expert_placement_path,
-            "additional_config.eplb_config.expert_placement_path",
-        )
-        if not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
-            raise ValueError("additional_config.eplb_config.expert_placement_path requires --enable-eplb.")
-    elif mode == "static" and vllm_config.parallel_config.enable_eplb:
-        raise ValueError("Static EPLB requires additional_config.eplb_config.expert_placement_path.")
-    if vllm_config.parallel_config.enable_eplb:
-        if vllm_config.parallel_config.enable_elastic_ep:
-            raise ValueError("EPLB is not supported with elastic EP on Ascend.")
-        if mode == "static":
-            vllm_config.parallel_config.eplb_config.__dict__.pop("_vllm_ascend_eplb_auto_selected", None)
-            load_format = getattr(getattr(vllm_config, "load_config", None), "load_format", None)
-            if load_format in ("sharded_state", "runai_streamer_sharded", "tensorizer", "ipc_cache", "bigtensorloader"):
-                raise ValueError(f"Static EPLB does not support load_format={load_format!r}.")
-        else:
-            upstream_eplb_config = vllm_config.parallel_config.eplb_config
-            if upstream_eplb_config.communicator not in (None, "torch_gloo", "hixl"):
-                raise ValueError(
-                    "Async EPLB on Ascend requires the torch_gloo or hixl communicator "
-                    f"but got {upstream_eplb_config.communicator!r}. "
-                    "Set eplb_config.communicator to 'torch_gloo' or 'hixl'."
-                )
-            if not upstream_eplb_config.use_async:
-                logger.warning(
-                    "Synchronous EPLB is not supported on Ascend; "
-                    "parameter=eplb_config.use_async, value=False, "
-                    "action: forcing asynchronous EPLB."
-                )
-                upstream_eplb_config.use_async = True
+        upstream_eplb_config.use_async = True
 
 
 def _validate_direct_reload_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
@@ -1876,6 +1833,13 @@ def _setup_compile_backend(
         additional_config["ascend_compilation_config"]["enable_static_kernel"] = False
         additional_config["ascend_compilation_config"]["enable_super_kernel"] = False
 
+    if compilation_config.mode == CompilationMode.VLLM_COMPILE:
+        logger.warning_once(
+            "The torch.compile model compilation path and all compiler fusion passes in vLLM Ascend "
+            "are deprecated and planned for removal in the next vLLM Ascend release. "
+            "See RFC #21081 for the removal plan at https://github.com/vllm-project/vllm-ascend/issues/21081"
+        )
+
 
 def _setup_worker_and_scheduler(
     vllm_config: VllmConfig,
@@ -2192,16 +2156,19 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
         )
     if spec.method == "dspark":
         supported_target_architectures = _MINIMAX_M3_ARCHITECTURES | {"GlmMoeDsaForCausalLM"}
+        target_config = getattr(target, "hf_config", None)
+        target_architectures = getattr(target_config, "architectures", None) or ()
+        supports_device_lengths = getattr(target_config, "supports_dspark_device_length_flash_attn", False) is True
         return (
             model_tag == "dspark_head"
-            and not supported_target_architectures.isdisjoint(target.hf_config.architectures or ())
+            and (supports_device_lengths or not supported_target_architectures.isdisjoint(target_architectures))
             and "Qwen3DSparkModel" in (spec.draft_model_config.architectures or ())
         )
     return False
 
 
 def _validate_flash_attn_backend(backend_key, selector) -> bool:
-    """Select CANN FlashAttn for A5 GLM DFlash2 and GLM/MiniMax DSpark drafts."""
+    """Select CANN FlashAttn for eligible A5 target/draft pairs."""
     # backend_key is (use_mla, use_sparse, use_compress).
     if backend_key != (False, False, False) or not get_current_hardware_profile().supports(
         HardwareCapability.DEVICE_LENGTH_FLASH_ATTN
@@ -2249,7 +2216,7 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
     spec = config.speculative_config
     if spec.method != "dspark":
         return False
-    if spec.target_model_config.hf_text_config.model_type != "minimax_m3_text":
+    if spec.target_model_config.hf_text_config.model_type not in ("minimax_m3_text", "minimax_m3_vl_text"):
         return False
     parallel = config.parallel_config
     return (

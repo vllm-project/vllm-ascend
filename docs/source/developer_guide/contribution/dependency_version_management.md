@@ -21,6 +21,7 @@ By default, update every file listed for a component in the same change.
 | mooncake-transfer-engine-npu | `ARG MOONCAKE_VERSION` in the `Dockerfile*` files for A2 and A3, and a literal in the two A5 files; `.github/workflows/_selected_tests.yaml`, `schedule_main2main.yaml` | It is never added to `requirements.txt`, because its wheels require glibc 2.35. |
 | cannbotdsl, cannbot-arena-net-ops | The two `Dockerfile.a5*` files | A5 only, aarch64 only. |
 | tilelang, apache-tvm-ffi | `tilelang_packages` in the two `Dockerfile.a5*` files, `.github/workflows/_selected_tests.yaml` | The TileLang wheel bundles TVM. A5 only. |
+| deep-gemm-ascend, deep-ep-ascend, deep-select-ascend, flash-mla-ascend, tile-kernels, deep-jit-cache-a5 | The two `Dockerfile.a5*` files, `.github/workflows/_selected_tests.yaml` | Pinned with `===` to match the A5 CANN base image tag and `tilelang` version. A5 only, aarch64 only. |
 | CANN | The `FROM` line of the eight `Dockerfile*` files; `release_cann_version`, `cann_image_tag`, and `main_cann_version` in `mkdocs.yml` | The documentation variables follow after a release is validated with the new version. |
 | vLLM | `.github/vllm-main-verified.commit`, `.github/vllm-release-tag.commit`, `ARG VLLM_TAG` and `ARG VLLM_COMMIT` in the eight `Dockerfile*` files | See [vLLM pins](#vllm-pins). |
 

@@ -186,6 +186,20 @@ class TestKVTransferThread(unittest.TestCase):
         )
         return t, store
 
+    def test_layerwise_copy_passes_numpy_arrays_with_the_requested_lease_mode(self):
+        transfer, store = self._make_thread()
+        store.store = MagicMock()
+        batch_copy = store.store.batch_copy
+        batch_copy.return_value = 0
+        arrays = (np.array([101, 501]), np.array([201, 601]), np.array([32, 32]))
+
+        self.assertEqual(transfer._batch_copy(*arrays, 1), 0)
+        batch_copy.assert_called_once_with(*arrays, 1)
+
+        batch_copy.reset_mock()
+        self.assertEqual(transfer._batch_copy(*arrays, 1, uses_scheduler_lease=True), 0)
+        batch_copy.assert_called_once_with(*arrays, 1, 1)
+
     def test_queue_lifecycle(self):
         t, _ = self._make_thread()
         req = MagicMock()
@@ -387,7 +401,7 @@ class TestGVALayerTransferFailures(unittest.TestCase):
 
         thread._handle_request([task])
 
-        store.store.batch_copy.assert_called_once_with([100, 200], [10, 20], [16, 32], 0)
+        store.store.batch_copy.assert_called_once_with(meta.gvas_array, meta.addr_array, meta.size_array, 0)
         store.batch_write_finish.assert_called_once_with(["k0"], [0])
 
     def test_gva_save_failure_policy(self):
@@ -534,7 +548,7 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
         thread._handle_request(load_task)
 
         self.assertEqual(transfer_tasks, [task])
-        thread.m_store.store.batch_copy.assert_called_once_with([100, 200], [10, 20], [16, 32], 1)
+        thread.m_store.store.batch_copy.assert_called_once_with(meta.gvas_array, meta.addr_array, meta.size_array, 1)
 
     def test_empty_reuse_gate_waits_for_non_saving_rank_compute(self):
         thread, load_finished, save_finished, sync_events = self._make_thread()
