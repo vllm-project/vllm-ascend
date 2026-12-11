@@ -18,7 +18,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     KVCacheStoreLayerRecvingThread,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    LayerBatchReqMeta,
     LayerBlockRange,
+    LayerLoadTask,
     LayerTransferTask,
     SharedBlockData,
 )
@@ -185,3 +187,53 @@ def test_store_prepares_after_all_composite_children_bind_only_with_safe_sibling
     expected = ["sibling bind", "store prepare"] if safe_sibling else ["store prepare", "sibling bind"]
     assert store.connector_worker._allow_early_layer_load == safe_sibling
     assert calls == expected
+
+
+def test_build_shared_load_data_reuses_early_layer_snapshot(worker):
+    request = SimpleNamespace(req_id="request")
+    worker.num_kv_cache_groups = 1
+    with patch.object(torch, "npu", SimpleNamespace(Event=MagicMock())):
+        worker._submit_first_layer_load([request])
+    worker._process_load_for_layer_batch([request], 2, 0, 2)
+
+    worker._build_shared_load_data()
+
+    worker.kv_recv_thread.build_shared_data.assert_called_once()
+    early_shared = worker._early_layer_load.transfer_tasks[0].shared_block_data
+    assert worker.layer_load_tasks[1][0].shared_block_data is early_shared
+    assert worker.layer_load_tasks[2][0].shared_block_data is early_shared
+
+
+def test_copy_gva_layers_synchronizes_compute_boundary_without_early_flag():
+    calls = []
+    boundary = MagicMock()
+    boundary.synchronize.side_effect = lambda: calls.append("sync")
+
+    receiver = KVCacheStoreLayerRecvingThread.__new__(KVCacheStoreLayerRecvingThread)
+    receiver.load_disabled = threading.Event()
+    receiver.external_slot_release_waiter = None
+    receiver.layer_load_finished_events = [threading.Event()]
+    receiver.final_layer_id = 1
+    receiver.group_builders = None
+    receiver.layer_batch_builder = MagicMock()
+    receiver.layer_batch_builder.build_addrs.return_value = LayerBatchReqMeta(
+        req_ids=["request"],
+        layer_id=0,
+        is_last_chunks=[False],
+        addr_array=np.array([100]),
+        size_array=np.array([64]),
+        gvas_array=np.array([200]),
+    )
+    receiver._batch_copy = MagicMock(side_effect=lambda *_: calls.append("copy") or 0)
+
+    shared = SharedBlockData(np.array([5]), np.array([200]), ["request"], [False])
+    task = LayerLoadTask(
+        wait_for_save_layers=(),
+        transfer_tasks=[LayerTransferTask(0, [], shared_block_data=shared)],
+        layer_id=0,
+        compute_boundary=boundary,
+        early_load_failed=None,
+    )
+
+    assert receiver._copy_gva_layers(task) is True
+    assert calls == ["sync", "copy"]

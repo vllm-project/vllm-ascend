@@ -1496,7 +1496,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         break
                 if first_task is None:
                     continue
-                shared = self.kv_recv_thread.build_shared_data(first_task)
+                shared = first_task.shared_block_data
+                if shared is None:
+                    shared = self.kv_recv_thread.build_shared_data(first_task)
                 if shared is not None:
                     for layer_id in range(self.num_layers):
                         for task in self.layer_load_tasks[layer_id]:
@@ -1520,13 +1522,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     )
                     key = (task.use_key_major_ranges, ranges)
                     if key not in shared_by_ranges:
-                        shared = self.kv_recv_thread.build_shared_data(task)
-                        if shared is not None:
-                            # The builder reuses scratch arrays on the next
-                            # call; retain each selection's own snapshot.
-                            shared.block_ids_arr = shared.block_ids_arr.copy()
-                            if shared.block_gvas_arr is not None:
-                                shared.block_gvas_arr = shared.block_gvas_arr.copy()
+                        shared = task.shared_block_data
+                        if shared is None:
+                            shared = self.kv_recv_thread.build_shared_data(task)
+                            if shared is not None:
+                                # The builder reuses scratch arrays on the next
+                                # call; retain each selection's own snapshot.
+                                shared.block_ids_arr = shared.block_ids_arr.copy()
+                                if shared.block_gvas_arr is not None:
+                                    shared.block_gvas_arr = shared.block_gvas_arr.copy()
                         shared_by_ranges[key] = shared
                     task.shared_block_data = shared_by_ranges[key]
 
@@ -1672,6 +1676,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             # only owned address rows and request IDs in the receiver payload.
             shared.block_ids_arr = shared.block_ids_arr.copy()
             shared.block_gvas_arr = shared.block_gvas_arr.copy()
+            transfer.shared_block_data = shared
             transfers.append(replace(transfer, block_ranges=[], shared_block_data=shared))
         if not transfers:
             return
