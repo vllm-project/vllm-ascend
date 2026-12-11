@@ -992,6 +992,24 @@ def runtime(builders, monkeypatch):
 
 
 class TestPCPBatchLifecycle:
+    @pytest.mark.parametrize("use_replay", [False, True], ids=["ordinary-prefill", "replay-broadcast"])
+    def test_swa_cache_write_selects_replay_broadcast_with_overlap(self, runtime, monkeypatch, use_replay):
+        state = runtime(overlap=True)
+        broadcast_rows = Mock(return_value=torch.tensor([[1.0, 2.0]]))
+        replay = SimpleNamespace(broadcast_rows=broadcast_rows) if use_replay else None
+        monkeypatch.setattr(dsa_v41_cp, "get_pcp_replay_broadcast", lambda: replay)
+        start_gather = Mock(wraps=state.impl._start_swa_rows_gather)
+        monkeypatch.setattr(state.impl, "_start_swa_rows_gather", start_gather)
+
+        state.run("empty")
+
+        if use_replay:
+            broadcast_rows.assert_called_once()
+            start_gather.assert_not_called()
+        else:
+            start_gather.assert_called_once()
+            broadcast_rows.assert_not_called()
+
     @pytest.mark.parametrize("wrapped", [False, True])
     @pytest.mark.parametrize(
         "q_scheme,kv_scheme,quantizations",

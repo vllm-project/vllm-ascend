@@ -99,6 +99,8 @@ class HardwareCapability(Enum):
     COMPATIBILITY_OP_IMPLEMENTATIONS = auto()
     # Install distributed-communication adaptations required by the compatibility path.
     DISTRIBUTED_COMMUNICATION_ADAPTATION = auto()
+    # HCCL supports node-local Broadcast in eager mode with AIV expansion.
+    HCCL_EAGER_AIV_BROADCAST = auto()
     # Use DSA C128-state kernel block sizes ``[4, 8, 16]`` instead of ``[8, 16, 32]``.
     DSA_C128_STATE_SMALL_BLOCK_SIZES = auto()
     # Use the DeepSeek-V4/DSA compressed-KV-cache layout and compressor/indexer flow.
@@ -462,6 +464,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
                 HardwareCapability.RMS_NORM_CAST,
                 HardwareCapability.NPU_TOP_K_TOP_P,
+                HardwareCapability.HCCL_EAGER_AIV_BROADCAST,
                 HardwareCapability.QFA_INT8_PAGED_ATTENTION,
                 # Atlas A2 provides the CANN MegaMoe operator for the INT
                 # quant paths (arch22 kernel, e.g.

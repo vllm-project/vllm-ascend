@@ -13,6 +13,7 @@ from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
+from vllm_ascend.ascend_forward_context import get_pcp_replay_broadcast
 from vllm_ascend.attention import dsa_v41 as v41
 from vllm_ascend.attention.context_parallel.dsa_cp import (
     AscendDSAPCPMetadataBuilder,
@@ -663,6 +664,7 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
             global_metadata.swa.num_prefills
             and self.multistream_dsv4_dsa_overlap
             and getattr(attn, "packed_cache_ops", None) is None
+            and get_pcp_replay_broadcast() is None
         ):
 
             def start_write(kv: torch.Tensor) -> Callable[[], None]:
@@ -758,7 +760,11 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
     @staticmethod
     def _write_swa_cache(attn, metadata, value):
         if isinstance(metadata, AscendDSAV41PCPMetadata):
-            value = AscendDSAV41PCPImpl._gather_cache_rows(value, metadata)
+            replay = get_pcp_replay_broadcast()
+            if replay is None:
+                value = AscendDSAV41PCPImpl._gather_cache_rows(value, metadata)
+            else:
+                value = replay.broadcast_rows(value, get_pcp_group())
             metadata = metadata.global_metadata
         AscendDSAV41Impl._write_swa_cache(attn, metadata, value)
 
