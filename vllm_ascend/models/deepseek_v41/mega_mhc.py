@@ -43,8 +43,10 @@ def mega_mhc_into(
     out_fp8: torch.Tensor | None = None,
     out_scale: torch.Tensor | None = None,
     out_gemm_scale: torch.Tensor | None = None,
+    out_fp4: torch.Tensor | None = None,
+    out_fp4_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Write optional E4M3FN output and packed E8M0 scales into the caller's buffers.
+    """Write optional MXFP8 and MXFP4 activations into the caller's buffers.
 
     Provide one int16 scale buffer for FP8 output: contiguous `out_scale`
     for routing or column-major `out_gemm_scale` for GEMM. The GEMM buffer
@@ -57,7 +59,21 @@ def mega_mhc_into(
     if (out_fp8 is None) != (out_scale is None and out_gemm_scale is None):
         raise ValueError("MegaMHC FP8 output requires both activation and scale destinations")
     new_residual, y, new_post, new_comb, new_pre = _new_outputs(residual, x, post, comb, pre)
-    load_deepgemm().mega_mhc(
+    if out_fp4 is not None:
+        import deep_gemm_pod
+
+        runtime = deep_gemm_pod
+        quant = dict(
+            y_fp8=out_fp8,
+            y_fp8_routed_sf=out_scale,
+            y_fp8_gemm_sf=out_gemm_scale,
+            y_fp4=out_fp4,
+            y_routed_sf=out_fp4_scale,
+        )
+    else:
+        runtime = load_deepgemm()
+        quant = dict(y_fp8=out_fp8, y_routed_sf=out_scale, y_gemm_sf=out_gemm_scale)
+    runtime.mega_mhc(
         x.contiguous(),
         residual.contiguous(),
         pre.contiguous().unsqueeze(-1),
@@ -80,9 +96,7 @@ def mega_mhc_into(
         new_post.unsqueeze(-1),
         new_comb,
         y_bf16=y,
-        y_fp8=out_fp8,
-        y_routed_sf=out_scale,
-        y_gemm_sf=out_gemm_scale,
+        **quant,
     )
     return new_residual, y, new_post, new_comb, new_pre
 
