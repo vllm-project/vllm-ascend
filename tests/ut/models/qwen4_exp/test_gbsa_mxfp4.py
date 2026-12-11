@@ -101,9 +101,10 @@ def test_union_mxfp4_materializes_each_head_and_strided_current_rows(dim, heads,
     shape = (3, 128, heads, dim // 2)
     page_axes = (heads, 128) if is_hnd else (128, heads)
     k_pool = rng.integers(0, 256, size=(3, k_step, *page_axes, dim // 2), dtype=np.uint8)
-    v_pool = (
-        k_pool if k_step == v_step == 2 else rng.integers(0, 256, size=(3, v_step, *page_axes, dim // 2), dtype=np.uint8)
-    )
+    if k_step == v_step == 2:
+        v_pool = k_pool
+    else:
+        v_pool = rng.integers(0, 256, size=(3, v_step, *page_axes, dim // 2), dtype=np.uint8)
     k, v = page_layout(k_pool[:, 0]), page_layout(v_pool[:, -1])
     ks = rng.integers(124, 131, size=(*shape[:-1], dim // 32), dtype=np.uint8)
     channels = rng.integers(124, 131, size=(3, 1, heads, dim, 1), dtype=np.uint8)
