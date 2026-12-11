@@ -1,0 +1,7 @@
+pr: 25613
+entries:
+  - category: performance
+    text: >-
+      DSpark probabilistic drafting on Ascend now avoids allocating a temporary
+      full-vocabulary tensor at each step when the sampler can apply the Markov
+      bias directly. No configuration change is required.
