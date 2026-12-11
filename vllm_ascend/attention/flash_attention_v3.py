@@ -5,7 +5,6 @@
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import ClassVar
 
 import torch
 import vllm.envs as envs_vllm
@@ -52,8 +51,6 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
 
 class AscendFlashAttentionBackend(AttentionBackend):
     accept_output_buffer = True
-    # FA3 reads strided pages. ScatterPaKvCache needs contiguous K/V destinations.
-    uses_contiguous_cache_components: ClassVar[bool] = True
     # Both model runners use the attention layer's cache-update contract.
     # FA3 writes K/V inside forward, before reading the paged cache.
     forward_includes_kv_cache_update = True
