@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
 _MEGA_MOE_SUPPORTED = None
+_DEFAULT_ASCEND_LOG_PATH = os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
 
 
 @config
@@ -70,8 +71,7 @@ class LogFileConfig:
         if not self.enable:
             return self
         if not self.path:
-            from vllm_ascend.logger import _LOG_DIR
-            self.path = _LOG_DIR
+            self.path = _DEFAULT_ASCEND_LOG_PATH
         if not self.level:
             from vllm import envs
             self.level = envs.VLLM_LOGGING_LEVEL
@@ -97,9 +97,9 @@ class AscendLogConfig:
         return self
 
     @classmethod
-    def from_config(cls, vllm_config: VllmConfig) -> ("AscendLogConfig", str):
+    def from_config(cls, vllm_config: VllmConfig) -> (AscendLogConfig, str):
         additional_config = vllm_config.additional_config or {}
-        ascend_log_path = additional_config.get("ascend_log_path", "")
+        ascend_log_path = additional_config.get("ascend_log_path", _DEFAULT_ASCEND_LOG_PATH)
         ascend_log_cfg = additional_config.get("ascend_log_config", {})
         log_config = cls(**ascend_log_cfg)
         return log_config, ascend_log_path
@@ -920,9 +920,7 @@ class AscendConfig:
     # Plain MC2 (enable_fused_mc2=1): the same value is passed as
     # dispatch_ffn_combine's max_output_size; 0 falls back to 65536 there.
     mega_moe_max_tokens: int = 0
-    ascend_log_path: str = dataclasses.field(
-        default_factory=lambda: os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
-    )
+    ascend_log_path: str = dataclasses.field(default_factory=lambda: _DEFAULT_ASCEND_LOG_PATH)
     ascend_log_config: AscendLogConfig = dataclasses.field(default_factory=AscendLogConfig)
     dump_config_path: str | None = None
     runtime_config_path: str | None = None

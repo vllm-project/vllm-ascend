@@ -13,7 +13,6 @@ Provides two logging mechanisms:
 import logging
 from logging.handlers import RotatingFileHandler
 import os
-import re
 import sys
 from datetime import datetime
 from types import MethodType
