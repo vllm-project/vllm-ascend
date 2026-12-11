@@ -157,52 +157,10 @@ def triton_lightning_indexer_external_scores(
     cumulative_query_lens: torch.Tensor,
     sequence_lens: torch.Tensor,
 ) -> torch.Tensor:
-    """Run the original Indexer after external unpaging of packed requests."""
-    num_requests = _validate_indexer_metadata(
-        query, block_table, cumulative_query_lens, sequence_lens
-    )
-    if weights.shape != query.shape[:2]:
-        raise ValueError("weights must have shape [T,H]")
-
-    dense_key = paged_cache_to_dense(
-        key_cache,
-        block_table[:num_requests],
-        zero_invalid_blocks=False,
-    )
-    positions = torch.arange(dense_key.shape[1], device=query.device)
-    tokens, heads, dim = query.shape
-    if tokens == num_requests:
-        query_len = 1
-        scores = original_indexer_scores(
-            query.contiguous().reshape(
-                num_requests, query_len, query.shape[1], query.shape[2]
-            ),
-            weights.contiguous().reshape(
-                num_requests, query_len, weights.shape[1]
-            ),
-            dense_key,
-        )
-        causal_ends = (
-            sequence_lens[:, None]
-            - query_len
-            + torch.arange(query_len, device=query.device)[None, :]
-            + 1
-        )
-        return scores.masked_fill(
-            positions[None, None, :] >= causal_ends[:, :, None],
-            -float("inf"),
-        ).reshape(query.shape[0], dense_key.shape[1])
-
-    # Keep the score arithmetic; only the KV owner and causal length vary on replay.
-    owners, lengths, _ = prepare_query_metadata(cumulative_query_lens, sequence_lens, tokens)
-    capacity = dense_key.shape[1]
-    scores = torch.empty((tokens, capacity), dtype=torch.float32, device=query.device)
-    triton_index_kernel[(tokens,)](
-        query.contiguous(), dense_key, scores, weights.contiguous(), owners,
-        num_requests, heads, 1, capacity, dim, BLOCK_SIZE_N=256, PACKED=True,
-        enable_mixed_cv=True, enable_auto_bind_sub_block=True,
-        disable_tightly_coupled_buffer_reuse=True)
-    return scores.masked_fill(positions[None, :] >= lengths[:, None], -float("inf"))
+    """Compute packed-request scores without materializing dense KV."""
+    requests = _validate_indexer_metadata(query, block_table, cumulative_query_lens, sequence_lens)
+    return _paged_indexer_scores(query, key_cache, weights, block_table,
+                                cumulative_query_lens, sequence_lens, requests)
 
 
 def triton_lightning_indexer_external_adapter(
@@ -247,24 +205,53 @@ def triton_lightning_indexer_external_adapter(
 
 
 @triton.jit
-def _packed_scores(Q, K, W, OWNERS, O, N, H: tl.constexpr, D: tl.constexpr,
-                   BN: tl.constexpr, SINGLE_QUERY: tl.constexpr):
+def _paged_scores(Q, K, W, TABLE, OWNERS, LENGTHS, O, N, PAGES,
+                  PAGE_SIZE: tl.constexpr, TABLE_ROW: tl.constexpr, TABLE_COL: tl.constexpr,
+                  K_PAGE: tl.constexpr, K_TOKEN: tl.constexpr, K_DIM: tl.constexpr,
+                  H: tl.constexpr, D: tl.constexpr, BN: tl.constexpr, SINGLE_QUERY: tl.constexpr):
     token = tl.program_id(0)
-    if SINGLE_QUERY:
-        owner = token
-    else:
+    owner = token
+    if not SINGLE_QUERY:
         owner = tl.load(OWNERS + token)
+    live = tl.minimum(tl.maximum(tl.load(LENGTHS + token), 0), N)
     hs = tl.arange(0, H)
     ds = tl.arange(0, D)
     offsets = tl.arange(0, BN)
     q = tl.load(Q + token * H * D + hs[:, None] * D + ds[None, :])
     w = tl.load(W + token * H + hs)
-    for block in range(tl.cdiv(N, BN)):
+    for block in range(tl.cdiv(live, BN)):
         ns = block * BN + offsets
-        keys = tl.load(K + owner * N * D + ns[:, None] * D + ds[None, :],
-                       mask=ns[:, None] < N, other=0.)
+        valid = ns < live
+        page = tl.load(TABLE + owner * TABLE_ROW + (ns // PAGE_SIZE) * TABLE_COL,
+                       mask=valid, other=0).to(tl.int64)
+        # Match the old gather's clamp for malformed in-range table entries.
+        page = tl.minimum(tl.maximum(page, 0), PAGES - 1)
+        base = page * K_PAGE + (ns % PAGE_SIZE) * K_TOKEN
+        keys = tl.load(K + base[:, None] + ds[None, :] * K_DIM, mask=valid[:, None], other=0.)
         scores = tl.sum(tl.maximum(tl.dot(q, tl.trans(keys)), 0.0) * w[:, None], axis=0)
-        tl.store(O + token * N + ns, scores, mask=ns < N)
+        tl.store(O + token.to(tl.int64) * N + ns, scores, mask=valid)
+
+
+def _paged_indexer_scores(query, cache, weights, table, cumulative, seq_lens, requests):
+    tokens, heads, dim = query.shape
+    if weights.shape != query.shape[:2]:
+        raise ValueError("weights must have shape [T,H]")
+    if cache.ndim != 4 or cache.shape[2:] != (1, dim) or not cache.shape[0] or not cache.shape[1]:
+        raise ValueError("expected nonempty PA_BSND cache [blocks,page,1,D]")
+    capacity = table.shape[1] * cache.shape[1]
+    # Keep top-k's original domain and tie behavior; only scores, never keys,
+    # have a capacity-sized allocation. Invalid scores remain negative infinity.
+    scores = torch.full((tokens, capacity), -float("inf"), device=query.device, dtype=torch.float32)
+    if tokens == requests:
+        owners, lengths = cumulative, seq_lens
+    else:
+        owners, lengths, _ = prepare_query_metadata(cumulative, seq_lens, tokens)
+    _paged_scores[(tokens,)](
+        query.contiguous(), cache, weights.contiguous(), table, owners.contiguous(), lengths.contiguous(),
+        scores, capacity, cache.shape[0], cache.shape[1], table.stride(0), table.stride(1),
+        cache.stride(0), cache.stride(1), cache.stride(3), heads, dim, 256, tokens == requests,
+        enable_mixed_cv=True, enable_auto_bind_sub_block=True, disable_tightly_coupled_buffer_reuse=True)
+    return scores
 
 
 def packed_indexer_scores(query, key_cache, weights, block_table,
@@ -277,21 +264,8 @@ def packed_indexer_scores(query, key_cache, weights, block_table,
     tensors = (query, key_cache, weights, block_table, cumulative_query_lens, sequence_lens)
     if query.device.type != 'npu' or any(x.device != query.device for x in tensors):
         raise ValueError('Packed Indexer inputs must reside on the same NPU')
-    tokens = query.shape[0]
-    dense = paged_cache_to_dense(key_cache, block_table[:requests], zero_invalid_blocks=False)
-    query, weights = query.contiguous(), weights.contiguous()
-    capacity = dense.shape[1]
-    if tokens == requests:
-        owners, lengths = cumulative_query_lens, sequence_lens
-    else:
-        owners, lengths, _ = prepare_query_metadata(cumulative_query_lens, sequence_lens, tokens)
-    scores = torch.empty((tokens, capacity), device=query.device, dtype=torch.float32)
-    _packed_scores[(tokens,)](query, dense, weights, owners, scores, capacity,
-                              H=64, D=128, BN=256, SINGLE_QUERY=(tokens == requests),
-                              enable_mixed_cv=True, enable_auto_bind_sub_block=True,
-                              disable_tightly_coupled_buffer_reuse=True)
-    return scores.masked_fill(torch.arange(capacity, device=query.device)[None, :]
-                              >= lengths[:, None], -float('inf'))
+    return _paged_indexer_scores(query, key_cache, weights, block_table,
+                                cumulative_query_lens, sequence_lens, requests)
 
 
 def packed_indexer(query, key_cache, weights, block_table, cumulative_query_lens,
