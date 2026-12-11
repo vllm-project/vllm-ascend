@@ -1,0 +1,9 @@
+pr: 25741
+entries:
+  - category: performance
+    text: >-
+      Improved DeepSeek-V4.1-Flash W4A8 eager prefill throughput by 3.7%-5.3%
+      and reduced peak activation memory by 1.24 GiB on 8x Ascend A2
+      (DP4/PCP2/EP8) by adding microbatch SDMA communication/computation
+      pipelining for large AllGather MoE batches (> 2,048 tokens per rank).
+    hardware: [A2]
