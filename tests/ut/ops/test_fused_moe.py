@@ -3525,6 +3525,8 @@ def test_deepgemm_runner_leaves_step_execution_to_the_backend(monkeypatch, with_
         assert runner.routed_experts.return_with_event
     assert runner.moe_config.deepgemm_mega_moe
     assert runner.routed_scaling_factor == 1.5
+
+
 @pytest.mark.parametrize("constraint", [None, "tp", "scale", "transform", "padding", "superkernel", "gate"])
 def test_shared_gate_add_requires_local_complete_outputs(monkeypatch, constraint):
     mode = shared_experts_module.SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP
