@@ -32,6 +32,25 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.fused_moe.moe_comm_method import MoECommType
 
 
+def test_decode_capacity_uses_the_callers_config():
+    scheduler = SimpleNamespace(max_num_seqs=256, max_num_batched_tokens=640)
+    speculative = SimpleNamespace(num_speculative_tokens=2)
+    eager = SimpleNamespace(
+        scheduler_config=scheduler,
+        speculative_config=speculative,
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[]),
+    )
+    graph = SimpleNamespace(
+        scheduler_config=scheduler,
+        speculative_config=speculative,
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[256], max_cudagraph_capture_size=256),
+    )
+
+    assert utils.get_potential_max_tokens(eager) == 512
+    assert utils.get_potential_max_tokens(graph) == 640
+    assert utils.get_potential_max_tokens(eager) == 512
+
+
 def test_use_updatable_graph_does_not_require_current_vllm_config():
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
     from vllm_ascend.attention.mla_v1 import AscendMLABackend
@@ -842,7 +861,7 @@ def test_projection_tp_dp_coordination_for_moe_target_and_draft(
     monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
     monkeypatch.setattr(utils, "is_moe_model", lambda _: is_moe)
     monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: is_moe)
-    monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
+    monkeypatch.setattr(utils, "get_potential_max_tokens", lambda _: 128)
     monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: comm_type)
     monkeypatch.setattr(ascend_forward_context, "select_draft_moe_comm_routes", lambda *_: (comm_type, {}))
     expect_skip = comm_alg != "hierarchy" and (
@@ -865,7 +884,7 @@ def test_moe_draft_keeps_dp_sync_for_non_mc2_route(monkeypatch, layer_routes):
     )
     monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
     monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
-    monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
+    monkeypatch.setattr(utils, "get_potential_max_tokens", lambda _: 128)
     monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.FUSED_MC2)
     monkeypatch.setattr(
         ascend_forward_context, "select_draft_moe_comm_routes", lambda *_: (MoECommType.ALLTOALL, layer_routes)
@@ -885,8 +904,11 @@ def test_moe_draft_keeps_dp_sync_for_non_mc2_route(monkeypatch, layer_routes):
 def test_recompute_skips_dp_sync_on_decode_mc2_only(monkeypatch, recompute, producer, decode_route, expected):
     config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(is_kv_consumer=not producer),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=1024),
-        compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(separate_routine=lambda: True)),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=1024, max_num_seqs=128),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=SimpleNamespace(separate_routine=lambda: True), cudagraph_capture_sizes=[]
+        ),
+        speculative_config=None,
     )
     ascend = SimpleNamespace(
         get_mc2_comm_alg=lambda: "fullmesh",
@@ -895,7 +917,6 @@ def test_recompute_skips_dp_sync_on_decode_mc2_only(monkeypatch, recompute, prod
     )
     monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
     monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
-    monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
     monkeypatch.setattr(
         ascend_forward_context,
         "select_moe_comm_method",

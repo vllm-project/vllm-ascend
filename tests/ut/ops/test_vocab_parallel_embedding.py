@@ -355,14 +355,15 @@ def _exchange_embedding(monkeypatch, mode, tp_rank=0, tp_size=1, exchange_rank=0
     exchange_group = SimpleNamespace(rank_in_group=exchange_rank, world_size=2)
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=2 if mode is VocabParallelMode.PCP_X_TP else 1),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=8),
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[]),
+        speculative_config=None,
     )
     for name, value in (
         ("get_tp_group", tp_group),
         ("get_pcp_group", exchange_group),
         ("get_embed_tp_group", exchange_group),
         ("get_current_vllm_config", config),
-        ("get_potential_max_tokens", 8),
         ("enable_pcp_embedding_lmhead_weight_sharding", mode is VocabParallelMode.PCP_X_TP),
         ("embedding_tp_enable", mode is VocabParallelMode.FINE_GRAINED),
         ("lmhead_tp_enable", False),

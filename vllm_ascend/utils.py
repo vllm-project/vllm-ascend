@@ -1538,13 +1538,8 @@ def is_pd_decode_recompute_scheduler_enabled(vllm_config: VllmConfig | None = No
         return False
 
 
-def _compute_potential_max_tokens(vllm_config) -> int:
-    """Maximal decode token count, pure arithmetic over config.
-
-    The formula lives in exactly one place; it is evaluated once via
-    set_potential_max_tokens (model runner __init__) and then reused everywhere
-    via get_potential_max_tokens. Cheap (no select_moe_comm_method).
-    """
+def get_potential_max_tokens(vllm_config: VllmConfig) -> int:
+    """Decode communication capacity for the supplied engine configuration."""
     compilation_config = vllm_config.compilation_config
     scheduler_config = vllm_config.scheduler_config
     speculative_config = vllm_config.speculative_config
@@ -1575,26 +1570,6 @@ def _compute_potential_max_tokens(vllm_config) -> int:
     return potential_max_tokens
 
 
-# potential_max_tokens is computed once in the model runner __init__ and reused by
-# both the skip-allreduce decision and the o_proj static-exchange buffer sizing, so
-# neither path recomputes it.
-_potential_max_tokens: int | None = None
-
-
-def set_potential_max_tokens(vllm_config) -> None:
-    """Compute and cache potential_max_tokens once (called from model runner __init__)."""
-    global _potential_max_tokens
-    if _potential_max_tokens is not None:
-        return
-    _potential_max_tokens = _compute_potential_max_tokens(vllm_config)
-
-
-def get_potential_max_tokens() -> int:
-    # Set once in NPUModelRunner.__init__ before any caller reads it.
-    assert _potential_max_tokens is not None
-    return _potential_max_tokens
-
-
 def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_model: bool = False) -> bool:
     """Decide whether to skip the all-reduce across the DP group.
 
@@ -1609,10 +1584,6 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     Returns False when hierarchy comm is enabled because hierarchy requires
     global_bs=0 (uniform tokens), which is incompatible with skipping allreduce.
     FT-enabled MoE consumers also retain coordination across recovery batches.
-
-    Recomputed per call (no memoization): potential_max_tokens is a set/get global
-    computed once in init, and select_moe_comm_method is just config lookups, so
-    this is cheap and avoids id-reuse / stale-cache / init-ordering hazards.
     """
     ascend_config = get_ascend_config()
     if ascend_config.get_mc2_comm_alg() == "hierarchy":
@@ -1654,9 +1625,7 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
         return select_moe_comm_method(n, vllm_config) in mc2_methods
 
     scheduler_config = vllm_config.scheduler_config
-    # potential_max_tokens is read from the set/get global (computed once in init).
-    # if mc2 is used in decode max potential tokens case, we can skip allreduce in decode only case.
-    decode_can_skip = needs_mc2(get_potential_max_tokens())
+    decode_can_skip = needs_mc2(get_potential_max_tokens(vllm_config))
     # For prefill, use the scheduler's max_num_batched_tokens for a single batch.
     # if mc2 is used in prefill max potential tokens case and prefill and decode have the same cudagraph mode,
     # we can skip allreduce in chunked prefill case.

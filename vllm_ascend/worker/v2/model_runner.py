@@ -131,7 +131,6 @@ from vllm_ascend.utils import (
     lmhead_tp_max_num_logits,
     lmhead_tp_pad_rows,
     requires_lmhead_dp_sync,
-    set_potential_max_tokens,
     should_skip_allreduce_across_dp_group,
     vllm_version_is,
 )
@@ -214,9 +213,6 @@ class NPUModelRunner(GPUModelRunner):
         self._target_uses_flashmla = False
         # #56492: inherited dummy runs inspect this even on non-VMM platforms.
         self.extensible_kv_cache = None
-        # FusedMoE can be constructed by the parent initializer and reads this
-        # capacity while setting up MC2 communication.
-        set_potential_max_tokens(vllm_config)
         parallel_config = vllm_config.parallel_config
 
         spec_pp_support = resolve_spec_pp_support(vllm_config)
@@ -366,7 +362,6 @@ class NPUModelRunner(GPUModelRunner):
         set_cos_and_sin(vllm_config, self.max_num_reqs, self.decode_query_len, self.dtype, self.device)
         set_mc2_tokens_capacity(vllm_config, self.max_num_reqs, self.decode_query_len)
         set_mc2_mask(vllm_config, self.device)
-        set_potential_max_tokens(vllm_config)
 
         # msprobe dump (same as v1 NPUModelRunner; not via DFX).
         dump_cfg = self.ascend_config.dump_config_path

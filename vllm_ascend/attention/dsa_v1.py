@@ -2317,6 +2317,11 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             batch_split_factor=1,
         )
 
+    def get_oproj_exchange_capacity(self) -> int:
+        if hasattr(self, "_oproj_send_buf"):
+            return self._oproj_send_buf.shape[1]
+        return get_potential_max_tokens(self.vllm_config)
+
     def reserve_oproj_buffers(self, device: torch.device, dtype: torch.dtype) -> None:
         """Reserve graph-stable OTP storage before KV cache capacity is measured."""
         if not oproj_tp_enable():
@@ -2330,7 +2335,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             )
         # Decode is graph-bound when OTP is enabled. Profiling may use a larger
         # scheduler budget, but it only needs to exercise this decode capacity.
-        exchange_num_tokens = get_potential_max_tokens()
+        exchange_num_tokens = self.get_oproj_exchange_capacity()
         group_hidden_dim = self.n_local_heads * self.head_dim // self.n_local_groups
         buf_shape = (
             oproj_tp_size,
@@ -2383,7 +2388,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             # shapes stay identical across ACL graph buckets. potential_max_tokens
             # already covers the largest decode batch; a larger scheduler budget
             # would only pad every decode step, so the guard below rejects it.
-            exchange_num_tokens = get_potential_max_tokens()
+            exchange_num_tokens = self.get_oproj_exchange_capacity()
             if exchange_num_tokens < num_tokens:
                 scheduler_config = self.vllm_config.scheduler_config
                 raise ValueError(
@@ -2469,9 +2474,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             # OTP only runs on decode graphs. Exercise its largest decode shape
             # so the collective and projection scratch are accounted for.
             if oproj_tp_enable():
-                capacity = (
-                    self._oproj_send_buf.shape[1] if hasattr(self, "_oproj_send_buf") else get_potential_max_tokens()
-                )
+                capacity = self.get_oproj_exchange_capacity()
                 profile_tokens = min(o_proj_input_shape[0], capacity)
                 output.zero_()
                 o_proj_input = hidden_states.new_zeros((profile_tokens, *o_proj_input_shape[1:]))
