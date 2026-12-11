@@ -97,7 +97,7 @@ vllm serve Qwen/Qwen3-30B-A3B \
   --eplb-config.num_redundant_experts 16
 ```
 
-vllm-ascend uses the upstream `EPLBConfig` fields:
+vLLM Ascend uses the upstream `EPLBConfig` fields:
 
 | Parameter | Required | Value range | Default | Description |
 | --- | --- | --- | --- | --- |
@@ -205,6 +205,9 @@ computation for non-matching batches.
 Additional rules:
 
 - A value other than `all` requires `--enable-eplb`.
+- Phase-filtered collection is not supported with data parallelism
+  (`data_parallel_size > 1`) yet. Such deployments force the value back to
+  `all` with a startup warning.
 - Classification is performed once per batch. A batch containing any prefill
   request is classified entirely as prefill; otherwise it is decode. On
   disaggregated decode nodes, requests that recompute a prompt tail segment
@@ -235,11 +238,11 @@ observed per-step peak-to-mean rank-load ratio without writing to disk; before
 each subsequent rearrangement, global rank 0 updates the file only when the
 active committed placement achieves a strictly lower observed peak-to-mean
 ratio (requiring at least two rearrangement intervals in calibration runs).
-Pipeline parallelism and speculative MoE drafts with EPLB enabled are supported.
+Pipeline parallelism and speculative MoE drafts with EPLB enabled are supported; the constraints in the section below still apply.
 
 #### EPLB Constraints
 
-vllm-ascend supports asynchronous EPLB only and normalizes `use_async=false` to
+vLLM Ascend supports asynchronous EPLB only and normalizes `use_async=false` to
 asynchronous movement. It rejects:
 
 - elastic expert parallelism,

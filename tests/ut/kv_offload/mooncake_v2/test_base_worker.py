@@ -3,19 +3,25 @@
 import ctypes
 import json
 import os
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+import vllm.v1.kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
+from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
+from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2 import attn_utils
 
 from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
 
@@ -24,6 +30,7 @@ def test_transfer_max_workers() -> None:
     options: dict[str, int] = {}
     config = SimpleNamespace(kv_transfer_config=SimpleNamespace(get_from_extra_config=options.get))
     assert MooncakeBaseConnectorWorker._get_transfer_max_workers(config) == 32
+    assert MooncakeBaseConnectorWorker._get_transfer_max_workers(config, default=64) == 64
     options["transfer_max_workers"] = 64
     assert MooncakeBaseConnectorWorker._get_transfer_max_workers(config) == 64
     for value in (0, True):
@@ -149,6 +156,78 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
     assert metadata.block_lens == [[256, 256]]
     assert tuple(k_cache.shape) == shape
     transfer_engine.register_buffer.assert_called_once()
+
+
+@pytest.mark.parametrize("group_type", ["compat", "native"])
+def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_type) -> None:
+    backend = AscendMiniMaxM3SparseBackend
+    spec = AscendMiniMaxM3Int8CacheSpec(block_size=256, num_kv_heads=1, head_size=128, dtype=torch.int8)
+    indexer_spec = replace(
+        make_sfa_indexer_spec(block_size=256, replication_size=1),
+        dtype=torch.int8,
+        scale_dim=1,
+        scale_dtype=torch.float32,
+    )
+    specs = {"layer.0": spec, "layer.1": spec, "layer.0.indexer": indexer_spec}
+    if group_type == "native":
+        if vllm_version_is("0.34.0"):
+            pytest.skip("Native KVCacheGroup is only available on vLLM main")
+        group = kvi.KVCacheGroup(specs, attn_utils.FullAttentionManager.config(), spec.block_size)
+    else:
+        group = KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs(spec.block_size, specs))
+    block_stride = sum(s.page_size_bytes for s in specs.values())
+    config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            make_kv_cache_tensor(
+                size=2 * block_stride,
+                layers=list(specs),
+                layer_stride=spec.page_size_bytes,
+                block_stride=block_stride,
+            )
+        ],
+        kv_cache_groups=[group],
+    )
+    vllm_config = SimpleNamespace(
+        model_config=None,
+        cache_config=SimpleNamespace(cache_dtype="int8"),
+        additional_config={},
+        kv_transfer_config=SimpleNamespace(kv_connector_extra_config={}),
+    )
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(
+        attn_utils,
+        "get_layers_from_vllm_config",
+        lambda *_: {
+            "layer.0": SimpleNamespace(get_attn_backend=lambda: backend),
+            "layer.1": SimpleNamespace(get_attn_backend=lambda: backend),
+            "layer.0.indexer": SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend),
+        },
+    )
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [128])
+    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
+    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
+    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
+    worker.kv_cache_config = config
+    worker.engine_id, worker.te_rpc_port = "engine-d", 9000
+    worker.block_size, worker.side_channel_host, worker.handshake_port = 128, "10.0.0.1", 5000
+    transfer_engine = MagicMock()
+    monkeypatch.setattr(base_worker, "global_te", transfer_engine)
+    worker.register_kv_caches(caches)
+
+    metadata = worker.xfer_handshake_metadata
+    assert metadata.layer_names == list(specs)
+    assert metadata.block_lens == [[16384, 16384, 512]] * 2 + [[1024, 512]]
+    assert metadata.block_strides == [[33280] * 3] * 2 + [[1536, 1536]]
+    assert metadata.block_size_scales == [[2] * 3, [2] * 3, [2, 2]]
+    assert caches["layer.0"][2].shape == (4, 1, 128, 1)
+    assert caches["layer.0"][2].dtype == torch.float32
+    transfer_engine.register_buffer.assert_called_once()
+    ptrs, lengths = transfer_engine.register_buffer.call_args.args
+    assert ptrs == [caches[name][0].data_ptr() for name in specs]
+    assert all(length >= 4 * 33280 for length in lengths[:2])
+    assert lengths[2] >= 4 * (1024 + 512)
 
 
 @pytest.mark.parametrize(

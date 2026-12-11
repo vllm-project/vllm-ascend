@@ -104,7 +104,9 @@ class TestSFADCPContracts(unittest.TestCase):
                 )
                 remote = SimpleNamespace(
                     dcp_size=remote_dcp,
-                    metadata_by_pp_rank={0: SimpleNamespace(layer_names=["cache"], dcp_sharded=[remote_sharded])},
+                    metadata_by_pp_rank={
+                        0: SimpleNamespace(layer_name_to_index={"cache": 0}, dcp_sharded=[remote_sharded])
+                    },
                 )
                 self.assertEqual(
                     scope["_get_layer_dcp_sizes"](worker, "cache", remote, (0, 0, 0)),

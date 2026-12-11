@@ -108,6 +108,8 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image for your hardware and start a container on each node.
 Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
 
@@ -2212,7 +2214,7 @@ refer to [Optix-for-PD-disaggregation](https://gitcode.com/Ascend/msmodeling/blo
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md); this chapter only covers model-specific issues.
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
 
 - **Q: How to enable function calling for GLM-5.3-Flash?**
 
@@ -2227,3 +2229,7 @@ For common environment, installation, and general parameter issues, please refer
 - **Q: Does GLM-5.3-Flash support `enable_thinking: false`?**
 
   A: No, GLM-5.3-Flash does not support `enable_thinking`.
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

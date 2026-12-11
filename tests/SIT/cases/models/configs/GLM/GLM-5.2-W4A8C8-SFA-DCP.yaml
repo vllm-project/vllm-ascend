@@ -20,6 +20,7 @@ test_cases:
       ASCEND_ENABLE_USE_FABRIC_MEM: "1"
       PYTHONHASHSEED: "0"
       ASCEND_A3_ENABLE: "1"
+      VLLM_USE_V2_MODEL_RUNNER: "1"
       VLLM_ENGINE_READY_TIMEOUT_S: "10000"
       VLLM_RPC_TIMEOUT: "3600000"
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "30000"
@@ -70,7 +71,6 @@ test_cases:
       - '{"ascend_compilation_config":{"enable_npugraph_ex": true, "enable_static_kernel": false}, "multistream_overlap_shared_expert": true, "enable_cpu_binding": true, "recompute_scheduler_enable": false,"enable_fused_mc2":0,"weight_nz_mode":1,"enable_mlapo":false}'
       - "--speculative-config"
       - '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": true}'
-    test_content: []
     benchmarks:
       acc_gsm8k:
         case_type: accuracy
@@ -81,3 +81,8 @@ test_cases:
         batch_size: 32
         baseline: 95
         threshold: 5
+    test_content:
+      - spec_decode_acceptance
+    acceptance_rate:
+      baseline: [0.86, 0.72, 0.55, 0.43, 0.33]
+      tolerance: 0.05

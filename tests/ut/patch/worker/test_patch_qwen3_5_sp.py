@@ -292,6 +292,7 @@ class TestSpDecoderLayerForward:
             mlp_calls.append(x)
             return torch.full((4, 2), 5.0)
 
+        _mlp.gate_up_proj = lambda x: (x, None)  # type: ignore[attr-defined]
         layer = _make_forward_layer("full_attention", use_sp=False, mlp=_mlp)
 
         with (

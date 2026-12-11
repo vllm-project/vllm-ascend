@@ -177,12 +177,12 @@ defaults:
 # only cancel in-progress runs of the same workflow
 # and ignore the lint / 8 cards test type
 concurrency:
-  group: ascend-nightly-${{ github.workflow_ref }}-${{ github.ref }}-${{ inputs.vllm_ascend_branch }}-${{ inputs.soc_version }}-${{ inputs.config_file_path }}${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}
+  group: ascend-nightly-${{ github.workflow_ref }}-${{ github.ref }}-${{ inputs.vllm_ascend_branch }}-${{ inputs.soc_version }}-${{ inputs.config_file_path || inputs.tests }}${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}
   cancel-in-progress: true
 
 jobs:
   e2e:
-    name: ${{ inputs.config_file_path }}
+    name: ${{ inputs.config_file_path || inputs.name || inputs.tests }}
     # Stream logs enforces the test-run budget (120 min for scheduled runs,
     # 240 min or 1440 min with AOP for PR runs). The job timeout is the overall
     # budget and must also cover checkout, LWS creation, NPU queue wait and log
@@ -251,10 +251,20 @@ jobs:
           done
 
           branch="${{ inputs.vllm_ascend_branch }}"
-          if [ -n "$branch" ]; then
-            ARTIFACT_NAME="${branch}-${config_stem}-ascend-logs"
+          # tests-only jobs have no config file; fall back to the case name or
+          # the test node id so concurrent jobs do not upload the same artifact.
+          if [ -n "$config_stem" ]; then
+            artifact_label="$config_stem"
+          elif [ -n "${{ inputs.name }}" ]; then
+            artifact_label="${{ inputs.name }}"
           else
-            ARTIFACT_NAME="${config_stem}-ascend-logs"
+            artifact_label=$(basename "${{ inputs.tests }}")
+            artifact_label="${artifact_label//::/-}"
+          fi
+          if [ -n "$branch" ]; then
+            ARTIFACT_NAME="${branch}-${artifact_label}-ascend-logs"
+          else
+            ARTIFACT_NAME="${artifact_label}-ascend-logs"
           fi
 
           job_name="${{ inputs.name }}"
@@ -438,8 +448,14 @@ jobs:
               POD="${LWS_NAME}-0-${i}"
             fi
             echo "==== Collecting logs from worker pod: $POD ===="
-            kubectl logs -f "$POD" -n "$NAMESPACE" \
-              > "/tmp/${POD}_logs.txt" 2>&1 &
+            if [ "${i}" -eq 0 ] || [ -z "${{ inputs.tests }}" ]; then
+              kubectl logs -f "$POD" -n "$NAMESPACE" \
+                > "/tmp/${POD}_logs.txt" 2>&1 &
+            else
+              # The KV pool PD driver runs on the follower; tee it into the job log.
+              kubectl logs -f "$POD" -n "$NAMESPACE" \
+                2>&1 | tee "/tmp/${POD}_logs.txt" &
+            fi
 
             pids+=($!)
           done
@@ -616,7 +632,7 @@ jobs:
         if: ${{ steps.stream_logs.outcome == 'success' && inputs.request_id == '' }}
         env:
           TEST_NAME: ${{ inputs.name || inputs.config_file_path }}
-          TEST_PATH: ${{ inputs.config_file_path }}
+          TEST_PATH: ${{ inputs.config_file_path || inputs.tests }}
           CONFIG_BASE_PATH: ${{ inputs.config_base_path }}
           RUN_LINK: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
