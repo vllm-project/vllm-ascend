@@ -554,10 +554,11 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
 
         for group, pages in zip(handoff.groups, remote_groups, strict=True):
             required = group.required_pages(prompt_tokens)
-            if (
-                not isinstance(pages, (list, tuple))
-                or len(pages) != required.stop
-                or any(type(pages[index]) is not int or pages[index] <= 0 for index in required)
+            if not isinstance(pages, (list, tuple)):
+                return False
+            first_page = required.stop - len(pages)
+            if not 0 <= first_page <= required.start or any(
+                type(pages[index - first_page]) is not int or pages[index - first_page] <= 0 for index in required
             ):
                 return False
         return True
@@ -651,18 +652,6 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         meta.reqs_in_batch = self._reqs_in_batch
         self._reqs_in_batch = set()
         return meta
-
-    def _get_transfer_block_ids(self, block_ids: BlockIds, prompt_len: int) -> BlockIds:
-        if self._kv_handoff is None or not self._kv_handoff.absolute_block_ids:
-            return super()._get_transfer_block_ids(block_ids, prompt_len)
-        if not block_ids:
-            return block_ids
-        assert len(block_ids) == len(self.group_block_size), "Number of KV cache groups must match"
-        # The adapter declares absolute logical indices, including evicted-page
-        # placeholders. The common SWA suffix publication removes those slots.
-        return tuple(
-            blocks[: cdiv(prompt_len, block_size)] for blocks, block_size in zip(block_ids, self.group_block_size)
-        )
 
     def request_finished(
         self,

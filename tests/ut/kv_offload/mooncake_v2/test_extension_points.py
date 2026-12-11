@@ -3,6 +3,7 @@
 
 from unittest.mock import MagicMock, call, patch
 
+from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
@@ -46,9 +47,10 @@ def test_pull_subclass_constructs_only_its_selected_component():
 def test_default_engine_factory_preserves_host_and_device():
     worker = object.__new__(base_worker.MooncakeBaseConnectorWorker)
     worker.side_channel_host = "127.0.0.1"
+    worker.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
     with patch.object(base_worker, "global_te") as registry:
         assert worker._get_transfer_engine("3") is registry.get_transfer_engine.return_value
-    registry.get_transfer_engine.assert_called_once_with("127.0.0.1", device_name="3")
+    registry.get_transfer_engine.assert_called_once_with("127.0.0.1", device_name="3", local_comm_res_path=None)
 
 
 def test_default_registration_uses_the_managed_registry():

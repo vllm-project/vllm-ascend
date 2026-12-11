@@ -647,7 +647,10 @@ def test_pull_swa_tail_covers_all_windows_in_uniform_group(extra_retained_tokens
     assert scheduler._get_transfer_block_ids(partial, 256) == partial
 
 
-@pytest.mark.parametrize("missing_group", [None, 0, 1, 2, 6, "ranges", "tail", "layout", "missing", "length"])
+@pytest.mark.parametrize(
+    "missing_group",
+    [None, 0, 1, 2, 6, "ranges", "tail", "layout", "missing", "length", "swa_length", "page_layout"],
+)
 def test_hy4_handoff_requires_all_groups(missing_group: int | str | None) -> None:
     scheduler = make_pull_scheduler()
     layout_kwargs = dict(
@@ -660,7 +663,7 @@ def test_hy4_handoff_requires_all_groups(missing_group: int | str | None) -> Non
     scheduler._kv_handoff = hy4_kv_handoff(scheduler.kv_cache_groups)
     scheduler.group_block_size = [64] * len(specs)
     scheduler.group_unique_specs = [[spec] for spec in specs]
-    # The producer must retain logical indices beyond its ten-page SWA tail.
+    # Common publication clips SWA tables to the retained suffix.
     tables = [list(range(1, 13)) for _ in range(2)] + [[0, 0, 0, *range(4, 13)] for _ in range(5)]
     if isinstance(missing_group, int):
         tables[missing_group][3] = 0
@@ -691,6 +694,10 @@ def test_hy4_handoff_requires_all_groups(missing_group: int | str | None) -> Non
         params.pop("kv_handoff")
     elif missing_group == "length":
         params["remote_block_ids"][0].pop()
+    elif missing_group == "swa_length":
+        params["remote_block_ids"][2] = params["remote_block_ids"][2][-8:]
+    elif missing_group == "page_layout":
+        params["kv_handoff"]["absolute_block_ids"] = True
     assert scheduler.can_restore_sliding_window(request) == (missing_group is None)
     expected = (449, True) if missing_group is None else (0, False)
     assert scheduler.get_num_new_matched_tokens(request, 256) == expected
@@ -2253,3 +2260,68 @@ def test_default_producer_lease_lasts_120_seconds_and_renews_for_80(monkeypatch)
     assert thread.get_and_clear_finished_requests() == set()
     clock.return_value = 140.0
     assert thread.get_and_clear_finished_requests() == {"renewed"}
+
+
+@pytest.mark.parametrize("prompt_tokens", [17, 64, 512, 513, 705, 768])
+@pytest.mark.parametrize("cached_pages", [0, 1, 8])
+@pytest.mark.parametrize("lookahead_pages", [0, 1])
+def test_handoff_uses_common_sliding_suffix_mapping(prompt_tokens, cached_pages, lookahead_pages):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
+
+    scheduler = make_pull_scheduler()
+    spec = SlidingWindowMLASpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=1000,
+        dtype=torch.uint8,
+        cache_dtype_str=PACKED_CACHE_FORMAT,
+        sliding_window=512,
+        extra_retained_tokens=1,
+    )
+    scheduler.kv_cache_groups = [KVCacheGroupSpec(["attn"], spec)]
+    scheduler._kv_handoff = hy4_kv_handoff(scheduler.kv_cache_groups)
+    scheduler.group_block_size = [64]
+    scheduler.group_unique_specs = [[spec]]
+    pages = (prompt_tokens + 63) // 64
+    first_required = max(0, prompt_tokens - 512) // 64
+    remote_full = [0] * first_required + list(range(200 + first_required, 200 + pages))
+    remote_suffix = scheduler._get_transfer_block_ids((remote_full,), prompt_tokens)[0]
+    request = make_request(
+        num_prompt_tokens=prompt_tokens,
+        kv_transfer_params=dict(
+            do_remote_prefill=True,
+            remote_num_prompt_tokens=prompt_tokens,
+            remote_engine_id="producer",
+            remote_host="host",
+            remote_port=1234,
+            remote_request_id="request-p",
+            remote_block_ids=[remote_suffix],
+            kv_handoff=scheduler._kv_handoff.wire(prompt_tokens),
+        ),
+    )
+    assert scheduler.can_restore_sliding_window(request)
+    start = min(pages, max(first_required, cached_pages))
+    local_full = list(range(100, 100 + pages + lookahead_pages))
+    thread = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
+    thread.dcp_size = 1
+    thread.dcp_rank = 0
+    result = thread._compute_group_block_ids(
+        "request",
+        [[0]],
+        1,
+        0,
+        64,
+        64,
+        local_full[start:],
+        local_full,
+        remote_suffix,
+        prompt_tokens,
+        prompt_tokens,
+        start * 64,
+        1,
+        1,
+        spec,
+        0,
+        remote_interleave_size=64,
+    )
+    assert result == [(0, list(range(100 + start, 100 + pages)), list(range(200 + start, 200 + pages)))]

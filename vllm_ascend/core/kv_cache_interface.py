@@ -53,14 +53,13 @@ class KVHandoffGroup:
 class KVHandoffDescriptor:
     """Model-neutral contract supplied by an adapter, never inferred by a transport.
 
-    Absolute tables retain placeholders for evicted pages. Only the declared
-    ranges must contain valid physical IDs. The descriptor is internal; its
-    versioned wire representation contains only JSON-compatible values.
+    Use the common connector's suffix tables for sliding-window groups.
+    Only declared ranges must contain valid physical IDs. The descriptor is
+    internal; its wire representation contains only JSON-compatible values.
     """
 
     groups: tuple[KVHandoffGroup, ...]
     retain_prompt_tail: bool = True
-    absolute_block_ids: bool = True
 
     def __post_init__(self) -> None:
         names = [name for group in self.groups for name in group.layers]
@@ -79,7 +78,7 @@ class KVHandoffDescriptor:
         return {
             "version": 1,
             "retain_prompt_tail": self.retain_prompt_tail,
-            "absolute_block_ids": self.absolute_block_ids,
+            "absolute_block_ids": False,
             "groups": [
                 {
                     "layers": list(group.layers),
