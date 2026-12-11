@@ -1,0 +1,18 @@
+pr: 21302
+entries:
+  - category: feature
+    text: >-
+      Added packaged CANNBot quantized MLA Prolog support for eligible GLM-5.3-Flash
+      NoPE MXFP8 layers on A5, including native Query-norm recomputation for BF16
+      KPool Indexers. Eligible workers automatically use either the existing operator
+      wheel or the operator bundled in A5 nightly images; no extra wheel is needed
+      when the image provides it. If neither entry is available, or speculative
+      decoding (including MTP) is configured, prefill and decode stay native.
+      The BF16 KPool decode path avoids quantizing the same input twice.
+    model: glm-5.3-flash
+    hardware: [A5]
+  - category: config
+    text: >-
+      CANNBot Prolog is selected for metadata-classified decode batches while
+      prefill and mixed batches retain native preprocessing. One-token
+      prefix-cache-hit prefill classified as decode can still use Prolog.
