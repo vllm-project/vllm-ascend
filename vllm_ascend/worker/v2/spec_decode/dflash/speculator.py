@@ -119,9 +119,11 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
     _windowed_fia_layers: tuple[str, ...] = ()
     _windowed_flashmla_builders: tuple[FlashMLAMetadataBuilder, ...] = ()
 
-    def supports_batch_sharded_draft_logits(self) -> bool:
-        # NPU draft-logits kernels index the cache by request state.
-        return False
+    if not vllm_version_is("0.33.0"):
+
+        def supports_batch_sharded_draft_logits(self) -> bool:
+            # NPU draft-logits kernels index the cache by request state.
+            return False
 
     @draft_config_context()
     def load_draft_model(
