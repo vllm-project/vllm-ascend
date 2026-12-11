@@ -14,6 +14,7 @@ Times exclude compilation, graph capture and host tensor allocation.
 """
 
 import argparse
+import contextlib
 import json
 import statistics
 
@@ -25,6 +26,22 @@ from vllm_ascend.utils import enable_custom_op
 # enable internal format + vllm-ascend custom ops (mirrors the op tests)
 torch_npu.npu.config.allow_internal_format = True
 enable_custom_op()
+
+
+def collect_env_metadata(graph_batch: int, repeats: int) -> dict:
+    """Hardware/software metadata so a baseline regression can be told apart
+    from an environment change (NPU model, CANN/torch_npu version, dtype,
+    weight format). Per @RuqiuZheng's review."""
+    soc = ""
+    with contextlib.suppress(Exception):
+        soc = str(torch_npu.npu.get_soc_version())
+    return {
+        "npu_soc_version": soc,
+        "torch_npu_version": getattr(torch_npu, "__version__", ""),
+        "torch_version": torch.__version__,
+        "graph_batch": graph_batch,
+        "graph_repeats": repeats,
+    }
 
 
 def graph_latency_us(fn, *args, batch: int = 32, repeats: int = 20) -> float:
@@ -79,7 +96,10 @@ def make_w8a8_inputs(
     weight = torch.randint(-127, 127, (N, K), dtype=torch.int8, device="npu")
     weight = weight.transpose(0, 1).contiguous()
     weight = torch_npu.npu_format_cast(weight, 29)
-    weight_scale = torch.randn(N, dtype=torch.float32, device="npu") * 0.01
+    # Non-negative scale: real absmax quantization scales (absmax/127) are
+    # always >= 0; negative scales from torch.randn have no real quantization
+    # semantics. Per @RuqiuZheng's review.
+    weight_scale = torch.rand(N, dtype=torch.float32, device="npu") * 0.01 + 1e-6
     return x, weight, weight_scale
 
 
@@ -126,6 +146,7 @@ def main() -> None:
     torch.npu.set_device(0)
     torch.manual_seed(41)
 
+    env = collect_env_metadata(graph_batch=32, repeats=20)
     for K in args.hidden:
         for M in args.tokens:
             x = torch.randn(M, K, dtype=torch.bfloat16, device="npu")
@@ -138,7 +159,14 @@ def main() -> None:
 
             dyn_quant_us = graph_latency_us(dynamic_quant_fn, x)
             print(
-                json.dumps({"op": "npu_dynamic_quant", "M": M, "K": K, "latency_us": dyn_quant_us}),
+                json.dumps({
+                    "op": "npu_dynamic_quant",
+                    "M": M,
+                    "K": K,
+                    "input_dtype": str(torch.bfloat16),
+                    "latency_us": dyn_quant_us,
+                    **env,
+                }),
                 flush=True,
             )
 
@@ -161,7 +189,11 @@ def main() -> None:
                             "M": M,
                             "K": K,
                             "N": N,
+                            "input_dtype": str(x.dtype),
+                            "weight_dtype": str(weight.dtype),
+                            "weight_format": "FRACTAL_NZ(29)",
                             "latency_us": quant_mm_us,
+                            **env,
                         }
                     ),
                     flush=True,
@@ -176,7 +208,11 @@ def main() -> None:
                             "M": M,
                             "K": K,
                             "N": N,
+                            "input_dtype": str(x.dtype),
+                            "weight_dtype": str(weight.dtype),
+                            "weight_format": "FRACTAL_NZ(29)",
                             "latency_us": e2e_us,
+                            **env,
                         }
                     ),
                     flush=True,
