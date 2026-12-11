@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 from collections.abc import Iterable
+from contextlib import nullcontext
 from functools import lru_cache
 from typing import cast
 
@@ -40,7 +41,7 @@ from vllm_ascend.ascend_forward_context import (
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
-from vllm_ascend.lora.fused_moe import sync_lora_context
+from vllm_ascend.lora.fused_moe import has_moe_lora, reset_lora_indices, sync_lora_context
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones
@@ -260,11 +261,11 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             group_list=mlp_compute_input.group_list,
         )[0]
 
-        # MoE LoRA: only attempt injection when an adapter wraps this layer and
-        # the comm method provided routing metadata in lora_context.
+        # MoE LoRA: only attempt injection when an adapter applies to this layer
+        # and batch and the comm method provided routing metadata in lora_context.
         self._lora_routing = None
         lora_context = mlp_compute_input.lora_context
-        if lora_context is not None:  # LoRA applied
+        if has_moe_lora(lora_context):  # LoRA applied
             from vllm_ascend.lora.fused_moe import (
                 _recover_moe_lora_routing_all2all,
                 _recover_moe_lora_routing_allgather,
@@ -654,8 +655,10 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         image_token_mask: torch.Tensor | None = None,
     ):
         routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
-        if routes and self.layer_name in routes:
-            with bind_draft_moe_layer(self.layer_name):
+        lora_context = getattr(self, "_ascend_moe_lora_context", None)
+        cm = bind_draft_moe_layer(self.layer_name) if routes and self.layer_name in routes else nullcontext()
+        with cm:
+            try:
                 return self._forward_with_preselected_comm(
                     hidden_states,
                     router_logits,
@@ -665,15 +668,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                     prequantized_mx=prequantized_mx,
                     image_token_mask=image_token_mask,
                 )
-        return self._forward_with_preselected_comm(
-            hidden_states,
-            router_logits,
-            input_ids,
-            topk_after,
-            mega_gate=mega_gate,
-            prequantized_mx=prequantized_mx,
-            image_token_mask=image_token_mask,
-        )
+            finally:
+                # Clear per-forward LoRA state even on early exits or exceptions.
+                if lora_context is not None:
+                    reset_lora_indices(lora_context)
+                    sync_lora_context(self.quant_method, None)
 
     def _forward_with_preselected_comm(
         self,
@@ -833,10 +832,6 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             reduce_results=isinstance(_EXTRA_CTX.moe_comm_method, AllGatherCommImpl),
             padded_hidden_states_shape=padded_hidden_states_shape,
         )
-
-        # Clear per-forward LoRA state from long-lived singletons.
-        if lora_context is not None:
-            sync_lora_context(self.quant_method, None)
 
         if self.return_with_event:
             return routed_out, RoutedMoEMilestones(

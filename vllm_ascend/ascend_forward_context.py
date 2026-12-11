@@ -363,6 +363,16 @@ def get_mc2_mask():
     return _reserved_mc2_mask
 
 
+def _lora_ep_keeps_alltoall(vllm_config: VllmConfig) -> bool:
+    """ALLTOALL uses host-synced split sizes (non-capturable); use it only when graphs are off."""
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    if compilation_config is None:
+        return True
+    from vllm.config.compilation import CUDAGraphMode
+
+    return compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+
+
 def _select_capacity_and_expert_density_moe_comm_method(
     num_tokens: int,
     vllm_config: VllmConfig,
@@ -490,12 +500,15 @@ def select_moe_comm_method(
     lora_config = getattr(vllm_config, "lora_config", None)
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
-    elif lora_config is not None and vllm_config.parallel_config.enable_expert_parallel:
-        # LoRA + EP requires AlltoAll because the MC2/FusedMC2 paths
-        # Ascend MoE LoRA cannot patch FusedMC2 path for dispatch_ffn_combine/mega_moe
-        # is a single fused C++ op. This covers both normal model
-        # forward and _dummy_run during profile_run.
-        moe_comm_type = MoECommType.ALLTOALL
+    elif (
+        lora_config is not None
+        and vllm_config.parallel_config.enable_expert_parallel
+        and getattr(vllm_config.parallel_config, "data_parallel_size", 1) == 1
+    ):
+        # LoRA + EP under DP=1 cannot use fused MC2/FUSED_MC2; prefer graph-capturable
+        # ALLGATHER when ACL graph is enabled and ALLTOALL when graphs are off.
+        # DP > 1 skips routed-expert LoRA wrapping and keeps the hardware policy.
+        moe_comm_type = MoECommType.ALLTOALL if _lora_ep_keeps_alltoall(vllm_config) else MoECommType.ALLGATHER
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:

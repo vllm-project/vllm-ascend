@@ -753,23 +753,38 @@ def test_allgather_token_dispatch_mxfp4_keeps_prequantized_scale():
 
 
 @pytest.mark.parametrize(
-    ("no_lora", "expected_quant_mode", "expect_dynamic_scale"),
-    [(False, -1, False), (True, 1, True)],
+    ("quant_type", "no_lora", "loaded_slots", "expected_quant_mode", "expect_dynamic_scale"),
+    [
+        (QuantType.W8A8, False, None, -1, False),
+        (QuantType.W8A8, True, None, 1, True),
+        (QuantType.W4A8, True, {0}, -1, False),
+    ],
 )
 def test_allgather_w8a8_lora_controls_dispatch_quantization(
+    quant_type,
     no_lora,
+    loaded_slots,
     expected_quant_mode,
     expect_dynamic_scale,
 ):
     dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=2)
-    dispatcher.set_lora_context(MagicMock(punica_wrapper=MagicMock(no_lora=no_lora)))
+    if loaded_slots is None:
+        dispatcher.set_lora_context(MagicMock(punica_wrapper=MagicMock(no_lora=no_lora)))
+    else:
+        dispatcher.set_lora_context(
+            SimpleNamespace(
+                punica_wrapper=SimpleNamespace(no_lora=no_lora, active_lora_slots=set()),
+                layer_lora_slots=loaded_slots,
+                use_ep=False,
+            )
+        )
     hidden_states = torch.randn(2, 4, dtype=torch.bfloat16)
     returned_scale = torch.randn(2)
     token_dispatch_input = build_token_dispatch_input_fixture(
         hidden_states=hidden_states,
         topk_weights=torch.ones(2, 1),
         topk_ids=torch.tensor([[0], [1]], dtype=torch.int32),
-        quant_type=QuantType.W8A8,
+        quant_type=quant_type,
     )
     init_routing_output = (
         hidden_states,
@@ -1280,6 +1295,131 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         np.testing.assert_array_equal(input_splits, [4])
         np.testing.assert_array_equal(output_splits, [4])
         self.mock_repeat_interleave.assert_not_called()
+
+    def _td_lctx(self, *, no_lora=True, active=None, loaded=None, ep_slots=None, rep=True, **kw):
+        pw = SimpleNamespace(no_lora=no_lora, active_lora_slots=active or set())
+        if "token_lora_indices" in kw:
+            pw.token_lora_indices = kw.pop("token_lora_indices")
+        return SimpleNamespace(
+            punica_wrapper=pw, layer_lora_slots=loaded or set(), ep_lora_slots=ep_slots, replicated_batch=rep, **kw
+        )
+
+    def _setup_a2a_lora(self, lora_ctx, *, expert_ids=(0, 1)):
+        self.dispatcher.expert_ids_per_ep_rank = torch.tensor(expert_ids, dtype=torch.int32)
+        self.dispatcher.local_expert_indices = list(expert_ids)
+        self.dispatcher.set_lora_context(lora_ctx)
+
+    def _run_a2a_lora(self, quant_type: QuantType, *, topk_ids=None, is_per_channel=False):
+        td = "vllm_ascend.ops.fused_moe.token_dispatcher"
+        td_in = build_token_dispatch_input_fixture(
+            hidden_states=torch.randn(8, 16, dtype=torch.bfloat16),
+            topk_weights=torch.rand(8, 2, dtype=torch.float32),
+            topk_ids=topk_ids if topk_ids is not None else torch.randint(0, 4, (8, 2)).long(),
+            expert_map=torch.tensor([0, 1, 2, 3]),
+            quant_type=quant_type,
+            is_per_channel_weight=is_per_channel,
+        )
+        with (
+            self._mock_split_copy_state(self.dispatcher),
+            patch(f"{td}.preprocess_lora_indices") as m_pre,
+            patch(f"{td}.all2all_lora_indices") as m_a2a,
+            patch(f"{td}.postprocess_lora_indices") as m_post,
+        ):
+            res = self.dispatcher.token_dispatch(token_dispatch_input=td_in)
+        return res, m_pre, m_a2a, m_post
+
+    def test_all2all_lora_quant_and_index_exchange_policies(self):
+        self.mock_npu_moe_token_permute.side_effect = lambda tokens, *a, **k: (
+            torch.zeros(16, 16, dtype=tokens.dtype),
+            torch.arange(16),
+        )
+        self.mock_async_all_to_all.side_effect = lambda x, *a, **k: (None, torch.zeros_like(x), MagicMock())
+        unloaded_act = self._td_lctx(no_lora=False, active={0}, split_lora_indices=None)
+        base_loaded = self._td_lctx(loaded={0}, split_lora_indices=None)
+        active_loaded = self._td_lctx(no_lora=False, active={0}, loaded={0}, split_lora_indices=None)
+        for ctx, qt, exp_q, exp_ex in (
+            (unloaded_act, QuantType.W8A8, True, False),
+            (base_loaded, QuantType.W4A8, False, False),
+            (base_loaded, QuantType.W4A8MXFP, True, False),
+            (active_loaded, QuantType.W8A8, False, True),
+        ):
+            self.mock_npu_dynamic_quant.reset_mock()
+            self.mock_async_all_to_all.reset_mock()
+            self._setup_a2a_lora(ctx)
+            res, m_pre, m_a2a, m_post = self._run_a2a_lora(qt)
+            self.assertEqual(
+                (
+                    self.mock_npu_dynamic_quant.call_count,
+                    res.dynamic_scale is not None,
+                    self.mock_async_all_to_all.call_count,
+                ),
+                (1 if exp_q else 0, exp_q, 2 if exp_q else 1),
+            )
+            self.assertEqual((m_pre.call_count, m_a2a.call_count, m_post.call_count), (1 if exp_ex else 0,) * 3)
+
+    def test_all2all_combine_float_guard_partial_expert_and_mxfp_failfast(self):
+        """Verify float combine guard, partial-expert index exchange, and MXFP fail-fast."""
+        combine_meta = MoEAllToAllCombineMetadata(
+            input_splits=np.array([4, 4]),
+            output_splits=np.array([4, 4]),
+            topk_weights=torch.rand(8, 2),
+            reversed_local_input_permutation_mapping=torch.arange(16),
+            reversed_global_input_permutation_mapping=torch.arange(16),
+            hidden_shape=torch.Size([8, 16]),
+            hidden_shape_before_permute=torch.Size([8, 16]),
+        )
+        with pytest.raises(AssertionError, match="floating-point"):
+            self.dispatcher._combine_postprocess(torch.zeros(16, 16, dtype=torch.int8), combine_meta)
+
+        # Partial-expert rank (no local weights, ep_slots={0}) exchanges indices on W4A8.
+        tok_idx = torch.tensor([0, -1] * 4, dtype=torch.long)
+        peer_ctx = self._td_lctx(
+            no_lora=False, active={0}, ep_slots={0}, use_ep=True, token_lora_indices=tok_idx, split_lora_indices=tok_idx
+        )
+        self._setup_a2a_lora(peer_ctx, expert_ids=(2, 3))
+        self.mock_histc.return_value = torch.tensor([4, 4, 4, 4], dtype=torch.int64)
+        self.mock_gather_from_sequence_parallel_region.return_value = torch.tensor(
+            [[4, 4, 4, 4]] * 2, dtype=torch.int64
+        )
+        self.mock_npu_moe_token_permute.side_effect = lambda tokens, *a, **k: (
+            torch.zeros(k.get("num_out_tokens", tokens.shape[0]), 16, dtype=tokens.dtype),
+            torch.arange(k.get("num_out_tokens", tokens.shape[0])),
+        )
+        self.mock_async_all_to_all.side_effect = lambda x, out_s, *a, **k: (
+            None,
+            x[: int(sum(out_s))].clone(),
+            MagicMock(),
+        )
+        p_in = build_token_dispatch_input_fixture(
+            hidden_states=torch.randn(8, 16, dtype=torch.bfloat16),
+            topk_weights=torch.rand(8, 2, dtype=torch.float32),
+            topk_ids=torch.randint(0, 4, (8, 2)).long(),
+            expert_map=torch.tensor([0, 1, 2, 3]),
+            quant_type=QuantType.W4A8,
+            is_per_channel_weight=True,
+        )
+        with (
+            self._mock_split_copy_state(self.dispatcher),
+            patch(
+                "vllm_ascend.ops.fused_moe.moe_utils.async_all_to_all",
+                side_effect=lambda x, out_s, *a, **k: (None, x[: int(sum(out_s))].clone(), MagicMock()),
+            ) as mock_l_a2a,
+        ):
+            res = self.dispatcher.token_dispatch(token_dispatch_input=p_in)
+        self.assertEqual(
+            (res.dynamic_scale, res.hidden_states.dtype, mock_l_a2a.call_args.args[0].tolist()[:4]),
+            (None, torch.bfloat16, [0, 0, -1, -1]),
+        )
+
+        # Partial-expert active LoRA fails fast uniformly on unsupported MXFP before collectives.
+        for layer_slots in ({0}, set()):
+            self.mock_npu_dynamic_quant.reset_mock()
+            self.mock_async_all_to_all.reset_mock()
+            self._setup_a2a_lora(self._td_lctx(no_lora=False, active={0}, loaded=layer_slots, ep_slots={0}))
+            with pytest.raises(NotImplementedError, match="no implementation registered"):
+                self._run_a2a_lora(QuantType.W4A8MXFP)
+            self.mock_npu_dynamic_quant.assert_not_called()
+            self.mock_async_all_to_all.assert_not_called()
 
     @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
     def test_token_combine(self):

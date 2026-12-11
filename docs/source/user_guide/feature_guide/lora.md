@@ -16,8 +16,9 @@ LoRA applies to both dense models and mixture-of-experts (MoE) models. The base 
 | --- | --- | --- |
 | Non-quantized | Supported | Supported |
 | W8A8 dynamic quantization | Supported | Supported |
+| W4A8 dynamic quantization (per-channel) | Supported | Supported (AllGather in graph mode, All-to-All in eager mode) |
 
-Other MoE quantization methods, Fused MC2, and EPLB are not supported with LoRA.
+Other MoE quantization methods (including per-group W4A8 and weights with antiquant offsets), routed-expert MoE LoRA under data parallelism (`data_parallel_size > 1`), Fused MC2, and EPLB are not supported with LoRA (`data_parallel_size > 1` skips MoE expert wrapping so attention and shared-expert adapters can still run while rejecting expert adapter weights on load).
 
 ## LoRA Parameters
 
@@ -67,6 +68,36 @@ vllm serve /path/to/Qwen3.5-27B \
 ```
 
 To use the fully sharded path, add `--fully-sharded-loras` on the same command.
+
+### DeepSeek-V4.1
+
+This path enables language-model LoRA projections (`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`, `gate_up_proj`, `down_proj`, and shared experts) on DeepSeek-V4.1:
+
+- HF text-backbone `.attn.`, `.ffn.`, `.w1.`, `.w2.`, and `.w3.` names map onto `self_attn`, `mlp`, `gate_proj`, `down_proj`, and `up_proj` under `language_model.`. Vision and aligner modules stay frozen.
+- **MoE adapter formats**:
+    - **2D per-expert keys (default)**: e.g. `model.layers.<L>.mlp.experts.<E>.{gate_proj,up_proj,down_proj}.lora_{A,B}.weight` or HF-spelled `model.layers.<L>.ffn.experts.<E>.{w1,w2,w3}.lora_{A,B}.weight`.
+    - **3D fused expert keys**: requires `--enable-mixed-moe-lora-format` and `"is_3d_lora_weight": true` in `--lora-modules` (or the dynamic load request).
+- **Graph capture & parallel mode**:
+    - LoRA + EP uses AllGather when ACL graph capture is enabled and All-to-All under `--enforce-eager` (MC2/Fused MC2 are unsupported).
+    - Set `VLLM_USE_BREAKABLE_CUDAGRAPH=1` when running LoRA under `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`.
+- **Quantization & constraints**:
+    - W4A8 MoE LoRA requires per-channel weight scales without antiquant offsets or EPLB. On 8-way TP, W4A8 MoE checkpoints require `--enable-expert-parallel`.
+    - Active `wo_a` adapters require `n_local_groups == 1`, no fine-grained o_proj TP, and `--fully-sharded-loras` disabled; unsupported topologies raise `NotImplementedError` at runtime.
+    - Routed-expert MoE LoRA requires `data_parallel_size=1` (TP and TP + EP are supported). Under `data_parallel_size > 1`, Ascend skips wrapping `MoERunner` layers so attention and shared-expert adapters can run while rejecting routed-expert adapter weights on load with `NotImplementedError`.
+
+Set `WEIGHTS_DIR` and `ADAPTER_ROOT` to compatible local artifacts before launching:
+
+```bash
+VLLM_USE_BREAKABLE_CUDAGRAPH=1 vllm serve "${WEIGHTS_DIR}" \
+    --served-model-name deepseek-lora \
+    --tensor-parallel-size 8 --enable-expert-parallel \
+    --quantization ascend --enable-lora --max-loras 1 --max-lora-rank 8 \
+    --lora-modules "adapter=${ADAPTER_ROOT}" \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --additional-config '{"enable_fused_mc2":0}'
+```
+
+For eager validation, replace `--compilation-config ...` with `--enforce-eager`.
 
 ### Request
 
