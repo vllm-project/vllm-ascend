@@ -48,6 +48,24 @@ def consume_load_results(consumer: Any, outputs: list[Any]) -> None:
     consumer.update_connector_output(ECConnectorOutput(ec_connector_worker_meta=metadata))
 
 
+def progress_ec(engine: Any) -> None:
+    """Advance control state once, including during the input-polling window."""
+    consumer = engine.scheduler.get_ec_connector()._scheduler
+    if getattr(engine.model_executor, "is_failed", False):
+        raise RuntimeError("Executor failed during EC wait progress")
+    pending = getattr(engine, "_ec_preload_future", None)
+    if pending is not None and pending.done():
+        consume_load_results(consumer, pending.result())
+        engine._ec_preload_future = None
+    consumer._drain_push_notifications()
+    if consumer._preload_while_waiting and getattr(engine, "_ec_preload_future", None) is None:
+        metadata = consumer.prepare_wait_loads(engine.scheduler.requests.values())
+        if metadata is not None:
+            engine._ec_preload_future = engine.model_executor.collective_rpc(
+                load_encoder_caches, args=(metadata,), non_block=True
+            )
+
+
 def wait_with_ec_progress(engine: Any, future: Any, original: Any) -> Any:
     """Keep model results ordered while polling EC on the scheduler thread."""
     connector = engine.scheduler.get_ec_connector()
@@ -60,19 +78,7 @@ def wait_with_ec_progress(engine: Any, future: Any, original: Any) -> Any:
         raise RuntimeError("EC wait progress requires a polling MultiprocExecutor Future")
     deadline = time.monotonic() + get_wait_timeout()
     while True:
-        if getattr(engine.model_executor, "is_failed", False):
-            raise RuntimeError("Executor failed during EC wait progress")
-        pending = getattr(engine, "_ec_preload_future", None)
-        if pending is not None and pending.done():
-            consume_load_results(consumer, pending.result())
-            engine._ec_preload_future = None
-        consumer._drain_push_notifications()
-        if consumer._preload_while_waiting and getattr(engine, "_ec_preload_future", None) is None:
-            metadata = consumer.prepare_wait_loads(engine.scheduler.requests.values())
-            if metadata is not None:
-                engine._ec_preload_future = engine.model_executor.collective_rpc(
-                    load_encoder_caches, args=(metadata,), non_block=True
-                )
+        progress_ec(engine)
         if future.poll():
             return future.result()
         if time.monotonic() >= deadline:
@@ -95,6 +101,15 @@ def install_ec_progress_wait() -> None:
 
         def __getattr__(self, name: str) -> Any:
             return getattr(self.future, name)
+
+        def poll(self) -> bool:
+            progress_ec(self.engine)
+            return self.future.poll()
+
+        def wait_briefly(self, pending: Any, deadline: float) -> None:
+            # Preserve upstream input handling without letting its 1-second
+            # spin interval hide an entire short prefill from EC progress.
+            self.future.wait_briefly(pending, min(deadline, time.monotonic() + POLL_INTERVAL_SECONDS))
 
         def result(self) -> Any:
             return wait_with_ec_progress(self.engine, self.future, lambda engine, future: future.result())

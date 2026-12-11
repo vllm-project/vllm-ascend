@@ -128,7 +128,7 @@ class WaitProgressTest(unittest.TestCase):
             self.assertIs(Proc._wait_for_output, installed)
             self.assertEqual(Proc._wait_for_output(engine, future), 23)
         self.assertEqual(handled, ["original input and abort processing"])
-        self.assertEqual(consumer._drain_push_notifications.call_count, 2)
+        self.assertEqual(consumer._drain_push_notifications.call_count, 3)
 
     def test_preload_uses_existing_encoder_cache_without_forward(self):
         cache, metadata = {}, object()
@@ -144,6 +144,38 @@ class WaitProgressTest(unittest.TestCase):
         self.assertEqual(result, "completion")
         consumer.start_load_caches.assert_called_once_with(metadata, cache)
         runner.execute_model.assert_not_called()
+
+    def test_short_model_wait_progresses_inside_process_poll_window(self):
+        engine, consumer = self.setup_engine()
+
+        class Base:
+            def _wait_for_output(self, future):
+                return future.result()
+
+        class Proc(Base):
+            def _wait_for_output(self, future):
+                while not future.poll():
+                    future.wait_briefly([], 101.0)
+                # The model finished before upstream's one-second spin expired.
+                self.assert_before_result()
+                return future.result()
+
+        engine.assert_before_result = lambda: self.assertEqual(consumer._drain_push_notifications.call_count, 3)
+        future = SimpleNamespace(
+            poll=Mock(side_effect=[False, False, True, True]),
+            wait_briefly=Mock(),
+            result=Mock(return_value=7),
+        )
+        core = SimpleNamespace(EngineCore=Base, EngineCoreProc=Proc)
+        with (
+            patch.dict(sys.modules, {"vllm.v1.engine.core": core}),
+            patch.object(progress.time, "monotonic", return_value=100),
+        ):
+            progress.install_ec_progress_wait()
+            self.assertEqual(Proc._wait_for_output(engine, future), 7)
+        self.assertEqual(future.wait_briefly.call_count, 2)
+        for args, _ in future.wait_briefly.call_args_list:
+            self.assertAlmostEqual(args[1], 100.001)
 
     def test_non_receiving_stage_does_not_access_model_runner(self):
         transfer = SimpleNamespace(
