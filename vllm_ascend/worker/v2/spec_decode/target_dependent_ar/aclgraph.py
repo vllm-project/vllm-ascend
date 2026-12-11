@@ -216,6 +216,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             "prefill" if self.is_draft_model_prefill else "decode",
         )
         if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
+            logger.debug_once("Replaying fused upstream draft decode graph, backend=%s", self.speculator.attn_architecture)
             return super().run_fullgraph(desc)
         assert self.update_stream is not None
 

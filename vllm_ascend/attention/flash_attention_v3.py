@@ -36,6 +36,7 @@ from vllm_ascend.attention.utils import (
     uses_pcp_sharded_layout,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import FlashAttentionNpu3Model, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
 
@@ -199,6 +200,15 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+        spec_config = vllm_config.speculative_config
+        target = getattr(spec_config, "target_model_config", None)
+        self.supports_draft_decode_metadata_update = (
+            FlashAttentionNpu3Model.QWEN3 in get_current_hardware_profile().flash_attn_npu_3_models
+            and getattr(spec_config, "method", None) in ("eagle3", "mtp")
+            and "Qwen3ForCausalLM" in (getattr(getattr(target, "hf_config", None), "architectures", None) or ())
+            and not self.use_pcp
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+        )
         if self.use_pcp:
             self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         self.device = device
@@ -291,31 +301,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         else:
             scheduler_metadata = {}
         for spec in self.scheduler_specs:
-            # Match the layer configuration used by forward. Causality is a
-            # runtime property and is also part of the graph storage key.
-            num_heads, num_kv_heads, head_size, dtype, scale, softcap, sliding_window = spec
-            # AICPU tiling runs once per layout, before entering the model graph.
-            # The operator's auxiliary-stream events cannot themselves be
-            # captured on all CANN releases. This still consumes device lengths
-            # asynchronously and requires no host-side per-layer graph updates.
-            tiling = get_scheduler_metadata(
-                # Inactive slots must not participate in FlashDecode's
-                # min-Q/task count, even when runner buffers include padding.
-                batch_size=active_reqs,
-                max_seqlen_q=max_query_len,
-                max_seqlen_k=block_tables.shape[1] * self.block_size,
-                num_heads_q=num_heads,
-                num_heads_kv=num_kv_heads,
-                headdim=head_size,
-                cache_seqlens=seq_lens,
-                qkv_dtype=dtype,
-                cu_seqlens_q=query_start_loc,
-                page_size=self.block_size,
-                causal=common.causal,
-                window_size=_get_window_size(sliding_window, common.causal),
-                has_softcap=softcap != 0.0,
-                num_splits=0,
-            )
+            tiling = self._compute_tiling(spec, seq_lens, query_start_loc, block_tables, max_query_len, common.causal)
             if spec in scheduler_metadata:
                 buffer = scheduler_metadata[spec]
                 if tiling.numel() * tiling.element_size() > buffer.untyped_storage().nbytes():
@@ -349,6 +335,34 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             causal=common.causal,
             scheduler_metadata=scheduler_metadata,
         )
+
+    def _compute_tiling(self, spec, seq_lens, query_start_loc, block_tables, max_query_len, causal):
+        num_heads, num_kv_heads, head_size, dtype, _scale, softcap, sliding_window = spec
+        return get_scheduler_metadata(
+            batch_size=seq_lens.shape[0],
+            max_seqlen_q=max_query_len,
+            max_seqlen_k=block_tables.shape[1] * self.block_size,
+            num_heads_q=num_heads,
+            num_heads_kv=num_kv_heads,
+            headdim=head_size,
+            cache_seqlens=seq_lens,
+            qkv_dtype=dtype,
+            cu_seqlens_q=query_start_loc,
+            page_size=self.block_size,
+            causal=causal,
+            window_size=_get_window_size(sliding_window, causal),
+            has_softcap=softcap != 0.0,
+            num_splits=0,
+        )
+
+    def update_draft_decode_metadata(self, metadata: AscendFlashAttentionMetadata) -> None:
+        # The upstream loop owns the lengths and slot mappings. Record one
+        # scheduler update per distinct layout before FA3 reads this step's KV.
+        for spec, buffer in metadata.scheduler_metadata.items():
+            buffer.copy_(self._compute_tiling(
+                spec, metadata.seq_lens, metadata.query_start_loc, metadata.block_tables,
+                metadata.max_query_len, metadata.causal,
+            ))
 
     def build_for_cudagraph_capture(
         self,

@@ -455,6 +455,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         assert self.decode_cudagraph_manager is not None
         self.on_multi_step_decode_begin(self.max_num_reqs)
         decode_fn = self._fused_multi_step_decode if self.supports_decode_metadata_update else self._decode
+        logger.debug("Draft decode capture function=%s backend=%s", decode_fn.__qualname__, self.attn_architecture)
         with (
             build_attn_metadata_wrapper(),
         ):
