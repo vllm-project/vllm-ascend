@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_args
 from urllib.parse import urlparse
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
 _MEGA_MOE_SUPPORTED = None
+_DEFAULT_ASCEND_LOG_PATH = os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
 
 
 @config
@@ -59,47 +60,44 @@ class LogFileConfig:
         if self.backup_count < 0:
             raise ValueError("ascend_log_config.file.backup_count must be non-negative")
         if self.level:
-            from logging import getLevelNamesMapping
-            levels = getLevelNamesMapping().keys()
+            from vllm.config.logging import LogLevel
+
+            levels = get_args(LogLevel)
             self.level = self.level.upper()
             if self.level not in levels:
-                raise ValueError(
-                    f"ascend_log_config.file.level must be one of {levels}"
-                    )
+                raise ValueError(f"ascend_log_config.file.level must be one of {levels}")
 
         if not self.enable:
             return self
         if not self.path:
-            from vllm_ascend.logger import _LOG_DIR
-            self.path = _LOG_DIR
+            self.path = _DEFAULT_ASCEND_LOG_PATH
         if not self.level:
             from vllm import envs
+
             self.level = envs.VLLM_LOGGING_LEVEL
         if self.max_bytes == 0:
             from vllm_ascend.logger import _LOG_MAX_BYTES
+
             self.max_bytes = _LOG_MAX_BYTES
-        if  self.backup_count == 0:
+        if self.backup_count == 0:
             from vllm_ascend.logger import _LOG_MAX_COUNT
+
             self.backup_count = _LOG_MAX_COUNT
         return self
 
 
 @config
 class AscendLogConfig:
-    use: str = "v1"
+    config_enabled: bool = False
     file: LogFileConfig = dataclasses.field(default_factory=LogFileConfig)
 
-    @model_validator(mode="after")
-    def _validate(self):
-        self.use = self.use.lower()
-        if self.use not in {"v1", "v2"}:
-            raise ValueError(f"ascend_log_config.use must be 'v1' or 'v2', got {self.use}")
-        return self
-
     @classmethod
-    def from_config(cls, vllm_config: VllmConfig) -> ("AscendLogConfig", str):
+    def from_config(cls, vllm_config: VllmConfig) -> tuple[AscendLogConfig, str]:
         additional_config = vllm_config.additional_config or {}
-        ascend_log_path = additional_config.get("ascend_log_path", "")
+        ascend_log_path = additional_config.get("ascend_log_path", _DEFAULT_ASCEND_LOG_PATH)
+        if not isinstance(ascend_log_path, str):
+            raise ValueError("ascend_log_path must be a string.")
+        ascend_log_path = ascend_log_path or _DEFAULT_ASCEND_LOG_PATH
         ascend_log_cfg = additional_config.get("ascend_log_config", {})
         log_config = cls(**ascend_log_cfg)
         return log_config, ascend_log_path
@@ -937,9 +935,9 @@ class AscendConfig:
     # Plain MC2 (enable_fused_mc2=1): the same value is passed as
     # dispatch_ffn_combine's max_output_size; 0 falls back to 65536 there.
     mega_moe_max_tokens: int = 0
-    ascend_log_path: str = dataclasses.field(
-        default_factory=lambda: os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
-    )
+    # Deprecated: `ascend_log_path` will be removed in a future release.
+    # Use `ascend_log_config` with `config_enabled=True` instead.
+    ascend_log_path: str = dataclasses.field(default_factory=lambda: _DEFAULT_ASCEND_LOG_PATH)
     ascend_log_config: AscendLogConfig = dataclasses.field(default_factory=AscendLogConfig)
     dump_config_path: str | None = None
     runtime_config_path: str | None = None
@@ -1045,6 +1043,7 @@ class AscendConfig:
                 "enable_fused_mc2 must be one of 0, 1, 2 (MegaMoE) or 3 "
                 f"(MegaMoE + shared-expert fusion); got {self.enable_fused_mc2}"
             )
+        self.ascend_log_path = self.ascend_log_path or _DEFAULT_ASCEND_LOG_PATH
         return self
 
     # ---- derivations + cross-config downgrades/mutex ----

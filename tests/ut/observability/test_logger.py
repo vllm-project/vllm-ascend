@@ -13,9 +13,18 @@
 # This file is a part of the vllm-ascend project.
 
 import logging
+import os
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from tests.ut.base import TestBase
+import pytest
+
+import vllm_ascend.logger as logger_module
+from tests.ut.base import PytestBase, TestBase
+from vllm_ascend.ascend_config import AscendLogConfig
+from vllm_ascend.logger import AscendRotatingFileHandler, RotatingAscendFileHandler
 
 
 class TestLoggerModule(TestBase):
@@ -119,30 +128,24 @@ class TestLoggerModule(TestBase):
         self.assertIn("colored test", result)
 
     def test_setup_file_logging_creates_handler(self):
-        import os
         import tempfile
 
         import regex as re
 
-        import vllm_ascend.logger as logger_module
-        from vllm_ascend.logger import RotatingAscendFileHandler, _setup_file_logging
+        from vllm_ascend.logger import _setup_file_logging
 
-        logger_module._file_logging_configured = False
+        logger_module._file_logging_dir = False
         try:
             with tempfile.TemporaryDirectory() as tmpdir:
                 log_dir = os.path.join(tmpdir, "ascend", "log", "vllm_ascend")
+                os.makedirs(log_dir, exist_ok=True)
                 vllm_logger = logging.getLogger("vllm")
                 if not vllm_logger.handlers:
                     vllm_logger.addHandler(logging.StreamHandler())
                 expected_level = vllm_logger.handlers[0].level
-                handler_count_before = len(vllm_logger.handlers)
 
-                _setup_file_logging(log_dir)
+                new_handler = _setup_file_logging(log_dir)
 
-                handler_count_after = len(vllm_logger.handlers)
-                self.assertEqual(handler_count_after, handler_count_before + 1)
-
-                new_handler = vllm_logger.handlers[-1]
                 self.assertIsInstance(new_handler, RotatingAscendFileHandler)
                 self.assertEqual(new_handler.level, expected_level)
                 self.assertTrue(os.path.exists(log_dir))
@@ -151,17 +154,12 @@ class TestLoggerModule(TestBase):
                 pattern = r"^vllm_ascend_\d{8}_\d{6}_\d+\.log$"
                 self.assertTrue(re.match(pattern, base), f"Filename '{base}' does not match pattern")
 
-                vllm_logger.removeHandler(new_handler)
+                new_handler.close()
         finally:
-            logger_module._file_logging_configured = False
+            logger_module._file_logging_dir = False
 
     def test_rotating_handler_rotates_on_size(self):
-        import os
         import tempfile
-        from datetime import datetime
-        from unittest.mock import patch
-
-        from vllm_ascend.logger import RotatingAscendFileHandler
 
         with tempfile.TemporaryDirectory() as tmpdir:
             with patch("vllm_ascend.logger.datetime") as mock_datetime:
@@ -186,129 +184,386 @@ class TestLoggerModule(TestBase):
             self.assertIn(base_filename, files)
             self.assertIn(rotated_filename, files)
 
+    def test_ascend_rotating_handler_keeps_stem_and_suffix(self):
+        import tempfile
 
-def test_configure_console_after_file_logging(tmp_path, monkeypatch, capsys):
-    from vllm_ascend import logger as logger_module
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("vllm_ascend.logger.datetime") as mock_datetime:
+                mock_datetime.now.return_value = datetime(2026, 12, 22, 6, 55, 0)
+                plain_handler = AscendRotatingFileHandler(os.path.join(tmpdir, "custom"))
+                suffixed_handler = AscendRotatingFileHandler(os.path.join(tmpdir, "custom.txt"))
+            try:
+                prefix = f"custom_20261222_065500_{os.getpid()}"
+                self.assertEqual(os.path.basename(plain_handler.baseFilename), f"{prefix}.log")
+                self.assertEqual(os.path.basename(suffixed_handler.baseFilename), f"{prefix}.txt")
+            finally:
+                plain_handler.close()
+                suffixed_handler.close()
 
-    ascend_logger = logging.getLogger("vllm_ascend")
-    vllm_logger = logging.getLogger("vllm")
-    original_level = ascend_logger.level
-    monkeypatch.setattr(ascend_logger, "handlers", [])
-    monkeypatch.setattr(ascend_logger, "propagate", True)
-    monkeypatch.setattr(vllm_logger, "handlers", [logging.StreamHandler()])
-    monkeypatch.setattr(logger_module, "_file_logging_configured", False)
-    monkeypatch.setattr(logger_module, "_file_handler", None)
-    monkeypatch.setenv("VLLM_LOGGING_LEVEL", "INFO")
 
-    from types import SimpleNamespace
-
-    logger_module.configure_ascend_file_logging(
-        SimpleNamespace(use="v1", file=None),
-        str(tmp_path),
-    )
-    try:
-        logger_module.configure_ascend_logging()
-        logger_module.configure_ascend_logging()
-        ascend_logger.info("startup message reaches both sinks")
-
-        captured = capsys.readouterr()
-        assert (captured.out + captured.err).count("startup message reaches both sinks") == 1
-        log_file = next(tmp_path.glob("*.log"))
-        assert log_file.read_text(encoding="utf-8").count("startup message reaches both sinks") == 1
-        assert len(ascend_logger.handlers) == 2
-    finally:
-        for handler in ascend_logger.handlers:
+class TestConfigureLogging(PytestBase):
+    @staticmethod
+    def _close_file_handler():
+        handler = logger_module._file_handler
+        if handler is not None:
+            logging.getLogger("vllm").removeHandler(handler)
+            logging.getLogger("vllm_ascend").removeHandler(handler)
             handler.close()
-        ascend_logger.setLevel(original_level)
+        logger_module._file_handler = None
+        logger_module._file_logging_dir = ""
 
-
-def _close_file_handler():
-    import vllm_ascend.logger as logger_module
-
-    handler = logger_module._file_handler
-    if handler is not None:
-        logging.getLogger("vllm").removeHandler(handler)
-        logging.getLogger("vllm_ascend").removeHandler(handler)
-        handler.close()
-    logger_module._file_handler = None
-    logger_module._file_logging_configured = False
-
-
-def test_v1_file_logging_keeps_the_original_handler(tmp_path):
-    from types import SimpleNamespace
-
-    import vllm_ascend.logger as logger_module
-    from vllm_ascend.logger import RotatingAscendFileHandler
-
-    other = tmp_path / "vllm_ascend_other.log"
-    other.write_text("keep\n", encoding="utf-8")
-    _close_file_handler()
-    try:
-        logger_module.configure_ascend_file_logging(
-            SimpleNamespace(use="v1", file=None),
-            str(tmp_path),
-        )
+    def _check_file_handler_v1(self, dt: datetime) -> str:
         handler = logger_module._file_handler
         assert isinstance(handler, RotatingAscendFileHandler)
-        assert handler.baseFilename.endswith(".log")
-        assert other.read_text(encoding="utf-8") == "keep\n"
-    finally:
-        _close_file_handler()
+        return self._check_file_handler_name_and_mounted(dt, handler)
 
-
-def test_v2_rotates_only_its_own_backups(tmp_path):
-    import os
-    from datetime import datetime
-    from logging.handlers import RotatingFileHandler
-    from types import SimpleNamespace
-    from unittest.mock import patch
-
-    import vllm_ascend.logger as logger_module
-
-    other = tmp_path / "vllm_ascend_other.log"
-    other.write_text("keep\n", encoding="utf-8")
-    file_cfg = SimpleNamespace(
-        enable=True,
-        path=str(tmp_path),
-        level=logging.INFO,
-        max_bytes=64,
-        backup_count=1,
-    )
-    _close_file_handler()
-    try:
-        with patch("vllm_ascend.logger.datetime") as mock_datetime:
-            mock_datetime.now.return_value = datetime(2026, 8, 6, 0, 27, 15)
-            logger_module.configure_ascend_file_logging(
-                SimpleNamespace(use="v2", file=file_cfg),
-                str(tmp_path),
-            )
+    def _check_file_handler_v2(self, dt: datetime, max_bytes: int, backup_count: int) -> str:
         handler = logger_module._file_handler
-        assert isinstance(handler, RotatingFileHandler)
+        assert isinstance(handler, AscendRotatingFileHandler)
+        assert handler.maxBytes == max_bytes
+        assert handler.backupCount == backup_count
+        return self._check_file_handler_name_and_mounted(dt, handler)
+
+    @staticmethod
+    def _check_file_handler_name_and_mounted(dt: datetime, handler) -> str:
         assert isinstance(handler.baseFilename, str)
         active = os.path.basename(handler.baseFilename)
-        assert active == "vllm_ascend_20260806_002715_%d.log" % os.getpid()
-        assert handler.maxBytes == 64
-        assert handler.backupCount == 1
-        handler.setFormatter(logging.Formatter("%(message)s"))
-        for i in range(40):
-            handler.handle(
-                logging.LogRecord(
-                    "vllm_ascend",
-                    logging.INFO,
-                    __file__,
-                    1,
-                    "line %04d padding-padding-padding" % i,
-                    (),
-                    None,
-                )
+        expected = (
+            f"vllm_ascend_{dt.year:04d}{dt.month:02d}{dt.day:02d}_"
+            f"{dt.hour:02d}{dt.minute:02d}{dt.second:02d}_{os.getpid()}.log"
+        )
+        assert active == expected
+        assert logging.getLogger("vllm").handlers.count(handler) == 1
+        assert logging.getLogger("vllm_ascend").handlers.count(handler) == 1
+        return expected
+
+    def test_configure_console_after_file_logging(self, tmp_path, monkeypatch, capsys):
+        ascend_logger = logging.getLogger("vllm_ascend")
+        vllm_logger = logging.getLogger("vllm")
+        original_level = ascend_logger.level
+        monkeypatch.setattr(ascend_logger, "handlers", [])
+        monkeypatch.setattr(ascend_logger, "propagate", True)
+        monkeypatch.setattr(vllm_logger, "handlers", [logging.StreamHandler()])
+        monkeypatch.setattr(logger_module, "_file_logging_dir", "")
+        monkeypatch.setattr(logger_module, "_file_handler", None)
+        monkeypatch.setenv("VLLM_LOGGING_LEVEL", "INFO")
+
+        logger_module.configure_ascend_file_logging(
+            SimpleNamespace(config_enabled=False, file=None),
+            str(tmp_path),
+        )
+        try:
+            logger_module.configure_ascend_logging()
+            logger_module.configure_ascend_logging()
+            ascend_logger.info("startup message reaches both sinks")
+
+            captured = capsys.readouterr()
+            assert (captured.out + captured.err).count("startup message reaches both sinks") == 1
+            log_file = next(tmp_path.glob("*.log"))
+            assert log_file.read_text(encoding="utf-8").count("startup message reaches both sinks") == 1
+            assert len(ascend_logger.handlers) == 2
+        finally:
+            for handler in ascend_logger.handlers:
+                handler.close()
+            ascend_logger.setLevel(original_level)
+
+    def test_v1_file_logging_keeps_the_original_handler(self, tmp_path):
+        other = tmp_path / "vllm_ascend_other.log"
+        other.write_text("keep\n", encoding="utf-8")
+        self._close_file_handler()
+        try:
+            logger_module.configure_ascend_file_logging(
+                SimpleNamespace(config_enabled=False, file=None),
+                str(tmp_path),
             )
-        names = {path.name for path in tmp_path.iterdir()}
-        assert active in names
-        assert active + ".1" in names
-        assert active + ".2" not in names
-        assert other.read_text(encoding="utf-8") == "keep\n"
-    finally:
-        _close_file_handler()
+            handler = logger_module._file_handler
+            assert isinstance(handler, RotatingAscendFileHandler)
+            assert handler.baseFilename.endswith(".log")
+            assert other.read_text(encoding="utf-8") == "keep\n"
+        finally:
+            self._close_file_handler()
+
+    def test_v2_rotates_only_its_own_backups(self, tmp_path):
+        other = tmp_path / "vllm_ascend_other.log"
+        other.write_text("keep\n", encoding="utf-8")
+        file_cfg = SimpleNamespace(
+            enable=True,
+            path=str(tmp_path),
+            level=logging.INFO,
+            max_bytes=64,
+            backup_count=1,
+        )
+        self._close_file_handler()
+        try:
+            with patch("vllm_ascend.logger.datetime") as mock_datetime:
+                mock_datetime.now.return_value = datetime(2026, 8, 6, 0, 27, 15)
+                logger_module.configure_ascend_file_logging(
+                    SimpleNamespace(config_enabled=True, file=file_cfg),
+                    str(tmp_path),
+                )
+            handler = logger_module._file_handler
+            assert isinstance(handler, AscendRotatingFileHandler)
+            assert isinstance(handler.baseFilename, str)
+            active = os.path.basename(handler.baseFilename)
+            assert active == f"vllm_ascend_20260806_002715_{os.getpid()}.log"
+            assert handler.maxBytes == 64
+            assert handler.backupCount == 1
+            handler.setFormatter(logging.Formatter("%(message)s"))
+            for i in range(40):
+                handler.handle(
+                    logging.LogRecord(
+                        "vllm_ascend",
+                        logging.INFO,
+                        __file__,
+                        1,
+                        f"line {i:04d} padding-padding-padding",
+                        (),
+                        None,
+                    )
+                )
+            names = {path.name for path in tmp_path.iterdir()}
+            assert active in names
+            assert active + ".1" in names
+            assert active + ".2" not in names
+            assert other.read_text(encoding="utf-8") == "keep\n"
+        finally:
+            self._close_file_handler()
+
+    def test_configure_ascend_file_logging_v1(self, tmp_path):
+        vllm_logger = logging.getLogger("vllm")
+        ascend_logger = logging.getLogger("vllm_ascend")
+        original_levels = (vllm_logger.level, ascend_logger.level)
+        vllm_logger.setLevel(logging.INFO)
+        ascend_logger.setLevel(logging.INFO)
+        cfg = AscendLogConfig()
+        cfg.config_enabled = False
+        self._close_file_handler()
+        try:
+            # 1: test v1 with a custom directory
+            dt1 = datetime(2026, 12, 21, 1, 1, 1)
+            with patch("vllm_ascend.logger.datetime") as mock_datetime:
+                mock_datetime.now.return_value = dt1
+                logger_module.configure_ascend_file_logging(cfg, str(tmp_path))
+            filename1 = self._check_file_handler_v1(dt1)
+            filepath1 = tmp_path / filename1
+            handler1 = logger_module._file_handler
+            vllm_logger.info("message-1-1")
+            assert filepath1.read_text(encoding="utf-8").count("message-1-1") == 1
+            ascend_logger.info("message-1-2")
+            assert filepath1.read_text(encoding="utf-8").count("message-1-2") == 1
+
+            # 2: test v1 with the same directory; the original handler is reused
+            dt2 = datetime(2026, 12, 21, 1, 1, 2)
+            with patch("vllm_ascend.logger.datetime") as mock_datetime:
+                mock_datetime.now.return_value = dt2
+                logger_module.configure_ascend_file_logging(cfg, str(tmp_path))
+            assert logger_module._file_handler is handler1
+            self._check_file_handler_v1(dt1)
+            vllm_logger.info("message-2-1")
+            assert filepath1.read_text(encoding="utf-8").count("message-2-1") == 1
+            ascend_logger.info("message-2-2")
+            assert filepath1.read_text(encoding="utf-8").count("message-2-2") == 1
+            assert not (tmp_path / f"vllm_ascend_20261221_010102_{os.getpid()}.log").exists()
+
+            # 3: test v1 with a different directory; the old handler is removed
+            # from both loggers and closed, then a new one is created
+            new_dir = tmp_path / "001"
+            dt3 = datetime(2026, 12, 21, 1, 1, 3)
+            with patch("vllm_ascend.logger.datetime") as mock_datetime:
+                mock_datetime.now.return_value = dt3
+                logger_module.configure_ascend_file_logging(cfg, str(new_dir))
+            assert new_dir.is_dir()
+            filename3 = self._check_file_handler_v1(dt3)
+            filepath3 = new_dir / filename3
+            assert handler1 not in vllm_logger.handlers
+            assert handler1 not in ascend_logger.handlers
+            vllm_logger.info("message-3-1")
+            assert filepath3.read_text(encoding="utf-8").count("message-3-1") == 1
+            ascend_logger.info("message-3-2")
+            assert filepath3.read_text(encoding="utf-8").count("message-3-2") == 1
+        finally:
+            self._close_file_handler()
+            vllm_logger.setLevel(original_levels[0])
+            ascend_logger.setLevel(original_levels[1])
+
+    def test_configure_ascend_file_logging_v1_not_dir(self, tmp_path):
+        vllm_logger = logging.getLogger("vllm")
+        ascend_logger = logging.getLogger("vllm_ascend")
+        cfg = AscendLogConfig()
+        cfg.config_enabled = False
+        self._close_file_handler()
+        blocker = tmp_path / "blocker"
+        blocker.write_text("not a directory\n", encoding="utf-8")
+        log_dir = blocker / "log"
+        handler_count = (len(vllm_logger.handlers), len(ascend_logger.handlers))
+        try:
+            with pytest.raises(OSError):
+                logger_module.configure_ascend_file_logging(cfg, str(log_dir))
+
+            assert logger_module._file_handler is None
+            assert logger_module._file_logging_dir == ""
+            assert not log_dir.exists()
+            assert blocker.read_text(encoding="utf-8") == "not a directory\n"
+            assert (len(vllm_logger.handlers), len(ascend_logger.handlers)) == handler_count
+        finally:
+            self._close_file_handler()
+
+    def test_configure_ascend_file_logging_v2_disabled(self, tmp_path):
+        vllm_logger = logging.getLogger("vllm")
+        ascend_logger = logging.getLogger("vllm_ascend")
+        log_dir = tmp_path / "log"
+        self._close_file_handler()
+        handler_count = (len(vllm_logger.handlers), len(ascend_logger.handlers))
+        cfg = AscendLogConfig()
+        cfg.config_enabled = True
+        cfg.file.enable = False
+        try:
+            logger_module.configure_ascend_file_logging(cfg, "")
+            assert logger_module._file_handler is None
+            assert logger_module._file_logging_dir == ""
+            assert not log_dir.exists()
+            assert (len(vllm_logger.handlers), len(ascend_logger.handlers)) == handler_count
+        finally:
+            self._close_file_handler()
+
+    def test_configure_ascend_file_logging_v2(self, tmp_path):
+        vllm_logger = logging.getLogger("vllm")
+        ascend_logger = logging.getLogger("vllm_ascend")
+        original_levels = (vllm_logger.level, ascend_logger.level)
+        vllm_logger.setLevel(logging.INFO)
+        ascend_logger.setLevel(logging.INFO)
+        self._close_file_handler()
+
+        cfg = AscendLogConfig()
+        cfg.config_enabled = True
+        cfg.file.enable = True
+        cfg.file.level = "INFO"
+        cfg.file.max_bytes = 1024
+        cfg.file.backup_count = 1
+
+        try:
+            # 1: v2 with a valid custom directory
+            cfg.file.path = str(tmp_path)
+            dt1 = datetime(2026, 12, 21, 2, 1, 1)
+            with patch("vllm_ascend.logger.datetime") as mock_datetime:
+                mock_datetime.now.return_value = dt1
+                logger_module.configure_ascend_file_logging(cfg, ".")
+            filename1 = self._check_file_handler_v2(dt1, 1024, 1)
+            filepath1 = tmp_path / filename1
+            handler1 = logger_module._file_handler
+            assert logger_module._file_logging_dir == str(tmp_path)
+            vllm_logger.info("message-1-1")
+            assert filepath1.read_text(encoding="utf-8").count("message-1-1") == 1
+            ascend_logger.info("message-1-2")
+            assert filepath1.read_text(encoding="utf-8").count("message-1-2") == 1
+
+            # 2: v2 with a nonexistent directory; it must be created
+            new_dir = tmp_path / "001"
+            cfg.file.path = str(new_dir)
+            dt2 = datetime(2026, 12, 21, 2, 1, 2)
+            with patch("vllm_ascend.logger.datetime") as mock_datetime:
+                mock_datetime.now.return_value = dt2
+                logger_module.configure_ascend_file_logging(cfg, str(tmp_path))
+            assert new_dir.is_dir()
+            filename2 = self._check_file_handler_v2(dt2, 1024, 1)
+            filepath2 = new_dir / filename2
+            assert handler1 not in vllm_logger.handlers
+            assert handler1 not in ascend_logger.handlers
+            vllm_logger.info("message-2-1")
+            assert filepath1.read_text(encoding="utf-8").count("message-2-1") == 0
+            assert filepath2.read_text(encoding="utf-8").count("message-2-1") == 1
+            ascend_logger.info("message-2-2")
+            assert filepath2.read_text(encoding="utf-8").count("message-2-2") == 1
+
+            # 3: v2 with the same directory; the original handler is reused
+            handler2 = logger_module._file_handler
+            dt3 = datetime(2026, 12, 21, 2, 1, 3)
+            with patch("vllm_ascend.logger.datetime") as mock_datetime:
+                mock_datetime.now.return_value = dt3
+                logger_module.configure_ascend_file_logging(cfg, str(tmp_path))
+            assert logger_module._file_handler is handler2
+            self._check_file_handler_v2(dt2, 1024, 1)
+            vllm_logger.info("message-3-1")
+            assert filepath2.read_text(encoding="utf-8").count("message-3-1") == 1
+            assert not (new_dir / f"vllm_ascend_20261221_020103_{os.getpid()}.log").exists()
+
+            # 4: v2 with a different directory; the old handler is removed
+            other_dir = tmp_path / "002"
+            cfg.file.path = str(other_dir)
+            dt4 = datetime(2026, 12, 21, 2, 1, 4)
+            with patch("vllm_ascend.logger.datetime") as mock_datetime:
+                mock_datetime.now.return_value = dt4
+                logger_module.configure_ascend_file_logging(cfg, str(tmp_path))
+            assert other_dir.is_dir()
+            filename4 = self._check_file_handler_v2(dt4, 1024, 1)
+            filepath4 = other_dir / filename4
+            assert handler2 not in vllm_logger.handlers
+            assert handler2 not in ascend_logger.handlers
+            vllm_logger.info("message-4-1")
+            assert filepath2.read_text(encoding="utf-8").count("message-4-1") == 0
+            assert filepath4.read_text(encoding="utf-8").count("message-4-1") == 1
+            ascend_logger.info("message-4-2")
+            assert filepath4.read_text(encoding="utf-8").count("message-4-2") == 1
+        finally:
+            self._close_file_handler()
+            vllm_logger.setLevel(original_levels[0])
+            ascend_logger.setLevel(original_levels[1])
+
+    def test_configure_ascend_file_logging_v2_not_dir(self, tmp_path):
+        vllm_logger = logging.getLogger("vllm")
+        ascend_logger = logging.getLogger("vllm_ascend")
+        self._close_file_handler()
+        blocker = tmp_path / "blocker"
+        blocker.write_text("not a directory\n", encoding="utf-8")
+        log_dir = blocker / "log"
+        handler_count = (len(vllm_logger.handlers), len(ascend_logger.handlers))
+        cfg = AscendLogConfig()
+        cfg.config_enabled = True
+        cfg.file.enable = True
+        cfg.file.path = str(log_dir)
+        try:
+            with pytest.raises(OSError):
+                logger_module.configure_ascend_file_logging(cfg, ".")
+
+            assert logger_module._file_handler is None
+            assert logger_module._file_logging_dir == ""
+            assert not log_dir.exists()
+            assert blocker.read_text(encoding="utf-8") == "not a directory\n"
+            assert (len(vllm_logger.handlers), len(ascend_logger.handlers)) == handler_count
+        finally:
+            self._close_file_handler()
+
+    @pytest.mark.parametrize(("backup_count", "message_count"), [(1, 3), (5, 8)])
+    def test_configure_ascend_file_logging_v2_rotation(self, tmp_path, backup_count, message_count):
+        vllm_logger = logging.getLogger("vllm")
+        original_level = vllm_logger.level
+        vllm_logger.setLevel(logging.INFO)
+        self._close_file_handler()
+        cfg = AscendLogConfig()
+        cfg.config_enabled = True
+        cfg.file.enable = True
+        cfg.file.level = "INFO"
+        cfg.file.path = str(tmp_path)
+        cfg.file.max_bytes = 1
+        cfg.file.backup_count = backup_count
+        try:
+            dt = datetime(2026, 12, 21, 3, 1, 1)
+            with patch("vllm_ascend.logger.datetime") as mock_datetime:
+                mock_datetime.now.return_value = dt
+                logger_module.configure_ascend_file_logging(cfg, ".")
+            filename = self._check_file_handler_v2(dt, 1, backup_count)
+            for i in range(1, message_count + 1):
+                vllm_logger.info("message-%d", i)
+
+            for offset in range(backup_count + 1):
+                suffix = "" if offset == 0 else f".{offset}"
+                log_file = tmp_path / f"{filename}{suffix}"
+                assert log_file.exists()
+                assert log_file.read_text(encoding="utf-8").count(f"message-{message_count - offset}") == 1
+            assert not (tmp_path / f"{filename}.{backup_count + 1}").exists()
+        finally:
+            self._close_file_handler()
+            vllm_logger.setLevel(original_level)
 
 
 def test_rotating_handler_keeps_current_file_on_open_failure(tmp_path):

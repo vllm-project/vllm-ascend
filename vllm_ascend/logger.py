@@ -11,13 +11,12 @@ Provides two logging mechanisms:
 """
 
 import logging
-from logging.handlers import RotatingFileHandler
 import os
-import re
 import sys
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from types import MethodType
-from typing import cast, TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from vllm import envs
 from vllm.logger import _METHODS_TO_PATCH, _VllmLogger
@@ -238,10 +237,10 @@ class AscendColoredFormatter(ColoredFormatter):
         return _format_with_ascend_prefix(self, record, super().format)
 
 
-def generate_log_filename(log_dir: str) -> (str, str):
+def generate_log_filename(base_name: str) -> str:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    base_name = f"vllm_ascend_{timestamp}_{os.getpid()}"
-    return base_name, os.path.join(log_dir, f"{base_name}.log")
+    file_name = f"{base_name}_{timestamp}_{os.getpid()}"
+    return file_name
 
 
 class RotatingAscendFileHandler(logging.FileHandler):
@@ -257,7 +256,8 @@ class RotatingAscendFileHandler(logging.FileHandler):
         self._log_dir = log_dir
         self._max_bytes = max_bytes
         self._sequence = 1
-        self._base_name, log_file = generate_log_filename(log_dir)
+        self._base_name = generate_log_filename("vllm_ascend")
+        log_file = os.path.join(log_dir, f"{self._base_name}.log")
         super().__init__(log_file, encoding="utf-8")
 
     def emit(self, record) -> None:
@@ -284,72 +284,85 @@ class RotatingAscendFileHandler(logging.FileHandler):
         previous_stream.close()
 
 
-_file_logging_configured = False
+class AscendRotatingFileHandler(RotatingFileHandler):
+    def __init__(self, basename, mode="a", max_bytes=0, backup_count=0, encoding=None, delay=False, errors=None):
+        log_dir, file_name = os.path.split(basename)
+        file_base, suffix = os.path.splitext(file_name)
+        if not suffix:
+            suffix = ".log"
+        file_name = generate_log_filename(file_base)
+        full_name = os.path.join(log_dir, f"{file_name}{suffix}")
+        super().__init__(
+            full_name,
+            mode=mode,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding=encoding,
+            delay=delay,
+            errors=errors,
+        )
+
+
+_file_logging_dir = ""
 _file_handler: logging.Handler | None = None
 
 
-def _setup_file_logging(log_dir: str | None = None) -> None:
-    global _file_logging_configured, _file_handler
-    if _file_logging_configured:
-        return
-    target_dir = log_dir or _LOG_DIR
-    os.makedirs(target_dir, exist_ok=True)
-    file_handler = RotatingAscendFileHandler(target_dir)
-    vllm_logger = logging.getLogger("vllm")
-    ascend_logger = logging.getLogger("vllm_ascend")
+def _setup_file_logging(log_dir: str) -> logging.Handler:
+    file_handler = RotatingAscendFileHandler(log_dir)
     log_level = logging.INFO
+    vllm_logger = logging.getLogger("vllm")
     if vllm_logger.handlers:
         log_level = vllm_logger.handlers[0].level
     file_handler.setLevel(log_level)
-    file_handler.setFormatter(AscendFormatter(fmt=_FORMAT, datefmt=_DATE_FORMAT))
-    vllm_logger.addHandler(file_handler)
-    ascend_logger.addHandler(file_handler)
-    _file_handler = file_handler
-    _file_logging_configured = True
+    return file_handler
 
 
-def _setup_file_logging_by_cfg(log_cfg: "LogFileConfig") -> None:
-    global _file_logging_configured, _file_handler
-    if _file_logging_configured:
-        return
-    if not log_cfg.enable or not log_cfg.path:
-        return
-    target_dir = log_cfg.path
-    os.makedirs(target_dir, exist_ok=True)
-    _, log_file = generate_log_filename(target_dir)
-    file_handler = RotatingFileHandler(
-        log_file,
-        maxBytes=log_cfg.max_bytes,
-        backupCount=log_cfg.backup_count,
+def _setup_file_logging_by_cfg(log_cfg: "LogFileConfig") -> logging.Handler:
+    log_path = os.path.join(log_cfg.path, "vllm_ascend")
+    file_handler = AscendRotatingFileHandler(
+        log_path,
+        max_bytes=log_cfg.max_bytes,
+        backup_count=log_cfg.backup_count,
         encoding="utf-8",
         delay=True,
     )
-    vllm_logger = logging.getLogger("vllm")
-    ascend_logger = logging.getLogger("vllm_ascend")
-    file_handler.setLevel(log_cfg.level)
-    file_handler.setFormatter(AscendFormatter(fmt=_FORMAT, datefmt=_DATE_FORMAT))
-    vllm_logger.addHandler(file_handler)
-    ascend_logger.addHandler(file_handler)
-    _file_handler = file_handler
-    _file_logging_configured = True
+    file_handler.setLevel(_resolve_log_level(log_cfg.level))
+    return file_handler
 
 
 def configure_ascend_file_logging(log_cfg: "AscendLogConfig", log_dir: str) -> None:
     """Configure file logging in the supplied directory, or the default for None."""
-    global _file_logging_configured, _file_handler
-    if log_dir and log_dir != _LOG_DIR:
-        vllm_logger = logging.getLogger("vllm")
-        ascend_logger = logging.getLogger("vllm_ascend")
-        if _file_handler is not None:
-            vllm_logger.removeHandler(_file_handler)
-            ascend_logger.removeHandler(_file_handler)
-            _file_handler.close()
-            _file_handler = None
-        _file_logging_configured = False
-    if log_cfg.use == "v2":
-        _setup_file_logging_by_cfg(log_cfg.file)
+    global _file_logging_dir, _file_handler
+    log_enable = True
+    if log_cfg.config_enabled:
+        log_dir = log_cfg.file.path
+        log_enable = log_cfg.file.enable
+    if not log_enable or not log_dir:
+        return
+
+    os.makedirs(log_dir, exist_ok=True)
+
+    vllm_logger = logging.getLogger("vllm")
+    ascend_logger = logging.getLogger("vllm_ascend")
+    if _file_logging_dir == log_dir and _file_handler is not None:
+        return
+    if _file_logging_dir and _file_handler is not None:
+        vllm_logger.removeHandler(_file_handler)
+        ascend_logger.removeHandler(_file_handler)
+        _file_handler.close()
+        _file_handler = None
+        _file_logging_dir = ""
+
+    if log_cfg.config_enabled:
+        file_handler = _setup_file_logging_by_cfg(log_cfg.file)
     else:
-        _setup_file_logging(log_dir)
+        file_handler = _setup_file_logging(log_dir)
+
+    file_handler.setFormatter(AscendFormatter(fmt=_FORMAT, datefmt=_DATE_FORMAT))
+    vllm_logger.addHandler(file_handler)
+    ascend_logger.addHandler(file_handler)
+    _file_handler = file_handler
+    _file_logging_dir = log_dir
 
 
 def configure_ascend_logging() -> None:
