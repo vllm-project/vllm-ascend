@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from itertools import pairwise
 
 import torch
@@ -29,6 +30,14 @@ CHUNK_SIZE = 64
 SUPPORTED_COMPUTE_WY_HEAD_DIMS = (64, 128)
 NATIVE_GDN_HEAD_ALIGNMENT = 16
 NATIVE_GDN_MAX_HEAD_DIM = 256
+
+
+@dataclass(frozen=True, slots=True)
+class _PackedPrefillMetadata:
+    padded_offsets: list[int]
+    chunk_indices: list[int]
+    output_ranges: list[tuple[int, int, int]]
+    state_rows: list[int] | None
 
 
 def _head_group_size(key_heads: int, value_heads: int) -> int:
@@ -257,9 +266,7 @@ def _pad_varlen_to_chunk(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    list[tuple[int, int, int]],
-    list[int],
-    list[int],
+    _PackedPrefillMetadata,
 ]:
     q_parts: list[torch.Tensor] = []
     k_parts: list[torch.Tensor] = []
@@ -268,15 +275,17 @@ def _pad_varlen_to_chunk(
     beta_parts: list[torch.Tensor] = []
     # Each entry records the output range and its start in the padded input.
     output_ranges: list[tuple[int, int, int]] = []
-    padded_cu = [0]
+    padded_offsets = [0]
     chunk_indices: list[int] = []
-    compact_seq_idx = 0
+    nonempty_rows: list[int] = []
     out_cursor = 0
 
     offsets = cu_seqlens.reshape(cu_seqlens.shape[0]).tolist()
-    for start, end in pairwise(offsets):
+    for seq_idx, (start, end) in enumerate(pairwise(offsets)):
         seq_len = end - start
-        num_chunks = _ceil_div(seq_len, chunk_size) if seq_len > 0 else 0
+        if seq_len <= 0:
+            continue
+        num_chunks = _ceil_div(seq_len, chunk_size)
         padded_len = num_chunks * chunk_size
         pad_len = padded_len - seq_len
 
@@ -297,13 +306,12 @@ def _pad_varlen_to_chunk(
         v_parts.append(v_seq)
         g_parts.append(g_seq)
         beta_parts.append(beta_seq)
-        output_ranges.append((out_cursor, out_cursor + seq_len, padded_cu[-1]))
+        output_ranges.append((out_cursor, out_cursor + seq_len, padded_offsets[-1]))
         out_cursor += seq_len
-        padded_cu.append(padded_cu[-1] + padded_len)
-        if num_chunks:
-            for chunk_idx in range(num_chunks):
-                chunk_indices.extend((compact_seq_idx, chunk_idx))
-            compact_seq_idx += 1
+        padded_offsets.append(padded_offsets[-1] + padded_len)
+        for chunk_idx in range(num_chunks):
+            chunk_indices.extend((len(nonempty_rows), chunk_idx))
+        nonempty_rows.append(seq_idx)
 
     if q_parts:
         q_padded = torch.cat(q_parts, dim=1)
@@ -318,7 +326,13 @@ def _pad_varlen_to_chunk(
         g_padded = g[:, :0]
         beta_padded = beta[:, :0]
 
-    return q_padded, k_padded, v_padded, g_padded, beta_padded, output_ranges, padded_cu, chunk_indices
+    metadata = _PackedPrefillMetadata(
+        padded_offsets=padded_offsets,
+        chunk_indices=chunk_indices,
+        output_ranges=output_ranges,
+        state_rows=None if len(nonempty_rows) == len(offsets) - 1 else nonempty_rows,
+    )
+    return q_padded, k_padded, v_padded, g_padded, beta_padded, metadata
 
 
 def _compute_kernel_inputs_from_torch_wy(
@@ -562,12 +576,11 @@ def chunk_gated_delta_rule_310(
         return (v[0] if input_was_tnd else v), (initial_state if output_final_state else None)
     scale = key_dim**-0.5 if scale is None else scale
 
-    # Match both native tilers for the fixed 64-token chunk. Empty packed
-    # sequences also need Torch so their initial states survive untouched.
+    # Match both native tilers for the fixed 64-token chunk.
     key_padding = -key_dim % NATIVE_GDN_HEAD_ALIGNMENT
     value_padding = -value_dim % NATIVE_GDN_HEAD_ALIGNMENT
     native_shape = max(key_dim, value_dim) <= NATIVE_GDN_MAX_HEAD_DIM and key_padding == 0 and value_padding == 0
-    if not native_shape or (cu_seqlens is not None and (cu_seqlens[1:] == cu_seqlens[:-1]).any().item()):
+    if not native_shape:
         # Keep the Torch NPU matmuls and packed-state strides aligned as well.
         # Zero padding leaves the recurrence unchanged at the original widths.
         fallback_state = initial_state
@@ -606,12 +619,15 @@ def chunk_gated_delta_rule_310(
     if cu_seqlens is None:
         q_pad, k_pad, v_pad, g_pad, beta_pad = _pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
         output_ranges = None
-        cu_list = None
-        chunk_indices_list = None
+        padded_offsets = None
+        chunk_indices = None
+        state_rows = None
     else:
-        q_pad, k_pad, v_pad, g_pad, beta_pad, output_ranges, cu_list, chunk_indices_list = _pad_varlen_to_chunk(
-            q, k, v, g, beta, cu_seqlens, CHUNK_SIZE
-        )
+        q_pad, k_pad, v_pad, g_pad, beta_pad, metadata = _pad_varlen_to_chunk(q, k, v, g, beta, cu_seqlens, CHUNK_SIZE)
+        padded_offsets = metadata.padded_offsets
+        chunk_indices = metadata.chunk_indices
+        output_ranges = metadata.output_ranges
+        state_rows = metadata.state_rows
 
     if q_pad.shape[1] == 0:
         empty_out = v.new_empty((0, *v.shape[2:])) if input_was_tnd else v.new_empty(v.shape)
@@ -630,7 +646,13 @@ def chunk_gated_delta_rule_310(
         )
     else:
         state = initial_state
-    state_kernel = state.transpose(-1, -2).contiguous()
+    # Keep the state rows in the same compact order as the offsets and chunk IDs.
+    state_row_indices = None
+    state_kernel = state
+    if state_rows is not None:
+        state_row_indices = torch.tensor(state_rows, dtype=torch.long, device=state.device)
+        state_kernel = state.index_select(0, state_row_indices)
+    state_kernel = state_kernel.transpose(-1, -2).contiguous()
 
     h, v_new, final_state_kernel = torch.ops._C_ascend.chunk_gated_delta_rule_fwd_h_vllm(
         k_kernel,
@@ -642,8 +664,8 @@ def chunk_gated_delta_rule_310(
         output_final_state=output_final_state,
         chunk_size=CHUNK_SIZE,
         save_new_value=True,
-        cu_seqlens=cu_list,
-        chunk_indices=chunk_indices_list,
+        cu_seqlens=padded_offsets,
+        chunk_indices=chunk_indices,
         use_exp2=False,
         transpose_state_layout=False,
     )
@@ -655,8 +677,8 @@ def chunk_gated_delta_rule_310(
         scale,
         g=g_kernel,
         g_gamma=None,
-        cu_seqlens=cu_list,
-        chunk_indices=chunk_indices_list,
+        cu_seqlens=padded_offsets,
+        chunk_indices=chunk_indices,
         chunk_size=CHUNK_SIZE,
         transpose_state_layout=False,
     )
@@ -666,4 +688,6 @@ def chunk_gated_delta_rule_310(
     if not output_final_state:
         return out, None
     final_state = final_state_kernel.transpose(-1, -2).contiguous()
+    if state_row_indices is not None:
+        final_state = state.clone(memory_format=torch.contiguous_format).index_copy_(0, state_row_indices, final_state)
     return out, final_state

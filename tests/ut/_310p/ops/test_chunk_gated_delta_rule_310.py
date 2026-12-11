@@ -160,11 +160,11 @@ def test_packed_padding_and_chunk_indices_share_sequence_offsets(column_offsets)
     if column_offsets:
         cu_seqlens = cu_seqlens.unsqueeze(-1)
 
-    _, _, padded, _, _, ranges, padded_cu, chunk_indices = _pad_varlen_to_chunk(
-        tokens, tokens, tokens, gates, gates, cu_seqlens, CHUNK_SIZE
-    )
+    _, _, padded, _, _, metadata = _pad_varlen_to_chunk(tokens, tokens, tokens, gates, gates, cu_seqlens, CHUNK_SIZE)
 
-    assert padded_cu == [0, 64, 64, 192, 256]
-    assert chunk_indices == [0, 0, 1, 0, 1, 1, 2, 0]
-    torch.testing.assert_close(_unpad_chunk_output(padded, ranges, 129, False), tokens)
-    torch.testing.assert_close(_unpad_chunk_output(padded, ranges, 129, True), tokens[0])
+    assert metadata.padded_offsets == [0, 64, 192, 256]
+    assert metadata.chunk_indices == [0, 0, 1, 0, 1, 1, 2, 0]
+    assert metadata.output_ranges == [(0, 1, 0), (1, 66, 64), (66, 129, 192)]
+    assert metadata.state_rows == [0, 2, 3]
+    torch.testing.assert_close(_unpad_chunk_output(padded, metadata.output_ranges, 129, False), tokens)
+    torch.testing.assert_close(_unpad_chunk_output(padded, metadata.output_ranges, 129, True), tokens[0])

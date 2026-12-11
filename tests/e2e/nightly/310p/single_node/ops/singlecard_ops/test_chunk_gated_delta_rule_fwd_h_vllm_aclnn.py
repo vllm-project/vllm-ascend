@@ -272,7 +272,7 @@ class TestChunkGatedDeltaRuleFwdHVllm310:
         (256, 128, "packed", False),
         (272, 128, "dense", True),
         (128, 384, "packed", True),
-        (128, 128, "empty_sequence", True),
+        (128, 128, "empty_sequence", False),
     ],
 )
 def test_gdn_prefill_shape_dispatch(monkeypatch, key_dim, value_dim, layout, uses_torch):
@@ -318,5 +318,7 @@ def test_gdn_prefill_shape_dispatch(monkeypatch, key_dim, value_dim, layout, use
         cu_seqlens=cu_seqlens,
     )
     assert final is not None and expected_final is not None
+    if layout == "empty_sequence":
+        torch.testing.assert_close(final[1].cpu(), state[1], atol=0, rtol=0)
     torch.testing.assert_close(output.cpu().float(), expected.float(), atol=0.001, rtol=0.01)
     torch.testing.assert_close(final.cpu().float(), expected_final, atol=0.001, rtol=0.01)
