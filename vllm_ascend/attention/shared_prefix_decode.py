@@ -76,6 +76,7 @@ class SplitParams:
 @dataclass(frozen=True, slots=True)
 class SplitSource(ContextSource):
     prefix_tokens: int
+    # Per replay: the runner can refill the same table storage with new page IDs.
     tables: dict = field(default_factory=dict)
 
     def get(self, provider):

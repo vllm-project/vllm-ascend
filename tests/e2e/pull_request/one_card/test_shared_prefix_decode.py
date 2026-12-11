@@ -36,6 +36,25 @@ def test_full_batch_physical_prefix():
     assert not mirror.rows[0][15, 1:].any()
 
 
+def test_refilled_block_table_between_replays():
+    table = torch.tensor([[4, 7, 9], [4, 8, 10]], dtype=torch.int32)
+    meta = SimpleNamespace(block_tables=table, seq_lens_list=[257, 258])
+    context = {"layer": meta}
+    suffix = shared.SplitParams("layer", False, page_stride=2)
+    first = shared.SplitSource(context, 128).get(suffix)[0]
+    assert first["block_table"].tolist() == [[14, 18], [16, 20]]
+
+    # Same address, stride and split boundary, different physical pages.
+    table.copy_(torch.tensor([[5, 11, 15], [5, 13, 16]], dtype=torch.int32))
+    second = shared.SplitSource(context, 128).get(suffix)[0]
+    assert second["block_table"].tolist() == [[22, 30], [26, 32]]
+
+    table[:, 1] = 11
+    third = shared.SplitSource(context, 256).get(suffix)[0]
+    assert third["block_table"].tolist() == [[30], [32]]
+    assert third["actual_seq_lengths_kv"] == [1, 2]
+
+
 @pytest.mark.skipif(
     get_ascend_device_type() != AscendDeviceType.A3, reason="Shared-prefix capture is enabled only on A3"
 )

@@ -315,8 +315,11 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             self.graphs = {}
             self._capture_descs = {CUDAGraphMode.FULL: descriptors}
             capture(*args, **kwargs)
-            # Qwen3.5-9B has eight Full Attention layers and 24 GDN layers.
-            if len(layers) == 8:
+            # Only FIA layers register here. Keep the tested Qwen3.5-9B
+            # topology and require every configured full-attention layer.
+            text = self.vllm_config.model_config.hf_text_config
+            layer_types = getattr(text, "layer_types", None) or ()
+            if len(layers) == layer_types.count("full_attention") == 8:
                 groups = [
                     i
                     for i, group in enumerate(kv_cache_config.kv_cache_groups)
