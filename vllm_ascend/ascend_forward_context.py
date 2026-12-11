@@ -484,8 +484,19 @@ def select_moe_comm_method(
 
     mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
+    ascend_config = get_ascend_config()
+    explicit_method = ascend_config.moe_comm_method
     lora_config = getattr(vllm_config, "lora_config", None)
-    if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
+    # Honor an explicit additional_config.moe_comm_method on every hardware
+    # policy. The A5 CAPACITY_AND_WORLD_SIZE selector always returns MC2 for
+    # decode-sized batches, so stacks without usable MC2 multicast links
+    # (single-node PD, 8-rank EP groups) cannot opt out of MC2 even though
+    # neither the MC2 dispatch op nor MegaMoe works there.
+    if explicit_method == "allgather":
+        moe_comm_type = MoECommType.ALLGATHER
+    elif explicit_method == "alltoall":
+        moe_comm_type = MoECommType.ALLTOALL
+    elif not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
     elif lora_config is not None and vllm_config.parallel_config.enable_expert_parallel:
         # LoRA + EP requires AlltoAll because the MC2/FusedMC2 paths
