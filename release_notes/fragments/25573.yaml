@@ -1,4 +1,0 @@
-pr: 25573
-entries:
-  - category: bugfix
-    text: Fixed expert weight registration at startup when using dynamic EPLB with W4A4 MXFP MegaMoE on Ascend 950.
