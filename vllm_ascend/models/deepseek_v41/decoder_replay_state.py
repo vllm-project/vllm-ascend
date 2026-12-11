@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Hashable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from operator import itemgetter
@@ -918,7 +918,7 @@ class DecoderReplayState:
         # PCP replay sets these ratios when it registers the tail caches.
         smla_ratios = cast(tuple[int, ...], self.layers.smla_compress_ratios)
         coords, flat = build_replay_swa_slots(global_slots, specs)
-        shared: dict[str, Any] = {}
+        shared: dict[Hashable, Any] = {}
         for owner in self.pcp_tail.query_owners.values():
             owner.common_v41_batch_metadata = shared
             owner.common_v41_smla_metadata = shared
