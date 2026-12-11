@@ -5,7 +5,7 @@
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 import torch
 import torch_npu
@@ -382,14 +382,80 @@ class DeepseekV41Indexer(nn.Module):
         )
         if is_candidate_source and candidate_lengths is not None:
             candidate_lengths.copy_(candidate_len)
-        selected = prepare_indexer_indices(
-            selected.squeeze(1),
+        sel2d = selected.squeeze(1)
+        if _can_use_fast_indexer_sort(
+            sel2d,
             positions,
-            self.compress_ratio,
-            indices_output=indices_output,
-            lengths_output=topk_lengths,
-        )
+            source_metadata,
+            topk=topk,
+            compress_ratio=self.compress_ratio,
+            uses_candidate_filter=uses_candidate_filter,
+            candidate_topk_blocks=candidate_topk_blocks,
+            candidate_block_size=candidate_block_size,
+        ):
+            sorted_indices = torch.sort(sel2d.float(), dim=-1).values.to(torch.int32)
+            if indices_output is not None:
+                indices_output.copy_(sorted_indices)
+                selected = indices_output
+            else:
+                selected = sorted_indices
+            if topk_lengths is not None:
+                topk_lengths.fill_(topk)
+        else:
+            selected = prepare_indexer_indices(
+                sel2d,
+                positions,
+                self.compress_ratio,
+                indices_output=indices_output,
+                lengths_output=topk_lengths,
+            )
         return selected, candidate_out if is_candidate_source else candidates
+
+
+def _can_use_fast_indexer_sort(
+    selected_2d: torch.Tensor,
+    positions: torch.Tensor,
+    source_metadata: Any,
+    *,
+    topk: int,
+    compress_ratio: int,
+    uses_candidate_filter: bool,
+    candidate_topk_blocks: int,
+    candidate_block_size: int,
+) -> bool:
+    """Return True when every query row has >= topk valid blocks and no padding.
+
+    In this regime, QLI V3 outputs ``topk`` valid non-negative indices per row
+    below ``2**23`` (exact in FP32), so ascending ``torch.sort`` in FP32 matches
+    ``prepare_indexer_indices`` without launching the Triton kernel or syncing.
+    """
+    if (
+        selected_2d.ndim != 2
+        or selected_2d.shape[0] == 0
+        or selected_2d.shape[0] != positions.shape[0]
+        or selected_2d.shape[1] != topk
+        or getattr(torch.npu, "is_current_stream_capturing", lambda: False)()
+    ):
+        return False
+    if uses_candidate_filter and (candidate_topk_blocks - 1) * candidate_block_size < topk:
+        return False
+    seq_lens_cpu = getattr(source_metadata, "seq_lens_cpu", None)
+    query_start_loc_cpu = getattr(source_metadata, "query_start_loc_cpu", None)
+    num_actual_reqs = getattr(source_metadata, "num_actual_reqs", 0)
+    max_cache_seq_len = getattr(source_metadata, "max_cache_seq_len", 0)
+    if (
+        seq_lens_cpu is None
+        or query_start_loc_cpu is None
+        or num_actual_reqs <= 0
+        or max_cache_seq_len < topk
+        or max_cache_seq_len >= (1 << 23)
+    ):
+        return False
+    if int(query_start_loc_cpu[num_actual_reqs].item()) != selected_2d.shape[0]:
+        return False
+    q_lens = query_start_loc_cpu[1 : num_actual_reqs + 1] - query_start_loc_cpu[:num_actual_reqs]
+    min_start = int((seq_lens_cpu[:num_actual_reqs] - q_lens).min().item())
+    return min_start >= topk * compress_ratio
 
 
 def page_view(cache, page_rows):

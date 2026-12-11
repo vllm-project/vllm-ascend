@@ -603,3 +603,81 @@ def test_mqa_decode_batch_ignores_graph_padding(monkeypatch, full_graph, actual_
     monkeypatch.setattr(dsa_v41, "get_forward_context", lambda: SimpleNamespace(cudagraph_runtime_mode=mode))
     swa = SimpleNamespace(num_actual_reqs=actual_reqs, num_prefills=prefills, num_decodes=decodes, num_reqs=4)
     assert dsa_v41.AscendDSAV41Impl._mqa_decode_batch(swa) is expected
+
+
+def test_indexer_select_projected_fast_sort_and_guards(monkeypatch):
+    from vllm_ascend.models.deepseek_v41 import indexer as idx_mod
+
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False, raising=False)
+    monkeypatch.setattr(idx_mod, "wait_for_device_metadata", lambda *a, **k: None)
+    meta = SimpleNamespace(
+        seq_lens_cpu=torch.tensor([10], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 2], dtype=torch.int32),
+        num_actual_reqs=1,
+        max_cache_seq_len=10,
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+        cache_seq_lens=torch.tensor([10], dtype=torch.int32),
+        cmp_residual=None,
+        max_query_len=2,
+        qli_metadata=torch.zeros(1, dtype=torch.int32),
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+    )
+    sel = torch.tensor([[[7, 2, 5, 0]], [[6, 1, 4, 3]]], dtype=torch.int32)
+    monkeypatch.setattr(
+        torch.ops._C_ascend, "npu_quant_lightning_indexer_v3", lambda *a, **k: (sel, None, None, None), raising=False
+    )
+    monkeypatch.setattr(idx_mod, "prepare_indexer_indices", lambda *a, **k: pytest.fail("must use fast sort"))
+
+    idx = idx_mod.DeepseekV41Indexer.__new__(idx_mod.DeepseekV41Indexer)
+    idx.index_topk, idx.compress_ratio, idx.packed_cache_ops = 4, 1, None
+    out, lens = torch.full((2, 4), -1, dtype=torch.int32), torch.zeros((2, 1), dtype=torch.int32)
+    res, _ = idx.select_projected(
+        torch.zeros(2, 1, 64, dtype=torch.bfloat16),
+        torch.zeros(2, 1),
+        torch.tensor([8, 9], dtype=torch.int32),
+        (torch.zeros(1, 16, 1, 64, dtype=torch.int8), torch.zeros(1, 16, 1, 1)),
+        meta,
+        is_candidate_source=False,
+        uses_candidate_filter=False,
+        candidate_topk_blocks=0,
+        candidate_block_size=0,
+        candidates=None,
+        topk_lengths=lens,
+        indices_output=out,
+        quantized_query=torch.zeros(2, 1, 64, dtype=torch.int8),
+        query_scale=torch.ones(2, 1),
+    )
+    assert res is out and out.tolist() == [[0, 2, 5, 7], [1, 3, 4, 6]] and lens.tolist() == [[4], [4]]
+
+    # Boundary & safety guards: below topk*compress_ratio, padding rows, >=2**23.
+    sel2d, pos = sel.squeeze(1), torch.tensor([8, 9], dtype=torch.int32)
+    assert not idx_mod._can_use_fast_indexer_sort(
+        sel2d,
+        pos,
+        SimpleNamespace(**{**vars(meta), "seq_lens_cpu": torch.tensor([5])}),
+        topk=4,
+        compress_ratio=1,
+        uses_candidate_filter=False,
+        candidate_topk_blocks=0,
+        candidate_block_size=0,
+    )
+    assert not idx_mod._can_use_fast_indexer_sort(
+        torch.zeros(3, 4, dtype=torch.int32),
+        torch.arange(3),
+        meta,
+        topk=4,
+        compress_ratio=1,
+        uses_candidate_filter=False,
+        candidate_topk_blocks=0,
+        candidate_block_size=0,
+    )
+    assert not idx_mod._can_use_fast_indexer_sort(
+        sel2d,
+        pos,
+        SimpleNamespace(**{**vars(meta), "max_cache_seq_len": 1 << 23}),
+        topk=4,
+        compress_ratio=1,
+        uses_candidate_filter=False,
+        candidate_topk_blocks=0,
+        candidate_block_size=0,
+    )

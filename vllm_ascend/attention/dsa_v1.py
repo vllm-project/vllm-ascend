@@ -66,6 +66,7 @@ from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.kv_cache.turboquant import is_turboquant
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
 from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_NZ,
     get_potential_max_tokens,
     npu_stream_switch,
     oproj_tp_enable,
@@ -2306,6 +2307,22 @@ class AscendDSAImpl(AttentionImplBase[Any]):
                 o_proj_input.view(num_tokens, group_hidden),
                 self.wo_a.weight.view(group_hidden, -1),
             ).unsqueeze(1)
+        if (
+            not getattr(self, "_wo_a_nz_checked", False)
+            and not getattr(torch.npu, "is_current_stream_capturing", lambda: False)()
+        ):
+            self._wo_a_nz_checked = True
+            if (
+                self.n_local_groups > 1
+                and not _has_weight_scale(self.wo_a)
+                and self.wo_a.weight.dtype == torch.bfloat16
+                and get_current_hardware_profile().supports(HardwareCapability.DSA_WO_A_FRACTAL_NZ)
+            ):
+                torch_npu.npu.config.allow_internal_format = True
+                self.wo_a.weight.data = torch_npu.npu_format_cast(
+                    self.wo_a.weight.data.contiguous(),
+                    ACL_FORMAT_FRACTAL_NZ,
+                )
         return torch_npu.npu_transpose_batchmatmul(
             o_proj_input,
             self.wo_a.weight,
