@@ -20,7 +20,6 @@
 import copy
 import json
 import os
-import re
 import shlex
 import shutil
 import signal
@@ -33,6 +32,7 @@ from collections import deque
 from pathlib import Path
 
 import psutil
+import regex as re
 
 from tests.e2e.common.serving.remote_openai_server import ProcessTreeTermination, RemoteOpenAIServer
 
