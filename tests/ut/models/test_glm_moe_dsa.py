@@ -5,9 +5,22 @@ from unittest.mock import patch
 
 import pytest
 import torch.nn as nn
+from vllm.compilation.decorators import _should_ignore_torch_compile
 from vllm.model_executor.models.deepseek_v2 import GlmMoeDsaForCausalLM
 
-from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
+from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM, _compile_non_glm_mtp
+
+
+@pytest.mark.parametrize("model_type,expected", [("glm_moe_dsa", False), ("deepseek_v3", True)])
+def test_mtp_compilation_is_disabled_only_for_glm(model_type, expected):
+    target = SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type))
+    config = SimpleNamespace(model_config=target, speculative_config=SimpleNamespace(target_model_config=target))
+    assert _compile_non_glm_mtp(config) is expected
+
+
+def test_glm_backbone_ignores_inherited_torch_compilation():
+    assert _should_ignore_torch_compile(AscendGlmMoeDsaForCausalLM.model_cls)
+    assert not _should_ignore_torch_compile(GlmMoeDsaForCausalLM.model_cls)
 
 
 @pytest.mark.parametrize("pp_size,local_layers", [(1, 75), (2, 39), (2, 36), (2, 0), (3, 24)])
