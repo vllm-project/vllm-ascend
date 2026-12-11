@@ -21,7 +21,6 @@ from vllm.v1.request import Request
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, is_kv_cache_spec_uniform, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
-from vllm_ascend.utils import vllm_version_is
 
 pytestmark = pytest.mark.cpu_test
 
@@ -74,8 +73,6 @@ def _make_full_manager(
 
 
 def full_cache_lookup_kwargs(spec):
-    if vllm_version_is("0.34.0"):
-        return {"kv_cache_spec": spec, "drop_eagle_block": False}
     return {"block_size": spec.block_size, "manager_config": FullAttentionManager.config()}
 
 

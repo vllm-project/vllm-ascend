@@ -23,6 +23,7 @@ must not trigger ``adapt_patch`` so the table is validated in isolation.
 import importlib
 import inspect
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
