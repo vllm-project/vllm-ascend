@@ -38,6 +38,7 @@ def make_scheduler(policy: SchedulingPolicy = SchedulingPolicy.FCFS):
     return SimpleNamespace(
         policy=policy,
         waiting=create_request_queue(policy),
+        running=[],
         finished_req_ids=set(),
         requests={},
         update_from_output=lambda *a, **k: None,
@@ -461,6 +462,7 @@ def test_async_scheduler_only_installs_queue_when_enabled(enabled):
         scheduler.vllm_config = kwargs["vllm_config"]
         scheduler.policy = SchedulingPolicy.FCFS
         scheduler.waiting = create_request_queue(SchedulingPolicy.FCFS)
+        scheduler.running = []
         scheduler.finished_req_ids = set()
         scheduler.requests = {}
         scheduler.update_from_output = lambda *args, **kwargs: None
