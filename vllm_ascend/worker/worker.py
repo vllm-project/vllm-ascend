@@ -1127,7 +1127,7 @@ class NPUWorker(GPUWorker):
         # up LoRA mappings; with LoRA enabled those steps fault on Ascend in the
         # sampler/post_update kernels. The warmup is only a compile-time
         # optimization, so leave those kernels to compile lazily on first use.
-        if vllm_version_is("0.34.0") and isinstance(self.vllm_config.lora_config, LoRAConfig):
+        if vllm_version_is("0.34.0") and isinstance(getattr(self.vllm_config, "lora_config", None), LoRAConfig):
             kernel_config = getattr(self.vllm_config, "kernel_config", None)
             if kernel_config is not None:
                 kernel_config.enable_jit_warmup = False
