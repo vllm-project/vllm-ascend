@@ -1,20 +1,25 @@
-"""Host-only tests for the lightweight adaptive Split-QKV selector."""
+"""Host-only Split-QKV MRoPE contracts, dispatch, arithmetic and ownership."""
 
 from __future__ import annotations
 
 import ast
 import importlib.util
+import inspect
 import math
 import os
 import sys
 import unittest
 from collections.abc import Callable
+from functools import wraps
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, ClassVar, cast
 from unittest import mock
+from unittest.mock import Mock
 
 import numpy as np
+import pytest
+import torch
 
 ROOT = Path(__file__).resolve().parents[3]
 OP_DIR = ROOT / "vllm_ascend/ops/triton/linearnorm"
@@ -46,73 +51,80 @@ def _load_source_module(name: str, path: Path) -> ModuleType:
     return module
 
 
-def _wrapper_namespace(contracts, helper, requested=2, cores=40, *, source_text=None):
-    """Run the real Python wrapper with tensor/launch stubs, never a compiler."""
-    tree = ast.parse(source_text if source_text is not None else OP_PATH.read_text(encoding="utf-8"))
-    nodes: list[ast.stmt] = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)]
-    nodes.extend(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name
-        in (
-            "_validate_rope_positions",
-            "_validate_scalars",
-            "_layout_valid",
-            "_get_ub_capacity",
-            "_t1_grouped_eligible",
-            "_select_tiling",
-            "triton_split_qkv_rmsnorm_mrope",
-            "triton_split_qkv_rmsnorm_mrope_fake",
-        )
-    )
+def _operator_module(*, source_text=None, torch_module=None):
+    """Import the entire operator with external dependencies stubbed; no JIT/device."""
 
-    nodes.extend(
-        node
-        for node in tree.body
-        if isinstance(node, ast.Assign)
-        and any(
-            isinstance(target, ast.Name)
-            and target.id
-            in (
-                "_MIN_PAIR_ITERATIONS",
-                "_UB_BYTES_MIN",
-                "_UB_BYTES_MAX",
-                "_M4_MAX_KV_HEADS",
-                "_M4_SCREEN_CAP_BYTES",
-                "_M2_PERF_MAX_HEAD_SIZE",
-            )
-            for target in node.targets
-        )
-    )
+    def jit(function=None, **kwargs):
+        def decorate(fn):
+            signature = inspect.signature(fn)
 
-    class Launch:
-        def __init__(self):
-            self.calls = []
-            self.options = []
+            @wraps(fn)
+            def invoke(*args, **kw):
+                bound = signature.bind(*args, **kw)
+                for name, value in bound.arguments.items():
+                    if type(value) is int and name not in fn.__annotations__:
+                        dtype = np.int32 if -(2**31) <= value < 2**31 else np.int64
+                        bound.arguments[name] = _array(np.asarray(value, dtype=dtype))
+                return fn(*bound.args, **bound.kwargs)
 
-        def __getitem__(self, grid):
-            def record(*args, **kwargs):
-                self.calls.append((grid, args))
-                self.options.append(kwargs)
+            return invoke
 
-            return record
+        return decorate(function) if function is not None else decorate
 
-    m1, m2 = Launch(), Launch()
-    namespace = {
-        "torch": SimpleNamespace(
-            Tensor=_Tensor, bfloat16="bfloat16", empty=lambda *shape, **kwargs: _tensor(shape, **kwargs)
+    external = {
+        "vllm.triton_utils": SimpleNamespace(
+            tl=SimpleNamespace(constexpr=object),
+            triton=SimpleNamespace(jit=jit, autotune=lambda **kw: lambda fn: fn, Config=lambda *a, **kw: (a, kw)),
         ),
-        "get_ub_size_bytes": helper,
-        "get_vectorcore_num": lambda: cores,
-        "math": math,
-        "working_set": contracts.working_set,
-        "envs": SimpleNamespace(**{ENV_NAME: requested}),
-        "split_qkv_rmsnorm_mrope_kernel": m1,
-        "_M2_KERNEL": m2,
+        "vllm.utils.torch_utils": SimpleNamespace(direct_register_custom_op=Mock()),
+        "vllm_ascend.ops.triton.triton_utils": SimpleNamespace(
+            extract_slice=_slice,
+            insert_slice=_insert,
+            get_ub_size_bytes=lambda: 196608,
+            get_vectorcore_num=lambda: 40,
+            init_device_properties_triton=lambda: None,
+        ),
+        "torch": torch if torch_module is None else torch_module,
     }
-    module = ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[]))
-    exec(compile(module, str(OP_PATH), "exec"), namespace)
+    module = ModuleType("_test_mrope_operator")
+    module.__package__ = "_test_mrope_operator_package"
+    with mock.patch.dict(sys.modules, external):
+        if source_text is None:
+            spec = importlib.util.spec_from_file_location(module.__name__, OP_PATH)
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        else:
+            exec(compile(source_text, str(OP_PATH), "exec"), module.__dict__)
+    return module
+
+
+class _Launch:
+    def __init__(self):
+        self.calls = []
+        self.options = []
+
+    def __getitem__(self, grid):
+        def record(*args, **kwargs):
+            self.calls.append((grid, args))
+            self.options.append(kwargs)
+
+        return record
+
+
+def _wrapper_namespace(contracts, helper, cores=40, *, source_text=None):
+    torch_stub = SimpleNamespace(
+        Tensor=_Tensor, bfloat16="bfloat16", empty=lambda *shape, **kwargs: _tensor(shape, **kwargs)
+    )
+    namespace = _operator_module(source_text=source_text, torch_module=torch_stub).__dict__
+    m1, m2 = _Launch(), _Launch()
+    namespace.update(
+        get_ub_size_bytes=helper,
+        get_vectorcore_num=lambda: cores,
+        working_set=contracts.working_set,
+        split_qkv_rmsnorm_mrope_kernel=m1,
+        _M2_KERNEL=m2,
+    )
     return namespace, m1, m2
 
 
@@ -155,9 +167,8 @@ def _t1_args(hq, hkv):
     )
 
 
-def _load_contracts(package_name):
-    resource = _load_source_module(package_name + ".ac_working_set", OP_DIR / "ac_working_set.py")
-    return SimpleNamespace(working_set=resource.working_set)
+def _load_contracts():
+    return SimpleNamespace(working_set=_operator_module().working_set)
 
 
 def _decision(
@@ -198,7 +209,6 @@ def _decision(
         bias,
         has_gate,
         cores,
-        2,
     )
 
 
@@ -225,13 +235,14 @@ class _Language:
     """CPU FP32 semantics, not a Triton compiler or BF16 accuracy emulator."""
 
     float32 = np.float32
+    int64 = np.int64
 
     def __init__(self):
         self.core = 0
 
     def program_id(self, axis):
         assert axis == 0
-        return self.core
+        return _array(np.asarray(self.core, dtype=np.int32))
 
     @staticmethod
     def static_assert(condition, message):
@@ -239,7 +250,7 @@ class _Language:
 
     @staticmethod
     def arange(start, end):
-        return _array(np.arange(start, end))
+        return _array(np.arange(start, end, dtype=np.int32))
 
     def load(self, pointer, mask=True, other=0):
         offsets, mask = np.broadcast_arrays(pointer.offsets, mask)
@@ -280,27 +291,40 @@ def _insert(values, source, offsets, sizes, strides):
     return result
 
 
+def _shared_ub_helper(properties=None, *, initialize=True):
+    """Load the actual shared helper; replace only its external runtime APIs."""
+    torch_stub = ModuleType("torch")
+    torch_stub.__dict__["npu"] = SimpleNamespace(current_device=mock.Mock(return_value=0))
+    triton_stub = ModuleType("vllm.triton_utils")
+    triton_stub.__dict__.update(
+        HAS_TRITON=False,  # No extension/compiler import on the host.
+        tl=SimpleNamespace(),
+        triton=SimpleNamespace(
+            runtime=SimpleNamespace(
+                driver=SimpleNamespace(
+                    active=SimpleNamespace(
+                        utils=SimpleNamespace(get_device_properties=mock.Mock(return_value=properties))
+                    )
+                )
+            )
+        ),
+    )
+    with mock.patch.dict(sys.modules, {"torch": torch_stub, "vllm.triton_utils": triton_stub}):
+        helper = _load_source_module("test_split_qkv_shared_ub", OP_DIR.parent / "triton_utils.py")
+    if properties is not None:
+        helper.__dict__["HAS_TRITON"] = True
+        if initialize:
+            helper.init_device_properties_triton()
+    return helper
+
+
 class SplitQKVMRoPEBodyTests(unittest.TestCase):
-    def _check_body(self, hq, hkv, *, tokens=1, cores=None, block_m=1, grouped=False, launch=None, source_text=None):
-        tree = ast.parse(OP_PATH.read_text() if source_text is None else source_text)
-        functions = [
-            node
-            for node in tree.body
-            if isinstance(node, ast.FunctionDef)
-            and node.name in ("_process_single_row", "split_qkv_rmsnorm_mrope_kernel")
-        ]
-        for function in functions:
-            function.decorator_list = []
-        tl = _Language()
-        namespace = {"tl": tl, "extract_slice": _slice, "insert_slice": _insert}
-        module = ast.Module(
-            body=[
-                ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
-                *functions,
-            ],
-            type_ignores=[],
-        )
-        exec(compile(ast.fix_missing_locations(module), str(OP_PATH), "exec"), namespace)
+    def _check_body(
+        self, hq, hkv, *, tokens=1, cores=None, block_m=1, grouped=False, launch=None, source_text=None, direct=False
+    ):
+        tl = Language() if direct else _Language()
+        namespace = _operator_module(source_text=source_text).__dict__
+        namespace["tl"] = tl
         rng = np.random.default_rng(20260812)
         qg = np.asarray(rng.normal(size=(tokens, hq, 2, 256)), dtype=np.float32)
         k = np.asarray(rng.normal(size=(tokens, hkv, 256)), dtype=np.float32)
@@ -309,7 +333,11 @@ class SplitQKVMRoPEBodyTests(unittest.TestCase):
         qkv = np.concatenate((qg.reshape(tokens, -1), k.reshape(tokens, -1), v.reshape(tokens, -1)), axis=1)
         qw, kw = [np.asarray(rng.normal(size=256), dtype=np.float32) for _ in range(2)]
         coeff = np.asarray(rng.normal(size=(3, tokens, 64)), dtype=np.float32)
-        inputs = [qkv, qw, kw, coeff]
+        cache = coeff
+        if direct:
+            cache = np.full((3 * tokens, 72), np.nan, dtype=np.float32)
+            cache[:, :64] = coeff.reshape(-1, 64)
+        inputs = [qkv, qw, kw, cache]
         outputs = [np.full(tokens * n * 256, np.nan, dtype=np.float32) for n in (hq, hkv, hkv, hq)]
         pointers = [_Pointer(x, np.zeros(x.size, dtype=np.int32)) for x in inputs + outputs]
         jobs = tokens * max(hq, hkv) if grouped else tokens
@@ -338,6 +366,18 @@ class SplitQKVMRoPEBodyTests(unittest.TestCase):
             block_m,
         )
         options = _legacy_options(grouped)
+        if direct:
+            position_storage = np.zeros((3, tokens * 2), dtype=np.int64)
+            position_storage[:, ::2] = np.asarray(np.arange(3 * tokens)).reshape(3, tokens)
+            positions_pointer = _Pointer(position_storage, np.zeros(position_storage.size, dtype=np.int32))
+            options.update(
+                positions_ptr=positions_pointer,
+                position_stride_axis=tokens * 2,
+                position_stride_token=2,
+                cache_stride=72,
+                cache_rows=3 * tokens,
+                GATHER_CACHE=True,
+            )
         if launch is not None:
             grid, args, options = launch
             self.assertEqual(grid, (min(jobs, cores),))
@@ -362,6 +402,8 @@ class SplitQKVMRoPEBodyTests(unittest.TestCase):
         np.testing.assert_array_equal(pointers[0].counts, 1)
         for pointer in pointers[4:]:
             np.testing.assert_array_equal(pointer.counts, 1)
+        if direct:
+            qw, kw = qw + 1, kw + 1
         # Independent mathematical reference: lane i chooses T/H/W by i % 3.
         lane = np.arange(32)
         plane = np.where((lane % 3 == 1) & (lane < 33), 1, np.where((lane % 3 == 2) & (lane < 30), 2, 0))
@@ -383,10 +425,7 @@ class SplitQKVMRoPEBodyTests(unittest.TestCase):
                 self._check_body(hq, hkv, grouped=True)
 
     def test_t1_head_boundaries_real_wrapper_to_body(self):
-        package = ModuleType("test_split_qkv_head_boundary")
-        package.__path__ = [str(OP_DIR)]
-        sys.modules[package.__name__] = package
-        contracts = _load_contracts(package.__name__)
+        contracts = _load_contracts()
         for hq, hkv in ((2, 1), (1, 2), (40, 1), (1, 40)):
             with self.subTest(heads=(hq, hkv)):
                 helper = mock.Mock(return_value=196608)
@@ -401,6 +440,12 @@ class SplitQKVMRoPEBodyTests(unittest.TestCase):
         for hq, hkv, tokens, cores in ((6, 1, 4, 1), (24, 4, 5, 2)):
             with self.subTest(heads=(hq, hkv), tokens=tokens, cores=cores):
                 self._check_body(hq, hkv, tokens=tokens, cores=cores, block_m=2)
+
+    def test_direct_kernel_full_tiles_and_complete_tails(self):
+        for block_m in (1, 2, 4):
+            for heads, tokens, cores in (((6, 1), 17, 2), ((24, 4), 21, 2)):
+                with self.subTest(block_m=block_m, heads=heads, tokens=tokens):
+                    self._check_body(*heads, tokens=tokens, cores=cores, block_m=block_m, direct=True)
 
     def test_forced_m2_rejects_head_remainder_even_with_only_token_tail(self):
         for hq in (16, 32):
@@ -418,10 +463,7 @@ class SplitQKVMRoPEDispatchTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        package = ModuleType("test_split_qkv_mrope")
-        package.__path__ = [str(OP_DIR)]
-        sys.modules[package.__name__] = package
-        cls.contracts = _load_contracts(package.__name__)
+        cls.contracts = _load_contracts()
         cls.envs = _load_source_module("test_split_qkv_mrope_envs", ENV_PATH)
 
     def _run(
@@ -440,12 +482,11 @@ class SplitQKVMRoPEDispatchTests(unittest.TestCase):
         interleaved=True,
         cores=40,
         capacity=196608,
-        requested=2,
         contiguous=True,
         resource=None,
     ):
         capacity_query = mock.Mock(return_value=capacity)
-        namespace, m1, m2 = _wrapper_namespace(self.contracts, capacity_query, requested=requested, cores=cores)
+        namespace, m1, m2 = _wrapper_namespace(self.contracts, capacity_query, cores=cores)
         if resource is not None:
             namespace["working_set"] = resource
         qb = _tensor((D,), dtype=dtype) if bias else None
@@ -668,7 +709,9 @@ class SplitQKVMRoPEDispatchTests(unittest.TestCase):
         self.assertFalse((OP_DIR / "ac_input_validation.py").exists())
         functions = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
         self.assertTrue({"_validate_scalars", "_layout_valid"} <= functions)
-        self.assertEqual(imports["working_set"], "ac_working_set")
+        self.assertNotIn("working_set", imports)
+        self.assertIn("working_set", functions)
+        self.assertFalse((OP_DIR / "ac_working_set.py").exists())
         self.assertFalse((OP_DIR / "ac_ub_demand.py").exists())
         source = OP_PATH.read_text()
         for removed in ("ShapeKey", "DispatchDecision", "select_dispatch", "ac_dispatch_policy"):
@@ -733,23 +776,12 @@ class SplitQKVMRoPEDispatchTests(unittest.TestCase):
         self.assertNotIn("toolchain", source)
         self.assertNotIn("make_partition", source)
 
-    def test_centralized_block_m_env_is_lazy_and_strict(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(getattr(self.envs, ENV_NAME), 2)
-        for raw, expected in (("1", 1), ("2", 2)):
-            with self.subTest(raw=raw), mock.patch.dict(os.environ, {ENV_NAME: raw}):
-                self.assertEqual(getattr(self.envs, ENV_NAME), expected)
-        for raw in ("0", "3", "4", "bogus"):
-            with self.subTest(raw=raw), mock.patch.dict(os.environ, {ENV_NAME: raw}), self.assertRaises(ValueError):
-                getattr(self.envs, ENV_NAME)
-        self.assertIn("requested_m = envs." + ENV_NAME, OP_PATH.read_text(encoding="utf-8"))
-
-    def test_actual_env_getter_default_and_explicit_two_both_run_auto(self):
-        for raw in (None, "2"):
+    def test_removed_env_does_not_override_automatic_selection(self):
+        for raw in (None, "1", "2", "bogus"):
             env = {} if raw is None else {ENV_NAME: raw}
             with self.subTest(raw=raw), mock.patch.dict(os.environ, env, clear=True):
-                requested = getattr(self.envs, ENV_NAME)
-                namespace, m1, m2 = _wrapper_namespace(self.contracts, lambda: 196608, requested=requested)
+                self.assertNotIn(ENV_NAME, self.envs.env_variables)
+                namespace, m1, m2 = _wrapper_namespace(self.contracts, lambda: 196608)
                 namespace["triton_split_qkv_rmsnorm_mrope"](
                     _tensor((960, 2560)),
                     _tensor((256,)),
@@ -764,7 +796,6 @@ class SplitQKVMRoPEDispatchTests(unittest.TestCase):
                     rope_dim=64,
                     has_gate=True,
                 )
-                self.assertEqual(requested, 2)
                 self.assertEqual(m1.calls, [])
                 self.assertEqual(len(m2.calls), 1)
                 self.assertEqual(m2.calls[0][1][-1], 4)
@@ -779,28 +810,56 @@ class SplitQKVMRoPEDispatchTests(unittest.TestCase):
         self.assertNotIn("ub_size_in_kbytes", source)
         self.assertNotIn("get_device_properties", source)
 
-    def _shared_ub_helper(self, properties=None):
-        """Load the actual shared helper; replace only its external runtime APIs."""
-        torch_stub = ModuleType("torch")
-        torch_stub.__dict__["npu"] = SimpleNamespace(current_device=lambda: 0)
-        triton_stub = ModuleType("vllm.triton_utils")
-        triton_stub.__dict__.update(
-            HAS_TRITON=False,  # No extension/compiler import on the host.
-            tl=SimpleNamespace(),
-            triton=SimpleNamespace(
-                runtime=SimpleNamespace(
-                    driver=SimpleNamespace(
-                        active=SimpleNamespace(utils=SimpleNamespace(get_device_properties=lambda _: properties))
-                    )
-                )
-            ),
+    def test_device_observer_composes_with_actual_public_wrapper(self):
+        device_test = ROOT / "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope.py"
+        tree = ast.parse(device_test.read_text())
+        test = next(
+            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "test_adaptive_routes_and_remainders"
         )
-        with mock.patch.dict(sys.modules, {"torch": torch_stub, "vllm.triton_utils": triton_stub}):
-            helper = _load_source_module("test_split_qkv_shared_ub", OP_DIR.parent / "triton_utils.py")
-        if properties is not None:
-            helper.__dict__["HAS_TRITON"] = True
-            helper.init_device_properties_triton()
-        return helper
+        observer = next(n for n in test.body if isinstance(n, ast.ClassDef) and n.name == "ObserveLaunch")
+        kernel = next(
+            n
+            for n in ast.parse(OP_PATH.read_text()).body
+            if isinstance(n, ast.FunctionDef) and n.name == "split_qkv_rmsnorm_mrope_kernel"
+        )
+        names = [arg.arg for arg in kernel.args.args]
+        for q, k, expected in ((24, 4, 2), (6, 1, 4)):
+            namespace, m1, backend = _wrapper_namespace(self.contracts, lambda: 196608)
+            captured = {"original": backend, "launches": []}
+            exec(compile(ast.Module(body=[observer], type_ignores=[]), str(device_test), "exec"), captured)
+            namespace["_M2_KERNEL"] = captured["ObserveLaunch"]()
+            namespace["triton_split_qkv_rmsnorm_mrope"](
+                _tensor((1961, (2 * q + 2 * k) * 256)),
+                _tensor((256,)),
+                _tensor((256,)),
+                _tensor((3, 1961, 64)),
+                q,
+                k,
+                256,
+                1e-6,
+                [11, 11, 10],
+                True,
+                rope_dim=64,
+                has_gate=True,
+            )
+            self.assertFalse(m1.calls)
+            self.assertEqual(captured["launches"], [(expected, False)])
+            grid, args = backend.calls[0]
+            kwargs = backend.options[0]
+            bound = dict(zip(names, args)) | kwargs
+            self.assertEqual(bound["BLOCK_M"], expected)
+            self.assertFalse(bound["HEAD_GROUPED"])
+            self.assertEqual(grid, (40,))
+            # Re-delegating the actual wrapper packet preserves every argument object.
+            captured["ObserveLaunch"]()[grid](*args, **kwargs)
+            self.assertTrue(all(a is b for a, b in zip(args, backend.calls[1][1])))
+            self.assertEqual(kwargs, backend.options[1])
+            # The original off-by-one observer must fail on this real wrapper packet.
+            mutated = ast.parse(ast.unparse(observer).replace("args[-1]", "args[30]"))
+            bad = {"original": backend, "launches": []}
+            exec(compile(mutated, str(device_test), "exec"), bad)
+            with self.assertRaises(IndexError):
+                bad["ObserveLaunch"]()[grid](*args, **kwargs)
 
     def test_shared_ub_contract_detects_or_defaults_without_env_override(self):
         removed = "VLLM_ASCEND_ROPE_UB_SIZE_KB"
@@ -816,12 +875,12 @@ class SplitQKVMRoPEDispatchTests(unittest.TestCase):
                     ({}, 192 * 1024),
                 ):
                     with self.subTest(properties=properties):
-                        helper = self._shared_ub_helper({"num_aicore": 20, "num_vectorcore": 40, **properties})
+                        helper = _shared_ub_helper({"num_aicore": 20, "num_vectorcore": 40, **properties})
                         self.assertEqual(helper.get_ub_size_bytes(), expected)
 
     def test_real_shared_helper_wires_default_and_detected_capacity_to_wrapper(self):
         for properties, expected_pair_m in (({}, 4), ({"ub_size": 64 * 1024}, 1)):
-            helper = self._shared_ub_helper({"num_aicore": 20, "num_vectorcore": 40, **properties})
+            helper = _shared_ub_helper({"num_aicore": 20, "num_vectorcore": 40, **properties})
             for tokens in (1, 4, 1024):
                 with self.subTest(properties=properties, tokens=tokens):
                     namespace, m1, m2 = _wrapper_namespace(self.contracts, helper.get_ub_size_bytes)
@@ -846,33 +905,32 @@ class SplitQKVMRoPEDispatchTests(unittest.TestCase):
                     self.assertEqual(selected.calls[0][1][-1], expected)
                     self.assertEqual(selected.options, [_legacy_options(tokens == 1)])
 
-    def test_uninitialized_shared_helper_falls_back_and_explicit_m1_bypasses_it(self):
-        helper = self._shared_ub_helper()
+    def test_uninitialized_shared_helper_falls_back(self):
+        helper = _shared_ub_helper()
         with self.assertRaisesRegex(AssertionError, "Device properties not initialized"):
             helper.get_ub_size_bytes()
         for tokens in (1, 1024):
-            for requested in (1, 2):
-                with self.subTest(tokens=tokens, requested=requested):
-                    capacity = mock.Mock(wraps=helper.get_ub_size_bytes)
-                    namespace, m1, m2 = _wrapper_namespace(self.contracts, capacity, requested=requested)
-                    namespace["triton_split_qkv_rmsnorm_mrope"](
-                        _tensor((tokens, 3584)),
-                        _tensor((256,)),
-                        _tensor((256,)),
-                        _tensor((3, tokens, 64)),
-                        6,
-                        1,
-                        256,
-                        1e-6,
-                        [11, 11, 10],
-                        True,
-                        rope_dim=64,
-                        has_gate=True,
-                    )
-                    self.assertEqual(capacity.call_count, int(requested == 2))
-                    self.assertEqual(len(m1.calls), 1)
-                    self.assertEqual(m1.options, [_legacy_options(False)])
-                    self.assertEqual(m2.calls, [])
+            with self.subTest(tokens=tokens):
+                capacity = mock.Mock(wraps=helper.get_ub_size_bytes)
+                namespace, m1, m2 = _wrapper_namespace(self.contracts, capacity)
+                namespace["triton_split_qkv_rmsnorm_mrope"](
+                    _tensor((tokens, 3584)),
+                    _tensor((256,)),
+                    _tensor((256,)),
+                    _tensor((3, tokens, 64)),
+                    6,
+                    1,
+                    256,
+                    1e-6,
+                    [11, 11, 10],
+                    True,
+                    rope_dim=64,
+                    has_gate=True,
+                )
+                self.assertEqual(capacity.call_count, 1)
+                self.assertEqual(len(m1.calls), 1)
+                self.assertEqual(m1.options, [_legacy_options(False)])
+                self.assertEqual(m2.calls, [])
 
     @staticmethod
     def _kernel_ast():
@@ -1012,58 +1070,35 @@ class SplitQKVMRoPEDispatchTests(unittest.TestCase):
                 [(tokens, q_heads * 256), (tokens, kv_heads * 256), (tokens, kv_heads * 256), (tokens, q_heads * 256)],
             )
 
-    def test_explicit_m1_bypasses_capacity_and_dispatch(self):
-        helper = mock.Mock(side_effect=AssertionError("must not probe"))
-        namespace, m1, m2 = _wrapper_namespace(self.contracts, helper, requested=1)
-        namespace["_validate_scalars"] = mock.Mock(side_effect=AssertionError("must not validate"))
-        namespace["triton_split_qkv_rmsnorm_mrope"](
-            _tensor((1024, 3072)),
-            _tensor((256,)),
-            _tensor((256,)),
-            _tensor((3, 1024, 64)),
-            6,
-            1,
-            256,
-            1e-6,
-            [11, 11, 10],
-            True,
-            rope_dim=64,
-            has_gate=True,
-        )
-        helper.assert_not_called()
-        self.assertEqual(len(m1.calls), 1)
-        self.assertEqual(m2.calls, [])
-
-    def test_t1_grouped_real_wrapper_and_explicit_opt_out(self):
+    def test_t1_grouped_real_wrapper(self):
         for hq, hkv in ((4, 1), (6, 1), (24, 4), (1, 3), (40, 1)):
-            for requested in (1, 2):
-                with self.subTest(heads=(hq, hkv), requested=requested):
-                    helper = mock.Mock(return_value=196608)
-                    namespace, m1, m2 = _wrapper_namespace(self.contracts, helper, requested)
-                    outputs = namespace["triton_split_qkv_rmsnorm_mrope"](
-                        _tensor((1, (2 * hq + 2 * hkv) * 256)),
-                        _tensor((256,)),
-                        _tensor((256,)),
-                        _tensor((3, 1, 64)),
-                        hq,
-                        hkv,
-                        256,
-                        1e-6,
-                        [11, 11, 10],
-                        True,
-                        rope_dim=64,
-                        has_gate=True,
-                    )
-                    grouped = requested == 2
-                    self.assertEqual(m1.calls[0][0], (max(hq, hkv) if grouped else 1,))
-                    self.assertEqual(m1.options, [_legacy_options(grouped)])
-                    self.assertEqual(m1.calls[0][1][-1], 1)
-                    self.assertEqual(len(m1.calls), 1)
-                    self.assertEqual(m2.calls, [])
-                    self.assertEqual(helper.call_count, int(grouped))
-                    self.assertEqual(
-                        [x.shape for x in outputs], [(1, hq * 256), (1, hkv * 256), (1, hkv * 256), (1, hq * 256)]
-                    )
+            with self.subTest(heads=(hq, hkv)):
+                helper = mock.Mock(return_value=196608)
+                namespace, m1, m2 = _wrapper_namespace(self.contracts, helper)
+                outputs = namespace["triton_split_qkv_rmsnorm_mrope"](
+                    _tensor((1, (2 * hq + 2 * hkv) * 256)),
+                    _tensor((256,)),
+                    _tensor((256,)),
+                    _tensor((3, 1, 64)),
+                    hq,
+                    hkv,
+                    256,
+                    1e-6,
+                    [11, 11, 10],
+                    True,
+                    rope_dim=64,
+                    has_gate=True,
+                )
+                grouped = True
+                self.assertEqual(m1.calls[0][0], (max(hq, hkv) if grouped else 1,))
+                self.assertEqual(m1.options, [_legacy_options(grouped)])
+                self.assertEqual(m1.calls[0][1][-1], 1)
+                self.assertEqual(len(m1.calls), 1)
+                self.assertEqual(m2.calls, [])
+                self.assertEqual(helper.call_count, int(grouped))
+                self.assertEqual(
+                    [x.shape for x in outputs], [(1, hq * 256), (1, hkv * 256), (1, hkv * 256), (1, hq * 256)]
+                )
 
     def test_grouped_eligibility_rejects_unqualified_inputs(self):
         namespace, _, _ = _wrapper_namespace(self.contracts, mock.Mock(return_value=196608))
@@ -1181,6 +1216,7 @@ class SplitQKVMRoPEDispatchTests(unittest.TestCase):
     def test_fake_abi_never_queries_environment_or_launches(self):
         namespace, m1, m2 = _wrapper_namespace(self.contracts, mock.Mock(side_effect=AssertionError("must not probe")))
         namespace["get_vectorcore_num"] = mock.Mock(side_effect=AssertionError("must not query cores"))
+        namespace["init_device_properties_triton"] = mock.Mock(side_effect=AssertionError("must not initialize"))
         outputs = namespace["triton_split_qkv_rmsnorm_mrope_fake"](
             _tensor((1, 2048)),
             _tensor((256,)),
@@ -1198,5 +1234,980 @@ class SplitQKVMRoPEDispatchTests(unittest.TestCase):
         self.assertEqual(m1.calls + m2.calls, [])
 
 
-if __name__ == "__main__":
-    unittest.main()
+class WorkingSetTests(unittest.TestCase):
+    module: ClassVar[ModuleType]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.module = _operator_module()
+
+    def stages(self, *args):
+        local: dict[str, Any] = {}
+        function = self.module.working_set
+        previous = sys.gettrace()
+
+        def trace(frame, event, _arg):
+            if frame.f_code is function.__code__ and event == "return":
+                local.update(frame.f_locals)
+            return trace
+
+        sys.settrace(trace)
+        try:
+            value = function(*args)
+        finally:
+            sys.settrace(previous)
+        return value, local
+
+    def test_calibrated_phase_budgets(self):
+        cases = (
+            ((2, 8, 2, 256, 64, True), (50156, 92444, 92380, 54644)),
+            ((4, 8, 2, 256, 64, True), (83668, 181556, 181428, 54644)),
+            ((2, 8, 8, 256, 64, True), (76316, 110924, 111436, 74660)),
+            ((2, 24, 4, 256, 64, True), (76316, 139628, 139532, 147460)),
+            ((4, 6, 1, 256, 64, True), (61348, 134372, 134276, 40540)),
+            ((4, 4, 1, 256, 64, True), (46468, 93348, 93284, 29772)),
+            ((2, 8, 2, 128, 128, False), (49280, 67424, 67424, 27960)),
+            ((2, 8, 2, 256, 64, True, True), (91628, 121116, 121052, 58228)),
+            ((2, 2, 1, 512, 192, False), (53104, 59952, 59952, 34952)),
+        )
+        for geometry, expected in cases:
+            with self.subTest(geometry=geometry):
+                value, local = self.stages(*geometry)
+                self.assertEqual(tuple(local[key] for key in ("init", "bulk", "output", "tail")), expected)
+                self.assertEqual(value, max(expected))
+                self.assertIs(type(value), int)
+
+    def test_init_packed_predicate_negative_mutant(self):
+        _, local = self.stages(2, 8, 2, 128, 128, False)
+        # Reusing h32's fixed 8M term at h64 misses a real 16-byte predicate pool.
+        mutant = max(24 * 64 + 4 * 2, local["bulk_control_bytes"] + 2 * 64 * 2 + 8 * 2)
+        self.assertEqual(local["init_control_peak_bytes"] - mutant, 16)
+        self.assertEqual(local["init"] - 16, 49264)
+
+    def test_k8_m4_rejected_by_resource_model_itself(self):
+        m4, local = self.stages(4, 8, 8, 256, 64, True)
+        self.assertEqual(m4, 219540)
+        self.assertGreater(m4, 196608)
+        self.assertEqual(local["k_raw_bytes"], 16384)
+        self.assertEqual(local["k_output_live_bytes"], local["k_raw_bytes"] + 2 * local["k_compute_bytes"])
+        self.assertEqual(self.module.working_set(2, 8, 8, 256, 64, True), 111436)
+
+    def test_budget_floor_padding_and_scratch_minimum(self):
+        for small, padded in (((3, 2), (128, 64)), ((129, 66), (256, 128))):
+            with self.subTest(geometry=small):
+                value, local = self.stages(2, 2, 1, *small, False)
+                self.assertEqual(value, self.module.working_set(2, 2, 1, *padded, False))
+                self.assertEqual((local["D"], local["h"]), (padded[0], padded[1] // 2))
+                self.assertGreaterEqual(local["bulk_mul_q"], 256)
+                self.assertGreater(local["tail_control_bytes"], 0)
+        _, local = self.stages(2, 2, 1, 512, 512, False)
+        self.assertEqual(local["Sinit"], 512)
+
+    def test_bias_and_mask_roles_are_separate_increments(self):
+        _, base = self.stages(2, 8, 2, 256, 64, True)
+        _, bias = self.stages(2, 8, 2, 256, 64, True, True)
+        self.assertEqual(bias["prepared_parameter_bytes"] - base["prepared_parameter_bytes"], 28672)
+        self.assertEqual(bias["init_parameter_aux_bytes"] - base["init_parameter_aux_bytes"], 12800)
+        self.assertEqual(bias["tail"] - base["tail"], 3584)
+        _, masked = self.stages(2, 8, 2, 256, 64, True, False, False)
+        self.assertEqual(masked["mask_extra"], 1200)
+        self.assertEqual(masked["tail_mask_extra"], 984)
+        # Non-interleaved preparation carriers are not resident through bulk/output.
+        self.assertEqual(masked["init"] - base["init"], 1200)
+        self.assertEqual(masked["tail"] - base["tail"], 984)
+        self.assertEqual(masked["bulk"], base["bulk"])
+        self.assertEqual(masked["output"], base["output"])
+        self.assertEqual(
+            base["output_aux_bytes"],
+            max(2 * 8 * 256 * 2, 16 * 4 + 2 * 16 * 32 * 4 + 512, 4 * 16 * 32 * 4, base["k_output_aux_bytes"]),
+        )
+
+    def test_total_integer_for_large_heads_and_strict_errors(self):
+        for q in (1, 2, 6, 12, 24, 36, 48, 72, 120):
+            for k in (1, 2, 8, 41, 80):
+                value = self.module.working_set(2, q, k, 129, 66, True, True, False)
+                self.assertIs(type(value), int)
+                self.assertGreater(value, 0)
+        for args, error in (
+            ((2, True, 1, 128, 64, False), TypeError),
+            ((2, 2, 1, 0, 2, False), ValueError),
+            ((2, 2, 1, 128, 65, False), ValueError),
+            ((2, 2, 1, 128, 130, False), ValueError),
+            ((2, 16, 1, 128, 64, False), ValueError),
+            ((2, 2, 1, 128, 64, False, 1), TypeError),
+        ):
+            with self.subTest(args=args), self.assertRaises(error):
+                self.module.working_set(*args)
+
+
+class M4ProbeTests(unittest.TestCase):
+    current: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.current = OP_PATH.read_text()
+
+    def _run(self, heads, tokens, cores, block_m, *, source=None, launch=None):
+        case = self
+        base, extra = divmod(tokens, cores)
+        packed_width = (2 * heads[0] + 2 * heads[1]) * 256
+
+        class OwnedLanguage(_Language):
+            def _assert_rows(self, offsets, mask, width):
+                offsets, mask = np.broadcast_arrays(offsets, mask)
+                rows = offsets[mask] // width
+                start = self.core * base + min(self.core, extra)
+                end = start + base + (self.core < extra)
+                case.assertTrue(np.all((rows >= start) & (rows < end)), "cross-core row access")
+
+            def load(self, pointer, mask=True, other=0):
+                if pointer.values.size == tokens * packed_width:
+                    self._assert_rows(pointer.offsets, mask, packed_width)
+                return super().load(pointer, mask, other)
+
+            def store(self, pointer, values, mask=True):
+                self._assert_rows(pointer.offsets, mask, pointer.values.size // tokens)
+                return super().store(pointer, values, mask)
+
+        body = SplitQKVMRoPEBodyTests()
+        with mock.patch.object(sys.modules[__name__], "_Language", OwnedLanguage):
+            return body._check_body(
+                *heads, tokens=tokens, cores=cores, block_m=block_m, source_text=source, launch=launch
+            )
+
+    def test_multirow_remainders_multiple_tiles_and_core_ownership(self):
+        for heads, tokens, cores in (((6, 1), 17, 2), ((24, 4), 21, 2), ((4, 1), 101, 40)):
+            with self.subTest(heads=heads, tokens=tokens):
+                m2, _ = self._run(heads, tokens, cores, 2)
+                m4, _ = self._run(heads, tokens, cores, 4)
+                for index, (actual, expected) in enumerate(zip(m4, m2)):
+                    if index < 2:
+                        np.testing.assert_allclose(actual, expected, atol=2e-6, rtol=2e-6)
+                    else:
+                        self.assertEqual(actual.tobytes(), expected.tobytes())
+
+    def test_m4_keeps_complete_head_tile_rejection_even_without_full_blocks(self):
+        with self.assertRaisesRegex(AssertionError, "M2 requires complete Q-head tiles"):
+            self._run((16, 4), 3, 1, 4)
+
+    def test_dropped_tail_or_wrong_tail_start_mutations_are_detected(self):
+        mutations = (
+            ("n_tail = loop_num - num_blocks * BLOCK_M", "n_tail = (loop_num - num_blocks * BLOCK_M) % 2"),
+            (
+                "tail_row = block_offset + num_blocks * BLOCK_M + tail_index",
+                "tail_row = num_blocks * BLOCK_M + tail_index",
+            ),
+        )
+        for original, replacement in mutations:
+            with self.subTest(replacement=replacement):
+                self.assertEqual(self.current.count(original), 1)
+                with self.assertRaises((AssertionError, IndexError)):
+                    self._run((24, 4), 21, 2, 4, source=self.current.replace(original, replacement))
+
+
+class Language(_Language):
+    constexpr = object
+    int64 = np.int64
+    minimum = staticmethod(lambda a, b: _array(np.minimum(a, b)))
+    maximum = staticmethod(lambda a, b: _array(np.maximum(a, b)))
+
+
+class DirectGroupedTests(unittest.TestCase):
+    def _check_direct_body(self, *, source_text=None, grouped=True, interleaved=True):
+        ns = _operator_module(source_text=source_text).__dict__
+        ns["tl"] = Language()
+        results = []
+        rng = np.random.default_rng(20260812)
+        for hq, hkv in ((6, 1), (1, 3)):
+            for positions in ((0, 17, 256), (-(2**63), 17, 2**63 - 1), (2**40, 2**40 + 1, 2**40 + 2), (-9,)):
+                with self.subTest(heads=(hq, hkv), positions=positions):
+                    qg, k, v = [
+                        np.array(rng.normal(size=shape), dtype=np.float32)
+                        for shape in ((hq, 2, 256), (hkv, 256), (hkv, 256))
+                    ]
+                    qg[0, 1, 0] = v[0, 0] = -0.0
+                    qkv = np.concatenate((qg.reshape(-1), k.reshape(-1), v.reshape(-1)))
+                    raw = [torch.tensor(rng.normal(size=256), dtype=torch.bfloat16) for _ in range(2)]
+                    weights = [_array((x.float() + 1).to(x.dtype).float().numpy()) for x in raw]
+                    cache = np.array(rng.normal(size=(257, 72)), dtype=np.float32)
+                    backing = np.full((3, 2), 999, dtype=np.int64)
+                    backing[: len(positions), 0] = positions
+                    inputs = [qkv, cache, backing]
+                    original = [x.tobytes() for x in inputs]
+                    outputs = [np.full(n * 256, np.nan, dtype=np.float32) for n in (hq, hkv, hkv, hq)]
+                    ptrs = [_Pointer(x, np.zeros(x.size, dtype=np.int32)) for x in inputs + outputs]
+                    for head in range(max(hq, hkv) if grouped else 1):
+                        ns["_process_single_row"](
+                            ptrs[0],
+                            ptrs[1],
+                            *ptrs[3:],
+                            *weights,
+                            None,
+                            None,
+                            head,
+                            1,
+                            11,
+                            11,
+                            10,
+                            hq,
+                            hkv,
+                            256,
+                            hq * 256,
+                            hkv * 256,
+                            1e-6,
+                            False,
+                            interleaved,
+                            64,
+                            32,
+                            hq * 256,
+                            grouped,
+                            ptrs[2],
+                            2 if len(positions) == 3 else 0,
+                            2,
+                            72,
+                            257,
+                            True,
+                        )
+                    self.assertEqual(original, [x.tobytes() for x in inputs])
+                    np.testing.assert_array_equal(ptrs[0].counts, 1)
+                    for p in ptrs[3:]:
+                        np.testing.assert_array_equal(p.counts, 1)
+                    np.testing.assert_array_equal(ptrs[1].counts.reshape(257, 72)[:, 64:], 0)
+                    indices = np.clip(np.asarray(positions, dtype=np.int64), 0, 256)
+                    if len(indices) == 1:
+                        indices = indices.repeat(3)
+                    lane = np.arange(32)
+                    axis = np.where(lane % 3 == 1, 1, np.where((lane % 3 == 2) & (lane < 30), 2, 0))
+                    if not interleaved:
+                        axis = np.where(lane < 11, 0, np.where(lane < 22, 1, 2))
+                    cos, sin = cache[indices[axis], lane], cache[indices[axis], lane + 32]
+                    for actual, values, weight in ((outputs[0], qg[:, 0], weights[0]), (outputs[1], k, weights[1])):
+                        norm = values / np.sqrt(np.mean(values * values, axis=1, keepdims=True) + 1e-6) * weight
+                        expected = norm.copy()
+                        expected[:, :32] = norm[:, :32] * cos - norm[:, 32:64] * sin
+                        expected[:, 32:64] = norm[:, 32:64] * cos + norm[:, :32] * sin
+                        np.testing.assert_allclose(actual.reshape(-1, 256), expected, atol=3e-6, rtol=3e-6)
+                    self.assertEqual(outputs[2].tobytes(), v.tobytes())
+                    self.assertEqual(outputs[3].tobytes(), qg[:, 1].copy().tobytes())
+
+                    results.append(tuple(x.copy() for x in outputs) + tuple(p.counts.copy() for p in ptrs))
+        return results
+
+    def test_actual_row_math_strides_clamp_and_ownership(self):
+        for grouped in (False, True):
+            for interleaved in (False, True):
+                with self.subTest(grouped=grouped, interleaved=interleaved):
+                    self._check_direct_body(grouped=grouped, interleaved=interleaved)
+
+    def test_real_wrapper_natural_grouped_and_fallback(self):
+        contracts = _load_contracts()
+        for hq, hkv in ((6, 1), (3, 2)):
+            for capacity, expected, weight_dtype, resource_adjust in (
+                (196608, True, "bfloat16", None),
+                (None, False, "bfloat16", None),
+                (196608, False, "float32", None),
+                (196608, False, "bfloat16", -192),
+                (196608, True, "bfloat16", -193),
+            ):
+                ns, m1, m2 = _wrapper_namespace(contracts, lambda capacity=capacity, **kw: capacity)
+                if resource_adjust is not None:
+                    ns["working_set"] = lambda *args, resource_adjust=resource_adjust: 196608 + resource_adjust
+                ns["torch"].float16, ns["torch"].float32 = "float16", "float32"
+                ns["torch"].int32, ns["torch"].int64 = "int32", "int64"
+                cache = _tensor((257, 64))
+                cache.ndim, cache.stride = 2, lambda axis: 72 if axis == 0 else 1
+                positions = _tensor((3, 1), dtype="int64")
+                positions.ndim, positions.stride = 2, lambda axis: 2
+                ns["triton_split_qkv_rmsnorm_mrope"](
+                    _tensor((1, (2 * hq + 2 * hkv) * 256)),
+                    _tensor((256,), dtype=weight_dtype),
+                    _tensor((256,), dtype=weight_dtype),
+                    cache,
+                    hq,
+                    hkv,
+                    256,
+                    1e-6,
+                    [11, 11, 10],
+                    True,
+                    rope_dim=64,
+                    has_gate=True,
+                    positions=positions,
+                )
+                self.assertFalse(m2.calls)
+                self.assertEqual(m1.calls[0][0], (max(hq, hkv),) if expected else (1,))
+                self.assertEqual(m1.options[0]["HEAD_GROUPED"], expected)
+                self.assertTrue(m1.options[0]["GATHER_CACHE"])
+                self.assertIs(m1.options[0]["positions_ptr"], positions)
+
+
+def _positions_host():
+    ns = _operator_module().__dict__
+    signature = inspect.signature(ns["split_qkv_rmsnorm_mrope_kernel"])
+    calls = []
+
+    class Capture:
+        def __getitem__(self, grid):
+            def record(*args, **kwargs):
+                bound = signature.bind(*args, **kwargs)
+                bound.apply_defaults()
+                calls.append((grid, bound.arguments))
+
+            return record
+
+    forbidden = Mock(side_effect=AssertionError("direct mode entered selector/resource path"))
+    ns.update(
+        split_qkv_rmsnorm_mrope_kernel=Capture(),
+        _M2_KERNEL=forbidden,
+        _select_tiling=Mock(return_value=(1, False)),
+        get_ub_size_bytes=forbidden,
+        working_set=forbidden,
+    )
+    return ns, calls, signature
+
+
+def inputs(rows=1, gate=True, full=False, bias=False, dtype=torch.bfloat16):
+    d, r, hq, hk = 128, 128 if full else 64, 2, 1
+    qkv = torch.empty(rows, (hq * (1 + gate) + 2 * hk) * d, dtype=torch.bfloat16)
+    return dict(
+        qkv=qkv,
+        q_weight=torch.empty(d, dtype=dtype),
+        k_weight=torch.empty(d, dtype=dtype),
+        cos_sin=torch.empty(257, r + 16, dtype=torch.bfloat16)[:, :r],
+        num_q_heads=hq,
+        num_kv_heads=hk,
+        head_size=d,
+        eps=1e-6,
+        mrope_section=[r // 2, 0, 0],
+        is_interleaved=False,
+        rope_dim=r,
+        q_bias=torch.empty(d) if bias else None,
+        k_bias=torch.empty(d) if bias else None,
+        has_gate=gate,
+        positions=torch.zeros(3, rows * 2, dtype=torch.int32)[:, ::2],
+    )
+
+
+@pytest.mark.parametrize(
+    "rows,dtype,gate,full,bias",
+    [
+        (0, torch.bfloat16, True, False, False),
+        (1, torch.bfloat16, True, False, False),
+        (32, torch.bfloat16, True, False, False),
+        (129, torch.bfloat16, True, False, False),
+        (1, torch.float16, True, False, False),
+        (1, torch.float32, True, False, False),
+        (32, torch.bfloat16, False, True, True),
+    ],
+)
+def test_direct_real_wrapper_and_python_binder(rows, dtype, gate, full, bias):
+    ns, calls, signature = _positions_host()
+    args = inputs(rows, gate, full, bias, dtype)
+    out = ns["triton_split_qkv_rmsnorm_mrope"](**args)
+    fake = ns["triton_split_qkv_rmsnorm_mrope_fake"](*args.values())
+    assert [x.shape for x in out] == [x.shape for x in fake]
+    assert len({id(x) for x in out}) == 4
+    if rows == 0:
+        assert not calls
+        return
+    grid, launch = calls[0]
+    assert launch["BLOCK_M"] == 1 and launch["HEAD_GROUPED"] is False
+    assert launch["GATHER_CACHE"] is True
+    assert launch["positions_ptr"] is args["positions"]
+    assert launch["position_stride_axis"] == rows * 2
+    assert launch["position_stride_token"] == 2
+    assert launch["cache_stride"] == args["rope_dim"] + 16
+    assert launch["cache_rows"] == 257
+    assert signature.parameters["rope_dim"].annotation is object
+    assert signature.parameters["cache_rows"].annotation is inspect.Parameter.empty
+    # Replay must forward each new positions object, even for the same geometry.
+    args["positions"] = torch.ones(rows, dtype=torch.int64)
+    ns["triton_split_qkv_rmsnorm_mrope"](*args.values())
+    assert calls[1][1]["positions_ptr"] is args["positions"]
+    assert calls[1][1]["position_stride_axis"] == 0
+
+
+@pytest.mark.parametrize("case", ["axes", "tokens", "dtype", "cache", "packed", "weight", "device"])
+def test_direct_error_order_matches_main(case):
+    ns, calls, _ = _positions_host()
+    args = inputs()
+    if case == "axes":
+        args["positions"] = torch.zeros(2, 1, dtype=torch.int64)
+    if case == "tokens":
+        args["positions"] = torch.zeros(3, 2, dtype=torch.int64)
+    if case == "dtype":
+        args["positions"] = torch.zeros(3, 1)
+    if case == "cache":
+        args["cos_sin"] = torch.empty(0, 64, dtype=torch.bfloat16)
+    if case == "packed":
+        args["qkv"] = args["qkv"][:, ::2]
+    if case == "weight":
+        args["q_weight"] = torch.empty(127)
+    if case == "device":
+        args["positions"] = torch.empty(3, 1, dtype=torch.int64, device="meta")
+    with pytest.raises(ValueError):
+        ns["triton_split_qkv_rmsnorm_mrope"](**args)
+    assert not calls
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_actual_kernel_weight_offset_rounds_in_parameter_dtype(dtype):
+    kernel = next(
+        n
+        for n in ast.parse(OP_PATH.read_text()).body
+        if isinstance(n, ast.FunctionDef) and n.name == "split_qkv_rmsnorm_mrope_kernel"
+    )
+    offset = next(n for n in kernel.body if isinstance(n, ast.If) and ast.unparse(n.test) == "GATHER_CACHE")
+    raw = torch.tensor([0.003, -0.999, 0.125, -1, 1, 1e-4], dtype=dtype)
+    ns = dict(
+        GATHER_CACHE=True,
+        q_rmsnorm_weight=raw.clone(),
+        k_rmsnorm_weight=raw.clone(),
+        tl=SimpleNamespace(float32=torch.float32),
+    )
+    exec(compile(ast.Module(body=[offset], type_ignores=[]), str(OP_PATH), "exec"), ns)
+    expected = (raw.float() + 1).to(dtype)
+    assert torch.equal(ns["q_rmsnorm_weight"], expected)
+    assert torch.equal(ns["k_rmsnorm_weight"], expected)
+    if dtype != torch.float32:
+        assert not torch.equal(expected.float(), raw.float() + 1)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("axes", [1, 3])
+def test_actual_address_branch_clamps_and_uses_runtime_strides(dtype, axes):
+    helper = next(
+        n
+        for n in ast.parse(OP_PATH.read_text()).body
+        if isinstance(n, ast.FunctionDef) and n.name == "_direct_plane_offsets"
+    )
+    helper.decorator_list = []
+    values = torch.tensor([[-8, 0, 999], [3, 999, -1], [999, 7, 0]], dtype=dtype)
+    storage = torch.zeros(3, 9, dtype=dtype)
+    storage[:, ::3] = values
+
+    class Pointer:
+        def __init__(self, offset=0):
+            self.offset = offset
+
+        def __add__(self, offset):
+            return Pointer(self.offset + offset)
+
+    tl = SimpleNamespace(
+        load=lambda p: storage.flatten()[p.offset],
+        int64=torch.int64,
+        minimum=lambda a, b: torch.minimum(a, torch.tensor(b)),
+        maximum=lambda a, b: torch.maximum(a, torch.tensor(b)),
+    )
+    for token in range(3):
+        ns: dict[str, Any] = dict(
+            GATHER_CACHE=True,
+            positions_ptr=Pointer(),
+            token=token,
+            position_stride_token=3,
+            position_stride_axis=9 if axes == 3 else 0,
+            cache_rows=17,
+            cache_stride=80,
+            cos_sin_ptr=0,
+            tl=tl,
+        )
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), str(OP_PATH), "exec"), ns)
+        outputs = ns["_direct_plane_offsets"](
+            ns["cos_sin_ptr"],
+            ns["positions_ptr"],
+            token,
+            3,
+            torch.tensor(9 if axes == 3 else 0, dtype=torch.int32),
+            17,
+            80,
+        )
+        ns.update(zip(("t_cos_offset", "h_cos_offset", "w_cos_offset"), outputs))
+        for axis, key in enumerate(("t_cos_offset", "h_cos_offset", "w_cos_offset")):
+            expected = values[axis if axes == 3 else 0, token].long().clamp(0, 16) * 80
+            assert ns[key].dtype == torch.int64
+            assert torch.equal(ns[key], expected)
+
+
+@pytest.mark.parametrize("block,grouped", [(2, True), (4, True)])
+def test_direct_static_constraints_reject_other_routes(block, grouped):
+    kernel = next(
+        n
+        for n in ast.parse(OP_PATH.read_text()).body
+        if isinstance(n, ast.FunctionDef) and n.name == "split_qkv_rmsnorm_mrope_kernel"
+    )
+    checks: list[ast.stmt] = [
+        n
+        for n in kernel.body
+        if isinstance(n, ast.Expr)
+        and isinstance(n.value, ast.Call)
+        and isinstance(n.value.func, ast.Attribute)
+        and n.value.func.attr == "static_assert"
+    ]
+
+    def static_assert(condition, message):
+        assert condition, message
+
+    ns = dict(BLOCK_M=block, HEAD_GROUPED=grouped, GATHER_CACHE=True, tl=SimpleNamespace(static_assert=static_assert))
+    with pytest.raises(AssertionError):
+        exec(compile(ast.Module(body=checks, type_ignores=[]), str(OP_PATH), "exec"), ns)
+
+
+DEVICE_TEST_PATH = ROOT / "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope.py"
+
+
+def contract():
+    nodes: list[ast.stmt] = [
+        node
+        for node in ast.parse(DEVICE_TEST_PATH.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name in ("_assert_qk_accuracy", "_assert_copy_exact")
+    ]
+    scope = {"torch": torch}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(DEVICE_TEST_PATH), "exec"), scope)
+    return scope["_assert_qk_accuracy"], scope["_assert_copy_exact"]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_accuracy_and_empty_pass(dtype):
+    accuracy, _ = contract()
+    reference = torch.tensor([0, 1, -1, 2], dtype=dtype)
+    accuracy(reference.clone(), reference)
+    accuracy(torch.empty(0, dtype=dtype), torch.empty(0, dtype=dtype))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_relative_tolerance_does_not_bypass_maxabs(dtype):
+    accuracy, _ = contract()
+    # Every element passes combined tolerance, but the independent maximum fails.
+    reference = torch.full((100,), 1024, dtype=dtype)
+    actual = torch.full((100,), 1032 if dtype == torch.bfloat16 else 1025, dtype=dtype)
+    with pytest.raises(AssertionError, match="maximum absolute error"):
+        accuracy(actual, reference)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_99_percent_boundary(dtype):
+    accuracy, _ = contract()
+    reference = torch.zeros(100, dtype=dtype)
+    actual = reference.clone()
+    # Below each dtype's maximum, but above its tolerance near zero.
+    actual[0] = 0.005 if dtype == torch.float32 else 0.05
+    accuracy(actual, reference)
+    actual[1] = actual[0]
+    with pytest.raises(AssertionError, match="99%"):
+        accuracy(actual, reference)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("bad_reference", [False, True])
+def test_nonfinite_rejected(bad, bad_reference):
+    accuracy, _ = contract()
+    actual, reference = torch.zeros(100), torch.zeros(100)
+    (reference if bad_reference else actual)[0] = bad
+    with pytest.raises(AssertionError, match="nonfinite"):
+        accuracy(actual, reference)
+
+
+def test_shape_and_dtype_are_contracts():
+    accuracy, exact = contract()
+    for check in (accuracy, exact):
+        with pytest.raises(AssertionError, match="shape"):
+            check(torch.zeros(2), torch.zeros(1, 2))
+        with pytest.raises(AssertionError, match="dtype"):
+            check(torch.zeros(2), torch.zeros(2, dtype=torch.float16))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_copy_preserves_bits_and_strides(dtype):
+    _, exact = contract()
+    source = torch.tensor([0.0, -0.0, 1.0, -1.0], dtype=dtype)
+    exact(source, source.clone())
+    exact(source[::2], source[::2].contiguous())
+    actual = source.clone()
+    actual[1] = 0.0
+    assert torch.equal(actual, source)  # Numeric equality hides the lost sign bit.
+    with pytest.raises(AssertionError, match="bytes differ"):
+        exact(actual, source)
+    actual = source.clone()
+    actual.view(torch.uint8)[-1] ^= 1
+    with pytest.raises(AssertionError, match="bytes differ"):
+        exact(actual, source)
+    exact(torch.empty(0, dtype=dtype), torch.empty(0, dtype=dtype))
+
+
+def test_actual_device_tests_use_shared_contracts():
+    functions = {
+        node.name: node for node in ast.parse(DEVICE_TEST_PATH.read_text()).body if isinstance(node, ast.FunctionDef)
+    }
+    for name in ("test_split_qkv_rmsnorm_mrope", "test_adaptive_routes_and_remainders"):
+        calls = [node for node in ast.walk(functions[name]) if isinstance(node, ast.Call)]
+        helper_names = [node.func.id for node in calls if isinstance(node.func, ast.Name)]
+        assert "_assert_qk_accuracy" in helper_names
+        assert "_assert_copy_exact" in helper_names
+        assert not any(isinstance(node.func, ast.Attribute) and node.func.attr == "assert_close" for node in calls)
+    for name in ("test_split_qkv_rmsnorm_mrope_with_positions", "test_split_qkv_rmsnorm_mrope_positions_replay"):
+        assert "_assert_copy_exact" in ast.unparse(functions[name])
+
+
+def test_copy_preserves_nan_payload():
+    _, exact = contract()
+    source = torch.tensor([0x7FC00001], dtype=torch.int32).view(torch.float32)
+    exact(source, source.clone())
+    different = torch.tensor([0x7FC00002], dtype=torch.int32).view(torch.float32)
+    with pytest.raises(AssertionError, match="bytes differ"):
+        exact(different, source)
+
+
+class DeviceInitializationTests(unittest.TestCase):
+    """Compose the real shared initializer/getters with the actual public wrapper."""
+
+    contracts: ClassVar[SimpleNamespace]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.contracts = _load_contracts()
+
+    def _device_wrapper(self, properties):
+        shared = _shared_ub_helper(properties, initialize=False)
+        namespace, m1, m2 = _wrapper_namespace(self.contracts, mock.Mock())
+        namespace.update(
+            init_device_properties_triton=mock.Mock(wraps=shared.init_device_properties_triton),
+            get_vectorcore_num=mock.Mock(wraps=shared.get_vectorcore_num),
+            get_ub_size_bytes=mock.Mock(wraps=shared.get_ub_size_bytes),
+        )
+        namespace["torch"].float16 = "float16"
+        namespace["torch"].float32 = "float32"
+        namespace["torch"].int32 = "int32"
+        namespace["torch"].int64 = "int64"
+        return namespace, shared, m1, m2
+
+    def _invoke_device_wrapper(self, namespace, *, rows=1961, q=6, k=1, direct=False, dtype="bfloat16"):
+        positions = _tensor((3, rows), dtype="int64") if direct else None
+        cache = _tensor((257, 64) if direct else (3, rows, 64), dtype=dtype)
+        cache.ndim, cache.stride = len(cache.shape), lambda axis: 72 if axis == 0 else 1
+        if positions is not None:
+            positions.ndim, positions.stride = 2, lambda axis: 2 * rows if axis == 0 else 2
+        return namespace["triton_split_qkv_rmsnorm_mrope"](
+            _tensor((rows, (2 * q + 2 * k) * 256), dtype=dtype),
+            _tensor((256,), dtype=dtype),
+            _tensor((256,), dtype=dtype),
+            cache,
+            q,
+            k,
+            256,
+            1e-6,
+            [11, 11, 10],
+            True,
+            rope_dim=64,
+            has_gate=True,
+            positions=positions,
+        )
+
+    def test_cold_warm_default_detected_fields_and_small_capacity(self):
+        fields = ("ub_size", "max_ub_size", "unified_buffer_size", "max_shared_memory", "max_shared_mem")
+        cases = [({}, 196608), ({"ub_size": 1}, 196608)]
+        cases += [({key: 196608}, 196608) for key in fields]
+        cases += [({"ub_size": 65536}, 65536)]
+        for extra, expected in cases:
+            for direct in (False, True):
+                for rows, q, k, selected in ((1, 6, 1, 1), (1961, 6, 1, 4), (1961, 24, 4, 2)):
+                    with self.subTest(extra=extra, direct=direct, rows=rows, q=q):
+                        ns, shared, m1, m2 = self._device_wrapper({"num_aicore": 20, "num_vectorcore": 40, **extra})
+                        driver = shared.triton.runtime.driver.active.utils.get_device_properties
+                        # Neither real utils import nor real operator fake-import wakes the device.
+                        driver.assert_not_called()
+                        shared.torch.npu.current_device.assert_not_called()
+                        for count in (1, 2):
+                            self._invoke_device_wrapper(ns, rows=rows, q=q, k=k, direct=direct)
+                            driver.assert_called_once_with(0)
+                            shared.torch.npu.current_device.assert_called_once_with()
+                            self.assertEqual(ns["get_ub_size_bytes"].call_count, count)
+                            self.assertEqual(shared.get_ub_size_bytes(), expected)
+                        # No family/name API exists on the fake driver: unknown families use the same default.
+                        if expected == 65536 and rows > 1:
+                            self.assertFalse(m2.calls)
+                        elif rows > 1:
+                            self.assertEqual(m2.calls[-1][1][-1], selected)
+                        else:
+                            self.assertTrue(m1.options[-1]["HEAD_GROUPED"])
+                        self.assertIs(type(shared._UB_SIZE_BYTES), int)
+
+    def test_fp32_initializes_cores_without_adaptive_ub_getter(self):
+        ns, shared, m1, m2 = self._device_wrapper({"num_aicore": 20, "num_vectorcore": 40})
+        for _ in range(2):
+            self._invoke_device_wrapper(ns, dtype="float32")
+        shared.triton.runtime.driver.active.utils.get_device_properties.assert_called_once_with(0)
+        ns["get_ub_size_bytes"].assert_not_called()
+        self.assertFalse(m2.calls)
+        self.assertEqual(len(m1.calls), 2)
+
+    def test_initializer_failures_propagate_before_core_getter(self):
+        for properties in ({}, {"num_aicore": 20, "num_vectorcore": 40}):
+            ns, shared, m1, m2 = self._device_wrapper(properties)
+            error: type[Exception]
+            if properties:
+                shared.triton.runtime.driver.active.utils.get_device_properties.side_effect = RuntimeError(
+                    "driver failed"
+                )
+                error, message = RuntimeError, "driver failed"
+            else:
+                error, message = AssertionError, "Failed to detect device properties"
+            with self.assertRaisesRegex(error, message):
+                self._invoke_device_wrapper(ns)
+            ns["get_vectorcore_num"].assert_not_called()
+            ns["get_ub_size_bytes"].assert_not_called()
+            self.assertFalse(m1.calls + m2.calls)
+
+    def test_adaptive_ub_getter_error_still_falls_back(self):
+        ns, shared, m1, m2 = self._device_wrapper({"num_aicore": 20, "num_vectorcore": 40})
+        ns["get_ub_size_bytes"].side_effect = RuntimeError("UB unavailable")
+        self._invoke_device_wrapper(ns)
+        self.assertEqual(len(m1.calls), 1)
+        self.assertFalse(m2.calls)
+
+    def test_cpu_and_fake_do_not_initialize_or_query_environment(self):
+        ns, _, m1, m2 = self._device_wrapper({"num_aicore": 20, "num_vectorcore": 40})
+        forbidden = mock.Mock(side_effect=AssertionError("unexpected device access"))
+        ns["init_device_properties_triton"] = forbidden
+        ns["get_vectorcore_num"] = forbidden
+        ns["get_ub_size_bytes"] = forbidden
+        ns["envs"] = SimpleNamespace()
+        args = list(_t1_args(6, 1))
+        args[0].device = _Device("cpu")
+        ns["triton_split_qkv_rmsnorm_mrope_fake"](*args, rope_dim=64, has_gate=True)
+        forbidden.assert_not_called()
+        # Public CPU calls skip initialization, then preserve the existing core-getter behavior.
+        ns["get_vectorcore_num"] = mock.Mock(side_effect=RuntimeError("core getter"))
+        with self.assertRaisesRegex(RuntimeError, "core getter"):
+            ns["triton_split_qkv_rmsnorm_mrope"](*args, rope_dim=64, has_gate=True)
+        forbidden.assert_not_called()
+        self.assertFalse(m1.calls + m2.calls)
+
+
+class _AddressPointer:
+    """Sparse logical addresses: never allocate storage proportional to a row index."""
+
+    def __init__(self, name, offset=0):
+        self.name, self.offset = name, np.asarray(offset, dtype=np.int64)
+
+    def __add__(self, offset):
+        return _AddressPointer(self.name, self.offset + offset)
+
+
+class _AddressProbeComplete(Exception):
+    pass
+
+
+class _AddressLanguage(Language):
+    def __init__(self):
+        super().__init__()
+        self.addresses = {}
+        self.first_row_only = False
+
+    def _record(self, pointer, mask):
+        offsets, active = np.broadcast_arrays(pointer.offset, mask)
+        selected = offsets[active]
+        self.addresses.setdefault(pointer.name, set()).update(map(int, selected.reshape(-1)))
+        return offsets.shape
+
+    def load(self, pointer, mask=True, other=0):
+        shape = self._record(pointer, mask)
+        # A fixed valid position tests row addressing separately from clamp/axis math.
+        return _array(
+            np.full(
+                shape,
+                17 if pointer.name == "positions" else 1,
+                dtype=np.int32 if pointer.name == "positions" else np.float32,
+            )
+        )
+
+    def store(self, pointer, values, mask=True):
+        self._record(pointer, mask)
+        if self.first_row_only and pointer.name == "g":
+            raise _AddressProbeComplete
+
+
+def _check_virtual_addresses(source, *, direct, grouped, block_m, row, stride, tokens, front=1, front_partition=False):
+    language = _AddressLanguage()
+    language.core = front
+    language.first_row_only = front_partition
+    ns = _operator_module(source_text=source).__dict__
+    ns["tl"] = language
+    heads, kv_heads, dim, rope = 6, 1, 256, 64
+    jobs = row * heads if grouped else row
+    assert jobs % front == 0
+    local_rows = 1 if grouped or block_m == 1 else block_m + 1
+    # Select a tail partition with a huge prefix and only 1 / M+1 local rows.
+    # Runtime arguments become explicit i32/i64 carriers in the actual-body fixture.
+    try:
+        ns["split_qkv_rmsnorm_mrope_kernel"](
+            *[
+                _AddressPointer(name) if name not in ("qb", "kb") else None
+                for name in ("qkv", "qw", "qb", "kw", "kb", "cos", "q", "k", "v", "g")
+            ],
+            tokens,
+            front + 1 if front_partition else front,
+            jobs // front,
+            local_rows,
+            heads,
+            kv_heads,
+            dim,
+            heads * dim,
+            kv_heads * dim,
+            1e-6,
+            11,
+            11,
+            10,
+            False,
+            True,
+            rope,
+            rope // 2,
+            True,
+            heads * dim,
+            block_m,
+            positions_ptr=_AddressPointer("positions") if direct else None,
+            position_stride_axis=(2**30 + 10) if direct else None,
+            position_stride_token=stride if direct else None,
+            cache_stride=(2**32 + 72) if direct else None,
+            cache_rows=257 if direct else None,
+            GATHER_CACHE=direct,
+            HEAD_GROUPED=grouped,
+        )
+    except _AddressProbeComplete:
+        assert front_partition
+    expected: dict[str, set[int]] = {name: set() for name in ("qkv", "q", "k", "v", "g", "cos")}
+    for token in range(row, row + local_rows):
+        q_lanes = range(dim if grouped else heads * dim)
+        for name, width, lanes in (
+            ("q", heads * dim, q_lanes),
+            ("g", heads * dim, q_lanes),
+            ("k", dim, range(dim)),
+            ("v", dim, range(dim)),
+        ):
+            expected[name].update(token * width + lane for lane in lanes)
+        if grouped:
+            input_lanes = list(range(2 * dim)) + list(range(2 * heads * dim, (2 * heads + 2) * dim))
+        else:
+            input_lanes = list(range((2 * heads + 2) * dim))
+        expected["qkv"].update(token * (2 * heads + 2) * dim + lane for lane in input_lanes)
+        if direct:
+            expected.setdefault("positions", set()).update(token * stride + axis * (2**30 + 10) for axis in range(3))
+        else:
+            expected["cos"].update((axis * tokens + token) * rope + lane for axis in range(3) for lane in range(rope))
+    if direct:
+        expected["cos"].update(17 * (2**32 + 72) + lane for lane in range(rope))
+    for name, offsets in expected.items():
+        assert language.addresses[name] == offsets, name
+    return language.addresses
+
+
+def test_actual_body_wide_token_addresses_and_complete_tails():
+    source = OP_PATH.read_text()
+    # NumPy/Python widening must not hide the old i32 multiplication defect.
+    narrow = _array(np.asarray(2**31 // 3584 + 1, dtype=np.int32))
+    with np.errstate(over="ignore"):
+        overflowed = narrow * 3584
+    assert overflowed.dtype == np.int32 and int(overflowed) < 0
+    assert int(overflowed.to(np.int64)) != int(narrow) * 3584
+    for direct in (False, True):
+        for grouped, block_m in ((False, 1), (True, 1), (False, 2), (False, 4)):
+            for stride in (2, 2**32 + 2):
+                for row in (2**31 // 3584 - 1, 2**31 // 3584, 2**31 // 3584 + 1):
+                    _check_virtual_addresses(
+                        source,
+                        direct=direct,
+                        grouped=grouped,
+                        block_m=block_m,
+                        row=row,
+                        stride=stride,
+                        tokens=2**31 // 64 + 7,
+                    )
+        _check_virtual_addresses(
+            source,
+            direct=direct,
+            grouped=False,
+            block_m=1,
+            row=(2**31 // 3 + 1) * 3,
+            stride=2,
+            tokens=2**31 + 9,
+            front=3,
+            front_partition=True,
+        )
+        # Partition prefix itself exceeds i32 before the token-row cast.
+        _check_virtual_addresses(
+            source,
+            direct=direct,
+            grouped=False,
+            block_m=1,
+            row=(2**31 // 3 + 1) * 3,
+            stride=2,
+            tokens=2**31 + 9,
+            front=3,
+        )
+
+
+def test_wide_address_missing_and_late_cast_mutations_are_detected():
+    source = OP_PATH.read_text()
+    # Remove only the new row/count casts; existing direct-cache position casts stay.
+    narrow = (
+        source.replace(
+            "(task // max(num_q_heads, num_kv_heads)).to(tl.int64)", "task // max(num_q_heads, num_kv_heads)"
+        )
+        .replace("task.to(tl.int64)", "task")
+        .replace("tl.program_id(0).to(tl.int64)", "tl.program_id(0)")
+        .replace("num_tokens_each_front_core.to(tl.int64)", "num_tokens_each_front_core")
+        .replace("num_tokens.to(tl.int64)", "num_tokens")
+    )
+    late = narrow.replace(
+        "token * (q_size + gate_size + 2 * kv_size)", "(token * (q_size + gate_size + 2 * kv_size)).to(tl.int64)"
+    )
+    for mutated in (narrow, late):
+        for direct in (False, True):
+            for grouped, block_m in ((False, 1), (True, 1), (False, 2), (False, 4)):
+                with pytest.raises(AssertionError):
+                    _check_virtual_addresses(
+                        mutated,
+                        direct=direct,
+                        grouped=grouped,
+                        block_m=block_m,
+                        row=2**31 // 3584 + 1,
+                        stride=2,
+                        tokens=2**31 // 64 + 7,
+                    )
+    for old, replacement, row, tokens, front in (
+        ("num_tokens.to(tl.int64)", "num_tokens", 1, 2**31 // 64 + 7, 1),
+        ("num_tokens_each_front_core.to(tl.int64)", "num_tokens_each_front_core", (2**31 // 3 + 1) * 3, 2**31 + 9, 3),
+    ):
+        with pytest.raises(AssertionError):
+            _check_virtual_addresses(
+                source.replace(old, replacement),
+                direct=False,
+                grouped=False,
+                block_m=1,
+                row=row,
+                stride=2,
+                tokens=tokens,
+                front=front,
+            )
+
+    for direct in (False, True):
+        with pytest.raises(AssertionError):
+            _check_virtual_addresses(
+                source.replace("tl.program_id(0).to(tl.int64)", "tl.program_id(0)"),
+                direct=direct,
+                grouped=False,
+                block_m=1,
+                row=(2**31 // 3 + 1) * 3,
+                stride=2,
+                tokens=2**31 + 9,
+                front=3,
+                front_partition=True,
+            )
+    with pytest.raises(AssertionError):
+        _check_virtual_addresses(
+            source.replace("position_stride_axis.to(tl.int64)", "position_stride_axis"),
+            direct=True,
+            grouped=False,
+            block_m=1,
+            row=1,
+            stride=2,
+            tokens=7,
+        )

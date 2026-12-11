@@ -1,4 +1,5 @@
 import gc
+import importlib
 
 import pytest
 import torch
@@ -23,8 +24,34 @@ MROPE_CASES = [
 ]
 EPS = [1e-6]
 DEVICES = [f"npu:{0}"]
-DEFAULT_ATOL = 1e-2
-DEFAULT_RTOL = 1e-2
+
+
+def _assert_qk_accuracy(actual: torch.Tensor, reference: torch.Tensor) -> None:
+    """Apply the contribution guide to the output dtype, not the weight dtype."""
+    assert actual.shape == reference.shape, "Q/K shape mismatch"
+    assert actual.dtype == reference.dtype, "Q/K dtype mismatch"
+    rtol, atol, max_abs = {
+        torch.float16: (2**-9, 2**-9, 0.1),
+        torch.bfloat16: (2**-6, 2**-6, 1.0),
+        torch.float32: (2**-10, 2**-16, 0.01),
+    }[actual.dtype]
+    actual, reference = actual.detach().cpu().double(), reference.detach().cpu().double()
+    assert torch.isfinite(actual).all() and torch.isfinite(reference).all(), "nonfinite Q/K"
+    if not actual.numel():
+        return
+    error = (actual - reference).abs()
+    passed = torch.count_nonzero(error <= atol + rtol * reference.abs()).item()
+    assert 100 * passed >= 99 * actual.numel(), "fewer than 99% of Q/K elements within tolerance"
+    assert error.max().item() <= max_abs, "Q/K maximum absolute error exceeded"
+
+
+def _assert_copy_exact(actual: torch.Tensor, reference: torch.Tensor) -> None:
+    """Compare copy outputs as bytes, retaining signed zero and other bit patterns."""
+    assert actual.shape == reference.shape, "copy shape mismatch"
+    assert actual.dtype == reference.dtype, "copy dtype mismatch"
+    actual = actual.detach().cpu().contiguous().view(torch.uint8)
+    reference = reference.detach().cpu().contiguous().view(torch.uint8)
+    assert torch.equal(actual, reference), "copy bytes differ"
 
 
 def apply_interleaved_rope(x: torch.Tensor, mrope_section: list[int]) -> torch.Tensor:
@@ -323,13 +350,15 @@ def test_split_qkv_rmsnorm_mrope(
         has_gate=has_gate,
     )
 
-    torch.testing.assert_close(real_q.cpu(), golden_q.cpu(), atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
+    _assert_qk_accuracy(real_q, golden_q)
 
-    torch.testing.assert_close(real_k.cpu(), golden_k.cpu(), atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
+    _assert_qk_accuracy(real_k, golden_k)
 
-    torch.testing.assert_close(real_v.cpu(), golden_v.cpu(), atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
+    _assert_copy_exact(real_v, golden_v)
     if has_gate:
-        torch.testing.assert_close(real_gate.cpu(), golden_gate.cpu(), atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
+        _assert_copy_exact(real_gate, golden_gate)
+    else:
+        _assert_copy_exact(real_gate, qkv.new_empty((num_tokens, 0)))
 
     gc.collect()
     torch.npu.empty_cache()
@@ -383,8 +412,11 @@ def test_split_qkv_rmsnorm_mrope_with_positions(
         rope_dim=64,
         has_gate=True,
     )
-    for result, reference in zip(actual, expected):
+    for result, reference in zip(actual[:2], expected[:2]):
+        _assert_qk_accuracy(result, reference)
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
+    for result, reference in zip(actual[2:], expected[2:]):
+        _assert_copy_exact(result, reference)
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
@@ -414,5 +446,92 @@ def test_split_qkv_rmsnorm_mrope_positions_replay() -> None:
         qkv.mul_(0.875)
         graph.replay()
         expected = run()
-        for actual, reference in zip(captured, expected):
+        for actual, reference in zip(captured[:2], expected[:2]):
+            _assert_qk_accuracy(actual, reference)
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        for actual, reference in zip(captured[2:], expected[2:]):
+            _assert_copy_exact(actual, reference)
+
+
+@pytest.mark.parametrize("direct", [False, True], ids=["legacy", "direct"])
+@pytest.mark.parametrize(
+    "block_m,heads,tokens", [(2, (24, 4), 1961), (4, (6, 1), 1961), (4, (6, 1), 2001), (4, (6, 1), 2041)]
+)
+@torch.inference_mode()
+def test_adaptive_routes_and_remainders(monkeypatch, direct, block_m, heads, tokens):
+    """Observe natural product launches, then compare all outputs to the CPU reference."""
+    op = importlib.import_module("vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope")
+    from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, get_vectorcore_num
+
+    if get_vectorcore_num() != 40 or get_ub_size_bytes() is None:
+        pytest.skip("adaptive regression requires a qualified 40-vector-core device")
+    hq, hkv = heads
+    d, r = 256, 64
+    qsize, kvsize = hq * d, hkv * d
+    qkv = torch.randn(tokens, 2 * qsize + 2 * kvsize, dtype=torch.bfloat16, device="npu:0")
+    qw, kw = [torch.randn(d, dtype=qkv.dtype, device=qkv.device) for _ in range(2)]
+    coeff = torch.randn(3, tokens, r, dtype=qkv.dtype, device=qkv.device)
+    positions = None
+    if direct:
+        cache = torch.randn(tokens + 7, r, dtype=qkv.dtype, device=qkv.device)
+        positions = torch.arange(tokens, dtype=torch.int64, device=qkv.device).repeat(3, 1)
+        coeff = cache[positions].contiguous()
+        runtime_coeff = cache
+        ref_qw, ref_kw = (qw + 1).to(qw.dtype), (kw + 1).to(kw.dtype)
+    else:
+        runtime_coeff = coeff
+        ref_qw, ref_kw = qw, kw
+    q, gate = qkv[:, : 2 * qsize].reshape(tokens, hq, 2, d).unbind(2)
+    packed = torch.cat((q.reshape(tokens, qsize), qkv[:, 2 * qsize :]), dim=-1)
+    cos, sin = coeff.chunk(2, dim=-1)
+    golden = naive_split_qkv_rmsnorm_mrope_interleaved(
+        packed.cpu(),
+        ref_qw.cpu(),
+        None,
+        ref_kw.cpu(),
+        None,
+        cos.cpu().contiguous(),
+        sin.cpu().contiguous(),
+        hq,
+        hkv,
+        d,
+        1e-6,
+        [11, 11, 10],
+        r,
+    )
+    launches = []
+    original = op._M2_KERNEL
+
+    class ObserveLaunch:
+        def __getitem__(self, grid):
+            launch = original[grid]
+
+            def observe(*args, **kwargs):
+                # BLOCK_M is the wrapper's final positional launch argument.
+                launches.append((args[-1], kwargs["HEAD_GROUPED"]))
+                return launch(*args, **kwargs)
+
+            return observe
+
+    monkeypatch.setattr(op, "_M2_KERNEL", ObserveLaunch())
+    actual = op.triton_split_qkv_rmsnorm_mrope(
+        qkv,
+        qw,
+        kw,
+        runtime_coeff,
+        hq,
+        hkv,
+        d,
+        1e-6,
+        [11, 11, 10],
+        True,
+        rope_dim=r,
+        has_gate=True,
+        positions=positions,
+    )
+    assert launches == [(block_m, False)]
+    assert (tokens // 40) % block_m != 0  # The smallest partition executes the single-row tail.
+    for result, reference in zip(actual[:2], golden[:2]):
+        _assert_qk_accuracy(result, reference)
+    _assert_copy_exact(actual[2], golden[2])
+    _assert_copy_exact(actual[3], gate.reshape(tokens, qsize))

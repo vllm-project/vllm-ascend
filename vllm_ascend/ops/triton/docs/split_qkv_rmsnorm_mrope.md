@@ -2,46 +2,44 @@
 
 ## Description
 
-- **Function**: Split a packed Q/K/V projection, apply per-head RMSNorm and multimodal RoPE to Q and K, and copy V and an optional Q gate to separate outputs. The public entry point is `triton_split_qkv_rmsnorm_mrope`, used by the Qwen3-VL, Qwen3.5 and main QSA attention paths.
-- **Formula**: For each Q or K head `x` of width `D`, compute `rstd = rsqrt(mean(x^2) + eps)` and `y = x * rstd * weight [+ bias]` in FP32. Select temporal, height and width coefficients according to `mrope_section`, then rotate the first `R = rope_dim` channels as `[y_1 * cos - y_2 * sin, y_2 * cos + y_1 * sin]`. The normalized suffix beyond `R` is unchanged. With `positions=None`, weights are effective scales supplied by the caller. With positions, the kernel adds one to raw zero-centered weights and rounds in the parameter dtype before normalization.
-- **Algorithm flow**:
-    1. Select a tile from the input geometry, token workload and UB capacity, then allocate Q, K, V and gate outputs.
-    2. Partition tokens into contiguous per-core ranges, or distribute independent head jobs for eligible single-token inputs.
-    3. Load norm weights once per core, normalize Q/K, compute the RoPE halves directly, and store the outputs. V and gate are copied without normalization or rotation.
-- **Supported modes**: NPU inference with optional gate, paired Q/K biases, partial RoPE, and interleaved or contiguous MRoPE sections. Adaptive multi-row selection supports BF16 and FP16. Device validation is bounded to Ascend910B3/P40; it does not establish all-device or model/graph coverage.
+- **Function**: `triton_split_qkv_rmsnorm_mrope` splits a packed Q/K/V projection, applies per-head RMSNorm and multimodal RoPE to Q/K, and copies V and an optional Q gate to separate outputs. It serves Qwen3-VL, Qwen3.5 and the QSA attention path.
+- **Formula**: For a Q/K head `x`, compute `y = x * rsqrt(mean(x^2) + eps) * weight + bias` in FP32, with bias omitted when absent. Rotate the prefix as `[y_1 * cos - y_2 * sin, y_2 * cos + y_1 * sin]`; copy the normalized suffix without rotation. The three MRoPE sections select temporal, height and width coefficients.
+- **Algorithm flow**: Select a tile, partition work across vector cores, load shared weights, normalize and rotate Q/K, then store Q/K and copy V/Gate. Row and position address products use int64.
+- **Supported modes**: NPU inference, optional gate, paired Q/K bias, partial RoPE, and interleaved or contiguous sections. Device measurements use Ascend910B3 with 40 vector cores.
+
+Here `T` is the token count, `D` is `head_size`, `R` is `rope_dim`, and `Q`/`KV` are the local Q/KV head counts multiplied by `D`.
 
 ### Input modes
 
-With `positions=None`, `cos_sin` contains gathered three-axis rows `[3, T, R]`; the legacy adaptive routes below remain in use.
+- **Gathered coefficients** (`positions=None`): `cos_sin` is contiguous `[3, T, R]`, with a cosine half followed by a sine half per row. The caller supplies effective RMSNorm weights.
+- **Direct lookup**: `cos_sin` is a nonempty BF16 cache `[C, R]` with contiguous columns; its row stride may exceed `R`. Positions are int32/int64 `[T]` or `[3, T]` on the input device, with actual strides preserved. A single position axis is reused for all three axes. Positions are clamped to `[0, C-1]` before lookup. QKV is contiguous packed BF16; contiguous weights `[D]` may be BF16, FP16 or FP32. The kernel adds one to raw zero-centered weights and rounds in the weight dtype before normalization.
 
-With positions, `cos_sin` is a nonempty BF16 table `[C, R]` with contiguous columns (row stride may exceed R). Positions are int32/int64 `[T]` or `[3, T]`, on the input device, and retain their actual strides. A single axis is reused for all three axes. Each position is clamped to `[0, C-1]` in-kernel before lookup. QKV must be packed contiguous BF16; contiguous Q/K weights `[D]` may be BF16, FP16 or FP32 on the same device. Direct gathering uses ordinary M1 without a selector or UB query. This mode does not enable adaptive multi-row or head-grouped dispatch; historical legacy performance does not cover it.
+Both modes use the same selector and kernel, return four separately allocated outputs, and leave inputs unchanged. `T=0` skips the kernel launch.
 
-Direct cache rows and position/cache strides remain runtime parameters with `do_not_specialize`; graph replay reads the current positions without a host gather or cached lookup.
+### Automatic tiling
 
-Both modes return four separately allocated outputs, leave inputs unchanged, and skip launch for `T=0`.
+`M` is the number of token rows processed per loop iteration. It is distinct from the number of heads and the total token range assigned to a core. The selector considers eligible single-token head grouping first, then M4, M2 and ordinary M1.
 
-### Automatic tiling (legacy mode)
-
-`M` is the number of token rows processed per iteration, not the number of heads or the total rows assigned to a core. `_select_tiling` checks eligible single-token head grouping first, then independently considers M4 and M2, with ordinary M1 as the fallback.
-
-| Route | Processing granularity | Selection conditions |
+| Route | Work per iteration | Main selection conditions |
 | --- | --- | --- |
-| Head-grouped M1 | One Q/Gate and K/V head job, with independent validity masks | `T=1`, shared BF16 conditions below, and `2 <= max(num_q_heads, num_kv_heads) <= 40` |
-| M4 | Four token rows per iteration | Shared BF16 conditions below, at most two KV heads, both head counts at most 40, and `working_set(4) < min(UB capacity, 192 KiB)` |
-| M2 | Two token rows per iteration | BF16/FP16, `head_size <= 256`, and `working_set(2) < UB capacity` |
-| Ordinary M1 | One complete token row | Diagnostic override or inputs outside the optimized routes |
+| Head-grouped M1 | One token, heads distributed across cores | `T=1`, usable UB capacity, BF16 domain below, `2 <= max(num_q_heads, num_kv_heads) <= 40` |
+| M4 | Four token rows | BF16 domain below, at most two KV heads, both head counts at most 40, `working_set(4) < min(UB capacity, 192 KiB)` |
+| M2 | Two token rows | Matching BF16/FP16 inputs, `D <= 256`, `working_set(2) < UB capacity` |
+| Ordinary M1 | One complete token row | Other valid inputs |
 
-Head-grouped M1 and M4 require contiguous NPU inputs with BF16 dtype, D256/R64, gate enabled, no bias, interleaved sections `(11, 11, 10)`, `eps=1e-6`, 40 vector cores and an available, valid UB capacity. M2/M4 additionally require complete Q-head tiles (`num_q_heads % min(num_q_heads, 12) == 0`) and at least 24 token rows in the smallest active per-core partition. Other valid inputs retain ordinary M1.
+The BF16 domain for grouped M1 and M4 is D256/R64, gate enabled, no bias, interleaved sections `(11, 11, 10)`, `eps=1e-6` and 40 vector cores. Adaptive inputs use matching dtypes and contiguous packed layouts; direct cache/position views retain the strides described above. M2/M4 also require complete Q-head tiles (`num_q_heads % min(num_q_heads, 12) == 0`) and at least 24 tokens in the smallest active per-core partition. Head-grouped M1 uses independent Q/Gate and K/V head-validity masks.
 
-UB capacity comes from the shared `get_ub_size_bytes()` helper. M2 and M4 use the same integer byte model in `ac_working_set.py`:
+Direct head grouping additionally requires a conservative two-row, single-Q/K-head working-set estimate plus 192 bytes for position/address carriers to be below UB capacity; gathered head grouping does not use this extra screen.
+
+The shared UB (Unified Buffer) getter supplies detected capacity or its 192 KiB compatibility default. Device properties use the existing process-local cache. The integer resource estimate follows ordinary RoPE's tiling approach while accounting for MRoPE coefficients and Gate data:
 
 ```text
 WorkingSet(M) = max(initialization, Q/K computation, output/V, complete single-row tail)
 ```
 
-The model accounts for prepared weights and biases, compact and expanded coefficients, FP32 intermediates, retained K data and temporary storage. The tail uses all Q heads even when the main loop tiles them. This follows ordinary RoPE's UB-aware tiling approach, with a dedicated budget for MRoPE's three coefficient planes and Gate data. It is an empirical resource screen, not a compiler allocator bound or a guarantee that the selected route is fastest.
+It includes weights/biases, compact and expanded coefficients, FP32 intermediates and retained K data. The tail budgets all Q heads. This is an empirical routing estimate rather than a compiler allocation bound.
 
-M2/M4 share a kernel body with Q-head tiles of `min(num_q_heads, 12)`, `multibuffer=False`, `num_stages=1` and `num_warps=32`. Remaining token rows use the complete single-row body. Ordinary M1 retains the backend's default buffering configuration and direct-half RoPE.
+M2/M4 share a body with Q-head tiles of `min(num_q_heads, 12)`, `multibuffer=False`, `num_stages=1` and `num_warps=32`; remainder rows use the complete single-row body. M1 keeps backend-default buffering. Direct-half RoPE applies on all routes.
 
 ## Parameters
 
@@ -69,34 +67,36 @@ M2/M4 share a kernel body with Q-head tiles of `min(num_q_heads, 12)`, `multibuf
 
 ## Constraints
 
-- Inputs use the contiguous packed layouts above and reside on the same NPU. Adaptive routes additionally require matching input dtypes. Falling back to M1 does not add arbitrary-stride support.
-- `num_q_heads`, `num_kv_heads` and `head_size` are positive integers. `rope_dim` is positive, even and no greater than `head_size`. `mrope_section` contains three non-negative integers with `2 * sum(mrope_section) == rope_dim`; `eps` is a finite positive float.
-- The caller gathers positions before invoking legacy mode; direct mode gathers inline. Each rotary row contains a cosine half followed by a sine half.
-- `q_bias` and `k_bias` must be supplied together or both omitted. All outputs use fresh storage; input tensors are not modified. No backward implementation is provided.
-- `VLLM_ASCEND_SPLIT_QKV_RMSNORM_MROPE_BLOCK_M` is a diagnostic opt-out, not a required tuning parameter. In legacy mode its default `2` enables automatic selection, including M4; `1` forces ordinary M1 and bypasses head grouping and UB queries. Other values, including `4`, raise `ValueError`. It is defined centrally in `vllm_ascend/envs.py` and also serves standalone operator calls without an LLM or `additional_config` context.
-- Token count and runtime partition scalars use `do_not_specialize`. Tile size, head grouping, head geometry, RoPE settings, pointer dtypes and compiler options can still produce distinct JIT artifacts. This operator adds no warmup registration.
+- Packed inputs and weights reside on the same NPU. M1 fallback does not add arbitrary-stride QKV support.
+- Head counts and `D` are positive integers; `R` is positive, even and no greater than `D`. `mrope_section` contains three non-negative integers with `2 * sum(mrope_section) == R`; `eps` is finite and positive.
+- `q_bias` and `k_bias` are supplied together or both omitted. Outputs use fresh storage; backward is not implemented.
+- Token count, partition sizes and direct cache/position strides use runtime parameters with `do_not_specialize`. Route, head geometry, RoPE settings, pointer dtype and compiler options can still create JIT variants. Direct lookup reads current positions during execution; no host coefficient cache is introduced.
 
 ## Origin and Differences
 
-- **Origin**: The existing vLLM-Ascend Split-QKV RMSNorm MRoPE operator and its Qwen3-VL/Qwen3.5 callers. The public signature and output layout are preserved.
-- **Differences**:
-    - Direct-half RoPE avoids constructing full-width rotation and coefficient temporaries, including on the M1 fallback.
-    - UB- and workload-aware row tiling batches two or four tokens, while bounded Q-head tiles limit the live working set.
-    - Single-token head parallelism increases active-core work and loads each T/H/W coefficient plane contiguously.
-- **Scope**: Route selection balances resource screening and a bounded performance policy; it does not guarantee UB safety or preserve every previous route's performance on all valid shapes.
+- **Origin**: The existing vLLM-Ascend Split-QKV RMSNorm MRoPE operator; public signature and output layouts are preserved.
+- **Differences**: Compute RoPE halves directly to reduce temporaries; batch eligible rows with bounded Q-head tiles; distribute eligible single-token head jobs across cores. Both input modes load each complete T/H/W coefficient row contiguously before axis selection and omit coefficient row masks on full multi-row blocks.
 
 ## Test Cases
 
-Host tests cover working-set arithmetic, selector boundaries, UB-query behavior, wrapper launch configuration, and CPU kernel-body fixtures for numerical results, exactly-once output ownership and V/Gate byte copies. These fixtures do not emulate device compilation or low-precision rounding.
+Host tests cover resource arithmetic, selection boundaries, launch arguments, addressing and ownership:
 
 ```bash
-python3 -m unittest discover -s tests/ut/ops -p test_ac_working_set.py
-python3 -m unittest discover -s tests/ut/ops -p test_split_qkv_rmsnorm_mrope_dispatch.py
-python3 -m unittest discover -s tests/ut/ops -p test_split_qkv_rmsnorm_mrope_m4_probe.py
+pytest --confcutdir=tests/ut/ops tests/ut/ops/test_split_qkv_rmsnorm_mrope_dispatch.py tests/ut/ops/test_rope_cache_specialization.py
 ```
 
-The single-card accuracy suite compares Q/K against a CPU PyTorch reference using FP32 normalization and rotation, cast to the output dtype. It covers BF16/FP16, gate/no-gate and both MRoPE layouts, with `atol=rtol=1e-2`. V and gate are compared with the corresponding input slices. For repository acceptance criteria, see the [Triton operator contribution guidelines](../../../../docs/source/developer_guide/contribution/triton_operators.md#reference-accuracy-criteria).
+Single-card tests compare Q/K against a CPU FP32 reference, cast to output dtype. They cover BF16/FP16, gate/no-gate, both section layouts, and natural M2/M4 routes with remainders in both input modes. Q/K must be finite, with at least 99% within `atol + rtol * abs(reference)` and an independent max-absolute-error limit:
+
+| Output dtype | atol | rtol | Maximum absolute error |
+| --- | --- | --- | --- |
+| BF16 | 2^-6 | 2^-6 | 1 |
+| FP16 | 2^-9 | 2^-9 | 0.1 |
+| FP32 | 2^-16 | 2^-10 | 0.01 |
+
+V/Gate copies are byte-exact, including signed zero. FP32 raw weights in direct BF16 calls still produce BF16 outputs. See the [contribution accuracy criteria](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria).
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope.py
 ```
+
+Representative B3 public-entry checks cover all four routes in both input modes. The complete NPU suite, additional devices, workload-level JIT and model accuracy/performance/graphs remain pending; measured results are summarized in the PR.
