@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from contextlib import ExitStack
-
 import pytest
 import torch
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.hy_v4_flash.engram import FlashEmbedding
-from vllm_ascend.models.hy_v4_flash.engram_kernels import gather_decode_int8_rows, gather_four_decode_int8_rows
 
 
 @pytest.mark.parametrize(
@@ -67,42 +64,3 @@ def test_hy4_int8_engram_prefetch_fallback(tokens, width, group, repeated, vocab
     assert actual.dtype == torch.float32
     assert actual.device == hashes.device
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
-
-
-@pytest.mark.parametrize("tokens", [0, 1, 47, 48])
-@pytest.mark.parametrize("fused", [False, True], ids=["per_layer", "four_layers"])
-def test_decode_int8_uva_matches_groupwise_dequantization(tokens, fused):
-    if not is_950():
-        pytest.skip("HY4 mapped Decode lookup requires Ascend 950")
-    from vllm_ascend.models.deepseek_v41.engram.npu import HostUvaBuffer
-
-    device = torch.device("npu", torch.npu.current_device())
-    heads, width, capacity = 16, 96, 49
-    ends = (113, 127, 137, 149)
-    ids = torch.arange(4 * capacity * heads, dtype=torch.int32).reshape(4, capacity, heads) % max(ends)
-    ids[:, :, :3] = torch.tensor([-1, 0, max(ends)])
-    hashes = ids.to(device)[:, :tokens]
-    storage = tuple(torch.full((capacity, heads, width), float("nan"), device=device) for _ in ends)
-    outputs = tuple(buffer[:tokens] for buffer in storage)
-    owner = torch.nn.Module()
-    generator = torch.Generator().manual_seed(42)
-    with ExitStack() as stack:
-        weights, scales, expected = [], [], []
-        for layer, end in enumerate(ends):
-            codes = torch.randint(-128, 128, (end, width), dtype=torch.int8, generator=generator)
-            factors = torch.rand(end, width // 16, generator=generator)
-            for name, tensor, ptrs in (("codes", codes, weights), ("scales", factors, scales)):
-                mapped = HostUvaBuffer(tensor.shape, tensor.dtype, device, f"{name}{layer}", owner, read_only=True)
-                stack.callback(mapped.close)
-                mapped.tensor.copy_(tensor)
-                ptrs.append(mapped.ptrs)
-            index = ids[layer, :tokens].long().clamp(0, end - 1)
-            expected.append(codes[index].float() * factors[index].repeat_interleave(16, dim=-1))
-        if fused:
-            gather_four_decode_int8_rows(hashes, weights, scales, outputs, ends)
-        else:
-            for layer, end in enumerate(ends):
-                gather_decode_int8_rows(hashes[layer], weights[layer], scales[layer], outputs[layer], end)
-        for output, reference, buffer in zip(outputs, expected, storage, strict=True):
-            assert torch.equal(output.cpu(), reference)
-            assert torch.isnan(buffer[tokens:].cpu()).all()

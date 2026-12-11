@@ -1299,8 +1299,6 @@ class NPUModelRunner(GPUModelRunner):
                 self.req_states.all_token_ids.gpu,
                 self.req_states.prefill_len.gpu,
                 self.req_states.num_computed_tokens.gpu,
-                draft_tokens=draft_tokens,
-                has_padding=num_reqs != num_reqs_padded or num_tokens != num_tokens_after_padding,
             )
 
         # Prepare positions and seq_lens.

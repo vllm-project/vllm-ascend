@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Engram lookup kernels; model code owns buffers and launch scheduling."""
 
+import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
@@ -474,5 +475,3 @@ def mapped_engram_gather_dequant(
         MXFP8=dtype == torch.float8_e4m3fn,
         num_warps=4,
     )
-
-

@@ -4,15 +4,15 @@
 
 import torch
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.models.hy_v4.nvidia.mm_preprocess import (
+from vllm.models.hy_v4.common.mm_preprocess import (
     HYV4VLDummyInputsBuilder,
     HYV4VLMultiModalProcessor,
 )
-from vllm.models.hy_v4.nvidia.vl_model import HYV4VLForConditionalGeneration
-from vllm.models.hy_v4_flash.nvidia.vl_model import (
+from vllm.models.hy_v4.common.vl_model import HYV4VLForConditionalGeneration
+from vllm.models.hy_v4_flash.common.vl_model import (
     HYV4FlashVLForConditionalGeneration as UpstreamFlashVL,
 )
-from vllm.models.hy_v4_flash.nvidia.vl_model import (
+from vllm.models.hy_v4_flash.common.vl_model import (
     HYV4FlashVLProcessingInfo,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY

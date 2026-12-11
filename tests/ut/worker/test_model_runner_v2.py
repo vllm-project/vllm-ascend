@@ -2147,9 +2147,9 @@ def _run_prepare_inputs(
 @pytest.mark.parametrize("engram", [False, True])
 def test_prepare_inputs_common_path(engram):
     runner, scheduler_output, batch_req_state, batch_desc = _prepare_inputs_runner()
-    scheduler_output.mamba_prefill_checkpoints = {1: {"r1": (2, 7)}}
     if engram:
         runner.model_state.prepare_attn_with_engram = Mock()
+    scheduler_output.mamba_prefill_checkpoints = {1: {"r1": (2, 7)}}
     batch_req_state.prefill_runs_as_decode_np = np.array([False, False])
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)

@@ -135,12 +135,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # construct runners via ``__new__`` to exercise single helpers); ``__init__``
     # overrides it with the mode resolved from the compilation config.
     _plain_tail_add: bool = False
+    should_overlap_shared_activation = None
     _explicit_muls_add: bool = False
     # The value the router's gating kernel was constructed with; ``None`` when
     # the router does not take a routed_scaling_factor at all.
     _router_routed_scaling_factor: float | None = None
-
-    should_overlap_shared_activation = None
 
     def __init__(
         self,
@@ -213,7 +212,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             shared_expert_gate is not None or routed_input_transform is not None or routed_output_transform is not None
         ):
             raise ValueError("DeepGEMM shared and routed experts must use the same input without a gate")
-
         self.ascend_shared_experts = None
         if shared_experts is not None:
             routed_experts.return_with_event = True

@@ -986,7 +986,6 @@ class NPUPlatform(Platform):
             get_mrv2_draft_routing_config,
             get_mrv2_in_profile_run,
             select_draft_moe_comm_routes,
-            get_mrv2_prefill_mc2_mask,
             select_moe_comm_method,
             use_cann_megamoe,
         )

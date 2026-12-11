@@ -416,11 +416,11 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         self.group_size = quant_description.get("group_size", 32)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
-        self._act_quant_scale_alg = self._dynamic_mx_quant_scale_alg
-        self._swiglu_oai_weight_ready = False
         model_config = getattr(vllm_config, "model_config", None)
         text_config = getattr(model_config, "hf_text_config", None)
         self.fused_clamped_silu = getattr(text_config, "model_type", None) == "hy_v4_flash"
+        self._act_quant_scale_alg = self._dynamic_mx_quant_scale_alg
+        self._swiglu_oai_weight_ready = False
 
     def supports_fused_activation(self, activation: MoEActivation) -> bool:
         # Only MiniMax's A5 CEIL-scale MXFP8 path has been validated with the

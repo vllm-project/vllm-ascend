@@ -390,4 +390,3 @@ def test_owner_producer_refreshes_shared_routing_ids(monkeypatch):
     ids = torch.tensor([3, 4])
     layer.forward_impl(hidden_states=torch.ones(2, 64), router_logits=torch.zeros(2, 8), input_ids=ids)
     refresh_ids.assert_called_once_with(ids, 16)
-

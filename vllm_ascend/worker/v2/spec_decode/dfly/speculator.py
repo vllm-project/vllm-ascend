@@ -10,8 +10,8 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.utils import get_draft_load_config, process_weights_after_loading
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.models.hy_v4.nvidia.dfly_inputs import prepare_dfly_inputs
-from vllm.models.hy_v4.nvidia.dfly_speculator import DFlyProposeInputs
+from vllm.models.hy_v4.common.dfly_inputs import prepare_dfly_inputs
+from vllm.models.hy_v4.common.dfly_speculator import DFlyProposeInputs
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_default_torch_dtype

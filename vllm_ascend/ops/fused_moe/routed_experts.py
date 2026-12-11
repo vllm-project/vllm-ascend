@@ -707,7 +707,6 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             sync_lora_context(self.quant_method, lora_context)
 
         num_source_tokens = hidden_states.shape[0]
-        prepare = moe_comm_method.prepare_finalize if self.use_dp_local_topk else None
         prepare_quant_type = self.quant_type
         if (
             prepare_quant_type in (QuantType.W8A8, QuantType.W8A8MXFP)
@@ -723,33 +722,13 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             prepare_quant_type = QuantType.NONE
         if self.router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
+
         topk_done = None
+        prepare = moe_comm_method.prepare_finalize if self.use_dp_local_topk else None
         if (
             mega_gate is None
             and topk_after is None
-            and self._can_route_on_owner(moe_comm_method, enable_force_load_balance)
-        ):
-            assert isinstance(self.router, AscendFusedTopKRouter)
-            assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
-            padding = _EXTRA_CTX.max_tokens_across_dp - hidden_states.shape[0]
-            local_logits = torch.nn.functional.pad(router_logits, (0, 0, 0, padding)) if padding else router_logits
-            local_ids = (
-                torch.nn.functional.pad(input_ids, (0, padding)) if padding and input_ids is not None else input_ids
-            )
-            weights, ids = self.router._compute_native_routing(
-                hidden_states, local_logits, torch.int32, input_ids=local_ids, input_ids_are_local=True
-            )
-            hidden_states, topk_weights, topk_ids, pertoken_scale = (
-                moe_comm_method.prepare_finalize.prepare_owner_routes(hidden_states, weights, ids)
-            )
-            # Ordinary hash layers in this segment still consume the shared IDs.
-            if self.router.is_routing_input_ids_producer and self.router.routing_input_ids_buffer is not None:
-                assert input_ids is not None
-                self.router._prepare_routing_input_ids(input_ids, hidden_states.shape[0])
-            mc2_mask = None
-            padded_hidden_states_shape = None
-        elif (
-            isinstance(prepare, PrepareAndFinalizeWithAllGather)
+            and isinstance(prepare, PrepareAndFinalizeWithAllGather)
             and not enable_force_load_balance
             and isinstance(self.router, AscendFusedTopKRouter)
             and self.router.tid2eid is None
@@ -773,6 +752,30 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             hidden_states, topk_weights, topk_ids, pertoken_scale = prepare.prepare_dp_local_topk(
                 hidden_states, router_logits, select_local, quantize_activations=quantize_activations
             )
+            mc2_mask = None
+            padded_hidden_states_shape = None
+        elif (
+            mega_gate is None
+            and topk_after is None
+            and self._can_route_on_owner(moe_comm_method, enable_force_load_balance)
+        ):
+            assert isinstance(self.router, AscendFusedTopKRouter)
+            assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
+            padding = _EXTRA_CTX.max_tokens_across_dp - hidden_states.shape[0]
+            local_logits = torch.nn.functional.pad(router_logits, (0, 0, 0, padding)) if padding else router_logits
+            local_ids = (
+                torch.nn.functional.pad(input_ids, (0, padding)) if padding and input_ids is not None else input_ids
+            )
+            weights, ids = self.router._compute_native_routing(
+                hidden_states, local_logits, torch.int32, input_ids=local_ids, input_ids_are_local=True
+            )
+            hidden_states, topk_weights, topk_ids, pertoken_scale = (
+                moe_comm_method.prepare_finalize.prepare_owner_routes(hidden_states, weights, ids)
+            )
+            # Ordinary hash layers in this segment still consume the shared IDs.
+            if self.router.is_routing_input_ids_producer and self.router.routing_input_ids_buffer is not None:
+                assert input_ids is not None
+                self.router._prepare_routing_input_ids(input_ids, hidden_states.shape[0])
             mc2_mask = None
             padded_hidden_states_shape = None
         else:

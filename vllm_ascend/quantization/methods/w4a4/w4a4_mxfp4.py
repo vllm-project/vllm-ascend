@@ -234,9 +234,6 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         require_mx_weight_format(WeightFormat.MXFP4)
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
-        # Stored on scheme because supports_fused_activation(activation) does not receive layer.
-        self._swiglu_oai_weight_ready = False
-
         self.fused_clamped_silu = False
         model_config = getattr(vllm_config, "model_config", None)
         text_config = getattr(model_config, "hf_text_config", None)
@@ -244,6 +241,8 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             from vllm_ascend.models.hy_v4_flash.config import uses_prefill_ops
 
             self.fused_clamped_silu = uses_prefill_ops(vllm_config)
+        # Stored on scheme because supports_fused_activation(activation) does not receive layer.
+        self._swiglu_oai_weight_ready = False
 
     def supports_fused_activation(self, activation: MoEActivation) -> bool:
         return super().supports_fused_activation(activation) or (
@@ -452,10 +451,6 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         return hidden_states, maybe_normalize_mxfp_scale_layout(out_scale)
 
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
-        layer = mlp_compute_input.layer
-        assert layer is not None
-        if mlp_compute_input.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE and not self._swiglu_oai_weight_ready:
-            raise RuntimeError("MXFP4 SwiGLU OAI fused weights are not prepared.")
         if (
             self.fused_clamped_silu
             and mlp_compute_input.activation == MoEActivation.SILU
@@ -464,6 +459,10 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             hidden_states = self.apply_gmm1(mlp_compute_input)
             return self._apply_clamped_silu_quant(mlp_compute_input, hidden_states)
 
+        layer = mlp_compute_input.layer
+        assert layer is not None
+        if mlp_compute_input.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE and not self._swiglu_oai_weight_ready:
+            raise RuntimeError("MXFP4 SwiGLU OAI fused weights are not prepared.")
         input_hidden_states = mlp_compute_input.hidden_states
         requantized_input = mlp_compute_input.dynamic_scale is None
         hidden_states, pertoken_scale = self._quant_hidden_states(input_hidden_states, mlp_compute_input.dynamic_scale)

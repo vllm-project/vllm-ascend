@@ -1,9 +1,0 @@
-pr: 29
-entries:
-  - category: performance
-    text: >-
-      HY4 Flash users on Ascend 950 can opt into an experimental CATLASS backend
-      for eligible 32-head C8 sparse prefill chunks with
-      enable_sparse_prefill_catlass=true in additional config. The backend requires
-      ascend-catlass 2.3.0 and remains disabled by default while broader accuracy
-      qualification is pending.

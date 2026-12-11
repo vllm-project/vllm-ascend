@@ -192,6 +192,7 @@ def test_dspark_flashmla_graph_reads_refreshed_swa_rows():
 
 @pytest.mark.parametrize("page_size", [128, 64])
 def test_flashmla_replay_uses_refreshed_long_row_owner(page_size):
+    """Graph replay consumes updated row owners after the long-history request changes."""
     from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import write
     from vllm_ascend.third_party import flashmla
 

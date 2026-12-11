@@ -20,7 +20,7 @@ Triton implementations live in `ops/triton`. HY4-specific kernels live with the 
 
 The model-specific kernels live in [engram_kernels.py](../hy_v4_flash/engram_kernels.py).
 HY4 keeps table ownership and checkpoint loading in its model layer. The
-worker schedules native BF16 host lookup and owns the pinned buffers until
+worker schedules native host lookup and owns the pinned buffers until
 the device has consumed them. The model uses the V4.1 host registration
 implementation for private and DP-shared UVA tables.
 
@@ -37,7 +37,7 @@ implementation for private and DP-shared UVA tables.
   gate calculation, including BF16 rounding after scaling, square root and sign.
   Decode retains its packed and individual projection paths.
 
-### HY4 host lookup control and four-layer Decode lookup
+### Four-layer BF16 Decode lookup
 
 On a dedicated HY4 Flash Decode worker with FULL graphs and Triton on Ascend 950,
 Engram `cpu_offload=true` automatically selects read-only NPU mappings for private
@@ -244,12 +244,6 @@ The kernels do not establish model-level collective or stream ordering.
 CPU unit tests cover pool routing, contributor/consumer ownership, chunk
 boundaries and backend selection:
 
-The test exercises the model prefetch fallback with CPU-resident INT8 codes
-and FP32 group scales. It compares exact values on the output device against
-a CPU reference with the shard mask. It covers the HY4
-16-head, 96-wide layout, high- and low-reuse batches, and strided hashes that
-include invalid IDs and shard offsets above the int32 range.
-
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q \
   tests/ut/models/test_engram_offload.py \
@@ -284,3 +278,14 @@ a partial final shard, noncontiguous token strides, and chunk boundaries within
 a token's heads. BF16 and INT8 run on supported NPUs; native MXFP8 cases require
 the `ENGRAM_MXFP8` hardware capability. This test does not exercise RDMA or URMA.
 
+## HY4 INT8 accuracy test
+
+The test exercises the model prefetch fallback with CPU-resident INT8 codes
+and FP32 group scales. It compares exact values on the output device against
+a CPU reference with the shard mask. It covers the HY4
+16-head, 96-wide layout, high- and low-reuse batches, and strided hashes that
+include invalid IDs and shard offsets above the int32 range.
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_int8_engram.py
+```

@@ -13,24 +13,26 @@ from vllm_ascend.models.hy_v4_flash.model import _mega_mhc_identity
 
 
 @pytest.mark.parametrize("tokens", [0, 1, 6, 48, 192, 2048])
-@pytest.mark.parametrize("decode", [False, True])
-def test_mega_mhc_batch_dispatch(tokens, decode, monkeypatch):
+@pytest.mark.parametrize("mode", ["off", "decode", "prefill"])
+def test_mega_mhc_batch_dispatch(tokens, mode, monkeypatch):
+    decode = mode == "decode"
     layer = object.__new__(model.AscendHYV4FlashDecoderLayer)
     torch.nn.Module.__init__(layer)
     layer.sequence_parallel = False
     layer._mega_mhc_params = object()
     layer._use_mega_mhc_decode = decode
-    layer._use_mega_mhc_prefill = not decode
+    layer._use_mega_mhc_prefill = mode == "prefill"
     layer.self_attn = SimpleNamespace(layer_name="layer")
     metadata = SimpleNamespace(prefill_reqs=[not decode], decode_seq_lens=torch.tensor([32]) if decode else None)
     monkeypatch.setattr(model, "get_flash_attention_metadata", lambda name: metadata)
     hidden = torch.empty(tokens, 4, 3072, dtype=torch.bfloat16)
-    assert layer._can_use_mega_mhc(hidden) == (tokens >= (1 if decode else 2048))
+    assert layer._can_use_mega_mhc(hidden) == ((decode and tokens >= 1) or (mode == "prefill" and tokens >= 2048))
     layer.sequence_parallel = True
     assert not layer._can_use_mega_mhc(hidden)
 
 
-def test_mega_mhc_decode_does_not_enable_mixed_batches(monkeypatch):
+@pytest.mark.parametrize("prefill_reqs,decode_seq_lens", [([True], None), ([True, False], None), ([True], [32])])
+def test_mega_mhc_decode_does_not_enable_prefill_or_mixed_batches(monkeypatch, prefill_reqs, decode_seq_lens):
     layer = object.__new__(model.AscendHYV4FlashDecoderLayer)
     torch.nn.Module.__init__(layer)
     layer.sequence_parallel = False
@@ -40,7 +42,7 @@ def test_mega_mhc_decode_does_not_enable_mixed_batches(monkeypatch):
     monkeypatch.setattr(
         model,
         "get_flash_attention_metadata",
-        lambda name: SimpleNamespace(prefill_reqs=[True, False], decode_seq_lens=None),
+        lambda name: SimpleNamespace(prefill_reqs=prefill_reqs, decode_seq_lens=decode_seq_lens),
     )
     assert not layer._can_use_mega_mhc(torch.empty(6, 4, 3072, dtype=torch.bfloat16))
 

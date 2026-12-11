@@ -82,9 +82,7 @@ from vllm_ascend.models.hy_v4_flash.config import (
     group_hy4_packed_cache,
     is_hy4_packed_cache,
 )
-from vllm_ascend.models.kimi_k3.cache_config import (
-    _get_kimi_k3_dspark_mixed_kv_cache_groups,
-)
+from vllm_ascend.models.kimi_k3.cache_config import _get_kimi_k3_dspark_mixed_kv_cache_groups
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_cache_config,
     paired_sfa_cache_groups,

@@ -208,4 +208,3 @@ class NPUCommunicator(DeviceCommunicatorBase):
             return self.quantized_ar.all_reduce(input_)
         # vLLM registers all_reduce as an out-of-place custom op.
         return super().all_reduce(input_.clone())
-

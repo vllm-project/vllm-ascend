@@ -2803,6 +2803,7 @@ def test_sp_multistream_down_projection_overlaps_combine_and_orders_reduce_scatt
     parallel_mode,
     early_reduce_scatter,
 ):
+    """Down projection overlaps routed combine while reduction waits for both."""
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.layer = SimpleNamespace(
         gate_up_proj=SimpleNamespace(),

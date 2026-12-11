@@ -342,7 +342,12 @@ class FlashNgramHashState(UpstreamFlashNgramHashState):
             return
         self.prepare_batch_hashes(input_ids, lookback, starts, output)
 
-    def prepare_batch_hashes(self, input_ids, lookback, query_start_loc, output):
+    def prepare_batch_hashes(self, input_ids, lookback, query_start_loc, output, *, use_graph=False):
+        """Only opt into graph caching for executor-owned, address-stable output views.
+
+        Dynamic outputs must stay eager: each cached graph retains its output,
+        preventing allocator reuse and growing the address-keyed cache per call.
+        """
         if self.layout.lookup_table is None:
             raise ValueError("Missing checkpoint Engram token map")
         if lookback is None or lookback.shape[1] != self.lookback_depth:
@@ -355,7 +360,7 @@ class FlashNgramHashState(UpstreamFlashNgramHashState):
             and len(query_start_loc) > 1
             and max(np.diff(query_start_loc), default=0) <= 6
         ):
-            if input_ids.device.type == "npu" and output.device.type == "npu":
+            if use_graph and input_ids.device.type == "npu" and output.device.type == "npu":
                 graphs = getattr(self, "_decode_hash_graphs", None)
                 if graphs is None:
                     self._decode_hash_graphs = graphs = {}
@@ -627,11 +632,7 @@ class FlashEmbedding(nn.Module):
             leaf = "scale"
         else:
             expected = (self.num_embeddings, self.dim) if is_weight else (self.num_embeddings,)
-            dtypes = (
-                (torch.bfloat16, torch.float8_e4m3fn, torch.int8)
-                if is_weight
-                else (torch.bfloat16,)
-            )
+            dtypes = (torch.bfloat16, torch.float8_e4m3fn, torch.int8) if is_weight else (torch.bfloat16,)
             storage_dtype = torch.uint8 if value.dtype == torch.float8_e4m3fn else value.dtype
             leaf = "weight" if is_weight else "weight_scale_inv"
         if tuple(value.shape) != expected or value.dtype not in dtypes:
