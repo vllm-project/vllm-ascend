@@ -134,12 +134,11 @@ def dsv41_decoder_replay_forward(
     forward_context = get_forward_context()
     replay = forward_context.no_compile_layers[layer_name]
     states = (hidden_states, pre_mix, positions, input_ids)
-    # Compact the mask with the same row selection as the routing IDs.
-    outputs = (
-        replay(*states, num_late_aux=num_late_aux)
-        if image_token_mask is None
-        else replay(*states, image_token_mask, num_late_aux=num_late_aux)
-    )
+    if getattr(replay, "skip_decoder", False):
+        outputs = replay(*states, num_late_aux=num_late_aux)
+    else:
+        # Compact the mask with the same row selection as the routing IDs.
+        outputs = replay(*states) if image_token_mask is None else replay(*states, image_token_mask)
     if len(outputs) - 2 != num_late_aux:
         raise RuntimeError(f"Decoder replay returned {len(outputs) - 2} auxiliary outputs, expected {num_late_aux}")
     return list(outputs)

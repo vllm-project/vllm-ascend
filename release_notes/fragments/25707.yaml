@@ -1,0 +1,12 @@
+pr: 25707
+entries:
+  - category: performance
+    text: >-
+      DeepSeek-V4.1 models running eager PCP=1 chunked prefill with bounded SWA
+      decoder replay (`--swa-bounded-replay`) now trim non-final prefill chunks
+      outside the prompt's trailing `2 * sliding_window` tokens and skip decoder
+      layers when all active DP replicas agree (including default Mooncake Pull
+      prefill producers), reducing per-chunk prefill work without configuration
+      changes.
+    model: DeepSeek-V4.1-Flash
+    hardware: [A2, A3, A5]

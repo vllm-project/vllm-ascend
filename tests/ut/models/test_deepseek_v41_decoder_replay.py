@@ -333,7 +333,7 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
 
 
 @pytest.mark.parametrize("num_late_aux", [0, 3])
-def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(num_late_aux):
+def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(monkeypatch, num_late_aux):
     written: list[list[int]] = []
     replay = replay_mod.AscendDecoderReplayLayers(
         2,
@@ -342,10 +342,11 @@ def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(num_late_aux):
         write_batch_kv=lambda _h, _m, pos, _ids: written.append(pos.tolist()),
     )
     replay.skip_decoder = True
+    monkeypatch.setattr(replay_mod, "get_forward_context", lambda: SimpleNamespace(no_compile_layers={"r": replay}))
     hidden, pre_mix, pos = torch.ones(4, 2, 3), torch.ones(4, 2), torch.arange(4)
 
-    out_hidden, out_mix, *late_aux = replay(
-        hidden, pre_mix, pos, pos, torch.zeros(4, dtype=torch.bool), num_late_aux=num_late_aux
+    out_hidden, out_mix, *late_aux = replay_mod.dsv41_decoder_replay_forward(
+        hidden, pre_mix, pos, pos, num_late_aux, "r", torch.zeros(4, dtype=torch.bool)
     )
 
     assert written == [[0, 1, 2, 3]]
