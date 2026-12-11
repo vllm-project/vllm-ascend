@@ -91,7 +91,7 @@ The native C8 NPU gather test uses six-query and 2048-candidate shapes, physical
 page permutations, FP8 block scales, BF16 rotary fields and all-padding rows:
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_native_c8_cache.py
+pytest -sv tests/e2e/pull_request/one_card/ops/test_hy4_native_c8_cache.py
 ```
 
 All four operator cases passed on the composed snapshot. Whole-model accuracy,

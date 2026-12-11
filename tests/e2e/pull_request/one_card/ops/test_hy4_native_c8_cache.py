@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Check packed HY4 C8 pages independently of target-model dependencies."""
 
 import pytest
 import torch
