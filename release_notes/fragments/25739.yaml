@@ -1,0 +1,8 @@
+pr: 25739
+entries:
+  - category: performance
+    text: >-
+      Enabled tuning_config=[0, 0, -1] for large-batch W4A8 MoE GMM2 (>= 6,145
+      routed rows) on Ascend A2, improving DeepSeek V4.1 Flash prefill
+      throughput by 2.6%-4.1% across dp8ep8 and dp4pcp2ep8 (trading 0.42-0.84
+      GiB of extra activation workspace at 8,192 batched tokens).
