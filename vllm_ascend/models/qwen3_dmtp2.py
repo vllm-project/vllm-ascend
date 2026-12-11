@@ -389,6 +389,8 @@ class DMTP2Qwen3ForCausalLM(DFlash2Qwen3ForCausalLM):
             raise ValueError(f"T1 residual draft is missing weights: {sorted(missing)}")
         if any(name.startswith(("mtp.", "mtp_layers.")) for name in draft):
             raise ValueError("Standalone T1 residual draft must use the target's native MTP weights")
+        # Qwen3_5MultiTokenPredictor returns the model parameter names after
+        # checkpoint mapping and packing, which match named_parameters() below.
         loaded = self.mtp.load_weights(target_mtp_weights(*self.mtp_source))
         expected = {name for name, _ in self.mtp.named_parameters() if not name.startswith("embed_tokens.")}
         if missing := expected - loaded:

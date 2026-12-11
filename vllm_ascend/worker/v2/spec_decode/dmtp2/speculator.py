@@ -352,7 +352,7 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
                 input_batch.input_ids[:num_tokens],
                 input_batch.positions[:num_tokens],
                 mtp_input[:num_tokens],
-                input_batch.query_start_loc[1 : num_reqs + 1] - 1,
+                input_batch.logits_indices[:num_reqs],
                 attn_metadata=None,
                 slot_mappings=None,
             )
