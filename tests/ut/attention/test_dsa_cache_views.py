@@ -84,7 +84,7 @@ def test_dsa_build_kv_cache_unwraps_tuple_component_views():
     idx_scale = torch.zeros(2, 1)
 
     assert unfold_kvcache((swa,)) is swa
-    assert unfold_kvcache([[(swa,)]]) is swa
+    assert unfold_kvcache(((swa,),)) is swa
     assert unfold_kvcache((idx_k, idx_scale)) == (idx_k, idx_scale)
 
     layer = SimpleNamespace(
