@@ -4,6 +4,8 @@
 Initial scope: BF16 TND queries, PA_BSND shared KV, one query/request,
 sparse_mode=3, attention_mode=2, sparse_block_size=1. No CPU tensor reads.
 """
+import threading
+
 import torch
 import math
 import triton
@@ -240,6 +242,27 @@ def sparse_flash_attention_v3(*, query, key, value, sparse_indices, scale_value,
     return (output, None, None) if stats_out is None else (output, *stats_out)
 
 
+
+_scratch_local = threading.local()
+
+
+def _split_workspace(query, splits, capacity):
+    shape = (splits, capacity, query.shape[1])
+    make = lambda: (torch.empty((*shape, query.shape[2]), device=query.device, dtype=torch.float32),
+                    torch.empty(shape, device=query.device, dtype=torch.float32),
+                    torch.empty(shape, device=query.device, dtype=torch.float32))
+    # Graph replay may run on another stream. Capture owns its allocations.
+    if torch.npu.is_current_stream_capturing():
+        return make()
+    stream = torch.npu.current_stream(query.device)
+    key = (query.device, stream.npu_stream, splits, query.shape[1], query.shape[2])
+    entry = getattr(_scratch_local, "last", None)
+    if entry is None or entry[0] != key or entry[1] < capacity:
+        entry = (key, capacity, make())
+        _scratch_local.last = entry
+    return entry[2]
+
+
 def unified_attention(*, query, query_rope, key, key_rope, sparse_indices, block_table,
               cumulative, sequence, scale, splits, decode, prefill, concatenate, record,
               query_tile=256, return_softmax_lse=False):
@@ -254,13 +277,7 @@ def unified_attention(*, query, query_rope, key, key_rope, sparse_indices, block
     table = block_table
     if query_tile < 1:
         raise ValueError('Positive query tile required')
-    # Per-call, same-stream scratch only: never cache across invocations.
-    workspace = None
-    if tokens > query_tile and splits > 1:
-        shape = (splits, query_tile, query.shape[1])
-        workspace = (torch.empty((*shape, query.shape[2]), device=query.device, dtype=torch.float32),
-                     torch.empty(shape, device=query.device, dtype=torch.float32),
-                     torch.empty(shape, device=query.device, dtype=torch.float32))
+    workspace = _split_workspace(query, splits, min(tokens, query_tile)) if splits > 1 else None
     stats = None
     if return_softmax_lse:
         stats = tuple(torch.empty((1, tokens, query.shape[1]), device=query.device, dtype=torch.float32)
