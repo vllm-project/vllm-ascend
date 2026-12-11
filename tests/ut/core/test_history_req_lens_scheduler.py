@@ -141,10 +141,10 @@ def test_recorded_ids_guard_evicts_oldest():
             SimpleNamespace(request_id=f"r{i}", prompt_token_ids=[i], num_output_tokens=i),
         )
 
-    # r0 fell out of the 16-entry guard window and records again;
-    # r1 is still guarded and must be skipped.
+    # r0 fell out of the 16-entry guard window and records again; the
+    # re-record itself evicts r1 (FIFO), so r2 must still be guarded.
     db.record_request("r0", SimpleNamespace(request_id="r0", prompt_token_ids=[0], num_output_tokens=0))
-    db.record_request("r1", SimpleNamespace(request_id="r1", prompt_token_ids=[1], num_output_tokens=1))
+    db.record_request("r2", SimpleNamespace(request_id="r2", prompt_token_ids=[2], num_output_tokens=2))
 
     assert db.record_count == 18
 
