@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen4 model eligibility and ownership of the MTP cache configuration.
+"""Qwen4 model eligibility selectors for GDN RecoverSSM.
 
 Keep this module free of worker/operator imports: platform validation runs
 before NPU workers and their custom operators are initialized.
 """
 
 from collections.abc import Sequence
-from copy import copy
 from typing import Any
 
 # Must stay 1:1 aligned with architectures registered to vllm_ascend.models.qwen4_exp
@@ -47,18 +46,3 @@ def is_qwen4_exp_gdn_model(config: Any) -> bool:
     if getattr(hf_text, "model_type", None) not in QWEN4_GDN_TEXT_MODEL_TYPES:
         return False
     return any(name in QWEN4_GDN_ARCHITECTURES for name in _iter_config_architectures(model))
-
-
-def isolate_qwen4_exp_mtp_cache_config(config: Any) -> None:
-    spec = getattr(config, "speculative_config", None)
-    model = getattr(config, "model_config", None)
-    if (
-        getattr(config.cache_config, "use_replayssm", False)
-        and model is not None
-        and spec is not None
-        and model is getattr(spec, "draft_model_config", None)
-        and any(name in QWEN4_MTP_ARCHITECTURES for name in _iter_config_architectures(model))
-    ):
-        config.cache_config = copy(config.cache_config)
-        config.cache_config.use_replayssm = False
-        config.cache_config.use_kda_recoverssm = False

@@ -821,12 +821,9 @@ class NPUWorker(GPUWorker):
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             with set_current_vllm_config(self.vllm_config):
                 self.model_runner.profile_run(randomize_inputs=randomize_inputs)
-            from vllm_ascend.worker.v2.model_states import reserve_model_state_extra_graph_memory
-
-            kv_cache_memory_bytes = reserve_model_state_extra_graph_memory(self, kv_cache_memory_bytes)
             logger.info(
                 "Initial free memory %.2f GiB, reserved %.2f GiB for KV Cache "
-                "after any GDN graph reservation from kv_cache_memory_bytes, skipping memory profiling. "
+                "as specified by kv_cache_memory_bytes, skipping memory profiling. "
                 "This does not respect the gpu_memory_utilization config. "
                 "Only use kv_cache_memory_bytes when you want manual control of "
                 "KV cache memory size. If OOM'ed, check the difference of initial "
@@ -887,11 +884,6 @@ class NPUWorker(GPUWorker):
             "isolate vLLM in its own container."
         )
         self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
-        from vllm_ascend.worker.v2.model_states import reserve_model_state_extra_graph_memory
-
-        self.available_kv_cache_memory_bytes = reserve_model_state_extra_graph_memory(
-            self, self.available_kv_cache_memory_bytes
-        )
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
             self.available_kv_cache_memory_bytes,
         )
@@ -1160,10 +1152,7 @@ class NPUWorker(GPUWorker):
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
-            from vllm_ascend.worker.v2.model_states import capture_model_state_extra_graphs
-
             npugraph_memory_bytes = self.model_runner.capture_model()
-            npugraph_memory_bytes += capture_model_state_extra_graphs(self.model_runner)
 
         if not self.model_runner.is_pooling_model:
             # Warm up sampler buffers at max batch after capture_model() empty_cache (vllm#62560).

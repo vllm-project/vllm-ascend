@@ -119,6 +119,7 @@ def resolve_tilelang_ops(contract):
 class GDNRecoverSSMOps:
     verify: Callable[..., torch.Tensor]
     bind_commit: Callable[..., Callable[..., None]] | None = None
+    register_warmup: Callable[..., None] | None = None
 
 
 def bind_commit(ctx: Any, binder: Callable[..., Callable[..., None]]) -> Callable[..., None]:
@@ -144,7 +145,11 @@ def load_gdn_recoverssm_backend(contract: Any) -> GDNRecoverSSMOps:
 
         return GDNRecoverSSMOps(gdn_recoverssm_verify)
     kernels = resolve_tilelang_ops(contract)
-    return GDNRecoverSSMOps(verify=kernels.verify, bind_commit=partial(bind_commit, binder=kernels.bind_commit))
+    return GDNRecoverSSMOps(
+        verify=kernels.verify,
+        bind_commit=partial(bind_commit, binder=kernels.bind_commit),
+        register_warmup=getattr(kernels, "register_warmup", None),
+    )
 
 
 def initialize_gdn_recoverssm_layers(
@@ -186,3 +191,64 @@ def initialize_gdn_recoverssm_layers(
         layer._gdn_recoverssm_verify = ops.verify
         layer._gdn_recoverssm_bind_commit = ops.bind_commit
     return ops
+
+
+def register_gdn_recoverssm_warmup(
+    vllm_config: Any,
+    kv_cache_config: Any,
+    block_tables: Any,
+) -> None:
+    """Register reachable TileLang GDN RecoverSSM compile keys with JitWarmupRegistry.
+
+    Called from the model state's ``initialize_kv_cache`` hook while the
+    runner's ``jit_warmup_registry`` window is active and packed Mamba pools have
+    their final strides.
+    """
+    del block_tables
+    if not uses_tilelang_gdn_recovery(vllm_config):
+        return
+    from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMLayerCache
+    from vllm_ascend.utils import get_mamba_cache_mode
+
+    forward_ctx = vllm_config.compilation_config.static_forward_context
+    capacity = int(vllm_config.scheduler_config.max_num_seqs)
+    align = get_mamba_cache_mode(vllm_config.cache_config) == "align"
+    spec_query_len = int(vllm_config.speculative_config.num_speculative_tokens) + 1
+
+    for group in kv_cache_config.kv_cache_groups:
+        gdn_layers = [
+            forward_ctx[name]
+            for name in group.layer_names
+            if name in forward_ctx and getattr(forward_ctx[name], "use_gdn_recoverssm", False)
+        ]
+        if not gdn_layers:
+            continue
+        first_layer = gdn_layers[0]
+        if not getattr(first_layer, "kv_cache", None):
+            continue
+        ops = getattr(first_layer, "_gdn_recoverssm_ops", None)
+        register_ops = getattr(ops, "register_warmup", None)
+        if not callable(register_ops):
+            continue
+        caches = [GDNRecoverSSMLayerCache.from_layer(layer) for layer in gdn_layers]
+        first_cache = caches[0]
+        conv_dim_strides = {cache.conv.stride(1) for cache in caches}
+        conv_shared_dim_stride = next(iter(conv_dim_strides)) if len(conv_dim_strides) == 1 else None
+        conv_history_len = first_cache.conv.shape[2] - (spec_query_len - 1)
+        block_size = int(getattr(group.kv_cache_spec, "block_size", 1)) if align else 1
+        a_log = getattr(first_layer, "A_log", None)
+        dt_bias = getattr(first_layer, "dt_bias", None)
+        register_ops(
+            a_log_dtype=a_log.dtype if isinstance(a_log, torch.Tensor) else torch.float32,
+            dt_bias_dtype=dt_bias.dtype if isinstance(dt_bias, torch.Tensor) else torch.bfloat16,
+            checkpoint_stride=tuple(first_cache.checkpoint.stride()),
+            replay_stride=tuple(first_cache.replay.stride()),
+            conv_dtype=first_cache.conv.dtype,
+            conv_channels=int(first_cache.conv.shape[1]),
+            conv_history_len=int(conv_history_len),
+            conv_shared_dim_stride=conv_shared_dim_stride,
+            num_layers=len(gdn_layers),
+            capacity=capacity,
+            align=align,
+            block_sizes=(block_size,) if align else (),
+        )
