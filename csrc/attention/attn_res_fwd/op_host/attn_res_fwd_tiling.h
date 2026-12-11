@@ -57,10 +57,15 @@ protected:
     ge::graphStatus PostTiling() override;
 
 protected:
+    template <size_t OutputCount>
+    ge::graphStatus GetShapeAttrsInfoImpl(const char *opType);
     void InitCompileInfo();
     void PrintTilingData();
+    template <size_t OutputCount>
     ge::graphStatus CheckContext();
+    template <size_t OutputCount>
     ge::graphStatus AnalyzeDtype();
+    template <size_t OutputCount>
     ge::graphStatus AnalyzeShapes();
     ge::graphStatus GetNormEps();
     ge::graphStatus GetNeedBackward();

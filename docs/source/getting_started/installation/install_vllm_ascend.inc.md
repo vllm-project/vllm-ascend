@@ -1,8 +1,9 @@
-First, install the system dependencies for the container operating system and configure the pip mirror.
+First, install the system dependencies for the Container operating system and configure the pip mirror.
 
 For Ubuntu:
 
 <!-- doctest: installation-common-prerequisites-ubuntu -->
+
 ```bash
 sed -i 's|ports.ubuntu.com|mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list
 apt-get update -y && apt-get install -y gcc g++ cmake ninja-build libnuma-dev wget git curl jq
@@ -13,6 +14,7 @@ pip config set global.index-url "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/s
 For openEuler:
 
 <!-- doctest: installation-common-prerequisites-openeuler -->
+
 ```bash
 yum update -y && yum install -y gcc g++ cmake ninja-build numactl-devel wget git curl jq patch
 
@@ -34,6 +36,7 @@ Choose one of the following methods to install `vllm` and `vllm-ascend`. PyTorch
     This installation method currently supports only **A2** builds and does not automatically support A3, Atlas 300I Duo, Atlas 200I Pro, or 950DT Products. For other hardware, use a prebuilt image, the uv installation, or a source installation.
 
     <!-- doctest: installation-pip-install -->
+
     ```bash
     VLLM_TARGET_DEVICE=empty \
     VLLM_VERSION_OVERRIDE={{ release_vllm_version }} \
@@ -57,6 +60,7 @@ Choose one of the following methods to install `vllm` and `vllm-ascend`. PyTorch
     Check the device build type:
 
     <!-- doctest: installation-pip-device-check -->
+
     ```bash
     python - <<'PY'
     from vllm_ascend._build_info import __device_type__
@@ -71,6 +75,7 @@ Choose one of the following methods to install `vllm` and `vllm-ascend`. PyTorch
     WheelNext selects a vLLM Ascend wheel that matches the hardware from the variant index. First, install and verify `uv`:
 
     <!-- doctest: installation-uv-bootstrap -->
+
     ```bash
     # Install the WheelNext build of uv. This command patches the installer to skip its checksum verification, so run it only on a trusted network.
     curl -LsSf https://astral.sh/uv/install.sh | sed 's/verify_checksum "$_file"/true/' | INSTALLER_DOWNLOAD_URL=https://wheelnext.astral.sh sh
@@ -78,6 +83,7 @@ Choose one of the following methods to install `vllm` and `vllm-ascend`. PyTorch
     ```
 
     <!-- doctest: installation-uv-install -->
+
     ```bash
     # Install vllm-project/vllm. The installed version is {{ release_vllm_version }}.
     VLLM_TARGET_DEVICE=empty \
@@ -102,6 +108,7 @@ Choose one of the following methods to install `vllm` and `vllm-ascend`. PyTorch
     Check the device build type:
 
     <!-- doctest: installation-uv-device-check -->
+
     ```bash
     python - <<'PY'
     from vllm_ascend._build_info import __device_type__
@@ -118,6 +125,7 @@ Choose one of the following methods to install `vllm` and `vllm-ascend`. PyTorch
     Install vLLM first, then install vLLM Ascend:
 
     <!-- doctest: installation-source-install -->
+
     ```bash
     # Install vLLM.
     git clone --depth 1 --branch {{ vllm_version }} https://github.com/vllm-project/vllm
@@ -171,6 +179,7 @@ After completing any of the three installation methods, install the kernel packa
     The following example installs FLA NPU for A2:
 
     <!-- doctest: installation-post-standard -->
+
     ```bash
     pip uninstall -y triton triton-ascend
 
@@ -187,7 +196,7 @@ After completing any of the three installation methods, install the kernel packa
 
         For A3, replace `flash-linear-attention-npu-a2` with `flash-linear-attention-npu-a3`. For 950DT Products (A5), use `flash-linear-attention-npu-a5` instead. Keep the same version; pip selects the wheel for your host architecture automatically.
 
-        These packages require glibc 2.34 or later and a libstdc++ runtime providing `GLIBCXX_3.4.29`.
+        These packages require Glibc 2.34 or later and a libstdc++ runtime providing `GLIBCXX_3.4.29`.
 
     ??? note "Can community Triton and Triton Ascend coexist?"
 
