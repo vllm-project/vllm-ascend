@@ -28,6 +28,7 @@ def _get_vectorcore_num() -> int:
         init_device_properties_triton()
         return int(get_vectorcore_num())
 
+
 _FUSED_INDEX_HEAD_DIM = 128
 _FUSED_ROPE_DIM = 64
 _FUSED_MROPE_SECTIONS = (11, 11, 10)
@@ -221,10 +222,18 @@ def _pool_qsa_group(
         )
         if all_from_current:
             # Fuse all COMPRESS_RATIO contiguous current-batch rows into one
-            # 1D DMA burst (e.g. 4 * 128 = 512 BF16 = 1 KiB) and reduce.
+            # 1D DMA burst (e.g. 4 * 128 = 512 BF16 = 1 KiB), then fold in strict
+            # left-to-right FP32 order for bit-exact parity with per-slot pooling.
             BURST_ELEMS: tl.constexpr = COMPRESS_RATIO * BLOCK_D
             burst = tl.load(raw_keys_ptr + base_row * raw_row_stride + tl.arange(0, BURST_ELEMS)).to(tl.float32)
-            accumulator = tl.sum(burst.reshape(COMPRESS_RATIO, BLOCK_D), axis=0)
+            accumulator = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            for group_offset in tl.static_range(COMPRESS_RATIO):
+                accumulator += extract_slice(
+                    burst,
+                    offsets=(group_offset * BLOCK_D,),
+                    sizes=(BLOCK_D,),
+                    strides=(1,),
+                )
         else:
             accumulator = _pool_qsa_group_per_slot(
                 raw_keys_ptr,

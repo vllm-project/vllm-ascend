@@ -101,9 +101,7 @@ def _apply_qsa_norm_rope_2d(
     normalized = (values * reciprocal_std[:, None] * weight[None, :]).to(tl.bfloat16)
 
     first = extract_slice(normalized, offsets=(0, 0), sizes=(TILE_ROWS, HALF_ROPE_DIM), strides=(1, 1))
-    second = extract_slice(
-        normalized, offsets=(0, HALF_ROPE_DIM), sizes=(TILE_ROWS, HALF_ROPE_DIM), strides=(1, 1)
-    )
+    second = extract_slice(normalized, offsets=(0, HALF_ROPE_DIM), sizes=(TILE_ROWS, HALF_ROPE_DIM), strides=(1, 1))
     first_cos = (first * cos_row).to(tl.bfloat16)
     second_sin = (second * sin_row).to(tl.bfloat16)
     second_cos = (second * cos_row).to(tl.bfloat16)
@@ -111,9 +109,7 @@ def _apply_qsa_norm_rope_2d(
     rotated_first = (first_cos - second_sin).to(tl.bfloat16)
     rotated_second = (second_cos + first_sin).to(tl.bfloat16)
 
-    output = insert_slice(
-        normalized, rotated_first, offsets=(0, 0), sizes=(TILE_ROWS, HALF_ROPE_DIM), strides=(1, 1)
-    )
+    output = insert_slice(normalized, rotated_first, offsets=(0, 0), sizes=(TILE_ROWS, HALF_ROPE_DIM), strides=(1, 1))
     return insert_slice(
         output, rotated_second, offsets=(0, HALF_ROPE_DIM), sizes=(TILE_ROWS, HALF_ROPE_DIM), strides=(1, 1)
     )
@@ -282,9 +278,7 @@ def _qsa_rmsnorm_mrope_kernel(
                 .to(tl.float32)
                 .reshape(TILE_ROWS, HEAD_DIM)
             )
-            output = _apply_qsa_norm_rope_2d(
-                values, weight, cos_row, sin_row, TILE_ROWS, HEAD_DIM, HALF_ROPE_DIM, EPS
-            )
+            output = _apply_qsa_norm_rope_2d(values, weight, cos_row, sin_row, TILE_ROWS, HEAD_DIM, HALF_ROPE_DIM, EPS)
             tl.store(
                 output_token + flat_offsets,
                 output.reshape(FLAT_SIZE).to(output_ptr.dtype.element_ty),
@@ -353,9 +347,7 @@ def _qsa_rmsnorm_mrope_kernel(
                         .to(tl.float32)
                         .reshape(1, BLOCK_DIM)
                     )
-                    output = _apply_qsa_norm_rope_2d(
-                        values, weight, cos_row, sin_row, 1, HEAD_DIM, HALF_ROPE_DIM, EPS
-                    )
+                    output = _apply_qsa_norm_rope_2d(values, weight, cos_row, sin_row, 1, HEAD_DIM, HALF_ROPE_DIM, EPS)
                     tl.store(
                         output_token + head_idx * out_head_stride + offsets,
                         output.reshape(BLOCK_DIM).to(output_ptr.dtype.element_ty),
@@ -422,9 +414,7 @@ def triton_qsa_rmsnorm_mrope(
     # (e.g. H=1 -> BLOCK_T=8, H=4 -> BLOCK_T=4) while keeping BLOCK_T
     # independent of num_tokens so serving never recompiles on batch changes.
     max_block_t = 8
-    cos_sin_tokens_contiguous = positions is not None or (
-        cos_sin.stride(-2) == rope_dim and cos_sin.stride(-1) == 1
-    )
+    cos_sin_tokens_contiguous = positions is not None or (cos_sin.stride(-2) == rope_dim and cos_sin.stride(-1) == 1)
     tokens_contiguous = flat_heads and tensor.stride(0) == token_elements and cos_sin_tokens_contiguous
     block_t = min(max_flat_elements // token_elements, max_block_t) if tokens_contiguous else 1
     split_heads = (not flat_heads) and num_heads > 1 and num_tokens < core_num

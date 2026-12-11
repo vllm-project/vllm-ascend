@@ -51,7 +51,7 @@ class _NpuTensorView:
 
 
 def _ensure_triton_math_helpers(monkeypatch: pytest.MonkeyPatch, module: object) -> None:
-    triton_obj = getattr(module, "triton")
+    triton_obj = module.triton
     if not hasattr(triton_obj, "next_power_of_2") or not hasattr(triton_obj, "cdiv"):
         monkeypatch.setattr(
             module,

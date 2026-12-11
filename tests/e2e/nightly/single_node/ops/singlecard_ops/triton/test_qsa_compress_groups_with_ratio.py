@@ -158,3 +158,73 @@ def test_compress_qsa_groups_row_counts_reuse_compilation(monkeypatch: pytest.Mo
         qsa_compress_groups_with_ratio(*args, norm_weight=weight, rotary_cache=rotary, compressed_cache=cache)
         torch.npu.synchronize()
         assert len(compile_events) == 1, (chunk, compile_events)
+
+
+@torch.inference_mode()
+def test_compress_burst_and_per_slot_match_sequential_fp32_fold() -> None:
+    torch.manual_seed(7)
+    width, ring_size = 128, 4
+    # Adversarial ratio-4 sequence: left-to-right FP32 fold yields +/-2**-28,
+    # whereas pairwise reassociation can yield 0 or +/-2**-27.
+    lane_vals = torch.tensor([1.0, 2.0**-26, -1.0, 2.0**-26], dtype=torch.bfloat16, device="npu")
+    group_rows = torch.empty((4, 1, width), dtype=torch.bfloat16, device="npu")
+    group_rows[:, :, 0::2] = lane_vals[:, None, None]
+    group_rows[:, :, 1::2] = -lane_vals[:, None, None]
+
+    expected_pooled = torch.empty((1, 1, width), dtype=torch.bfloat16, device="npu")
+    expected_pooled[:, :, 0::2] = 2.0**-28
+    expected_pooled[:, :, 1::2] = -(2.0**-28)
+
+    table = torch.zeros((1, 1), dtype=torch.int32, device="npu")
+    weight = torch.randn(width, dtype=torch.bfloat16, device="npu")
+    rotary = torch.randn(64, 64, dtype=torch.bfloat16, device="npu")
+
+    def _build_case(mode: str):
+        ring = torch.zeros((1, ring_size, 1, width), dtype=torch.bfloat16, device="npu")
+        if mode == "burst":
+            raw = group_rows.contiguous()
+            end = torch.arange(4, 8, dtype=torch.int64, device="npu")
+            slots = torch.tensor([-1, -1, -1, 0], dtype=torch.int64, device="npu")
+        elif mode == "strided":
+            raw_backing = torch.zeros((4, 1, width + 32), dtype=torch.bfloat16, device="npu")
+            raw_backing[:, :, :width] = group_rows
+            raw = raw_backing[:, :, :width]
+            end = torch.arange(4, 8, dtype=torch.int64, device="npu")
+            slots = torch.tensor([-1, -1, -1, 0], dtype=torch.int64, device="npu")
+        else:
+            ring[0, 0] = group_rows[0]
+            ring[0, 1] = group_rows[1]
+            raw = group_rows[2:].contiguous()
+            end = torch.tensor([6, 7], dtype=torch.int64, device="npu")
+            slots = torch.tensor([-1, 0], dtype=torch.int64, device="npu")
+        rows = raw.shape[0]
+        pos_rows = torch.stack((end, end + 11, end + 23), dim=-1).view(rows, 1, 3)
+        owners = torch.zeros(rows, dtype=torch.int32, device="npu")
+        starts = torch.tensor([0, rows], dtype=torch.int32, device="npu")
+        rope = torch.zeros((1, ring_size, 1, 3), dtype=torch.int64, device="npu")
+        if mode == "chunk_boundary":
+            rope[0, 0, 0] = torch.tensor([4, 15, 27], dtype=torch.int64, device="npu")
+            rope[0, 1, 0] = torch.tensor([5, 16, 28], dtype=torch.int64, device="npu")
+        return (raw, pos_rows, ring, table, owners, starts, end, slots, 4, rope)
+
+    pooled_outputs = []
+    fused_outputs = []
+    for mode in ("burst", "strided", "chunk_boundary"):
+        args = _build_case(mode)
+        unfused_res = qsa_compress_groups_with_ratio(*args)
+        assert unfused_res is not None
+        pooled, _ = unfused_res
+        torch.testing.assert_close(pooled[-1:], expected_pooled, rtol=0, atol=0)
+        pooled_outputs.append(pooled[-1:].clone())
+
+        expected_cache = torch.full((2, 2, 1, width), 17, dtype=torch.bfloat16, device="npu")
+        fused_cache = expected_cache.clone()
+        _unfused(args, weight, rotary, expected_cache)
+        qsa_compress_groups_with_ratio(*args, norm_weight=weight, rotary_cache=rotary, compressed_cache=fused_cache)
+        torch.testing.assert_close(fused_cache, expected_cache, rtol=0, atol=0)
+        fused_outputs.append(fused_cache[0, 0].clone())
+
+    for output in pooled_outputs[1:]:
+        torch.testing.assert_close(output, pooled_outputs[0], rtol=0, atol=0)
+    for output in fused_outputs[1:]:
+        torch.testing.assert_close(output, fused_outputs[0], rtol=0, atol=0)
