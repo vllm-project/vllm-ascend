@@ -157,6 +157,9 @@ runner_mapping:
     default: a5-4
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8\.py$:
     default: a5-4
+  # Directory name is historical; the A5 pool cases run on the 8-die runner.
+  tests/e2e/pull_request/four_card_a5:
+    default: a5-8
   tests/e2e/pull_request/one_card:
     default: a2-1
     310p: 310p-1
@@ -176,6 +179,12 @@ partition:
   a5-4:
     runner_label: linux-aarch64-a5-4
     count: 1
+  a5-8:
+    runner_label: linux-aarch64-a5-8
+    # The pool-watch cases each hold one eight-die pod for a cold DP load plus
+    # two A/B legs, so split them into three groups instead of stacking every
+    # file behind a single job timeout.
+    count: 3
   310p-1:
     runner_label: linux-aarch64-310p-1
     count: 2
