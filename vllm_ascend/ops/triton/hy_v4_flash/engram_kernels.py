@@ -271,6 +271,7 @@ def _flash_engram_mapped_rows_kernel(
     BLOCK: tl.constexpr,
     CHUNK: tl.constexpr,
     FP8: tl.constexpr,
+    INT8_GROUP: tl.constexpr,
 ):
     row = tl.program_id(0)
     token = row // LOCAL_HEADS
@@ -281,7 +282,14 @@ def _flash_engram_mapped_rows_kernel(
     offset = local_row % CHUNK
     cols = tl.arange(0, BLOCK)
     addr = tl.load(weight_ptrs + chunk)
-    if FP8:
+    if INT8_GROUP:
+        weight = addr.to(tl.pointer_type(tl.int8))
+        value = tl.load(weight + offset * WIDTH + cols, cols < WIDTH, other=0).to(tl.float32)
+        scales = tl.load(scale_ptrs + chunk).to(tl.pointer_type(tl.float32))
+        groups: tl.constexpr = WIDTH // INT8_GROUP
+        group_scale = tl.load(scales + offset * groups + cols // INT8_GROUP, cols < WIDTH, other=0)
+        value = value * group_scale
+    elif FP8:
         weight = addr.to(tl.pointer_type(tl.uint8))
         bits = tl.load(weight + offset * WIDTH + cols, cols < WIDTH, other=0)
         value = bits.to(tl.float8e4nv, bitcast=True).to(tl.float32)
@@ -291,8 +299,9 @@ def _flash_engram_mapped_rows_kernel(
     else:
         weight = addr.to(tl.pointer_type(tl.bfloat16))
         value = tl.load(weight + offset * WIDTH + cols, cols < WIDTH, other=0).to(tl.float32)
-    # A negative hash is a padded row. Write the mask with the gathered values.
-    tl.store(output + row * WIDTH + cols, tl.where(index >= 0, value, 0.0), cols < WIDTH)
+    # INT8 also masks rows outside the local TP shard, matching CPU group dequantization.
+    valid = (index >= vocab_start) & (index < vocab_end) if INT8_GROUP else index >= 0
+    tl.store(output + row * WIDTH + cols, tl.where(valid, value, 0.0), cols < WIDTH)
 
 
 @triton.jit
@@ -687,11 +696,16 @@ def gather_flash_engram_rows(
     chunk_rows,
     contiguous_bf16,
     out=None,
+    int8_group=0,
 ):
-    """Gather FP32 rows from HY4 host mappings into an optional graph buffer."""
+    """Gather BF16/FP8 rows or dequantize grouped INT8 host mappings to FP32."""
     from vllm_ascend.device.device_config import is_950
     from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
+    if int8_group is None or int8_group < 0 or (int8_group and width % int8_group):
+        raise ValueError("HY4 INT8 Engram group size must divide the row width")
+    if int8_group and (scale_ptrs is None or contiguous_bf16):
+        raise ValueError("HY4 INT8 Engram requires mapped FP32 group scales and INT8 storage")
     tokens, local_heads = hashes.size(0), head_end - head_start
     shape = (tokens, local_heads, width)
     if out is None:
@@ -755,7 +769,8 @@ def gather_flash_engram_rows(
             width,
             triton.next_power_of_2(width),
             chunk_rows,
-            scale_ptrs is not None,
+            scale_ptrs is not None and not int8_group,
+            int8_group,
         )
     return output
 

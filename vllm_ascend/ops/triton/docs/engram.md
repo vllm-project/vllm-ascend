@@ -240,7 +240,7 @@ DP sharing, checkpoint loading, host registration and mapping lifetimes.
 
 The hash algorithm XORs signed 64-bit token products and takes positive
 remainders in each head's prime bucket. Lookup resolves a TP-local row,
-converts BF16/FP8 storage to FP32 and preserves the caller's shard mask.
+converts BF16/FP8/groupwise INT8 storage to FP32 and preserves the caller's shard mask.
 Normalization and residual kernels retain the reference multiply/round order.
 These HY4 wrappers target Ascend 950; other hardware uses the tensor fallback.
 
@@ -255,9 +255,16 @@ These HY4 wrappers target Ascend 950; other hardware uses the tensor fallback.
 `flash_prefill_hash` writes request-local signed-int64 n-gram hashes into
 INT32 `[layers, tokens, heads]` output, retaining lookback, visual/dead-token
 and padding rules. `gather_flash_engram_rows` reads registered BF16 or FP8
-rows into FP32 `[tokens, local_heads, width]` output. Negative IDs produce zero rows; local indices are clamped
-to the owned vocabulary interval, matching the existing CPU table path. INT8 tables retain CPU group-scale
-dequantization; they do not use the BF16 UVA gather.
+rows into FP32 `[tokens, local_heads, width]` output. Negative IDs produce zero rows;
+BF16/FP8 indices are clamped to the owned vocabulary interval, matching the
+existing CPU table path. With `int8_group > 0`, the same wrapper reads INT8
+codes and FP32 group scales from separate read-only mappings and computes
+`float(code) * scale[row, column // int8_group]` on the NPU. INT8 IDs outside
+the local TP shard produce zero rows. Group size must divide row width, and
+both mappings must be available; otherwise the model keeps its CPU lookup.
+The wrapper accepts a contiguous FP32 output buffer without allocating a
+second output. Strided hash columns are packed before the launch; table
+row offsets retain 64-bit arithmetic across pointer chunks.
 
 HY4-specific lookup normalization, key/query gates and residual kernels retain
 the model's BF16 rounding boundaries and learned per-channel residual scales.
@@ -274,7 +281,14 @@ and read-only registration. BF16/INT8 NPU cases live in the corresponding
 
 ### Origin, constraints and tests
 
-The implementation is reused from #24524, with no kernel arithmetic changes.
+The BF16/FP8 implementation is reused from #24524. The INT8 extension adds
+on-device group dequantization in the existing mapped-row kernel while
+retaining the CPU multiply order. On Ascend 950DT, 32 operator cases passed:
+mapped INT8 matched the CPU reference exactly, including partial mappings,
+TP bounds above 2^31, group widths, output-buffer padding and pointer chunks;
+the existing BF16 cases also passed. Mapped INT8 tests prohibit calls into
+the CPU gather/dequantization functions. No throughput or ITL benefit is
+claimed from these correctness checks.
 Mapped tables and address tensors must stay alive until all NPU reads finish;
 the model owns registration cleanup. FP8 row scales and INT8 group scales
 remain distinct formats. Wrapper guards retain safe tensor lookup for

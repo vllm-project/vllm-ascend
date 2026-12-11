@@ -535,7 +535,7 @@ class FlashEmbedding(nn.Module):
         self.embedding.weight = nn.Parameter(
             self._allocate_storage(
                 (0,) if dtype is None else (rows, dim),
-                torch.uint8 if dtype == torch.float8_e4m3fn else torch.bfloat16,
+                torch.uint8 if dtype == torch.float8_e4m3fn else (dtype or torch.bfloat16),
                 "weight",
             ),
             requires_grad=False,
@@ -559,7 +559,10 @@ class FlashEmbedding(nn.Module):
 
     def _allocate_storage(self, shape, dtype, leaf):
         buffer: Any
-        read_only = self.map_decode_bf16 and leaf == "weight" and dtype == torch.bfloat16
+        map_int8 = (self.map_host_weight or self.map_decode_bf16) and (
+            (leaf == "weight" and dtype == torch.int8) or leaf == "scale"
+        )
+        read_only = map_int8 or (self.map_decode_bf16 and leaf == "weight" and dtype == torch.bfloat16)
         map_prefill_weight = self.map_host_weight and dtype != torch.int8 and leaf != "scale"
         map_weight = map_prefill_weight or read_only
         if self._shared_group is not None and shape[0]:
@@ -719,13 +722,51 @@ class FlashEmbedding(nn.Module):
         scales = scales.view(*codes.shape[:-2], width // group, 1)
         return (codes * scales).flatten(-2)
 
-    def _prefetch_int8(self, hashes):
+    def _prefetch_int8(self, hashes, *, out=None):
+        weight: Any = self._host_buffers.get("weight")
+        scale: Any = self._host_buffers.get("scale")
+        if (
+            hashes.device.type == "npu"
+            and getattr(weight, "ptrs", None) is not None
+            and getattr(scale, "ptrs", None) is not None
+        ):
+            from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import gather_flash_engram_rows
+
+            logger.info_once(
+                "HYV4 Flash INT8 Engram UVA: read-only weight/scale, group=%d local_heads=%d",
+                self.scale_group,
+                self.head_end - self.head_start,
+            )
+            return gather_flash_engram_rows(
+                hashes,
+                weight.ptrs,
+                scale.ptrs,
+                self.head_start,
+                self.head_end,
+                self.vocab_start,
+                self.vocab_end,
+                width=self.dim,
+                chunk_rows=CHUNK_ROWS,
+                contiguous_bf16=False,
+                int8_group=self.scale_group,
+                out=out,
+            )
         local_hashes = hashes[:, self.head_start : self.head_end]
         rows, flat_local = self.gather_rows(hashes)
         rows = self._dequant_int8(rows, flat_local)
         owned = (local_hashes >= self.vocab_start) & (local_hashes < self.vocab_end)
         rows = rows.masked_fill(~owned.unsqueeze(-1).to(rows.device), 0)
-        return rows.to(hashes.device)
+        rows = rows.to(hashes.device)
+        if out is not None:
+            if (
+                out.shape != rows.shape
+                or out.dtype != rows.dtype
+                or out.device != rows.device
+                or not out.is_contiguous()
+            ):
+                raise ValueError("HY4 mapped Engram output must be a contiguous FP32 tensor on the hash device")
+            return out.copy_(rows)
+        return rows
 
     @property
     def has_decode_bf16_mapping(self):
@@ -739,7 +780,7 @@ class FlashEmbedding(nn.Module):
 
     def prefetch_rows(self, hashes, *, out=None):
         if self.int8:
-            return self._prefetch_int8(hashes)
+            return self._prefetch_int8(hashes, out=out)
 
         from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import gather_flash_engram_rows
 

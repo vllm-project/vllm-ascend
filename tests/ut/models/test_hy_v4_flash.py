@@ -3,6 +3,7 @@
 
 import unittest
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -224,10 +225,13 @@ class TestHYV4Flash(unittest.TestCase):
 
         # Sparse target rows must be published at batch-global offsets and clear
         # stale trailing candidates before the draft reuses them.
-        layer.indexer = SimpleNamespace(
-            token_key_norm=nn.Identity(),
-            token_key_projection=_TupleLinear(3, 128, bias=False),
-            select=lambda hidden, query, positions, keys: positions[:, None],
+        layer.indexer = cast(
+            attention.FlashIndexPool,
+            SimpleNamespace(
+                token_key_norm=nn.Identity(),
+                token_key_projection=_TupleLinear(3, 128, bias=False),
+                select=lambda hidden, query, positions, keys: positions[:, None],
+            ),
         )
         layer.topk_snapshot = torch.full((3, 4), 999, dtype=torch.int64)
         cache.slots = torch.tensor([6, 4, 5])

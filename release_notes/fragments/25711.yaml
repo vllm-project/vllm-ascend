@@ -12,7 +12,9 @@ entries:
   - category: feature
     text: >-
       Support HY4 Flash BF16, FP8 and groupwise INT8 Engram tables with CPU
-      offload. Eligible BF16 and FP8 tables use mapped NPU lookup; same-node
+      offload. Eligible BF16, FP8 and groupwise INT8 tables use mapped NPU lookup;
+      INT8 tables and FP32 group scales use read-only mappings with dequantization
+      on the NPU. Same-node
       data-parallel replicas can share host tables with
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'.
     model: hy4-flash

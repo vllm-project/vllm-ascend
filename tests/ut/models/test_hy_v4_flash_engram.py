@@ -409,7 +409,8 @@ def test_private_mapped_table_registration_fallback(shared_embedding, monkeypatc
         (True, False, 2, torch.bfloat16, "uva"),
         (False, True, 1, torch.bfloat16, "ro"),
         (False, True, 2, torch.bfloat16, "ro"),
-        (False, True, 1, torch.int8, "pageable"),
+        (False, True, 1, torch.int8, "ro"),
+        (True, False, 2, torch.int8, "ro"),
         (False, True, 1, torch.float8_e4m3fn, "pageable"),
     ],
 )
@@ -446,7 +447,7 @@ def test_shared_storage_follows_mapping_requirements(
 
     def mapped_buffer(shape, dtype, device, group, buffer_name, module, *, read_only=False):
         assert group is shared_embedding and device.type == "npu"
-        assert buffer_name == "_host_weight" and module is embedding
+        assert buffer_name in ("_host_weight", "_host_scale") and module is embedding
         calls.append("ro" if read_only else "uva")
         # Use the real V4.1 allocation and ownership code with a CPU pointer table.
         buffer_cls = ReadOnlySharedUvaBuffer if read_only else SharedUvaBuffer
@@ -457,16 +458,36 @@ def test_shared_storage_follows_mapping_requirements(
     monkeypatch.setattr(engram, "PageableEngramBuffer", Buffer)
     embedding = engram.FlashEmbedding([3, 4], 2, None, True, True, map_host_weight=mapped, map_decode_bf16=decode_uva)
     embedding.load_weight("weight", torch.zeros(7, 2, dtype=dtype))
-    assert calls == [expected]
-    assert embedding.has_decode_bf16_mapping == (expected == "ro")
+    if dtype == torch.int8:
+        embedding.load_weight("scale", torch.ones(7, 1))
+    expected_fields = 2 if dtype == torch.int8 else 1
+    assert calls == [expected] * expected_fields
+    assert embedding.has_decode_bf16_mapping == (expected == "ro" and dtype == torch.bfloat16)
     if expected != "pageable":
-        assert flags == [npu.DeviceOperator.host_register_flags() | (0x8 if expected == "ro" else 0)]
+        assert flags == [npu.DeviceOperator.host_register_flags() | (0x8 if expected == "ro" else 0)] * expected_fields
         ptrs = embedding._host_buffers["weight"].ptrs
         assert dict(embedding.named_buffers())["_host_weight_ptrs"] is ptrs
         assert "_host_weight_ptrs" not in embedding.state_dict()
+        if dtype == torch.int8:
+            assert "_host_scale_ptrs" in dict(embedding.named_buffers())
         embedding.close_host_offload()
         assert "_host_weight_ptrs" not in dict(embedding.named_buffers())
+        assert "_host_scale_ptrs" not in dict(embedding.named_buffers())
         assert not embedding.has_decode_bf16_mapping
+
+
+def test_int8_storage_loads_group_scales_and_matches_cpu_lookup(monkeypatch):
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda: 0)
+    embedding = engram.FlashEmbedding([3, 4], 4, torch.int8, True)
+    codes = torch.arange(-14, 14, dtype=torch.int8).view(7, 4)
+    scales = torch.arange(1, 15).float().view(7, 2) / 8
+    embedding.load_weight("weight", codes)
+    embedding.load_weight("scale", scales)
+    hashes = torch.tensor([[2, 4], [-1, 3], [1, 6]])
+    expected = codes[torch.tensor([2, 0, 1])].float().view(3, 2, 2) * scales[torch.tensor([2, 0, 1]), :, None]
+    expected[1] = 0
+    torch.testing.assert_close(embedding.prefetch_rows(hashes), expected.view(3, 1, 4), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("buffer_cls", [engram.ReadOnlyHostUvaBuffer, engram.ReadOnlySharedUvaBuffer])

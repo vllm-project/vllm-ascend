@@ -12,7 +12,7 @@
 - IndexPool 复用上游张量数学；其 FP8 评分舍入属于模型算法，不是新增权重量化特性。
 - Engram 从 #24524 的 `a006d90a` 复用 BF16/FP8/INT8 分组表加载、TP 分片、同机 DP 共享表、CPU 查表、只读 BF16 UVA、FP8 UVA、哈希和门控算子。公共 attention metadata 经 HY4 本地接口转换，不修改公共 worker 或 DS 模型。
 - 公共 Engram 校验仅增加 HY4 架构分支，同机 DP 共享使用 HY4 自身加载逻辑；其他模型继续执行原校验。
-- eager 执行中的稳定表映射可直接复用 UVA 查表。INT8 表保留 CPU 按组反量化；不将 INT8 误发到 BF16 UVA 算子。共享表仍需 `--engram-config` 显式指定 `dp_shared_memory=true` 和同机 DP > 1。
+- eager 执行中的稳定表映射可直接复用 UVA 查表。INT8 表和 FP32 group scale 均使用只读映射，在 NPU 按组反量化为 FP32；只有两者映射齐全才进入此分支，否则保留 CPU 查表及反量化。共享表仍需 `--engram-config` 显式指定 `dp_shared_memory=true` 和同机 DP > 1。
 - VL 权重架构仅接通纯文本入口，图片和视频输入需要关闭。
 - 给独立 DFly 运行时暴露公共 cache-only KV 视图和逐 token Top-K 快照；不新增 KV 分配器或改变普通 attention 的数学计算。
 
@@ -56,8 +56,9 @@ W4 权重沿用同一模板，替换模型目录并添加 `--quantization ascend
 | CPU 数学与请求边界回归 | 已通过，实际命令及结果记录在 PR |
 | W4A8 真实权重加载及短文本生成 | 950DT TP4+EP4，AISBench 两条请求成功：正常中文回复，乘法回复 156 |
 | W4A4 真实权重加载及短文本生成 | 950DT TP4+EP4，AISBench 两条请求成功：正常中文回复，乘法回复 156 |
+| INT8 G16 Engram 权重加载及短文本生成 | 950DT TP4+EP4，AISBench 两条请求成功；日志确认 G16 只读 UVA 查表 |
 | FP8 权重端到端执行 | 待验证 |
-| BF16 UVA / INT8 分组反量化算子 | 真机 15 项通过 |
+| BF16 UVA / INT8 UVA、分组反量化及回退 | 真机 32 项通过；INT8 UVA 与 CPU 参考逐元素一致 |
 | 全模型精度与吞吐 | 待验证，不沿用完整功能 PR 的结果 |
 | 128K 输入和 C32 | 待验证 |
 | 图片、视频、PD、ACLGraph | 本次范围外 |
