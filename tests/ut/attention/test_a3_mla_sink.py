@@ -182,6 +182,17 @@ def test_multi_rank_selection_requires_split_dcp_implementation():
     assert sink.supports_a3_mla(impl, is_a3=True, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout)
 
 
+def test_dflash_window_rejects_dcp_with_split_provider(monkeypatch):
+    impl = selection_impl()
+    impl.use_dcp = True
+    impl.supports_split_query_dcp = True
+    impl.vllm_config.speculative_config.method = "dflash"
+    monkeypatch.setattr(sink, "version", lambda _: "0.5.1.post1")
+    assert not sink.supports_a3_mla(
+        impl, is_a3=True, is_draft=True, dflash_draft_window=True, supports_pd_layout=lambda _: True
+    )
+
+
 @pytest.mark.parametrize(
     "reason",
     [
@@ -669,23 +680,22 @@ def test_dspark_does_not_read_host_lengths_when_a3_selected(dcp):
         "AscendDSparkSpeculator",
         "_prepare_draft_dcp_metadata_inputs",
         ast_symbols(
-            "vllm_ascend/worker/v2/spec_decode/dflash/speculator.py",
+            "vllm_ascend/worker/v2/spec_decode/draft_metadata.py",
             {"prepare_draft_fia_lengths"},
             {"torch": torch, "Any": Any},
         ),
     )
     # No input buffers or DCP manager are provided: touching either fails.
     instance = SimpleNamespace(use_a3_mla_sink=True, use_flashmla=False, attn_architecture="MLA", use_dcp=dcp)
-    lengths, prefilling = method(instance, 2, 4, 8)
+    lengths = method(instance, 2, 4)
     assert lengths is None
-    assert prefilling.tolist() == [False] * 4
     # Keep the old FIA path's exact-length copy and the A5 no-copy behavior.
     instance.use_a3_mla_sink = False
     instance.use_dcp = False
     instance._proposal_host_lengths = None
     instance.input_buffers = SimpleNamespace(seq_lens=torch.tensor([17, 33, 9999, 9999]))
-    lengths, _ = method(instance, 2, 4, 8)
+    lengths = method(instance, 2, 4)
     assert lengths.tolist() == [17, 33, 0, 0]
     instance.use_flashmla = True
-    lengths, _ = method(instance, 2, 4, 8)
+    lengths = method(instance, 2, 4)
     assert lengths is None

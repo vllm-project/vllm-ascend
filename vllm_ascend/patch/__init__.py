@@ -714,17 +714,6 @@
 #       chunk metadata, spec-decode input layout, backend selection, and
 #       vision rot_pos_emb that does not race on 310P RC.
 #
-# ** 8. File: worker/patch_kimi_k25.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.models.kimi_k25_vit.Learnable2DInterpPosEmbDivided_fixed.forward`
-#    Why:
-#       The forward method uses interpolate with ops not supported on NPU.
-#    How：
-#       Replace with a new forward that uses CPU for interpolate when shape mismatch,
-#       and use get_rope_shape to handle the rope shape interpolation.
-#    Future Plan:
-#       Remove this patch when vLLM aligns with the latest main.
-#
 # ** 9. File: worker/patch_mamba_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Both overrides below are read by the V2 Mamba-Hybrid state at call time:
@@ -780,13 +769,9 @@
 #       The upstream CUDA causal_conv1d kernels use `tl.extra.cuda.gdc_wait`,
 #       which Ascend Triton does not provide.
 #    How：
-#       Rebind the two upstream symbols to the AscendC implementations in
+#       Rebind the two upstream symbols to the PyTorch implementations in
 #       `vllm_ascend.ops.causal_conv1d`, dropping the CUDA-only block-table and
-#       spec-decode kwargs those kernels do not accept. The AscendC wrappers
-#       are the live path: the retired `worker/patch_triton.py` tried to layer
-#       an NPU Triton update kernel on top, but that import never resolved (the
-#       symbol did not exist anywhere), so nothing is lost with the patch's
-#       retirement and no import order is required anymore.
+#       spec-decode kwargs those implementations do not accept.
 #    Future Plan:
 #       Remove this patch once upstream exposes a backend-dispatch hook for the
 #       causal_conv1d kernels.
@@ -1126,8 +1111,8 @@
 #       The shared v2 autoregressive speculative-decoding path (Eagle/MTP) uses
 #       an upstream CUDA graph manager, which is not usable on Ascend.
 #    How：
-#       Replace the shared upstream manager with `AutoRegressiveAclGraphManager`
-#       (ACL graph).
+#       Bind the device's ACL graph manager to the prefill and decode creation
+#       sites separately. Both phases can have query length one (vLLM #70829).
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm-ascend/pull/14310
 #    Future Plan:
@@ -1519,3 +1504,16 @@
 #       Remove `patch_qwen4_parser.py` once all supported vLLM versions include
 #       PR #71659 natively.
 #
+
+# platform/patch_engine_core.py selects the Ascend FT sentinel in EngineCoreProc
+# implemented in platform/patch_engine_core_sentinel.py to reset the affected DP
+# prefix cache before the distributed recovery vote, releasing cancelled-step
+# deferred KV blocks after worker recovery and before prefix reset. It also
+# re-publishes connector handshake metadata after retry so peers can
+# discover rebuilt transport endpoints. The planned PTA recovery support should
+# preserve connector usability across device recovery, removing the need for
+# endpoint refresh and interrupted-transfer cleanup here. This is not available
+# yet. The remaining generic recovery-result/prefix-reset flow can then be
+# upstreamed to vLLM and this patch removed.
+# Worker retry returns a structured result, consumed before the completion vote.
+# Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323

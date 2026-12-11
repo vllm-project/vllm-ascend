@@ -19,7 +19,7 @@
 
 Not a production backend: never imported by ``PatternDetector``,
 ``token_repeat``, or package ``__init__``. Used only by
-``tests/ut/runtime_guard/test_token_repeat_pattern.py``.
+``tests/ut/observability/runtime_guard/test_token_repeat_pattern.py``.
 """
 
 from __future__ import annotations

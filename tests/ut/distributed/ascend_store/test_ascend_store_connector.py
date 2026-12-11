@@ -671,39 +671,31 @@ class TestAscendStoreConnector(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.LookupKeyServer")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.create_kv_pool_worker")
     def test_save_kv_layer_consumer(self, mock_worker_cls, mock_lookup_cls):
-        config = self._make_vllm_config(kv_role="kv_consumer", extra_config={"use_layerwise": True})
+        """Consumer saves layers only when save_decode_cache is enabled."""
         from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
-        connector = AscendStoreConnector(
-            vllm_config=config,
-            role=KVConnectorRole.WORKER,
-            kv_cache_config=None,
-        )
-        connector.save_kv_layer("layer_0", MagicMock(), MagicMock())
-        # Consumer should not save
+        for save_decode_cache, expect_save in ((False, False), (True, True)):
+            with self.subTest(save_decode_cache=save_decode_cache):
+                # call-count asserts are per case; reset the shared mock
+                mock_worker_cls.reset_mock()
+                extra_config = {"use_layerwise": True}
+                if save_decode_cache:
+                    extra_config["save_decode_cache"] = True
+                config = self._make_vllm_config(kv_role="kv_consumer", extra_config=extra_config)
 
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.LookupKeyServer")
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.create_kv_pool_worker")
-    def test_save_kv_layer_consumer_with_decode_save_enabled(self, mock_worker_cls, mock_lookup_cls):
-        config = self._make_vllm_config(
-            kv_role="kv_consumer",
-            extra_config={
-                "use_layerwise": True,
-                "save_decode_cache": True,
-            },
-        )
-        from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+                connector = AscendStoreConnector(
+                    vllm_config=config,
+                    role=KVConnectorRole.WORKER,
+                    kv_cache_config=None,
+                )
+                connector._get_connector_metadata = MagicMock(return_value=MagicMock())
 
-        connector = AscendStoreConnector(
-            vllm_config=config,
-            role=KVConnectorRole.WORKER,
-            kv_cache_config=None,
-        )
-        connector._get_connector_metadata = MagicMock(return_value=MagicMock())
+                connector.save_kv_layer("layer_0", MagicMock(), MagicMock())
 
-        connector.save_kv_layer("layer_0", MagicMock(), MagicMock())
-
-        mock_worker_cls.return_value.save_kv_layer.assert_called_once()
+                if expect_save:
+                    mock_worker_cls.return_value.save_kv_layer.assert_called_once()
+                else:
+                    mock_worker_cls.return_value.save_kv_layer.assert_not_called()
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.LookupKeyServer")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.KVPoolWorker")

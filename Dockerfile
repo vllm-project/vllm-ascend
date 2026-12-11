@@ -79,7 +79,7 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
 
 # ===== Install FLA and flash_attn_npu =====
 ARG FLA_VERSION="26.11.0.dev20261126"
-ARG FLASH_ATTN_NPU_VERSION="0.6.0"
+ARG FLASH_ATTN_NPU_VERSION="0.6.0.post2"
 ARG MOONCAKE_VERSION="0.3.14.post1"
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh && \
@@ -90,7 +90,7 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     # Install flash-linear-attention-npu from the Ascend mirror
     python3 -m pip install "flash-linear-attention-npu-a2==${FLA_VERSION}" --force-reinstall --no-deps && \
     # Keep the CANN env and --no-build-isolation: the isolated build env lacks torch/torch_npu.
-    FLASH_ATTN_BUILD_NPU=910 python3 -m pip install --no-build-isolation "flash_attn_npu==${FLASH_ATTN_NPU_VERSION}" && \
+    FLASH_ATTN_BUILD_JOBS=$MAX_JOBS FLASH_ATTN_BUILD_NPU=910 python3 -m pip install --no-build-isolation "flash_attn_npu==${FLASH_ATTN_NPU_VERSION}" && \
     # Install mooncake-transfer-engine-npu from the Ascend nightly mirror
     python3 -m pip install "mooncake-transfer-engine-npu===${MOONCAKE_VERSION}" && \
     python3 -m pip cache purge

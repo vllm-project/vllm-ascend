@@ -205,7 +205,7 @@ PY
 
 The installation command must finish successfully and the metadata check must print `CPU-only package build: OK`. This verifies packaging only. Runtime dependencies are intentionally absent, so `python -m pip check` will report missing dependencies in this environment; importing runtime modules or running inference is not a success criterion here.
 
-For CPU unit tests, prepare a separate environment using [Testing > Set up a test environment](../developer_guide/contribution/testing.md#set-up-a-test-environment). When developing against main, install the exact vLLM commit recorded in `.github/vllm-main-verified.commit`; [Contributing > Run CI locally](../developer_guide/contribution/index.md#run-ci-locally) provides the checkout and installation commands.
+For CPU unit tests, prepare a separate environment using [Test containers](../developer_guide/contribution/setup.md#test-containers). When developing against main, install the exact vLLM commit recorded in `.github/vllm-main-verified.commit`; [Run CI locally](../developer_guide/contribution/setup.md#run-ci-locally) provides the checkout and installation commands.
 
 Exit the disposable container when finished; `--rm` removes it and the files created inside it.
 
