@@ -216,6 +216,11 @@ configuration. vLLM v0.34.0 supports target-only reload. Use checkpoint-format
 weights and paths readable by the workers. For MTP models that store both sets
 of weights in one checkpoint, pass the same checkpoint directory in both arguments.
 
+When the target and draft share an embedding or LM head, the target reload
+supplies the shared weight. A draft checkpoint that also supplies that weight
+must agree with the target checkpoint. Conflicting values are rejected before
+either model is updated.
+
 Resume generation after the update succeeds. If an update fails after some
 weights have been replaced, keep generation paused and restore a complete
 checkpoint before serving requests.

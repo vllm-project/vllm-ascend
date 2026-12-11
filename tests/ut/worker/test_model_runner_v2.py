@@ -15,6 +15,7 @@ from vllm.config.attention import AttentionConfig
 from vllm.config.offload import OffloadConfig, PrefetchOffloadConfig
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set_offloader
 from vllm.model_executor.offloader.base import create_offloader as create_vllm_offloader
 from vllm.sequence import IntermediateTensors
@@ -37,6 +38,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
+from vllm_ascend.model_loader import paired_checkpoint
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import model_runner as ascend_model_runner
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
@@ -102,6 +104,13 @@ def _make_runner(*args, **kwargs):
     return runner
 
 
+@pytest.fixture
+def reload_groups(monkeypatch):
+    singleton = SimpleNamespace(world_size=1)
+    for name in ("get_tp_group", "get_pcp_group", "get_pp_group"):
+        monkeypatch.setattr(ascend_model_runner, name, lambda: singleton)
+
+
 def test_reload_without_draft_uses_upstream_runner():
     runner = _make_runner()
     with patch.object(GPUModelRunner, "reload_weights", autospec=True) as reload:
@@ -128,7 +137,7 @@ def test_reload_joint_checkpoints_rejects_vllm_release_before_loading(is_last_pp
 
 @pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Joint reload requires verified vLLM main")
 @pytest.mark.parametrize("case", ["success", "load_failure", "draft_eplb_disabled", "draft_redundancy"])
-def test_reload_joint_checkpoints_preserves_draft_config_and_refreshes_caches(case):
+def test_reload_joint_checkpoints_preserves_draft_config_and_refreshes_caches(case, reload_groups):
     draft_fails = case == "load_failure"
     override_backends = case == "draft_eplb_disabled"
     runner = _make_runner()
@@ -214,8 +223,8 @@ def test_reload_joint_checkpoints_preserves_draft_config_and_refreshes_caches(ca
     assert draft_config.load_config is draft_load_config
     assert draft_config.lora_config is None
     assert ops.mock_calls == [
-        call.reload_weights(runner.vllm_config, runner.get_model(), None, "/target-B", True),
         call.share_source_lm_heads(draft),
+        call.reload_weights(runner.vllm_config, runner.get_model(), None, "/target-B", True),
         call.reload_weights(draft_config, draft, None, "/draft-B", True),
         call.restore_quantized_lm_heads(draft, refresh=False),
     ]
@@ -236,7 +245,7 @@ def test_reload_joint_checkpoints_preserves_draft_config_and_refreshes_caches(ca
     ],
 )
 def test_reload_joint_checkpoints_rejects_invalid_inputs(
-    checkpoint_format, with_spec_config, prefill_only, draft_path, message
+    checkpoint_format, with_spec_config, prefill_only, draft_path, message, reload_groups
 ):
     runner = _make_runner()
     runner.vllm_config.speculative_config = (
@@ -280,6 +289,84 @@ def test_reload_joint_checkpoints_checks_last_pp_stage_before_loading(draft_erro
         target_reload.assert_not_called()
     else:
         target_reload.assert_called_once_with(runner, None, "/target", True)
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Joint reload requires verified vLLM main")
+def test_reload_joint_checkpoints_clears_nonfinal_caches_on_failure(reload_groups):
+    runner = _make_runner()
+    runner.use_pp = True
+    runner.vllm_config.speculative_config = SimpleNamespace(draft_model_config=object(), prefill_context_kv_only=False)
+    runner.reset_encoder_cache = Mock()
+    runner.reset_mm_cache = Mock()
+
+    with (
+        patch.object(GPUModelRunner, "reload_weights", side_effect=OSError("checkpoint read failed")),
+        pytest.raises(OSError, match="checkpoint read failed"),
+    ):
+        runner.reload_weights(weights_path="/target", draft_weights_path="/draft")
+
+    runner.reset_encoder_cache.assert_called_once_with()
+    runner.reset_mm_cache.assert_called_once_with()
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Joint reload requires verified vLLM main")
+@pytest.mark.parametrize("compatible", [True, False])
+def test_reload_joint_checkpoints_validates_shared_embedding_before_writes(compatible, reload_groups):
+    runner = _make_runner()
+    runner.is_last_pp_rank = True
+    runner.model.model = torch.nn.Module()
+    runner.model.model.embed_tokens = torch.nn.Embedding(2, 2)
+    draft = torch.nn.Module()
+    draft.model = torch.nn.Module()
+    draft.model.embed_tokens = runner.model.model.embed_tokens
+    runner.get_draft_model = Mock(return_value=draft)
+    runner.draft_context = nullcontext
+    runner.on_target_weights_replaced = Mock()
+    runner.reset_encoder_cache = Mock()
+    runner.reset_mm_cache = Mock()
+    runner.vllm_config.model_config = SimpleNamespace(model="/old-target")
+    runner.vllm_config.load_config = SimpleNamespace()
+    config = SimpleNamespace(model_config=SimpleNamespace(model="/old-draft"), load_config=SimpleNamespace())
+    runner.speculator = SimpleNamespace(draft_vllm_config=config)
+    runner.vllm_config.speculative_config = SimpleNamespace(
+        draft_model_config=config.model_config,
+        prefill_context_kv_only=False,
+        draft_load_config=None,
+        apply_draft_eplb_overrides=lambda config: config,
+        moe_backend=None,
+        attention_backend=None,
+        kv_cache_dtype=None,
+    )
+    target_embedding = torch.ones(2, 2)
+    draft_embedding = target_embedding if compatible else torch.zeros_like(target_embedding)
+    private_weight = torch.ones(2)
+    checkpoints = {
+        "/target": [("model.embed_tokens.weight", target_embedding)],
+        "/draft": [("embed_tokens.weight", draft_embedding), ("proj.weight", private_weight)],
+    }
+
+    class CheckpointLoader(DefaultModelLoader):
+        def __init__(self):
+            pass
+
+        def get_all_weights(self, model_config, model):
+            yield from checkpoints[model_config.model]
+
+    def reload_checkpoint(config, model, weights, path, is_checkpoint_format):
+        if model is draft:
+            assert list(weights) == [("proj.weight", private_weight)]
+
+    with (
+        patch("vllm.model_executor.model_loader.reload.inplace._get_reload_loader", return_value=CheckpointLoader()),
+        patch.object(paired_checkpoint, "set_current_vllm_config", return_value=nullcontext()),
+        patch.object(ascend_model_runner, "set_current_vllm_config", return_value=nullcontext()),
+        patch.object(ascend_model_runner, "get_draft_load_config", return_value=config.load_config),
+        patch.object(ascend_model_runner, "reload_weights", side_effect=reload_checkpoint) as reload,
+        pytest.raises(ValueError, match="disagree on shared parameter") if not compatible else nullcontext(),
+    ):
+        runner.reload_weights(weights_path="/target", draft_weights_path="/draft")
+
+    assert reload.call_count == (2 if compatible else 0)
 
 
 @pytest.mark.parametrize(
