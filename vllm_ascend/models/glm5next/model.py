@@ -81,7 +81,6 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
@@ -975,17 +974,6 @@ class Glm5NextForCausalLM(nn.Module, HasInnerState, SupportsPP, DeepseekV2Mixtur
         self.logits_processor = LogitsProcessor(self.config.vocab_size, scale=_LOGIT_SCALE)
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
         self.set_moe_parameters()
-
-    @staticmethod
-    def get_model_state_cls():
-        if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
-            from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelState
-
-            return Ascend310PMambaHybridModelState
-
-        from .model_state import Glm5NextModelState
-
-        return Glm5NextModelState
 
     def set_moe_parameters(self):
         self.num_expert_groups = getattr(self.config, "n_group", 1)

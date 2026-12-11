@@ -26,10 +26,12 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -588,10 +590,22 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # op's own output and skip a hidden_size-wide copy per layer.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
 
-    def register_tilelang_kda_prefill_warmup(self, dtype: torch.dtype) -> None:
+    def bind_materialized_kv_cache(self, kv_cache) -> None:
+        self.kv_cache = kv_cache
         self.tilelang_kda_prefill = None
-        kv_cache = getattr(self, "kv_cache", None)
-        if not isinstance(kv_cache, (tuple, list)) or len(kv_cache) != 2:
+
+        registry = JitWarmupRegistry._active.get()
+        if registry is None or get_mrv2_in_profile_run():
+            return
+        dtype = self.model_config.dtype
+        kernel_config = getattr(registry.vllm_config, "kernel_config", None)
+        if (
+            dtype != torch.bfloat16
+            or not _supports_tilelang_kda_prefill()
+            or not getattr(kernel_config, "enable_jit_warmup", True)
+            or not isinstance(kv_cache, (tuple, list))
+            or len(kv_cache) != 2
+        ):
             return
 
         state = kv_cache[1]

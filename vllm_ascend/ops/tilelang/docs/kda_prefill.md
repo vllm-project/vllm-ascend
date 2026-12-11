@@ -31,7 +31,7 @@ FP32 sigmoid beta and gathers and scatters the selected state pages.
 
 ## Kernels
 
-`main_direct` consumes the six CANN operands in chunk order. W, U, KG, QG and
+`kda_chunk64_prefill_recurrence` consumes the six CANN operands in chunk order. W, U, KG, QG and
 the FP32 log gate G have shape `[1, heads, tokens, 128]`. AQK has shape
 `[1, heads, tokens, 64]`. Each job uses the sequence's token offsets to
 compute its chunks and reads the log gate from each chunk's last live row.
@@ -58,8 +58,8 @@ when it is narrower.
 
 ## Startup and testing
 
-The GLM model state registers keys through `JitWarmupRegistry` after the
-recurrent cache is bound. One wrapper per device owns the compiled launchers.
+Each GLM KDA layer registers keys through `JitWarmupRegistry` when it binds its
+recurrent cache. One wrapper per device owns the compiled launchers.
 The `AscendTileLangJitKernel` wrapper compiles explicit PrimFuncs at startup.
 Their tensor signatures carry the dynamic dimensions, so registration needs
 no placeholder tensors. Serving calls a compiled handle only after a key

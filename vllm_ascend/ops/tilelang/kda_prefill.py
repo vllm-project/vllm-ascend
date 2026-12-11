@@ -189,7 +189,7 @@ def _program(heads, cores, value_tile, *, state_stride):
                 )
 
     @T.prim_func
-    def main_direct(
+    def kda_chunk64_prefill_recurrence(
         W_batch: T.Tensor((1, heads, tokens, dim), "bfloat16"),
         U_batch: T.Tensor((1, heads, tokens, dim), "bfloat16"),
         KG_batch: T.Tensor((1, heads, tokens, dim), "bfloat16"),
@@ -365,7 +365,7 @@ def _program(heads, cores, value_tile, *, state_stride):
                         T.copy(vector_bf16[:tail, :], Out[row : row + tail, head, value_start : value_start + half])
                     T.dual_copy(state, Cache[page, state_row : state_row + value_tile, :])
 
-    return main_direct
+    return kda_chunk64_prefill_recurrence
 
 
 class _KdaPrefillJitKernel(AscendTileLangJitKernel[_RecurrenceKey]):
