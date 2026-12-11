@@ -847,6 +847,24 @@ def test_execute_model_skips_eager_dump_for_dummy_run(stub_dp_skip_gate):
     debugger.step.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "c4_mtp,skip_sync,vote,expected",
+    [(True, True, True, False), (True, True, False, False), (True, False, True, True), (False, True, True, True)],
+)
+def test_idle_replica_mtp_skip_vote(monkeypatch, c4_mtp, skip_sync, vote, expected):
+    runner = _make_runner()
+    runner.model_state.requires_dp_mtp_participation = c4_mtp
+    output = SimpleNamespace(total_num_scheduled_tokens=4, num_scheduled_tokens={"_dummy_req_0": 4}, skip_drafts=vote)
+    module = "vllm_ascend.worker.v2.model_runner."
+    monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", lambda _config: skip_sync)
+    monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: False)
+    monkeypatch.setattr(module + "lmhead_tp_enable", lambda: False)
+    with patch.object(GPUModelRunner, "execute_model", return_value=None) as forward:
+        runner.execute_model(output, dummy_run=True)
+    assert forward.call_args.args[0].skip_drafts is expected
+
+
 def test_execute_model_closes_graph_dummy_run_without_writing(stub_dp_skip_gate):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
