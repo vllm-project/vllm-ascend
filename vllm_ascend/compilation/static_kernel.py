@@ -80,7 +80,7 @@ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: 
 
     _ensure_ascend_cache_path()
 
-    options: dict[str, object] = {
+    options = {
         "force_eager": True,
         "static_kernel_compile": True,
         "super_kernel_optimize": config.enable_super_kernel,
