@@ -191,7 +191,7 @@ def test_g64_batch_swa_slots_keep_group_addresses_across_capture_and_replay(runt
             specs[name] = make_mla_cache_spec(block_size=128, head_size=512, compress_ratio=ratio, int8_long_kv=True)
     groups = make_cache_groups(group_cache_specs(specs))
     config = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=256)
-    attn_groups = [[] for _ in groups]
+    attn_groups: list[list[SimpleNamespace]] = [[] for _ in groups]
     swa_groups = []
     for gid, group in enumerate(groups):
         layers = get_group_layer_layouts(group)

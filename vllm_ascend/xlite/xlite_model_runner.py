@@ -150,10 +150,19 @@ class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: igno
             return super()._dummy_run(*args, **kwargs)  # type: ignore[return-value]
 
     def initialize_kv_cache(
-        self, kv_cache_config: KVCacheConfig, kv_cache_allocation_context: AbstractContextManager | None = None
+        self,
+        kv_cache_config: KVCacheConfig,
+        kv_cache_allocation_context: AbstractContextManager | None = None,
+        *,
+        is_profiling: bool = False,
     ) -> None:
-        super().initialize_kv_cache(kv_cache_config, kv_cache_allocation_context=kv_cache_allocation_context)
-        self.runner_model.register_kv_caches(self._xlite_kv_caches(kv_cache_config))
+        super().initialize_kv_cache(
+            kv_cache_config,
+            kv_cache_allocation_context=kv_cache_allocation_context,
+            is_profiling=is_profiling,
+        )
+        if not is_profiling:
+            self.runner_model.register_kv_caches(self._xlite_kv_caches(kv_cache_config))
 
     def _xlite_kv_caches(self, kv_cache_config: KVCacheConfig) -> dict[int, dict[str, Any]]:
         """The runner's named caches grouped by owning target layer, name-keyed.

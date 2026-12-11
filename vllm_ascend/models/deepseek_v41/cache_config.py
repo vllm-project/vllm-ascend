@@ -257,7 +257,7 @@ def _layer_packed_slots(specs, groups):
     def pair_bytes(pair):
         return sum(specs[n].unpadded_page_size_bytes for n in pair)
 
-    slots = [[] for _ in range(LAYER_PACKED_SLOTS)]
+    slots: list[list[str]] = [[] for _ in range(LAYER_PACKED_SLOTS)]
     sizes = [0] * LAYER_PACKED_SLOTS
     for pair in sorted(pairs, key=lambda p: (-pair_bytes(p), _layer_number(p[0]))):
         slot = min(range(LAYER_PACKED_SLOTS), key=sizes.__getitem__)

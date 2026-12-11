@@ -60,7 +60,7 @@ from vllm.v1.worker.gpu.model_runner import (
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
-from vllm.v1.worker.utils import get_uniform_decode_token_count
+from vllm.v1.worker.utils import KVBlockZeroer, get_uniform_decode_token_count
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
@@ -190,6 +190,7 @@ class NPUModelRunner(GPUModelRunner):
     execute_model_state: ExecuteModelState | None
     attn_groups: list[list["AttentionGroup"]]
     kv_connector: KVConnector
+    kv_block_zeroer: KVBlockZeroer | None
     max_num_reqs: int
     max_num_tokens: int
 

@@ -651,7 +651,7 @@ class TestPCPMetadata:
         config.parallel_config.tensor_parallel_size = tp
         spec = template.kv_cache_spec
         # The long-KV group and two ring groups precede 20 two-layer SWA groups.
-        groups = [[] for _ in range(23)]
+        groups: list[list[SimpleNamespace]] = [[] for _ in range(23)]
         owners = []
         for gid in range(3, 23):
             names = [f"model.layers.{layer}.swa_cache" for layer in (2 * (gid - 3), 2 * (gid - 3) + 1)]
