@@ -387,6 +387,9 @@ class _PLEMetadataIndexFill310(TorchDispatchMode):
 
 class Ascend310PPLEMetadataBuilder(PleShortConvAttentionMetadataBuilder):
     def build(self, *args, **kwargs):
+        # The INT64 label writes belong to the speculative metadata path.
+        if not self.use_spec_decode or kwargs.get("num_decode_draft_tokens_cpu") is None:
+            return super().build(*args, **kwargs)
         with _PLEMetadataIndexFill310():
             return super().build(*args, **kwargs)
 

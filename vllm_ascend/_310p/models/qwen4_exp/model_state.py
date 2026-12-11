@@ -57,6 +57,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             if isinstance(embedding, AscendPLEHostEmbedding):
                 embedding.init_310p_graph_rows(capacity, layer.ngram_heads, device)
                 self._graph_ple_layers.append(layer)
+        self._ple_hash_constants_cpu = {}
 
     def preprocess_state(self, input_batch, block_tables, kv_cache_config, num_computed_tokens):
         super().preprocess_state(input_batch, block_tables, kv_cache_config, num_computed_tokens)
@@ -196,6 +197,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
 
         context = self.ngram_context
         num_reqs = input_batch.num_reqs
+        self._ple_history_cpu = None
         context[num_reqs:].fill_(self.ngram_eos_token_id)
         if not num_reqs:
             return context
@@ -208,23 +210,50 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         indices = starts[:, None] + offsets
         history = req_states.all_token_ids.cpu[requests[:, None], np.maximum(indices, 0)]
         history.masked_fill_(torch.from_numpy(indices < 0), self.ngram_eos_token_id)
+        self._ple_history_cpu = history
         context[:num_reqs].copy_(history)
         return context
 
     def prepare_inputs(self, input_batch, req_states):
         inputs = super().prepare_inputs(input_batch, req_states)
+        hash_inputs = (
+            input_batch.input_ids[: input_batch.num_tokens_after_padding],
+            inputs.get("query_start_loc"),
+            inputs.get("ngram_context"),
+        )
         for layer in getattr(self, "_graph_ple_layers", ()):
             embedding = layer.ngram_embedding
             if embedding.use_310p_graph_rows:
                 from .ple import ple_ngram_ids
 
+                if layer not in self._ple_hash_constants_cpu:
+                    # These checkpoint buffers are immutable during inference.
+                    self._ple_hash_constants_cpu[layer] = tuple(
+                        value.to("cpu", copy=True)
+                        for value in (layer.layer_multipliers, layer.ngram_heads_vocab_sizes, layer.ngram_heads_offsets)
+                    )
+                if (
+                    input_batch.pcp is None
+                    and not getattr(input_batch, "is_dummy", False)
+                    and not self.vllm_config.num_speculative_tokens
+                    and input_batch.num_reqs == input_batch.num_tokens
+                    and not input_batch.is_prefilling_np.any()
+                    and self._ple_history_cpu is not None
+                ):
+                    # The sampler has already committed these IDs to the CPU
+                    # request state. Device input preparation uses the same IDs.
+                    tokens = torch.zeros(input_batch.num_tokens_after_padding, dtype=torch.int64)
+                    tokens[: input_batch.num_reqs] = req_states.last_sampled_tokens_cpu[
+                        input_batch.idx_mapping_np[: input_batch.num_reqs], 0
+                    ]
+                    history = self._ple_history_cpu
+                    padding = self.ngram_context.shape[0] - history.shape[0]
+                    if padding:
+                        history = torch.nn.functional.pad(history, (0, 0, 0, padding), value=layer.eos_token_id)
+                    hash_inputs = (tokens, torch.from_numpy(input_batch.query_start_loc_np), history)
                 ids = ple_ngram_ids(
-                    input_batch.input_ids[: input_batch.num_tokens_after_padding],
-                    inputs["query_start_loc"],
-                    inputs["ngram_context"],
-                    layer.layer_multipliers,
-                    layer.ngram_heads_vocab_sizes,
-                    layer.ngram_heads_offsets,
+                    *hash_inputs,
+                    *self._ple_hash_constants_cpu[layer],
                     layer.eos_token_id,
                     layer.heads_per_ngram,
                     return_cpu=True,
