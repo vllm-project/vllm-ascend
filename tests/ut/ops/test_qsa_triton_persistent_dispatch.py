@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -50,7 +51,7 @@ class _NpuTensorView:
         return _NpuTensorView(self._tensor[item], self.device)
 
 
-def _ensure_triton_math_helpers(monkeypatch: pytest.MonkeyPatch, module: object) -> None:
+def _ensure_triton_math_helpers(monkeypatch: pytest.MonkeyPatch, module: Any) -> None:
     triton_obj = module.triton
     if not hasattr(triton_obj, "next_power_of_2") or not hasattr(triton_obj, "cdiv"):
         monkeypatch.setattr(

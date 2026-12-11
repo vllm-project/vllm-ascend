@@ -390,7 +390,7 @@ def triton_qsa_rmsnorm_mrope(
 
     output = torch.empty(tensor.shape, dtype=tensor.dtype, device=tensor.device)
     num_tokens, num_heads, head_dim = tensor.shape
-    if not num_tokens:
+    if not num_tokens or not num_heads:
         return output
     try:
         core_num = get_vectorcore_num()

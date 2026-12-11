@@ -90,7 +90,7 @@ and decode.
 | `weight_stride` | Specialized scalar | 1 (unit) or 2 (strided UT) | Preserves contiguous 1D weight DMA while supporting strided views |
 | `NUM_HEADS`, `HEAD_DIM`, `ROPE_DIM`, `BLOCK_DIM`, `MROPE_SECTION_H`, `MROPE_SECTION_W`, `EPS` | `tl.constexpr` | Fixed per model/layer | Model-static geometry (e.g., `H=1/4/16`, `D=128`, `rope_dim=64`) |
 | `HAS_MROPE`, `GATHER_CACHE` | `tl.constexpr` | Fixed per caller mode | Dead-code eliminates unused lookup path at compile time |
-| `FLAT_HEADS`, `BLOCK_T`, `SPLIT_HEADS` | `tl.constexpr` | Bounded by head geometry (`BLOCK_T in {1,2,4,8}`, independent of `num_tokens`) | Enables 1D contiguous multi-token bursts (`H=1 -> BLOCK_T=8`, `H=4 -> BLOCK_T=4`) and small-batch head splitting without batch-length specialization |
+| `FLAT_HEADS`, `BLOCK_T`, `SPLIT_HEADS` | `tl.constexpr` | Bounded by head geometry (`BLOCK_T in {1,2,4,8}`, independent of `num_tokens`; `SPLIT_HEADS in {False, True}` for non-power-of-two/head-strided layouts) | Enables 1D contiguous multi-token bursts (`H=1 -> BLOCK_T=8`, `H=4 -> BLOCK_T=4`) and small-batch head splitting without per-length recompilation |
 
 #### Black-Box Compilation Count Verification
 
@@ -105,7 +105,7 @@ and decode.
 - **Origin**: Developed for the Qwen3.8-Next QSA projection path in `vllm_ascend/models/qwen4_exp/qsa.py`.
 - **Differences**:
     - Fuses RMSNorm and MRoPE into one persistent Triton operator instead of materializing an intermediate normalized tensor.
-    - Uses a 1D persistent grid capped at the physical AIV core count (`min(num_tokens, get_vectorcore_num())`), hoisting norm weights and MRoPE masks once per core and eliminating 2D strided/indirect head indexing (`tl.minimum(head_id, NUM_HEADS - 1)`).
+    - Uses a 1D persistent grid capped at the physical AIV core count (`get_vectorcore_num()`), hoisting norm weights and MRoPE masks once per core and eliminating 2D strided/indirect head indexing (`tl.minimum(head_id, NUM_HEADS - 1)`).
     - Reads scalar t/h/w axis positions and loads contiguous 1D cosine/sine rows before selecting axes in registers with `tl.where`, removing indirect rotary-table lane gathers in direct-position mode.
     - Preserves the existing BF16 arithmetic order, rotary layout, wrapper signature, and model semantics with zero serving recompilations across varying token counts.
 - **Reason**: Performance optimization for Qwen3.8-Next QSA prefill and decode on Ascend. The contiguous cache-row loads remove the scalar lane-dependent addressing bottleneck without introducing a new configuration switch.

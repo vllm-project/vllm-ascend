@@ -12,9 +12,11 @@
   Non-group rows with invalid output slots skip pooling, history-ring loads,
   normalization, and rotary lookup early. Active rows pool a completed group
   using a single contiguous `COMPRESS_RATIO * HEAD_DIM` 1D DMA burst when all
-  rows lie in contiguous `raw_keys` (`RAW_ROWS_CONTIGUOUS=True`), or fall back
-  to a `tl.static_range(COMPRESS_RATIO)` per-slot scalar-branch loop when
-  crossing the state ring or non-contiguous rows.
+  rows lie in contiguous `raw_keys` (`RAW_ROWS_CONTIGUOUS=True`) and fold the
+  loaded rows left-to-right in FP32 via `extract_slice` (preserving bit-exact
+  addition order with the per-slot path across contiguity and chunk boundaries),
+  or fall back to a `tl.static_range(COMPRESS_RATIO)` per-slot scalar-branch
+  loop when crossing the state ring or non-contiguous rows.
   Ordinary mode returns pooled keys and the first token's positions. Supplying
   `compressed_cache` additionally computes
   `normalized = pooled * rsqrt(mean(pooled**2) + eps) * (1 + weight)`, applies
@@ -68,8 +70,8 @@
 
 | Parameter | Kind | Compile-Time Cardinality | Rationale |
 | --- | --- | --- | --- |
-| `num_rows`, `num_requests`, `rotary_cache_rows`, `compressed_num_slots` | Runtime (`do_not_specialize`) | 1 (dynamic) | Eliminates serving recompilations across varying token counts, request counts, and KV cache capacities |
-| `stride_raw_row`, `stride_compressor_state_block`, `stride_compressor_state_token`, `stride_block_table_req`, `stride_pooled_row`, `stride_positions_row`, `stride_raw_pos_row`, `stride_rope_cache_block`, `stride_rope_cache_token`, `stride_rotary_row`, `COMPRESSED_STRIDE_SLOT` | Runtime (`do_not_specialize`) | 1 (dynamic) | Supports dynamic outer layouts and KV page capacities without recompiling |
+| `num_rows`, `num_compressor_state_blocks`, `num_requests`, `rotary_cache_rows`, `compressed_num_slots` | Runtime (`do_not_specialize`) | 1 (dynamic) | Eliminates serving recompilations across varying token counts, request counts, and KV cache capacities |
+| `stride_raw_row`, `stride_raw_positions_row`, `stride_compressor_state_block`, `stride_compressor_state_token`, `stride_rope_block`, `stride_rope_token`, `stride_compressor_state_table_req`, `stride_pooled_row`, `stride_positions_row`, `rotary_cache_stride`, `compressed_stride_block`, `compressed_stride_token` | Runtime (`do_not_specialize`) | 1 (dynamic) | Supports dynamic outer layouts and KV page capacities without recompiling |
 | `stride_raw_dim`, `stride_compressor_state_dim`, `stride_pooled_dim`, `stride_positions_dim`, `COMPRESSED_STRIDE_DIM` | Specialized inner unit strides | 1 (unit) | Preserves contiguous 1D vector DMA along `HEAD_DIM` |
 | `COMPRESSOR_STATE_SIZE`, `COMPRESS_RATIO`, `HEAD_DIM`, `BLOCK_D`, `LOAD_ROPE_POSITIONS`, `FUSE_NORM_STORE`, `NORM_EPS`, `RAW_ROWS_CONTIGUOUS` | `tl.constexpr` | Fixed per model/layout | Enables static loop unrolling (`tl.static_range`), dead-code elimination of unfused paths, and contiguous 1D group burst pooling |
 
