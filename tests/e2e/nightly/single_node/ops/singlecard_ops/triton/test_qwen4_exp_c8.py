@@ -172,7 +172,17 @@ def test_c8_attention_eager_and_graph_replay():
     lengths = torch.tensor(initial_lengths, dtype=torch.int32, device="npu")
     positions = lengths - 1
     compact = torch.full((row_count, 515), -1, dtype=torch.int32, device="npu")
-    compact[:, :34] = torch.arange(34, dtype=torch.int32, device="npu")
+
+    def fill_compact(lens: list[int]) -> None:
+        compact.fill_(-1)
+        for r, length in enumerate(lens):
+            complete = length // 4
+            compact[r, :complete] = torch.arange(complete, dtype=torch.int32, device="npu")
+            tail = length % 4
+            if tail:
+                compact[r, 512 : 512 + tail] = torch.arange(complete * 4, length, dtype=torch.int32, device="npu")
+
+    fill_compact(initial_lengths)
     output = torch.empty_like(query)
 
     def run():
@@ -206,6 +216,7 @@ def test_c8_attention_eager_and_graph_replay():
     replay_lengths = [129 + row for row in range(row_count)]
     lengths.copy_(torch.tensor(replay_lengths, dtype=torch.int32, device="npu"))
     positions.copy_(lengths - 1)
+    fill_compact(replay_lengths)
     graph.replay()
     torch.npu.synchronize()
     torch.testing.assert_close(
