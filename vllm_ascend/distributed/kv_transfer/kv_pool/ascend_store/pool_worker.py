@@ -410,9 +410,14 @@ class BaseKVPoolWorker(ABC):
             if group_id in self.sharded_mamba_group_ids:
                 # Layerwise keys carry PCP coordinates in their own suffix.
                 group_tp_rank = self.tp_rank if self.use_layerwise else self.tp_rank * self.pcp_size + self.pcp_rank
+            group_namespace = pool_key_namespace
+            if not self.use_layerwise and "store_tp_size" not in extra_config:
+                # Use the effective stored shard count: a negotiated P/D pair
+                # or replicated KV heads can have different local TP sizes.
+                group_namespace = f"{group_namespace}@tp_shards:{self.get_group_tp_size(group_id)}"
             self.metadata.append(
                 KeyMetadata(
-                    pool_key_namespace,
+                    group_namespace,
                     group_tp_rank,
                     self.dcp_rank,
                     self.pp_rank,
