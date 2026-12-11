@@ -49,6 +49,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader, maybe_remap_kv_scale_name
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
@@ -110,7 +111,6 @@ from vllm_ascend.utils import (
     normalize_deepseek_v41_config,
     oproj_tp_enable,
     speculator_uses_target_hidden_states,
-    vllm_version_is,
 )
 from vllm_ascend.worker.v2.pp_transport import (
     PPDependencyTransport,
@@ -163,15 +163,6 @@ from .indexer import DeepseekV41Indexer
 
 if TYPE_CHECKING:
     from .engram.shared_rdma import RemoteReader, ShardedRemoteReader
-
-if TYPE_CHECKING or not vllm_version_is("0.34.0"):
-    from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
-else:
-
-    class WeightReloadValidator:
-        # v0.34.0 validates at the Ascend worker entry point. The compile
-        # decorator appends another mixin, so this base cannot be object itself.
-        pass
 
 
 def _retain_local_engram_tables(model):
@@ -1489,10 +1480,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         needs_mtp_hidden_states = (
             spec_config is not None
             and not spec_config.use_dspark()
-            and (
-                speculator_uses_target_hidden_states(spec_config)
-                or (vllm_version_is("0.34.0") and spec_config.uses_draft_model())
-            )
+            and speculator_uses_target_hidden_states(spec_config)
         )
         self._mtp_hidden_buffer = (
             torch.empty(

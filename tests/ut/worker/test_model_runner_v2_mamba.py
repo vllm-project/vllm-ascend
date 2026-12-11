@@ -23,7 +23,6 @@ from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, TargetDeviceMetadata
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.attn_utils import (
@@ -1080,9 +1079,8 @@ def test_get_kv_cache_spec_keeps_mamba_layers(mock_get_layers):
     mamba_layer = MagicMock()
     mamba_layer.kv_sharing_target_layer_name = None
     mamba_layer.get_kv_cache_spec.return_value = spec
-    if not vllm_version_is("0.34.0"):
-        mamba_layer.is_draft_layer = False
-        mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": spec})["linear_attn"]
+    mamba_layer.is_draft_layer = False
+    mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": spec})["linear_attn"]
     mock_get_layers.return_value = {"linear_attn": mamba_layer}
 
     assert get_kv_cache_spec(_mock_vllm_config()) == {"linear_attn": spec}
@@ -1121,11 +1119,8 @@ def test_mamba_spec_follows_aligned_attention_spec(
     mamba_layer = MagicMock()
     mamba_layer.kv_sharing_target_layer_name = None
     mamba_layer.get_kv_cache_spec.return_value = mamba_spec
-    if not vllm_version_is("0.34.0"):
-        mamba_layer.is_draft_layer = False
-        mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": mamba_spec})[
-            "linear_attn"
-        ]
+    mamba_layer.is_draft_layer = False
+    mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": mamba_spec})["linear_attn"]
     mock_get_layers.return_value = {
         "linear_attn": mamba_layer,
         "full_attn": FakeAttention(),
@@ -1185,11 +1180,8 @@ def test_get_kv_cache_spec_pads_nondivisible_hybrid_attention_pages(
     mamba_layer = MagicMock()
     mamba_layer.kv_sharing_target_layer_name = None
     mamba_layer.get_kv_cache_spec.return_value = mamba_spec
-    if not vllm_version_is("0.34.0"):
-        mamba_layer.is_draft_layer = False
-        mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": mamba_spec})[
-            "linear_attn"
-        ]
+    mamba_layer.is_draft_layer = False
+    mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": mamba_spec})["linear_attn"]
     mock_get_layers.return_value = {
         "small_attn": FakeAttention(small_attention_spec),
         "linear_attn": mamba_layer,

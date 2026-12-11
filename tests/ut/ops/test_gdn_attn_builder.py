@@ -1349,13 +1349,10 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
     config.cache_config.hash_block_size = 16
     config.cache_config.cache_hit_alignment_tokens = 128
     checkpoint_alignment: dict[str, object]
-    if vllm_version_is("0.34.0"):
-        checkpoint_alignment = {"get_kv_cache_checkpoint_alignment": lambda _: 16}
-    else:
-        checkpoint_alignment = {
-            "get_cache_checkpoint_alignment": lambda: 16,
-            "requires_grid_checkpoint_alignment": False,
-        }
+    checkpoint_alignment = {
+        "get_cache_checkpoint_alignment": lambda: 16,
+        "requires_grid_checkpoint_alignment": False,
+    }
     config.compilation_config.static_forward_context = {
         name: Mock(
             spec=AscendGatedDeltaNetAttention,
@@ -1377,7 +1374,7 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
         assert not builder.supports_update_block_table
         common = create_common_attn_metadata(BatchSpec([160], [160]), 128, torch.device("cpu"))
         common.block_table_tensor = torch.tensor([[page, 77]], dtype=torch.int32)
-        if not vllm_version_is("0.34.0"):
+        if not vllm_version_is("0.35.0"):
             common.mamba_prefill_checkpoints = {0: (128, page)}
         checkpoint = builder.build(0, common).checkpoint
         assert checkpoint.state_indices.tolist() == [page]
@@ -1819,7 +1816,7 @@ def test_gdn_verification_width_on_prefill_only_node():
     config = _make_vllm_config(num_speculative_tokens=3, enable_adaptive_verification=True)
     config.num_spec_tokens_for_verification = 0
     width = AscendGDNAttentionMetadataBuilder.get_varlen_cudagraph_max_query_len(config, None)
-    assert width == (4 if vllm_version_is("0.34.0") else 1)
+    assert width == (4 if vllm_version_is("0.35.0") else 1)
 
 
 def test_adaptive_mixed_batch_rejects_cpu_fused_layout():

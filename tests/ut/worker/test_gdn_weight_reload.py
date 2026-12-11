@@ -14,7 +14,6 @@ from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm_ascend.attention.gdn import _refresh_recurrent_gate_bias
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -34,8 +33,6 @@ def _init_update_state(worker):
 
 
 def _model_refresh_hook(worker):
-    if vllm_version_is("0.34.0"):
-        return worker.model_runner.reset_lora_state
     return worker.model_runner.on_target_weights_replaced
 
 
@@ -67,10 +64,7 @@ def test_unsupported_hardware_weight_update_does_not_import_gdn(monkeypatch, ope
     monkeypatch.setattr(builtins, "__import__", reject_gdn_import)
     getattr(worker, operation)()
 
-    if operation == "reload_weights" and vllm_version_is("0.34.0"):
-        worker.model_runner.get_model.assert_called_once_with()
-    else:
-        worker.model_runner.get_model.assert_not_called()
+    worker.model_runner.get_model.assert_not_called()
     if operation == "reload_weights":
         worker.model_runner.reload_weights.assert_called_once_with()
     else:

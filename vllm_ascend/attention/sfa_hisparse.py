@@ -112,7 +112,7 @@ def build_hisparse_prefill_staging_plan(
     staging_block_capacity: int,
     first_request: int = 0,
 ) -> AscendHiSparsePrefillStagingPlan:
-    request_offset = {} if vllm_version_is("0.34.0") else {"first_request": first_request}
+    request_offset = {} if vllm_version_is("0.35.0") else {"first_request": first_request}
     plan = build_core_prefill_plan(block_table, seq_lens, block_size, staging_block_capacity, **request_offset)
     return AscendHiSparsePrefillStagingPlan(
         block_table=plan.block_table,

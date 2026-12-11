@@ -40,7 +40,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill, zmq_ctx
-from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -470,12 +469,7 @@ class MooncakeBaseConnectorScheduler:
         has_state_group = any(
             isinstance(spec, MambaSpec) for group_specs in self.group_unique_specs for spec in group_specs
         )
-        if vllm_version_is("0.34.0"):
-            has_sliding_window_group = any(
-                isinstance(spec, SlidingWindowSpec) for group_specs in self.group_unique_specs for spec in group_specs
-            )
-        else:
-            has_sliding_window_group = any(group.sliding_window_reach > 0 for group in self.kv_cache_groups)
+        has_sliding_window_group = any(group.sliding_window_reach > 0 for group in self.kv_cache_groups)
         # D replays the final prompt token. P must retain SWA pages for that
         # same position rather than retire them for the next token's window.
         return uses_compressed_cache or has_state_group or has_sliding_window_group

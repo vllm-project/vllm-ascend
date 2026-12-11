@@ -69,8 +69,6 @@ test_cases:
       - '{"enable_fused_mc2":0}'
       - --enforce-eager
       - --enable-prefix-caching
-      - --mamba-cache-mode
-      - align
       - --speculative-config
       - '{"num_speculative_tokens":5,"method":"deepseek_mtp","enforce_eager":true}'
     benchmarks:

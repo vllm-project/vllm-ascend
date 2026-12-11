@@ -30,7 +30,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm_ascend.cpu_binding import register_pinned_host_memory
 from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.34.0"):
+if vllm_version_is("0.35.0"):
     from vllm.v1.kv_offload.cpu.gpu_worker import (
         compute_sub_block_ptrs as compute_release_sub_block_ptrs,
     )
@@ -285,7 +285,7 @@ class SingleDirectionNPUOffloadingHandler:
             for ref in refs:
                 end = op_offset + group_size
                 tensor = (self.dst_tensors if self.npu_to_cpu else self.src_tensors)[ref.tensor_idx]
-                if vllm_version_is("0.34.0"):
+                if vllm_version_is("0.35.0"):
                     compute_release_sub_block_ptrs(
                         group_blocks, blocks_per_chunk, cpu_out[op_offset:end], tensor, skip_count=skip
                     )

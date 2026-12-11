@@ -141,14 +141,15 @@ from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
     build_attn_state,
+    get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
     skip_ring_state_update,
 )
 
-if not vllm_version_is("0.34.0"):
+if not vllm_version_is("0.35.0"):
     from vllm.distributed.pp_transport import NcclBroadcast
 
-    from vllm_ascend.worker.v2.attn_utils import get_kv_cache_layer_configs
+
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
@@ -231,7 +232,7 @@ class NPUModelRunner(GPUModelRunner):
         if self.use_pp:
             assert self.pp_handler is not None
             broadcasts: list[NcclBroadcast] = []
-            if vllm_version_is("0.34.0"):
+            if vllm_version_is("0.35.0"):
                 old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
             else:
                 sampled_broadcast = self.pp_handler.broadcasts["sampled"]
@@ -249,7 +250,7 @@ class NPUModelRunner(GPUModelRunner):
                     group_desc="pp_broadcast",
                 )
                 assert broadcast_group is not None
-                if vllm_version_is("0.34.0"):
+                if vllm_version_is("0.35.0"):
                     self.pp_handler.broadcast_group = broadcast_group  # type: ignore[attr-defined]
                 else:
                     for channel in broadcasts:
@@ -358,7 +359,7 @@ class NPUModelRunner(GPUModelRunner):
 
             bonus_tokens = DiffusionGemmaModelState.num_new_sampled_tokens_per_step
         verification_width = (
-            self.num_speculative_steps if vllm_version_is("0.34.0") else vllm_config.num_spec_tokens_for_verification
+            self.num_speculative_steps if vllm_version_is("0.35.0") else vllm_config.num_spec_tokens_for_verification
         )
         self.decode_query_len = verification_width + bonus_tokens
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
@@ -427,7 +428,7 @@ class NPUModelRunner(GPUModelRunner):
             # memory profiling.
             join_nz_warm_thread()
 
-        if self.is_pooling_model and not vllm_version_is("0.34.0"):
+        if self.is_pooling_model:
             from vllm.model_executor.models.transformers.pooling import (
                 ClassifierWithReshape,
                 SequenceClassificationMixin,
@@ -503,38 +504,25 @@ class NPUModelRunner(GPUModelRunner):
         self._finalize_dump_data()
         return output
 
-    if not vllm_version_is("0.34.0"):
-
-        def get_kv_cache_layer_configs(self):
-            configs = get_kv_cache_layer_configs(self.vllm_config)
-            draft_names = getattr(self.speculator, "draft_attn_layer_names", None)
-            if draft_names and getattr(self.speculator, "dcp_size", None) == 1 and self.dcp_size > 1:
-                for name in configs.keys() & draft_names:
-                    config = configs[name]
-                    configs[name] = replace(config, spec=replace(config.spec, dcp_sharded=False))
-            specs = apply_dspark_resident_kv_specs(
-                {name: config.spec for name, config in configs.items()},
-                self.vllm_config,
-                self.speculator,
-                sparse_offload_enabled=self.ascend_config.sparse_kv_offload_config.enabled,
-                is_last_pp_rank=self.is_last_pp_rank,
-                shared_kv_cache_layers=getattr(self, "shared_kv_cache_layers", None),
-            )
-            return {name: replace(configs[name], spec=spec) for name, spec in specs.items()}
-
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        if not vllm_version_is("0.34.0"):
-            return {name: config.spec for name, config in self.get_kv_cache_layer_configs().items()}
-        kv_cache_spec = super().get_kv_cache_spec()
-
-        return apply_dspark_resident_kv_specs(
-            kv_cache_spec,
+    def get_kv_cache_layer_configs(self):
+        configs = get_kv_cache_layer_configs(self.vllm_config)
+        draft_names = getattr(self.speculator, "draft_attn_layer_names", None)
+        if draft_names and getattr(self.speculator, "dcp_size", None) == 1 and self.dcp_size > 1:
+            for name in configs.keys() & draft_names:
+                config = configs[name]
+                configs[name] = replace(config, spec=replace(config.spec, dcp_sharded=False))
+        specs = apply_dspark_resident_kv_specs(
+            {name: config.spec for name, config in configs.items()},
             self.vllm_config,
             self.speculator,
             sparse_offload_enabled=self.ascend_config.sparse_kv_offload_config.enabled,
             is_last_pp_rank=self.is_last_pp_rank,
             shared_kv_cache_layers=getattr(self, "shared_kv_cache_layers", None),
         )
+        return {name: replace(configs[name], spec=spec) for name, spec in specs.items()}
+
+    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+        return {name: config.spec for name, config in self.get_kv_cache_layer_configs().items()}
 
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
@@ -1485,7 +1473,7 @@ class NPUModelRunner(GPUModelRunner):
         )
         logits = self.model.compute_logits(hidden_states[sample_indices])
         logits = logits[:num_logits]
-        if not vllm_version_is("0.34.0") and self.masked_token_ids is not None:
+        if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
 
         # A diffusion prefill has no logit rows even when a bitmask row arrived.

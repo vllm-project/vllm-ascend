@@ -1383,7 +1383,7 @@ def test_pcp_manager_cls():
 
 
 def _pp_handler_with_group(group):
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         return SimpleNamespace(broadcast_group=group)
 
     from vllm.distributed.pp_transport import NcclBroadcast
@@ -1398,7 +1398,7 @@ def _pp_handler_with_group(group):
 
 
 def _pp_handler_groups(handler):
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         return (handler.broadcast_group,)
     return tuple(channel.group for channel in handler.broadcasts.values())
 
@@ -2121,7 +2121,7 @@ def _run_prepare_inputs(
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             assert "mamba_prefill_checkpoints" not in make_batch.call_args.kwargs
         else:
             batch.mamba_prefill_checkpoints = make_batch.call_args.kwargs["mamba_prefill_checkpoints"]
@@ -2138,7 +2138,7 @@ def test_prepare_inputs_common_path():
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
-    if not vllm_version_is("0.34.0"):
+    if not vllm_version_is("0.35.0"):
         assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))

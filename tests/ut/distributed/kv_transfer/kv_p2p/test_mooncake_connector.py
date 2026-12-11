@@ -60,7 +60,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     transfer_groups_need_independent_block_ids,
     zmq_ctx,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
@@ -405,12 +405,9 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         }
         self.assertFalse(is_kv_cache_spec_uniform(layer_specs))
         uniform_spec = UniformTypeKVCacheSpecs(block_size=128, kv_cache_specs=layer_specs)
-        if vllm_version_is("0.34.0"):
-            groups = [KVCacheGroupSpec(layer_names=list(layer_specs), kv_cache_spec=uniform_spec)]
-        else:
-            from vllm.v1.kv_cache_interface import KVCacheGroup
+        from vllm.v1.kv_cache_interface import KVCacheGroup
 
-            groups = [KVCacheGroup.from_layers(make_layer_cache_configs(layer_specs))]
+        groups = [KVCacheGroup.from_layers(make_layer_cache_configs(layer_specs))]
         vllm_config = MockVllmConfig()
         vllm_config.cache_config.num_gpu_blocks_override = None
         num_blocks = 10

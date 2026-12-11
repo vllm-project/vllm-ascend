@@ -12,7 +12,13 @@ from vllm.v1.kv_cache_interface import MambaSpec
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core import kv_cache_config_builder
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec, SlidingWindowSpec
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    LegacyMambaSpec,
+    SlidingWindowSpec,
+    bridge_attention_layout,
+)
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3 import paired_sfa_cache
@@ -21,10 +27,6 @@ from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_cache_groups,
     paired_sfa_pool_bytes,
 )
-from vllm_ascend.utils import vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
 
 
 def make_specs():
@@ -224,13 +226,13 @@ def test_paired_planner_selection_uses_outer_model_type(monkeypatch, model_type)
     monkeypatch.setattr(kv_cache_config_builder, "_get_kimi_k3_dspark_mixed_kv_cache_groups", lambda *a, **k: None)
     monkeypatch.setattr(kv_cache_config_builder.DefaultKVCacheConfigBuilder, "get_kv_cache_groups", upstream)
 
-    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    inputs = make_layer_cache_configs(specs)
     actual = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, inputs)
 
     # The same hybrid cache geometry must not opt unrelated models into K3.1.
     # K3.1's nested text config still reports kimi_linear.
     selected, other = (paired, upstream) if model_type == "kimi_k31" else (upstream, paired)
-    if not vllm_version_is("0.34.0") and model_type == "kimi_k31":
+    if model_type == "kimi_k31":
         assert actual == selected.return_value
         selected.assert_called_once_with(config, specs, layer_configs=inputs)
     else:
@@ -343,7 +345,7 @@ def test_paired_sfa_builder_characterization():
     specs, config = make_specs(), make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
     builder = AscendKVCacheConfigBuilder()
-    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    inputs = make_layer_cache_configs(specs)
     groups = builder.get_kv_cache_groups(config, inputs)
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=4)
 
@@ -374,7 +376,7 @@ def test_paired_sfa_dspark_planner_is_pure_and_preserves_input_dict():
         )
     }
     raw_specs = {**draft, **dict(reversed(target.items()))}
-    raw_inputs = raw_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(raw_specs)
+    raw_inputs = make_layer_cache_configs(raw_specs)
     raw_keys = list(raw_inputs.keys())
     raw_copy = dict(raw_inputs)
 
@@ -384,7 +386,7 @@ def test_paired_sfa_dspark_planner_is_pure_and_preserves_input_dict():
     assert list(raw_inputs.keys()) == raw_keys
 
     reordered = {**target, **draft}
-    reordered_inputs = reordered if vllm_version_is("0.34.0") else make_layer_cache_configs(reordered)
+    reordered_inputs = make_layer_cache_configs(reordered)
     reordered_groups = builder.get_kv_cache_groups(config, reordered_inputs)
     assert raw_groups == reordered_groups
 
@@ -464,8 +466,6 @@ def test_window_page_sizing_preserves_ownership_and_policy(target_block, overrid
     ],
 )
 def test_window_transfer_peers_preserve_compatible_blocks(connector, nested, native, expected_blocks):
-    if native and vllm_version_is("0.34.0"):
-        pytest.skip("Native manager configs require vLLM main.")
     transfer = {"kv_connector": connector}
     if nested:
         transfer = {
@@ -515,7 +515,7 @@ def test_window_layers_use_dense_regions_in_one_shared_pool():
 def test_window_api_page_policy(dcp, sharded, block_size):
     config, target, original = _window_case(1536, dcp=dcp, block_size=block_size, num_kv_heads=2, dcp_sharded=sharded)
     name = "draft_model.layers.0.attn"
-    groups, layer_configs = _window_groups(config, target | {name: original}, native=not vllm_version_is("0.34.0"))
+    groups, layer_configs = _window_groups(config, target | {name: original}, native=True)
     actual = groups[-1].kv_cache_spec.kv_cache_specs[name]
     assert groups[-1].layer_names == [name]
     assert actual == (original if layer_configs is not None else replace(original, block_size=1536))
@@ -529,16 +529,8 @@ def test_window_api_page_policy(dcp, sharded, block_size):
     [
         ({"num_kv_heads": 8}, 3072),
         ({"sliding_window": 4096}, 1536),
-        pytest.param(
-            {"extra_retained_tokens": 7},
-            1536,
-            marks=pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Native manager configs require vLLM main."),
-        ),
-        pytest.param(
-            {"bounded_replay": True},
-            1536,
-            marks=pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Native manager configs require vLLM main."),
-        ),
+        ({"extra_retained_tokens": 7}, 1536),
+        ({"bounded_replay": True}, 1536),
     ],
 )
 def test_window_policies_keep_separate_block_tables(policy, expected_block):
@@ -547,17 +539,13 @@ def test_window_policies_keep_separate_block_tables(policy, expected_block):
     groups = paired_sfa_cache_groups(config, target | draft)[4:]
     assert [group.layer_names for group in groups] == [[name] for name in draft]
     assert [group.kv_cache_spec.block_size for group in groups] == [1536, expected_block]
-    if not vllm_version_is("0.34.0"):
-        layer_configs = make_layer_cache_configs(draft)
-        for group in groups:
-            native = kvi.KVCacheGroup.from_layers(
-                {
-                    name: replace(layer_configs[name], spec=spec)
-                    for name, spec in group.kv_cache_spec.kv_cache_specs.items()
-                }
-            )
-            assert native.layer_names == group.layer_names
-            assert native.manager_config == layer_configs[group.layer_names[0]].manager_config
+    layer_configs = make_layer_cache_configs(draft)
+    for group in groups:
+        native = kvi.KVCacheGroup.from_layers(
+            {name: replace(layer_configs[name], spec=spec) for name, spec in group.kv_cache_spec.kv_cache_specs.items()}
+        )
+        assert native.layer_names == group.layer_names
+        assert native.manager_config == layer_configs[group.layer_names[0]].manager_config
 
 
 @pytest.mark.parametrize("dcp_sharded", [False, True])
@@ -607,7 +595,7 @@ def test_only_shared_drafts_require_matching_block_table_coverage(monkeypatch, d
         )
     )
     specs = target | {name: draft}
-    layer_configs = None if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    layer_configs = make_layer_cache_configs(specs)
     monkeypatch.setattr(AscendSFAIndexerCacheSpec, "max_num_blocks_per_req", lambda *args: 999)
 
     def native_group(layers):

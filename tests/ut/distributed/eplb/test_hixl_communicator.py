@@ -579,7 +579,7 @@ def test_initialization_rollback_failure_bypasses_rpc_and_retains_storage(monkey
         handle_output=MagicMock(),
     )
     payload: tuple[str, tuple[()], dict[str, object], None] = ("rebuild", (), {}, None)
-    rpc_request = payload if vllm_version_is("0.34.0") else (1, *payload)
+    rpc_request = payload if vllm_version_is("0.35.0") else (1, *payload)
     if rollback_fails:
         with pytest.raises(SystemExit, match="worker must terminate") as fatal:
             WorkerProc._execute_worker_rpc(rpc, rpc_request)
@@ -596,7 +596,7 @@ def test_initialization_rollback_failure_bypasses_rpc_and_retains_storage(monkey
     else:
         WorkerProc._execute_worker_rpc(rpc, rpc_request)
         assert isinstance(rpc.handle_output.call_args.args[0], RuntimeError)
-        if not vllm_version_is("0.34.0"):
+        if not vllm_version_is("0.35.0"):
             assert rpc.handle_output.call_args.args[1] == 1
         assert communicator._engine is None
         assert communicator._storage_refs == []

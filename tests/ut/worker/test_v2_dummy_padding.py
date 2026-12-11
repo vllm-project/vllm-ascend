@@ -120,13 +120,13 @@ def test_capture_without_dummy_scope_keeps_existing_layout(buffers):
 
 
 def test_dummy_batch_uses_upstream_active_rows_and_preserves_padding(buffers):
-    uniform_kwargs = {} if vllm_version_is("0.34.0") else {"uniform_token_count": 2}
+    uniform_kwargs = {} if vllm_version_is("0.35.0") else {"uniform_token_count": 2}
     with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
         batch = AscendInputBatch.make_dummy(4, 7, buffers, **uniform_kwargs)
 
-    assert (batch.num_reqs, batch.num_tokens) == ((4, 7) if vllm_version_is("0.34.0") else (3, 6))
+    assert (batch.num_reqs, batch.num_tokens) == ((4, 7) if vllm_version_is("0.35.0") else (3, 6))
     assert (batch.num_reqs_after_padding, batch.num_tokens_after_padding) == (4, 7)
-    expected_seq_lens = [1, 2, 2, 2] if vllm_version_is("0.34.0") else [2, 2, 2, 0]
+    expected_seq_lens = [1, 2, 2, 2] if vllm_version_is("0.35.0") else [2, 2, 2, 0]
     np.testing.assert_array_equal(batch.seq_lens_np, expected_seq_lens)
     np.testing.assert_array_equal(batch.seq_lens.numpy(), expected_seq_lens)
     np.testing.assert_array_equal(batch.num_scheduled_tokens, expected_seq_lens[: batch.num_reqs])
@@ -300,7 +300,7 @@ def test_context_dummy_keeps_capture_and_tail_layouts(buffers, runner, num_token
             kernel_block_sizes=[16],
             blocks_per_kv_block=[1],
         )
-        num_kv_blocks = 64 if vllm_version_is("0.34.0") else [64]
+        num_kv_blocks = 64 if vllm_version_is("0.35.0") else [64]
         set_dummy_context(batch, blocks, kwargs["context_len"], num_kv_blocks, 128)
         expected_positions = context_len + np.tile(np.arange(num_tokens // num_reqs), num_reqs)
         np.testing.assert_array_equal(batch.positions.numpy(), expected_positions)
@@ -333,8 +333,8 @@ def test_dummy_slot_mapping_uses_padded_persistent_buffer(buffers, runner):
     assert actual_slots.shape == (1, 16)
     assert actual_slots.data_ptr() == slots.data_ptr()
     assert torch.all(actual_slots == -1)
-    runner.block_tables.get_dummy_block_tables.assert_called_once_with(1 if vllm_version_is("0.34.0") else 2)
-    runner.block_tables.get_dummy_slot_mappings.assert_called_once_with(2 if vllm_version_is("0.34.0") else 16)
+    runner.block_tables.get_dummy_block_tables.assert_called_once_with(1 if vllm_version_is("0.35.0") else 2)
+    runner.block_tables.get_dummy_slot_mappings.assert_called_once_with(2 if vllm_version_is("0.35.0") else 16)
 
 
 @pytest.mark.parametrize("state_type", [AscendModelState, AscendMambaHybridModelState])

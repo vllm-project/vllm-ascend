@@ -108,7 +108,7 @@ from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimCon
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
-from vllm_ascend.utils import get_rotation_path, is_950, npu_stream_switch, vllm_version_is
+from vllm_ascend.utils import get_rotation_path, is_950, npu_stream_switch
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
@@ -1076,17 +1076,6 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> list[torch.Tensor]:
-        # v0.34.0's mixin appends the live tensor when the additive residual
-        # is None; vLLM main clones it (#66177) because the first layer
-        # updates that buffer in place. Mirror the snapshot on the release
-        # lane, keeping upstream's attn-res bank reset so the capture stays
-        # the raw prefix sum.
-        if vllm_version_is("0.34.0") and layer_idx in self.aux_hidden_state_layers:
-            if self.config.attn_res_block_size is not None:
-                residual = None
-            if residual is None:
-                aux_hidden_states.append(hidden_states.clone())
-                return aux_hidden_states
         return super()._maybe_add_hidden_state(aux_hidden_states, layer_idx, hidden_states, residual)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -1197,10 +1186,6 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
             # A materialized state at start_layer belongs to this stage,
             # unlike the raw state emitted by the preceding stage.
             self._aux_slot_base_cached = bisect_left(self.aux_hidden_state_layers, self.start_layer)
-            # v0.34.0 caches the receive count inside the mixin, before the
-            # boundary above moves into this stage; sync it for collection.
-            if vllm_version_is("0.34.0") and pp.is_last_rank:
-                self._aux_upstream_total_cached = self._aux_slot_base_cached
 
     def aux_hidden_state_slot_keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         if self.config.attn_res_block_size is None or not self.dspark_aux_capture_materialized:
@@ -1329,14 +1314,7 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
             residual = intermediate_tensors["residual"]
 
         materialized_aux = self.dspark_aux_capture_materialized
-        # v0.34.0 relays earlier stages' aux slots through the PP tensors;
-        # vLLM main merges them in the runner, so this yields [] there.
-        # Only this stage's own captures are packed into the outgoing payload:
-        # re-packing the relayed slots would duplicate them and shift the
-        # local slot keys.
-        remote_aux_hidden_states: list[torch.Tensor] = (
-            [] if get_pp_group().is_first_rank else self.collect_remote_aux_hidden_states(intermediate_tensors)
-        )
+        # PPHandler merges upstream slots after the last stage returns.
         aux_hidden_states: list[torch.Tensor] = []
         if self.use_sequence_parallel:
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
@@ -1353,7 +1331,6 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
             hidden_states = sp_shard(hidden_states)
             if residual is not None:
                 residual = sp_shard(residual)
-            remote_aux_hidden_states = [sp_shard(aux) for aux in remote_aux_hidden_states]
         if not materialized_aux and get_pp_group().is_first_rank:
             aux_hidden_states = self._maybe_add_hidden_state(
                 aux_hidden_states,
@@ -1437,9 +1414,6 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         )
         if materialized_aux and self.end_layer in self.aux_hidden_state_layers:
             aux_hidden_states.append(hidden_states)
-        # Order the states by global layer position: everything relayed by the
-        # upstream stages comes before this stage's own captures.
-        aux_hidden_states = remote_aux_hidden_states + aux_hidden_states
         if self.use_sequence_parallel:
             if aux_hidden_states:
                 hidden_size = hidden_states.shape[-1]

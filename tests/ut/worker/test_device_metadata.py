@@ -529,7 +529,7 @@ def test_capture_preparation_failure_retires_metadata(state, monkeypatch):
     monkeypatch.setattr(aclgraph_utils, "communicator_switch", nullcontext)
 
     def fail(*args, **kwargs):
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             assert "pp_handler" not in kwargs
         else:
             assert kwargs["pp_handler"] is None

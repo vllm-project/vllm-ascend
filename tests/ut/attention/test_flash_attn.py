@@ -593,11 +593,11 @@ def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft,
         cache_config=SimpleNamespace(cache_dtype="fp8", block_size=128, skip_page_size_padded=padding),
         speculative_config=None,
     )
-    getter_name = "get_kv_cache_spec" if vllm_version_is("0.34.0") else "get_kv_cache_config"
+    getter_name = "get_kv_cache_config"
     getter = getattr(layer, getter_name)
     allocation = getter(config)
-    original = allocation if vllm_version_is("0.34.0") else allocation.spec
-    upstream_drops_padding = not vllm_version_is("0.34.0") and is_draft and window is not None
+    original = allocation.spec
+    upstream_drops_padding = not vllm_version_is("0.35.0") and is_draft and window is not None
     if upstream_drops_padding:
         assert original.page_size_padded is None
     incompatible = window is not None and padding_kind == "undersized"
@@ -608,13 +608,9 @@ def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft,
     monkeypatch.setattr(layer, getter_name, get_spec)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {"draft.attn": layer})
 
-    if vllm_version_is("0.34.0"):
-        spec = attn_utils.get_kv_cache_spec(config)["draft.attn"]
-        assert spec.is_draft is is_draft
-    else:
-        layer_cache = attn_utils.get_kv_cache_layer_configs(config)["draft.attn"]
-        spec = layer_cache.spec
-        assert layer_cache.is_draft is is_draft
+    layer_cache = attn_utils.get_kv_cache_layer_configs(config)["draft.attn"]
+    spec = layer_cache.spec
+    assert layer_cache.is_draft is is_draft
 
     recover = incompatible and is_draft and not upstream_drops_padding
     if incompatible and not is_draft:

@@ -468,7 +468,7 @@ def test_running_multimodal_duplicate_cache_tracking():
         output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs[request.request_id] == [1]
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         allocate.assert_called_once_with(request, [1], [2])
     else:
         allocate.assert_called_once_with(request, [1], [], [2], [])
@@ -492,7 +492,7 @@ def test_schedule_applies_encoder_plan_and_notifies_connector(with_connector):
     # Isolate the planner's output so the allocation path sees local, loaded and duplicate inputs in one step.
     plan = ([0], 6, 30, [1], [2])
     evictions = [("old", 2)]
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         planner = patch.object(scheduler, "_try_schedule_encoder_inputs", return_value=plan)
     else:
         planner = patch.object(scheduler, "_plan_encoder_inputs", return_value=(*plan, evictions))
@@ -511,7 +511,7 @@ def test_schedule_applies_encoder_plan_and_notifies_connector(with_connector):
     plan_inputs.assert_called_once()
     assert output.scheduled_encoder_inputs == {request.request_id: [0]}
     cache_hit.assert_called_once_with(request, 2)
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         native_allocate.assert_called_once_with(request, [0, 1], [2])
         evict.assert_not_called()
         assert allocate.call_args_list == [call(request, 0), call(request, 1)]

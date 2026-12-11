@@ -53,7 +53,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reset_sparse_kv_offload_request_owners,
     update_sparse_kv_offload_metadata,
 )
-from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group, vllm_version_is
+from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata, ring_state_update_skipped
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
@@ -445,10 +445,8 @@ class AscendModelState(DefaultModelState):
         if set_embedding_num_tokens_padded is not None:
             set_embedding_num_tokens_padded(input_batch.num_tokens_after_padding)
         if (
-            not vllm_version_is("0.34.0")
-            and (set_embedding_num_tokens_padded is not None or getattr(self, "supports_mm_inputs", False))
-            and input_batch.num_tokens == 0
-        ):
+            set_embedding_num_tokens_padded is not None or getattr(self, "supports_mm_inputs", False)
+        ) and input_batch.num_tokens == 0:
             # vLLM #64435 skips embedding lookup for empty local PCP batches.
             # Ascend must still join the padded token exchange with busy peers.
             empty_ids = input_batch.input_ids[:0]

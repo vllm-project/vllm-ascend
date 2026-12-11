@@ -39,7 +39,6 @@ from vllm_ascend.ascend_forward_context import (
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.sentinel import WorkerRecoveryResult, mooncake_recovery
 from vllm_ascend.worker.sentinel.eplb_redistribute import (
     densify_routing_tables,
@@ -488,12 +487,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             len(dead_rank_experts),
         )
         new_map = physical_to_logical.cpu()
-        if vllm_version_is("0.34.0"):
-            from vllm.distributed.eplb.eplb_state import _commit_eplb_maps
-
-            _commit_eplb_maps(model_state, new_map)
-        else:
-            model_state._commit_eplb_maps(new_map)
+        model_state._commit_eplb_maps(new_map)
         # The model's expert map is indexed by physical expert id and no id
         # changes here; the logical-id map must not overwrite it.
         if dead_rank_experts:

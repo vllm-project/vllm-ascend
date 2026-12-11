@@ -41,6 +41,7 @@ import os
 
 import pytest
 import torch
+import vllm
 
 # Importing ``vllm_ascend.ops`` may run ``vllm_version_is`` at import time.
 # When ``vllm`` is resolved as a PEP 420 namespace package (no top-level
@@ -48,7 +49,8 @@ import torch
 # AttributeError. Setting VLLM_VERSION makes ``vllm_version_is`` use it instead
 # of ``vllm.__version__``. This must happen before the first ``vllm_ascend``
 # import below, and it must not override an explicitly exported value.
-os.environ.setdefault("VLLM_VERSION", "0.34.0")
+if not hasattr(vllm, "__version__"):
+    os.environ.setdefault("VLLM_VERSION", "0.35.0")
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType

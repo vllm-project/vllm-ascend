@@ -52,7 +52,7 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.utils import super_kernel_scope, vllm_version_is
+from vllm_ascend.utils import super_kernel_scope
 
 
 @pytest.mark.parametrize(
@@ -2633,7 +2633,6 @@ def test_runner_selects_sp_multistream_custom_op(
         routed_input_transform,
         routed_output_transform,
         routed_scaling_factor,
-        divide_shared_output_in_fp16=False,
         routed_scale_mode=None,
     ):
         nn.Module.__init__(runner)
@@ -2645,10 +2644,7 @@ def test_runner_selects_sp_multistream_custom_op(
         runner.routed_input_transform = routed_input_transform
         runner.routed_output_transform = routed_output_transform
         runner.routed_scaling_factor = routed_scaling_factor
-        if routed_scale_mode is not None:
-            runner.routed_scale_mode = routed_scale_mode
-            divide_shared_output_in_fp16 = routed_scale_mode.value == "output_fp16_guard"
-        runner.divide_shared_output_in_fp16 = divide_shared_output_in_fp16
+        runner.routed_scale_mode = routed_scale_mode
         runner._forward_entry = upstream_forward_entry
 
     monkeypatch.setattr(fused_moe_module.MoERunner, "__init__", init_base_runner)
@@ -3673,7 +3669,6 @@ def _stub_moe_runner_init(
         routed_input_transform,
         routed_output_transform,
         routed_scaling_factor,
-        divide_shared_output_in_fp16=False,
         routed_scale_mode=None,
     ):
         nn.Module.__init__(runner)
@@ -3686,10 +3681,7 @@ def _stub_moe_runner_init(
         runner.routed_input_transform = routed_input_transform
         runner.routed_output_transform = routed_output_transform
         runner.routed_scaling_factor = routed_scaling_factor
-        if routed_scale_mode is not None:
-            runner.routed_scale_mode = routed_scale_mode
-            divide_shared_output_in_fp16 = routed_scale_mode.value == "output_fp16_guard"
-        runner.divide_shared_output_in_fp16 = divide_shared_output_in_fp16
+        runner.routed_scale_mode = routed_scale_mode
         runner._forward_entry = object()
 
     if deepgemm:
@@ -3730,13 +3722,11 @@ def _stub_moe_runner_init(
 def test_runner_preserves_native_shared_scaling(monkeypatch, divide_shared, dtype, with_shared):
     runner = _stub_moe_runner_init(monkeypatch, divide_shared_output_in_fp16=divide_shared)
     runner.routed_scaling_factor = 2.0
-    if not vllm_version_is("0.34.0"):
-        assert runner.divide_shared_output_in_fp16 is divide_shared
+    assert runner.routed_scale_mode.value == ("output_fp16_guard" if divide_shared else "router")
     shared = torch.full((2, 4), 2.0, dtype=dtype) if with_shared else None
     fused = torch.full((2, 4), 3.0, dtype=dtype)
     shared, fused = runner._maybe_apply_routed_scale_to_output(shared, fused)
-    # v0.34.0's runner has no per-layer guard and always divides fp16 shared output.
-    divides = with_shared and dtype == torch.float16 and (divide_shared or vllm_version_is("0.34.0"))
+    divides = with_shared and dtype == torch.float16 and divide_shared
     torch.testing.assert_close(fused, torch.full_like(fused, 3.0 if divides else 6.0), rtol=0, atol=0)
     if shared is not None:
         torch.testing.assert_close(shared, torch.full_like(shared, 1.0 if divides else 2.0), rtol=0, atol=0)
@@ -4023,20 +4013,17 @@ def test_maybe_all_reduce_graph_replay_preserves_shared_and_routed_outputs(
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("with_shared", [False, True])
 def test_runner_preserves_native_routed_scale_mode(monkeypatch, mode_name, dtype, with_shared):
-    main = not vllm_version_is("0.34.0")
     mode = None
-    if main:
-        from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
+    from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 
-        mode = RoutedScaleMode[mode_name]
+    mode = RoutedScaleMode[mode_name]
     runner = _stub_moe_runner_init(monkeypatch, routed_scale_mode=mode)
     runner.routed_scaling_factor = 2.0
-    if main:
-        assert runner.routed_scale_mode is mode
+    assert runner.routed_scale_mode is mode
     shared = torch.full((2, 4), 2.0, dtype=dtype) if with_shared else None
     fused = torch.full((2, 4), 3.0, dtype=dtype)
     shared, fused = runner._maybe_apply_routed_scale_to_output(shared, fused)
-    divides = (not main or mode_name == "OUTPUT_FP16_GUARD") and with_shared and dtype == torch.float16
+    divides = mode_name == "OUTPUT_FP16_GUARD" and with_shared and dtype == torch.float16
     torch.testing.assert_close(fused, torch.full_like(fused, 3.0 if divides else 6.0), rtol=0, atol=0)
     if shared is not None:
         torch.testing.assert_close(shared, torch.full_like(shared, 1.0 if divides else 2.0), rtol=0, atol=0)

@@ -43,6 +43,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout, SharedPoolLayout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest, transfers_mtp_cache
+from vllm_ascend.utils import speculator_uses_target_hidden_states
 
 
 def target_group_specs(group, draft_names=()):
@@ -156,7 +157,7 @@ def validate_shared_pool(config, cache_config, *, worker=True):
     modules = getattr(getattr(config, "compilation_config", None), "static_forward_context", {})
     draft_names = shared_draft_names(cache_config, modules)
     speculative = getattr(config, "speculative_config", None)
-    if speculative is not None and speculative.use_eagle():
+    if speculative is not None and speculator_uses_target_hidden_states(speculative):
         if (
             not draft_names
             or not any(target_group_specs(group, draft_names) for group in cache_config.kv_cache_groups)

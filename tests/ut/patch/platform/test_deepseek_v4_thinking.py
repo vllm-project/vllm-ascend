@@ -30,7 +30,7 @@ def test_deepseek_v4_reasoning_effort_accepts_latest_values():
 
 def test_reasoning_effort_enables_thinking_unless_user_overrides():
     def resolve(request: ChatCompletionRequest):
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             return request.build_chat_params(None, "auto")
 
         from vllm.renderers.base import BaseRenderer
