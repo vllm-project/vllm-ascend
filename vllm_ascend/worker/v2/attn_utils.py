@@ -1695,7 +1695,9 @@ def allocate_kv_cache_main(
         vllm_config, kv_cache_config, kernel_block_sizes
     )
 
-    allocators = {_get_backend_cache_hook(group.backend, "allocate_kv_cache") for group in attn_groups}
+    allocators = {
+        _get_backend_cache_hook(getattr(group, "backend", None), "allocate_kv_cache") for group in attn_groups
+    }
     if len(allocators) == 1 and (allocator := allocators.pop()) is not None:
         caches = allocator(
             kv_cache_config,
@@ -1908,7 +1910,7 @@ def _reshape_kv_cache_v2(
                     get_ascend_config().sparse_kv_offload_config,
                 )
                 continue
-            reshape = _get_backend_cache_hook(group.backend, "reshape_kv_cache")
+            reshape = _get_backend_cache_hook(getattr(group, "backend", None), "reshape_kv_cache")
             if reshape is not None:
                 kv_caches[layer_name] = reshape(raw_cache, kv_cache_spec, kv_cache_config.num_blocks)
                 continue

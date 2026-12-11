@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from importlib.util import find_spec
 from types import SimpleNamespace
 
 import pytest
 import torch
+
+if find_spec("vllm.models.hy_v4_flash") is None:
+    pytest.skip("requires paired vLLM main HY4 implementation", allow_module_level=True)
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.hy_v4_flash import moe

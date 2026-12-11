@@ -19,11 +19,9 @@ from vllm_ascend.models.hy_v4_flash.rope import Hy4PrefillRopeState
 from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass import validate_backend as validate_catlass_backend
 from vllm_ascend.ops.cpu.hy4_engram_lookup import _lookup_library
 from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
-from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import (
-    pack_engram_row_hashes,
-    scatter_engram_rows,
-    try_gather_decode_engram_rows,
-)
+
+# Engram operators are supplied by the target prerequisite PR #25711.
+from vllm_ascend.ops.triton.hy_v4_flash import engram_kernels  # type: ignore[attr-defined]
 from vllm_ascend.ops.triton.hy_v4_flash.prepare import _fused_engram_hash_kernel as _fused_engram_hash_kernel
 from vllm_ascend.ops.triton.hy_v4_flash.prepare import (
     _target_embedding_prepare_kernel as _target_embedding_prepare_kernel,
@@ -40,6 +38,9 @@ if TYPE_CHECKING:
 
 
 MAX_FUSED_QUERY_LEN = 6
+pack_engram_row_hashes = engram_kernels.pack_engram_row_hashes
+scatter_engram_rows = engram_kernels.scatter_engram_rows
+try_gather_decode_engram_rows = engram_kernels.try_gather_decode_engram_rows
 
 
 def fused_engram_hashes(

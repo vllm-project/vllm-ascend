@@ -263,8 +263,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, 0, num_blocks=num_blocks)
             if config is None:
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
-            if config.prefix_cache_retention_interval is None and any(
-                is_hy4_packed_cache(group.kv_cache_spec) for group in legacy_groups
+            if (
+                any(is_hy4_packed_cache(group.kv_cache_spec) for group in legacy_groups)
+                and config.prefix_cache_retention_interval is None
             ):
                 config.prefix_cache_retention_interval = 0
             config.kv_cache_groups = kv_cache_groups

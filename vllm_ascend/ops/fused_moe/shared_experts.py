@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import wraps
 from typing import TypeAlias
@@ -121,7 +121,7 @@ class SubmittedSharedExpertGateUp:
     gate_up_input_scale: torch.Tensor | None
     local_dp_metadata: tuple[int, int] | None
     path: SharedExpertMLPPath
-    down_input: LinearInput | None = None
+    early_down_input: LinearInput | None = field(default=None, kw_only=True)
 
 
 class AscendSharedExperts:
@@ -1303,14 +1303,14 @@ class AscendSharedExperts:
             return submitted_gate_up
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
             down_input = self._prepare_w8a8_mxfp_down_input(submitted_gate_up.gate_up)
-        return replace(submitted_gate_up, down_input=down_input)
+        return replace(submitted_gate_up, early_down_input=down_input)
 
     def _finish_linear_wrapped_mlp(
         self,
         submitted_gate_up: SubmittedSharedExpertGateUp,
         milestones: RoutedMoEMilestones,
     ) -> torch.Tensor:
-        down_input = submitted_gate_up.down_input
+        down_input = getattr(submitted_gate_up, "early_down_input", None)
         if down_input is None:
             self._wait_for_routed_stage(
                 milestones,

@@ -2,10 +2,14 @@
 """Attention padding, page compaction and batched IndexPool layout contracts."""
 
 import sys
+from importlib.util import find_spec
 from types import SimpleNamespace
 
 import pytest
 import torch
+
+if find_spec("vllm.models.hy_v4_flash") is None:
+    pytest.skip("requires paired vLLM main HY4 implementation", allow_module_level=True)
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.hy_v4_flash import attention_backend
