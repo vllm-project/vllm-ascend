@@ -105,8 +105,7 @@ class HardwareCapability(Enum):
     DSV4_COMPRESSED_CACHE = auto()
     # Use the DeepSeek-V4.1 mixed-quant cache and packaged QLI/QSMLA ABI.
     DSV41_PACKED_CACHE = auto()
-    # Store the SFA main KV cache in packed FP4: 320 B rows of a 256 B E2M1
-    # payload plus 64 B of bf16 per-16-element group scales.
+    # Store the SFA main KV cache in packed FP4.
     SFA_PACKED_FP4_CACHE = auto()
     # Triton RMS/dot/gate/residual fusion for unrotated Engram inputs.
     ENGRAM_UNROTATED_GATE = auto()
