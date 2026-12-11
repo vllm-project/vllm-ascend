@@ -1,3 +1,5 @@
+# 🕒 v2 · 2026-12-08 20:12 · dsh-agent ｜ 变更：r32：BRANCH 打点改 Flight Recorder（begin_step/slices/end_step，C001/C002）｜ 上一版：v1 · 2026-12-08 16:03
+
 #
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 # Copyright 2025 The vLLM team.
@@ -93,10 +95,7 @@ from vllm.v1.structured_output.utils import apply_grammar_bitmask
 from vllm.v1.utils import record_function_or_nullcontext
 from vllm.v1.worker import mamba_utils
 from vllm.v1.worker.gpu_model_runner import AsyncGPUModelRunnerOutput, GPUModelRunner
-from vllm.v1.worker.ubatch_utils import (
-    UBatchSlices,
-    maybe_create_ubatch_slices,
-)
+from vllm.v1.worker.ubatch_utils import UBatchSlices
 from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
 # yapf: enable
@@ -109,6 +108,7 @@ from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     get_sfa_qsfa_packed_head_dim,
+    split_attn_metadata,
     using_paged_attention,
 )
 
@@ -167,6 +167,8 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.dcp_utils import DCPAsyncSpecDecodeRebuildResult, DCPManager
 from vllm_ascend.worker.npu_input_batch import NPUInputBatch
+from vllm_ascend.worker.npu_ubatch_wrapper import AscendUBatchWrapper
+from vllm_ascend.worker.ubatch_utils import check_enable_ubatch, maybe_create_ubatch_slices
 from vllm_ascend.worker.utils import AscendKVBlockZeroer
 
 from vllm_ascend.ascend_forward_context import (  # isort: skip
@@ -545,6 +547,9 @@ class NPUModelRunner(GPUModelRunner):
         self.mamba_state_idx: dict[str, int] = {}
         self._mamba_bufs: Any | None = None
         self._mamba_copy_bufs: Any | None = None
+        # Ubatch slices
+        self.ubatch_slices = None
+
     @property
     def use_dcp(self) -> bool:
         return self.dcp_size > 1
@@ -636,7 +641,25 @@ class NPUModelRunner(GPUModelRunner):
         is_draft_model: bool = False,
         cudagraph_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         allow_dp_padding: bool = False,
-    ) -> tuple[int, torch.Tensor | None, CUDAGraphMode]:
+        return_should_ubatch: bool = False,
+    ) -> tuple[int, torch.Tensor | None, CUDAGraphMode] | tuple[bool, int, torch.Tensor | None, CUDAGraphMode]:
+        # 2026-12-07 D5：本移植版把返回值从 3 元组改成 4 元组（首位 should_ubatch），
+        # 但 baseline 镜像里 6 处 drafter 调用点（dspark_proposer / step3p5 /
+        # llm_base_proposer×2 / dflash_proposer / extract_hidden_states_proposer）
+        # 仍按 3 元组解包 —— 首个命中处是 dspark_proposer.py:316（
+        # "too many values to unpack (expected 3)"）。
+        # 因此这里保持**默认 3 元组**（与 0.25.1 契约一致，drafter 一个都不用改），
+        # 只有本文件内部需要 should_ubatch 的那一处显式传 return_should_ubatch=True。
+        def _ret(
+            should_ubatch: bool,
+            nt: int,
+            nt_across_dp: torch.Tensor | None,
+            mode: CUDAGraphMode,
+        ):
+            if return_should_ubatch:
+                return should_ubatch, nt, nt_across_dp, mode
+            return nt, nt_across_dp, mode
+
         # TODO: In vLLM, the only thing that needs to be synced is num_tokens, but in
         # our case, we still need to sync the other two flags as well. So we need to
         # include them in the all_reduce operation, and more over, we CANNOT skip it
@@ -644,11 +667,18 @@ class NPUModelRunner(GPUModelRunner):
         # FIXME: Restore the `or self.vllm_config.model_config.enforce_eager` here
         # immediately once the other two flags are no longer needed.
         if self.dp_size == 1:
-            return num_tokens, None, cudagraph_mode
+            should_ubatch = check_enable_ubatch(
+                num_tokens,
+                num_tokens,
+                uniform_decode=False,
+                vllm_config=self.vllm_config,
+                moe_comm_type=select_moe_comm_method(num_tokens, self.vllm_config),
+            )
+            return _ret(should_ubatch, num_tokens, None, cudagraph_mode)
 
         if should_skip_allreduce_across_dp_group(self.vllm_config, is_draft_model):
             num_tokens_after_padding = torch.tensor([num_tokens] * self.dp_size, device="cpu", dtype=torch.int32)
-            return num_tokens, num_tokens_after_padding, cudagraph_mode
+            return _ret(False, num_tokens, num_tokens_after_padding, cudagraph_mode)
 
         packed_tensor = torch.zeros(2, self.dp_size, device="cpu", dtype=torch.int32)
         packed_tensor[0][self.dp_rank] = num_tokens
@@ -658,6 +688,7 @@ class NPUModelRunner(GPUModelRunner):
         # Unpack the results
         num_tokens_across_dp = packed_tensor[0, :]
         max_tokens_across_dp = int(num_tokens_across_dp.max().item())
+        min_tokens_across_dp = int(num_tokens_across_dp.min().item())
         synced_cudagraph_mode = CUDAGraphMode(_post_process_cudagraph_mode(packed_tensor))
 
         # Create a tensor for num_tokens_after_padding
@@ -668,11 +699,18 @@ class NPUModelRunner(GPUModelRunner):
         else:
             num_tokens_after_padding = num_tokens_across_dp.cpu()
 
-        return max_tokens_across_dp, num_tokens_after_padding, synced_cudagraph_mode
+        should_ubatch = check_enable_ubatch(
+            min_tokens_across_dp,
+            max_tokens_across_dp,
+            uniform_decode=False,
+            vllm_config=self.vllm_config,
+            moe_comm_type=select_moe_comm_method(num_tokens, self.vllm_config),
+        )
+        return _ret(should_ubatch, max_tokens_across_dp, num_tokens_after_padding, synced_cudagraph_mode)
 
     def get_model(self) -> nn.Module:
         # get raw model out of the aclgraph wrapper.
-        if isinstance(self.model, ACLGraphWrapper):
+        if isinstance(self.model, (ACLGraphWrapper, AscendUBatchWrapper)):
             return self.model.unwrap()
         return self.model
 
@@ -1892,9 +1930,8 @@ class NPUModelRunner(GPUModelRunner):
                     num_scheduled_tokens_np,
                     num_tokens_padded,
                     num_reqs_padded,
-                    self.parallel_config.num_ubatches,
+                    self.vllm_config,
                 )
-
                 if self.dynamic_eplb:
                     self.update_eplb_heat_collection_status(num_tokens_padded)
 
@@ -1957,6 +1994,49 @@ class NPUModelRunner(GPUModelRunner):
 
                 use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
                 ubatch_slices_attn = ubatch_slices_padded if pad_attn else ubatch_slices
+                # r21 / C7.2: inputs, forward context and attn metadata must share ONE
+                # slice source; r20 sliced inputs with padded but metadata with unpadded.
+                self.ubatch_slices = ubatch_slices_attn
+                # r32 Flight Recorder：一次 step 的身份 + 切片来源 + DBO-C001/C002。
+                # 事件进内存环形缓冲（不开 DBO_DIAG 时零开销），失败时自动落盘。
+                try:
+                    from vllm_ascend.dbo import recorder as _fr
+
+                    _slices_attn = (
+                        [
+                            [int(s.token_slice.start), int(s.token_slice.stop)]
+                            for s in ubatch_slices_attn
+                        ]
+                        if ubatch_slices_attn
+                        else None
+                    )
+                    _fr.begin_step(
+                        num_reqs=int(num_reqs),
+                        num_scheduled_tokens=int(total_num_scheduled_tokens),
+                        num_tokens_padded=int(num_tokens_padded),
+                        should_ubatch=bool(should_ubatch),
+                        cudagraph_mode=str(cudagraph_mode).replace("CUDAGraphMode.", ""),
+                        flavor="padded" if pad_attn else "unpadded",
+                        pad_attn=bool(pad_attn),
+                        num_ubatches=len(ubatch_slices_attn) if ubatch_slices_attn else 0,
+                    )
+                    _fr.slices(
+                        source="ubatch_slices_padded" if pad_attn else "ubatch_slices",
+                        padded=bool(pad_attn),
+                        num_ubatches=len(ubatch_slices_attn) if ubatch_slices_attn else 0,
+                        slices=_slices_attn,
+                        padded_slices=[
+                            [int(s.token_slice.start), int(s.token_slice.stop)]
+                            for s in ubatch_slices_padded
+                        ]
+                        if ubatch_slices_padded
+                        else None,
+                        padded_total=int(num_tokens_padded),
+                        num_tokens=int(total_num_scheduled_tokens),
+                        num_reqs_padded=int(num_reqs_padded),
+                    )
+                except Exception:
+                    pass
 
                 if (
                     cudagraph_mode == CUDAGraphMode.FULL
@@ -2038,6 +2118,7 @@ class NPUModelRunner(GPUModelRunner):
                 num_tokens_across_dp=num_tokens_across_dp,
                 aclgraph_runtime_mode=cudagraph_mode,
                 batch_descriptor=batch_desc,
+                ubatch_slices=self.ubatch_slices,
                 num_actual_tokens=scheduler_output.total_num_scheduled_tokens,
                 model_instance=self.model,
                 skip_compiled=has_encoder_input,
@@ -2057,6 +2138,12 @@ class NPUModelRunner(GPUModelRunner):
             hidden_states = self._model_forward(
                 num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs
             )
+        try:
+            from vllm_ascend.dbo import recorder as _fr
+
+            _fr.end_step()
+        except Exception:
+            pass
         with record_function_or_nullcontext("post process"):
             aux_hidden_states = None
             if self.use_aux_hidden_state_outputs:
@@ -2083,6 +2170,13 @@ class NPUModelRunner(GPUModelRunner):
 
                 sample_hidden_states = hidden_states[logits_indices]
                 logits = self.model.compute_logits(sample_hidden_states)
+                # r35：NaN 探针点 ③（logits 出口，最关键）
+                try:
+                    from vllm_ascend.dbo import recorder as _fr
+
+                    _fr.nan_check("logits", logits)
+                except Exception:  # noqa: BLE001 - 诊断绝不能抛
+                    pass
             else:
                 # Rare case.
                 assert not self.is_pooling_model
@@ -2611,7 +2705,11 @@ class NPUModelRunner(GPUModelRunner):
             hidden_states = run_model()
             self._update_full_graph_params_if_needed(forward_context, num_tokens_padded)
 
-        if forward_context.flash_comm_v1_enabled and not isinstance(hidden_states, IntermediateTensors):
+        if (
+            forward_context.flash_comm_v1_enabled
+            and not get_forward_context().dbo_enabled
+            and not isinstance(hidden_states, IntermediateTensors)
+        ):
             hidden_states = self._all_gather_hidden_states_and_aux(hidden_states)
         return hidden_states
 
@@ -2640,7 +2738,20 @@ class NPUModelRunner(GPUModelRunner):
         if sync_self:
             assert intermediate_tensors is not None
             for k, v in intermediate_tensors.items():
-                copy_len = (num_tokens + tp - 1) // tp if enable_sp() else num_tokens
+                if self.ubatch_slices is None:
+                    copy_len = (num_tokens + tp - 1) // tp if enable_sp() else num_tokens
+                else:
+                    copy_len = (
+                        ((self.ubatch_slices[0].num_tokens + tp - 1) // tp)
+                        + ((self.ubatch_slices[1].num_tokens + tp - 1) // tp)
+                        if enable_sp()
+                        else (self.ubatch_slices[0].num_tokens + self.ubatch_slices[1].num_tokens)
+                    )
+                    intermediate_tensor_size = next(iter(self.intermediate_tensors.tensors.values())).size(0)
+                    if intermediate_tensor_size < copy_len:
+                        self.intermediate_tensors = self.model.make_empty_intermediate_tensors(
+                            batch_size=copy_len, dtype=self.dtype, device=self.device
+                        )
                 if k not in self.intermediate_tensors.tensors:
                     base_tensor = self.intermediate_tensors["hidden_states"]
                     self.intermediate_tensors[k] = v.new_empty(
@@ -2733,9 +2844,10 @@ class NPUModelRunner(GPUModelRunner):
         # across ranks
         should_ubatch, num_tokens_across_dp = False, None
         if self.vllm_config.parallel_config.data_parallel_size > 1:
-            _, num_tokens_across_dp, synced_cudagraph_mode = self._sync_metadata_across_dp(
+            should_ubatch, _, num_tokens_across_dp, synced_cudagraph_mode = self._sync_metadata_across_dp(
                 num_tokens=num_tokens_padded,
                 cudagraph_mode=cudagraph_mode,
+                return_should_ubatch=True,
                 allow_dp_padding=((cudagraph_mode != CUDAGraphMode.NONE)
                                   or enable_sp(self.vllm_config)
                                   or oproj_tp_enable()
@@ -2754,6 +2866,15 @@ class NPUModelRunner(GPUModelRunner):
                 # Assert to make sure the agreed upon token count is correct otherwise
                 # num_tokens_across_dp will no-longer be valid
                 assert batch_descriptor.num_tokens == num_tokens_padded
+        else:
+            # dp == 1
+            should_ubatch = check_enable_ubatch(
+                num_tokens_padded,
+                num_tokens_padded,
+                uniform_decode=False,
+                vllm_config=self.vllm_config,
+                moe_comm_type=select_moe_comm_method(num_tokens_padded, self.vllm_config),
+            )
         cudagraph_stats = None
         if self.vllm_config.observability_config.cudagraph_metrics:
             cudagraph_stats = CUDAGraphStat(
@@ -2991,9 +3112,17 @@ class NPUModelRunner(GPUModelRunner):
 
         # Prepare the attention metadata for each KV cache group and make layers
         # in the same group share the same metadata.
-        prefill_ratio_to_sas_metadata: dict[Any, Any] = {}
-        decode_ratio_to_sas_metadata: dict[Any, Any] = {}
-        common_ratio_to_sas_metadata: dict[Any, Any] = {}
+        # r21 / C2.2: one cache per UBatch. A single shared dict lets UBatch-1
+        # inherit UBatch-0's positions/cos/seq_lens (the r20 dim0 crash).
+        if ubatch_slices is not None:
+            _n_ub = len(ubatch_slices)
+            prefill_ratio_to_sas_metadata = [{} for _ in range(_n_ub)]
+            decode_ratio_to_sas_metadata = [{} for _ in range(_n_ub)]
+            common_ratio_to_sas_metadata = [{} for _ in range(_n_ub)]
+        else:
+            prefill_ratio_to_sas_metadata = {}
+            decode_ratio_to_sas_metadata = {}
+            common_ratio_to_sas_metadata = {}
         spec_decode_common_attn_metadata = None
         for kv_cache_gid, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups):
             cm = copy(cm_base)  # shallow copy
@@ -3034,14 +3163,27 @@ class NPUModelRunner(GPUModelRunner):
                 else:
                     spec_decode_common_attn_metadata = cm
             for attn_gid in range(len(self.attn_groups[kv_cache_gid])):
-                _build_attn_group_metadata(
-                    kv_cache_gid,
-                    attn_gid,
-                    cm,
-                    prefill_ratio_to_sas_metadata,
-                    decode_ratio_to_sas_metadata,
-                    common_ratio_to_sas_metadata,
-                )
+                # TODO(zxdu): check new params for dbo logic
+                if ubatch_slices is not None:
+                    for ubid, _cm in enumerate(split_attn_metadata(ubatch_slices, cm)):
+                        _build_attn_group_metadata(
+                            kv_cache_gid,
+                            attn_gid,
+                            _cm,
+                            prefill_ratio_to_sas_metadata[ubid],
+                            decode_ratio_to_sas_metadata[ubid],
+                            common_ratio_to_sas_metadata[ubid],
+                            ubid,
+                        )
+                else:
+                    _build_attn_group_metadata(
+                        kv_cache_gid,
+                        attn_gid,
+                        cm,
+                        prefill_ratio_to_sas_metadata,
+                        decode_ratio_to_sas_metadata,
+                        common_ratio_to_sas_metadata,
+                    )
         if self.is_mm_prefix_lm:
             req_doc_ranges = {}
             for req_id in self.input_batch.req_ids:
@@ -3149,7 +3291,13 @@ class NPUModelRunner(GPUModelRunner):
         self.query_lens = torch.from_numpy(num_scheduled_tokens)
         num_tokens_unpadded = int(num_scheduled_tokens.sum())
         num_sampled_tokens = np.ones(num_reqs, dtype=np.int32)
-        _cudagraph_mode, batch_desc, _, num_tokens_across_dp, _ = self._determine_batch_execution_and_padding(
+        (
+            _cudagraph_mode,
+            batch_desc,
+            should_ubatch,
+            num_tokens_across_dp,
+            _,
+        ) = self._determine_batch_execution_and_padding(
             num_tokens=num_tokens_unpadded,
             num_reqs=num_reqs,
             num_scheduled_tokens_np=num_scheduled_tokens,
@@ -3195,8 +3343,20 @@ class NPUModelRunner(GPUModelRunner):
         if self.dynamic_eplb:
             self.update_eplb_heat_collection_status(num_tokens_padded)
         
-        # vllm-ascend does not support ubatch now
-        ubatch_slices, ubatch_slices_padded = None, None
+
+        ubatch_slices, ubatch_slices_padded = maybe_create_ubatch_slices(
+            should_ubatch,
+            num_scheduled_tokens,
+            num_tokens_padded,
+            num_reqs_padded,
+            self.vllm_config,
+        )
+        logger.debug(
+            "ubatch_slices: %s, ubatch_slices_padded: %s",
+            ubatch_slices,
+            ubatch_slices_padded,
+        )
+
         attn_metadata: PerLayerAttnMetadata | None = None
         # _dummy_run shares pinned CPU buffers (seq_lens, query_start_loc,
         # gdn_query_start_loc, etc.) with execute_model. It must participate in
@@ -3310,23 +3470,15 @@ class NPUModelRunner(GPUModelRunner):
             if get_pp_group().is_first_rank:
                 intermediate_tensors = None
             else:
-                # When PP and flashcomm1 are enabled, during dummy_run the estimated space should divide num_tokens by
-                # tp_size; otherwise, on non-first PP ranks it would effectively perform an extra all-gather, leading
-                # to incorrect memory estimation and potentially causing OOM.
-                intermediate_tokens = num_tokens_padded
-                if enable_sp():
-                    tp_size = get_tensor_model_parallel_world_size()
-                    intermediate_tokens = (num_tokens_padded + tp_size - 1) // tp_size
                 if self.intermediate_tensors is None:
-                    max_actual_tokens = self.max_num_tokens
-                    if enable_sp():
-                        max_actual_tokens = (self.max_num_tokens + tp_size - 1) // tp_size
+                    tp_size = get_tensor_model_parallel_world_size()
+                    max_actual_tokens = (
+                        (self.max_num_tokens + tp_size - 1) // tp_size if enable_sp() else self.max_num_tokens
+                    )
                     self.intermediate_tensors = self.model.make_empty_intermediate_tensors(
                         batch_size=max_actual_tokens, dtype=self.dtype, device=self.device
                     )
-                intermediate_tensors = IntermediateTensors(
-                    {k: v[:intermediate_tokens] for k, v in self.intermediate_tensors.items()}
-                )
+                intermediate_tensors = self.sync_and_slice_intermediate_tensors(num_tokens_padded, None, False)
 
             need_dummy_logits = not is_profile and lmhead_tp_enable()
             max_num_reqs_across_dp = max_num_reqs * self.uniform_decode_query_len
@@ -3343,6 +3495,14 @@ class NPUModelRunner(GPUModelRunner):
                 if hasattr(self.drafter, "model") and hasattr(self.drafter.model, "compute_logits"):
                     return self.drafter.model.compute_logits(hidden_states[dummy_indices])
 
+            if ubatch_slices_padded is not None:
+                # Adjust values to reflect a single ubatch.
+                # TODO(sage,lucas): this is cruft that should be addressed in
+                #  the padding refactor.
+                num_tokens_padded = ubatch_slices_padded[0].num_tokens
+                if num_tokens_across_dp is not None:
+                    num_tokens_across_dp[:] = num_tokens_padded
+
             with set_ascend_forward_context(
                 attn_metadata,
                 self.vllm_config,
@@ -3355,6 +3515,7 @@ class NPUModelRunner(GPUModelRunner):
                 model_instance=self.model,
                 has_sinks = self._has_sinks,
                 input_ids=input_ids,
+                ubatch_slices=ubatch_slices_padded,
                 eplb_heat_collection_status=self.eplb_heat_collection_status if self.dynamic_eplb else False,
             ):
                 outputs = self._model_forward(
@@ -3527,13 +3688,19 @@ class NPUModelRunner(GPUModelRunner):
         # wrap the model with full graph wrapper if needed.
         if self.compilation_config.cudagraph_mode.has_full_cudagraphs():
             self.update_stream: torch.npu.Stream = torch.npu.Stream()
-            self.model = ACLGraphWrapper(
-                self.model,
-                self.vllm_config,
-                runtime_mode=CUDAGraphMode.FULL,
-                use_eagle=self.use_eagle,
-                enable_enpu=self.enable_enpu,
-            )
+            if not self.parallel_config.enable_dbo:
+                self.model = ACLGraphWrapper(
+                    self.model,
+                    self.vllm_config,
+                    runtime_mode=CUDAGraphMode.FULL,
+                    use_eagle=self.use_eagle,
+                    enable_enpu=self.enable_enpu,
+                )
+            else:
+                # TODO(zxdu): check eagle/enpu support for dbo
+                self.model = AscendUBatchWrapper(self.model, self.vllm_config, CUDAGraphMode.FULL, self.device)
+        elif self.parallel_config.enable_dbo:
+            self.model = AscendUBatchWrapper(self.model, self.vllm_config, CUDAGraphMode.NONE, self.device)
 
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
@@ -4453,15 +4620,15 @@ class NPUModelRunner(GPUModelRunner):
         ) -> list[AttentionGroup]:
             attn_groups: list[AttentionGroup] = []
             for (attn_backend, kv_cache_spec), layer_names in attn_backends_map.items():
-                attn_metadata_builders = []
-                attn_metadata_builders.append(
+                attn_metadata_builders = [
                     attn_backend.get_builder_cls()(
                         kv_cache_spec,
                         layer_names,
                         self.vllm_config,
                         self.device,
                     )
-                )
+                    for _ in range(1 if not self.parallel_config.enable_dbo else 2)
+                ]
                 attn_group = AttentionGroup(
                     attn_backend, layer_names, kv_cache_spec, kv_cache_group_id, attn_metadata_builders
                 )
@@ -4793,7 +4960,8 @@ def _torch_cuda_wrapper():
         torch.cuda.synchronize = _StreamPlaceholder
         torch.cuda.mem_get_info = _StreamPlaceholder
         torch.cuda.is_current_stream_capturing = lambda: False
-        raise RuntimeError(f"NPUModelRunner init failed, error is {e}")
+        logger.exception("NPUModelRunner init failed")
+        raise RuntimeError("NPUModelRunner init failed") from e
     finally:
         # Async model-runner outputs are created after runner initialization.
         # Keep the CUDA compatibility entry point backed by a real NPU event so
@@ -4823,7 +4991,8 @@ def _replace_gpu_model_runner_function_wrapper(target_module_name):
         setattr(target_module, "graph_capture", graph_capture)  # noqa: B010
         yield
     except Exception as e:
-        raise RuntimeError(f"NPUModelRunner failed, error is {e}")
+        logger.exception("NPUModelRunner failed")
+        raise RuntimeError("NPUModelRunner failed") from e
     finally:
         _vllm_encoder_cudagraph.EncoderCudaGraphManager = _encoder_mgr_orig
         if target_module is not None:
