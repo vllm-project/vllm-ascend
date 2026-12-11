@@ -130,6 +130,28 @@ class WaitProgressTest(unittest.TestCase):
         self.assertEqual(handled, ["original input and abort processing"])
         self.assertEqual(consumer._drain_push_notifications.call_count, 2)
 
+    def test_preload_uses_existing_encoder_cache_without_forward(self):
+        cache, metadata = {}, object()
+        consumer = SimpleNamespace(
+            _is_receiving_rank=True,
+            start_load_caches=Mock(),
+            build_connector_worker_meta=Mock(return_value="completion"),
+        )
+        transfer = SimpleNamespace(get_ec_transfer=lambda: SimpleNamespace(_worker=consumer))
+        runner = SimpleNamespace(ec_connector=SimpleNamespace(encoder_cache=cache), execute_model=Mock())
+        with patch.dict(sys.modules, {"vllm.distributed.ec_transfer": transfer}):
+            result = progress.load_encoder_caches(SimpleNamespace(model_runner=runner), metadata)
+        self.assertEqual(result, "completion")
+        consumer.start_load_caches.assert_called_once_with(metadata, cache)
+        runner.execute_model.assert_not_called()
+
+    def test_non_receiving_stage_does_not_access_model_runner(self):
+        transfer = SimpleNamespace(
+            get_ec_transfer=lambda: SimpleNamespace(_worker=SimpleNamespace(_is_receiving_rank=False))
+        )
+        with patch.dict(sys.modules, {"vllm.distributed.ec_transfer": transfer}):
+            self.assertIsNone(progress.load_encoder_caches(object(), object()))
+
 
 if __name__ == "__main__":
     unittest.main()
