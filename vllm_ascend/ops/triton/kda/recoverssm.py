@@ -549,13 +549,20 @@ def kda_recoverssm_verify(
     query_start_loc: torch.Tensor,
     state_indices: torch.Tensor,
     spec_query_len: int,
-    *,
     out: torch.Tensor | None = None,
-    decay_cache: torch.Tensor,
-    normalized_key_cache: torch.Tensor,
+    decay_cache: torch.Tensor | None = None,
+    normalized_key_cache: torch.Tensor | None = None,
+    *,
+    store_raw_gate: bool = True,
     chunked_workspace: KDAChunkedVerifyWorkspace | None = None,
 ) -> torch.Tensor:
-    """Verify a KDA speculative window without modifying its checkpoint."""
+    """Verify a KDA speculative window without modifying its checkpoint.
+
+    ``store_raw_gate`` is accepted for ABI parity with the tilelang backend;
+    this fallback always stores the raw gate into the key/gate record buffer.
+    """
+    if decay_cache is None or normalized_key_cache is None:
+        raise ValueError("KDA RecoverSSM fallback requires decay and key/gate record caches")
     if q.ndim != 4 or q.shape[0] != 1:
         raise ValueError("KDA RecoverSSM q must have shape [1, tokens, heads, dim]")
     _, total_tokens, num_heads, key_dim = q.shape
