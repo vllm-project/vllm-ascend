@@ -288,25 +288,21 @@ jobs:
         id: prepare-scripts
         run: |
           mkdir -p /root/.cache/tests
-          install_lock_timeout=60
-          # Serialize the complete bundle across jobs sharing this directory.
-          # Keep the lock file: removing it would let writers lock different inodes.
-          (
-            flock --exclusive --timeout "$install_lock_timeout" 9 || {
-              echo "::error::Could not acquire the shared CI script install lock within ${install_lock_timeout}s."
-              exit 1
-            }
-            install -D tests/e2e/common/multi_node/run.sh /root/.cache/tests/run.sh
-            install -D tests/e2e/common/multi_node/download_archive.sh /root/.cache/tests/download_archive.sh
-            install -D tests/e2e/nightly/scripts/bisect_args.sh /root/.cache/tests/bisect_args.sh
-            install -D .github/workflows/scripts/collect_download.py /root/.cache/tests/collect_download.py
-          ) 9>>/root/.cache/tests/.install.lock
+          script_dir=$(mktemp -d /root/.cache/tests/job.XXXXXXXX)
+          trap 'rm -rf -- "$script_dir"' EXIT
+          install -t "$script_dir" tests/e2e/common/multi_node/run.sh \
+            tests/e2e/common/multi_node/download_archive.sh tests/e2e/nightly/scripts/bisect_args.sh \
+            .github/workflows/scripts/collect_download.py
+          chmod 755 "$script_dir"
+          echo "script_dir=$script_dir" >> "$GITHUB_OUTPUT"
+          trap - EXIT
           if ${{ startsWith(inputs.request_id, 'daily-') }} && bash .github/workflows/scripts/stage_ci_actions.sh; then
             echo 'daily_issue_action_ready=true' >> "$GITHUB_OUTPUT" || true
           fi
 
       - name: Launch cluster
         env:
+          SCRIPT_DIR: ${{ steps.prepare-scripts.outputs.script_dir }}
           BISECT_GOOD_COMMIT: ${{ inputs.bisect_good_commit }}
           BISECT_BAD_COMMIT: ${{ inputs.bisect_bad_commit }}
           BISECT_FAIL_CONFIRM_RETRIES: ${{ inputs.bisect_fail_confirm_retries }}
@@ -359,6 +355,7 @@ jobs:
 
           jinja2 tests/e2e/common/multi_node/lws.yaml.jinja2 "$RUNNER_TEMP/profile-env.json" \
             -D lws_name="$LWS_NAME" \
+            -D script_dir="${SCRIPT_DIR:?}" \
             -D log_prefix="$LOG_PREFIX" \
             -D download_spec="$DOWNLOAD_SPEC" \
             -D default_download_paths="$DEFAULT_DOWNLOAD_PATHS" \
@@ -753,7 +750,9 @@ jobs:
           fi
 
       - name: Post process
-        if: always()
+        if: ${{ always() && steps.prepare-scripts.outputs.script_dir != '' }}
+        env:
+          SCRIPT_DIR: ${{ steps.prepare-scripts.outputs.script_dir }}
         run: |
           DOWNLOAD_PATH="${DOWNLOAD_SPEC:-}"
           # Archive once after the test finishes, before deleting running pods.
@@ -770,7 +769,7 @@ jobs:
               fi
               echo "Archiving requested path from $pod: $requested_path"
               if ! kubectl exec "$pod" -c "$container" -n "$NAMESPACE" -- \
-                  /bin/bash /root/.cache/tests/download_archive.sh --strict; then
+                  /bin/bash "$SCRIPT_DIR/download_archive.sh" --strict; then
                 echo "::warning::Could not archive $requested_path from $pod before deletion"
               fi
             done < <(python3 .github/workflows/scripts/collect_download.py \
@@ -778,32 +777,18 @@ jobs:
               --list --node-count ${{ inputs.size }})
           fi
 
-          echo "Current pod status:"
-          kubectl get pods -n "$NAMESPACE" --ignore-not-found=true
-
           echo "Deleting resources for [$LWS_NAME]..."
-          kubectl delete -f ./lws.yaml --ignore-not-found=true --wait=false || true
-
-          echo "Waiting for pods of [$LWS_NAME] to fully terminate..."
-          TIMEOUT=300
-          SLEEP_INTERVAL=5
-          START_TIME=$(date +%s)
-          while true; do
-            ELAPSED=$(( $(date +%s) - START_TIME ))
-            if [[ $ELAPSED -ge $TIMEOUT ]]; then
-              echo "Timeout reached ($TIMEOUT seconds) waiting for termination, continuing anyway."
-              kubectl get pods -n "$NAMESPACE" | grep "^${LWS_NAME}-" || true
-              break
-            fi
-            PODS_EXIST=$(kubectl get pods -n "$NAMESPACE" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null \
-              | tr ' ' '\n' | grep "^${LWS_NAME}-" || true)
-            if [[ -z "$PODS_EXIST" ]]; then
-              echo "All pods for [$LWS_NAME] have terminated."
-              break
-            fi
-            echo "Waiting for pods to terminate: $PODS_EXIST"
-            sleep $SLEEP_INTERVAL
-          done
+          if [ -f ./lws.yaml ] && ! kubectl delete -f ./lws.yaml \
+              --ignore-not-found --cascade=foreground --wait=true --timeout=300s; then
+            echo "::warning::Could not confirm deletion of $LWS_NAME. Keeping $SCRIPT_DIR."
+          elif ! pods=$(kubectl get pods -n "$NAMESPACE" -l "leaderworkerset.sigs.k8s.io/name=$LWS_NAME" \
+              --request-timeout=30s -o name); then
+            echo "::warning::Could not check pods for $LWS_NAME. Keeping $SCRIPT_DIR."
+          elif [ -n "$pods" ]; then
+            echo "::warning::Pods still exist for $LWS_NAME. Keeping $SCRIPT_DIR."
+          else
+            rm -rf -- "${SCRIPT_DIR:?}"
+          fi
 
       - name: Collect requested paths from test pods
         if: always()
