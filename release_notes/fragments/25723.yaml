@@ -1,0 +1,10 @@
+pr: 25723
+entries:
+  - category: bugfix
+    text: >-
+      Fixed vector-core out-of-bounds failures in `npu_add_rms_norm_bias` on
+      Atlas A2 and A3 when bias (`beta`) is provided for large hidden widths
+      (FP16 around 9760-11264 and FP32 around 16065-16192), and rejected
+      non-finite or negative `epsilon` inputs with a `RuntimeError` instead of
+      propagating invalid outputs.
+    hardware: [A2, A3]
