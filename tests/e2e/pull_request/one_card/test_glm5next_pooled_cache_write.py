@@ -5,7 +5,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch_npu  # noqa: F401
+from torch import nn
 
+from vllm_ascend.attention.indexer_kpool import Glm5NextKPoolIndexerBackend
 from vllm_ascend.ops.triton import glm5_next_cann_keypool as adapters
 
 
@@ -117,6 +119,120 @@ def test_cache_writes_with_changing_row_width_and_stride(use_graph):
         torch.testing.assert_close(tail, expected, rtol=0, atol=0)
         torch.testing.assert_close(cache[0, 0, 0], pooled[0], rtol=0, atol=0)
         assert (cache[0, 1:] == 17).all() and (cache[1] == 17).all()
+
+
+@pytest.mark.parametrize("use_graph", [False, True])
+@pytest.mark.parametrize("norm", [False, True])
+@torch.inference_mode()
+def test_fused_tail_write_follows_key_gate_row_strides(use_graph, norm):
+    dim, device = 128, "npu"
+    # Pad every row past 2 * dim: if the row stride were dropped, the second
+    # written row would read the tail of the previous row instead.
+    row_stride = 2 * dim + 17
+    storage = torch.arange(2 * row_stride, dtype=torch.float32, device=device).view(2, row_stride)
+    fused = storage[:, : 2 * dim]
+    if norm:
+        # A layer-normed key is contiguous, while the gate stays a view strided
+        # by 2 * dim, so the two row strides handed to the kernel differ.
+        key, gate = fused[:, :dim].contiguous(), fused[:, dim:]
+        assert key.stride(0) == dim and gate.stride(0) == row_stride
+    else:
+        key, gate = fused[:, :dim], fused[:, dim:]
+        assert key.stride(0) == gate.stride(0) == row_stride
+
+    tail = torch.full((2, 4, 2 * dim), 17.0, device=device)
+    cache = torch.full((2, 8, dim), 17, dtype=torch.bfloat16, device=device)
+    metadata = SimpleNamespace(pooled_slot_mapping=torch.zeros(0, dtype=torch.int64, device=device))
+    tail_metadata = SimpleNamespace(
+        cann_inputs=SimpleNamespace(
+            # Destinations one page apart: only the second row multiplies the
+            # row strides, so a single-row launch could not test them.
+            write_indices=torch.tensor([[0], [4]], dtype=torch.int64, device=device),
+            state_indices=torch.zeros(2, 1, dtype=torch.int64, device=device),
+            page_rows=4,
+        )
+    )
+
+    def run():
+        adapters.write_keypool_caches(
+            tail,
+            cache,
+            key,
+            gate,
+            torch.zeros(0, dim, device=device),
+            metadata,
+            tail_metadata,
+            torch.zeros(0, 2 * dim, device=device),
+        )
+
+    run()
+    if use_graph:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            run()
+        graph.replay()
+
+    expected = torch.full_like(tail, 17)
+    expected[0, 0] = fused[0]
+    expected[1, 0] = fused[1]
+    torch.testing.assert_close(tail, expected, rtol=0, atol=0)
+    assert (cache == 17).all()
+
+
+@pytest.mark.parametrize("norm", [False, True])
+def test_fused_projection_refit_replays_with_new_weights(norm):
+    dim, hidden, rows, device = 128, 64, 2, "npu"
+    torch.manual_seed(0)
+    module = Glm5NextKPoolIndexerBackend.__new__(Glm5NextKPoolIndexerBackend)
+    nn.Module.__init__(module)
+    module.head_dim = dim
+    module.wk_weights_proj = nn.Linear(hidden, 2 * dim, bias=False, dtype=torch.bfloat16, device=device)
+    module.index_kpool_compress_gate = nn.Parameter(torch.randn(dim, hidden, dtype=torch.bfloat16, device=device))
+    module._head_weight_f32 = None
+    module._kg_weight = None
+    # Plain decode keeps the tail ring at the compress ratio and builds no
+    # stacked weight, so the rollback path needs the larger ring here.
+    module.tail_cache = SimpleNamespace(ring_capacity=5, compress_ratio=4)
+    module.process_weights_after_loading()
+    assert module._kg_weight is not None
+
+    tail_hidden = torch.randn(rows, hidden, dtype=torch.bfloat16, device=device)
+    norm_weight = torch.randn(dim, dtype=torch.float32, device=device) if norm else None
+    norm_bias = torch.randn(dim, dtype=torch.float32, device=device) if norm else None
+    eps = 1e-6
+
+    with torch.no_grad():
+        # Warm up before capture so no kernel compilation lands in the graph.
+        module._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, eps)
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            captured_key, captured_gate = module._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, eps)
+        address = module._kg_weight.data_ptr()
+
+        # Refit the two source weights with distinct values so a refresh that
+        # only reaches one half of the stacked weight cannot pass.
+        module.wk_weights_proj.weight[:dim].fill_(1.0)
+        module.index_kpool_compress_gate.fill_(2.0)
+        module.process_weights_after_loading()
+        assert module._kg_weight.data_ptr() == address
+        graph.replay()
+
+    expected = torch.cat(
+        (
+            torch.nn.functional.linear(tail_hidden, module.wk_weights_proj.weight[:dim]),
+            torch.nn.functional.linear(tail_hidden, module.index_kpool_compress_gate),
+        ),
+        dim=-1,
+    ).float()
+    if norm:
+        expected_key = torch.nn.functional.layer_norm(expected[:, :dim], (dim,), norm_weight, norm_bias, eps)
+    else:
+        expected_key = expected
+    # The fused [rows, 2 * dim] GEMM and the two [rows, dim] GEMMs may tile N
+    # differently, so compare numerics rather than bit patterns; a refresh that
+    # misses one half would still differ by O(1).
+    torch.testing.assert_close(captured_key, expected_key, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(captured_gate, expected[:, dim:], rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.parametrize("use_graph", [False, True])
