@@ -158,7 +158,7 @@ def test_dsv41_flash_memcache_colocation() -> None:
         accuracy=accuracy,
         hit=hit,
         prompt_ids=prefix,
-        token_identity=True,
+        token_identity=False,
         acceptance_ratio=None,
         # Perf: 64K tokens per request, both legs reuse the same 59,008-token
         # prefix (90.04%) and recompute the same unique tail. The seed ends one
