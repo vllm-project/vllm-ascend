@@ -25,6 +25,7 @@ from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.platform import (
     NPUPlatform,
+    _fix_upstream_eplb_config,
     _install_device_id_narrowing,
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
@@ -798,52 +799,6 @@ class TestNPUPlatform(TestBase):
             mock_warning.call_args.args[0],
         )
 
-    def test_validate_eplb_static_config(self):
-        config = self.mock_vllm_config()
-        config.parallel_config.enable_eplb = True
-        config.parallel_config.pipeline_parallel_size = 2
-        config.parallel_config.eplb_config.use_async = False
-        config.parallel_config.eplb_config._vllm_ascend_eplb_auto_selected = True
-        config.speculative_config = SimpleNamespace()
-        config.additional_config = {
-            "eplb_config": {
-                "mode": "static",
-                "load_collection_phase": "decode",
-                "expert_placement_path": "  deployment.json  ",
-            }
-        }
-        with patch("vllm_ascend.platform.logger.warning") as warning:
-            _validate_eplb_config(config)
-        warning.assert_not_called()
-        self.assertNotIn("_vllm_ascend_eplb_auto_selected", config.parallel_config.eplb_config.__dict__)
-        self.assertEqual(config.additional_config["eplb_config"]["expert_placement_path"], "deployment.json")
-
-        # Dynamic mode also accepts expert_placement_path (for placement export).
-        config.parallel_config.eplb_config.use_async = True
-        config.additional_config = {"eplb_config": {"mode": "dynamic", "expert_placement_path": "deployment.json"}}
-        _validate_eplb_config(config)
-
-    def test_validate_eplb_static_rejects_incomplete_or_unsupported_config(self):
-        for failure in ("disabled", "missing_path", "bad_mode", "bad_json", "sharded_state", "bigtensorloader"):
-            with self.subTest(failure=failure):
-                config = self.mock_vllm_config()
-                config.parallel_config.enable_eplb = True
-                config.parallel_config.pipeline_parallel_size = 1
-                fields: dict[str, str] = {"mode": "static", "expert_placement_path": "deployment.json"}
-                config.additional_config = {"eplb_config": fields}
-                if failure == "disabled":
-                    config.parallel_config.enable_eplb = False
-                elif failure == "missing_path":
-                    fields.pop("expert_placement_path")
-                elif failure == "bad_mode":
-                    fields["mode"] = "auto"
-                elif failure == "bad_json":
-                    fields["expert_placement_path"] = "/tmp/.json"
-                else:
-                    config.load_config = SimpleNamespace(load_format=failure)
-                with self.assertRaises(ValueError):
-                    _validate_eplb_config(config)
-
     def test_validate_eplb_config_rejects_weight_offload(self):
         for cpu_gb, group_size in ((1, 0), (0, 2)):
             with self.subTest(cpu_gb=cpu_gb, group_size=group_size):
@@ -862,195 +817,77 @@ class TestNPUPlatform(TestBase):
         with patch.dict("os.environ", {}, clear=True):
             _validate_eplb_config(config)
 
-    def test_validate_eplb_config_allows_v2_load_collection_phase(self):
+    def test_validate_eplb_config_leaves_additional_config_untouched(self):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True
-        vllm_config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
+        vllm_config.additional_config = {"eplb_config": {"mode": "static", "unsupported_option": True}}
+        vllm_config.parallel_config.eplb_config.use_async = False
 
-        with patch.dict("os.environ", {}, clear=True):
+        with patch("vllm_ascend.platform.logger.warning") as warning:
             _validate_eplb_config(vllm_config)
 
-        self.assertIsNone(vllm_config.parallel_config.eplb_config.communicator)
+        warning.assert_not_called()
+        self.assertEqual(
+            vllm_config.additional_config,
+            {"eplb_config": {"mode": "static", "unsupported_option": True}},
+        )
+        # Forcing asynchronous EPLB is derived from the Ascend EPLB mode, so it
+        # belongs to AscendConfig.derive_and_validate and not to the platform checks.
+        self.assertFalse(vllm_config.parallel_config.eplb_config.use_async)
 
-    def test_validate_eplb_config_forces_phase_all_with_data_parallel(self):
+    def test_fix_upstream_eplb_config_follows_the_ascend_mode(self):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True
-        vllm_config.parallel_config.data_parallel_size = 4
-        vllm_config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
+        vllm_config.parallel_config.eplb_config = MagicMock(use_async=False, communicator="torch_gloo")
+        # The platform must take the mode from the AscendConfig, not from additional_config.
+        additional_config = {"eplb_config": {"mode": "dynamic"}}
+        vllm_config.additional_config = additional_config
+        static_config = MagicMock(eplb_config=EplbConfig(mode="static", expert_placement_path="deployment.json"))
 
-        with (
-            patch.dict("os.environ", {}, clear=True),
-            patch("vllm_ascend.platform.logger.warning_once") as warning,
-        ):
-            _validate_eplb_config(vllm_config)
+        with patch("vllm_ascend.platform.logger.warning") as warning:
+            _fix_upstream_eplb_config(vllm_config, static_config)
 
-        self.assertEqual(vllm_config.additional_config["eplb_config"]["load_collection_phase"], "all")
-        warning.assert_called_once()
-        rendered_warning = warning.call_args.args[0] % warning.call_args.args[1:]
-        self.assertIn("load_collection_phase", rendered_warning)
-        self.assertIn("data_parallel_size", rendered_warning)
-
-    def test_validate_eplb_config_keeps_phase_with_single_data_parallel_rank(self):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.parallel_config.enable_eplb = True
-        vllm_config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
-
-        with (
-            patch.dict("os.environ", {}, clear=True),
-            patch("vllm_ascend.platform.logger.warning_once") as warning,
-        ):
-            _validate_eplb_config(vllm_config)
-
-        self.assertEqual(vllm_config.additional_config["eplb_config"]["load_collection_phase"], "prefill")
+        # Static EPLB keeps fixed expert routing and is never switched to asynchronous EPLB.
+        self.assertFalse(vllm_config.parallel_config.eplb_config.use_async)
+        self.assertEqual(vllm_config.additional_config, additional_config)
         warning.assert_not_called()
 
-    def test_validate_eplb_config_allows_v2_stair_config(self):
+        with patch("vllm_ascend.platform.logger.warning") as warning:
+            _fix_upstream_eplb_config(vllm_config, MagicMock(eplb_config=EplbConfig()))
+
+        self.assertTrue(vllm_config.parallel_config.eplb_config.use_async)
+        warning.assert_called_once()
+
+    def test_fix_upstream_eplb_config_requires_rebalance_for_dynamic(self):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True
-        vllm_config.additional_config = {"eplb_config": {"stair_config": {"rank_transfer_limit": 2}}}
+        vllm_config.parallel_config.eplb_config = MagicMock(use_async=True, communicator=None, rebalance=False)
+        dynamic_config = MagicMock(eplb_config=EplbConfig())
 
-        with patch.dict("os.environ", {}, clear=True):
-            _validate_eplb_config(vllm_config)
+        if vllm_version_is("0.34.0"):
+            _fix_upstream_eplb_config(vllm_config, dynamic_config)
+        else:
+            with self.assertRaisesRegex(ValueError, "rebalance=True"):
+                _fix_upstream_eplb_config(vllm_config, dynamic_config)
 
-    def test_validate_eplb_config_expert_placement_path(self):
+            vllm_config.parallel_config.eplb_config.rebalance = True
+            _fix_upstream_eplb_config(vllm_config, dynamic_config)
+
+        # Static EPLB keeps a fixed placement, so rebalance is not required there.
+        static_config = MagicMock(eplb_config=EplbConfig(mode="static", expert_placement_path="deployment.json"))
+        _fix_upstream_eplb_config(vllm_config, static_config)
+
+    def test_validate_eplb_config_async_rejects_elastic_ep(self):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True
-        vllm_config.parallel_config.pipeline_parallel_size = 2
-        vllm_config.additional_config = {"eplb_config": {"expert_placement_path": "/tmp/placement.json"}}
-        with patch.dict("os.environ", {}, clear=True):
-            _validate_eplb_config(vllm_config)
-        self.assertEqual(vllm_config.additional_config["eplb_config"]["expert_placement_path"], "/tmp/placement.json")
-
-        vllm_config.parallel_config.enable_eplb = False
-        with self.assertRaisesRegex(ValueError, "requires --enable-eplb"):
-            _validate_eplb_config(vllm_config)
-
-        vllm_config.parallel_config.enable_eplb = True
-        vllm_config.additional_config = {"eplb_config": {"expert_placement_path": "/tmp/.json"}}
-        with self.assertRaisesRegex(ValueError, "must point to a .json file"):
-            _validate_eplb_config(vllm_config)
-
-    def test_validate_eplb_config_async_and_communicator_matrix(self):
-        # One table covering the use_async x communicator x elastic_ep matrix:
-        # - sync mode rejects NCCL and forces async for gloo/policy configs
-        # - async mode rejects elastic EP, NCCL and nixl, allows hixl and
-        #   keeps the communicator unset for auto-selection
-        cases = (
-            # (use_async, communicator, enable_elastic_ep, expected_communicator, error_regex, warns)
-            (False, "torch_gloo", False, "torch_gloo", None, True),
-            (False, "hixl", False, "hixl", None, True),
-            (False, "torch_nccl", False, None, "torch_gloo", False),
-            (True, None, False, None, None, False),
-            (True, None, True, None, "elastic EP", False),
-            (True, "torch_nccl", False, None, "torch_gloo", False),
-            (True, "nixl", False, None, "got 'nixl'", False),
-            (True, "hixl", False, "hixl", None, False),
-        )
-        for use_async, communicator, elastic_ep, expected_communicator, error_regex, warns in cases:
-            with self.subTest(use_async=use_async, communicator=communicator, enable_elastic_ep=elastic_ep):
-                vllm_config = self.mock_vllm_config()
-                vllm_config.parallel_config.enable_eplb = True
-                vllm_config.parallel_config.enable_elastic_ep = elastic_ep
-                vllm_config.parallel_config.eplb_config = MagicMock(
-                    use_async=use_async,
-                    communicator=communicator,
-                )
-                if not use_async and communicator == "torch_gloo":
-                    # policy selection triggers the stair_config rejection path
-                    vllm_config.parallel_config.eplb_config = MagicMock(
-                        use_async=False,
-                        communicator="torch_gloo",
-                        policy="stair",
-                    )
-
-                with patch.dict("os.environ", {}, clear=True):
-                    if error_regex is not None:
-                        with self.assertRaisesRegex(ValueError, error_regex):
-                            _validate_eplb_config(vllm_config)
-                        continue
-
-                    with patch("vllm_ascend.platform.logger.warning") as warning:
-                        _validate_eplb_config(vllm_config)
-
-                self.assertTrue(vllm_config.parallel_config.eplb_config.use_async)
-                self.assertEqual(vllm_config.parallel_config.eplb_config.communicator, expected_communicator)
-                if warns and communicator == "torch_gloo":
-                    self.assertNotIn("stair_config", vllm_config.additional_config.get("eplb_config", {}))
-                if warns:
-                    warning.assert_called_once()
-                else:
-                    warning.assert_not_called()
-
-    def test_validate_eplb_config_allows_load_collection_phase_with_dbo_and_spec_decode(
-        self,
-    ):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.parallel_config.enable_eplb = True
-        vllm_config.parallel_config.enable_dbo = True
-        vllm_config.speculative_config = object()
-        vllm_config.additional_config = {"eplb_config": {"load_collection_phase": "decode"}}
-
-        with patch.dict("os.environ", {}, clear=True):
-            _validate_eplb_config(vllm_config)
-
-    def test_validate_eplb_config_warns_and_ignores_unsupported_v2_fields(self):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.parallel_config.enable_eplb = True
+        vllm_config.parallel_config.enable_elastic_ep = True
         vllm_config.parallel_config.eplb_config = MagicMock(
             use_async=True,
             communicator=None,
         )
-        vllm_config.additional_config = {
-            "enable_cpu_binding": True,
-            "eplb_config": {
-                "load_collection_phase": "prefill",
-                "unsupported_option": True,
-                "policy": "stair",
-                "not_a_v2_parameter": 1,
-            },
-        }
 
-        with patch.dict("os.environ", {}, clear=True), patch("vllm_ascend.platform.logger.warning") as warning:
+        with patch.dict("os.environ", {}, clear=True), self.assertRaisesRegex(ValueError, "elastic EP"):
             _validate_eplb_config(vllm_config)
-
-        self.assertEqual(
-            vllm_config.additional_config,
-            {
-                "enable_cpu_binding": True,
-                "eplb_config": {"load_collection_phase": "prefill"},
-            },
-        )
-        EplbConfig(**vllm_config.additional_config["eplb_config"])
-        warning.assert_called_once()
-        rendered_warning = warning.call_args.args[0] % warning.call_args.args[1:]
-        for supported_field in ("load_collection_phase", "stair_config", "rank_transfer_limit"):
-            self.assertIn(supported_field, rendered_warning)
-        for ignored_field in ("unsupported_option", "policy", "not_a_v2_parameter"):
-            self.assertIn(ignored_field, rendered_warning)
-
-    def test_validate_eplb_config_warns_and_ignores_unsupported_stair_fields(self):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.additional_config = {
-            "eplb_config": {
-                "stair_config": {
-                    "rank_transfer_limit": 2,
-                    "hysteresis_relative": 0.1,
-                    "unknown_option": 1,
-                }
-            }
-        }
-
-        with patch.dict("os.environ", {}, clear=True), patch("vllm_ascend.platform.logger.warning") as warning:
-            _validate_eplb_config(vllm_config)
-
-        filtered_config = vllm_config.additional_config["eplb_config"]
-        self.assertEqual(filtered_config, {"stair_config": {"rank_transfer_limit": 2}})
-        EplbConfig(**filtered_config)
-        warning.assert_called_once()
-        rendered_warning = warning.call_args.args[0] % warning.call_args.args[1:]
-        self.assertIn("placement_search_backtrack_limit", rendered_warning)
-        self.assertIn("stair_config.hysteresis_relative", rendered_warning)
-        self.assertIn("stair_config.unknown_option", rendered_warning)
 
     def test_get_recompute_scheduler_cls(self):
         from vllm_ascend import platform
@@ -1482,6 +1319,7 @@ class TestNPUPlatform(TestBase):
         cases = [
             (True, CUDAGraphMode.FULL_AND_PIECEWISE, CompilationMode.NONE, True),
             (True, CUDAGraphMode.NONE, CompilationMode.NONE, False),
+            (False, CUDAGraphMode.FULL_DECODE_ONLY, CompilationMode.NONE, True),
             (False, CUDAGraphMode.FULL_DECODE_ONLY, CompilationMode.VLLM_COMPILE, True),
         ]
         for breakable, graph_mode, mode, expected_static in cases:
@@ -1502,6 +1340,7 @@ class TestNPUPlatform(TestBase):
                 with (
                     patch("vllm.envs.VLLM_USE_BREAKABLE_CUDAGRAPH", breakable),
                     patch("vllm_ascend.platform.enable_sp", return_value=False),
+                    patch("vllm_ascend.platform.logger.warning_once") as mock_warning_once,
                 ):
                     _setup_compile_backend(config, compile_backend="test_backend")
 
@@ -1509,6 +1348,14 @@ class TestNPUPlatform(TestBase):
                 self.assertEqual(config.compilation_config.mode, mode)
                 self.assertEqual(resolved["enable_static_kernel"], expected_static)
                 self.assertEqual(resolved["enable_super_kernel"], expected_static)
+                if mode == CompilationMode.VLLM_COMPILE:
+                    mock_warning_once.assert_called_once_with(
+                        "The torch.compile model compilation path and all compiler fusion passes in vLLM Ascend "
+                        "are deprecated and planned for removal in the next vLLM Ascend release. "
+                        "See RFC #21081 for the removal plan at https://github.com/vllm-project/vllm-ascend/issues/21081"
+                    )
+                else:
+                    mock_warning_once.assert_not_called()
 
     def test_get_device_capability(self):
         self.assertIsNone(self.platform.get_device_capability(device_id=0))

@@ -369,6 +369,32 @@ class TestCaMem(PytestBase):
         assert all(not data.is_asleep for data in allocator.pointer_to_data.values())
         assert kv_cache.numel() == 32 << 20
 
+    @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
+    def test_trim_releases_idle_pool_segments(self, mock_unmap, _npu_camem_allocator):
+        allocator = _npu_camem_allocator
+        data = AllocationData((1, 10, 1000, 0), "weights")
+        allocator.pointer_to_data = {1000: data}
+        allocator._python_free_callback = Mock(return_value=data.handle)
+        pool = MagicMock()
+        pool.snapshot.return_value = [{"address": 1000, "allocated_size": 0}]
+
+        allocator._trim(pool)
+
+        mock_unmap.assert_called_once_with(data.handle)
+
+    def test_trim_real_pool_release_after_idle_allocation(self, _npu_camem_allocator):
+        allocator = _npu_camem_allocator
+        with allocator.use_memory_pool("trim_real"):
+            tensor = torch.empty(4096, dtype=torch.uint8, device="npu")
+            ptr = tensor.data_ptr()
+            del tensor
+            gc.collect()
+
+        # Exiting the context trims the now-idle segment. Dropping the pool
+        # must not invoke a second my_free callback for the trimmed handle.
+        assert ptr not in allocator.pointer_to_data
+        allocator.release_pools()
+
     @patch("vllm_ascend.device_allocator.camem.torch.cuda.synchronize")
     @patch("vllm_ascend.device_allocator.camem.torch.npu.synchronize")
     def test_python_malloc_and_free_callback(self, mock_npu_sync, mock_cuda_sync):
@@ -425,7 +451,7 @@ class TestCaMem(PytestBase):
 
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
     @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
-    def test_sleep_discards_only_parameter_allocations(self, mock_memcpy, mock_unmap, monkeypatch):
+    def test_sleep_discards_only_parameter_allocations(self, mock_memcpy, mock_unmap):
         allocator = CaMemAllocator()
         fake_allocations = {
             1000: AllocationData((1, 10, 1000, 0), "weights"),
@@ -443,7 +469,9 @@ class TestCaMem(PytestBase):
             },
             {"address": 3000, "blocks": [{"address": 3000, "state": "active"}]},
         ]
-        monkeypatch.setattr(camem_module.torch.npu, "memory_snapshot", lambda: snapshot)
+        pool = MagicMock()
+        pool.snapshot.return_value = snapshot
+        allocator.allocator_and_pools = {"weights": [(pool, None)]}
 
         with patch.object(allocator, "pointer_to_data", fake_allocations):
             allocator.sleep(offload_tags=("weights",), discardable={1000, 2000})
@@ -641,8 +669,10 @@ class TestCaMem(PytestBase):
         old_tag = allocator.current_tag
 
         # mock use_memory_pool_with_allocator
+        pool = MagicMock()
+        pool.snapshot.return_value = []
         mock_ctx = MagicMock()
-        mock_ctx.__enter__.return_value = "data"
+        mock_ctx.__enter__.return_value = (pool, "allocator")
         mock_ctx.__exit__.return_value = None
 
         with patch("vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator", return_value=mock_ctx):
@@ -654,7 +684,10 @@ class TestCaMem(PytestBase):
     def test_use_memory_pool_keeps_all_pools_per_tag(self, monkeypatch):
         allocator = CaMemAllocator.get_instance()
         monkeypatch.setattr(allocator, "allocator_and_pools", {})
-        first, second = (object(), object()), (object(), object())
+        first_pool, second_pool = MagicMock(), MagicMock()
+        first_pool.snapshot.return_value = []
+        second_pool.snapshot.return_value = []
+        first, second = (first_pool, object()), (second_pool, object())
 
         mock_ctx = MagicMock()
         mock_ctx.__enter__.side_effect = [first, second]
