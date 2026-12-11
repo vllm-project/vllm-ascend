@@ -245,6 +245,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
     monkeypatch.setattr(torch.ops.vllm, "pcp_gather_tokens", recurrent_pcp.pcp_gather_tokens)
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", packed_core)
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_scatter_with_output", packed_norm_scatter)
+    monkeypatch.setattr(qwen4, "get_ascend_device_type", lambda: qwen4.AscendDeviceType.A3)
     monkeypatch.setattr(qwen4.upstream_model, "sp_reduce_scatter", qwen4._qwen4_exp_sp_reduce_scatter)
     monkeypatch.setattr(sequence_parallel, "get_tensor_model_parallel_world_size", lambda: 2)
     monkeypatch.setattr(
