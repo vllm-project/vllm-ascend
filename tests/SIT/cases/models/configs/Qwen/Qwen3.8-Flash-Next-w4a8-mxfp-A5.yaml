@@ -69,7 +69,7 @@ test_cases:
       - '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}'
     test_content: []
     benchmarks:
-      # Provisional overall output token/s baselines from the A5 cases in #20509.
+      # Overall output token/s baselines calibrated from three successful A5 Nightly runs.
       perf_128k:
         case_type: performance
         dataset_path: vllm-ascend/GSM8K-in131072-bs100-qwen3
@@ -79,7 +79,7 @@ test_cases:
         max_out_len: 1024
         batch_size: 16
         request_rate: 0
-        baseline: 61
+        baseline: 63
         threshold: 0.97
         temperature: 0
         ignore_eos: true
@@ -92,7 +92,7 @@ test_cases:
         max_out_len: 1024
         batch_size: 16
         request_rate: 0
-        baseline: 160
+        baseline: 360
         threshold: 0.97
         temperature: 0
         ignore_eos: true
