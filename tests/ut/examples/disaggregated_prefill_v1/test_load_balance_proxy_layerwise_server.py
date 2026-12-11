@@ -33,9 +33,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 EXAMPLES_DIR = Path(__file__).resolve().parents[4] / "examples" / "disaggregated_prefill_v1"
 sys.path.insert(0, str(EXAMPLES_DIR))
 
-from examples.disaggregated_prefill_v1 import (  # noqa: E402
-    load_balance_proxy_layerwise_server_example as proxy,
-)
+import load_balance_proxy_layerwise_server_example as proxy  # type: ignore[import-not-found]  # noqa: E402
 
 
 def _frame(content: str, stop_reason: str | None = None) -> bytes:

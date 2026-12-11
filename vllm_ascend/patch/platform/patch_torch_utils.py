@@ -1,5 +1,8 @@
 import torch
+import vllm.platforms as vllm_platforms
 import vllm.utils.torch_utils as upstream_torch_utils
+
+from vllm_ascend.utils import vllm_version_is
 
 
 def get_npu_view_from_cpu_tensor(cpu_tensor: torch.Tensor) -> torch.Tensor:
@@ -16,3 +19,7 @@ def get_npu_view_from_cpu_tensor(cpu_tensor: torch.Tensor) -> torch.Tensor:
 
 
 upstream_torch_utils.get_accelerator_view_from_cpu_tensor = get_npu_view_from_cpu_tensor
+if not vllm_version_is("0.34.0"):
+    # vLLM main dispatches UVA views through the platform object; write to the
+    # instance dict so the platform's inherited classmethod does not shadow it.
+    vllm_platforms.current_platform.__dict__["get_accelerator_view_from_cpu_tensor"] = get_npu_view_from_cpu_tensor

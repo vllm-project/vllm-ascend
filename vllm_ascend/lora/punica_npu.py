@@ -8,7 +8,7 @@ from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, lora_linear
 from vllm_ascend.lora.utils import refresh_all_lora_classes
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, vllm_version_is
 
 
 # The platforms that are compatible with the PyTorch-native implementation can
@@ -83,9 +83,15 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         mapping,
         lora_index_to_id: list[int | None],
         max_loras: int,
-        vocab_size: int,
+        vocab_size: int | None = None,
     ) -> None:
-        super()._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
+        # Upstream main dropped `vocab_size` from the base metadata and scales
+        # the embedding offsets in the LoRA layer instead; 0.34.0 still needs it.
+        if vllm_version_is("0.34.0"):
+            assert vocab_size is not None
+            super()._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)  # type: ignore[call-arg]
+        else:
+            super()._update_base_metadata(mapping, lora_index_to_id, max_loras)
         if self._single_lora_mask is None:
             return
 

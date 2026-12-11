@@ -130,7 +130,7 @@ def test_hisparse_source_outlives_store_receive(source_first):
 
     receiver = Receiver()
     store = KVPoolWorker.__new__(KVPoolWorker)
-    store.kv_recv_thread = receiver
+    store.kv_recv_thread = receiver  # type: ignore[assignment]
     store.kv_send_thread = None
     store.m_store = SimpleNamespace(close=MagicMock())
     store._closed = False
@@ -532,10 +532,12 @@ def test_layerwise_store_does_not_receive_sibling_hit_length():
         load_specs={request.request_id: load_spec},
     )
     update = BaseKVPoolScheduler.update_state_after_alloc
-    scheduler.update_state_after_alloc = MagicMock(wraps=lambda *args: update(scheduler, *args))
+    scheduler.update_state_after_alloc = MagicMock(
+        wraps=lambda *args: update(scheduler, *args)  # type: ignore[arg-type]
+    )
     store = AscendStoreConnector.__new__(AscendStoreConnector)
     store.use_layerwise = True
-    store.connector_scheduler = scheduler
+    store.connector_scheduler = scheduler  # type: ignore[assignment]
     chosen = _make_connector()
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._connectors = [chosen, store]
@@ -584,8 +586,10 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
     if not vllm_version_is("0.34.0"):
-        offloading_scheduler._req_status = {
-            request.request_id: SimpleNamespace(num_locally_computed_tokens=0, req_context=object())
+        offloading_scheduler._req_status = {  # type: ignore[assignment]
+            request.request_id: SimpleNamespace(
+                num_locally_computed_tokens=0, req_context=object(), make_req_context=lambda: object()
+            )
         }
         offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
         offloading_scheduler._group_configs_by_id = {
@@ -620,7 +624,7 @@ def test_multi_connector_disables_push_delay_free(role):
     assert scheduler.delay_free and worker.delay_free
     with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
         AscendMultiConnector(config, role, None)
-    assert not (scheduler if role == KVConnectorRole.SCHEDULER else worker).delay_free
+    assert not (scheduler if role == KVConnectorRole.SCHEDULER else worker).delay_free  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize(("has_layout", "has_fence"), [(True, False), (True, True), (False, False)])
@@ -653,9 +657,9 @@ def test_mooncake_shared_buffers_require_a_push_fence(has_layout, has_fence):
     with patch.object(MultiConnector, "__init__", return_value=None):
         if has_layout and not has_fence:
             with pytest.raises(ValueError, match="slot-release fence for every PD connector"):
-                connector.__init__(config, KVConnectorRole.WORKER, layout)
+                connector.__init__(config, KVConnectorRole.WORKER, layout)  # type: ignore[misc]
         else:
-            connector.__init__(config, KVConnectorRole.WORKER, layout if has_layout else None)
+            connector.__init__(config, KVConnectorRole.WORKER, layout if has_layout else None)  # type: ignore[misc]
     assert store.set_external_slot_release_waiter.called is has_fence
 
 

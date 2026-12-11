@@ -169,7 +169,12 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
             {},
             torch.empty(0),
             None,
-            *[torch.zeros(16) for _ in range(6)],
+            torch.zeros(16),
+            torch.zeros(16),
+            torch.zeros(16),
+            torch.zeros(16),
+            torch.zeros(16),
+            torch.zeros(16),
             dp_sync_state=target_sync,
             dummy_run=dummy,
         )
@@ -423,9 +428,15 @@ def test_adaptive_verification_estimator_lifecycle(monkeypatch, speculator_cls, 
         assert kernel.call_count == int(enabled)
     if enabled:
         prediction_args = kernels["_predict_kernel"].call_args.args
-        assert prediction_args[4] is speculator.draft_token_confidence_probs
-        torch.testing.assert_close(prediction_args[12], prediction_mapping)
-        torch.testing.assert_close(prediction_args[14], prediction_step)
+        if vllm_version_is("0.34.0"):
+            # Release kernels take no per-draft validity mask.
+            confidence_idx, mapping_idx, step_idx = 4, 12, 14
+        else:
+            # Main inserts (valid, valid_stride) after the predictions buffer.
+            confidence_idx, mapping_idx, step_idx = 6, 14, 16
+        assert prediction_args[confidence_idx] is speculator.draft_token_confidence_probs
+        torch.testing.assert_close(prediction_args[mapping_idx], prediction_mapping)
+        torch.testing.assert_close(prediction_args[step_idx], prediction_step)
         feedback_args = kernels["_accumulate_kernel"].call_args.args
         assert feedback_args[2] is mapping
         assert feedback_args[3] is sampled
@@ -445,11 +456,27 @@ def test_adaptive_verification_budget(cpu_manager_resources, monkeypatch):
     high = torch.full((2, 3), 0.99)
     low = torch.tensor([[0.01, 0.02, 0.03], [0.02, 0.01, 0.03]])
     manager.record_confidences(high, batch)
-    assert manager.get_num_tokens(scheduled, drafts) == 8
-    manager.record_confidences(low, batch)
-    torch.testing.assert_close(manager._confidence_probs, low.flip(0))
-    # The double buffer reads the preceding step, not the just-recorded values.
-    assert manager.get_num_tokens(scheduled, drafts) == 8
-    manager.record_confidences(low, batch)
-    assert manager.get_num_tokens(scheduled, drafts) == 2
-    assert manager._batch_budget == ({"a": 3, "b": 3}, {"a": 1, "b": 1}, 0)
+    if vllm_version_is("0.34.0"):
+        assert manager.get_num_tokens(scheduled, drafts) == 8
+        manager.record_confidences(low, batch)
+        torch.testing.assert_close(manager._confidence_probs, low.flip(0))
+        # The double buffer reads the preceding step, not the just-recorded values.
+        assert manager.get_num_tokens(scheduled, drafts) == 8
+        manager.record_confidences(low, batch)
+        assert manager.get_num_tokens(scheduled, drafts) == 2
+        assert manager._batch_budget == ({"a": 3, "b": 3}, {"a": 1, "b": 1}, 0)
+    else:
+        num_scheduled_tokens = np.array([4, 4], dtype=np.int32)
+        num_drafts = np.array([3, 3], dtype=np.int32)
+        slots = np.array([0, 1], dtype=np.int32)
+        assert manager.get_num_tokens(num_scheduled_tokens, num_drafts, slots) == 8
+        manager.record_confidences(low, batch)
+        torch.testing.assert_close(manager._confidence_probs, low.flip(0))
+        # The double buffer reads the preceding step, not the just-recorded values.
+        assert manager.get_num_tokens(num_scheduled_tokens, num_drafts, slots) == 8
+        manager.record_confidences(low, batch)
+        assert manager.get_num_tokens(num_scheduled_tokens, num_drafts, slots) == 2
+        booked_drafts, non_draft, budget = manager._batch_budget
+        np.testing.assert_array_equal(booked_drafts, [3, 3])
+        np.testing.assert_array_equal(non_draft, [1, 1])
+        assert budget == 0
