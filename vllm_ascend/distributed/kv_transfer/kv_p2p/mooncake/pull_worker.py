@@ -64,7 +64,6 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     as_uint64_transfer_array,
     concat_uint64_chunks,
 )
-from vllm_ascend.models.hy_v4_flash.config import hy4_required_pages, is_hy4_packed_cache
 
 
 class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
@@ -110,6 +109,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.layer_name_to_group_index = layer_name_to_group_index
         self.layer_name_to_spec_index = layer_name_to_spec_index
         self.local_metadata = local_metadata
+        handoff = getattr(vllm_config.cache_config, "kv_handoff", None)
+        self._handoff_groups = {
+            layer_name_to_spec_index[layer]: group
+            for group in (handoff.groups if handoff is not None and handoff.absolute_block_ids else ())
+            for layer in group.layers
+            if layer in layer_name_to_spec_index
+        }
 
         self.block_size = local_metadata.block_size
         self.layer_names = local_metadata.layer_names
@@ -901,6 +907,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         is_dcp_transfer = (
             (local_dcp_size > 1 or remote_dcp_size > 1) and full_attention and not is_replicated_sfa_indexer
         )
+        handoff_group = self._handoff_groups.get(spec_index)
         if is_circular_kv_cache_spec(spec):
             if len(local_group_block_ids) != 1 or len(remote_group_block_ids) != 1:
                 raise ValueError(
@@ -922,18 +929,19 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     f"request={request_id!r}, local={len(local_kernel_block_ids)}, "
                     f"remote={len(remote_kernel_block_ids)}"
                 )
-        elif is_hy4_packed_cache(spec):
+        elif handoff_group is not None:
             if (
-                local_block_size != remote_block_size
+                local_block_size != handoff_group.block_size
+                or local_block_size != remote_block_size
                 or local_block_size_scale != remote_block_size_scale
                 or local_num_prompt_tokens != remote_num_prompt_tokens
                 or local_dcp_size != 1
                 or remote_dcp_size != 1
             ):
-                raise ValueError(f"Mooncake HY4 P/D page geometry differs for {request_id}.")
-            required = hy4_required_pages(spec, remote_num_prompt_tokens)
+                raise ValueError(f"Mooncake absolute-page P/D page geometry differs for {request_id}.")
+            required = handoff_group.required_pages(remote_num_prompt_tokens)
             if len(local_full_group_block_ids) < required.stop or len(remote_group_block_ids) != required.stop:
-                raise ValueError(f"Mooncake HY4 P/D block tables are incomplete for {request_id}.")
+                raise ValueError(f"Mooncake absolute-page P/D block tables are incomplete for {request_id}.")
             missing = set(local_group_block_ids)
             local_pages = []
             remote_pages = []
@@ -941,7 +949,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 local_id = local_full_group_block_ids[position]
                 remote_id = remote_group_block_ids[position]
                 if local_id <= 0 or remote_id <= 0:
-                    raise ValueError(f"Mooncake HY4 required page {position} is missing for {request_id}.")
+                    raise ValueError(f"Mooncake absolute-page required page {position} is missing for {request_id}.")
                 if local_id in missing:
                     local_pages.append(local_id)
                     remote_pages.append(remote_id)
@@ -1062,7 +1070,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         else:
             raise NotImplementedError(f"Mooncake block ID expansion does not support {type(spec).__name__}")
 
-        if not is_hy4_packed_cache(spec):
+        if handoff_group is None:
             num_kernel_blocks = min(len(local_kernel_block_ids), len(remote_kernel_block_ids))
             local_kernel_block_ids = local_kernel_block_ids[:num_kernel_blocks]
             remote_kernel_block_ids = remote_kernel_block_ids[:num_kernel_blocks]

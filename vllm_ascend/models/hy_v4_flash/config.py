@@ -58,15 +58,10 @@ def is_hy4_packed_cache(spec: KVCacheSpec) -> bool:
     return isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) and spec.cache_dtype_str == PACKED_CACHE_FORMAT
 
 
-def hy4_required_pages(spec: KVCacheSpec, prompt_tokens: int) -> range:
-    """Logical pages for a handoff that may replay the final prompt token."""
-    window = getattr(spec, "sliding_window", None)
-    first_token = max(0, prompt_tokens - window) if window is not None else 0
-    return range(first_token // spec.block_size, (prompt_tokens + spec.block_size - 1) // spec.block_size)
-
-
-def hy4_transfer_layout(groups: Sequence[KVCacheGroupSpec | KVCacheGroup]) -> list[dict] | None:
+def hy4_kv_handoff(groups: Sequence[KVCacheGroupSpec | KVCacheGroup]):
+    """Declare HY4's packed page handoff without coupling transports to the model."""
     from vllm_ascend.core.kv_cache_compat import get_group_layout
+    from vllm_ascend.core.kv_cache_interface import KVHandoffDescriptor, KVHandoffGroup
 
     layout = []
     for group in groups:
@@ -74,15 +69,15 @@ def hy4_transfer_layout(groups: Sequence[KVCacheGroupSpec | KVCacheGroup]) -> li
         if not is_hy4_packed_cache(spec):
             return None
         layout.append(
-            {
-                "layers": list(group.layer_names),
-                "block_size": spec.block_size,
-                "page_bytes": spec.page_size_bytes,
-                "dtype": str(spec.dtype),
-                "window": getattr(spec, "sliding_window", None),
-            }
+            KVHandoffGroup(
+                layers=tuple(group.layer_names),
+                block_size=spec.block_size,
+                page_bytes=spec.page_size_bytes,
+                dtype=str(spec.dtype),
+                window=getattr(spec, "sliding_window", None),
+            )
         )
-    return layout or None
+    return KVHandoffDescriptor(tuple(layout)) if layout else None
 
 
 def group_hy4_packed_cache(configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:

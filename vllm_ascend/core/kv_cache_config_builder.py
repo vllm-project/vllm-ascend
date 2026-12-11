@@ -80,7 +80,7 @@ from vllm_ascend.models.glm5next.cache_config import (
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
 from vllm_ascend.models.hy_v4_flash.config import (
     group_hy4_packed_cache,
-    hy4_transfer_layout,
+    hy4_kv_handoff,
     is_hy4_packed_cache,
 )
 from vllm_ascend.models.kimi_k3.cache_config import (
@@ -204,14 +204,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
         if specs and all(is_hy4_packed_cache(s) for s in specs.values()):
             groups = group_hy4_packed_cache(configs)
-            transfer = vllm_config.kv_transfer_config
+            # Preserve the full producer contract across later PP-stage projections.
             if (
-                transfer is not None
-                and transfer.kv_role == "kv_producer"
-                and vllm_config.parallel_config.pipeline_parallel_size > 1
-                and len(specs) == vllm_config.model_config.hf_text_config.num_hidden_layers
+                getattr(vllm_config.cache_config, "kv_handoff", None) is None
+                or len(specs) == vllm_config.model_config.hf_text_config.num_hidden_layers
             ):
-                vllm_config.cache_config.hy4_kv_transfer_layout = hy4_transfer_layout(groups)
+                vllm_config.cache_config.kv_handoff = hy4_kv_handoff(groups)
             return groups
         if is_step5_kv_cache_spec(specs):
             groups = get_step5_kv_cache_groups(vllm_config, specs, default_groups)

@@ -24,7 +24,6 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, get_group_layout
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     GET_META_MSG,
     MooncakeBaseConnectorScheduler,
@@ -43,7 +42,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     ensure_zmq_send,
     zmq_ctx,
 )
-from vllm_ascend.models.hy_v4_flash.config import hy4_required_pages, hy4_transfer_layout
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -405,12 +403,8 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         kv_cache_config: "KVCacheConfig",
     ) -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
-        self._hy4_cache_layout = getattr(vllm_config.cache_config, "hy4_kv_transfer_layout", None)
-        if self._hy4_cache_layout is None:
-            self._hy4_cache_layout = hy4_transfer_layout(kv_cache_config.kv_cache_groups)
-
-        if self._hy4_cache_layout is not None:
-            # The packed SWA layout retains the boundary token needed by Decode.
+        self._kv_handoff = getattr(vllm_config.cache_config, "kv_handoff", None)
+        if self._kv_handoff is not None and self._kv_handoff.retain_prompt_tail:
             self.need_truncate = False
 
         # Requests waiting for the worker to start a READ transfer.
@@ -541,8 +535,8 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         params = request.kv_transfer_params
         if not params or not params.get("do_remote_prefill"):
             return False
-        layout = self._hy4_cache_layout
-        if layout is None or params.get("hy4_cache_layout") != layout:
+        handoff = self._kv_handoff
+        if handoff is None or params.get("kv_handoff") != handoff.wire(request.num_prompt_tokens):
             return False
         prompt_tokens = request.num_prompt_tokens
         if (
@@ -555,11 +549,11 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         ):
             return False
         remote_groups = params.get("remote_block_ids")
-        if not isinstance(remote_groups, (list, tuple)) or len(remote_groups) != len(layout):
+        if not isinstance(remote_groups, (list, tuple)) or len(remote_groups) != len(handoff.groups):
             return False
 
-        for group, pages in zip(self.kv_cache_groups, remote_groups, strict=True):
-            required = hy4_required_pages(get_group_layout(group), prompt_tokens)
+        for group, pages in zip(handoff.groups, remote_groups, strict=True):
+            required = group.required_pages(prompt_tokens)
             if (
                 not isinstance(pages, (list, tuple))
                 or len(pages) != required.stop
@@ -573,10 +567,10 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         if (
             params
             and params.get("do_remote_prefill")
-            and self._hy4_cache_layout is not None
+            and self._kv_handoff is not None
             and not self.can_restore_sliding_window(request)
         ):
-            logger.warning("Ignoring incomplete HY4 KV handoff for %s; computing KV locally.", request.request_id)
+            logger.warning("Ignoring incomplete KV handoff for %s; computing KV locally.", request.request_id)
             return 0, False
         return super().get_num_new_matched_tokens(request, num_computed_tokens)
 
@@ -659,21 +653,16 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         return meta
 
     def _get_transfer_block_ids(self, block_ids: BlockIds, prompt_len: int) -> BlockIds:
-        """Publish only the retained SWA tail, after trimming speculative blocks."""
-        prompt_block_ids = super()._get_transfer_block_ids(block_ids, prompt_len)
-        if self._hy4_cache_layout is not None:
-            # The consumer indexes a packed group's retained pages by absolute
-            # logical page number. Preserve the leading evicted-page placeholders.
-            return prompt_block_ids
-        transfer_block_ids = []
-        for blocks, block_size, group_specs in zip(prompt_block_ids, self.group_block_size, self.group_unique_specs):
-            if all(isinstance(spec, SlidingWindowSpec) for spec in group_specs):
-                # A uniform group may contain different windows; keep enough
-                # replay history for every layer, including an unaligned boundary page.
-                window = max(spec.sliding_window + spec.extra_retained_tokens for spec in group_specs)
-                blocks = blocks[-(cdiv(window, block_size) + 1) :]
-            transfer_block_ids.append(blocks)
-        return tuple(transfer_block_ids)
+        if self._kv_handoff is None or not self._kv_handoff.absolute_block_ids:
+            return super()._get_transfer_block_ids(block_ids, prompt_len)
+        if not block_ids:
+            return block_ids
+        assert len(block_ids) == len(self.group_block_size), "Number of KV cache groups must match"
+        # The adapter declares absolute logical indices, including evicted-page
+        # placeholders. The common SWA suffix publication removes those slots.
+        return tuple(
+            blocks[: cdiv(prompt_len, block_size)] for blocks, block_size in zip(block_ids, self.group_block_size)
+        )
 
     def request_finished(
         self,
@@ -756,8 +745,8 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             "remote_kv_lease_duration": self._kv_lease_duration,
             "last_token_id": request.output_token_ids[-1],
         }
-        if self._hy4_cache_layout is not None:
-            transfer_params["hy4_cache_layout"] = self._hy4_cache_layout
+        if self._kv_handoff is not None:
+            transfer_params["kv_handoff"] = self._kv_handoff.wire(prompt_len)
         return delay_free_blocks, transfer_params
 
     def update_connector_output(

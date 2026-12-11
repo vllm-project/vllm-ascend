@@ -63,6 +63,7 @@ def _flatten_chunks(
 
 def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) -> MooncakePullRecvingThread:
     thread = thread_cls.__new__(thread_cls)
+    thread._handoff_groups = {}
     thread.staging_reader = None
     thread.remote_metadata_lock = threading.Lock()
     thread.vllm_config = SimpleNamespace(
@@ -717,6 +718,41 @@ def test_unsharded_fa_uses_tp_transfer_with_global_dcp() -> None:
         length_list=lengths,
     )
     assert _flatten_chunks(src, dst, lengths) == ([2280], [8560], [256])
+
+
+@pytest.mark.parametrize("missing_page", [None, 0, 4, 6])
+def test_declared_absolute_handoff_preserves_page_positions(missing_page) -> None:
+    from vllm_ascend.core.kv_cache_interface import KVHandoffGroup
+
+    # A transport contract works with an ordinary spec, without a HY4 tag.
+    group = KVHandoffGroup(("attn",), 16, 128, "torch.float16", window=32)
+    thread = make_thread(_handoff_groups={0: group})
+    remote = [0, 0, 0, 0, 204, 205, 206]
+    if missing_page is not None:
+        remote[missing_page] = 0
+    args = (
+        "request",
+        [[0]],
+        1,
+        0,
+        16,
+        16,
+        [105, 106],
+        [0, 0, 0, 0, 104, 105, 106],
+        remote,
+        97,
+        97,
+        64,
+        1,
+        1,
+        make_full_spec(),
+        0,
+    )
+    if missing_page in (4, 6):
+        with pytest.raises(ValueError, match="required page"):
+            thread._compute_group_block_ids(*args, remote_interleave_size=16)
+    else:
+        assert thread._compute_group_block_ids(*args, remote_interleave_size=16) == [(0, [105, 106], [205, 206])]
 
 
 def test_compute_sliding_window_blocks_uses_unhashed_suffix() -> None:
@@ -1511,6 +1547,7 @@ def test_get_remote_metadata_fetches_once_and_populates_layout_cache(
 @pytest.mark.parametrize("missing", [None, "remote_tp_rank_groups", "remote_layer_index_pairs"])
 def test_remote_metadata_lrus_refresh_and_recover_together(monkeypatch, missing):
     thread = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
+    thread._handoff_groups = {}
     thread.remote_metadata_lock = threading.Lock()
     names = ("remote_metadata", "remote_tp_rank_groups", "remote_layer_index_pairs")
     for name in names:

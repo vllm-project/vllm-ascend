@@ -7,13 +7,14 @@ TP2/PP2 in eager mode; match its topology at both connector endpoints.
 
 ## Dependencies and launch
 
-This branch uses upstream vLLM `65ada0c40e18d1100deee9c3deb351326a309e82` and the Ascend plugin.
+This branch uses upstream vLLM `9d86a6a39254f81fc16a0d45b6c1c4c6162f9d27` and the Ascend plugin.
 Install vLLM from that revision directly, then install the plugin.
 
-The recorded environment uses Python 3.12, CANN/HIXL 9.3, torch-npu
-2.10.0.post7, triton-ascend 3.6.0.post2 and CANN transformer custom operators.
-These native dependencies are external. Register torch-npu before probing
-Triton or loading RoPE kernels.
+Use Python 3.12 and the native dependencies pinned by this revision's
+[requirements.txt](../../../requirements.txt) and A5 image. The aligned main
+requires torch 2.13.0, torch-npu 2.13.0.post1 and triton-ascend 3.6.0.post2.
+CANN/HIXL and CANN transformer custom operators are external dependencies.
+Register torch-npu before probing Triton or loading RoPE kernels.
 
 For one service handling both prefill and decode, pass the checkpoint as the
 first launcher argument. Subsequent arguments are passed directly to vLLM.
@@ -106,11 +107,6 @@ that a prefill and a decode ran in the same iteration.
 
 ## Optimization controls
 
-As with DeepSeek V4.1, `--engram-config '{"cpu_offload":true}'` enables
-eligible host UVA lookup for both Prefill and Decode. Decode uses read-only
-BF16 or TP1 G16 INT8 mappings with FULL graphs on Ascend 950. Unsupported
-layouts retain their existing CPU lookup; no separate UVA switch is needed.
-
 | Additional-config key | Default | Supported path |
 | --- | --- | --- |
 | `hy4flash_dfly_dp_graph` | `false` | TP1/DP draft graph with DFly and `FULL_DECODE_ONLY`, including fine-grained LM head TP. |
@@ -147,3 +143,21 @@ set output length to one and retain raw TTFT. For pure Decode, warm the prefix
 through P, retain the P-to-D route, then measure steady-state ITL at the
 requested concurrency. Pin P and D to the same revision and record graph
 replay and the optimized operator paths actually executed.
+
+## KV handoff contract
+
+The HY4 cache adapter supplies a model-neutral `KVHandoffDescriptor` through
+`cache_config.kv_handoff`. It declares prompt-tail retention, absolute block
+tables and each group's layer ownership, page geometry and required history.
+The producer publishes the versioned `kv_handoff` descriptor with the required
+logical page ranges for that prompt. The consumer checks the complete contract
+before admitting remote KV. An absent or incompatible descriptor, a missing
+required page or a prompt-length mismatch uses local computation instead.
+Evicted pages outside the required range may remain as zero placeholders;
+removing them would change absolute logical page indices.
+
+Both PD endpoints must use this contract. Older producers that publish only
+`hy4_cache_layout` are not accepted for remote restore. Deploy matching P and D
+versions together. PP producers keep the full descriptor before projecting
+cache groups onto workers. Mooncake's scheduler and worker consume the generic
+contract and do not import the HY4 model or infer its packed-cache format.

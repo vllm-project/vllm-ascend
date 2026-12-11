@@ -785,7 +785,7 @@ def test_worker_qos_at_engine_initialization(monkeypatch, is_producer, extra, ex
     monkeypatch.setenv(env, json.dumps(initial))
     global_te, _ = patch_worker_runtime(monkeypatch)
 
-    def get_engine(host, device_name):
+    def get_engine(host, device_name, local_comm_res_path=None):
         assert json.loads(os.environ[env]) == {**initial, "comm_resource_config.qos": expected_qos}
         return global_te.get_transfer_engine.return_value
 
