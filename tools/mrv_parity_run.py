@@ -64,8 +64,8 @@ import sys
 # the tools/bisect subpackage shadows the standard library bisect module that
 # urllib.request -> tempfile -> random need. Drop that entry so the standard
 # library always wins, exactly like tools/mrv1_mrv2_compare.py does.
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if sys.path and os.path.abspath(sys.path[0] or ".") == _SCRIPT_DIR:
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if sys.path and os.path.realpath(sys.path[0] or ".") == _SCRIPT_DIR:
     sys.path.pop(0)
 
 import argparse
@@ -1663,8 +1663,8 @@ def rehearse_options(args: argparse.Namespace) -> Options:
     variables["STUB_LOG_MODE"] = args.log_mode
     variables["STUB_TOKENS"] = str(args.stub_tokens)
     return Options(
-        dest=Path(args.data_dir) / "dest",
-        requests=Path(args.requests),
+        dest=Path(args.data_dir).resolve() / "dest",
+        requests=Path(args.requests).resolve(),
         health_url=args.health_url,
         base_url=args.base_url,
         port_base=args.port_base,
@@ -1692,13 +1692,14 @@ def run_rehearse(args: argparse.Namespace) -> int:
     if not 0 < args.stub_tokens <= MAX_STUB_TOKENS:
         return fail(f"--stub-tokens must be between 1 and {MAX_STUB_TOKENS}, got {args.stub_tokens}")
     try:
-        validate_data_dir(Path(args.data_dir))
+        data_dir = Path(args.data_dir).resolve()
+        validate_data_dir(data_dir)
         serve_cmd = args.serve_cmd or stub_command()
         options = rehearse_options(args)
         plan = ConfigPlan(
             slug="rehearse",
             index=0,
-            data_dir=Path(args.data_dir),
+            data_dir=data_dir,
             config_yaml=None,
             model="stub-model",
             commands={backend: serve_cmd for backend in BACKENDS},
@@ -1783,12 +1784,16 @@ def run_real(args: argparse.Namespace) -> int:
     if not slugs:
         return fail("--configs needs at least one config slug")
     try:
-        validate_data_dir(Path(args.data_dir))
+        # Child tools and servers run inside the selected historical checkout.
+        # Resolve user paths before that cwd change so every process uses the
+        # same inputs, generated configurations and output directory.
+        data_dir = Path(args.data_dir).resolve()
+        validate_data_dir(data_dir)
         validate_readiness_timeout(args.readiness_timeout)
         options = Options(
-            dest=Path(args.dest),
+            dest=Path(args.dest).resolve(),
             repo_root=Path(args.repo_root).resolve(),
-            requests=Path(args.requests),
+            requests=Path(args.requests).resolve(),
             health_url=args.health_url,
             base_url=args.base_url,
             port_base=args.port_base,
@@ -1811,7 +1816,7 @@ def run_real(args: argparse.Namespace) -> int:
         if not options.dry_run:
             validate_historical_runtime(options.runtime_root)
         records: list[dict[str, Any]] = []
-        plans, problems = load_plans(slugs, Path(args.data_dir), options, Executor(), records)
+        plans, problems = load_plans(slugs, data_dir, options, Executor(), records)
     except (InputError, OSError, SignalAbort, subprocess.SubprocessError, json.JSONDecodeError) as exc:
         return fail(str(exc))
     if options.dry_run:

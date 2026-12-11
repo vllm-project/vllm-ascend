@@ -1417,10 +1417,26 @@ The optional exclusive scheduler isolates ordinary text prefills longer than the
 
 The configuration opts into `precision_config.unfused_add_rms_norm` and `precision_config.canonical_sfa_indices` through `--additional-config`, and sets `ascend_compilation_config.fuse_norm_quant` to false. These precision options do not replace the current sampler or establish token parity with a previous vLLM version. See [Additional Configuration](../../user_guide/configuration/additional_config.md) for their defaults and scope.
 
-Install main with the vLLM revision in `.github/vllm-main-verified.commit`, CANN and matching custom operators as described above. The configuration uses `Eco-Tech/GLM-5.1-w4a8` at revision `9e6baebede169f2daee1d1d73850c3cc479c75d4`. To use a local snapshot, copy the YAML outside the checkout and change its `model` field to that snapshot path. From the current checkout, run the completion smoke test:
+Install main with the vLLM revision in `.github/vllm-main-verified.commit`, CANN and matching custom operators as described above. Download a local `Eco-Tech/GLM-5.1-w4a8` snapshot at revision `9e6baebede169f2daee1d1d73850c3cc479c75d4` from the model source listed above. This local snapshot is required: the YAML's model name identifies the checkpoint and is not a public Hugging Face download location. Verify the downloaded revision before running; `--revision` does not validate the contents of a local directory. From the current checkout, create a configuration copy with the local model path and run the completion smoke test:
 
 ```bash
-CONFIG_BASE_PATH=tests/SIT/cases/models/configs/GLM \
+checkpoint=/path/to/local/GLM-5.1-w4a8
+config_dir=$(mktemp -d)
+python - "$checkpoint" "$config_dir" <<'PY'
+import sys
+from pathlib import Path
+
+import yaml
+
+checkpoint = Path(sys.argv[1]).resolve()
+if not (checkpoint / "config.json").is_file():
+    raise SystemExit("Set checkpoint to the downloaded GLM-5.1 W4A8 snapshot")
+source = Path("tests/SIT/cases/models/configs/GLM/GLM5_1-W4A8-A2-exclusive-piecewise.yaml")
+config = yaml.safe_load(source.read_text())
+config["test_cases"][0]["model"] = str(checkpoint)
+(Path(sys.argv[2]) / source.name).write_text(yaml.safe_dump(config, sort_keys=False))
+PY
+CONFIG_BASE_PATH="$config_dir" \
 CONFIG_YAML_PATH=GLM5_1-W4A8-A2-exclusive-piecewise.yaml \
 python -m pytest -sv tests/e2e/common/single_node/test_single_node.py
 ```

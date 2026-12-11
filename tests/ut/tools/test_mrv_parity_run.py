@@ -2,6 +2,7 @@ import ast
 import json
 import os
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -1939,3 +1940,98 @@ def test_historical_runtime_rejects_false_release_identity(tmp_path, monkeypatch
     )
     with pytest.raises(parity.InputError, match=message):
         parity.validate_historical_runtime(root)
+
+
+@pytest.mark.parametrize("script", ["mrv_parity_run.py", "mrv1_mrv2_compare.py"])
+def test_cli_help_through_a_symlink_checkout(tmp_path, script):
+    checkout = tmp_path / "checkout"
+    checkout.symlink_to(PROJECT_ROOT, target_is_directory=True)
+    result = subprocess.run(
+        [sys.executable, str(checkout / "tools" / script), "--help"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "usage:" in result.stdout
+
+
+def test_real_planner_and_stub_servers_keep_paths_relative_to_the_caller(tmp_path, monkeypatch):
+    caller, runtime = tmp_path / "caller", tmp_path / "runtime"
+    caller.mkdir()
+    shutil.copytree(REPO_ROOT, runtime)
+    write_prompts(caller)
+    monkeypatch.chdir(caller)
+    monkeypatch.setattr(parity, "DEFAULT_STOP_GRACE", 0.2)
+    # Only replace the hardware premise and server command; planning, cwd changes,
+    # log gating, collection and comparison all use their real subprocesses.
+    monkeypatch.setattr(parity, "validate_historical_runtime", lambda root: None)
+    load_plans = parity.load_plans
+
+    def load_stub_plans(*args, **kwargs):
+        plans, problems = load_plans(*args, **kwargs)
+        for plan in plans:
+            plan.run_mode = "stub"
+            plan.commands = {backend: parity.stub_command() for backend in parity.BACKENDS}
+        return plans, problems
+
+    monkeypatch.setattr(parity, "load_plans", load_stub_plans)
+    code = parity.main(
+        [
+            "run",
+            "--repo-root",
+            str(runtime),
+            "--configs",
+            "test-cases",
+            "--dest",
+            "copies",
+            "--data-dir",
+            "results",
+            "--requests",
+            "prompts.jsonl",
+            "--port-base",
+            str(free_port_pair()),
+            "--readiness-timeout",
+            "10",
+            "--var",
+            "STUB_LOG_MODE=explicit",
+            "--var",
+            "STUB_TOKENS=16",
+        ]
+    )
+    assert code == 0
+    manifest = json.loads((caller / "results/manifest.json").read_text())
+    assert manifest["compare_verdict"] == "pass"
+    assert manifest["data_dir"] == str(caller / "results")
+    assert manifest["dest"] == str(caller / "copies")
+    assert all(command["cwd"] == str(runtime) for command in manifest["commands"])
+    for backend in parity.BACKENDS:
+        assert (caller / "copies" / backend / GLM_DIR / "test-cases.yaml").is_file()
+        assert (caller / "results" / backend / "collect.jsonl").is_file()
+    assert not (runtime / "copies").exists()
+    assert not (runtime / "results").exists()
+
+
+def test_rehearse_from_another_directory_resolves_relative_paths(tmp_path, monkeypatch):
+    write_prompts(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(parity, "DEFAULT_STOP_GRACE", 0.2)
+    code = parity.main(
+        [
+            "rehearse",
+            "--stub",
+            "--data-dir",
+            "results",
+            "--requests",
+            "prompts.jsonl",
+            "--port-base",
+            str(free_port_pair()),
+            "--readiness-timeout",
+            "10",
+        ]
+    )
+    assert code == 0
+    manifest = json.loads((tmp_path / "results/manifest.json").read_text())
+    assert manifest["compare_verdict"] == "pass"
+    assert manifest["data_dir"] == str(tmp_path / "results")

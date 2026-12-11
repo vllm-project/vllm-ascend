@@ -118,8 +118,8 @@ import sys
 # 'python -m tools.mrv1_mrv2_compare' (the form the docs use for the other
 # tools) never hits this. The import order below is load bearing: the guard
 # must run before urllib is imported.
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if sys.path and os.path.abspath(sys.path[0] or ".") == _SCRIPT_DIR:
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if sys.path and os.path.realpath(sys.path[0] or ".") == _SCRIPT_DIR:
     sys.path.pop(0)
 
 import argparse
