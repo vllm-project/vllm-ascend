@@ -451,8 +451,8 @@ class TestNPUWorkerV2(TestBase):
             patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config),
             patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
             patch("vllm_ascend.worker.worker.set_random_seed"),
-            patch("torch.npu.mem_get_info", return_value=(16 << 30, 64 << 30)),
-            patch("torch.npu.empty_cache"),
+            patch.object(torch.npu, "mem_get_info", return_value=(16 << 30, 64 << 30)),
+            patch.object(torch.npu, "empty_cache"),
         ):
             profile.return_value = get_hardware_profile(AscendDeviceType.A2)
             worker = NPUWorker()
@@ -553,8 +553,8 @@ class TestNPUWorkerV2(TestBase):
             patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
             patch("vllm_ascend.worker.worker.set_random_seed"),
             # 2 GiB free against the 8 GiB full-size transient: a quarter fits.
-            patch("torch.npu.mem_get_info", return_value=(2 << 30, 64 << 30)),
-            patch("torch.npu.empty_cache"),
+            patch.object(torch.npu, "mem_get_info", return_value=(2 << 30, 64 << 30)),
+            patch.object(torch.npu, "empty_cache"),
         ):
             profile.return_value = get_hardware_profile(AscendDeviceType.A2)
             worker = NPUWorker()
