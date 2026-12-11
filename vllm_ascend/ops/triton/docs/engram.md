@@ -16,13 +16,23 @@ table layout or arithmetic.
 | `engram_hash.py` | Map tokens to requests, read preceding tokens from the current chunk, lookback window or slot cache, then calculate per-layer n-gram hashes. Image/dead tokens stop valid history. Empty requests must not steal another request's tokens. |
 | `engram_lookback.py` | Gather the tokens preceding each request's chunk from device token history. Respect request-state reordering and fill missing history and padded requests with `-1`. |
 | `engram_gate.py` | Fuse the FP32 normalization, key/query weighting, gate and residual addition used by native A5 Engram checkpoints. Retain the unfused operation order rather than contracting the residual into an FMA. |
+| `engram_gate_a3.py` | Apply a separate inverse-rotation MatMul (FP32 by default on A3, BF16 when `bf16_rotation=True` on A2) followed by a chunked fused gate for shared 2D rotation blocks while preserving the residual basis. |
 
 ## Current hardware usage
 
 Hash generation and lookback gathering are shared model paths, including A3.
 Lookup also serves A3 BF16/INT8 tables; its MXFP8 path is selected by
 `ENGRAM_MXFP8`, currently an A5 capability. The fused `engram_gate.py` path is
-selected by `ENGRAM_UNROTATED_GATE`, also currently an A5 capability. Moving
+selected by `ENGRAM_UNROTATED_GATE`, also currently an A5 capability. For
+rotated checkpoints with a shared 2D rotation block, `engram_gate_a3.py` is
+selected by `ENGRAM_ROTATED_GATE` on A3 (FP32 inverse rotation) and by
+`ENGRAM_ROTATED_GATE_BF16` on A2 for BF16 hidden states (BF16 inverse rotation
+before FP32 gate reductions). The rotated fused gate requires a shared
+`[32, 32]` rotation block and contiguous hidden and KV channels (token rows may
+be strided); per-block 3D rotation tables, non-BF16 A2 inputs, and
+non-contiguous channels fall back to the unfused PyTorch gate. Selecting BF16
+rotation adds one Triton pointer-dtype specialization for the `original` tensor
+while keeping `EPS`, `DIM`, `HC`, and `BLOCK` specialization unchanged. Moving
 these kernels into `ops/triton` does not change their hardware routing. These
 call-path descriptions do not establish A3 runtime validation or CI coverage.
 
@@ -221,6 +231,14 @@ Run the native encode/decode accuracy test on an NPU:
 ```bash
 python -m pytest -q \
   tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_offload_lookup.py
+```
+
+Run the post-wkv Engram gate accuracy, dispatch, graph-replay, and latency tests
+on an NPU (or set `TRITON_INTERPRET=1` for CPU arithmetic coverage):
+
+```bash
+python -m pytest -q \
+  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_gate.py
 ```
 
 It executes the production native lookup with synthetic owner slots, checks

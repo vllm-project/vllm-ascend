@@ -14,6 +14,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.engram_gate import fused_engram_gate
 from vllm_ascend.ops.triton.engram_gate_a3 import fused_engram_gate_a3
 
@@ -33,16 +34,17 @@ def _inputs(tokens, dim, dtype, strided, device):
     return hidden, kv, q, k, mask, rotation
 
 
-def _inverse_rotate(hidden, rotation):
-    return (hidden.float().unflatten(-1, (-1, 32)) @ rotation.T).flatten(-2)
+def _inverse_rotate(hidden, rotation, *, bf16: bool = False):
+    rot_dtype = torch.bfloat16 if bf16 and hidden.dtype == torch.bfloat16 else torch.float32
+    return (hidden.to(rot_dtype).unflatten(-1, (-1, 32)) @ rotation.to(rot_dtype).T).flatten(-2).float()
 
 
-def _reference(hidden, kv, q, k, mask, original):
+def _reference(hidden, kv, q, k, mask, original, *, eps: float = 1e-6):
     tokens, branches, dim = hidden.shape
     key, value = kv.split([branches * dim, dim], -1)
     key = key.view(tokens, branches, dim).float()
-    rstd = torch.rsqrt(original.square().mean(-1) + 1e-6)
-    rstd *= torch.rsqrt(key.square().mean(-1) + 1e-6)
+    rstd = torch.rsqrt(original.square().mean(-1) + eps)
+    rstd *= torch.rsqrt(key.square().mean(-1) + eps)
     dot = (original * (q.float() * k.float()) * key).sum(-1) * rstd * dim**-0.5
     magnitude = dot.abs().clamp_min(1e-6).sqrt()
     gate = torch.sigmoid(torch.where(torch.signbit(dot), -magnitude, magnitude))
@@ -85,6 +87,32 @@ def test_engram_gate_matches_unfused(tokens, dim, strided, rotated, dtype):
         assert (actual[mask].float() - wrong_basis[mask].float()).abs().max() > 0.05
 
 
+@pytest.mark.parametrize("tokens,dim,strided,eps", [(132, 5120, False, 1e-6), (432, 5120, True, 1e-20)])
+@torch.inference_mode()
+def test_engram_gate_bf16_rotation_matches_unfused(tokens, dim, strided, eps):
+    device = "cpu" if INTERPRET else "npu"
+    hidden, kv, q, k, mask, rotation = _inputs(tokens, dim, torch.bfloat16, strided, device)
+    actual = fused_engram_gate_a3(hidden, kv, q, k, rotation, mask, eps, bf16_rotation=True)
+    actual_cpu = actual.cpu()
+    hidden_cpu, kv_cpu, q_cpu, k_cpu, mask_cpu = (x.cpu() for x in (hidden, kv, q, k, mask))
+    original_bf16 = _inverse_rotate(hidden, rotation, bf16=True)
+    expected_bf16 = _reference(hidden_cpu, kv_cpu, q_cpu, k_cpu, mask_cpu, original_bf16.cpu(), eps=eps)
+    torch.testing.assert_close(actual_cpu, expected_bf16, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(actual[~mask], hidden[~mask], rtol=0, atol=0)
+
+    # Also measure precision drift relative to the previous FP32 inverse-rotation baseline.
+    original_fp32 = _inverse_rotate(hidden, rotation, bf16=False)
+    expected_fp32 = _reference(hidden_cpu, kv_cpu, q_cpu, k_cpu, mask_cpu, original_fp32.cpu(), eps=eps)
+    error = (actual_cpu.float() - expected_fp32.float()).abs()
+    within_tol = (error <= (2**-6) + (2**-6) * expected_fp32.float().abs()).float().mean().item()
+    print(
+        f"bf16_rotation vs fp32_ref tokens={tokens} dim={dim} strided={strided} eps={eps}: "
+        f"max_abs={error.max().item():.8f} mean_abs={error.mean().item():.8f} within_bf16_tol={within_tol:.6f}"
+    )
+    assert within_tol >= 0.99
+    assert error.max().item() <= 1.0
+
+
 @pytest.mark.skipif(INTERPRET or not is_950(), reason="MXFP8 ACL graph replay requires Ascend 950 (A5)")
 @torch.inference_mode()
 def test_engram_packed_fetch_masks_dead_heads_and_clears_replayed_padding():
@@ -124,12 +152,13 @@ def test_engram_packed_fetch_masks_dead_heads_and_clears_replayed_padding():
 
 
 @pytest.mark.skipif(INTERPRET, reason="ACL graphs require NPU execution")
+@pytest.mark.parametrize("bf16_rotation", [False, True])
 @torch.inference_mode()
-def test_engram_gate_replay_reads_updated_inputs():
+def test_engram_gate_replay_reads_updated_inputs(bf16_rotation):
     hidden, kv, q, k, mask, rotation = _inputs(132, 5120, torch.bfloat16, False, "npu")
 
     def operation():
-        return fused_engram_gate_a3(hidden, kv, q, k, rotation, mask, 1e-6)
+        return fused_engram_gate_a3(hidden, kv, q, k, rotation, mask, 1e-6, bf16_rotation=bf16_rotation)
 
     for _ in range(3):
         operation()
@@ -141,7 +170,7 @@ def test_engram_gate_replay_reads_updated_inputs():
         kv.add_(0.125)
         mask.logical_not_()
         graph.replay()
-        original = _inverse_rotate(hidden, rotation)
+        original = _inverse_rotate(hidden, rotation, bf16=bf16_rotation)
         expected = _reference(*(x.cpu() for x in (hidden, kv, q, k, mask, original)))
         torch.testing.assert_close(actual.cpu(), expected, rtol=1e-2, atol=1e-2)
 
@@ -154,7 +183,7 @@ def test_engram_gate_replay_reads_updated_inputs():
         ("A5", False, "fused_engram_gate"),
         ("A3", False, "engram_gate"),
         ("A5", True, "engram_gate"),
-        ("A2", True, "engram_gate"),
+        ("A2", True, "fused_engram_gate_a3"),
         ("A2", False, "engram_gate"),
     ],
 )
@@ -185,7 +214,7 @@ def test_engram_gate_dispatch_preserves_hardware_paths(monkeypatch, hardware, ro
 
         monkeypatch.setattr(layer_module, name, record_call)
     actual = layer(hidden, kv, mask, rotation if rotated else None)
-    original = _inverse_rotate(hidden, rotation) if rotated else hidden.float()
+    original = _inverse_rotate(hidden, rotation, bf16=hardware == "A2") if rotated else hidden.float()
     expected = _reference(*(x.cpu() for x in (hidden, kv, q, k, mask, original)))
     assert calls == [expected_call]
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-2, atol=1e-2)
@@ -196,12 +225,16 @@ def test_engram_gate_dispatch_preserves_hardware_paths(monkeypatch, hardware, ro
 def test_engram_gate_profile_shape_latency():
     """Time post-wkv ACL replays so Python launch gaps do not skew decode."""
     hidden, kv, q, k, mask, rotation = _inputs(132, 5120, torch.bfloat16, False, "npu")
+    profile = get_current_hardware_profile()
+    use_bf16 = not profile.supports(HardwareCapability.ENGRAM_ROTATED_GATE) and profile.supports(
+        HardwareCapability.ENGRAM_ROTATED_GATE_BF16
+    )
 
     def unfused():
         return _reference(hidden, kv, q, k, mask, _inverse_rotate(hidden, rotation))
 
     def fused():
-        return fused_engram_gate_a3(hidden, kv, q, k, rotation, mask, 1e-6)
+        return fused_engram_gate_a3(hidden, kv, q, k, rotation, mask, 1e-6, bf16_rotation=use_bf16)
 
     timings = {}
     for name, operation in (
@@ -225,5 +258,5 @@ def test_engram_gate_profile_shape_latency():
             end.synchronize()
             samples.append(start.elapsed_time(end) * 1000 / 30)
         timings[name] = statistics.median(samples)
-        print(f"{name}_acl_replay: median={timings[name]:.3f} us samples={samples}")
+        print(f"{name}_acl_replay (bf16_rotation={use_bf16}): median={timings[name]:.3f} us samples={samples}")
     assert timings["fused_post_wkv"] < timings["unfused_post_wkv"]
