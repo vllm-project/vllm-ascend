@@ -611,7 +611,7 @@ def test_pure_glm_prefill_qkv_layout_and_output(
     metadata.num_spec_decodes = metadata.num_decodes = metadata.num_decode_tokens = 0
     metadata.num_prefills = 1
     offsets = (0, tokens if tilelang_admitted else tokens + 1)
-    metadata.prefill_query_start_loc = torch.tensor(offsets, dtype=torch.int32)
+    metadata.kda_prefill_query_start_loc = torch.tensor(offsets, dtype=torch.int32)
     metadata.non_spec_prefill_metadata = SimpleNamespace(
         causal_conv1d=Mock(),
         chunk=SimpleNamespace(
@@ -656,7 +656,7 @@ def test_pure_glm_prefill_qkv_layout_and_output(
     version = destination._version
 
     def prefill(*args, tilelang_prefill, prefill_query_start_loc, output_buffer):
-        assert prefill_query_start_loc is (metadata.prefill_query_start_loc if tilelang_admitted else None)
+        assert prefill_query_start_loc is (metadata.kda_prefill_query_start_loc if tilelang_admitted else None)
         assert output_buffer.data_ptr() == destination.data_ptr()
         assert output_buffer.shape == result.shape
         if direct_write:

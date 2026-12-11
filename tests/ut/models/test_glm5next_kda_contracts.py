@@ -201,7 +201,7 @@ def test_prefill_dispatch_preserves_glm_state_slots(monkeypatch, route, compact)
         cu_seqlens_kern=offsets if compact else None,
         chunk_indices_chunk64_host=(0, 0, 1, 0, 1, 1),
     )
-    query_start_loc = torch.tensor(metadata.cu_seqlens_host, dtype=torch.int32)
+    query_start_loc = torch.tensor(offsets, dtype=torch.int32)
     output_buffer = torch.empty_like(q)
 
     def launch(
@@ -228,7 +228,7 @@ def test_prefill_dispatch_preserves_glm_state_slots(monkeypatch, route, compact)
         torch.testing.assert_close(initial, torch.tensor([True, False]))
         assert cu_seqlens_host is offsets
         assert chunk_indices_host is metadata.chunk_indices_chunk64_host
-        assert cu_tokens is (metadata.tilelang_compact_query_start_loc if compact else query_start_loc)
+        assert cu_tokens is query_start_loc
         assert cu_tokens.tolist() == list(offsets)
         if route == "unwarmed":
             return None
@@ -263,8 +263,8 @@ def test_prefill_dispatch_preserves_glm_state_slots(monkeypatch, route, compact)
         torch.zeros(heads),
         torch.zeros(heads * dim),
         -5.0,
-        tilelang_prefill=None if route == "native" else tilelang,
-        prefill_query_start_loc=query_start_loc,
+        tilelang_prefill=tilelang,
+        prefill_query_start_loc=None if route == "native" else query_start_loc,
         output_buffer=output_buffer,
     )
     assert tilelang.call_count == int(route != "native")

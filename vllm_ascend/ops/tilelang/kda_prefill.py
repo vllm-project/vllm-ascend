@@ -510,8 +510,8 @@ def chunk_kda_prefill_direct_state(
     output_buffer=None,
     *,
     cu_seqlens_host,
+    cu_tokens,
     chunk_indices_host=None,
-    cu_tokens=None,
 ):
     """Prepare operands for warmed direct-state recurrence, or return ``None`` on a miss."""
     batch, tokens, heads, dim = q.shape
@@ -548,8 +548,6 @@ def chunk_kda_prefill_direct_state(
     if recurrence is None:
         return None
 
-    if cu_tokens is None:
-        cu_tokens = torch.tensor(cu_seqlens_host, dtype=torch.int32, device=q.device)
     if not (
         _is_device_vector(cu_tokens, device=q.device, dtype=torch.int32, size=sequences + 1)
         and _is_device_vector(state_indices, device=q.device, dtype=torch.int32, size=sequences)

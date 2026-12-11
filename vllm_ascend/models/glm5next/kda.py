@@ -994,7 +994,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.dt_bias,
                 lower_bound,
                 tilelang_prefill=tilelang_prefill,
-                prefill_query_start_loc=metadata.prefill_query_start_loc if tilelang_prefill is not None else None,
+                prefill_query_start_loc=metadata.kda_prefill_query_start_loc if tilelang_prefill is not None else None,
                 output_buffer=prefill_buffer,
             )
             if output is None:

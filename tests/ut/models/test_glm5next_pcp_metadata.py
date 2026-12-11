@@ -88,11 +88,18 @@ def test_glm_metadata_rejects_invalid_permutations(invalid):
         pytest.param(Glm5NextRecoverSSMMetadataBuilder, AscendKDARecoverSSMMetadataBuilder, id="recoverssm"),
     ],
 )
-def test_glm_build_attaches_model_owned_permutation(builder_cls, base_cls):
+@pytest.mark.parametrize("offsets", [(0, 64, 129), (0, 64, 64, 129)])
+def test_glm_build_attaches_permutation_and_kda_offsets(builder_cls, base_cls, offsets):
     builder = _make_permutation_builder(builder_cls)
     context = _make_permutation_context(2, 4)
     common = SimpleNamespace()
-    base_metadata = SimpleNamespace(pcp_context=context)
+    compact_offsets = (0, 64, 129) if len(offsets) == 4 else None
+    starts = torch.tensor(offsets, dtype=torch.int32)
+    base_metadata = SimpleNamespace(
+        pcp_context=context,
+        prefill_query_start_loc=starts,
+        non_spec_prefill_metadata=SimpleNamespace(chunk=SimpleNamespace(cu_seqlens_kern=compact_offsets)),
+    )
     with patch.object(base_cls, "build", return_value=base_metadata) as build:
         metadata = builder.build(0, common)
     build.assert_called_once_with(0, common)
@@ -100,6 +107,11 @@ def test_glm_build_attaches_model_owned_permutation(builder_cls, base_cls):
     assert metadata.pcp_context.padded_gather_idx.data_ptr() == builder._pcp_gather_indices.data_ptr()
     assert metadata.pcp_context.padded_gather_idx.tolist() == [0, 1, 2, 3]
     assert context.padded_gather_idx is None
+    assert metadata.prefill_query_start_loc is starts
+    if compact_offsets is None:
+        assert metadata.kda_prefill_query_start_loc is starts
+    else:
+        assert metadata.kda_prefill_query_start_loc.tolist() == list(compact_offsets)
 
 
 def test_replicated_decode_skips_permutation_until_prefill():

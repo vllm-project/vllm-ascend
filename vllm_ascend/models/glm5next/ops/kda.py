@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM bounded-gate contracts for the AscendC KDA operators."""
 
-import torch
-
 from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states, scatter_states
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.triton.kda.output_writeback import write_recurrent_output
@@ -75,16 +73,7 @@ def chunk_kda(
         state_indices = state_indices[metadata.keep_meta]
         has_initial_state = has_initial_state[metadata.keep_meta]
     cu_seqlens_host = metadata.cu_seqlens_host if metadata.cu_seqlens_kern is None else metadata.cu_seqlens_kern
-    if tilelang_prefill is not None:
-        cu_tokens = prefill_query_start_loc
-        if metadata.cu_seqlens_kern is not None:
-            # The chunk metadata is shared across layers in this batch.
-            cu_tokens = getattr(metadata, "tilelang_compact_query_start_loc", None)
-            if cu_tokens is None:
-                cu_tokens = torch.tensor(cu_seqlens_host, dtype=torch.int32, device="cpu").to(
-                    device=q.device, non_blocking=True
-                )
-                metadata.tilelang_compact_query_start_loc = cu_tokens
+    if tilelang_prefill is not None and prefill_query_start_loc is not None:
         output = tilelang_prefill(
             q,
             k,
@@ -100,7 +89,7 @@ def chunk_kda(
             output_buffer,
             cu_seqlens_host=cu_seqlens_host,
             chunk_indices_host=metadata.chunk_indices_chunk64_host,
-            cu_tokens=cu_tokens,
+            cu_tokens=prefill_query_start_loc,
         )
         if output is not None:
             return output

@@ -234,6 +234,7 @@ def test_kda_prefill_matches_cann_for_ragged_batch(monkeypatch):
     import tilelang
 
     from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
+    from vllm_ascend.models.glm5next.gdn_metadata import attach_glm_kda_prefill_offsets
     from vllm_ascend.models.glm5next.ops import kda
     from vllm_ascend.ops.tilelang.kda_prefill import chunk_kda_prefill, register_kda_prefill_warmup
 
@@ -243,7 +244,7 @@ def test_kda_prefill_matches_cann_for_ragged_batch(monkeypatch):
     heads, dim = 8, 128
     width = heads * dim
     dtype = torch.bfloat16
-    offsets = torch.tensor([0, 65, 192], dtype=torch.int32)
+    offsets = torch.tensor([0, 65, 65, 192], dtype=torch.int32)
     rows = 192
     stride = width * dim + dim
     qkv = torch.randn((rows, 3 * width), dtype=dtype, device=device)
@@ -253,15 +254,20 @@ def test_kda_prefill_matches_cann_for_ragged_batch(monkeypatch):
     a_log = torch.randn(heads, device=device) * 0.3
     dt_bias = torch.randn(width, device=device) * 0.4 - 9
     state = torch.randn((5, stride), dtype=torch.float32, device=device) * 0.125
-    state_indices = torch.tensor([3, 1], dtype=torch.int32, device=device)
-    has_initial = torch.tensor([True, False], device=device)
+    state_indices = torch.tensor([3, 2, 1], dtype=torch.int32, device=device)
+    has_initial = torch.tensor([True, True, False], device=device)
     metadata = _build_non_spec_chunked_prefill_metadata(
         SimpleNamespace(),
         offsets,
         device,
         build_device_metadata=False,
     )
-    prefill_query_start_loc = offsets.to(device)
+    batch_metadata = attach_glm_kda_prefill_offsets(
+        SimpleNamespace(
+            prefill_query_start_loc=offsets.to(device),
+            non_spec_prefill_metadata=SimpleNamespace(chunk=metadata),
+        )
+    )
 
     registry = JitWarmupRegistry(None)
     with registry.activate():
@@ -286,7 +292,7 @@ def test_kda_prefill_matches_cann_for_ragged_batch(monkeypatch):
             dt_bias,
             -5.0,
             tilelang_prefill=tilelang_prefill,
-            prefill_query_start_loc=prefill_query_start_loc,
+            prefill_query_start_loc=batch_metadata.kda_prefill_query_start_loc,
             output_buffer=dst,
         )
         if tilelang_prefill is not None:
