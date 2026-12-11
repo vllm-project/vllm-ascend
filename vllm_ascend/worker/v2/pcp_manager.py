@@ -1,4 +1,4 @@
-# Adapt from https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/gpu/model_runner.py
+# Adapt from https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/gpu/pcp_manager.py
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
@@ -24,10 +24,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
-
-# vLLM main (#56888) replaced buffer_utils.async_copy_to_gpu with
-# torch_utils.async_tensor_h2d (gaining out=/device=None support).
-from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -155,8 +152,6 @@ class AscendPCPManager(PCPManager):
         dcp_world_size: int = 1,
         dcp_rank: int = 0,
         cp_interleave: int = 1,
-        # vLLM #60946 (main) added this argument and
-        # `maybe_build_pcp_manager` always passes it.
         moe_gathers_tokens: bool = False,
     ) -> None:
         super().__init__(
@@ -239,7 +234,6 @@ class AscendPCPManager(PCPManager):
         """
         self._draft_layer_names = frozenset(speculator.draft_attn_layer_names)
         self._is_draft_prefill_sharded = speculator.vllm_config.parallel_config.prefill_context_parallel_size > 1
-        self._dispatch_prefill_runs_as_decode_np = None
 
     # TODO(vllm-project/vllm#69512): Remove the local short-prefill
     # classification, dispatch sizing, and PCP partitioning overrides
@@ -268,10 +262,6 @@ class AscendPCPManager(PCPManager):
             prefill_runs_as_decode_np=prefill_runs_as_decode,
             decode_graph_eligible=decode_graph_eligible,
         )
-
-    # Keep the old name for out-of-tree callers while the behavior is shared
-    # by every PCP attention backend.
-    prepare_mla_batch_req_state = prepare_pcp_batch_req_state
 
     def set_dispatch_batch_req_state(self, batch_state) -> None:
         """Keep dispatch classification in the runner's final request order.
@@ -442,7 +432,6 @@ class AscendPCPManager(PCPManager):
                 prefill_runs_as_decode_np=local_flags,
                 decode_graph_eligible=input_batch.decode_graph_eligible,
             )
-            self._local_batch = local_batch
         # A sharded decode graph is sized per rank, so upstream can pad the
         # local requests. Replicated decode graphs are padded below instead.
         padded_num_reqs = batch_desc.num_reqs if batch_desc.cg_mode == CUDAGraphMode.FULL else None
@@ -461,7 +450,6 @@ class AscendPCPManager(PCPManager):
         padded_num_reqs: int | None,
     ) -> AscendInputBatch:
         """Refresh Ascend-only local metadata after upstream PCP partitioning."""
-        local_batch.is_dummy = getattr(global_batch, "is_dummy", False)
         self._pad_hidden_restore_idx(global_batch)
         if not self.shard_decode_requests:
             local_batch = self._pad_replicated_decode_graph(global_batch, local_batch)
@@ -523,7 +511,7 @@ class AscendPCPManager(PCPManager):
         if np.any(global_batch.num_scheduled_tokens != query_len):
             return
         local_batch.query_start_loc_np[:] = np.arange(num_reqs + 1, dtype=np.int32) * query_len
-        async_copy_to_gpu(local_batch.query_start_loc_np, out=local_batch.query_start_loc)
+        async_tensor_h2d(local_batch.query_start_loc_np, out=local_batch.query_start_loc)
 
     def _pad_replicated_decode_graph(
         self,
@@ -576,16 +564,11 @@ class AscendPCPManager(PCPManager):
         # FULL-graph query layout is also the authoritative rank-local
         # layout, including any FIA dummy request.
         graph_query_start_loc_np = global_batch.query_start_loc_np[: graph_num_reqs + 1]
-        async_copy_to_gpu(
+        async_tensor_h2d(
             graph_query_start_loc_np,
             out=input_buffers.query_start_loc[: graph_num_reqs + 1],
         )
 
-        if local_batch.dcp_local_seq_lens is not None:
-            input_buffers.dcp_local_seq_lens[actual_reqs:graph_num_reqs].zero_()
-        dcp_local_seq_lens = (
-            input_buffers.dcp_local_seq_lens[:graph_num_reqs] if local_batch.dcp_local_seq_lens is not None else None
-        )
         seq_lens_cpu_upper_bound = torch.zeros(
             graph_num_reqs,
             dtype=local_batch.seq_lens_cpu_upper_bound.dtype,
@@ -599,7 +582,6 @@ class AscendPCPManager(PCPManager):
             query_start_loc_np=graph_query_start_loc_np,
             seq_lens=input_buffers.seq_lens[:graph_num_reqs],
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-            dcp_local_seq_lens=dcp_local_seq_lens,
             input_ids=input_buffers.input_ids[:graph_num_tokens],
             positions=input_buffers.positions[:graph_num_tokens],
             is_padding=input_buffers.is_padding[:graph_num_tokens],

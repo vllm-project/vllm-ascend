@@ -434,7 +434,7 @@ def test_kpool_decode_capture_permutations_are_refreshed_by_partition(rank, quer
     assert int(captured.padded_gather_idx.max()) < 3 * query_len
     with (
         patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
-        patch("vllm_ascend.worker.v2.pcp_manager.async_copy_to_gpu", side_effect=_mock_async_copy_to_cpu),
+        patch("vllm_ascend.worker.v2.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
     ):
         local = manager.partition_batch(
             batch, BatchExecutionDescriptor(CUDAGraphMode.FULL, 2 * query_len, 2, query_len)
@@ -889,7 +889,7 @@ def test_partition_batch_pads_decode_requests_when_tokens_are_already_padded(req
             "vllm_ascend.worker.v2.pcp_manager.build_attn_state",
         ) as build_attn_state,
         patch(
-            "vllm_ascend.worker.v2.pcp_manager.async_copy_to_gpu",
+            "vllm_ascend.worker.v2.pcp_manager.async_tensor_h2d",
             side_effect=_mock_async_copy_to_cpu,
         ),
     ):
@@ -1146,7 +1146,7 @@ def test_partition_slot_mappings_and_refresh(pcp_size, route, slot_dtype, mode, 
         manager.vllm_config = config
         with (
             patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
-            patch("vllm_ascend.worker.v2.pcp_manager.async_copy_to_gpu", side_effect=_mock_async_copy_to_cpu),
+            patch("vllm_ascend.worker.v2.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
         ):
             local = manager.partition_batch(batch, desc)
         assert local.num_tokens == len(tokens)
@@ -1349,7 +1349,7 @@ def test_partition_batch_preserves_fia_dummy_layout() -> None:
             side_effect=_mock_async_copy_to_cpu,
         ),
         patch(
-            "vllm_ascend.worker.v2.pcp_manager.async_copy_to_gpu",
+            "vllm_ascend.worker.v2.pcp_manager.async_tensor_h2d",
             side_effect=_mock_async_copy_to_cpu,
         ),
         patch(
@@ -1682,60 +1682,6 @@ def test_sample_tokens_leaves_pcp_batch_selection_to_upstream(
     assert runner.execute_model_state.input_batch is local_batch
     assert actual_output is expected_output
     parent_sample_tokens.assert_called_once_with(grammar_output)
-
-
-def test_partition_batch_clears_padded_dcp_local_seq_lens() -> None:
-    manager = _make_replicated_pcp_manager()
-    manager.vllm_config = _make_pcp_config(
-        CUDAGraphMode.FULL_DECODE_ONLY,
-        speculative_config=SimpleNamespace(num_speculative_tokens=3),
-    )
-    manager._input_buffers = AscendInputBuffers(
-        max_num_reqs=8,
-        max_num_tokens=16,
-        device=torch.device("cpu"),
-    )
-    manager._input_buffers.dcp_local_seq_lens.fill_(777)
-    manager._input_buffers.dcp_local_seq_lens[:2].copy_(torch.tensor([4, 5], dtype=torch.int32))
-    manager._hidden_restore_idx = torch.arange(8, dtype=torch.int64)
-
-    local_batch = _make_local_pcp_batch()
-    local_batch.num_reqs = 2
-    local_batch.num_tokens = 6
-    local_batch.num_tokens_after_padding = 6
-    local_batch.is_prefilling_np = np.array([False, False])
-    local_batch.dcp_local_seq_lens = manager._input_buffers.dcp_local_seq_lens[:2]
-    global_batch = SimpleNamespace(
-        num_draft_tokens=0,
-        num_tokens=6,
-        num_tokens_after_padding=8,
-        num_reqs_after_padding=8,
-        query_start_loc_np=np.array([0, 1, 2, 2, 2, 2, 2, 2, 2], dtype=np.int32),
-        is_prefilling_np=np.array([False, False]),
-    )
-
-    with (
-        patch.object(
-            vllm_model_runner.pcp.PCPManager,
-            "partition_batch",
-            return_value=local_batch,
-        ),
-        patch(
-            "vllm_ascend.worker.v2.pcp_manager.build_attn_state",
-            return_value=object(),
-        ),
-        patch(
-            "vllm_ascend.worker.v2.pcp_manager.async_copy_to_gpu",
-            side_effect=_mock_async_copy_to_cpu,
-        ),
-    ):
-        result = _partition_batch(manager, global_batch)
-
-    assert result.dcp_local_seq_lens is not None
-    torch.testing.assert_close(
-        result.dcp_local_seq_lens,
-        torch.tensor([4, 5, 0, 0, 0, 0, 0, 0], dtype=torch.int32),
-    )
 
 
 @pytest.mark.parametrize(
