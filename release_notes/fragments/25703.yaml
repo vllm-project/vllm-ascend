@@ -1,0 +1,4 @@
+pr: 25703
+entries:
+  - category: bugfix
+    text: Fixed RecomputeScheduler crashing with AssertionError when long_prefill_token_threshold was smaller than 1 + num_spec_tokens with speculative decoding enabled.
