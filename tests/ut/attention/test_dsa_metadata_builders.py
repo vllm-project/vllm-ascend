@@ -284,8 +284,8 @@ class TestDSAMetadataBuilders(TestCase):
     def test_mxfp4_indexer_uses_the_packaged_metadata_operator(self):
         builder = make_builder(dsa_v1.AscendDSAIndexerMetadataBuilder, ratio=4)
         builder.kv_cache_spec = SimpleNamespace(dtype=torch.uint8, scale_dtype=torch.uint8, scale_dim=4, head_size=64)
-        builder.qli_metadata_buffer = torch.zeros(dsa_v1.QLI_METADATA_ABI_SIZES["packaged"], dtype=torch.int32)
-        packaged_op = Mock(return_value=torch.zeros(dsa_v1.QLI_METADATA_ABI_SIZES["packaged"], dtype=torch.int32))
+        builder.qli_metadata_buffer = torch.zeros(dsa_v1.QLI_METADATA_BUFFER_SIZES["packaged"], dtype=torch.int32)
+        packaged_op = Mock(return_value=torch.zeros(1024, dtype=torch.int32))
 
         with patch.object(
             dsa_v1,
@@ -304,7 +304,7 @@ class TestDSAMetadataBuilders(TestCase):
         # ABI declares up to 2048 words, while the in-tree operator validates
         # exactly 1024.
         self.assertEqual(builder.qli_metadata_abi, "packaged")
-        self.assertEqual(builder.qli_metadata_size, dsa_v1.QLI_METADATA_ABI_SIZES["packaged"])
+        self.assertEqual(builder.qli_metadata_size, dsa_v1.QLI_METADATA_BUFFER_SIZES["packaged"])
         self.qli_op.assert_not_called()
         packaged_op.assert_called_once()
         kwargs = packaged_op.call_args.kwargs
