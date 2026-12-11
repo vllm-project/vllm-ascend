@@ -34,6 +34,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 )
 from vllm_ascend.models.deepseek_v4 import cache_reuse
 
+from .helpers import make_sliding_spec
+
 
 class Event:
     def __init__(self):
@@ -2157,6 +2159,35 @@ def test_swa_suffix_alignment_matches_full_tables(
             [10000 + block * 32 for block in expected_remote[::scale]],
             [32 * scale] * (len(expected_local) // scale),
         )
+
+
+def test_swa_push_with_unequal_logical_pages(worker):
+    layer = "model.layers.0.attn"
+    worker.kv_cache_specs = [make_sliding_spec(8)]
+    worker.transfer_metadata.layer_block_sizes[:] = [8]
+    worker.transfer_metadata.block_size_scales[:] = [[2]]
+    remote = remote_metadata()
+    remote.metadata_by_pp_rank[0].layer_block_sizes[:] = [16]
+    remote.metadata_by_pp_rank[0].block_size_scales[:] = [[4]]
+    state = push_worker.SendReqInfo(
+        "p-request",
+        metadata=replace(source_meta(prompt=43).push_send_requests["p-request"], local_block_ids=((11, 0, 17, 23),)),
+        available_layers={layer: (43, Event())},
+    )
+    destination = push_worker.RemoteReqInfo(
+        dict(block_ids=((7, 13),), consumer_rank=(0, 0, 0), num_computed_tokens=21, num_external_tokens=22),
+        metadata_future=None,
+    )
+
+    request, _ = worker._build_layer_transfer_request("d-request", state, destination, layer, remote)
+
+    # Tokens [21, 43) span kernel blocks 5 through 10. P's null page removes blocks 6 and 7.
+    assert list(zip(request.local_block_ids.tolist(), request.remote_block_ids.tolist(), strict=True)) == [
+        (23, 29),
+        (34, 52),
+        (35, 53),
+        (46, 54),
+    ]
 
 
 @pytest.mark.parametrize(
