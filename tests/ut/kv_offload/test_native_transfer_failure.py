@@ -55,6 +55,7 @@ def test_partial_submission_keeps_order_and_reports_once(handler, dma):
     failed.end_event.record.assert_called_with(failed.stream)
     failed.end_event.query.side_effect = [False, True]
     assert handler.get_finished() == []
+    assert not handler._buffer_pool
 
     following = submit(handler, 2)
     following.stream.wait_event.assert_called_once_with(failed.end_event)
@@ -66,8 +67,9 @@ def test_partial_submission_keeps_order_and_reports_once(handler, dma):
     assert handler.get_finished() == []
     assert handler._stream_pool == [following.stream]
     assert handler._event_pool == [following.end_event, following.start_event]
-    assert len(handler._buffer_pool) == 1
-    assert handler._buffer_pool[0][0] is following.batch_src
+    assert len(handler._buffer_pool) == 2
+    assert handler._buffer_pool[0][0] is failed.batch_src
+    assert handler._buffer_pool[1][0] is following.batch_src
 
 
 def test_poll_error_drains_before_releasing_blocks(handler):
@@ -82,6 +84,14 @@ def test_poll_error_drains_before_releasing_blocks(handler):
     transfer.stream.synchronize.side_effect = None
     transfer.stream.query.return_value = True
     assert handler.get_finished() == [TransferResult(job_id=1, success=False)]
+    assert not handler._stream_pool
+    assert not handler._event_pool
+
+    following = submit(handler, 2)
+    assert following.batch_src is transfer.batch_src
+    assert following.batch_dst is transfer.batch_dst
+    assert following.batch_sizes is transfer.batch_sizes
+    assert not handler._buffer_pool
 
 
 @pytest.mark.parametrize("failure", ["submit", "wait"])

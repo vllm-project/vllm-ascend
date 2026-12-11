@@ -313,6 +313,8 @@ class SingleDirectionNPUOffloadingHandler:
                 transfer.drain_after_event_error()
             self._transfers.popleft()
             del self._transfers_by_id[transfer.job_id]
+            # The fence or stream drain has finished all DMA reads of these descriptors.
+            self._buffer_pool.append((transfer.batch_src, transfer.batch_dst, transfer.batch_sizes))
             if transfer.failed:
                 results.append(TransferResult(job_id=transfer.job_id, success=False))
                 continue
@@ -326,13 +328,6 @@ class SingleDirectionNPUOffloadingHandler:
             )
             self._stream_pool.append(transfer.stream)
             self._event_pool.extend((transfer.end_event, transfer.start_event))
-            self._buffer_pool.append(
-                (
-                    transfer.batch_src,
-                    transfer.batch_dst,
-                    transfer.batch_sizes,
-                )
-            )
         return results
 
     def wait(self, job_ids: set[int]) -> None:
