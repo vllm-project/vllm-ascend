@@ -56,17 +56,6 @@ _GDN_CUMSUM_WORKING_SET = 2**18
 _GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT = 1
 
 
-def _get_tilelang_kda_prefill_shape(context: dict[str, object], layer_names: list[str]) -> tuple[int, int] | None:
-    for name in layer_names:
-        layer = context.get(name)
-        if getattr(layer, "use_tilelang_kda_prefill", False):
-            heads = getattr(layer, "local_num_heads", None)
-            dim = getattr(layer, "head_dim", None)
-            if heads is not None and dim is not None:
-                return heads, dim
-    return None
-
-
 def _stable_argsort_for_npu(tensor: torch.Tensor) -> torch.Tensor:
     if tensor.dtype == torch.bool:
         # Boolean mask values are exactly representable in float32. Integer
@@ -482,7 +471,6 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         context = getattr(vllm_config.compilation_config, "static_forward_context", {}) or {}
-        self._kda_prefill_shape = _get_tilelang_kda_prefill_shape(context, layer_names)
         self._ascend_gdn_checkpoints = (
             bool(layer_names)
             and all(getattr(context.get(name), "_ascend_internal_checkpoint_enabled", False) for name in layer_names)

@@ -9,9 +9,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata, KimiK3KDAMetadataBuilder
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
-from vllm_ascend.models.glm5next.recoverssm_metadata import AscendKDARecoverSSMMetadataBuilder
+from vllm_ascend.models.glm5next.recoverssm_metadata import (
+    AscendKDARecoverSSMMetadataBuilder,
+    Glm5NextRecoverSSMMetadataBuilder,
+)
 from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
 
 
@@ -342,6 +346,22 @@ def test_prefill_chunk_offsets_exclude_ordinary_decode(monkeypatch):
     assert kwargs == {"build_device_metadata": False, "kda_prefill_offsets": metadata.prefill_query_start_loc}
 
 
+def _make_tilelang_recoverssm_builder(monkeypatch, *, enabled=True):
+    def init_base(self, *_):
+        self.decode_cudagraph_max_bs = 0
+
+    monkeypatch.setattr(KimiK3KDAMetadataBuilder, "__init__", init_base)
+    monkeypatch.setattr(
+        "vllm_ascend.models.glm5next.kda.get_ascend_config",
+        lambda: SimpleNamespace(use_tilelang_kda_prefill=enabled),
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, pcp_shard_decode_requests=False)
+    )
+    spec = MambaSpec(block_size=16, shapes=((3, 3072), (8, 128, 128)), dtypes=(torch.bfloat16, torch.float32))
+    return Glm5NextRecoverSSMMetadataBuilder(spec, ["layer"], config, torch.device("cpu"))
+
+
 @pytest.mark.parametrize(
     ("enabled", "offsets", "tilelang_expected"),
     [
@@ -352,10 +372,7 @@ def test_prefill_chunk_offsets_exclude_ordinary_decode(monkeypatch):
     ],
 )
 def test_recoverssm_prefill_provides_tilelang_token_offsets(monkeypatch, enabled, offsets, tilelang_expected):
-    monkeypatch.setattr(KimiK3KDAMetadataBuilder, "__init__", Mock(return_value=None))
-    layer = SimpleNamespace(use_tilelang_kda_prefill=enabled, local_num_heads=8, head_dim=128)
-    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={"layer": layer}))
-    builder = AscendKDARecoverSSMMetadataBuilder(None, ["layer"], config, torch.device("cpu"))
+    builder = _make_tilelang_recoverssm_builder(monkeypatch, enabled=enabled)
     starts = torch.tensor(offsets, dtype=torch.int32)
     metadata = SimpleNamespace(
         num_spec_decodes=0,
@@ -424,10 +441,7 @@ def test_recoverssm_reuses_host_schedule_with_current_step_offsets():
     [((896,), 14, (0, 13)), ((28673,), 449, (0, 448)), ((65, 127), 4, (1, 1))],
 )
 def test_recoverssm_reuses_current_offsets_for_partial_chunks(monkeypatch, lengths, num_chunks, last_chunk):
-    monkeypatch.setattr(KimiK3KDAMetadataBuilder, "__init__", Mock(return_value=None))
-    layer = SimpleNamespace(use_tilelang_kda_prefill=True, local_num_heads=8, head_dim=128)
-    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={"layer": layer}))
-    builder = AscendKDARecoverSSMMetadataBuilder(None, ["layer"], config, torch.device("cpu"))
+    builder = _make_tilelang_recoverssm_builder(monkeypatch)
     starts = torch.tensor([0, *accumulate(lengths)], dtype=torch.int32)
     current = starts.clone()
     metadata = SimpleNamespace(

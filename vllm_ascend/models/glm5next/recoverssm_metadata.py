@@ -6,11 +6,9 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 import torch
-from vllm.config import VllmConfig
 from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAMetadataBuilder
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
-from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
@@ -25,9 +23,12 @@ from vllm_ascend.attention.gdn_attn_builder import (
     GDNSpecDecodeMetadata,
     _build_actual_seq_lengths,
     _build_non_spec_chunked_prefill_metadata,
-    _get_tilelang_kda_prefill_shape,
 )
-from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
+from vllm_ascend.models.glm5next.kda import (
+    Glm5NextPCPMetadataMixin,
+    glm_tilelang_kda_prefill_shape,
+    prepare_glm_pcp_config,
+)
 
 
 @contextmanager
@@ -47,17 +48,6 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
     """Add Ascend descriptors to the upstream KDA RecoverSSM lifecycle."""
 
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
-
-    def __init__(
-        self,
-        kv_cache_spec: MambaSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        context = getattr(vllm_config.compilation_config, "static_forward_context", {}) or {}
-        self._kda_prefill_shape = _get_tilelang_kda_prefill_shape(context, layer_names)
 
     def build(
         self,
@@ -224,6 +214,7 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._kda_prefill_shape = glm_tilelang_kda_prefill_shape(kv_cache_spec)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
 
     def build(self, *args, **kwargs):

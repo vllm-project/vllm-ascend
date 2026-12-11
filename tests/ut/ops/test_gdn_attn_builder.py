@@ -707,9 +707,16 @@ def _make_vllm_config(
     )
 
 
+@pytest.fixture
+def tilelang_kda_config(monkeypatch):
+    config = SimpleNamespace(use_tilelang_kda_prefill=False)
+    monkeypatch.setattr("vllm_ascend.models.glm5next.kda.get_ascend_config", lambda: config)
+    return config
+
+
 @pytest.mark.parametrize("pcp_size", [2, 8, 32])
 @pytest.mark.parametrize("num_spec", [0, 5])
-def test_kpool_capture_uses_global_gdn_capacity(pcp_size, num_spec):
+def test_kpool_capture_uses_global_gdn_capacity(pcp_size, num_spec, tilelang_kda_config):
     config = _make_vllm_config(
         max_num_seqs=32, num_speculative_tokens=num_spec, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
     )
@@ -760,7 +767,7 @@ def test_generic_gdn_keeps_local_capture_capacity(capture_limit):
 
 
 @pytest.mark.parametrize("excluded", ["pcp1", "dcp", "eager", "unbounded"])
-def test_glm_global_capture_capacity_respects_configuration(excluded):
+def test_glm_global_capture_capacity_respects_configuration(excluded, tilelang_kda_config):
     config = _make_vllm_config(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
     config.cache_config.use_kda_recoverssm = True
     config.model_config.hf_text_config.index_kpool = 4
@@ -779,7 +786,7 @@ def test_glm_global_capture_capacity_respects_configuration(excluded):
 
 
 @pytest.mark.parametrize("builder_cls", [Glm5NextGDNHostMetadataBuilder, Glm5NextRecoverSSMMetadataBuilder])
-def test_glm_pcp2_mtp5_capture_exceeds_local_limit(builder_cls):
+def test_glm_pcp2_mtp5_capture_exceeds_local_limit(builder_cls, tilelang_kda_config):
     config = _make_vllm_config(
         max_num_seqs=128, num_speculative_tokens=5, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
     )
@@ -3043,14 +3050,14 @@ def test_checkpoint_rows_match_non_spec_prefill_inputs(speculative):
         (16, 64, (128,), True, False),
     ],
 )
-def test_glm_host_builder_provides_tilelang_token_offsets(heads, dim, lengths, enabled, admitted):
+def test_glm_host_builder_provides_tilelang_token_offsets(heads, dim, lengths, enabled, admitted, tilelang_kda_config):
     device = torch.device("cpu")
     tokens = sum(lengths)
     config = _make_vllm_config(num_heads=heads, max_model_len=tokens, max_num_batched_tokens=tokens)
-    config.compilation_config.static_forward_context = {
-        "layer0": SimpleNamespace(use_tilelang_kda_prefill=enabled, local_num_heads=heads, head_dim=dim),
-    }
-    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,))
+    tilelang_kda_config.use_tilelang_kda_prefill = enabled
+    spec = MambaSpec(
+        block_size=16, shapes=((3, 3 * heads * dim), (heads, dim, dim)), dtypes=(torch.bfloat16, torch.float32)
+    )
     builder = Glm5NextGDNHostMetadataBuilder(spec, ["layer0"], config, device)
     common = create_common_attn_metadata(
         BatchSpec(seq_lens=list(lengths), query_lens=list(lengths)), block_size=16, device=device

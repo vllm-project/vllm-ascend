@@ -27,6 +27,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import (
@@ -71,6 +72,14 @@ def prepare_glm_pcp_config(vllm_config):
     ):
         return prepare_recurrent_pcp_config(vllm_config)
     return vllm_config
+
+
+def glm_tilelang_kda_prefill_shape(kv_cache_spec: MambaSpec) -> tuple[int, int] | None:
+    if not get_ascend_config().use_tilelang_kda_prefill:
+        return None
+    _, recurrent_state_shape = kv_cache_spec.shapes
+    heads, head_dim, _ = recurrent_state_shape
+    return heads, head_dim
 
 
 class Glm5NextPCPMetadataMixin:
