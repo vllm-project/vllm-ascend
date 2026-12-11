@@ -14,17 +14,6 @@ from unittest.mock import MagicMock, patch
 import torch
 import zmq
 
-fake_engine = types.ModuleType("mooncake.engine")
-fake_engine.TransferEngine = MagicMock()  # type: ignore[attr-defined]
-sys.modules["mooncake.engine"] = fake_engine
-fake_torch_npu = types.ModuleType("torch_npu")
-fake_torch_npu.__spec__ = importlib.util.spec_from_loader("torch_npu", loader=None)
-fake_torch_npu.npu = MagicMock()  # type: ignore[attr-defined]
-fake_torch_npu.npu.current_device = MagicMock(return_value=0)  # type: ignore[attr-defined]
-fake_torch_npu.npu.Stream = MagicMock  # type: ignore[attr-defined]
-fake_torch_npu.npu_fusion_attention = MagicMock()  # type: ignore[attr-defined]
-sys.modules.setdefault("torch_npu", fake_torch_npu)
-torch.npu = fake_torch_npu.npu  # type: ignore[attr-defined]
 fake_uvloop = types.ModuleType("uvloop")
 fake_uvloop.__spec__ = importlib.util.spec_from_loader("uvloop", loader=None)
 sys.modules.setdefault("uvloop", fake_uvloop)

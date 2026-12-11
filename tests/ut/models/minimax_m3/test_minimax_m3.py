@@ -801,6 +801,7 @@ class TestAGMMIntegration(unittest.TestCase):
         lib = torch.library.Library("vllm", "IMPL", "CPU")
         self.addCleanup(lib._destroy)
         with (
+            patch.object(torch.npu, "is_available", return_value=False),
             patch.object(agmm, "get_forward_context") as context,
             patch.object(m3, "maybe_fused_add_norm_quant", side_effect=quantize),
             patch.object(m3, "sp_all_gather", side_effect=lambda x: x.repeat(4, 1)) as gather,
