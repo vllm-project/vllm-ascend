@@ -85,7 +85,6 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.MM_REDUCE_SCATTER_BF16,
         HardwareCapability.RMS_NORM_CAST,
         HardwareCapability.FLASH_ATTN_NPU_3,
-        HardwareCapability.PAGED_GQA_FLASH_ATTN_NPU_3,
         HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
         HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
