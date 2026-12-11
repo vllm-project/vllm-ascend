@@ -643,9 +643,8 @@ def test_qli_lengths_refresh_for_each_builder_when_metadata_is_reused():
     generated_metadata = torch.arange(DSA_METADATA_BUFFER_SIZE, dtype=torch.int32)
 
     with patch.object(
-        torch.ops._C_ascend,
-        "npu_quant_lightning_indexer_v2_metadata",
-        create=True,
+        DeviceOperator,
+        "dsa_quant_lightning_indexer_metadata",
         return_value=generated_metadata,
     ) as metadata_op:
         for lengths in ([1965, 130], [1968, 133]):
@@ -673,9 +672,8 @@ def test_dsa_cp_qli_metadata_uses_host_maxima():
     generated_metadata = torch.arange(1024, dtype=torch.int32)
 
     with patch.object(
-        torch.ops._C_ascend,
-        "npu_quant_lightning_indexer_v2_metadata",
-        create=True,
+        DeviceOperator,
+        "dsa_quant_lightning_indexer_metadata",
         return_value=generated_metadata,
     ) as metadata_op:
         builder._build_qli_metadata(
@@ -845,7 +843,7 @@ def test_dsa_cp_indexer_waits_before_qli_consumer(monkeypatch):
     for name in ("prepare_dsa_indexer_weights", "prepare_dsa_indexer_query_scale", "prepare_dsa_indexer_key_scale"):
         monkeypatch.setattr(DeviceOperator, name, lambda value: value)
     monkeypatch.setattr(torch.ops._C_ascend, "inplace_partial_rotary_mul", lambda *_, **__: None, raising=False)
-    monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2", run_indexer, raising=False)
+    monkeypatch.setattr(DeviceOperator, "dsa_quant_lightning_indexer", run_indexer)
     monkeypatch.setattr("vllm_ascend.attention.context_parallel.dsa_cp.rotate_activation", lambda value, _: value)
     monkeypatch.setattr("vllm_ascend.attention.context_parallel.dsa_cp.wait_for_device_metadata", record_wait)
     impl._indexer_select_topk(
