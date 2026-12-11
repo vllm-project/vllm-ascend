@@ -14,7 +14,6 @@ from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheBackend,
     DeepseekV41CacheLayer,
     DeepseekV41SWABackend,
-    _config_value,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import FLASHMLA_LONG_BYTES
 from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup, can_batch
@@ -23,6 +22,7 @@ from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
     build_row_owner,
     build_swa_rows,
 )
+from vllm_ascend.utils import get_config_value
 
 
 class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
@@ -41,7 +41,7 @@ class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
         ):
             return
 
-        req.flashmla_long_topk = int(_config_value(self.vllm_config.model_config.hf_text_config, "index_topk", 0))
+        req.flashmla_long_topk = int(get_config_value(self.vllm_config.model_config.hf_text_config, "index_topk", 0))
         indices = req.ori_sparse_indices
         width = indices.flatten(1).shape[1]
         tensors = (

@@ -36,6 +36,64 @@ from vllm_ascend.models.deepseek_v41.model import (
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
 
 
+@pytest.mark.parametrize(
+    ("deepgemm", "mode", "is_draft", "replicas"),
+    [
+        (False, "static", True, 16),
+        (False, "dynamic", True, 16),
+        (True, "static", True, 16),
+        (True, "dynamic", True, 0),
+        (True, "dynamic", False, 16),
+    ],
+)
+def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_draft, replicas):
+    from vllm_ascend.distributed.eplb.placement import slice_static_role_rows
+
+    module = deepseek_v41_module
+    group = SimpleNamespace(size=lambda: 16)
+    monkeypatch.setattr(module, "get_ep_group", lambda: SimpleNamespace(device_group=group, rank_in_group=0))
+    monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(module, "get_ascend_config", lambda: SimpleNamespace(eplb_config=SimpleNamespace(mode=mode)))
+    monkeypatch.setattr(module, "is_deepgemm_mega_moe_requested", lambda: deepgemm)
+    monkeypatch.setattr(module, "GateLinear", lambda **_: torch.nn.Module())
+    make_experts = MagicMock(return_value=torch.nn.Module())
+    monkeypatch.setattr(module, "FusedMoEFactory", make_experts)
+    config = SimpleNamespace(
+        n_routed_experts=384,
+        n_shared_experts=None,
+        num_hash_layers=0,
+        hidden_size=16,
+        moe_intermediate_size=16,
+        num_experts_per_tok=6,
+        norm_topk_prob=True,
+    )
+    parallel = SimpleNamespace(
+        use_sequence_parallel_moe=False,
+        enable_eplb=True,
+        eplb_config=SimpleNamespace(num_redundant_experts=16),
+    )
+
+    layer = module.DeepseekV41MoE(config, parallel, prefix="mtp.0.mlp", is_draft_layer=is_draft)
+
+    assert layer.enable_eplb is bool(replicas)
+    assert layer.n_physical_experts == 384 + replicas
+    assert make_experts.call_args.kwargs["enable_eplb"] is bool(replicas)
+    assert make_experts.call_args.kwargs["num_redundant_experts"] == replicas
+    if mode == "static":
+        row = list(range(384)) + list(range(16))
+        snapshot = {
+            "ep_size": 16,
+            "draft": {"num_logical_experts": 384, "num_redundant_experts": 16, "physical_to_logical_map": [row]},
+        }
+        moe_model = SimpleNamespace(
+            moe_layers=[layer],
+            num_logical_experts=layer.n_logical_experts,
+            num_redundant_experts=layer.n_redundant_experts,
+        )
+        assert slice_static_role_rows(snapshot, "draft", moe_model, group) == [row]
+
+
 def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch):
     spec = AscendSlidingWindowMLASpec(
         block_size=128,
@@ -85,12 +143,18 @@ def test_target_exports_residual_entering_selected_layers(monkeypatch, num_layer
     monkeypatch.setattr(deepseek_v41_module, "sp_shard", lambda tensor: tensor[: tensor.shape[0] // 2])
     monkeypatch.setattr(deepseek_v41_module, "sp_all_gather", lambda tensor: torch.cat([tensor, tensor], dim=0))
 
+    layer_masks = []
+    prepare_image_mask = MagicMock(wraps=deepseek_v41_module.prepare_mega_gate_image_mask)
+    monkeypatch.setattr(deepseek_v41_module, "prepare_mega_gate_image_mask", prepare_image_mask)
+    monkeypatch.setattr(deepseek_v41_module, "is_deepgemm_mega_moe_requested", lambda: True)
+
     class Layer:
         def __init__(self, index):
             self.layer_idx = index
             self.engram = None
 
         def __call__(self, positions, hidden, pre_mix, unused, input_ids, **kwargs):
+            layer_masks.append(kwargs["mhc_state"].image_token_mask)
             return hidden + self.layer_idx + 1, pre_mix
 
         @staticmethod
@@ -99,6 +163,7 @@ def test_target_exports_residual_entering_selected_layers(monkeypatch, num_layer
 
     model = DeepseekV41Model.__new__(DeepseekV41Model)
     torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(vision_n_layers=1)
     model.hc_mult = 4
     model.use_sequence_parallel = sequence_parallel
     model.decoder_replay_layers = None
@@ -120,13 +185,17 @@ def test_target_exports_residual_entering_selected_layers(monkeypatch, num_layer
     assert hf_config.dspark_target_layer_ids == list(selected)
     hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4).repeat(2, 1)
     result = model.forward(
-        torch.arange(4),
+        torch.tensor([19, 129257, 21, 129258]),
         torch.arange(4),
         None,
         inputs_embeds=hidden,
         engram_lookups={},
         engram_mask=torch.empty(0, dtype=torch.bool),
     )
+    prepare_image_mask.assert_called_once()
+    assert len(layer_masks) == num_layers
+    assert all(mask is layer_masks[0] for mask in layer_masks)
+    torch.testing.assert_close(layer_masks[0], torch.tensor([False, True] * (1 if sequence_parallel else 2)))
     output, aux = result if selected else (result, [])
     assert len(aux) == len(selected)
     for actual, index in zip(aux, selected):
@@ -227,6 +296,7 @@ def test_v41_draft_sequence_parallel_shards_inputs_and_restores_output(monkeypat
     monkeypatch.setattr(deepseek_v41_dspark_module.envs, "VLLM_MOE_SKIP_PADDING", skip_padding)
 
     model = SimpleNamespace(
+        config=SimpleNamespace(),
         embed_tokens=MagicMock(return_value=hidden),
         hc_mult=4,
         use_sequence_parallel_moe=True,
@@ -283,6 +353,9 @@ def test_v41_draft_shard_before_hc_expansion(
     expanded = hidden.unsqueeze(-2).repeat(1, hc_mult, 1)
     expected_hidden = sp._ascend_sp_shard_impl(expanded) if sequence_parallel else expanded
     expected_ids = sp._ascend_sp_shard_impl(input_ids) if sequence_parallel else input_ids
+    image_mask = expected_ids.remainder(2) == 0
+    prepare_image_mask = MagicMock(return_value=image_mask)
+    monkeypatch.setattr(module, "prepare_mega_gate_image_mask", prepare_image_mask)
     expected_padding = padding
     if sequence_parallel:
         expected_padding = sp._ascend_sp_padding_mask_impl(
@@ -303,6 +376,7 @@ def test_v41_draft_shard_before_hc_expansion(
             assert_bits(actual_hidden, expected_hidden)
             assert actual_hidden.is_contiguous()
             assert_bits(input_ids, expected_ids)
+            assert kwargs["mhc_state"].image_token_mask is image_mask
             assert_bits(pre_mix, expected_mix)
             if expected_padding is None:
                 assert context.is_padding is None
@@ -342,6 +416,7 @@ def test_v41_draft_shard_before_hc_expansion(
     monkeypatch.setattr(module, "sp_all_gather", gather_mock)
     monkeypatch.setattr(module, "sp_padding_mask", mask_mock)
     model = SimpleNamespace(
+        config=SimpleNamespace(),
         embed_tokens=MagicMock(return_value=hidden),
         hc_mult=hc_mult,
         use_sequence_parallel_moe=sequence_parallel,
@@ -350,6 +425,10 @@ def test_v41_draft_shard_before_hc_expansion(
     output = DeepseekV41DSparkModel.forward(model, input_ids, positions)
     assert_bits(output, hidden)
     model.embed_tokens.assert_called_once_with(input_ids)
+    prepare_image_mask.assert_called_once()
+    actual_ids, config = prepare_image_mask.call_args.args
+    assert_bits(actual_ids, expected_ids)
+    assert config is model.config
     assert shard_mock.call_count == (2 if sequence_parallel else 0)
     assert gather_mock.call_count == int(sequence_parallel)
     assert mask_mock.call_count == int(sequence_parallel)

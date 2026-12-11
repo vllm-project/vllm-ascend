@@ -18,27 +18,23 @@
 #
 """xlite model runner mixin and the MRV2 subclass for `vllm-ascend`"""
 
+from collections import defaultdict
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any
 
 import torch
 import torch.nn as nn
+from vllm.config import get_layers_from_vllm_config
 from vllm.logger import logger
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.utils import is_hidden_state_cache_spec
 from vllm_ascend.worker.v2.attn_utils import _get_layer_kv_cache_specs
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner as NPUModelRunnerV2
-from vllm_ascend.xlite.utils import _TensorRepr
 from vllm_ascend.xlite.xlite import XliteWrapper
-
-
-def _hidden_state_cache_layers(kv_cache_config: KVCacheConfig) -> frozenset[str]:
-    """Names of hidden-state-only cache layers (per-layer specs, as the MRV2 reshape reads them)."""
-    return frozenset(
-        name for name, spec in _get_layer_kv_cache_specs(kv_cache_config).items() if is_hidden_state_cache_spec(spec)
-    )
 
 
 class XliteModelRunnerMixin:
@@ -96,27 +92,6 @@ class XliteModelRunnerMixin:
     def runner_enabled(self) -> bool:
         """If the current model forward backend is the xlite runner."""
         return self._runner_enabled
-
-    def _attention_kv_caches(self, hidden_state_layers: frozenset[str]) -> list[torch.Tensor]:
-        """Flat attention-cache tensors, hidden-state-only layers excluded by spec.
-
-        The patched flatten (per-tensor device/None guards) over the name-keyed
-        ``kv_caches_by_layer``; falls back to the unfiltered ``kv_caches`` without it.
-        """
-        caches_by_layer: dict[str, Any] | None = getattr(self, "kv_caches_by_layer", None)
-        if caches_by_layer is None:
-            logger.warning_once(
-                "xlite: no name-keyed kv_caches_by_layer; registering the unfiltered "
-                "kv_caches list, hidden-state-only caches included."
-            )
-            return self.kv_caches
-        return [
-            tensor
-            for name, cache in caches_by_layer.items()
-            if name not in hidden_state_layers
-            for tensor in (cache if isinstance(cache, (tuple, list)) else (cache,))
-            if tensor is not None and tensor.device == self.device
-        ]
 
 
 class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: ignore[misc]
@@ -178,18 +153,32 @@ class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: igno
         self, kv_cache_config: KVCacheConfig, kv_cache_allocation_context: AbstractContextManager | None = None
     ) -> None:
         super().initialize_kv_cache(kv_cache_config, kv_cache_allocation_context=kv_cache_allocation_context)
-        # Drop hidden-state-only caches by spec (per-layer, as the MRV2 reshape does):
-        # xlite registers attention K/V pairs only.
-        hidden_state_layers = _hidden_state_cache_layers(kv_cache_config)
-        flat_caches = self._attention_kv_caches(hidden_state_layers)
-        # Hybrid adapters resolve per-layer ownership from the runner's name -> view mapping;
-        # legacy adapters keep the flat group-by-group order.
-        kv_caches: dict[str, Any] | list[Any]
-        if self.runner_model.structured_kv_cache:
-            kv_caches = {
-                name: cache for name, cache in self.kv_caches_by_layer.items() if name not in hidden_state_layers
-            }
-        else:
-            kv_caches = flat_caches
-        logger.info_once("xlite: registering kv caches to runner model: %s", _TensorRepr(flat_caches, max_it=None))
-        self.runner_model.register_kv_caches(kv_caches)
+        self.runner_model.register_kv_caches(self._xlite_kv_caches(kv_cache_config))
+
+    def _xlite_kv_caches(self, kv_cache_config: KVCacheConfig) -> dict[int, dict[str, Any]]:
+        """The runner's named caches grouped by owning target layer, name-keyed.
+
+        Entries xlite must not see are dropped by the same module attributes upstream's
+        collector reads: speculator drafts (``is_draft_layer``) and kv-sharing layers
+        (``kv_sharing_target_layer_name``), plus hidden-state-only layers by spec. Every
+        entry left is exactly what its layer owns.
+        """
+        drop = {
+            name
+            for name, layer in get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase).items()
+            if layer.is_draft_layer or layer.kv_sharing_target_layer_name is not None
+        } | {
+            name
+            for name, spec in _get_layer_kv_cache_specs(kv_cache_config).items()
+            if is_hidden_state_cache_spec(spec)
+        }
+        by_layer: defaultdict[int, dict[str, Any]] = defaultdict(dict)
+        for name, cache in self.kv_caches_by_layer.items():
+            if name in drop:
+                continue
+            try:
+                layer = extract_layer_index(name)
+            except (AssertionError, ValueError) as exc:
+                raise ValueError(f"xlite: cannot resolve the owning layer from KV cache name {name!r}.") from exc
+            by_layer[layer][name] = cache
+        return by_layer

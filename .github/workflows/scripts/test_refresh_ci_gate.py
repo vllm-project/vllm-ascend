@@ -20,6 +20,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import refresh_ci_gate as rerun  # noqa: E402
 
+# Any label outside pr_test.yaml's run-enabling allowlist
+# (ci-run, ready-precise, main2main, ready-a5, skip_ci) yields an
+# "E2E (ignored label): <name>" run. The name itself is irrelevant to the
+# prefix filter under test, so use a neutral one here.
+IGNORED_LABEL_RUN_TITLE = "E2E (ignored label): some-unrelated-label"
+
 
 class _Response:
     """Minimal context-manager response for the urllib call sites."""
@@ -207,8 +213,8 @@ def test_command_selectors_identify_runs_by_path(filename, step_id, variable, st
     current.update(name="[CI] Current title", created_at="2026-11-18T00:00:00Z", updated_at="2026-11-18T00:00:00Z")
     ignored = run(conclusion="skipped", run_id=300)
     ignored.update(
-        name="E2E (ignored label): ai-review-passed",
-        display_title="E2E (ignored label): ai-review-passed",
+        name=IGNORED_LABEL_RUN_TITLE,
+        display_title=IGNORED_LABEL_RUN_TITLE,
         created_at="2026-11-19T00:00:00Z",
         updated_at="2026-11-19T00:00:00Z",
     )
@@ -234,7 +240,7 @@ def assert_refused(rerun_env, exit_code, substring):
 class TestApprovedReview:
     def test_newer_ignored_label_run_does_not_hide_failed_gate(self, rerun_env, monkeypatch):
         ignored = run(conclusion="success", run_id=101)
-        ignored.update(display_title="E2E (ignored label): ai-review-passed", created_at="2026-11-18T00:00:00Z")
+        ignored.update(display_title=IGNORED_LABEL_RUN_TITLE, created_at="2026-11-18T00:00:00Z")
         fake = _FakeGitHub(runs=[run(), ignored], jobs_by_run={100: owner_blocked_jobs()})
         fake.install(monkeypatch)
         assert rerun.main() == 0
@@ -242,7 +248,7 @@ class TestApprovedReview:
 
     def test_only_ignored_label_run_does_not_count_as_ci(self, rerun_env, monkeypatch):
         ignored = run(conclusion="success")
-        ignored["display_title"] = "E2E (ignored label): model-dataset-download"
+        ignored["display_title"] = IGNORED_LABEL_RUN_TITLE
         fake = _FakeGitHub(runs=[ignored])
         fake.install(monkeypatch)
         assert rerun.main() == 0
@@ -445,7 +451,7 @@ class TestHelpers:
     def test_latest_pull_request_run_ignores_unrelated_labels(self, monkeypatch, status):
         eligible = run()
         ignored = run(run_id=101, status=status)
-        ignored.update(display_title="E2E (ignored label): ai-review-passed", created_at="2026-11-18T00:00:00Z")
+        ignored.update(display_title=IGNORED_LABEL_RUN_TITLE, created_at="2026-11-18T00:00:00Z")
         _FakeGitHub(runs=[eligible, ignored]).install(monkeypatch)
         assert rerun.latest_pull_request_run("o/r", "t0ken", "abc123") == eligible
 

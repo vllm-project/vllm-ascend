@@ -14,7 +14,7 @@ from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
 
 def test_bf16_mega_mhc_shifted_mix():
     if not supports_deepgemm_mega_mhc():
-        pytest.skip("MegaMHC requires Ascend 950 with 32 Cube cores and the optional DeepGEMM-Ascend package")
+        pytest.skip("MegaMHC requires Ascend 950 with 32 or 36 Cube cores and the optional DeepGEMM-Ascend package")
 
     # Distinct post and delayed-pre mixes make interchanged arguments observable.
     generator = torch.Generator().manual_seed(41)
@@ -98,7 +98,7 @@ def test_flashmla_qkv_quantizes_live_rows_without_padding(monkeypatch, scale_alg
 @torch.inference_mode()
 def test_mega_mhc_packed_input_feeds_flashmla_qkv(monkeypatch, rows, capture):
     if not supports_deepgemm_mega_mhc():
-        pytest.skip("MegaMHC requires Ascend 950 with 32 Cube cores and the optional DeepGEMM-Ascend package")
+        pytest.skip("MegaMHC requires Ascend 950 with 32 or 36 Cube cores and the optional DeepGEMM-Ascend package")
 
     quant = import_module("tile_kernels.quant")
 
