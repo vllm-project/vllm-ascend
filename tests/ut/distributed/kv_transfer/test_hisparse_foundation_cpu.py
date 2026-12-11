@@ -99,7 +99,7 @@ def test_c8_prolog_requires_matching_fp8_weight_scheme(mxfp8, cache_dtype):
     impl.enable_sparse_sfa_c8 = True
     impl.pcp_enabled = True
     impl.c8_cache_dtype = cache_dtype
-    impl.fused_qkv_a_proj = NS(quant_method=NS(quant_method=method.__new__(method)))
+    impl.fused_qkv_a_proj = NS(quant_method=NS(quant_method=method.__new__(method)))  # type: ignore[type-abstract]
     impl.is_kv_consumer, impl.has_indexer = False, False
     impl.dcp_group = None
     impl.qk_rope_head_dim = 64
@@ -1062,18 +1062,25 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
     impl.index_group_index = 0
     impl.index_group = NS(set_logical_topk_ready=lambda index: None, physical_kv_cache=lambda index: None)
     impl.enable_sparse_sfa_c8 = False
-    impl.hisparse_cache = NS(
-        source_block_table=metadata.block_table,
-        swap_in=lambda *args, **kwargs: None,
-        runtime=NS(cache_ops=NS(attention_capacity=0)),
-    )
+    if vllm_version_is("0.34.0"):
+        impl.hisparse_cache = NS(
+            source_block_table=metadata.block_table,
+            swap_in=lambda *args, **kwargs: None,
+            runtime=NS(cache_ops=NS(attention_capacity=0)),
+        )
+    else:
+        impl.hisparse_cache = NS(
+            host_block_table=metadata.block_table,
+            resolve_residency=lambda *args, **kwargs: None,
+            runtime=NS(cache_ops=NS(attention_capacity=0)),
+        )
 
     def resident_prefill(query, query_rope, logical, *args):
         observed.append(logical.clone())
         return query
 
-    impl._try_c8_resident_prefill = resident_prefill
-    impl._attention_physical = lambda query, *args, **kwargs: query
+    impl._try_c8_resident_prefill = resident_prefill  # type: ignore[method-assign]
+    impl._attention_physical = lambda query, *args, **kwargs: query  # type: ignore[method-assign]
     query = torch.zeros((rows, 1, 4))
     logical = torch.arange(rows * 4, dtype=torch.int32).reshape(rows, 4)
     logical[0, 0] = -1

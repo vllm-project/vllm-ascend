@@ -29,10 +29,14 @@ PROXY_SCRIPT = REPO_ROOT / "examples" / "disaggregated_prefill_v1" / "load_balan
 
 
 def _worker_port(port: int) -> int:
-    """Offset fixed ports per xdist worker so parallel workers never share ports.
+    """Offset fixed ports so parallel workers/lanes never share ports.
 
-    pytest-xdist sets PYTEST_XDIST_WORKER (e.g. "gw3") in worker processes;
-    without it (serial runs) the base ports are used unchanged.
+    pytest-xdist sets PYTEST_XDIST_WORKER (e.g. "gw3") in worker processes.
+    The main2main gate instead runs the main and release UT lanes as two
+    processes in one network namespace and marks the release lane with
+    VLLM_VERSION; offset that lane too so its fixed server ports do not
+    collide with the main lane's. Serial runs without either marker use the
+    base ports unchanged.
     """
     worker = os.environ.get("PYTEST_XDIST_WORKER", "")
     if worker.startswith("gw"):
@@ -40,6 +44,8 @@ def _worker_port(port: int) -> int:
             return port + int(worker[2:]) * 200
         except ValueError:
             pass
+    if os.environ.get("VLLM_VERSION"):
+        return port + 10000
     return port
 
 

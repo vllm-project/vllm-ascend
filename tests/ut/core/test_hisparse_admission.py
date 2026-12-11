@@ -15,7 +15,7 @@ from vllm.config.kv_transfer import KVTransferConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, HiSparseResidentManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -32,7 +32,28 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
 from vllm_ascend.utils import vllm_version_is
 
+if vllm_version_is("0.34.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import (  # type: ignore[import-not-found]
+        HiSparseResidentManager,  # type: ignore[attr-defined]  # type: ignore[import-not-found]
+    )
+else:
+    from vllm.v1.core.single_type_kv_cache_manager import (  # type: ignore[import-not-found]
+        HiSparseDeviceManager as HiSparseResidentManager,
+    )
+
 BLOCK_SIZE = 16
+
+
+def _device_managers(coordinator):
+    if vllm_version_is("0.34.0"):
+        return coordinator.resident_managers
+    return coordinator.device_managers
+
+
+def _pending_imports(coordinator):
+    if vllm_version_is("0.34.0"):
+        return coordinator._pending_imports
+    return coordinator._pending_import_tokens
 
 
 def _transfer_config(pool_connector):
@@ -135,7 +156,7 @@ def test_registry_shares_the_spec_window_and_sizes_for_the_import_tail(window, s
         AscendStoreHiSparseResidentManager,
     )
 
-    managers = get_hisparse_coordinator(_cache_manager(config, cache)).resident_managers
+    managers = _device_managers(get_hisparse_coordinator(_cache_manager(config, cache)))
     assert len(managers) == hot_units
     for manager in managers:
         assert type(manager) is AscendStoreHiSparseResidentManager
@@ -161,7 +182,7 @@ def test_registry_shares_the_spec_window_and_sizes_for_the_import_tail(window, s
 def test_resident_admission_counts_existing_pages_before_partial_import(window, expected):
     block_size = 128
     config, cache = _cache_configs(block_size=block_size, in_flight_blocks=window)
-    (manager,) = get_hisparse_coordinator(_cache_manager(config, cache)).resident_managers
+    (manager,) = _device_managers(get_hisparse_coordinator(_cache_manager(config, cache)))
     request_id = "running-request"
     manager.allocate_new_blocks(request_id, 4 * block_size, 4 * block_size)
 
@@ -222,7 +243,7 @@ def test_slab_reservation_preserves_runner_config_on_failed_binding():
 )
 def test_registered_resident_admission(tokens, computed, local, admission, tail_resident, expected):
     config, cache = _cache_configs()
-    (manager,) = get_hisparse_coordinator(_cache_manager(config, cache)).resident_managers
+    (manager,) = _device_managers(get_hisparse_coordinator(_cache_manager(config, cache)))
     request_id = "request"
     if tail_resident:
         manager.allocate_external_computed_blocks(request_id, local, computed - local)
@@ -256,7 +277,7 @@ def test_scheduler_cache_manager_admits_partial_import(pool_connector, host_bloc
     )
 
     manager = _cache_manager(config, cache)
-    (resident_manager,) = get_hisparse_coordinator(manager).resident_managers
+    (resident_manager,) = _device_managers(get_hisparse_coordinator(manager))
     expected_manager = (
         AscendStoreHiSparseResidentManager if pool_connector == "AscendStoreConnector" else HiSparseResidentManager
     )
@@ -288,7 +309,7 @@ def test_failed_resident_import_releases_reservation_and_can_retry_with_another_
     config, cache = _cache_configs(block_size=block, host_blocks=24, device_blocks=32)
     manager = _cache_manager(config, cache)
     coordinator = get_hisparse_coordinator(manager)
-    (resident,) = coordinator.resident_managers
+    (resident,) = _device_managers(coordinator)
     host = coordinator.host_manager
     assert host is not None
     device_free = manager.block_pool.get_num_free_blocks()
@@ -306,7 +327,7 @@ def test_failed_resident_import_releases_reservation_and_can_retry_with_another_
             )
             is not None
         )
-    assert set(coordinator._pending_imports) == {request.request_id for request in requests}
+    assert set(_pending_imports(coordinator)) == {request.request_id for request in requests}
     # Older Core releases keep the import ledger without a reservation counter.
     reserved_pages = getattr(coordinator, "reserved_import_pages", None)
     if reserved_pages is not None:
@@ -316,7 +337,7 @@ def test_failed_resident_import_releases_reservation_and_can_retry_with_another_
     manager.free(first)
     assert first.request_id not in host.req_to_blocks
     assert first.request_id not in resident.req_to_blocks
-    assert set(coordinator._pending_imports) == {second.request_id}
+    assert set(_pending_imports(coordinator)) == {second.request_id}
     reserved_pages = getattr(coordinator, "reserved_import_pages", None)
     if reserved_pages is not None:
         assert reserved_pages > 0
@@ -335,7 +356,7 @@ def test_failed_resident_import_releases_reservation_and_can_retry_with_another_
         assert request.request_id not in coordinator.request_states
         assert request.request_id not in host.req_to_blocks
         assert request.request_id not in resident.req_to_blocks
-    assert not coordinator._pending_imports
+    assert not _pending_imports(coordinator)
     reserved_pages = getattr(coordinator, "reserved_import_pages", None)
     if reserved_pages is not None:
         assert reserved_pages == 0
