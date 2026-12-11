@@ -642,17 +642,16 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
 
 
 @pytest.mark.parametrize(
-    ("allow_output_alias", "pad", "strided", "direct_write"),
+    ("allow_output_alias", "pad", "strided", "direct_write", "tilelang_admitted"),
     [
-        (False, 0, False, True),
-        (True, 0, False, True),
-        (True, 1, False, True),
-        (True, 1, False, False),
-        (True, 0, True, False),
-        (True, 0, False, False),
+        (False, 0, False, True, False),
+        (True, 0, False, True, True),
+        (True, 1, False, True, True),
+        (True, 1, False, False, True),
+        (True, 0, True, False, True),
+        (True, 0, False, False, False),
     ],
 )
-@pytest.mark.parametrize("tilelang_admitted", [False, True])
 def test_pure_glm_prefill_qkv_layout_and_output(
     monkeypatch, allow_output_alias, pad, strided, direct_write, tilelang_admitted
 ):

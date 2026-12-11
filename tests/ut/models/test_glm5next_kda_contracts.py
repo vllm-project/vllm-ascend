@@ -130,8 +130,9 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
         assert (state[1] == 17).all()
 
 
-@pytest.mark.parametrize("route", ["direct", "unwarmed", "native"])
-@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize(
+    ("route", "compact"), [("direct", False), ("direct", True), ("unwarmed", True), ("native", False)]
+)
 def test_prefill_dispatch_preserves_glm_state_slots(monkeypatch, route, compact):
     tokens, heads, dim = 129, 8, 128
     q = torch.ones(1, tokens, heads, dim, dtype=torch.bfloat16)

@@ -45,6 +45,7 @@ from vllm_ascend.models.glm5next.ops.kda import (
 )
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
@@ -74,8 +75,12 @@ def prepare_glm_pcp_config(vllm_config):
     return vllm_config
 
 
+def _supports_tilelang_kda_prefill() -> bool:
+    return HAS_TILELANG and get_current_hardware_profile().supports(HardwareCapability.TILELANG)
+
+
 def glm_tilelang_kda_prefill_shape(kv_cache_spec: MambaSpec) -> tuple[int, int] | None:
-    if not get_ascend_config().use_tilelang_kda_prefill:
+    if not _supports_tilelang_kda_prefill():
         return None
     _, recurrent_state_shape = kv_cache_spec.shapes
     heads, head_dim, _ = recurrent_state_shape
@@ -453,10 +458,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         merged_linear_kwargs = {}
         self.projection_tp: KDAInputProjectionTP | None = None
         ascend_config = get_ascend_config()
-        self.use_tilelang_kda_prefill = ascend_config.use_tilelang_kda_prefill
         self.tilelang_kda_prefill = None
-        if self.use_tilelang_kda_prefill and not get_current_hardware_profile().supports(HardwareCapability.TILELANG):
-            raise ValueError("TileLang KDA prefill requires Ascend A5.")
         qkv_iproj_tp_size = ascend_config.finegrained_tp_config.qkv_iproj_tensor_parallel_size
         if qkv_iproj_tp_size > 1:
             group = get_qkv_iproj_tp_group()
@@ -572,10 +574,19 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     def register_tilelang_kda_prefill_warmup(self, dtype: torch.dtype) -> None:
         self.tilelang_kda_prefill = None
         kv_cache = getattr(self, "kv_cache", None)
-        if not self.use_tilelang_kda_prefill or not isinstance(kv_cache, (tuple, list)) or len(kv_cache) != 2:
+        if (
+            dtype != torch.bfloat16
+            or not _supports_tilelang_kda_prefill()
+            or not isinstance(kv_cache, (tuple, list))
+            or len(kv_cache) != 2
+        ):
             return
 
-        from vllm_ascend.ops.tilelang.kda_prefill import chunk_kda_prefill, register_kda_prefill_warmup
+        try:
+            from vllm_ascend.ops.tilelang.kda_prefill import chunk_kda_prefill, register_kda_prefill_warmup
+        except (ImportError, OSError) as exc:
+            logger.warning_once("Using CANN for GLM KDA prefill because TileLang could not load (%s).", exc)
+            return
 
         state = kv_cache[1]
         dim = self.head_dim

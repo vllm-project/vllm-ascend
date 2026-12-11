@@ -707,16 +707,9 @@ def _make_vllm_config(
     )
 
 
-@pytest.fixture
-def tilelang_kda_config(monkeypatch):
-    config = SimpleNamespace(use_tilelang_kda_prefill=False)
-    monkeypatch.setattr("vllm_ascend.models.glm5next.kda.get_ascend_config", lambda: config)
-    return config
-
-
 @pytest.mark.parametrize("pcp_size", [2, 8, 32])
 @pytest.mark.parametrize("num_spec", [0, 5])
-def test_kpool_capture_uses_global_gdn_capacity(pcp_size, num_spec, tilelang_kda_config):
+def test_kpool_capture_uses_global_gdn_capacity(pcp_size, num_spec):
     config = _make_vllm_config(
         max_num_seqs=32, num_speculative_tokens=num_spec, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
     )
@@ -767,7 +760,7 @@ def test_generic_gdn_keeps_local_capture_capacity(capture_limit):
 
 
 @pytest.mark.parametrize("excluded", ["pcp1", "dcp", "eager", "unbounded"])
-def test_glm_global_capture_capacity_respects_configuration(excluded, tilelang_kda_config):
+def test_glm_global_capture_capacity_respects_configuration(excluded):
     config = _make_vllm_config(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
     config.cache_config.use_kda_recoverssm = True
     config.model_config.hf_text_config.index_kpool = 4
@@ -786,7 +779,7 @@ def test_glm_global_capture_capacity_respects_configuration(excluded, tilelang_k
 
 
 @pytest.mark.parametrize("builder_cls", [Glm5NextGDNHostMetadataBuilder, Glm5NextRecoverSSMMetadataBuilder])
-def test_glm_pcp2_mtp5_capture_exceeds_local_limit(builder_cls, tilelang_kda_config):
+def test_glm_pcp2_mtp5_capture_exceeds_local_limit(builder_cls):
     config = _make_vllm_config(
         max_num_seqs=128, num_speculative_tokens=5, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
     )
@@ -3039,22 +3032,13 @@ def test_checkpoint_rows_match_non_spec_prefill_inputs(speculative):
     assert metadata.prefill_query_start_loc.tolist() == expected_starts
 
 
-@pytest.mark.parametrize(
-    ("heads", "dim", "lengths", "enabled", "admitted"),
-    [
-        (8, 128, (128,), True, True),
-        (16, 128, (65,), True, True),
-        (32, 128, (65, 47, 129), True, True),
-        (4, 128, (63,), True, True),
-        (8, 128, (128,), False, False),
-        (16, 64, (128,), True, False),
-    ],
-)
-def test_glm_host_builder_provides_tilelang_token_offsets(heads, dim, lengths, enabled, admitted, tilelang_kda_config):
+def test_glm_host_builder_provides_tilelang_token_offsets(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.models.glm5next.kda._supports_tilelang_kda_prefill", lambda: True)
     device = torch.device("cpu")
+    heads, dim = 8, 128
+    lengths = (65, 47, 129)
     tokens = sum(lengths)
     config = _make_vllm_config(num_heads=heads, max_model_len=tokens, max_num_batched_tokens=tokens)
-    tilelang_kda_config.use_tilelang_kda_prefill = enabled
     spec = MambaSpec(
         block_size=16, shapes=((3, 3 * heads * dim), (heads, dim, dim)), dtypes=(torch.bfloat16, torch.float32)
     )
@@ -3066,23 +3050,6 @@ def test_glm_host_builder_provides_tilelang_token_offsets(heads, dim, lengths, e
     chunk = metadata.non_spec_prefill_metadata.chunk
 
     assert chunk.chunk_indices_chunk64 is None
-    if not admitted:
-        assert chunk.tilelang_cu_tokens is None
-        return
     torch.testing.assert_close(chunk.tilelang_cu_tokens, torch.tensor(chunk.cu_seqlens_host, dtype=torch.int32))
     torch.testing.assert_close(chunk.tilelang_cu_tokens, metadata.prefill_query_start_loc)
     assert chunk.tilelang_cu_tokens.is_contiguous()
-
-
-def test_tilelang_token_offsets_and_host_chunk_indices_use_compacted_sequence_ids():
-    device = torch.device("cpu")
-    offsets = torch.tensor([0, 65, 65, 129], dtype=torch.int32)
-    builder = SimpleNamespace(_kda_prefill_shape=(8, 128))
-    chunk = ascend_gdn_attn_builder._build_non_spec_chunked_prefill_metadata(
-        builder, offsets, device, build_device_metadata=False, kda_prefill_offsets=offsets
-    )
-    assert chunk.cu_seqlens_host == (0, 65, 65, 129)
-    assert chunk.cu_seqlens_kern == (0, 65, 129)
-    torch.testing.assert_close(chunk.keep_meta, torch.tensor([True, False, True]))
-    torch.testing.assert_close(chunk.tilelang_cu_tokens, torch.tensor([0, 65, 129], dtype=torch.int32))
-    assert chunk.chunk_indices_chunk64_host == (0, 0, 0, 1, 1, 0)

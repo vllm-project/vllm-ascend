@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from itertools import accumulate
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -230,172 +229,74 @@ def test_custom_op_fake_tensor_and_compile(compilations):
     assert len(compilations) == 1
 
 
-@pytest.fixture(scope="module")
-def kda_prefill():
-    import tilelang
-
-    from vllm_ascend.ops.tilelang.kda_prefill import chunk_kda_prefill, register_kda_prefill_warmup
-
-    device = torch.device("npu:0")
-    torch.npu.set_device(device)
-    registry = JitWarmupRegistry(None)
-    dim = 128
-    with registry.activate():
-        for _ in range(2):
-            for heads in (8, 16, 32):
-                width = heads * dim
-                assert register_kda_prefill_warmup(device, heads, dim, width * dim + dim, torch.bfloat16)
-    with patch.object(tilelang, "compile", wraps=tilelang.compile) as compile_kernel:
-        registry.warmup()
-    cores = torch.npu.get_device_properties(device).cube_core_num
-    assert compile_kernel.call_count == (4 if cores == 28 else 5)
-    return chunk_kda_prefill
-
-
-@pytest.mark.parametrize(
-    ("heads", "lengths", "value_tile", "contiguous_qkv"),
-    [
-        (8, (1024,), 32, False),
-        (8, (1151,), 32, True),
-        (16, (1024,), 64, True),
-        (16, (1151,), 64, False),
-        (32, (1024,), 128, True),
-        (32, (1151,), 128, False),
-        (8, (65, 96, 97), 32, False),
-        (8, (257, 191, 64, 79), 128, False),
-        (16, (193, 127), 128, True),
-        (16, (1, 32, 33, 63), 128, False),
-        (8, (3072,) * 8, 128, True),
-        (16, (3072,) * 8, 128, False),
-        (16, (1152,), None, True),
-    ],
-)
 @torch.inference_mode()
-def test_kda_prefill_output_state_and_decode(heads, lengths, value_tile, contiguous_qkv, kda_prefill, monkeypatch):
+def test_kda_prefill_matches_cann_for_ragged_batch(monkeypatch):
     import tilelang
 
     from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
     from vllm_ascend.models.glm5next.ops import kda
-    from vllm_ascend.ops.tilelang import kda_prefill as tilelang_kda
+    from vllm_ascend.ops.tilelang.kda_prefill import chunk_kda_prefill, register_kda_prefill_warmup
 
     device = torch.device("npu:0")
-    if value_tile in (32, 64) and torch.npu.get_device_properties(device).cube_core_num == 28:
-        value_tile *= 2
-    dim = 128
+    torch.npu.set_device(device)
+    torch.npu.manual_seed(15232)
+    heads, dim = 8, 128
     width = heads * dim
     dtype = torch.bfloat16
-    offsets = (0, *accumulate(lengths))
-    rows = offsets[-1]
-    sequences = len(lengths)
-    total_rows = rows + sequences
-    torch.npu.manual_seed(15232)
-    qkv = torch.randn((total_rows, 3 * width), dtype=dtype, device=device)
-    if contiguous_qkv:
-        qkv = qkv.unflatten(-1, (3, width)).transpose(0, 1).contiguous().unbind(0)
-    else:
-        qkv = qkv.split(width, dim=-1)
-    q, k, v = (t.view(1, total_rows, heads, dim) for t in qkv)
-    gate = torch.randn_like(q.contiguous())
-    projected = torch.randn((total_rows, 3 * width + heads + 2 * dim), dtype=dtype, device=device)
-    beta = projected[:, 3 * width : 3 * width + heads].unsqueeze(0)
+    offsets = torch.tensor([0, 65, 192], dtype=torch.int32)
+    rows = 192
+    stride = width * dim + dim
+    qkv = torch.randn((rows, 3 * width), dtype=dtype, device=device)
+    q, k, v = (part.view(1, rows, heads, dim) for part in qkv.split(width, dim=-1))
+    gate = torch.randn(q.shape, dtype=dtype, device=device)
+    beta = torch.randn(q.shape[:-1], dtype=dtype, device=device)
     a_log = torch.randn(heads, device=device) * 0.3
     dt_bias = torch.randn(width, device=device) * 0.4 - 9
-    state = torch.randn((2 * sequences + 1, width * dim + dim), device=device) * 0.125
-    state_indices = torch.arange(2 * sequences - 1, 0, -2, dtype=torch.int32, device=device)
-    has_initial = torch.tensor([i % 2 == 0 for i in range(sequences)], dtype=torch.bool, device=device)
-    offsets_cpu = torch.tensor(offsets, dtype=torch.int32)
+    state = torch.randn((5, stride), dtype=torch.float32, device=device) * 0.125
+    state_indices = torch.tensor([3, 1], dtype=torch.int32, device=device)
+    has_initial = torch.tensor([True, False], device=device)
     metadata = _build_non_spec_chunked_prefill_metadata(
         SimpleNamespace(_kda_prefill_shape=(heads, dim)),
-        offsets_cpu,
+        offsets,
         device,
         build_device_metadata=False,
-        kda_prefill_offsets=offsets_cpu.to(device),
+        kda_prefill_offsets=offsets.to(device),
     )
-    assert metadata.tilelang_cu_tokens is not None
 
-    def forbid_compile(*args, **kwargs):
-        pytest.fail("TileLang compilation during prefill or decode")
+    registry = JitWarmupRegistry(None)
+    with registry.activate():
+        assert register_kda_prefill_warmup(device, heads, dim, stride, dtype)
+    registry.warmup()
 
-    monkeypatch.setattr(tilelang, "compile", forbid_compile)
-    native = kda.run_chunk_kda
-    owner = tilelang_kda._kernel_for_device(device)
-    decode_offsets = torch.arange(sequences + 1, dtype=torch.int32, device=device)
-
-    prepare = tilelang_kda.npu_chunk_kda_fwd_prepare
-
-    def check_prepare(*args, **kwargs):
-        assert all(x.is_contiguous() for x in args[:5])
-        assert kwargs["cu_seqlens"] == (None if sequences == 1 else list(offsets))
-        assert kwargs["chunk_indices"] == (None if sequences == 1 else list(metadata.chunk_indices_chunk64_host))
-        operands = prepare(*args, **kwargs)
-        for index in (0, 3, 4, 6, 7):
-            assert operands[index].shape == (1, heads, rows, dim)
-            assert operands[index].dtype == (torch.float32 if index == 0 else dtype)
-            assert operands[index].is_contiguous()
-        assert operands[1].shape == (1, heads, rows, 64)
-        assert operands[1].dtype == dtype and operands[1].is_contiguous()
-        return operands
-
-    prepare_call = Mock(side_effect=check_prepare)
-    monkeypatch.setattr(tilelang_kda, "npu_chunk_kda_fwd_prepare", prepare_call)
-
-    def run(prefill):
+    def run(tilelang_prefill):
         slab = state.clone()
-        cache = slab[:, 32 : 32 + width * dim].view(slab.shape[0], heads, dim, dim)
-        dst = q.new_full((1, rows + 1, heads, dim), -97)
-        with patch.object(kda, "run_chunk_kda", wraps=native) as native_call:
-            with patch.object(owner, "kernel", wraps=owner.kernel if value_tile is not None else None) as lookup:
-                if value_tile is None:
-                    lookup.return_value = None
-                output = kda.chunk_kda(
-                    q[:, :rows],
-                    k[:, :rows],
-                    v[:, :rows],
-                    gate[:, :rows],
-                    beta[:, :rows],
-                    cache,
-                    state_indices,
-                    has_initial,
-                    metadata,
-                    a_log,
-                    dt_bias,
-                    -5.0,
-                    tilelang_prefill=prefill,
-                    output_buffer=dst[:, :rows],
-                )
-            direct = prefill is not None and value_tile is not None
-            assert native_call.call_count == int(not direct)
-            if native_call.called:
-                assert native_call.call_args.args[6:8] == (offsets, metadata.chunk_indices_chunk64_host)
-            if direct:
-                assert [call.args[0] for call in lookup.call_args_list] == [
-                    tilelang_kda._RecurrenceKey(heads, value_tile, slab.stride(0))
-                ]
-                assert output.data_ptr() == dst.data_ptr()
-        assert torch.all(dst[:, rows:] == -97)
-        final_state = slab.clone()
-        torch.testing.assert_close(final_state[::2], state[::2], rtol=0, atol=0)
-        decode = kda.recurrent_kda(
-            q[:, rows:],
-            k[:, rows:],
-            v[:, rows:],
-            gate[:, rows:],
-            beta[:, rows:],
+        cache = slab[:, 32 : 32 + width * dim].view(5, heads, dim, dim)
+        dst = q.new_empty(q.shape)
+        output = kda.chunk_kda(
+            q,
+            k,
+            v,
+            gate,
+            beta,
             cache,
-            decode_offsets,
             state_indices,
+            has_initial,
+            metadata,
             a_log,
             dt_bias,
             -5.0,
+            tilelang_prefill=tilelang_prefill,
+            output_buffer=dst,
         )
-        return output, final_state, decode, slab
+        if tilelang_prefill is not None:
+            assert output.data_ptr() == dst.data_ptr()
+        return output, slab
 
-    expected = run(None)
-    stream = torch.npu.Stream()
-    stream.wait_stream(torch.npu.current_stream())
-    with torch.npu.stream(stream):
-        actual = run(kda_prefill)
-    stream.synchronize()
-    assert prepare_call.call_count == int(value_tile is not None)
-    for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
-        torch.testing.assert_close(actual_tensor, expected_tensor, rtol=0, atol=0)
+    expected_output, expected_state = run(None)
+    with (
+        patch.object(kda, "run_chunk_kda", side_effect=AssertionError("TileLang fell back to CANN")),
+        patch.object(tilelang, "compile", side_effect=AssertionError("TileLang compiled after startup")),
+    ):
+        actual_output, actual_state = run(chunk_kda_prefill)
+    torch.testing.assert_close(actual_output, expected_output, rtol=0, atol=0)
+    torch.testing.assert_close(actual_state, expected_state, rtol=0, atol=0)

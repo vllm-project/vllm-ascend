@@ -696,7 +696,7 @@ class NPUModelRunner(GPUModelRunner):
             kernel_config = getattr(self.vllm_config, "kernel_config", None)
             warmup_enabled = registry is not None and getattr(kernel_config, "enable_jit_warmup", True)
             if HAS_TILELANG:
-                if warmup_enabled and getattr(self.ascend_config, "use_tilelang_kda_prefill", False):
+                if warmup_enabled and self.model_config.architecture == "Glm5NextForCausalLM":
                     from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
 
                     kda_layers = get_layers_from_vllm_config(

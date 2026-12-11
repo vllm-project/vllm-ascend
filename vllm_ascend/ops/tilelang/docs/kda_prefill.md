@@ -4,9 +4,10 @@ This backend extends the prefill path of GLM-5.3-Flash with the KDA equations
 and state layout used by
 [flash-linear-attention-npu](https://github.com/flashserve/flash-linear-attention-npu).
 [vLLM Ascend PR #22370](https://github.com/vllm-project/vllm-ascend/pull/22370)
-covers the related decode work. Enable prefill with
-`--additional-config '{"use_tilelang_kda_prefill": true}'` and keep
-`kernel_config.enable_jit_warmup` enabled.
+covers the related decode work. Compatible Ascend A5 workers select TileLang
+by default when JIT warmup is enabled and the Ascend TileLang and FLA
+prepare bindings are available. The CANN path handles other workers and
+batches without a compiled TileLang specialization.
 
 ## Interface and dispatch
 
@@ -57,8 +58,8 @@ when it is narrower.
 
 ## Startup and testing
 
-The worker registers keys through `JitWarmupRegistry` after the recurrent
-cache strides are known. One wrapper per device owns the compiled launchers.
+The runner registers keys through `JitWarmupRegistry` after binding the
+recurrent cache. One wrapper per device owns the compiled launchers.
 The `AscendTileLangJitKernel` wrapper compiles explicit PrimFuncs at startup.
 Their tensor signatures carry the dynamic dimensions, so registration needs
 no placeholder tensors. Serving calls a compiled handle only after a key
@@ -85,9 +86,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q \
 pytest -q tests/e2e/pull_request/one_card/test_tilelang_integration.py -k kda_prefill
 ```
 
-The A5 test compares the actual model operator boundary with the native
-AscendC reference. It checks exact equality for the BF16 output, FP32 state,
-the first decode output and state, and untouched rows and pages. It exercises
-H8, H16 and H32 on a non-default stream with aligned and unaligned single
-requests, ragged batches, two batches of eight 3,072-token requests using
-wide recurrence tiles, and a recurrence warmup miss.
+The A5 test compares the GLM operator with CANN for a ragged batch with one
+continued request. It checks exact equality of the BF16 output and the
+entire padded FP32 state cache and verifies that prefill uses a compiled
+TileLang launcher.

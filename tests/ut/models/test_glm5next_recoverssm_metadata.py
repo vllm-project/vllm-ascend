@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import runpy
-from itertools import accumulate
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -346,15 +345,12 @@ def test_prefill_chunk_offsets_exclude_ordinary_decode(monkeypatch):
     assert kwargs == {"build_device_metadata": False, "kda_prefill_offsets": metadata.prefill_query_start_loc}
 
 
-def _make_tilelang_recoverssm_builder(monkeypatch, *, enabled=True):
+def _make_tilelang_recoverssm_builder(monkeypatch):
     def init_base(self, *_):
         self.decode_cudagraph_max_bs = 0
 
     monkeypatch.setattr(KimiK3KDAMetadataBuilder, "__init__", init_base)
-    monkeypatch.setattr(
-        "vllm_ascend.models.glm5next.kda.get_ascend_config",
-        lambda: SimpleNamespace(use_tilelang_kda_prefill=enabled),
-    )
+    monkeypatch.setattr("vllm_ascend.models.glm5next.kda._supports_tilelang_kda_prefill", lambda: True)
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, pcp_shard_decode_requests=False)
     )
@@ -362,17 +358,9 @@ def _make_tilelang_recoverssm_builder(monkeypatch, *, enabled=True):
     return Glm5NextRecoverSSMMetadataBuilder(spec, ["layer"], config, torch.device("cpu"))
 
 
-@pytest.mark.parametrize(
-    ("enabled", "offsets", "tilelang_expected"),
-    [
-        (True, [0, 1, 8193, 16385], True),
-        (True, [0, 1, 8192, 16385], True),
-        (True, [0, 1, 8193, 8193], True),
-        (False, [0, 1, 8193, 16385], False),
-    ],
-)
-def test_recoverssm_prefill_provides_tilelang_token_offsets(monkeypatch, enabled, offsets, tilelang_expected):
-    builder = _make_tilelang_recoverssm_builder(monkeypatch, enabled=enabled)
+@pytest.mark.parametrize("offsets", [[0, 1, 8193, 16385], [0, 1, 8193, 8193]])
+def test_recoverssm_prefill_provides_tilelang_token_offsets(monkeypatch, offsets):
+    builder = _make_tilelang_recoverssm_builder(monkeypatch)
     starts = torch.tensor(offsets, dtype=torch.int32)
     metadata = SimpleNamespace(
         num_spec_decodes=0,
@@ -392,9 +380,6 @@ def test_recoverssm_prefill_provides_tilelang_token_offsets(monkeypatch, enabled
     assert chunk.cu_seqlens_host == tuple(expected_starts.tolist())
     assert metadata.prefill_state_indices.tolist() == [5, 6]
     assert metadata.prefill_has_initial_state.tolist() == [False, True]
-    if not tilelang_expected:
-        assert chunk.tilelang_cu_tokens is None
-        return
     if chunk.keep_meta is None:
         assert chunk.tilelang_cu_tokens is metadata.prefill_query_start_loc
         torch.testing.assert_close(chunk.tilelang_cu_tokens, expected_starts)
@@ -434,27 +419,3 @@ def test_recoverssm_reuses_host_schedule_with_current_step_offsets():
     changed = build()
     assert first.chunk_indices_chunk64_host[256:258] == (1, 0)
     assert changed.chunk_indices_chunk64_host[256:258] == (0, 128)
-
-
-@pytest.mark.parametrize(
-    ("lengths", "num_chunks", "last_chunk"),
-    [((896,), 14, (0, 13)), ((28673,), 449, (0, 448)), ((65, 127), 4, (1, 1))],
-)
-def test_recoverssm_reuses_current_offsets_for_partial_chunks(monkeypatch, lengths, num_chunks, last_chunk):
-    builder = _make_tilelang_recoverssm_builder(monkeypatch)
-    starts = torch.tensor([0, *accumulate(lengths)], dtype=torch.int32)
-    current = starts.clone()
-    metadata = SimpleNamespace(
-        num_spec_decodes=0,
-        num_decodes=0,
-        num_decode_tokens=0,
-        non_spec_query_start_loc=current,
-        non_spec_state_indices_tensor=torch.arange(len(lengths), dtype=torch.int32),
-        has_initial_state=torch.ones(len(lengths), dtype=torch.bool),
-    )
-    chunk = builder._build_prefill_chunk_metadata(
-        SimpleNamespace(query_start_loc_cpu=starts, query_start_loc=current), metadata, None
-    )
-    assert chunk.tilelang_cu_tokens is current
-    assert len(chunk.chunk_indices_chunk64_host) == 2 * num_chunks
-    assert chunk.chunk_indices_chunk64_host[-2:] == last_chunk

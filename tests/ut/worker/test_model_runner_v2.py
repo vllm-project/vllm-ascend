@@ -1815,17 +1815,16 @@ def test_initialize_kv_cache_registers_kimi_verify_after_binding(warmup_enabled)
 
 
 @pytest.mark.parametrize(
-    ("enabled", "has_tilelang", "warmup_enabled"),
+    ("supported", "has_tilelang", "warmup_enabled"),
     [(True, True, True), (False, True, True), (True, False, True), (True, True, False)],
 )
-def test_initialize_kv_cache_registers_glm_kda_prefill_after_binding(enabled, has_tilelang, warmup_enabled):
+def test_initialize_kv_cache_registers_glm_kda_prefill_after_binding(supported, has_tilelang, warmup_enabled):
     from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 
     from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
 
     layer = Glm5NextLinearAttention.__new__(Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
-    layer.use_tilelang_kda_prefill = enabled
     layer.tilelang_kda_prefill = None
     layer.local_num_heads = 16
     layer.head_dim = 128
@@ -1835,7 +1834,6 @@ def test_initialize_kv_cache_registers_glm_kda_prefill_after_binding(enabled, ha
     state.stride.side_effect = lambda axis=None: strides if axis is None else strides[axis]
 
     runner = _make_runner()
-    runner.ascend_config.use_tilelang_kda_prefill = enabled
     runner.compilation_config = SimpleNamespace(static_forward_context={"kda": layer})
     runner.model_config = SimpleNamespace(
         architecture="Glm5NextForCausalLM", hf_config=SimpleNamespace(), dtype=torch.bfloat16
@@ -1878,6 +1876,11 @@ def test_initialize_kv_cache_registers_glm_kda_prefill_after_binding(enabled, ha
             },
         ),
         patch("vllm_ascend.worker.v2.model_runner.HAS_TILELANG", has_tilelang),
+        patch("vllm_ascend.models.glm5next.kda.HAS_TILELANG", has_tilelang),
+        patch(
+            "vllm_ascend.models.glm5next.kda.get_current_hardware_profile",
+            return_value=SimpleNamespace(supports=lambda _: supported),
+        ),
         patch("vllm_ascend.worker.v2.model_runner.uses_a5_packed_cache", return_value=False),
         patch("vllm_ascend.ops.kda_state_copy_plan.initialize_kda_state_copy"),
         patch("vllm_ascend.worker.v2.model_runner.ModelAclGraphManager", return_value="acl"),
@@ -1885,7 +1888,7 @@ def test_initialize_kv_cache_registers_glm_kda_prefill_after_binding(enabled, ha
     ):
         runner.initialize_kv_cache(config)
 
-    if enabled and has_tilelang and warmup_enabled:
+    if supported and has_tilelang and warmup_enabled:
         register.assert_called_once_with(
             state.device, layer.local_num_heads, layer.head_dim, state_stride, torch.bfloat16
         )

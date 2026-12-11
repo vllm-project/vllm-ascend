@@ -534,32 +534,6 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
 }
 ```
 
-## TileLang KDA prefill
-
-On Ascend A5, set `--additional-config '{"use_tilelang_kda_prefill": true}'` to enable the
-experimental GLM-5.3-Flash KDA prefill backend. Install an Ascend TileLang build with
-`tilelang.ascend.language` support and an FLA Ascend package that exports `npu_chunk_kda_fwd_prepare` in the worker
-environment.
-Worker startup precompiles the supported cache layouts with JIT warmup enabled. Requests whose
-specialization was not precompiled, including when JIT warmup is disabled, use AscendC chunk64.
-For eager prefill with TileLang, keep `kernel_config.enable_jit_warmup` enabled and use
-`--compilation-config '{"mode": 0, "cudagraph_mode": "NONE", "compile_sizes": [1]}'`.
-The single-token startup probe fits the PCP O-projection decode buffer. The `--enforce-eager`
-flag disables JIT warmup in upstream vLLM and therefore selects AscendC for this operator.
-The compile keys and state contract are documented in `vllm_ascend/ops/tilelang/docs/kda_prefill.md`.
-
-The backend supports BF16 chunk64 prefill on Ascend A5 devices with a KDA head dimension of 128
-and 2, 4, 8, 16, 32, or 64 local heads, scaling automatically to the device's Cube core count. Requests must have
-positive lengths. Under PCP, dispatch uses the local head count and sequence lengths after the PCP gather.
-
-Every admitted batch uses precompiled `npu_chunk_kda_fwd_prepare` followed by the same direct-state TileLang
-recurrence. This path handles single requests and variable-length multi-request batches with both full and partial
-final chunks. The recurrence reads and updates the FP32 state directly in the cache, including when continuing a
-request with an existing state.
-
-Other prefill shapes use AscendC chunk64. RecoverSSM applies the same dispatch on the P/D producer when enabled
-with `--use-replayssm`. Decode uses its existing recurrent implementation. The option defaults to `false`.
-
 ## GDN internal prefill checkpoints
 
 Enable with `--additional-config '{"gdn_internal_prefill_checkpoints": true}'`.
