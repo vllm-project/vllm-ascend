@@ -188,7 +188,9 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     decode_config = builder.get_kv_cache_config_from_groups(decode_runtime, groups, num_blocks=5)
     with monkeypatch.context() as decode_patch:
         decode_patch.setattr(attn_utils, "get_current_vllm_config", lambda: decode_runtime)
-        decode_caches = attn_utils.allocate_kv_cache_main(decode_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
+        decode_caches = attn_utils.allocate_kv_cache_main(
+            decode_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128]
+        )
 
     monkeypatch.setattr(base_worker.global_te, "register_buffer", lambda *_: None)
     producer = _register_push_worker(runtime, worker_config, caches, "p")

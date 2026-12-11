@@ -3830,7 +3830,9 @@ def test_mla_cache_view_matches_group_kernel_pages(monkeypatch, manager_block_si
     layer = SimpleNamespace(get_attn_backend=lambda: AscendMLABackend, num_heads=4)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *args: {name: layer})
     monkeypatch.setattr(attn_utils, "_allocate_kv_cache", lambda *args, **kwargs: {name: raw})
-    key, value = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [common_size])[name]
+    key, value = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [common_size])[
+        name
+    ]
 
     factor = manager_block_size // 128
     assert key.shape == (num_blocks * factor, 128, 1, 8)
@@ -4243,9 +4245,7 @@ def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
         offset += layer_bytes
     config = KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=tensors, kv_cache_groups=[])
     backing = torch.zeros(total_bytes, dtype=torch.int8)
-    groups = [
-        AttentionGroup(backend, [name], spec, idx) for idx, (name, spec, backend) in enumerate(specs)
-    ]
+    groups = [AttentionGroup(backend, [name], spec, idx) for idx, (name, spec, backend) in enumerate(specs)]
     caches = attn_utils.create_kv_cache_runtime_views(
         config,
         backing,
