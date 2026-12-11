@@ -165,3 +165,198 @@ def test_chunk_kda(
     assert not torch.isnan(tri_ht).any(), "Triton output ht contains NaN"
     assert_close("o", ref_o, tri_o, NPU_RMSE_RATIO_O)
     assert_close("ht", ref_ht, tri_ht.transpose(-1, -2).contiguous(), NPU_RMSE_RATIO_HT)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize(
+    ("dtype", "ckpt_dtype"),
+    [
+        (torch.float16, torch.float16),
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+    ],
+)
+@pytest.mark.parametrize(
+    ("cu_seqlens", "ckpt_offsets_host"),
+    [([0, 1024], [256]), ([0, 300, 700, 1024], [128, 256, 192])],
+)
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_chunk_kda_checkpoint_resume_equivalence(
+    dtype: torch.dtype, ckpt_dtype: torch.dtype, cu_seqlens: list[int], ckpt_offsets_host: list[int]
+):
+    torch.manual_seed(42)
+    B, T, H, D, N = 1, cu_seqlens[-1], 32, 128, len(cu_seqlens) - 1
+    q = torch.randn(B, T, H, D, dtype=dtype, device=DEVICE)
+    k = torch.randn(B, T, H, D, dtype=dtype, device=DEVICE)
+    v = torch.randn(B, T, H, D, dtype=dtype, device=DEVICE)
+    g = F.logsigmoid(torch.randn(B, T, H, D, dtype=torch.float32, device=DEVICE)).to(dtype)
+    beta = torch.rand(B, T, H, dtype=dtype, device=DEVICE).sigmoid()
+    h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=DEVICE)
+
+    ckpt_state = torch.zeros((N, H, D, D), dtype=ckpt_dtype, device=DEVICE)
+    cold_o, _ = chunk_kda(
+        q=q.clone(),
+        k=k.clone(),
+        v=v.clone(),
+        g=g.clone(),
+        beta=beta.clone(),
+        initial_state=h0.transpose(-1, -2).contiguous().clone(),
+        output_final_state=True,
+        cu_seqlens=torch.tensor(cu_seqlens, dtype=torch.int32, device=DEVICE),
+        use_qk_l2norm_in_kernel=True,
+        checkpoint_state=ckpt_state,
+        checkpoint_offsets=torch.tensor(ckpt_offsets_host, dtype=torch.int32, device=DEVICE),
+    )
+    assert not torch.isnan(ckpt_state).any() and float(ckpt_state.abs().max().item()) > 0.0
+
+    for idx in range(N):
+        s, e = cu_seqlens[idx] + ckpt_offsets_host[idx], cu_seqlens[idx + 1]
+        resume_o, _ = chunk_kda(
+            q=q[:, s:e].contiguous().clone(),
+            k=k[:, s:e].contiguous().clone(),
+            v=v[:, s:e].contiguous().clone(),
+            g=g[:, s:e].contiguous().clone(),
+            beta=beta[:, s:e].contiguous().clone(),
+            initial_state=ckpt_state[idx : idx + 1].float().contiguous(),
+            output_final_state=True,
+            cu_seqlens=torch.tensor([0, e - s], dtype=torch.int32, device=DEVICE),
+            use_qk_l2norm_in_kernel=True,
+        )
+        assert torch.equal(resume_o, cold_o[:, s:e])
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_chunk_kda_checkpoint_zero_offset_guard(dtype: torch.dtype):
+    torch.manual_seed(43)
+    cu_seqlens = [0, 200, 700, 1024]
+    ckpt_offsets_host = [0, 256, 0]
+    B, T, H, D, N = 1, cu_seqlens[-1], 8, 128, len(cu_seqlens) - 1
+    q = torch.randn(B, T, H, D, dtype=dtype, device=DEVICE)
+    k = torch.randn(B, T, H, D, dtype=dtype, device=DEVICE)
+    v = torch.randn(B, T, H, D, dtype=dtype, device=DEVICE)
+    g = F.logsigmoid(torch.randn(B, T, H, D, dtype=torch.float32, device=DEVICE)).to(dtype)
+    beta = torch.rand(B, T, H, dtype=dtype, device=DEVICE).sigmoid()
+    h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=DEVICE)
+    cu_t = torch.tensor(cu_seqlens, dtype=torch.int32, device=DEVICE)
+
+    ref_o, ref_ht = chunk_kda(
+        q=q.clone(),
+        k=k.clone(),
+        v=v.clone(),
+        g=g.clone(),
+        beta=beta.clone(),
+        initial_state=h0.transpose(-1, -2).contiguous().clone(),
+        output_final_state=True,
+        cu_seqlens=cu_t,
+        use_qk_l2norm_in_kernel=True,
+    )
+
+    sentinel = -7.5
+    ckpt_state = torch.full((N, H, D, D), sentinel, dtype=dtype, device=DEVICE)
+    cold_o, cold_ht = chunk_kda(
+        q=q.clone(),
+        k=k.clone(),
+        v=v.clone(),
+        g=g.clone(),
+        beta=beta.clone(),
+        initial_state=h0.transpose(-1, -2).contiguous().clone(),
+        output_final_state=True,
+        cu_seqlens=cu_t,
+        use_qk_l2norm_in_kernel=True,
+        checkpoint_state=ckpt_state,
+        checkpoint_offsets=torch.tensor(ckpt_offsets_host, dtype=torch.int32, device=DEVICE),
+    )
+
+    for idx, offset in enumerate(ckpt_offsets_host):
+        s, e = cu_seqlens[idx], cu_seqlens[idx + 1]
+        if offset == 0:
+            assert torch.equal(ckpt_state[idx], torch.full_like(ckpt_state[idx], sentinel))
+            assert torch.equal(cold_o[:, s:e], ref_o[:, s:e])
+            assert torch.equal(cold_ht[idx], ref_ht[idx])
+        else:
+            assert not torch.isnan(ckpt_state[idx]).any()
+            assert not torch.equal(ckpt_state[idx], torch.full_like(ckpt_state[idx], sentinel))
+            resume_o, resume_ht = chunk_kda(
+                q=q[:, s + offset : e].contiguous().clone(),
+                k=k[:, s + offset : e].contiguous().clone(),
+                v=v[:, s + offset : e].contiguous().clone(),
+                g=g[:, s + offset : e].contiguous().clone(),
+                beta=beta[:, s + offset : e].contiguous().clone(),
+                initial_state=ckpt_state[idx : idx + 1].float().contiguous(),
+                output_final_state=True,
+                cu_seqlens=torch.tensor([0, e - (s + offset)], dtype=torch.int32, device=DEVICE),
+                use_qk_l2norm_in_kernel=True,
+            )
+            assert torch.equal(resume_o, cold_o[:, s + offset : e])
+            assert torch.equal(resume_ht, cold_ht[idx : idx + 1])
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("D", [192, 256])
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_chunk_kda_checkpoint_wide_head_dim(D: int):
+    torch.manual_seed(44)
+    B, T, H, ckpt_offset = 1, 320, 4, 128
+    dtype = torch.bfloat16
+    q = torch.randn(B, T, H, D, dtype=dtype, device=DEVICE)
+    k = torch.randn(B, T, H, D, dtype=dtype, device=DEVICE)
+    v = torch.randn(B, T, H, D, dtype=dtype, device=DEVICE)
+    g = F.logsigmoid(torch.randn(B, T, H, D, dtype=torch.float32, device=DEVICE)).to(dtype)
+    beta = torch.rand(B, T, H, dtype=dtype, device=DEVICE).sigmoid()
+    h0 = torch.randn(1, H, D, D, dtype=torch.float32, device=DEVICE)
+    h0_vk = h0.transpose(-1, -2).contiguous()
+
+    ckpt_state = torch.full((1, H, D, D), -7.5, dtype=dtype, device=DEVICE)
+    cold_o, cold_ht = chunk_kda(
+        q=q.clone(),
+        k=k.clone(),
+        v=v.clone(),
+        g=g.clone(),
+        beta=beta.clone(),
+        initial_state=h0_vk.clone(),
+        output_final_state=True,
+        cu_seqlens=torch.tensor([0, T], dtype=torch.int32, device=DEVICE),
+        use_qk_l2norm_in_kernel=True,
+        checkpoint_state=ckpt_state,
+        checkpoint_offsets=torch.tensor([ckpt_offset], dtype=torch.int32, device=DEVICE),
+    )
+    _, prefix_ht = chunk_kda(
+        q=q[:, :ckpt_offset].contiguous().clone(),
+        k=k[:, :ckpt_offset].contiguous().clone(),
+        v=v[:, :ckpt_offset].contiguous().clone(),
+        g=g[:, :ckpt_offset].contiguous().clone(),
+        beta=beta[:, :ckpt_offset].contiguous().clone(),
+        initial_state=h0_vk.clone(),
+        output_final_state=True,
+        cu_seqlens=torch.tensor([0, ckpt_offset], dtype=torch.int32, device=DEVICE),
+        use_qk_l2norm_in_kernel=True,
+    )
+    assert torch.equal(ckpt_state, prefix_ht.to(dtype))
+
+    resume_o, resume_ht = chunk_kda(
+        q=q[:, ckpt_offset:].contiguous().clone(),
+        k=k[:, ckpt_offset:].contiguous().clone(),
+        v=v[:, ckpt_offset:].contiguous().clone(),
+        g=g[:, ckpt_offset:].contiguous().clone(),
+        beta=beta[:, ckpt_offset:].contiguous().clone(),
+        initial_state=ckpt_state.float().contiguous(),
+        output_final_state=True,
+        cu_seqlens=torch.tensor([0, T - ckpt_offset], dtype=torch.int32, device=DEVICE),
+        use_qk_l2norm_in_kernel=True,
+    )
+    assert torch.equal(resume_o, cold_o[:, ckpt_offset:])
+    assert torch.equal(resume_ht, cold_ht)
