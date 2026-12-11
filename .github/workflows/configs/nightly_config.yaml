@@ -261,6 +261,27 @@ a5:
 #        size: 2
   single_node:
     test_config:
+      # A5 single-node KV-pool A/B cases. Qwen files cover both backends.
+      # SSD cases require a dedicated 1 TiB /dev/loop0 mapped into the container;
+      # Mooncake SSD also needs a disk-backed /tmp with at least 110 GiB free.
+      - name: kv-pool-qwen38-27b-w8a8-mxfp8-a5
+        os: linux-aarch64-a5-wlcb002-8
+        tests: tests/SIT/cases/features/kv_pool/test_qwen38_27b_w8a8_mxfp8_a5.py
+      - name: kv-pool-qwen38-27b-w8a8-mxfp8-ssd-a5
+        os: linux-aarch64-a5-wlcb002-8
+        tests: tests/SIT/cases/features/kv_pool/test_qwen38_27b_w8a8_mxfp8_ssd_a5.py
+      - name: kv-pool-dsv41-flash-fp8-memcache-a5
+        os: linux-aarch64-a5-wlcb002-8
+        tests: tests/SIT/cases/features/kv_pool/test_dsv41_flash_fp8_memcache_a5.py
+      - name: kv-pool-dsv41-flash-mooncake-perf-a5
+        os: linux-aarch64-a5-wlcb002-8
+        tests: tests/SIT/cases/features/kv_pool/test_dsv41_flash_a5_mooncake_perf.py
+      - name: kv-pool-glm53-flash-w8a8-mxfp8-memcache-a5
+        os: linux-aarch64-a5-wlcb002-8
+        tests: tests/SIT/cases/features/kv_pool/test_glm53_flash_w8a8_mxfp8_memcache_a5.py
+      - name: kv-pool-glm53-flash-w8a8-mxfp8-memcache-ssd-a5
+        os: linux-aarch64-a5-wlcb002-8
+        tests: tests/SIT/cases/features/kv_pool/test_glm53_flash_w8a8_mxfp8_memcache_ssd_a5.py
       - name: Kimi-K3-W4A8-E256-A5-GSM8K-First100
         os: linux-aarch64-a5-8
         config_file_path: Kimi-K3-W4A8-E256-A5.yaml
