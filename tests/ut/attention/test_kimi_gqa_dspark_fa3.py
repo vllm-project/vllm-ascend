@@ -17,43 +17,39 @@ from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
     "overrides,expected",
     [
         ({}, True),
-        ({"head_size": 128, "dtype": torch.float16, "kv_cache_dtype": "float16", "wheel_version": "0.6.0.post2"}, True),
+        ({"head_size": 128}, True),
+        ({"model_type": "other"}, False),
         ({"device": AscendDeviceType.A2}, False),
-        ({"wheel_version": "0.5.1.post1"}, False),
-        ({"wheel_version": "custom-build"}, False),
+        ({"device": AscendDeviceType.A5}, False),
         ({"model_tag": "backbone"}, False),
         ({"has_config": False}, False),
         ({"has_spec": False}, False),
-        ({"supports_device_lengths": False}, False),
+        ({"has_wheel": False}, False),
         ({"use_mla": True}, False),
         ({"kv_cache_dtype": "int8"}, False),
-        ({"dtype": torch.float16, "kv_cache_dtype": "auto"}, False),
-        ({"head_size": 320}, False),
-        ({"pcp": 2}, False),
-        ({"dcp": 2}, False),
+        ({"use_dcp": True}, False),
     ],
 )
 def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
     options = {
         "device": AscendDeviceType.A3,
-        "wheel_version": "0.6.0",
+        "has_wheel": True,
         "model_tag": "dspark_head",
         "has_config": True,
         "has_spec": True,
-        "supports_device_lengths": KimiK31Config.supports_dspark_device_length_flash_attn,
+        "model_type": KimiK31Config.model_type,
         "head_size": 64,
         "dtype": torch.bfloat16,
         "kv_cache_dtype": "bfloat16",
         "use_mla": False,
-        "pcp": 1,
-        "dcp": 1,
+        "use_dcp": False,
     } | overrides
 
     target = SimpleNamespace(
         dtype=torch.bfloat16,
         hf_config=SimpleNamespace(
             architectures=["KimiK31ForConditionalGeneration"],
-            supports_dspark_device_length_flash_attn=options["supports_device_lengths"],
+            model_type=options["model_type"],
         ),
     )
     config = SimpleNamespace(
@@ -65,8 +61,8 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
         ),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1,
-            prefill_context_parallel_size=options["pcp"],
-            decode_context_parallel_size=options["dcp"],
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
         ),
         cache_config=SimpleNamespace(cache_dtype="int8"),
         quant_config=SimpleNamespace(enable_c8_quant=True),
@@ -79,8 +75,9 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
     )
     monkeypatch.setattr("vllm.compilation.backends.model_tag", options["model_tag"])
     monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(platform, "version", lambda _: options["wheel_version"])
-    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object()))
+    monkeypatch.setattr(
+        platform, "util", SimpleNamespace(find_spec=lambda _: object() if options["has_wheel"] else None)
+    )
     monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
     monkeypatch.setattr(platform, "_validate_flash_attn_backend", lambda *_: False)
 
@@ -91,6 +88,7 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
         block_size=128,
         has_sliding_window=True,
         use_mla=options["use_mla"],
+        use_dcp=options["use_dcp"],
     )
     backend = platform.NPUPlatform._select_attn_backend_cls(selector)
     assert ("flash_attention_v3" in backend) is expected
