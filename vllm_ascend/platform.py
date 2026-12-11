@@ -38,6 +38,10 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     is_pooled_pcp_producer,
     validate_producer_dcp_config,
 )
+from vllm_ascend.attention.context_parallel.producer_dcp import (
+    get_producer_dcp_validator as get_model_dcp_validator,
+    validate_producer_dcp_config as validate_qsa_dcp_config,
+)
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
@@ -58,7 +62,6 @@ from vllm_ascend.utils import (
     bootstrap_custom_op_env,
     check_kv_extra_config,
     enable_sfa_dcp_replicated_indexer,
-    get_model_dcp_validator,
     is_c8_mxfp_kv_quant,
     is_moe_model,
     model_supports_dcp,
@@ -2631,6 +2634,8 @@ def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
     model_config = vllm_config.model_config
     if (validator := get_producer_dcp_validator(model_config)) is not None:
         validate_producer_dcp_config(vllm_config, validator)
+    elif (validator := get_model_dcp_validator(model_config)) is not None:
+        validate_qsa_dcp_config(vllm_config, validator)
     elif not model_supports_dcp(model_config):
         raise ValueError(
             "Decode Context Parallelism (DCP) is not supported for GQA/MQA models with this attention backend."
