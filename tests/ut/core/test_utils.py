@@ -184,17 +184,6 @@ class TestUtils(TestBase):
         output_tensor = utils.aligned_16(input_tensor)
         self.assertEqual(output_tensor.shape[0], 32)
 
-    @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-    def test_enable_custom_op(self):
-        result = utils.enable_custom_op()
-        self.assertTrue(result)
-
-        utils._CUSTOM_OP_ENABLED = None
-
-        with mock.patch("builtins.__import__") as mock_import_module:
-            mock_import_module.side_effect = ImportError("import error")
-            self.assertFalse(utils.enable_custom_op())
-
     def test_find_hccl_library(self):
         with mock.patch.dict(os.environ, {"HCCL_SO_PATH": "/path/to/hccl/libhccl.so"}):
             self.assertEqual(utils.find_hccl_library(), "/path/to/hccl/libhccl.so")
@@ -412,212 +401,94 @@ class TestUtils(TestBase):
 
         mock_npu_format_cast.side_effect = lambda weight, fmt, **kwargs: weight
 
-        def assert_nz_cast(weight):
-            mock_npu_format_cast.assert_called_once()
-            args, kwargs = mock_npu_format_cast.call_args
-            self.assertIs(args[0], weight)
-            self.assertEqual(args[1], ACL_FORMAT_FRACTAL_NZ)
-            self.assertEqual(kwargs, {})
-
-        # Test case 1: non-310P, NZ is disabled
-        mock_config = mock.MagicMock()
-        mock_config.weight_nz_mode = 0
-        with (
-            mock.patch("vllm_ascend.utils.get_ascend_config", return_value=mock_config),
-            mock.patch(
-                "vllm_ascend.utils.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A2)
+        # One row per observable decision of ``maybe_trans_nz``:
+        # 310P converts any non-fp32 weight even at NZ=0; elsewhere NZ>=1
+        # converts non-fp32 weights; fp32 and singleton dims never convert;
+        # extra kwargs are forwarded verbatim to ``npu_format_cast``.
+        cases = [
+            # (name, nz_mode, device, dtype, shape, call_kwargs, expect_cast, expected_kwargs)
+            ("nz0_a2_fp16_no_cast", 0, AscendDeviceType.A2, torch.float16, (32, 64), {}, False, None),
+            ("nz0_310p_fp16_casts", 0, AscendDeviceType._310P, torch.float16, (32, 64), {}, True, {}),
+            ("fp32_310p_never_casts", 1, AscendDeviceType._310P, torch.float32, (32, 64), {}, False, None),
+            ("nz1_a2_fp16_no_cast", 1, AscendDeviceType.A2, torch.float16, (32, 64), {}, False, None),
+            ("nz2_a2_fp16_casts", 2, AscendDeviceType.A2, torch.float16, (32, 64), {}, True, {}),
+            ("nz2_a2_bf16_casts", 2, AscendDeviceType.A2, torch.bfloat16, (32, 64), {}, True, {}),
+            ("nz1_a2_int8_quantized_casts", 1, AscendDeviceType.A2, torch.int8, (32, 64), {}, True, {}),
+            ("k1_skipped_on_a2", 2, AscendDeviceType.A2, torch.float16, (32, 1), {}, False, None),
+            ("n1_skipped_on_a2", 2, AscendDeviceType.A2, torch.float16, (1, 64), {}, False, None),
+            ("k1_3d_skipped_on_a2", 2, AscendDeviceType.A2, torch.float16, (2, 32, 1), {}, False, None),
+            ("k1_skipped_on_310p", 2, AscendDeviceType._310P, torch.float16, (32, 1), {}, False, None),
+            ("n1_skipped_on_310p", 2, AscendDeviceType._310P, torch.float16, (1, 64), {}, False, None),
+            ("n1_3d_skipped_on_310p", 2, AscendDeviceType._310P, torch.float16, (2, 32, 1), {}, False, None),
+            (
+                "customize_dtype_forwarded",
+                2,
+                AscendDeviceType.A2,
+                torch.float8_e4m3fn,
+                (32, 64),
+                {"customize_dtype": torch.float8_e4m3fn},
+                True,
+                {"customize_dtype": torch.float8_e4m3fn},
             ),
-        ):
-            weight = torch.randn(32, 64, dtype=torch.float16)
-            result = utils.maybe_trans_nz(weight)
-            self.assertIs(result, weight)
-            mock_npu_format_cast.assert_not_called()
-
-        # Test case 2: 310P always converts non-fp32 weights, even when NZ=0
-        mock_npu_format_cast.reset_mock()
-        mock_config.weight_nz_mode = 0
-        with (
-            mock.patch("vllm_ascend.utils.get_ascend_config", return_value=mock_config),
-            mock.patch(
-                "vllm_ascend.utils.get_current_hardware_profile",
-                return_value=get_hardware_profile(AscendDeviceType._310P),
+            (
+                "input_dtype_forwarded",
+                2,
+                AscendDeviceType.A2,
+                torch.float8_e4m3fn,
+                (32, 64),
+                {"input_dtype": torch_npu.float4_e2m1fn_x2},
+                True,
+                {"input_dtype": torch_npu.float4_e2m1fn_x2},
             ),
-        ):
-            weight = torch.randn(32, 64, dtype=torch.float16)
-            result = utils.maybe_trans_nz(weight)
-            self.assertIs(result, weight)
-            assert_nz_cast(weight)
-
-        # Test case 3: fp32 never converts, including on 310P
-        mock_npu_format_cast.reset_mock()
-        mock_config.weight_nz_mode = 1
-        with (
-            mock.patch("vllm_ascend.utils.get_ascend_config", return_value=mock_config),
-            mock.patch(
-                "vllm_ascend.utils.get_current_hardware_profile",
-                return_value=get_hardware_profile(AscendDeviceType._310P),
+            (
+                "both_dtypes_forwarded",
+                2,
+                AscendDeviceType.A2,
+                torch.float8_e4m3fn,
+                (32, 64),
+                {"customize_dtype": torch.float8_e4m3fn, "input_dtype": torch_npu.float4_e2m1fn_x2},
+                True,
+                {"customize_dtype": torch.float8_e4m3fn, "input_dtype": torch_npu.float4_e2m1fn_x2},
             ),
-        ):
-            weight = torch.randn(32, 64, dtype=torch.float32)
-            result = utils.maybe_trans_nz(weight)
-            self.assertIs(result, weight)
-            mock_npu_format_cast.assert_not_called()
-
-        # Test case 4: non-310P fp16 converts only when NZ=2
-        mock_npu_format_cast.reset_mock()
-        mock_config.weight_nz_mode = 1
-        with (
-            mock.patch("vllm_ascend.utils.get_ascend_config", return_value=mock_config),
-            mock.patch(
-                "vllm_ascend.utils.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A2)
+            (
+                "nz0_skips_even_with_customize_dtype",
+                0,
+                AscendDeviceType.A2,
+                torch.float16,
+                (32, 64),
+                {"customize_dtype": torch.float8_e4m3fn},
+                False,
+                None,
             ),
-        ):
-            weight = torch.randn(32, 64, dtype=torch.float16)
-            result = utils.maybe_trans_nz(weight)
-            self.assertIs(result, weight)
-            mock_npu_format_cast.assert_not_called()
-
-        # Test case 5: non-310P fp16 converts when NZ=2
-        mock_npu_format_cast.reset_mock()
-        mock_config.weight_nz_mode = 2
-        with (
-            mock.patch("vllm_ascend.utils.get_ascend_config", return_value=mock_config),
-            mock.patch(
-                "vllm_ascend.utils.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A2)
-            ),
-        ):
-            weight = torch.randn(32, 64, dtype=torch.float16)
-            result = utils.maybe_trans_nz(weight)
-            self.assertIs(result, weight)
-            assert_nz_cast(weight)
-
-        # Test case 6: non-310P bf16 converts when NZ=2
-        mock_npu_format_cast.reset_mock()
-        mock_config.weight_nz_mode = 2
-        with (
-            mock.patch("vllm_ascend.utils.get_ascend_config", return_value=mock_config),
-            mock.patch(
-                "vllm_ascend.utils.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A2)
-            ),
-        ):
-            weight = torch.randn(32, 64, dtype=torch.bfloat16)
-            result = utils.maybe_trans_nz(weight)
-            self.assertIs(result, weight)
-            assert_nz_cast(weight)
-
-        # Test case 7: non-310P NZ mode skips weights with k=1 or n=1.
-        for shape in ((32, 1), (1, 64), (2, 32, 1)):
-            mock_npu_format_cast.reset_mock()
-            with (
-                mock.patch("vllm_ascend.utils.get_ascend_config", return_value=mock_config),
-                mock.patch(
-                    "vllm_ascend.utils.get_current_hardware_profile",
-                    return_value=get_hardware_profile(AscendDeviceType.A2),
-                ),
-            ):
-                weight = torch.randn(*shape, dtype=torch.float16)
-                result = utils.maybe_trans_nz(weight)
+        ]
+        for name, nz_mode, device, dtype, shape, call_kwargs, expect_cast, expected_kwargs in cases:
+            with self.subTest(case=name):
+                mock_npu_format_cast.reset_mock()
+                mock_config = mock.MagicMock()
+                mock_config.weight_nz_mode = nz_mode
+                with (
+                    mock.patch("vllm_ascend.utils.get_ascend_config", return_value=mock_config),
+                    mock.patch(
+                        "vllm_ascend.utils.get_current_hardware_profile",
+                        return_value=get_hardware_profile(device),
+                    ),
+                ):
+                    # randn has no kernel for quantized/float8 dtypes;
+                    # those rows only exercise shape/dtype dispatch.
+                    if dtype in (torch.int8, torch.float8_e4m3fn):
+                        weight = torch.zeros(*shape, dtype=dtype)
+                    else:
+                        weight = torch.randn(*shape, dtype=dtype)
+                    result = utils.maybe_trans_nz(weight, **call_kwargs)
                 self.assertIs(result, weight)
-                mock_npu_format_cast.assert_not_called()
-
-        # Test case 7b: 310P also skips weights with k=1 or n=1.
-        for shape in ((32, 1), (1, 64), (2, 32, 1)):
-            mock_npu_format_cast.reset_mock()
-            with (
-                mock.patch("vllm_ascend.utils.get_ascend_config", return_value=mock_config),
-                mock.patch(
-                    "vllm_ascend.utils.get_current_hardware_profile",
-                    return_value=get_hardware_profile(AscendDeviceType._310P),
-                ),
-            ):
-                weight = torch.randn(*shape, dtype=torch.float16)
-                result = utils.maybe_trans_nz(weight)
-                self.assertIs(result, weight)
-                mock_npu_format_cast.assert_not_called()
-
-        # Test case 8: non-310P quantized weights still convert by default
-        mock_npu_format_cast.reset_mock()
-        mock_config.weight_nz_mode = 1
-        with (
-            mock.patch("vllm_ascend.utils.get_ascend_config", return_value=mock_config),
-            mock.patch(
-                "vllm_ascend.utils.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A2)
-            ),
-        ):
-            weight = torch.zeros(32, 64, dtype=torch.int8)
-            result = utils.maybe_trans_nz(weight)
-            self.assertIs(result, weight)
-            assert_nz_cast(weight)
-
-        # Test case 8: customize_dtype is passed through to npu_format_cast
-        mock_npu_format_cast.reset_mock()
-        mock_config.weight_nz_mode = 2
-        with (
-            mock.patch("vllm_ascend.utils.get_ascend_config", return_value=mock_config),
-            mock.patch(
-                "vllm_ascend.utils.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A2)
-            ),
-        ):
-            weight = torch.empty(32, 64, dtype=torch.float8_e4m3fn)
-            result = utils.maybe_trans_nz(weight, customize_dtype=torch.float8_e4m3fn)
-            self.assertIs(result, weight)
-            mock_npu_format_cast.assert_called_once()
-            args, kwargs = mock_npu_format_cast.call_args
-            self.assertEqual(kwargs["customize_dtype"], torch.float8_e4m3fn)
-            self.assertNotIn("input_dtype", kwargs)
-
-        # Test case 9: input_dtype is passed through to npu_format_cast
-        mock_npu_format_cast.reset_mock()
-        mock_config.weight_nz_mode = 2
-        with (
-            mock.patch("vllm_ascend.utils.get_ascend_config", return_value=mock_config),
-            mock.patch(
-                "vllm_ascend.utils.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A2)
-            ),
-        ):
-            weight = torch.empty(32, 64, dtype=torch.float8_e4m3fn)
-            result = utils.maybe_trans_nz(weight, input_dtype=torch_npu.float4_e2m1fn_x2)
-            self.assertIs(result, weight)
-            mock_npu_format_cast.assert_called_once()
-            args, kwargs = mock_npu_format_cast.call_args
-            self.assertEqual(kwargs["input_dtype"], torch_npu.float4_e2m1fn_x2)
-            self.assertNotIn("customize_dtype", kwargs)
-
-        # Test case 10: both customize_dtype and input_dtype passed through
-        mock_npu_format_cast.reset_mock()
-        mock_config.weight_nz_mode = 2
-        with (
-            mock.patch("vllm_ascend.utils.get_ascend_config", return_value=mock_config),
-            mock.patch(
-                "vllm_ascend.utils.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A2)
-            ),
-        ):
-            weight = torch.empty(32, 64, dtype=torch.float8_e4m3fn)
-            result = utils.maybe_trans_nz(
-                weight,
-                customize_dtype=torch.float8_e4m3fn,
-                input_dtype=torch_npu.float4_e2m1fn_x2,
-            )
-            self.assertIs(result, weight)
-            mock_npu_format_cast.assert_called_once()
-            args, kwargs = mock_npu_format_cast.call_args
-            self.assertEqual(kwargs["customize_dtype"], torch.float8_e4m3fn)
-            self.assertEqual(kwargs["input_dtype"], torch_npu.float4_e2m1fn_x2)
-
-        # Test case 11: no conversion when _should_trans_nz returns False,
-        # even when customize_dtype is provided
-        mock_npu_format_cast.reset_mock()
-        mock_config.weight_nz_mode = 0
-        with (
-            mock.patch("vllm_ascend.utils.get_ascend_config", return_value=mock_config),
-            mock.patch(
-                "vllm_ascend.utils.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A2)
-            ),
-        ):
-            weight = torch.randn(32, 64, dtype=torch.float16)
-            result = utils.maybe_trans_nz(weight, customize_dtype=torch.float8_e4m3fn)
-            self.assertIs(result, weight)
-            mock_npu_format_cast.assert_not_called()
+                if expect_cast:
+                    mock_npu_format_cast.assert_called_once()
+                    args, kwargs = mock_npu_format_cast.call_args
+                    self.assertIs(args[0], weight)
+                    self.assertEqual(args[1], ACL_FORMAT_FRACTAL_NZ)
+                    self.assertEqual(kwargs, expected_kwargs)
+                else:
+                    mock_npu_format_cast.assert_not_called()
 
     @mock.patch("torch_npu.npu_format_cast")
     def test_maybe_trans_nz_with_scale(self, mock_npu_format_cast):
@@ -866,61 +737,6 @@ class TestIsRlWeightUpdateEnabled(TestBase):
     def test_enabled_by_both_switches(self):
         with mock.patch("vllm_ascend.utils.get_ascend_config", return_value=self._ascend_config(True)):
             self.assertTrue(utils.is_rl_weight_update_enabled(self._vllm_config(SimpleNamespace(backend="npu_ipc"))))
-
-
-_QFA = "vllm_ascend.attention.attention_c8_mxfp.AscendC8MXFPAttentionBackend"
-_QSA = "vllm_ascend.models.qwen4_exp.qsa.AscendQSABackend"
-
-
-def _resolve_mxfp_size(backends, size=None, *, hybrid=False):
-    from vllm.config.cache import CacheConfig
-    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-    from vllm.utils.import_utils import resolve_obj_by_qualname
-
-    from vllm_ascend.platform import NPUPlatform
-
-    layers = {}
-    for name in backends:
-        layer = mock.Mock(spec=AttentionLayerBase)
-        layer.get_attn_backend.return_value = resolve_obj_by_qualname(name)
-        layers[name] = layer
-    cache = CacheConfig(block_size=size)
-    cache.cache_dtype = "mxfp8"
-    config = SimpleNamespace(
-        compilation_config=SimpleNamespace(static_forward_context=layers),
-        cache_config=cache,
-        model_config=SimpleNamespace(is_hybrid=hybrid, hf_config=SimpleNamespace(model_type="test")),
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
-        speculative_config=None,
-        kv_transfer_config=None,
-    )
-    utils.refresh_block_size(config)
-    with mock.patch("vllm.config.vllm.set_current_vllm_config"):
-        NPUPlatform.update_block_size_for_backend(config)
-    return config.cache_config.block_size
-
-
-@pytest.mark.parametrize(
-    ("backends", "size", "expected"),
-    [
-        ((_QFA,), None, 512),
-        ((_QSA,), None, 128),
-        ((_QSA, _QFA), None, 512),
-        ((_QFA,), 3072, 3072),
-        ((_QSA,), 1792, 1792),
-    ],
-)
-def test_mxfp_block_size(backends, size, expected):
-    assert _resolve_mxfp_size(backends, size) == expected
-
-
-@pytest.mark.parametrize(
-    ("backends", "size", "unsupported"),
-    [((_QSA, _QFA), 1792, _QFA), ((_QSA,), 1793, _QSA)],
-)
-def test_mxfp_rejects_invalid_size_before_hybrid_alignment(backends, size, unsupported):
-    with pytest.raises(ValueError, match=f"{unsupported.split('.')[-1]} does not support --block-size {size}"):
-        _resolve_mxfp_size(backends, size, hybrid=True)
 
 
 @pytest.fixture

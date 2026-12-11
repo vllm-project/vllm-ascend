@@ -219,6 +219,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
 
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=256
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     vllm serve "${WEIGHT_PATH}" \
@@ -229,6 +230,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
       --trust-remote-code \
       --quantization ascend \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --tensor-parallel-size 4 \
       --data-parallel-size 4 \
       --api-server-count 1 \
@@ -280,6 +282,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
       --dtype bfloat16 \
       --quantization mxfp8 \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --max-num-batched-tokens 16384 \
       --kv-cache-dtype fp8 \
       --max-num-seqs 500 \
@@ -302,6 +305,8 @@ Text requests do not require `--limit-mm-per-prompt`, but omitting this flag doe
 
 Deploying the BF16 model on Ascend A2 servers requires at least two nodes. Multi-node deployment on A3 servers without prefill–decode disaggregation is not recommended. Update `WEIGHT_PATH`, `DSPARK_WEIGHT_PATH`, and `LOG_PATH` as described in Section 3.1.
 
+Both examples set `HCCL_BUFFSIZE=1024` to use a 1024 MB buffer for expert-parallel communication. They pass `--disable-hybrid-kv-cache-manager` to use non-hybrid KV cache allocation for the 133,000-token context. See [Section 9.2.2](#922-workload-specific-tuning) for buffer tuning.
+
 Before running either node's deployment command, define the following variables in its container shell. Use the same `NODE0_IP` and `NODE1_IP` values on both nodes, set to their reachable communication IPs. Set `NETWORK_INTERFACE` to the current node's communication NIC name (for example, `eth0`); HCCL and Gloo use it directly. The commands below derive `local_ip` and `node0_ip` from these variables.
 
 ```bash
@@ -321,6 +326,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_IF_IP=$local_ip
     export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=1024
     export HCCL_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export GLOO_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -332,6 +338,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --served-model-name minimax-m3 \
       --trust-remote-code \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --tensor-parallel-size 8 \
       --enable-expert-parallel \
       --max-num-seqs 32 \
@@ -358,6 +365,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_IF_IP=$local_ip
     export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=1024
     export HCCL_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export GLOO_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -370,6 +378,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --trust-remote-code \
       --headless \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --tensor-parallel-size 8 \
       --enable-expert-parallel \
       --max-num-seqs 32 \
@@ -398,6 +407,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_IF_IP=$local_ip
     export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=1024
     export HCCL_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export GLOO_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -410,6 +420,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --trust-remote-code \
       --quantization ascend \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --tensor-parallel-size 4 \
       --enable-expert-parallel \
       --max-num-seqs 32 \
@@ -436,6 +447,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_IF_IP=$local_ip
     export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=1024
     export HCCL_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export GLOO_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -449,6 +461,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --quantization ascend \
       --headless \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --tensor-parallel-size 4 \
       --enable-expert-parallel \
       --max-num-seqs 32 \
@@ -977,6 +990,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --max-num-seqs 128 \
         --max-num-batched-tokens 32768 \
         --max-model-len 133000 \
+        --disable-hybrid-kv-cache-manager \
         --enable-expert-parallel \
         --quantization mxfp8 \
         --gpu-memory-utilization 0.92 \
@@ -1062,6 +1076,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --safetensors-load-strategy prefetch \
         --distributed-executor-backend mp \
         --max-model-len 133000 \
+        --disable-hybrid-kv-cache-manager \
         --max-num-batched-tokens 32768 \
         --trust-remote-code \
         --max-num-seqs 256 \
@@ -1256,7 +1271,7 @@ Key Parameter Descriptions:
 
 **Mooncake KV transfer configuration (`--kv-transfer-config`):**
 
-- `--disable-hybrid-kv-cache-manager` (A3 DSpark PD, both roles): Uses non-hybrid KV-cache allocation and Mooncake memory registration in Sections 5.3.1 and 5.3.2. This is a KV-transfer compatibility setting for these examples, not a general DSpark requirement.
+- Both Prefill and Decode use `--disable-hybrid-kv-cache-manager` for non-hybrid KV cache allocation with Mooncake. This applies to direct PD and pooled PD on A3 and 950DT (Sections 5.3.1 and 5.3.2) and to A3 1M PD (Section 5.4.2).
 - `"kv_connector": "MooncakeConnectorV1"`: Uses Mooncake as the KV cache transfer connector between prefill and decode nodes.
 - `"kv_role": "kv_producer"` / `"kv_consumer"`: `kv_producer` on prefill nodes, `kv_consumer` on decode nodes.
 - `"kv_port"`: Port for Mooncake KV transfer. Use different ports for prefill and decode. The verified values are A3 `36000`/`36100` and 950DT products `30000`/`26900`.
@@ -1727,6 +1742,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
       --max-num-seqs 128 \
       --max-num-batched-tokens 32768 \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --enable-expert-parallel \
       --quantization mxfp8 \
       --gpu-memory-utilization 0.92 \
@@ -1837,6 +1853,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
         --safetensors-load-strategy prefetch \
         --distributed-executor-backend mp \
         --max-model-len 133000 \
+        --disable-hybrid-kv-cache-manager \
         --max-num-batched-tokens 32768 \
         --trust-remote-code \
         --max-num-seqs 256 \
@@ -2017,7 +2034,7 @@ MiniMax-M3 supports 1M-token contexts with single-node deployment on Atlas 800I 
 
 #### 5.4.1 Single-Node Deployment
 
-The following single-node examples use the previously verified long-context deployment layouts with `FULL_DECODE_ONLY` as the graph mode.
+The single-node examples use `FULL_DECODE_ONLY` as the graph mode. All examples in Section 5.4 pass `--disable-hybrid-kv-cache-manager`. After startup, check that the reported KV cache capacity covers the configured `--max-model-len` before sending a 1M-token request.
 
 | Platform / weights | NPUs per node | TP / PP / DP | `max-model-len` | `max-num-batched-tokens` | KV cache dtype |
 | --- | --- | --- | --- | --- | --- |
@@ -2063,6 +2080,7 @@ Prepare the container and weights as described in Sections 3 and 4. Replace `<MO
         --quantization ascend \
         --block-size 128 \
         --max-model-len 1049600 \
+        --disable-hybrid-kv-cache-manager \
         --max-num-batched-tokens 8192 \
         --long-prefill-token-threshold 8192 \
         --max-num-seqs 1 \
@@ -2118,6 +2136,7 @@ Prepare the container and weights as described in Sections 3 and 4. Replace `<MO
             --dtype bfloat16 \
             --quantization mxfp8 \
             --max-model-len 1048576 \
+            --disable-hybrid-kv-cache-manager \
             --max-num-seqs 1 \
             --max-num-batched-tokens 2048 \
             --gpu-memory-utilization 0.92 \
@@ -2169,6 +2188,7 @@ Prepare the container and weights as described in Sections 3 and 4. Replace `<MO
             --dtype bfloat16 \
             --quantization mxfp8 \
             --max-model-len 1048576 \
+            --disable-hybrid-kv-cache-manager \
             --max-num-seqs 1 \
             --max-num-batched-tokens 8192 \
             --gpu-memory-utilization 0.92 \
@@ -2206,7 +2226,7 @@ This example uses three Atlas 800I A3 nodes (16 × 64GB NPUs per node) with W8A8
 
 Both roles use Model Runner V2, `--max-model-len 1049600`, `--max-num-seqs 1`, `--kv-cache-dtype auto`, FLASHCOMM1, chunked prefill, and text-only serving. Prefix caching, asynchronous scheduling, shared-expert DP, static kernels, and speculative decoding are disabled. Prefill splits the 60 layers as `30,30` and enables shared-expert multistream overlap; Decode disables that overlap.
 
-Both P and D use `--enforce-eager` with `cudagraph_mode=NONE` in this PD configuration. The earlier Decode candidate using `FULL_DECODE_ONLY` and an automatically sized KV cache failed during allocation in the tested environment. The successful configuration uses a Decode token budget and long-prefill threshold of `8`, plus an explicit KV cache budget of `47620449894` bytes (about 44.35 GiB) per worker. This is a functional long-context deployment example; tune performance separately.
+Both P and D use `--enforce-eager` with `cudagraph_mode=NONE` in this PD configuration. The earlier Decode candidate using `FULL_DECODE_ONLY` and an automatically sized KV cache failed during allocation in the tested environment. The Decode script retains a Decode token budget and long-prefill threshold of `8`, plus an explicit KV cache budget of `47620449894` bytes (about 44.35 GiB) per worker. This is a functional long-context deployment example. Tune performance separately.
 
 ##### 5.4.2.1 Preparation
 
@@ -2275,6 +2295,7 @@ The four Decode engines share one global DP group. Each process serves one DP ra
         --enable-expert-parallel \
         --seed 1024 \
         --max-model-len 1049600 \
+        --disable-hybrid-kv-cache-manager \
         --max-num-seqs 1 \
         --max-num-batched-tokens 8192 \
         --long-prefill-token-threshold 8192 \
@@ -2374,6 +2395,7 @@ The four Decode engines share one global DP group. Each process serves one DP ra
         --enable-expert-parallel \
         --seed 1024 \
         --max-model-len 1049600 \
+        --disable-hybrid-kv-cache-manager \
         --max-num-seqs 1 \
         --max-num-batched-tokens 8 \
         --long-prefill-token-threshold 8 \

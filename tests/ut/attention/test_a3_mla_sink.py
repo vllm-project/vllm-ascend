@@ -687,16 +687,15 @@ def test_dspark_does_not_read_host_lengths_when_a3_selected(dcp):
     )
     # No input buffers or DCP manager are provided: touching either fails.
     instance = SimpleNamespace(use_a3_mla_sink=True, use_flashmla=False, attn_architecture="MLA", use_dcp=dcp)
-    lengths, prefilling = method(instance, 2, 4, 8)
+    lengths = method(instance, 2, 4)
     assert lengths is None
-    assert prefilling.tolist() == [False] * 4
     # Keep the old FIA path's exact-length copy and the A5 no-copy behavior.
     instance.use_a3_mla_sink = False
     instance.use_dcp = False
     instance._proposal_host_lengths = None
     instance.input_buffers = SimpleNamespace(seq_lens=torch.tensor([17, 33, 9999, 9999]))
-    lengths, _ = method(instance, 2, 4, 8)
+    lengths = method(instance, 2, 4)
     assert lengths.tolist() == [17, 33, 0, 0]
     instance.use_flashmla = True
-    lengths, _ = method(instance, 2, 4, 8)
+    lengths = method(instance, 2, 4)
     assert lengths is None
