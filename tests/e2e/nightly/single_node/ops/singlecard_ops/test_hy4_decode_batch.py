@@ -11,9 +11,9 @@ pytest.importorskip("cann_ops_transformer")
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.hy_v4_flash import attention_backend
 from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
-from vllm_ascend.models.hy_v4_flash.attention_ops import gate_dynamic_mx_quant
-from vllm_ascend.models.hy_v4_flash.ihc import _parallel_precise_mean, fused_ihc_pre_tail
-from vllm_ascend.models.hy_v4_flash.indexpool_ops import copy_pool_keys, refresh_pages, select_pages, write_pages
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import gate_dynamic_mx_quant
+from vllm_ascend.ops.triton.hy_v4_flash.ihc import _parallel_precise_mean, fused_ihc_pre_tail
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import copy_pool_keys, refresh_pages, select_pages, write_pages
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
@@ -120,7 +120,7 @@ def test_indexer_partial_replay_preserves_live_queries(batch):
 @pytest.mark.parametrize("heads,width", [(32, 2048), (64, 512)])
 @pytest.mark.parametrize("batch", [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 32, 64, 128])
 def test_tiled_c8_replay_matches_independent_requests(batch, heads, width):
-    from vllm_ascend.models.hy_v4_flash.attention_ops import attend_compact_c8
+    from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8
 
     block_size, blocks, queries = 64, width // 64, 6
     rows = (blocks + 3) * block_size

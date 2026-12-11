@@ -42,7 +42,7 @@ def attend(query, cache, table, block_size, selected, seq_lens, sink, scale):
         and all(t.device == query.device for t in (cache, table, selected, seq_lens, sink))
     ):
         return None
-    from .sparse_catlass_kernel import paged_sparse_attention
+    from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass_kernel import paged_sparse_attention
 
     if block_size == 128:
         table = torch.stack((table * 2, table * 2 + 1), dim=-1).flatten(1)

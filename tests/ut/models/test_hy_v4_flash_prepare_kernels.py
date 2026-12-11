@@ -7,9 +7,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.models.hy_v4_flash import attention_ops as attention_ops
-from vllm_ascend.models.hy_v4_flash import cache as cache_ops
-from vllm_ascend.models.hy_v4_flash.attention_metadata import PackedC8KV
+from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as attention_ops
+from vllm_ascend.ops.triton.hy_v4_flash import cache as cache_ops
+from vllm_ascend.ops.triton.hy_v4_flash.cache import PackedC8KV
 from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
 
 pytestmark = pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="requires CPU Triton interpreter")
@@ -169,7 +169,7 @@ def test_prefill_row_entry_preserves_prompt_state(with_tables):
 @pytest.mark.parametrize("queries", [1, 6])
 def test_compact_draft_c8_rows_preserves_request_order(queries):
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-    from vllm_ascend.models.hy_v4_flash.dfly import compact_draft_c8_rows
+    from vllm_ascend.ops.triton.hy_v4_flash.dfly import compact_draft_c8_rows
 
     batch, candidates = 3, 7
     generator = torch.Generator().manual_seed(1024)
@@ -199,7 +199,7 @@ def test_compact_draft_c8_rows_preserves_request_order(queries):
 @pytest.mark.parametrize("queries", [1, 6])
 def test_compact_draft_c8_rows_shares_causal_history(queries):
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-    from vllm_ascend.models.hy_v4_flash.dfly import compact_draft_c8_rows
+    from vllm_ascend.ops.triton.hy_v4_flash.dfly import compact_draft_c8_rows
 
     batch, history = 3, 9
     candidates = history + queries

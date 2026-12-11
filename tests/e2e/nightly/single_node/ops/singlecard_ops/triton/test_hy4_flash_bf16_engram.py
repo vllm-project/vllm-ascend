@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.models.hy_v4_flash.engram_kernels import gather_flash_engram_rows, try_gather_decode_engram_rows
+from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import gather_flash_engram_rows, try_gather_decode_engram_rows
 
 
 @pytest.mark.parametrize("tokens", [1, 48])

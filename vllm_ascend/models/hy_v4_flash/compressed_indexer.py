@@ -15,13 +15,18 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
+from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as triton_ops
+from vllm_ascend.ops.triton.hy_v4_flash import indexpool_ops
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
+    MAX_FUSED_INDEXPOOL_ROWS,
+    is_decode_batch,
+    native_indexpool_rope,
+    reuse_prefill_metadata,
+)
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import BUDGET, INDEX_DIM, RATIO
+from vllm_ascend.ops.triton.hy_v4_flash.rope import apply_indexpool_rope_factors, make_indexpool_rope_factors
 
-from . import attention_ops as triton_ops
-from . import indexpool_ops
 from .attention_metadata import get_flash_attention_metadata
-from .attention_ops import MAX_FUSED_INDEXPOOL_ROWS, is_decode_batch, native_indexpool_rope, reuse_prefill_metadata
-from .indexpool_ops import BUDGET, INDEX_DIM, RATIO
-from .rope import apply_indexpool_rope_factors, make_indexpool_rope_factors
 
 logger = init_logger_ascend(__name__)
 

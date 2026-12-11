@@ -11,13 +11,13 @@ pytest.importorskip("cann_ops_transformer")
 
 from vllm_ascend.device.device_config import is_950  # noqa: E402
 from vllm_ascend.hisparse.c8 import dequantize_c8_rows  # noqa: E402
-from vllm_ascend.models.hy_v4_flash.attention_ops import attend_compact_c8  # noqa: E402
 from vllm_ascend.models.hy_v4_flash.compressed_indexer import (  # noqa: E402
     pack_c8_li_rows,
     prepare_tail,
     select_many_c8,
 )
-from vllm_ascend.models.hy_v4_flash.indexpool_ops import (  # noqa: E402
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8  # noqa: E402
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import (  # noqa: E402
     copy_pool_keys,
     refresh_pages,
     select_pages,
@@ -82,7 +82,7 @@ def test_c8_graph_replay_matches_fp32_attention(rows, heads, width):
 )
 def test_catlass_paged_attention_matches_fp32(monkeypatch, batch, queries, causal, length):
     pytest.importorskip("catlass")
-    from vllm_ascend.models.hy_v4_flash.sparse_catlass_kernel import paged_sparse_attention
+    from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass_kernel import paged_sparse_attention
 
     rows = batch * queries
     pages = length // 64
@@ -104,7 +104,7 @@ def test_catlass_paged_attention_matches_fp32(monkeypatch, batch, queries, causa
     sinks = torch.linspace(-1, 2, 32)
     scale = 576**-0.5
     if causal:
-        from vllm_ascend.models.hy_v4_flash import sparse_catlass_decode
+        from vllm_ascend.ops.catlass.hy_v4_flash import sparse_catlass_decode
 
         monkeypatch.setattr(
             sparse_catlass_decode, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_decode_catlass=True)
@@ -311,7 +311,7 @@ def test_lic8_topk_matches_bf16_with_a_separated_cutoff():
 @pytest.mark.parametrize("per_request", [False, True])
 def test_gather_paged_field_matches_dense_rows(rows, per_request):
     from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
-    from vllm_ascend.models.hy_v4_flash.cache import cache_slots
+    from vllm_ascend.ops.triton.hy_v4_flash.cache import cache_slots
 
     cache = torch.randint(256, (2048, 1000), dtype=torch.uint8, device="npu")
     shape = (2, rows // 2) if per_request else (rows,)

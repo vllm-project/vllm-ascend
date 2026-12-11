@@ -18,7 +18,7 @@ Triton implementations live in `ops/triton`. HY4-specific kernels live with the 
 
 ## HY4 Flash on Ascend 950DT
 
-The model-specific kernels live in [engram_kernels.py](../../../models/hy_v4_flash/engram_kernels.py).
+The model-specific kernels live in [engram_kernels.py](../hy_v4_flash/engram_kernels.py).
 HY4 keeps table ownership and checkpoint loading in its model layer. The
 worker schedules native BF16 host lookup and owns the pinned buffers until
 the device has consumed them. The model uses the V4.1 host registration

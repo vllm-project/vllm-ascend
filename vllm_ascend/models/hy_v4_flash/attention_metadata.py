@@ -6,7 +6,6 @@ from bisect import bisect_right
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import NamedTuple
 
 import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -67,13 +66,6 @@ def flash_request_fields(meta, precise_decode):
     if cache is not None:
         cache[key] = (sources, fields)
     return fields
-
-
-class PackedC8KV(NamedTuple):
-    """Stable-packed BF16 [query, candidate, 576] KV with its invalid mask."""
-
-    values: torch.Tensor
-    mask: torch.Tensor
 
 
 @dataclass(frozen=True, eq=False)

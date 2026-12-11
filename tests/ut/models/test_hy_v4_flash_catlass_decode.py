@@ -10,8 +10,8 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from vllm_ascend.models.hy_v4_flash import sparse_catlass_decode as decode
-from vllm_ascend.models.hy_v4_flash.sparse_catlass_compile import compile_kernel
+from vllm_ascend.ops.catlass.hy_v4_flash import sparse_catlass_decode as decode
+from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass_compile import compile_kernel
 
 
 class DeviceView:
@@ -77,7 +77,7 @@ def test_swa_and_other_heads_keep_existing_backend(monkeypatch, heads, width):
 
 
 def test_compile_lock_releases_after_failure(tmp_path, monkeypatch):
-    from vllm_ascend.models.hy_v4_flash import sparse_catlass_compile as compilation
+    from vllm_ascend.ops.catlass.hy_v4_flash import sparse_catlass_compile as compilation
 
     monkeypatch.setattr(compilation.tempfile, "gettempdir", lambda: str(tmp_path))
 
@@ -102,7 +102,7 @@ def _compile_worker(queue, ready, release, wait):
 
 
 def test_compilation_is_serialized_between_processes(tmp_path, monkeypatch):
-    from vllm_ascend.models.hy_v4_flash import sparse_catlass_compile as compilation
+    from vllm_ascend.ops.catlass.hy_v4_flash import sparse_catlass_compile as compilation
 
     monkeypatch.setattr(compilation.tempfile, "gettempdir", lambda: str(tmp_path))
     ctx = multiprocessing.get_context("fork")

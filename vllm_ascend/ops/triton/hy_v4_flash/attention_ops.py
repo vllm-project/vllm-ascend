@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HY4 Flash attention ops."""
 
+from __future__ import annotations
+
 from functools import lru_cache
-from typing import TypeGuard
+from typing import TYPE_CHECKING, TypeGuard
 
 import torch
 import torch_npu
@@ -13,11 +15,13 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows
+from vllm_ascend.ops.triton.hy_v4_flash import cache, indexpool_ops
+from vllm_ascend.ops.triton.hy_v4_flash.cache import PackedC8KV
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
-from . import cache, indexpool_ops
-from .attention_metadata import FlashAttentionMetadata, PackedC8KV
-from .config import uses_decode_fusions as uses_decode_fusions
+if TYPE_CHECKING:
+    from vllm_ascend.models.hy_v4_flash.attention_metadata import FlashAttentionMetadata
+
 
 gather_c8_qk = cache.gather_c8_qk
 gather_c8_rows = cache.gather_c8_rows
@@ -322,7 +326,7 @@ def native_rms_norm(value, norm):
 
 def _fia_kv_inputs(query, selected, kv):
     """Adapt legacy and stable-packed C8 layouts to the original FIA ABI."""
-    from .cache import compact_kv_rows
+    from vllm_ascend.ops.triton.hy_v4_flash.cache import compact_kv_rows
 
     if isinstance(kv, PackedC8KV):
         keys = kv.values.to(query.dtype)
@@ -434,7 +438,7 @@ def native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True)
     """Map HY4's even/odd input to CANN half layout and retain its output order."""
     layout = None
     if fuse_layout:
-        from .rope import pack_rope_inputs
+        from vllm_ascend.ops.triton.hy_v4_flash.rope import pack_rope_inputs
 
         layout = pack_rope_inputs(even, odd, cos, sin)
     if layout is None:
@@ -454,7 +458,7 @@ def native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True)
         rotary_mode="half",
     ).reshape_as(packed)
     if fuse_layout and torch.npu.is_current_stream_capturing():
-        from .rope import pack_indexpool_rope_output
+        from vllm_ascend.ops.triton.hy_v4_flash.rope import pack_indexpool_rope_output
 
         return pack_indexpool_rope_output(nope, rotated)
     return torch.cat((nope, rotated.to(dtype)), -1)
@@ -841,7 +845,7 @@ C8_DENSE_MAX_QUERIES = 8192
 
 def _pack_c8_pages(cache, block_table, block_size, num_pages):
     if HAS_TRITON and 0 < num_pages <= block_table.numel():
-        from .cache import copy_paged_cache_lanes, supports_paged_cache_copy
+        from vllm_ascend.ops.triton.hy_v4_flash.cache import copy_paged_cache_lanes, supports_paged_cache_copy
 
         if supports_paged_cache_copy(cache, block_table, block_size):
             packed = copy_paged_cache_lanes(cache, block_table, num_pages * block_size, 0, C8_ROW_BYTES)
@@ -992,7 +996,7 @@ def _prepare_banded_c8(cache, block_table, block_size, seq_len):
         and block_table.dtype in (torch.int32, torch.int64)
         and 0 < num_pages <= block_table.numel()
     ):
-        from .cache import read_c8_banded
+        from vllm_ascend.ops.triton.hy_v4_flash.cache import read_c8_banded
 
         return read_c8_banded(cache, block_table, block_size, seq_len)
 

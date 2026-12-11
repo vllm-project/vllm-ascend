@@ -10,14 +10,16 @@ from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe import GateLinear
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.models.hy_v4_flash.nvidia.moe import HYV4FlashMoE
-from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_decode_batch, is_prefill_batch
+from vllm_ascend.ops.triton.hy_v4_flash.moe import _mask_local_experts as _mask_local_experts
+from vllm_ascend.ops.triton.hy_v4_flash.moe import mask_local_experts as mask_local_experts
 
 from .attention_metadata import get_flash_attention_metadata
-from .attention_ops import is_decode_batch, is_prefill_batch
 from .config import uses_eager_prefill_fusions, uses_prefill_ops
 
 ROUTER_TILE_ROWS = 64
@@ -180,29 +182,3 @@ class _FlashLocalExpertWeightMask:
     @staticmethod
     def apply(expert_map, ids, weights, *, dtype):
         return mask_local_experts(expert_map, ids, weights, dtype=dtype)
-
-
-@triton.jit(do_not_specialize=["elements"])
-def _mask_local_experts(expert_map, ids, weights, output, elements, EXPERTS: tl.constexpr, BLOCK: tl.constexpr):
-    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    valid = index < elements
-    expert = tl.load(ids + index, valid, other=0).to(tl.int32)
-    expert = tl.where(expert < 0, expert + EXPERTS, expert)
-    local = tl.load(expert_map + expert, valid, other=-1)
-    weight = tl.load(weights + index, valid, other=0)
-    tl.store(output + index, weight * (local != -1).to(weight.dtype), valid)
-
-
-def mask_local_experts(expert_map, ids, weights, *, dtype=None):
-    output = torch.empty_like(weights, dtype=dtype)
-    block = 1024
-    _mask_local_experts[(triton.cdiv(ids.numel(), block),)](
-        expert_map,
-        ids,
-        weights,
-        output,
-        ids.numel(),
-        expert_map.numel(),
-        block,
-    )
-    return output

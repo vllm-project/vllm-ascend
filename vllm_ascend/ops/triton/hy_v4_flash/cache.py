@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HY4 Flash cache."""
 
+from typing import NamedTuple
+
 import torch
 from torch.nn.functional import pad
 from vllm.triton_utils import HAS_TRITON, tl, triton
@@ -9,9 +11,14 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows, pack_c8_components
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import INDEX_DIM, copy_pool_keys
 
-from .attention_metadata import PackedC8KV
-from .indexpool_ops import INDEX_DIM, copy_pool_keys
+
+class PackedC8KV(NamedTuple):
+    """Stable-packed BF16 [query, candidate, 576] KV with its invalid mask."""
+
+    values: torch.Tensor
+    mask: torch.Tensor
 
 
 def compact_kv_rows(selected, nope, rope):
@@ -1090,6 +1097,7 @@ def gather_compact_c8_batch(cache, block_table, block_size, positions, queries_p
     Retain the single-request reader for unsupported layouts or oversized rows.
     Existing FP32 dequantization and the final BF16 store stay unchanged.
     """
+
     queries, candidates = positions.shape
     values, mask = output
     if queries_per_request <= 0 or queries % queries_per_request or block_table.ndim != 2:

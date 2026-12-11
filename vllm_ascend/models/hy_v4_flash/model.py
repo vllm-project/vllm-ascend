@@ -23,11 +23,17 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_prefill_batch
 
 from .attention import AscendHYV4FlashAttention, FlashAttentionBackend
 from .attention_metadata import get_flash_attention_metadata
-from .attention_ops import is_prefill_batch
-from .config import has_cann_prefill_operators, is_decode_consumer, uses_eager_prefill_fusions, uses_prefill_ops
+from .config import (
+    has_cann_prefill_operators,
+    is_decode_consumer,
+    uses_decode_fusions,
+    uses_eager_prefill_fusions,
+    uses_prefill_ops,
+)
 from .engram import FlashEngram, FlashNgramHashState
 from .ihc import FlashHCHeadLayer, FlashHCLayer
 from .moe import AscendFlashMoE
@@ -171,8 +177,10 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
         self.defer_reduction = False
         self.ihc_attn_boundary = self.ihc_mlp_boundary = None
         parallel = vllm_config.parallel_config
+        self._use_mega_mhc_decode = uses_decode_fusions(vllm_config)
+        self._use_mega_mhc_prefill = uses_eager_prefill_fusions(vllm_config)
         self._use_mega_mhc = (
-            uses_eager_prefill_fusions(vllm_config)
+            (self._use_mega_mhc_decode or self._use_mega_mhc_prefill)
             and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
             and config.enable_ihc
             and config.hidden_size == 3072
@@ -281,9 +289,8 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
             hc_pre_eps=pre.hc_eps,
             hc_post_scale=pre.magnitude,
         )
-        # MegaMHC adds hc_pre_eps only to the pre gate. HY4's two-scale
-        # iHC also adds hc_eps to the post gate before the next residual.
-        return hidden_states, post.squeeze(-1).add_(pre.hc_eps), residual
+        # MegaMHC adds epsilon to pre gates only; HY4 also offsets post gates.
+        return hidden_states, post.squeeze(-1) + pre.hc_eps, residual
 
     def _finish_mega_mhc_mlp(self, positions, hidden_states, post_gates, residual):
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
@@ -295,22 +302,33 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
             self.hc_mlp_layer.hc_pre,
             self.post_attention_layernorm,
         )
-        logger.info_once("HYV4 Prefill uses CANN MegaMHC for the attention-to-MLP boundary.")
+        logger.info_once("HYV4 Flash uses CANN MegaMHC for the attention-to-MLP boundary.")
         return self.mlp(hidden_states), residual, post_gates
 
-    def _has_mega_mhc_prefill(self):
+    def _has_mega_mhc_batch(self):
         if self.sequence_parallel or self._mega_mhc_params is None:
+            return False
+        meta = get_flash_attention_metadata(self.self_attn.layer_name)
+        return (
+            getattr(self, "_use_mega_mhc_decode", False)
+            and meta is not None
+            and meta.decode_seq_lens is not None
+            and not is_prefill_batch(meta)
+        )
+
+    def _has_mega_mhc_prefill(self):
+        if not getattr(self, "_use_mega_mhc_prefill", False) or self.sequence_parallel or self._mega_mhc_params is None:
             return False
         return is_prefill_batch(get_flash_attention_metadata(self.self_attn.layer_name))
 
     def _can_use_mega_mhc(self, hidden_states):
         return (
             hidden_states.ndim == 3
-            and hidden_states.shape[0] >= 2048
+            and hidden_states.shape[0] >= 1
             and hidden_states.shape[1:] == (4, 3072)
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.is_contiguous()
-            and self._has_mega_mhc_prefill()
+            and (self._has_mega_mhc_batch() or (hidden_states.shape[0] >= 2048 and self._has_mega_mhc_prefill()))
         )
 
     def _forward_ihc(self, positions, hidden_states):
@@ -497,8 +515,11 @@ class AscendHYV4FlashModel(HYV4FlashModel):
             hashes = self._prepare_engram_hashes(input_ids, lookback_token_ids, layer_name)
         cross_layer_mega_mhc = (
             not self.pipeline_parallel
-            and hidden.shape[0] >= 2048
-            and self.layers[self.start_layer]._has_mega_mhc_prefill()
+            and hidden.shape[0] >= 1
+            and (
+                self.layers[self.start_layer]._has_mega_mhc_batch()
+                or (hidden.shape[0] >= 2048 and self.layers[self.start_layer]._has_mega_mhc_prefill())
+            )
         )
         pending = None
         for layer_index in range(self.start_layer, self.end_layer):
@@ -517,7 +538,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                     layer.hc_attn_layer.hc_pre,
                     layer.input_layernorm,
                 )
-                logger.info_once("HYV4 Prefill uses cross-layer CANN MegaMHC boundaries.")
+                logger.info_once("HYV4 Flash uses cross-layer CANN MegaMHC boundaries.")
             elif cross_layer_mega_mhc and layer._can_use_mega_mhc(hidden):
                 attention = layer._prepare_mega_mhc_attention(hidden)
             else:

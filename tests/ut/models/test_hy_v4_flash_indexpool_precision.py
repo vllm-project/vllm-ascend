@@ -5,8 +5,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.models.hy_v4_flash import attention, compressed_indexer, indexpool_ops
-from vllm_ascend.models.hy_v4_flash.indexpool_ops import pooled_keys, select_pool_candidates
+from vllm_ascend.models.hy_v4_flash import attention, compressed_indexer
+from vllm_ascend.ops.triton.hy_v4_flash import indexpool_ops
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import pooled_keys, select_pool_candidates
 
 
 @pytest.mark.parametrize("tp_size,rank", [(2, 0), (2, 1), (4, 0), (4, 1), (4, 2), (4, 3)])

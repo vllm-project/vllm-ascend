@@ -30,7 +30,7 @@ Prefill and Decode services. Update model, source and CANN paths for your host.
 Mooncake's `kv_connector_extra_config.ascend_local_comm_res_path` must point
 to that host's per-device transport descriptors. Start the PD proxy separately.
 
-For native CPU Engram lookup, compile `engram_row_lookup_cpu.cpp` with
+For native CPU Engram lookup, compile `vllm_ascend/ops/cpu/engram_row_lookup_cpu.cpp` with
 `g++ -O3 -std=c++17 -shared -fPIC -fvisibility=hidden` and install the resulting
 `engram_row_lookup_cpu.so` beside its source before starting workers.
 Platform wheels can include a prebuilt library. Source-only wheels include the

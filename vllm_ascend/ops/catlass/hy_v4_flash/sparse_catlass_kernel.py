@@ -18,7 +18,7 @@ import torch
 import torch_npu
 from catlass.tla.runtime import from_dlpack
 
-from .sparse_catlass_compile import compile_kernel
+from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass_compile import compile_kernel
 
 
 def _vector_layout(count, stride):
@@ -1326,6 +1326,7 @@ def _mode2_query_range(
     trim_visible=None,
     full_history: tla.Constexpr[bool] = False,
 ):
+    # Keep query traversal, record prefetch and the online QK/softmax/PV pipeline together.
     m = Q_ROWS
     rows = m // 2
     cache_mode = tla.Int32(4 if bypass_kv_cache else 0)

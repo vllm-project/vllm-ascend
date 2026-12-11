@@ -30,9 +30,9 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_decode_batch, is_prefill_batch
 
 from .attention_metadata import get_flash_attention_metadata
-from .attention_ops import is_decode_batch, is_prefill_batch
 from .config import is_decode_consumer, uses_decode_fusions, uses_prefill_ops
 
 _CANN_ENGRAM_MAX_TOKENS = 512
@@ -283,7 +283,7 @@ class FlashNgramHashState(UpstreamFlashNgramHashState):
             and self.primes.shape[-1] == 8
             and all(t.is_contiguous() for t in (input_ids, lookback, output))
         ):
-            from .engram_kernels import flash_prefill_hash
+            from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import flash_prefill_hash
 
             flash_prefill_hash(
                 input_ids,
@@ -667,8 +667,7 @@ class FlashEmbedding(nn.Module):
             return self._prefetch_int8(hashes)
 
         from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
-
-        from .engram_kernels import gather_flash_engram_rows
+        from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import gather_flash_engram_rows
 
         weight = self._host_buffers["weight"]
         scale = self._host_buffers.get("weight_scale_inv") if self.fp8 else None
@@ -905,7 +904,7 @@ class FlashEngram(nn.Module):
             or projections[0].stride() != ((self.hc_mult + 1) * self.hidden_size, 1)
         ):
             return None
-        from .engram_kernels import fused_norm_dot_gates
+        from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import fused_norm_dot_gates
 
         return fused_norm_dot_gates(
             projections[0], hidden, self._decode_gate_key_gamma, self._decode_gate_query_gamma, *self._decode_gate_eps
@@ -962,7 +961,7 @@ class FlashEngram(nn.Module):
             and self._lookup_gamma.device == hidden.device
         )
         if use_fused:
-            from . import engram_kernels
+            from vllm_ascend.ops.triton.hy_v4_flash import engram_kernels
 
         gamma = (
             self._lookup_gamma
@@ -993,7 +992,7 @@ class FlashEngram(nn.Module):
             else _engram_inverse_rms(x, gamma[0], eps, self.use_cann_inverse_rms, layer_name=self.metadata_layer_name)
         )
         if use_lookup_kernel and (inverse is None or (inverse.dtype == torch.float32 and inverse.is_contiguous())):
-            from .engram_kernels import apply_lookup_norm
+            from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import apply_lookup_norm
 
             x = apply_lookup_norm(x, gamma, hidden.dtype, eps, inverse=inverse)
         else:
@@ -1127,7 +1126,11 @@ class FlashEngram(nn.Module):
         return hidden + result.masked_fill((hashes < 0).all(-1)[:, None, None], 0)
 
     def _forward_decode(self, hidden, hashes, embedding_rows=None):
-        from .engram_kernels import fused_lookup_norm, fused_norm_dot_gate, fused_residual
+        from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import (
+            fused_lookup_norm,
+            fused_norm_dot_gate,
+            fused_residual,
+        )
 
         rows = self.multi_head_embedding(hashes) if embedding_rows is None else embedding_rows
         eps = torch.finfo(torch.float32).eps

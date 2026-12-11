@@ -13,14 +13,14 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.models.hy_v4_flash.engram_kernels import (
+from vllm_ascend.ops.triton.engram_gate import fused_engram_gate
+from vllm_ascend.ops.triton.engram_gate_a3 import fused_engram_gate_a3
+from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import (
     engram_gate_epilogue,
     engram_gate_residual,
     engram_gates,
     engram_residual,
 )
-from vllm_ascend.ops.triton.engram_gate import fused_engram_gate
-from vllm_ascend.ops.triton.engram_gate_a3 import fused_engram_gate_a3
 
 INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
 

@@ -103,7 +103,7 @@ def test_native_context_receives_own_cache_group_metadata(layer_context, monkeyp
 
 
 def test_indexpool_encoding_selects_own_layer(layer_context, monkeypatch):
-    from vllm_ascend.models.hy_v4_flash import indexpool_ops
+    from vllm_ascend.ops.triton.hy_v4_flash import indexpool_ops
 
     pool = attention.FlashIndexPool.__new__(attention.FlashIndexPool)
     torch.nn.Module.__init__(pool)

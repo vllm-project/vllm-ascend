@@ -19,7 +19,7 @@ def validate_backend() -> None:
     if not is_950() or not get_ascend_config().enable_sparse_prefill_catlass:
         return
     try:
-        from . import sparse_catlass_kernel as kernel
+        from vllm_ascend.ops.catlass.hy_v4_flash import sparse_catlass_kernel as kernel
     except (ImportError, OSError) as exc:
         raise RuntimeError(
             "enable_sparse_prefill_catlass requires ascend-catlass 2.3.0 in the HY4 producer environment. "
@@ -66,7 +66,7 @@ def _kv_length(device, seq_len):
 
 
 def attend(query, cache, table, selected, seq_len, sink, scale, block_size=64):
-    from .sparse_catlass_kernel import paged_sparse_attention
+    from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass_kernel import paged_sparse_attention
 
     pages = (seq_len + 63) // 64
     if block_size == 128:

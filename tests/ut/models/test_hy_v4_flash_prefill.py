@@ -10,9 +10,10 @@ import pytest
 import torch
 
 from vllm_ascend.hisparse.c8 import pack_c8_components
-from vllm_ascend.models.hy_v4_flash import attention, attention_backend, attention_metadata, attention_ops
-from vllm_ascend.models.hy_v4_flash import cache as hy4_cache
+from vllm_ascend.models.hy_v4_flash import attention, attention_backend, attention_metadata
 from vllm_ascend.models.hy_v4_flash import config as hy4_config
+from vllm_ascend.ops.triton.hy_v4_flash import attention_ops
+from vllm_ascend.ops.triton.hy_v4_flash import cache as hy4_cache
 
 
 @pytest.mark.parametrize("block_size", [64, 128])
@@ -328,7 +329,7 @@ def test_banded_heads_use_native_call_with_sink_correction(monkeypatch, heads):
 def test_split_window_sink_kernel_writes_each_head_slice():
     if not attention_ops.HAS_TRITON or not attention_ops.is_950():
         pytest.skip("requires the 950 Triton sink path")
-    from vllm_ascend.models.hy_v4_flash.attention_ops import _write_window_output
+    from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import _write_window_output
 
     tokens, heads = 35, 16
     generator = torch.Generator().manual_seed(19)
@@ -397,7 +398,7 @@ def test_sparse_kv_preserves_logical_page_order(monkeypatch, heads, queries, lay
 def test_pack_prefill_attention_projections_with_tp1_heads(heads):
     if not attention_ops.HAS_TRITON or not attention_ops.is_950():
         pytest.skip("requires Ascend 950 Triton")
-    from vllm_ascend.models.hy_v4_flash.attention_ops import pack_attention_projections
+    from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import pack_attention_projections
 
     generator = torch.Generator().manual_seed(27)
     rows = 515
