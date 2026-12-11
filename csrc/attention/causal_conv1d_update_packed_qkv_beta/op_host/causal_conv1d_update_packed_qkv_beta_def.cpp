@@ -39,7 +39,6 @@ public:
             .NeedCheckSupportFlag(false)
             .ExtendCfgInfo("opFile.value", "causal_conv1d_update_packed_qkv_beta_apt");
         this->AICore().AddConfig("ascend910_93", config);
-        this->AICore().AddConfig("ascend950", config);
     }
 };
 OP_ADD(CausalConv1dUpdatePackedQkvBeta);

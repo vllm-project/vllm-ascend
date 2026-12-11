@@ -41,12 +41,9 @@ static ge::graphStatus TilePackedConv1d(gert::TilingContext* context)
     }
 
     const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-    const auto soc = platform.GetSocVersion();
-    const bool isA3 = soc == platform_ascendc::SocVersion::ASCEND910_93;
     const auto tp = receivedShape.GetDim(0);
-    if ((!isA3 && soc != platform_ascendc::SocVersion::ASCEND950) ||
-        (tp != 8 && !(isA3 && tp == 16)) || (*width != 4 && *width != 8)) {
-        OP_LOGE(context->GetNodeName(), "Unsupported SoC, local TP or query width.");
+    if ((tp != 8 && tp != 16) || (*width != 4 && *width != 8)) {
+        OP_LOGE(context->GetNodeName(), "Unsupported local TP or query width.");
         return ge::GRAPH_FAILED;
     }
 
@@ -56,7 +53,7 @@ static ge::graphStatus TilePackedConv1d(gert::TilingContext* context)
     const auto capacity = receivedShape.GetDim(1);
     const auto stateBlocks = stateShape.GetDim(0);
     const auto stateSlots = stateShape.GetDim(1);
-    const int64_t maxVectorCores = isA3 ? 48 : 64;
+    constexpr int64_t maxVectorCores = 48;
     const int64_t availableCores = platform.GetCoreNumAiv();
     if (batch <= 0 || batch > maxInt / tilesPerRequest || capacity <= 0 || capacity > maxInt ||
         stateSlots < *width + 2 || stateSlots > maxInt || stateBlocks < 0 || stateBlocks > maxInt ||

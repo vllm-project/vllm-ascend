@@ -7,7 +7,7 @@
 #include <limits>
 #include <tuple>
 
-#include "aclnn_torch_adapter/op_api_common.h"
+#include "../../aclnn_torch_adapter/op_api_common.h"
 #include "causal_conv1d_update_packed_qkv_beta_meta.h"
 
 namespace vllm_ascend {

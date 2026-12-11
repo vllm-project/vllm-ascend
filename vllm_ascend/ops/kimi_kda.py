@@ -35,6 +35,8 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     record_attention_compute_start,
@@ -70,6 +72,8 @@ else:
 
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
+_PACKED_CONV_MODEL_SHAPE = (96, 128, 4)  # Number of heads, head dimension, convolution window.
+_PACKED_CONV_LOCAL_TP_SIZES = (8, 16)
 _F_PROJ_SHARD_ID = 1
 _KDA_BFG_STREAM: torch.npu.Stream | None = None
 
@@ -294,6 +298,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self.uses_mixed_projection = uses_mixed_projection
         self._ascend_kda_state_copy = None
         self.qkv_layout: KDAInputProjectionTPLayout | None = None
+        self._packed_conv_eligible = False
         fine_tp = getattr(vllm_config, "additional_config", {}).get("finegrained_tp_config", {})
         qkv_size = int(fine_tp.get("qkv_iproj_tensor_parallel_size", 1))
         gate_size = int(fine_tp.get("gproj_tensor_parallel_size", 1))
@@ -355,6 +360,15 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )
             self.qkv_layout = KDAInputProjectionTPLayout(qkv_group, self.num_heads, self.head_dim)
             self.gate_layout = KDAInputProjectionTPLayout(gate_group, self.num_heads, self.head_dim)
+            # The packed weight is made contiguous in the model dtype at load time.
+            self._packed_conv_eligible = (
+                self.use_recoverssm
+                and (self.num_heads, self.head_dim, self.conv_size) == _PACKED_CONV_MODEL_SHAPE
+                and self.model_config.dtype == torch.bfloat16
+                and self.num_spec + 1 in (4, 8)
+                and get_ascend_device_type() == AscendDeviceType.A3
+                and self.qkv_layout.size in _PACKED_CONV_LOCAL_TP_SIZES
+            )
         elif uses_mixed_projection:
             # vLLM 0.27 packs all KDA input projections into one linear.  A
             # QuaRot checkpoint instead stores q/k/v as W8A8 and keeps B/F/G
@@ -550,23 +564,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 received.record_stream(main)
             else:
                 received = layout.all_to_all(packed_qkv_beta)
-            if (
-                self.use_recoverssm
-                and self.num_heads == 96
-                and layout.head_dim == 128
-                and (
-                    layout.size == 8
-                    or (
-                        layout.size == 16
-                        and get_current_hardware_profile().supports(HardwareCapability.KDA_PACKED_CONV_LOCAL_TP16)
-                    )
-                )
-                and self.num_spec + 1 in (4, 8)
-                and hasattr(torch.ops._C_ascend, "causal_conv1d_update_packed_qkv_beta")
-            ):
-                received_for_conv = received.view(
-                    layout.size, capacity, 3 * layout.heads * layout.head_dim + layout.heads
-                )
+            if self._packed_conv_eligible and hasattr(torch.ops._C_ascend, "causal_conv1d_update_packed_qkv_beta"):
+                received_for_conv = received.view(layout.size, capacity, 3 * layout.width + layout.heads)
             else:
                 qkv, beta = layout.restore_qkv_beta(received, capacity)
         else:
@@ -954,24 +953,21 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 and attn_metadata.num_prefills == 0
                 and attn_metadata.num_decodes == 0
                 and num_actual_tokens > 0
-                and (spec_conv_meta.num_accepted_tokens is not None)
             ):
                 max_query_len = self.num_spec + 1
+                channels = 3 * self.qkv_layout.num_heads * self.qkv_layout.head_dim
                 cache_indices = spec_conv_meta.cache_indices
                 if cache_indices.ndim == 2:
                     cache_indices = cache_indices[:, 0]
                 qsl = spec_conv_meta.query_start_loc
                 accepted = spec_conv_meta.num_accepted_tokens
                 if (
-                    packed_qkv_beta.dtype == conv_weights_t.dtype == conv_state.dtype == torch.bfloat16
-                    and packed_qkv_beta.is_contiguous()
-                    and conv_weights_t.is_contiguous()
-                    and conv_weights_t.shape == (4, 36864)
+                    packed_qkv_beta.dtype == conv_state.dtype == torch.bfloat16
                     and conv_state.ndim == 3
-                    and conv_state.shape[2] == 36864
+                    and conv_state.shape[2] == channels
                     and conv_state.shape[1] >= max_query_len + 2
                     and conv_state.stride(2) == 1
-                    and conv_state.stride(1) == 36864
+                    and conv_state.stride(1) == channels
                     and conv_state.stride(0) % 16 == 0
                     and qsl.is_contiguous()
                     and accepted.is_contiguous()

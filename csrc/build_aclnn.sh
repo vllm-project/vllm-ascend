@@ -217,7 +217,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "grouped_matmul_situ_quant"
         "indexer_compress_epilog_v2"
         "attn_res_fwd"
-        "causal_conv1d_update_packed_qkv_beta"
         "chunk_fwd_o_vllm"
         "k2q_csr"
         "qsa_union_inputs"
