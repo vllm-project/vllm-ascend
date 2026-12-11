@@ -59,6 +59,7 @@ from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionLayer
 from vllm.model_executor.offloader.base import get_offloader, set_offloader
 from vllm.sequence import IntermediateTensors
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.import_utils import LazyLoader
 from vllm.utils.math_utils import cdiv, round_up
@@ -120,6 +121,7 @@ from vllm.v1.worker.utils import (
 )
 
 # yapf: enable
+from vllm_ascend import envs as ascend_envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
@@ -419,6 +421,14 @@ class NPUModelRunner(GPUModelRunner):
         self.dp_rank = vllm_config.parallel_config.data_parallel_rank
 
         self.sampler = AscendSampler()
+        self.use_mrv2_seeded_sampling = ascend_envs.VLLM_ASCEND_MRV2_SEEDED_SAMPLING
+        if self.use_mrv2_seeded_sampling and (
+            not HAS_TRITON or envs.VLLM_BATCH_INVARIANT or self.speculative_config is not None
+        ):
+            raise ValueError(
+                "VLLM_ASCEND_MRV2_SEEDED_SAMPLING requires Triton and is incompatible with "
+                "batch-invariant sampling and speculative decoding."
+            )
         self.attn_state: AscendAttentionState | None = None
 
         # Ascend-specific configurations
@@ -3056,6 +3066,10 @@ class NPUModelRunner(GPUModelRunner):
         if spec_decode_metadata is None:
             if lmhead_tp_enable() and logits is not None:
                 logits = logits[: self.input_batch.num_reqs]
+            if self.use_mrv2_seeded_sampling and sampling_metadata.generators:
+                return self.sampler.sample_with_positions(
+                    logits, sampling_metadata, self.positions[self.logits_indices]
+                )
             return self.sampler(
                 logits=logits,
                 sampling_metadata=sampling_metadata,
@@ -3116,10 +3130,13 @@ class NPUModelRunner(GPUModelRunner):
 
         # TODO: implement PR 28597 from vllm
         discard_sampled_tokens_req_indices = self.discard_request_indices.np[: self.num_discarded_requests]
-        for i in discard_sampled_tokens_req_indices:
-            gen = self.input_batch.generators.get(int(i))
-            if gen is not None:
-                gen.set_offset(gen.get_offset() - 4)
+        # The shared sampler is keyed by position and does not advance the
+        # per-request torch generators when a partial prefill is discarded.
+        if not self.use_mrv2_seeded_sampling:
+            for i in discard_sampled_tokens_req_indices:
+                gen = self.input_batch.generators.get(int(i))
+                if gen is not None:
+                    gen.set_offset(gen.get_offset() - 4)
 
         # Copy some objects so they don't get modified after returning.
         # This is important when using async scheduling.

@@ -20,6 +20,7 @@ from torch import nn
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormGated
 
+from vllm_ascend import envs
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
 from vllm_ascend.utils import enable_custom_op
@@ -57,6 +58,7 @@ class AscendRMSNorm(RMSNorm):
         vllm_config = get_current_vllm_config()
         self.bias = None
         self.bias_loaded = False
+        self.use_unfused_add_rms_norm = envs.VLLM_ASCEND_UNFUSED_ADD_RMS_NORM
 
         # quantization with anti_method m4 will generate none-zero norm bias
         quant_description = getattr(getattr(vllm_config, "quant_config", None), "quant_description", None) or {}
@@ -86,6 +88,14 @@ class AscendRMSNorm(RMSNorm):
         import torch_npu
 
         if residual is not None:
+            if self.use_unfused_add_rms_norm:
+                from vllm_ascend.batch_invariant import add_rms_norm
+
+                x, _, residual = add_rms_norm(x, residual, self.weight, self.variance_epsilon)
+                if self.bias_loaded:
+                    x.add_(self.bias)
+                return x, residual
+
             import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401, PLC0415
 
             enable_custom_op()

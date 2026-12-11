@@ -32,6 +32,7 @@ from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
@@ -52,6 +53,8 @@ from vllm.v1.worker.gpu.model_runner import (
     GPUModelRunner,
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+from vllm.v1.worker.gpu.sample.output import SamplerOutput
+from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -126,7 +129,7 @@ from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import init_speculator
-from vllm_ascend.worker.v2.states import AscendRequestState
+from vllm_ascend.worker.v2.states import AscendFusedRequestState, AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     C8KVBlockZeroer,
@@ -220,7 +223,22 @@ class NPUModelRunner(GPUModelRunner):
 
         # AscendRequestState has extra `num_computed_tokens_cpu` attribute.
         # so reinitialize req_states here.
-        self.req_states: AscendRequestState = AscendRequestState(
+        state_cls = AscendRequestState
+        if (
+            HAS_TRITON
+            and getattr(self.model_config, "architecture", None) == "GlmMoeDsaForCausalLM"
+            and vllm_version_is("0.33.0")
+            and self.speculative_config is None
+            and vllm_config.kv_transfer_config is None
+            and self.dp_size == 1
+            and not self.use_pp
+            and self.pcp_manager is None
+            and parallel_config.decode_context_parallel_size == 1
+            and self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+        ):
+            state_cls = AscendFusedRequestState
+            logger.info_once("Using packed writes for GLM request state.")
+        self.req_states: AscendRequestState = state_cls(
             max_num_reqs=self.max_num_reqs,
             max_model_len=self.max_model_len,
             max_num_batched_tokens=self.max_num_tokens,
@@ -247,6 +265,7 @@ class NPUModelRunner(GPUModelRunner):
             max_num_tokens=self.max_num_tokens,
             device=self.device,
         )
+        logger.info_once("Initialized reusable single-logit input metadata.")
 
         # Pinned D2H staging for corrected device state after spec rejection.
         # The authoritative host state is the shared NumPy/torch RequestState view.
@@ -289,6 +308,16 @@ class NPUModelRunner(GPUModelRunner):
 
                 self.debugger = AclGraphDumper(dump_cfg)
         self.runtime_guard = RuntimeGuardProcessor.bind(self)
+        self._skip_incomplete_greedy_prefill = (
+            getattr(self.model_config, "architecture", None) == "GlmMoeDsaForCausalLM"
+            and self.speculative_config is None
+            and self.dp_size == 1
+            and not self.use_pp
+            and self.pcp_manager is None
+            and not parallel_config.enable_batch_sharded_sampling
+            and self.debugger is None
+        )
+        self._empty_prefill_sample: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @property
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
@@ -312,6 +341,12 @@ class NPUModelRunner(GPUModelRunner):
             # device and must not outlive this call. Joining here is also before
             # memory profiling.
             join_nz_warm_thread()
+
+        if isinstance(getattr(self, "req_states", None), AscendFusedRequestState):
+            from vllm_ascend.worker.v2.sampler_upload import enable_sampler_upload_reuse
+
+            if enable_sampler_upload_reuse(self.sampler):
+                logger.info_once("Reusing unchanged sampler uploads for GLM request state.")
 
         # In cudagraph modes the dumper must be started before graph capture so
         # that aclgraph capture/replay is instrumented (v1 parity: v1 starts
@@ -841,9 +876,9 @@ class NPUModelRunner(GPUModelRunner):
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
             cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
+            cu_num_logits = self.input_buffers.single_logit_offsets[: num_reqs + 1]
             expanded_idx_mapping = idx_mapping
-            expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
+            expanded_local_pos = self.input_buffers.single_logit_local_positions[:num_reqs]
         else:
             num_draft_tokens_per_req = np.fromiter(
                 (len(draft_tokens.get(req_id, ())) for req_id in req_ids),
@@ -1094,11 +1129,54 @@ class NPUModelRunner(GPUModelRunner):
         ``max_num_reqs * decode_query_len``); drift desyncs and hangs."""
         return lmhead_tp_max_num_logits(self.max_num_reqs, self.decode_query_len)
 
+    def _is_incomplete_greedy_prefill(self, input_batch, grammar_output) -> bool:
+        if grammar_output is not None or input_batch.is_dummy or input_batch.num_draft_tokens:
+            return False
+        if not input_batch.has_prefill:
+            return False
+        # The CPU sequence lengths are upper bounds. When every bound is below
+        # its prefill length, no request can emit a token in this dispatch.
+        max_seq_lens = input_batch.seq_lens_cpu_upper_bound.numpy()[: input_batch.num_reqs]
+        if np.any(max_seq_lens >= input_batch.prefill_len_np):
+            return False
+        sampler = self.sampler
+        rows = input_batch.idx_mapping_np
+        if (
+            type(sampler) is not Sampler
+            or sampler.compute_nans
+            or sampler.return_sampling_mask
+            or sampler.trace_replay_state is not None
+            or np.any(sampler.needs_logits_processing[rows])
+            or sampler.get_logprobs_dims(rows) is not None
+        ):
+            return False
+        temperatures = sampler.sampling_states.temperature.np[rows]
+        return bool(np.all(temperatures == 0))
+
     def sample(self, hidden_states, input_batch, grammar_output):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
         if not lmhead_tp_enable():
+            if getattr(self, "_skip_incomplete_greedy_prefill", False) and self._is_incomplete_greedy_prefill(
+                input_batch, grammar_output
+            ):
+                if self._empty_prefill_sample is None:
+                    self._empty_prefill_sample = (
+                        torch.zeros((self.max_num_reqs, 1), dtype=torch.int64, device=self.device),
+                        torch.zeros(self.max_num_reqs, dtype=torch.int32, device=self.device),
+                    )
+                    logger.info_once("Reusing empty sampler outputs during non-final GLM prefill.")
+                tokens, counts = self._empty_prefill_sample
+                counts = counts[: input_batch.num_reqs]
+                output = SamplerOutput(
+                    sampled_token_ids=tokens[: input_batch.num_reqs],
+                    logprobs_tensors=None,
+                    num_nans=None,
+                    num_sampled=counts,
+                    num_rejected=counts,
+                )
+                return output, output.num_sampled, output.num_rejected
             return super().sample(hidden_states, input_batch, grammar_output)
 
         num_logits = input_batch.logits_indices.shape[0]

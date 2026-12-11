@@ -50,6 +50,10 @@ class AscendInputBuffers(InputBuffers):
             device=device,
         )
 
+        # Reuse read-only views when each request produces one logit row.
+        self.single_logit_offsets = torch.arange(max_num_reqs + 1, dtype=torch.int32, device=device)
+        self.single_logit_local_positions = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+
         # Create seq_lens_cpu and seq_lens_np.
         # npu's attention backend still needs seq_lens on CPU side.
         self.seq_lens_cpu: torch.Tensor = torch.zeros(

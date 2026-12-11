@@ -1,14 +1,20 @@
+from ctypes import c_int64
+
 import torch
 import vllm.envs as envs
 from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.v1.outputs import SamplerOutput
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.ops.topk_topp_sampler import TopKTopPSampler
 from vllm.v1.sample.sampler import Sampler
 
+from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 from vllm_ascend.sample.penalties import apply_all_penalties
 from vllm_ascend.utils import global_stream, npu_stream_switch
 from vllm_ascend.worker.v2.sample.apply_top_k_top_p import _apply_top_k_top_p_pytorch
+from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p as apply_mrv2_top_k_top_p
 
 DEFAULT_LOGPROBS_MODE = "raw_logprobs"
 
@@ -83,11 +89,24 @@ class AscendSampler(Sampler):
     def greedy_sample(logits: torch.Tensor) -> torch.Tensor:
         return logits.argmax(dim=-1).view(-1)
 
+    def sample_with_positions(
+        self, logits: torch.Tensor, sampling_metadata: SamplingMetadata, positions: torch.Tensor
+    ) -> SamplerOutput:
+        # Pass the position through the upstream logits processor pipeline to
+        # the final top-k/top-p sampler, for this call only.
+        sampler = self.topk_topp_sampler
+        sampler.seeded_positions = positions
+        try:
+            return self(logits, sampling_metadata)
+        finally:
+            sampler.seeded_positions = None
+
 
 class AscendTopKTopPSampler(TopKTopPSampler):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.apply_top_k_top_p = apply_top_k_top_p
+        self.seeded_positions: torch.Tensor | None = None
 
     def forward_native(self, logits, generators, k, p):
         """Override pytorch native implementation to torch_npu"""
@@ -100,15 +119,54 @@ class AscendTopKTopPSampler(TopKTopPSampler):
             )
             return super().forward_native(logits, generators, k, p)
 
-        logits = self.apply_top_k_top_p(logits, k, p)
+        if self.seeded_positions is not None and generators:
+            sampled, logits = self._sample_with_mrv2_rng(logits, generators, k, p, self.seeded_positions)
+        else:
+            logits = self.apply_top_k_top_p(logits, k, p)
+            sampled = random_sample(logits.softmax(dim=-1, dtype=torch.float32), generators)
         logits_to_return = None
         if self.logprobs_mode == "processed_logits":
             logits_to_return = logits
         elif self.logprobs_mode == "processed_logprobs":
             logits_to_return = logits.log_softmax(dim=-1, dtype=torch.float32)
 
-        probs = logits.softmax(dim=-1, dtype=torch.float32)
-        return random_sample(probs, generators), logits_to_return
+        return sampled, logits_to_return
+
+    def _sample_with_mrv2_rng(self, logits, generators, k, p, positions):
+        # PyTorch exposes seeds as unsigned values, while MRV2 carries the
+        # same bits in an int64 tensor.
+        mapping = torch.tensor(list(generators), dtype=torch.int64, device="cpu", pin_memory=PIN_MEMORY).to(
+            logits.device, non_blocking=True
+        )
+        seeds = torch.tensor(
+            [c_int64(generator.initial_seed()).value for generator in generators.values()],
+            dtype=torch.int64,
+            device="cpu",
+            pin_memory=PIN_MEMORY,
+        ).to(logits.device, non_blocking=True)
+        # MRV1 already applied each request's temperature to its logits.
+        seeded_logits = apply_mrv2_top_k_top_p(
+            logits.index_select(0, mapping),
+            k.index_select(0, mapping) if k is not None else None,
+            p.index_select(0, mapping) if p is not None else None,
+        )
+        seeded_tokens = categorical_sample(
+            seeded_logits,
+            torch.arange(len(generators), device=logits.device, dtype=torch.int32),
+            torch.ones(len(generators), device=logits.device, dtype=torch.float32),
+            seeds,
+            positions.index_select(0, mapping),
+            apply_temperature=False,
+            is_drafting=False,
+        )
+        if len(generators) == logits.shape[0]:
+            sampled = torch.empty_like(seeded_tokens)
+        else:
+            logits = self.apply_top_k_top_p(logits, k, p)
+            sampled = random_sample(logits.softmax(dim=-1, dtype=torch.float32), {})
+        sampled.index_copy_(0, mapping, seeded_tokens)
+        logits.index_copy_(0, mapping, seeded_logits)
+        return sampled, logits
 
 
 # The sort-based masking implementation lives with the MRv2 worker so that it

@@ -33,6 +33,8 @@ EXPECTED_PINS = {
     f"{GLM_DIR}/GLM-5.2-W8A8C8-layerwise-PD.yaml": (59, "0"),
     f"{GLM_DIR}/GLM-5.3-Flash-W8A8-130k-PD.yaml": (41, "1"),
     f"{GLM_DIR}/GLM5_1_W4A4_A5.yaml": (9, "1"),
+    f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-piecewise.yaml": (4, "1"),
+    f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-parity.yaml": (10, "1"),
     f"{GLM_DIR}/GLM5_1-W8A8-A2-single-node.yaml": (54, "1"),
 }
 EXPECTED_CARRIERS = {
@@ -43,6 +45,8 @@ EXPECTED_CARRIERS = {
         f"{GLM_DIR}/GLM-5.2-W4A8-MTP-A3-V2.yaml",
         f"{GLM_DIR}/GLM-5.2-W4A8C8-SFA-DCP.yaml",
         f"{GLM_DIR}/GLM5_1_W4A4_A5.yaml",
+        f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-piecewise.yaml",
+        f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-parity.yaml",
         f"{GLM_DIR}/GLM5_1-W8A8-A2-single-node.yaml",
     },
     "deployment": {
@@ -161,7 +165,7 @@ def cli_json(capsys, argv: list[str]) -> dict:
 
 def test_discover_finds_all_pinned_glm_configs():
     configs = dual.discover_configs(REPO_ROOT)
-    assert len(configs) == 15
+    assert len(configs) == len(EXPECTED_PINS)
 
 
 def test_discover_paths_match_the_audited_matrix():
@@ -175,8 +179,8 @@ def test_discover_reports_line_and_value_for_every_pin():
 
 def test_discover_carrier_counts_match_the_matrix(capsys):
     payload = cli_json(capsys, ["discover", "--repo-root", str(REPO_ROOT)])
-    assert payload["total"] == 15
-    assert payload["counts"] == {"test_cases": 7, "deployment": 4, "external_templates": 4}
+    assert payload["total"] == len(EXPECTED_PINS)
+    assert payload["counts"] == {carrier: len(paths) for carrier, paths in EXPECTED_CARRIERS.items()}
 
 
 def test_discover_assigns_every_config_to_the_expected_carrier():
@@ -289,7 +293,7 @@ def test_rewrite_cli_refuses_to_overwrite_the_source(tmp_path):
 def test_plan_print_only_covers_all_configs_with_two_command_sets(capsys):
     dest = REPO_ROOT / "tests/e2e/cases/.should-not-exist"
     payload = cli_json(capsys, ["plan", "--print-only", "--dest", str(dest)])
-    assert len(payload["configs"]) == 15
+    assert len(payload["configs"]) == len(EXPECTED_PINS)
     assert not dest.exists()
     for entry in payload["configs"]:
         assert set(entry["targets"]) == {"mrv1", "mrv2"}
@@ -302,17 +306,13 @@ def test_plan_print_only_covers_all_configs_with_two_command_sets(capsys):
 
 def test_plan_marks_no_change_needed_per_target(capsys):
     payload = cli_json(capsys, ["plan", "--print-only", "--dest", str(REPO_ROOT / "ignored")])
-    actions = {target: [entry["targets"][target]["action"] for entry in payload["configs"]] for target in dual.BACKENDS}
-    assert actions["mrv1"].count("rewrite") == 13
-    assert actions["mrv1"].count("no-change-needed") == 2
-    assert actions["mrv2"].count("rewrite") == 2
-    assert actions["mrv2"].count("no-change-needed") == 13
-    unchanged = {
-        entry["path"] for entry in payload["configs"] if entry["targets"]["mrv2"]["action"] == "no-change-needed"
-    }
-    assert unchanged == {rel for rel, (_, value) in EXPECTED_PINS.items() if value == "1"}
-    rewritten = {entry["path"] for entry in payload["configs"] if entry["targets"]["mrv2"]["action"] == "rewrite"}
-    assert rewritten == {rel for rel, (_, value) in EXPECTED_PINS.items() if value == "0"}
+    for target, target_value in dual.BACKEND_VALUES.items():
+        actions = {entry["path"]: entry["targets"][target]["action"] for entry in payload["configs"]}
+        expected = {
+            path: "no-change-needed" if pin_value == target_value else "rewrite"
+            for path, (_, pin_value) in EXPECTED_PINS.items()
+        }
+        assert actions == expected
 
 
 def test_plan_writes_two_trees_and_never_touches_the_repo(tmp_path):
@@ -320,7 +320,7 @@ def test_plan_writes_two_trees_and_never_touches_the_repo(tmp_path):
     dest = tmp_path / "dual"
     assert dual.main(["plan", "--dest", str(dest)]) == dual.EXIT_OK
     copies = sorted(dest.rglob("*.yaml"))
-    assert len(copies) == 30
+    assert len(copies) == len(dual.BACKENDS) * len(EXPECTED_PINS)
     for rel, (pin_line, source_value) in EXPECTED_PINS.items():
         source_lines = before[rel].splitlines(keepends=True)
         for target, expected in dual.BACKEND_VALUES.items():

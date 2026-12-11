@@ -1,7 +1,9 @@
 import ast
 import json
 import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Barrier, Thread
 
 import pytest
 
@@ -66,7 +68,7 @@ def run_compare(tmp_path: Path, path_a: Path, path_b: Path, *extra: str) -> tupl
 
 
 def test_identical_runs_pass(tmp_path: Path):
-    tokens = ["Hel", "lo", " wor", "ld"]
+    tokens = ["Hell", "o", " wor", "ld"]
     logprobs = [-0.1, -0.2, -0.3, -0.4]
     records_a = [make_record("p1", tokens, logprobs, backend="mrv1")]
     records_b = [make_record("p1", tokens, logprobs, backend="mrv2")]
@@ -620,7 +622,7 @@ def test_collect_request_failure_writes_out_and_exits_one(
     )
 
     assert code == compare_tool.EXIT_MISMATCH
-    assert "produced no tokens" in capsys.readouterr().err
+    assert "failed to collect" in capsys.readouterr().err
     records = compare_tool.load_jsonl(out)
     assert len(records) == 1
     assert records[0]["parsed_ok"] is False
@@ -1089,6 +1091,7 @@ def test_compare_tool_imports_only_the_standard_library():
     allowed = {
         "__future__",
         "argparse",
+        "concurrent",
         "dataclasses",
         "hashlib",
         "json",
@@ -1096,6 +1099,8 @@ def test_compare_tool_imports_only_the_standard_library():
         "os",
         "pathlib",
         "sys",
+        "threading",
+        "time",
         "typing",
         "urllib",
     }
@@ -1142,3 +1147,164 @@ def test_divergence_table_row_keeps_its_cells(tmp_path: Path):
     assert row.count("\\|") == 4
     # Four cells means five unescaped cell borders; anything else broke the table.
     assert row.replace("\\|", "").count("|") == 5
+
+
+@pytest.mark.parametrize("reason_a,reason_b", [("stop", "length"), ("length", None), (None, None)])
+def test_terminal_finish_reasons_are_required_and_compared(tmp_path, reason_a, reason_b):
+    a = {**make_record("p1", ["a"]), "finish_reason": reason_a}
+    b = {**make_record("p1", ["a"], backend="mrv2"), "finish_reason": reason_b}
+    code, report = run_compare(tmp_path, *write_pair(tmp_path, [a], [b]))
+    assert code == compare_tool.EXIT_MISMATCH
+    assert "finish_reason" in report
+
+
+@pytest.mark.parametrize("field", ["seed", "top_p", "top_k", "max_tokens"])
+def test_collected_sampling_parameters_reject_different_requests(tmp_path, monkeypatch, field):
+    request = {"id": "p1", "prompt": "hello", "temperature": 0.7, "seed": -17, "top_p": 0.85, "top_k": 40}
+    expected = {"temperature": 0.7, "seed": -17, "top_p": 0.85, "top_k": 40, "max_tokens": 128}
+    response = {"choices": [{"finish_reason": "length", "logprobs": {"tokens": ["t"], "token_logprobs": [-0.5]}}]}
+    monkeypatch.setattr(compare_tool, "post_completion", lambda *_: response)
+
+    def collect(settings, backend):
+        payload = compare_tool.build_completion_payload(settings, "model")
+        return compare_tool.collect_one(settings, payload, backend, "unused", 1)
+
+    a = collect(request, "mrv1")
+    assert a["sampling_params"] == expected
+    b = collect({**request, field: expected[field] / 2 if field == "top_p" else 1}, "mrv2")
+    code, report = run_compare(tmp_path, *write_pair(tmp_path, [a], [b]))
+    assert code == compare_tool.EXIT_MISMATCH
+    assert "sampling_params differ" in report
+
+
+def test_mixed_legacy_and_current_sampling_records_are_detected(tmp_path):
+    a = make_record("p1", ["t"])
+    b = {**make_record("p1", ["t"], backend="mrv2"), "sampling_params": {"temperature": 0.0, "max_tokens": 16}}
+    code, report = run_compare(tmp_path, *write_pair(tmp_path, [a], [b]))
+    assert code == compare_tool.EXIT_MISMATCH
+    assert "sampling_params differ" in report
+
+
+def test_glm_mixed_cohorts_overlap_with_the_frozen_sampling_inputs(tmp_path, monkeypatch):
+    received = []
+    gate = Barrier(4)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/v1/completions"
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append(payload)
+            gate.wait(timeout=5)
+            ids = list(range(16))
+            response = {
+                "id": f"cmpl-{len(payload['prompt'])}",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "length",
+                        "token_ids": ids,
+                        "logprobs": {"tokens": [f"token_id:{token}" for token in ids], "token_logprobs": [-0.1] * 16},
+                    }
+                ],
+                "usage": {"completion_tokens": 16, "prompt_tokens": len(payload["prompt"])},
+            }
+            data = json.dumps(response).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv(ENV_VAR, "1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    out = tmp_path / "mixed.jsonl"
+    try:
+        assert (
+            compare_tool.main(
+                [
+                    "collect",
+                    "--glm-mixed",
+                    "--backend",
+                    "mrv2",
+                    "--model",
+                    "glm-5.1",
+                    "--base-url",
+                    f"http://127.0.0.1:{server.server_port}",
+                    "--out",
+                    str(out),
+                ]
+            )
+            == 0
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    short_id = "17407e122575f6ffc8866a84aa3b244a001996e1"
+    long_id = "32fc1c5167be262acaf375df487d2b0131f1e327"
+    rows = compare_tool.load_jsonl(out)
+    assert len(rows) == len(received) == 20
+    for i in range(5):
+        cohort = rows[4 * i : 4 * i + 4]
+        wire = received[4 * i : 4 * i + 4]
+        assert [r["id"] for r in cohort] == [f"{i}-{name}" for name in ("seed-a", "seed-b", "long", "greedy")]
+        assert sorted(len(p["prompt"]) for p in wire) == [16, 16, 16, 512]
+        assert all(
+            p["model"] == "glm-5.1"
+            and p["logprobs"] == 6
+            and p["return_token_ids"]
+            and p["return_tokens_as_token_ids"]
+            and p["ignore_eos"]
+            for p in wire
+        )
+        assert max(r["client_start_ns"] for r in cohort) <= min(r["client_finish_ns"] for r in cohort)
+        assert [r["prompt_sha1"] for r in cohort] == [short_id, short_id, long_id, short_id]
+        assert all(
+            r["parsed_ok"] and r["token_ids"] == list(range(16)) and r["finish_reason"] == "length" for r in cohort
+        )
+        assert cohort[2]["prompt_token_ids"] == cohort[0]["prompt_token_ids"] * 32
+        common = {"temperature": 0.7, "max_tokens": 16, "seed": 1024, "top_p": 0.95, "ignore_eos": True}
+        assert [r["sampling_params"] for r in cohort] == [
+            common,
+            common,
+            {**common, "seed": -17, "top_p": 0.85, "top_k": 40},
+            {**common, "temperature": 0},
+        ]
+
+
+@pytest.mark.parametrize("defect", ["token_ids", "usage", "finish_reason", "choices"])
+def test_glm_mixed_rejects_malformed_successful_responses(monkeypatch, defect):
+    req = compare_tool.glm_mixed_cohorts()[0][0]
+    payload = compare_tool.build_completion_payload(req, "glm-5.1", glm_mixed=True)
+    choice = {
+        "index": 0,
+        "finish_reason": "length",
+        "token_ids": [17] * 16,
+        "logprobs": {"tokens": ["token_id:17"] * 16, "token_logprobs": [-0.1] * 16},
+    }
+    response = {"choices": [choice], "usage": {"prompt_tokens": 16, "completion_tokens": 16}}
+    if defect == "choices":
+        response["choices"] = [None]
+    elif defect == "usage":
+        response["usage"] = {"prompt_tokens": 512, "completion_tokens": 16}
+    elif defect == "token_ids":
+        choice["token_ids"] = [18] * 16
+    else:
+        choice["finish_reason"] = "stop"
+    monkeypatch.setattr(compare_tool, "post_completion", lambda *_: response)
+    record = compare_tool.collect_one(req, payload, "mrv2", "unused", 10)
+    assert not record["parsed_ok"] and record["error"]
+    assert record["prompt_token_ids"] == payload["prompt"] and record["sampling_params"]["ignore_eos"]
+
+
+def test_broken_mixed_start_barrier_persists_request_failure_without_sending(monkeypatch):
+    case = compare_tool.glm_mixed_cohorts()[0][2]
+    payload = compare_tool.build_completion_payload(case, "glm-5.1", glm_mixed=True)
+    barrier = Barrier(4)
+    barrier.abort()
+    monkeypatch.setattr(compare_tool, "post_completion", lambda *_: pytest.fail("request should not be sent"))
+    record = compare_tool.collect_one(case, payload, "mrv2", "unused", 1, start_barrier=barrier)
+    assert not record["parsed_ok"] and "BrokenBarrierError" in record["error"]
+    assert record["id"] == "0-long" and record["sampling_params"]["seed"] == -17

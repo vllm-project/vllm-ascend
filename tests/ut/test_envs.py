@@ -75,7 +75,13 @@ class TestEnvVariables(TestBase):
         # The expected defaults are spelled out on purpose: deriving them from
         # the implementation would let a wrong default still pass the assertions
         # below.
-        expected_defaults = {"COMPILE_CUSTOM_KERNELS": True, "VERBOSE": False}
+        expected_defaults = {
+            "COMPILE_CUSTOM_KERNELS": True,
+            "VERBOSE": False,
+            "VLLM_ASCEND_CANONICAL_SFA_INDICES": False,
+            "VLLM_ASCEND_MRV2_SEEDED_SAMPLING": False,
+            "VLLM_ASCEND_UNFUSED_ADD_RMS_NORM": False,
+        }
         # Fail loudly if a boolean variable is added without covering it here.
         self.assertEqual(set(expected_defaults), self.boolean_vars)
 

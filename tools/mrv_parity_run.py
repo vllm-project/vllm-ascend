@@ -69,6 +69,7 @@ import atexit
 import contextlib
 import hashlib
 import json
+import math
 import shlex
 import signal
 import socket
@@ -90,7 +91,7 @@ BACKENDS = ("mrv1", "mrv2")
 BACKEND_VALUES = {"mrv1": "0", "mrv2": "1"}
 LOG_TAGS = {"mrv1": "V1", "mrv2": "V2"}
 MANIFEST_FIELDS = (
-    "repo_commit", "vllm_release_tag", "image_tag", "cann_version", "torch_npu_version", "model_id",
+    "repo_commit", "vllm_release_tag", "image_tag", "cann_version", "torch_version", "torch_npu_version", "model_id",
     "model_revision", "hardware", "graph_mode", "config_yaml", "backend_expected", "server_log_sha256",
     "commands", "generated_at",
 )  # fmt: skip
@@ -120,10 +121,21 @@ CHILD_ENV_KEYS = (
     "ASCEND_RT_VISIBLE_DEVICES",
     "VLLM_ENGINE_READY_TIMEOUT_S",
     "VLLM_USE_MODELSCOPE",
+    "VLLM_BATCH_INVARIANT",
+    "VLLM_USE_BREAKABLE_CUDAGRAPH",
+    "VLLM_ASCEND_MRV2_SEEDED_SAMPLING",
+    "VLLM_ASCEND_UNFUSED_ADD_RMS_NORM",
+    "VLLM_ASCEND_CANONICAL_SFA_INDICES",
     "HCCL_OP_EXPANSION_MODE",
+    "HCCL_BUFFSIZE",
+    "HCCL_DETERMINISTIC",
+    "LCCL_DETERMINISTIC",
+    "ATB_MATMUL_SHUFFLE_K_ENABLE",
+    "ATB_LLM_LCOC_ENABLE",
     "OMP_NUM_THREADS",
 )
-IDENTITY_FIELDS = ("image_tag", "cann_version", "torch_npu_version", "model_revision", "hardware", "graph_mode")
+REQUIRED_IDENTITY_FIELDS = ("model_revision", "cann_version", "torch_version", "torch_npu_version")
+IDENTITY_FIELDS = (*REQUIRED_IDENTITY_FIELDS, "image_tag", "hardware", "graph_mode")
 STUB_WARNING = "stub rehearsal output, not real measurement"
 SIGNAL_ABORT_REASON: str | None = None
 COMPARE_VERDICTS = {EXIT_OK: "pass", EXIT_MISMATCH: "fail", EXIT_INPUT_ERROR: "inconclusive"}
@@ -181,7 +193,8 @@ EXAMPLES = """examples:
   python tools/mrv_parity_run.py rehearse --stub --data-dir /tmp/t4rehearse
   python tools/mrv_parity_run.py run --configs GLM-5.2-W8A8C8-MTP-A5-dual-nodes --dest /tmp/t4dest \
       --data-dir /tmp/t4data --dry-run
-  python tools/mrv_parity_run.py run --configs <config> --dest /tmp/t4dest --data-dir /tmp/t4data
+  python tools/mrv_parity_run.py run --configs <config> --dest /tmp/t4dest --data-dir /tmp/t4data \
+      --model-revision <revision> --cann-version <version> --torch-version <version> --torch-npu-version <version>
 """
 
 
@@ -463,10 +476,12 @@ class Options:
     reuse_dir: bool
     image_tag: str | None = None
     cann_version: str | None = None
+    torch_version: str | None = None
     torch_npu_version: str | None = None
     model_revision: str | None = None
     hardware: str | None = None
     graph_mode: str | None = None
+    glm_mixed: bool = False
 
 
 @dataclass
@@ -553,7 +568,7 @@ class Executor:
         )
         return CommandResult(completed.returncode, completed.stdout, completed.stderr)
 
-    def launch(self, rendered: str, cwd: Path, env: dict[str, str], log_path: Path, port: int) -> Launch:
+    def launch(self, rendered: str, cwd: Path, env: dict[str, str], log_path: Path, port: int | None) -> Launch:
         """Start one server through ``sh -c`` with its log redirected to a file."""
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("w", encoding="utf-8") as handle:
@@ -566,7 +581,8 @@ class Executor:
                 start_new_session=True,
             )
         LIVE_PROCESSES.add(process)
-        LIVE_PORTS.add(port)
+        if port is not None:
+            LIVE_PORTS.add(port)
         pgid: int | None = None
         if _process_group_available():
             with contextlib.suppress(OSError):
@@ -884,7 +900,9 @@ def record_command(
     argv: list[str],
     cwd: Path,
     env_overrides: dict[str, str],
-    result: CommandResult,
+    result: CommandResult | None,
+    *,
+    timeout_s: float | None = None,
 ) -> None:
     """Append one child command to the manifest command log."""
     records.append(
@@ -894,7 +912,8 @@ def record_command(
             "argv": list(argv),
             "cwd": str(cwd),
             "env": {key: value for key, value in env_overrides.items() if key in CHILD_ENV_KEYS},
-            "returncode": result.returncode,
+            "returncode": result.returncode if result is not None else None,
+            **({"timeout_s": timeout_s} if timeout_s is not None else {}),
         }
     )
 
@@ -996,7 +1015,26 @@ class VariableResolver:
         return dict(self.rendered), {key: value for key, value in self.problems.items() if value}
 
 
-def collect_command(plan: ConfigPlan, options: Options, run: BackendRun, base_url: str) -> list[str]:
+def served_model_name(command: str, checkpoint: str, resolver: VariableResolver) -> str:
+    """Return the first explicit HTTP model alias, or the checkpoint vLLM serves by default."""
+    flag = "--served-model-name"
+    if flag not in command:
+        return checkpoint
+    try:
+        args = iter(shlex.split(command))
+    except ValueError as exc:
+        raise InputError(f"cannot read {flag} from the serve command: {exc}") from exc
+    for arg in args:
+        option, equals, value = arg.partition("=")
+        if option == flag:
+            name = value if equals else next(args, "")
+            if not name or (not equals and name.startswith("-")):
+                raise InputError(f"{flag} requires a model name")
+            return resolver.expand(name)[0]
+    return checkpoint
+
+
+def collect_command(model: str, options: Options, run: BackendRun, base_url: str) -> list[str]:
     """The ``mrv1_mrv2_compare.py collect`` argv for one backend."""
     return [
         sys.executable,
@@ -1007,9 +1045,8 @@ def collect_command(plan: ConfigPlan, options: Options, run: BackendRun, base_ur
         "--base-url",
         base_url,
         "--model",
-        plan.model,
-        "--requests",
-        str(options.requests),
+        model,
+        *(["--glm-mixed"] if options.glm_mixed else ["--requests", str(options.requests)]),
         "--out",
         str(run.collect_path),
     ]
@@ -1093,7 +1130,8 @@ def execute_backend(
     run.child_env_subset = {key: overrides[key] for key in CHILD_ENV_KEYS if key in overrides}
     run.log_path = plan.data_dir / run.backend / "server.log"
     run.collect_path = plan.data_dir / run.backend / "collect.jsonl"
-    run.collect_argv = collect_command(plan, options, run, base_url)
+    api_model = served_model_name(rendered, plan.model, resolver)
+    run.collect_argv = collect_command(api_model, options, run, base_url)
     run.missing_placeholders = [item for item in problems if item["kind"] == "placeholder"]
     run.unresolved_variables = [item for item in problems if item["kind"] == "variable"]
     if problems and not options.dry_run:
@@ -1122,7 +1160,13 @@ def execute_backend(
         if gate.returncode != 0:
             detail = (gate.stderr or gate.stdout).strip() or tail_of(log_path)
             raise Aborted(f"{run.backend} log gate failed with {gate.returncode}: {detail}")
-        collected = executor.run(run.collect_argv, REPO_ROOT, env, options.collect_timeout)
+        try:
+            collected = executor.run(run.collect_argv, REPO_ROOT, env, options.collect_timeout)
+        except subprocess.TimeoutExpired as exc:
+            record_command(
+                records, "collect", run.backend, run.collect_argv, REPO_ROOT, overrides, None, timeout_s=exc.timeout
+            )
+            raise Aborted(f"{run.backend} collect timed out after {exc.timeout:g}s") from exc
         record_command(records, "collect", run.backend, run.collect_argv, REPO_ROOT, overrides, collected)
         run.collect_exit = collected.returncode
         if collected.returncode != 0:
@@ -1216,10 +1260,11 @@ def build_manifest(
     archived_compare: list[str] | None = None,
     reused_dir: bool = False,
 ) -> dict[str, Any]:
-    """The manifest: the 14 plan fields, the per backend facts and the command log."""
+    """The manifest: the plan fields, the per backend facts and the command log."""
     manifest: dict[str, Any] = {field: None for field in MANIFEST_FIELDS}
     manifest["repo_commit"] = git_head()
     manifest["vllm_release_tag"] = read_release_tag()
+    manifest["model_id"] = plan.model
     manifest["config_yaml"] = plan.config_yaml
     manifest["backend_expected"] = list(BACKENDS)
     manifest["generated_at"] = utc_now()
@@ -1406,6 +1451,18 @@ def execute_config(
         except InputError as exc:
             return fail(str(exc))
     try:
+        if not math.isfinite(options.collect_timeout) or options.collect_timeout <= 0:
+            raise InputError("--collect-timeout must be positive and finite")
+        if plan.run_mode == "real" and not options.dry_run:
+            missing = [
+                f"--{field.replace('_', '-')}"
+                for field in REQUIRED_IDENTITY_FIELDS
+                if not (getattr(options, field) or "").strip()
+            ]
+            if not plan.model.strip():
+                missing.append("config model ID")
+            if missing:
+                raise InputError(f"Real parity runs require model and runtime identity: {', '.join(missing)}")
         for backend in BACKENDS:
             run = BackendRun(backend=backend)
             runs[backend] = run
@@ -1508,7 +1565,7 @@ def load_plans(
             dest = entry["targets"][backend]["dest"]
             copies[backend] = Path(dest) if dest else REPO_ROOT / entry["path"]
         if None in models or len(models) != 1:
-            raise InputError(f"{entry['path']}: cannot determine the served model name for collect")
+            raise InputError(f"{entry['path']}: cannot determine the checkpoint model ID")
         try:
             config_text = (REPO_ROOT / entry["path"]).read_text(encoding="utf-8")
         except OSError:
@@ -1530,13 +1587,15 @@ def load_plans(
             problems.append(problem)
         plan_data_dir = data_dir if total == 1 else data_dir / slug
         engine_env = config_env(copies["mrv1"].read_text(encoding="utf-8"))
+        resolver = VariableResolver(options.variables, engine_env, os.environ)
+        model, _ = resolver.expand(models.pop(), substitute_bare=True)
         plans.append(
             ConfigPlan(
                 slug=slug,
                 index=index,
                 data_dir=plan_data_dir,
                 config_yaml=entry["path"],
-                model=models.pop(),
+                model=model,
                 commands=commands,
                 copies=copies,
                 env=engine_env,
@@ -1577,6 +1636,7 @@ def rehearse_options(args: argparse.Namespace) -> Options:
         reuse_dir=bool(args.reuse_dir),
         image_tag=args.image_tag,
         cann_version=args.cann_version,
+        torch_version=args.torch_version,
         torch_npu_version=args.torch_npu_version,
         model_revision=args.model_revision,
         hardware=args.hardware,
@@ -1642,6 +1702,8 @@ def run_real(args: argparse.Namespace) -> int:
             reuse_dir=bool(args.reuse_dir),
             image_tag=args.image_tag,
             cann_version=args.cann_version,
+            glm_mixed=args.glm_mixed,
+            torch_version=args.torch_version,
             torch_npu_version=args.torch_npu_version,
             model_revision=args.model_revision,
             hardware=args.hardware,
@@ -1767,10 +1829,13 @@ def run_stub_server(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def add_common_options(parser: argparse.ArgumentParser) -> None:
+def add_common_options(parser: argparse.ArgumentParser, *, allow_mixed: bool = False) -> None:
     """Options shared by ``run`` and ``rehearse``."""
     parser.add_argument("--port-base", type=int, default=DEFAULT_PORT_BASE, help="first port; backends take +1")
-    parser.add_argument("--requests", default=str(DEFAULT_REQUESTS), help="prompt JSONL replayed by collect")
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--requests", default=str(DEFAULT_REQUESTS), help="prompt JSONL replayed by collect")
+    if allow_mixed:
+        workload.add_argument("--glm-mixed", action="store_true", help="run five four-way 16/512-token GLM-5.1 cohorts")
     parser.add_argument("--health-url", default=DEFAULT_HEALTH_URL, help="readiness URL, placeholders allowed")
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="server root for collect, placeholders allowed")
     parser.add_argument(
@@ -1790,9 +1855,10 @@ def add_common_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--var", action="append", default=[], metavar="NAME=VALUE", help="placeholder value")
     parser.add_argument("--image-tag", default=None, help="container image tag recorded in the manifest")
-    parser.add_argument("--cann-version", default=None, help="CANN version recorded in the manifest")
-    parser.add_argument("--torch-npu-version", default=None, help="torch_npu version recorded in the manifest")
-    parser.add_argument("--model-revision", default=None, help="model revision recorded in the manifest")
+    parser.add_argument("--cann-version", default=None, help="CANN version (required for real runs)")
+    parser.add_argument("--torch-version", default=None, help="PyTorch version (required for real runs)")
+    parser.add_argument("--torch-npu-version", default=None, help="torch_npu version (required for real runs)")
+    parser.add_argument("--model-revision", default=None, help="model revision (required for real runs)")
     parser.add_argument("--hardware", default=None, help="hardware recorded in the manifest")
     parser.add_argument("--graph-mode", default=None, help="graph mode recorded in the manifest")
 
@@ -1832,7 +1898,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow a single-node config with several node commands to run only the first one",
     )
-    add_common_options(run)
+    add_common_options(run, allow_mixed=True)
     run.set_defaults(handler=run_real)
     stub = subparsers.add_parser("_stub-server", help="deterministic stub server used by rehearse")
     stub.add_argument("--port", type=int, required=True)

@@ -1463,6 +1463,43 @@ Expected Result:
 
 2. After execution, you can get the result.
 
+### 7.2 Comparing model runners on one Atlas A2 node
+
+The single-node W4A8 parity configuration uses eight 64 GiB Ascend 910B3 NPUs with TP8, DP1 and expert parallelism. It serves up to four sequences with an 8192-token context limit, including generated tokens. Both runners use the same seeded sampler, separate residual addition and RMS normalization, and canonical ordering of sparse attention indices. Both runners compile PIECEWISE graphs with capture sizes 1, 2 and 4 and record graph metrics. Prefix caching and speculative decoding are disabled.
+
+The `GLM5_1-W4A8-A2-MRV-exclusive` configuration uses a 64-token batch budget and isolates ordinary text prefills longer than the model's sparse index limit of 2048 tokens. Each long prefill step serves one request. Long requests take turns, and ready requests can still decode together. Prefill isolation can increase time to first token when several long requests arrive together. The `GLM5_1-W4A8-A2-MRV-piecewise` configuration uses the standard scheduler for comparison.
+
+Use the local `Eco-Tech/GLM-5.1-w4a8` snapshot at revision `9e6baebede169f2daee1d1d73850c3cc479c75d4`. The reference environment uses vLLM 0.33.0 at `4ba787ec9959e566d3b587a796dff07673324da5`, PyTorch 2.10.0+cpu, torch-npu 2.10.0.post7 and CANN 9.2.1. Activate CANN and ATB, then expose the matching custom operator package and native plugin library. Run from the vLLM Ascend repository root.
+
+```bash
+export GLM51_CHECKPOINT=/path/to/GLM-5.1-w4a8
+export ASCEND_PLUGIN_LIB_DIR=/path/to/installed/vllm_ascend
+vendor="$ASCEND_PLUGIN_LIB_DIR/_cann_ops_custom/vendors/custom_transformer"
+export ASCEND_CUSTOM_OPP_PATH="$vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+export LD_LIBRARY_PATH="$ASCEND_PLUGIN_LIB_DIR:$vendor/op_api/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+results=$(mktemp -d)
+run_glm_parity() {
+    local suite=$1
+    shift
+    python tools/mrv_parity_run.py run \
+        --configs GLM5_1-W4A8-A2-MRV-exclusive \
+        --dest "$results/$suite-configs" --data-dir "$results/$suite" \
+        --var "GLM51_CHECKPOINT=$GLM51_CHECKPOINT" \
+        --model-revision 9e6baebede169f2daee1d1d73850c3cc479c75d4 \
+        --hardware '8 x Ascend 910B3 (64 GiB each)' --graph-mode 'Compiled PIECEWISE, capture sizes 1, 2, 4' \
+        --cann-version 9.2.1 --torch-version 2.10.0+cpu --torch-npu-version 2.10.0.post7 "$@"
+}
+
+run_glm_parity fixed --requests tests/e2e/cases/models/configs/GLM/GLM5_1-W4A8-A2-MRV-prompts.jsonl
+run_glm_parity original --requests tools/mrv1_mrv2_prompts.jsonl
+run_glm_parity mixed --glm-mixed
+```
+
+Each invocation starts MRV1 and MRV2 sequentially and writes their server logs, JSONL responses, comparison and manifest under the suite directory. Append `--dry-run` to inspect the two launch commands. The fixed suite contains four GLM-specific prompts and the repository's twelve Chinese, English and code prompts with a 24-token output budget. The original suite retains its 64–512-token budgets. The mixed suite submits five cohorts of four concurrent requests with 16- and 512-token inputs.
+
+The collector sends `glm-5.1` as the API model name. Each manifest records the local checkpoint path in `model_id`. Use `/v1/chat/completions` to check GLM reasoning in a separate response field with the `glm45` parser and named tool arguments in `tool_calls` with the `glm47` parser. For an eager comparison, select `GLM5_1-W4A8-A2-MRV-parity` and record `--graph-mode eager`. Compare performance using the same runner configuration, input lengths and concurrency on each leg.
+
 ## 8 Performance Evaluation
 
 ### 8.1 Using AISBench

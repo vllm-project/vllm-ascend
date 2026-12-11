@@ -7,6 +7,7 @@ import torch
 import torch_npu
 from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
@@ -37,7 +38,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 from vllm_ascend.attention.utils import split_decodes_and_prefills, uses_pcp_sharded_layout
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
-from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
+from vllm_ascend.ops.triton.rope import rope_forward_triton, rope_forward_triton_siso
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 from vllm_ascend.utils import (
     _round_up,
@@ -118,6 +119,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     """
 
     accept_output_buffer: bool = True
+    _use_paired_rope: bool = False
 
     # Bare annotations only: the buffers themselves are registered per instance
     # in ``__init__`` and stay ``None`` until ``process_weights_after_loading``
@@ -208,15 +210,27 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
 
-        model_type = get_current_vllm_config().model_config.hf_config.model_type
+        vllm_config = get_current_vllm_config()
+        model_type = vllm_config.model_config.hf_config.model_type
         self.is_rope_neox_style = model_type not in ["glm_moe_dsa"]
         self.use_torch_npu_lightning_indexer = model_type in ["glm_moe_dsa"]
 
         # Cache-write gathers for parallel layouts: PCP all-gathers every
         # non-replicated token across the CP group. Base layout is a no-op.
-        parallel_config = get_current_vllm_config().parallel_config
+        parallel_config = vllm_config.parallel_config
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
-        self._is_pcp_decode_sharded = is_pcp_decode_sharding_enabled(get_current_vllm_config())
+        self._is_pcp_decode_sharded = is_pcp_decode_sharding_enabled(vllm_config)
+        self._use_paired_rope = (
+            HAS_TRITON
+            and type(self) is AscendSFAIndexerBackend
+            and model_type == "glm_moe_dsa"
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and vllm_config.use_v2_model_runner
+            and vllm_config.speculative_config is None
+            and not self.use_pcp
+            and parallel_config.decode_context_parallel_size == 1
+            and not self.enable_sparse_li_quant
+        )
         self._use_fused_cache_store = (
             type(self) is AscendSFAIndexerBackend
             and not self.use_pcp  # Keep PCP cache gathering and slot remapping on the existing path.
@@ -309,6 +323,42 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 k_li_scale.view(-1, *scale_per_token),
             )
 
+    def _project_key_and_weights(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.wk_weights_proj is not None
+        assert self.k_norm is not None
+        kw, _ = self.wk_weights_proj(hidden_states)
+        key = self.k_norm(kw[:, : self.head_dim]).view(-1, 1, self.head_dim)
+        return key, kw[:, self.head_dim :]
+
+    def _project_query(
+        self, q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor], output_dtype: torch.dtype
+    ) -> torch.Tensor:
+        assert self.wq_b is not None
+        if isinstance(q_c, tuple):
+            q_c_tensor, q_c_scale = q_c
+            q_c_tensor = q_c_tensor.view(-1, q_c_tensor.shape[-1])
+            quant_matmul_kwargs = dict(bias=None, output_dtype=output_dtype)
+            if q_c_tensor.dtype == torch.float8_e4m3fn:
+                if q_c_scale.dim() == 2:
+                    q_c_scale = q_c_scale.view(q_c_scale.shape[0], -1, 2)
+                quant_matmul_kwargs.update(
+                    scale_dtype=torch_npu.float8_e8m0fnu,
+                    pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+                    group_sizes=[1, 1, getattr(self.wq_b.quant_method.quant_method, "group_size", 32)],
+                )
+            elif q_c_scale.dim() > 1 and q_c_scale.shape[-1] == 1:
+                q_c_scale = q_c_scale.squeeze(dim=-1)
+            query = torch_npu.npu_quant_matmul(
+                q_c_tensor,
+                self.wq_b.weight,
+                self.wq_b.weight_scale,
+                pertoken_scale=q_c_scale,
+                **quant_matmul_kwargs,
+            )
+        else:
+            query, _ = self.wq_b(q_c)
+        return query.view(-1, self.n_head, self.head_dim)
+
     def forward_k(
         self,
         hidden_states: torch.Tensor,
@@ -326,14 +376,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         Also returns the non-K tail of the ``wk_weights_proj`` GEMM output
         (``indexer_weights``) so the top-k stage can reuse it instead of
         re-running the same GEMM on the same hidden states."""
-        assert self.wk_weights_proj is not None
-        assert self.k_norm is not None
-
-        kw, _ = self.wk_weights_proj(hidden_states)
-        k_li = kw[:, : self.head_dim]
-        indexer_weights = kw[:, self.head_dim :]
-        k_li = self.k_norm(k_li).unsqueeze(1)
-        k_li = k_li.view(-1, 1, self.head_dim)
+        k_li, indexer_weights = self._project_key_and_weights(hidden_states)
 
         if HAS_TRITON:
             cos = cos.view(-1, self.qk_rope_head_dim)
@@ -422,7 +465,18 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             and indexer_metadata.num_actual_tokens > 0
             and indexer_metadata.num_decode_tokens == indexer_metadata.num_actual_tokens
         )
-        if fuse_store:
+        q_li = None
+        if self._use_paired_rope and compute_topk and indexer_metadata.num_actual_tokens > 0:
+            # Q projection and K projection are independent. Rotate them together
+            # before writing the K cache that top-k selection will consume.
+            k_li, indexer_weights = self._project_key_and_weights(k_hidden_states)
+            q_li = self._project_query(q_c, hidden_states.dtype)
+            q_li, k_li = rope_forward_triton(
+                q_li, k_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
+            )
+            k_li_scale = None
+            logger.info_once("Using paired query and key RoPE in the GLM indexer.")
+        elif fuse_store:
             k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin, defer_scale_cast=True)
         else:
             k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin)
@@ -442,7 +496,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             return None
 
         assert self.wk_weights_proj is not None
-        assert self.wq_b is not None
         assert indexer_metadata.actual_seq_lengths_query is not None
         assert indexer_metadata.actual_seq_lengths_key is not None
 
@@ -455,46 +508,21 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             kw, _ = self.wk_weights_proj(hidden_states)
             weights = kw[:, self.head_dim :]
 
-        if isinstance(q_c, tuple):
-            q_c_tensor, q_c_scale = q_c
-            q_c_tensor = q_c_tensor.view(-1, q_c_tensor.shape[-1])
-            quant_matmul_kwargs = dict(
-                bias=None,
-                output_dtype=hidden_states.dtype,
-            )
-            if q_c_tensor.dtype == torch.float8_e4m3fn:
-                if q_c_scale.dim() == 2:
-                    q_c_scale = q_c_scale.view(q_c_scale.shape[0], -1, 2)
-                quant_matmul_kwargs.update(
-                    scale_dtype=torch_npu.float8_e8m0fnu,
-                    pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
-                    group_sizes=[1, 1, getattr(self.wq_b.quant_method.quant_method, "group_size", 32)],
+        if q_li is None:
+            q_li = self._project_query(q_c, hidden_states.dtype)
+            if HAS_TRITON:
+                q_li = rope_forward_triton_siso(
+                    q_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
                 )
-            elif q_c_scale.dim() > 1 and q_c_scale.shape[-1] == 1:
-                q_c_scale = q_c_scale.squeeze(dim=-1)
-            q_li = torch_npu.npu_quant_matmul(
-                q_c_tensor,
-                self.wq_b.weight,
-                self.wq_b.weight_scale,
-                pertoken_scale=q_c_scale,
-                **quant_matmul_kwargs,
-            )
-        else:
-            q_li, _ = self.wq_b(q_c)
-        q_li = q_li.view(-1, self.n_head, self.head_dim)
-        if HAS_TRITON:
-            q_li = rope_forward_triton_siso(
-                q_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
-            )
-        else:
-            q_li_pe, q_li_nope = torch.split(
-                q_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
-            )
+            else:
+                q_li_pe, q_li_nope = torch.split(
+                    q_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
+                )
 
-            q_li_pe = q_li_pe.unsqueeze(2)
-            q_li_pe = torch_npu.npu_rotary_mul(q_li_pe, cos, sin)
-            q_li_pe = q_li_pe.squeeze(2)
-            q_li = torch.cat([q_li_pe, q_li_nope], dim=-1)
+                q_li_pe = q_li_pe.unsqueeze(2)
+                q_li_pe = torch_npu.npu_rotary_mul(q_li_pe, cos, sin)
+                q_li_pe = q_li_pe.squeeze(2)
+                q_li = torch.cat([q_li_pe, q_li_nope], dim=-1)
 
         q_li_scale = None
         q_li_shape_ori = None

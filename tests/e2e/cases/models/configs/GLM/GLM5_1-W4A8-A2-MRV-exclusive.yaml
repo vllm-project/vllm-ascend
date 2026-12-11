@@ -1,0 +1,70 @@
+# GLM-5.1 W4A8 seeded MRV1/MRV2 comparison on 8 x Ascend 910B3.
+# See GLM5.md, "Comparing model runners on one Atlas A2 node", for prerequisites and replay.
+env_common: &env_common
+  VLLM_USE_V2_MODEL_RUNNER: "1"
+  HCCL_OP_EXPANSION_MODE: AIV
+  HCCL_BUFFSIZE: "200"
+  HCCL_DETERMINISTIC: "true"
+  LCCL_DETERMINISTIC: "1"
+  ATB_MATMUL_SHUFFLE_K_ENABLE: "0"
+  ATB_LLM_LCOC_ENABLE: "0"
+  OMP_NUM_THREADS: "1"
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+  VLLM_BATCH_INVARIANT: "0"
+  VLLM_ASCEND_MRV2_SEEDED_SAMPLING: "1"
+  VLLM_ASCEND_UNFUSED_ADD_RMS_NORM: "1"
+  VLLM_ASCEND_CANONICAL_SFA_INDICES: "1"
+  VLLM_USE_BREAKABLE_CUDAGRAPH: "0"
+  ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
+  TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+  PYTHONHASHSEED: "0"
+  HF_HUB_OFFLINE: "1"
+  VLLM_WORKER_MULTIPROC_METHOD: spawn
+  VLLM_USE_MODELSCOPE: "false"
+  VLLM_ENGINE_READY_TIMEOUT_S: "5400"
+  SERVER_PORT: DEFAULT_PORT
+
+test_cases:
+  - name: GLM-5.1-W4A8-A2-MRV-exclusive
+    model: ${GLM51_CHECKPOINT}
+    envs:
+      <<: *env_common
+    server_cmd:
+      - --host
+      - 127.0.0.1
+      - --port
+      - $SERVER_PORT
+      - --served-model-name
+      - glm-5.1
+      - --revision
+      - 9e6baebede169f2daee1d1d73850c3cc479c75d4
+      - --tensor-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --seed
+      - "1024"
+      - --max-num-seqs
+      - "4"
+      - --max-model-len
+      - "8192"
+      - --max-num-batched-tokens
+      - "64"
+      - --scheduler-cls
+      - vllm_ascend.core.exclusive_scheduler.ExclusiveLongPrefillAsyncScheduler
+      - --async-scheduling
+      - --trust-remote-code
+      - --gpu-memory-utilization
+      - "0.95"
+      - --quantization
+      - ascend
+      - --reasoning-parser
+      - glm45
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - glm47
+      - --no-enable-prefix-caching
+      - --cudagraph-metrics
+      - --compilation-config
+      - '{"cudagraph_mode":"PIECEWISE","cudagraph_capture_sizes":[1,2,4]}'
+      - --additional-config
+      - '{"ascend_compilation_config":{"fuse_norm_quant":false}}'

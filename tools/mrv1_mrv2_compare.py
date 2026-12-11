@@ -29,12 +29,13 @@ Only the Python standard library is imported, so ``compare`` runs on a
 CPU-only host without vLLM or torch_npu.
 
 Records are JSONL objects. ``collect`` writes ``{id, backend,
-prompt_sha1, temperature, tokens, logprobs, finish_reason, parsed_ok}`` (plus
+prompt_sha1, temperature, sampling_params, tokens, logprobs, finish_reason, parsed_ok}`` (plus
 ``error`` when a request failed); ``tokens`` are the decoded token strings from
-``logprobs.tokens`` because the completions API returns no token ids, and
+``logprobs.tokens`` unless the GLM mixed cohort requests explicit token IDs, and
 ``logprobs`` is aligned with them. ``compare`` also reads ``temperature`` to decide
 whether the greedy exact-match rule applies, so it treats a record without one
-as unusable input.
+as unusable input. Both terminal finish reasons and the recorded sampling parameters must
+agree. Pairs of legacy records without sampling parameters can still be compared.
 
 Logprobs are compared only at positions where both runs emitted the same token;
 a position whose tokens differ is reported as non-comparable and never fails a
@@ -118,10 +119,13 @@ import argparse
 import hashlib
 import json
 import math
+import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Barrier, BrokenBarrierError
 from typing import Any
 
 EXIT_OK = 0
@@ -155,6 +159,13 @@ VERDICT_EXIT_CODES = {
     VERDICT_INCONCLUSIVE: EXIT_INPUT_ERROR,
 }
 RECORD_FIELDS = ("id", "backend", "prompt_sha1", "tokens", "logprobs", "finish_reason", "parsed_ok")
+SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "seed", "max_tokens", "ignore_eos")
+# Frozen GLM-5.1 chat-template token IDs for the English calibration prompt.
+GLM_SHORT_IDS = (154827, 840, 20726, 1128, 264, 10245, 1372, 374, 11, 7086, 264, 2805, 3110, 13, 154828, 154842)
+GLM_MIXED_COHORTS = 5
+GLM_LONG_INPUT_TOKENS = 512
+GLM_MIXED_OUTPUT_TOKENS = 16
+GLM_MIXED_LOGPROBS = 6
 REPORT_SUFFIXES = (".md", ".json")
 
 EXAMPLES = """\
@@ -204,9 +215,10 @@ class Thresholds:
         }
 
 
-def prompt_sha1(prompt: str) -> str:
+def prompt_sha1(prompt: str | list[int]) -> str:
     """Stable fingerprint that proves both runs received the same prompt text."""
-    return hashlib.sha1(prompt.encode("utf-8")).hexdigest()
+    text = prompt if isinstance(prompt, str) else json.dumps(prompt)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()
 
 
 def _preview(items: list[str]) -> str:
@@ -269,6 +281,11 @@ def validate_record(record: dict[str, Any], origin: str) -> None:
         raise InputError(f"{origin}: record {record_id!r} has a non-string 'prompt_sha1'")
     if not isinstance(record["parsed_ok"], bool):
         raise InputError(f"{origin}: record {record_id!r} has a non-boolean 'parsed_ok'")
+    reason = record["finish_reason"]
+    if reason is not None and not isinstance(reason, str):
+        raise InputError(f"{origin}: record {record_id!r} 'finish_reason' must be a string or null")
+    if "sampling_params" in record and not isinstance(record["sampling_params"], dict):
+        raise InputError(f"{origin}: record {record_id!r} 'sampling_params' must be an object")
     tokens = record["tokens"]
     logprobs = record["logprobs"]
     if not isinstance(tokens, list) or not all(isinstance(token, str) for token in tokens):
@@ -482,6 +499,17 @@ def compare_record(
                 )
     if not parsed_ok:
         failures.append(f"{record_id}: at least one run failed to parse the completion (parsed_ok is false)")
+
+    if record_a.get("sampling_params") != record_b.get("sampling_params"):
+        failures.append(
+            f"{record_id}: sampling_params differ (--a={record_a.get('sampling_params')!r}, "
+            f"--b={record_b.get('sampling_params')!r})"
+        )
+    reason_a, reason_b = record_a["finish_reason"], record_b["finish_reason"]
+    if reason_a != reason_b:
+        failures.append(f"{record_id}: finish_reason differs (--a={reason_a!r}, --b={reason_b!r})")
+    elif parsed_ok and not reason_a:
+        failures.append(f"{record_id}: both completions lack a terminal finish_reason")
 
     divergence_at: int | None = None
     fragment_a = ""
@@ -968,10 +996,29 @@ def load_requests(path: str | Path) -> list[dict[str, Any]]:
         _require_optional_number(request, "seed", origin, integer=True)
         _require_optional_number(request, "temperature", origin)
         _require_optional_number(request, "top_p", origin)
+        _require_optional_number(request, "top_k", origin, integer=True)
     return requests
 
 
-def build_completion_payload(request: dict[str, Any], model: str) -> dict[str, Any]:
+def glm_mixed_cohorts() -> list[list[dict[str, Any]]]:
+    short = list(GLM_SHORT_IDS)
+    common = dict(prompt=short, temperature=0.7, max_tokens=GLM_MIXED_OUTPUT_TOKENS, seed=1024, top_p=0.95)
+    cases = {
+        "seed-a": common,
+        "seed-b": common,
+        "long": {
+            **common,
+            "prompt": short * (GLM_LONG_INPUT_TOKENS // len(short)),
+            "top_k": 40,
+            "top_p": 0.85,
+            "seed": -17,
+        },
+        "greedy": {**common, "temperature": 0},
+    }
+    return [[{**case, "id": f"{i}-{name}"} for name, case in cases.items()] for i in range(GLM_MIXED_COHORTS)]
+
+
+def build_completion_payload(request: dict[str, Any], model: str, *, glm_mixed: bool = False) -> dict[str, Any]:
     """Turn one prompt entry into a ``/v1/completions`` request body."""
     payload: dict[str, Any] = {
         "model": model,
@@ -979,28 +1026,42 @@ def build_completion_payload(request: dict[str, Any], model: str) -> dict[str, A
         "max_tokens": int(request.get("max_tokens", DEFAULT_MAX_TOKENS)),
         "logprobs": LOGPROB_TOP_K,
     }
+    if glm_mixed:
+        payload.update(
+            ignore_eos=True, logprobs=GLM_MIXED_LOGPROBS, return_tokens_as_token_ids=True, return_token_ids=True
+        )
     for name in ("temperature", "top_p"):
         value = request.get(name)
         if value is not None:
             payload[name] = float(value)
-    seed = request.get("seed")
-    if seed is not None:
-        payload["seed"] = int(seed)
+    for name in ("seed", "top_k"):
+        value = request.get(name)
+        if value is not None:
+            payload[name] = int(value)
     return payload
 
 
 def extract_choice(response: dict[str, Any]) -> tuple[list[str], list[float | None], str | None]:
     """Pull aligned token strings, logprobs and finish_reason out of a completion response."""
     choices = response.get("choices") or []
-    if not choices:
+    if not isinstance(choices, list) or not choices:
         raise CollectError("response has no 'choices'")
     choice = choices[0]
+    if not isinstance(choice, dict):
+        raise CollectError("completion choice must be an object")
     logprobs = choice.get("logprobs") or {}
-    tokens = [str(token) for token in logprobs.get("tokens") or []]
+    if not isinstance(logprobs, dict):
+        raise CollectError("completion logprobs must be an object")
+    raw_tokens = logprobs.get("tokens") or []
     raw_values = logprobs.get("token_logprobs") or []
+    if not isinstance(raw_tokens, list) or not isinstance(raw_values, list):
+        raise CollectError("completion tokens and token_logprobs must be lists")
+    tokens = [str(token) for token in raw_tokens]
     aligned: list[float | None] = [None] * len(tokens)
     for position, value in enumerate(raw_values[: len(tokens)]):
         if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if not math.isfinite(value):
+                raise CollectError(f"non-finite logprob at token {position}")
             aligned[position] = float(value)
     return tokens, aligned, choice.get("finish_reason")
 
@@ -1023,27 +1084,60 @@ def collect_one(
     backend: str,
     base_url: str,
     timeout: float,
+    start_barrier: Barrier | None = None,
 ) -> dict[str, Any]:
     """Send one request and return the comparable record, failures included."""
     record: dict[str, Any] = {
         "id": request["id"],
         "backend": backend,
         "prompt_sha1": prompt_sha1(request["prompt"]),
-        "temperature": request.get("temperature"),
+        "temperature": payload.get("temperature"),
+        "sampling_params": {name: payload[name] for name in SAMPLING_FIELDS if name in payload},
         "tokens": [],
         "logprobs": [],
         "finish_reason": None,
         "parsed_ok": False,
     }
+    if payload.get("return_token_ids"):
+        record.update(prompt_token_ids=payload["prompt"], token_ids=[])
     try:
+        if start_barrier is not None:
+            start_barrier.wait(timeout=10)
+            record["client_start_ns"] = time.monotonic_ns()
         response = post_completion(base_url, payload, timeout)
         tokens, logprobs, finish_reason = extract_choice(response)
-    except (urllib.error.URLError, OSError, ValueError, CollectError) as exc:
+        record.update(tokens=tokens, logprobs=logprobs, finish_reason=finish_reason)
+        if payload.get("return_token_ids"):
+            choice = response["choices"][0]
+            ids = choice.get("token_ids")
+            if not isinstance(ids, list) or not all(type(token) is int and token >= 0 for token in ids):
+                raise CollectError("mixed completion is missing a valid token_ids list")
+            record.update(token_ids=ids, response_id=response.get("id"), usage=response.get("usage"))
+            if (
+                len(response["choices"]) != 1
+                or choice.get("index") != 0
+                or tokens != [f"token_id:{token}" for token in ids]
+            ):
+                raise CollectError("mixed completion tokens disagree with the returned token_ids")
+            expected = payload["max_tokens"]
+            usage = record["usage"]
+            if (
+                not isinstance(usage, dict)
+                or usage.get("prompt_tokens") != len(payload["prompt"])
+                or usage.get("completion_tokens") != expected
+                or len(ids) != expected
+                or finish_reason != "length"
+            ):
+                raise CollectError(
+                    f"mixed completion length, usage or finish_reason mismatch: {finish_reason!r}, {usage!r}"
+                )
+        if not tokens:
+            raise CollectError("response contained no tokens")
+        record["parsed_ok"] = True
+    except (urllib.error.URLError, OSError, ValueError, CollectError, BrokenBarrierError) as exc:
         record["error"] = f"{type(exc).__name__}: {exc}"
-        return record
-    record.update(tokens=tokens, logprobs=logprobs, finish_reason=finish_reason, parsed_ok=bool(tokens))
-    if not tokens:
-        record["error"] = "response contained no tokens"
+    if "client_start_ns" in record:
+        record["client_finish_ns"] = time.monotonic_ns()
     return record
 
 
@@ -1081,21 +1175,41 @@ def check_backend_env(backend: str) -> str | None:
     return None
 
 
+def collect_cohort(cohort: list[dict[str, Any]], args: argparse.Namespace) -> list[dict[str, Any]]:
+    """Wait for all clients before each mixed cohort, then join all responses before the next."""
+    if not args.glm_mixed:
+        request = cohort[0]
+        return [
+            collect_one(
+                request, build_completion_payload(request, args.model), args.backend, args.base_url, args.timeout
+            )
+        ]
+    barrier = Barrier(len(cohort))
+
+    def submit(request: dict[str, Any]) -> dict[str, Any]:
+        payload = build_completion_payload(request, args.model, glm_mixed=True)
+        return collect_one(request, payload, args.backend, args.base_url, args.timeout, start_barrier=barrier)
+
+    with ThreadPoolExecutor(max_workers=len(cohort)) as pool:
+        return list(pool.map(submit, cohort))
+
+
 def run_collect(args: argparse.Namespace) -> int:
     """Entry point of the ``collect`` subcommand."""
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         print(f"error: --timeout must be a positive number of seconds, got {args.timeout!r}", file=sys.stderr)
         return EXIT_INPUT_ERROR
     try:
-        requests = load_requests(args.requests)
+        cohorts = glm_mixed_cohorts() if args.glm_mixed else [[request] for request in load_requests(args.requests)]
     except (InputError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_INPUT_ERROR
     if args.dry_run:
-        for request in requests:
-            payload = build_completion_payload(request, args.model)
-            print(json.dumps({"id": request["id"], "payload": payload}, ensure_ascii=False))
-        print(f"dry-run: {len(requests)} payload(s) built, no request was sent", file=sys.stderr)
+        for cohort in cohorts:
+            for request in cohort:
+                payload = build_completion_payload(request, args.model, glm_mixed=args.glm_mixed)
+                print(json.dumps({"id": request["id"], "payload": payload}, ensure_ascii=False))
+        print(f"dry-run: {sum(map(len, cohorts))} payload(s) built, no request was sent", file=sys.stderr)
         return EXIT_OK
     problem = check_backend_env(args.backend)
     if problem is not None:
@@ -1105,12 +1219,11 @@ def run_collect(args: argparse.Namespace) -> int:
         print("error: --out is required unless --dry-run is set", file=sys.stderr)
         return EXIT_INPUT_ERROR
     records = []
-    for request in requests:
-        payload = build_completion_payload(request, args.model)
-        record = collect_one(request, payload, args.backend, args.base_url, args.timeout)
-        records.append(record)
-        state = "ok" if record["parsed_ok"] else "failed"
-        print(f"[{record['id']}] {record['backend']} {state}: {len(record['tokens'])} token(s)")
+    for cohort in cohorts:
+        for record in collect_cohort(cohort, args):
+            records.append(record)
+            state = "ok" if record["parsed_ok"] else "failed"
+            print(f"[{record['id']}] {record['backend']} {state}: {len(record['tokens'])} token(s)")
     try:
         write_jsonl(args.out, records)
     except OSError as exc:
@@ -1118,7 +1231,7 @@ def run_collect(args: argparse.Namespace) -> int:
         return EXIT_INPUT_ERROR
     failed = [record["id"] for record in records if not record["parsed_ok"]]
     if failed:
-        print(f"error: {len(failed)} request(s) produced no tokens: {_preview(failed)}", file=sys.stderr)
+        print(f"error: {len(failed)} request(s) failed to collect: {_preview(failed)}", file=sys.stderr)
         return EXIT_MISMATCH
     print(f"wrote {len(records)} record(s) to {args.out}")
     return EXIT_OK
@@ -1138,7 +1251,11 @@ def build_parser() -> argparse.ArgumentParser:
     collect.add_argument("--backend", choices=BACKENDS, required=True, help="runner the server was started with")
     collect.add_argument("--base-url", default=DEFAULT_BASE_URL, help=f"server root URL (default: {DEFAULT_BASE_URL})")
     collect.add_argument("--model", required=True, help="served model name")
-    collect.add_argument("--requests", required=True, help="prompt JSONL, one {id, prompt, ...} object per line")
+    workload = collect.add_mutually_exclusive_group(required=True)
+    workload.add_argument("--requests", help="prompt JSONL, one {id, prompt, ...} object per line")
+    workload.add_argument(
+        "--glm-mixed", action="store_true", help="five four-way GLM-5.1 cohorts with frozen 16/512-token inputs"
+    )
     collect.add_argument("--out", default=None, help="where to write the collected JSONL")
     collect.add_argument(
         "--timeout",

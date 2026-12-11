@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import torch
-from vllm.config import CompilationConfig, CUDAGraphMode
+from vllm.config import CompilationConfig, CUDAGraphMode, OffloadConfig
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
@@ -1363,6 +1363,8 @@ class TestNPUModelRunnerKVCache(unittest.TestCase):
                 get_ascend_config=lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
                 maybe_trans_nz=lambda tensor: tensor,
             ),
+            # The fixture's CPU weight already has the dense layout used for the split.
+            patch("vllm_ascend.attention.mla_v1.torch_npu.npu_format_cast", new=lambda tensor, fmt: tensor),
             patch.multiple(
                 "vllm_ascend.model_executor.warmup.nz_warmup",
                 start_nz_warm_thread=MagicMock(),
@@ -3854,6 +3856,7 @@ class TestNPUModelRunnerOutputTokenIds(unittest.TestCase):
         runner.vllm_config = MagicMock()
         runner.model_config = MagicMock()
         runner.use_compress = False
+        runner.use_mrv2_seeded_sampling = False
         return runner
 
     @patch("vllm_ascend.worker.v1.model_runner.get_ascend_config")
@@ -3913,6 +3916,46 @@ class TestNPUModelRunnerOutputTokenIds(unittest.TestCase):
         actual_output_token_ids = actual_sampling_metadata.output_token_ids
         self.assertEqual(actual_output_token_ids[0], [1, 2, 3, 6])
         self.assertEqual(actual_output_token_ids[1], [4, 5, 7])
+
+    def test_seeded_sampling_init_rejects_incompatible_config(self):
+        config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0))
+        runner = NPUModelRunner.__new__(NPUModelRunner)
+        runner.offload_config = OffloadConfig()
+        runner.scheduler_config = SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=2)
+        runner.max_num_reqs = 2
+        for triton, invariant, speculative in ((False, False, None), (True, True, None), (True, False, object())):
+            runner.speculative_config = speculative
+            with (
+                self.subTest(triton=triton, invariant=invariant, speculative=speculative),
+                patch.object(GPUModelRunner, "__init__", return_value=None),
+                patch.object(runner, "_make_buffer"),
+                patch("vllm_ascend.worker.v1.model_runner._torch_cuda_wrapper", return_value=nullcontext()),
+                patch("vllm_ascend.worker.v1.model_runner.set_offloader"),
+                patch("vllm_ascend.worker.v1.model_runner.ascend_envs.VLLM_ASCEND_MRV2_SEEDED_SAMPLING", True),
+                patch("vllm_ascend.worker.v1.model_runner.HAS_TRITON", triton),
+                patch("vllm_ascend.worker.v1.model_runner.envs.VLLM_BATCH_INVARIANT", invariant),
+                self.assertRaisesRegex(ValueError, "VLLM_ASCEND_MRV2_SEEDED_SAMPLING requires Triton"),
+            ):
+                NPUModelRunner.__init__(runner, config, torch.device("cpu"))
+
+    @patch("vllm_ascend.worker.v1.model_runner.lmhead_tp_enable", return_value=False)
+    def test_seeded_sampler_uses_positions_of_selected_logits(self, _mock_lmhead_tp_enable):
+        runner = self._build_runner()
+        runner.use_mrv2_seeded_sampling = True
+        runner.positions = torch.tensor([126, 127, 128, 511])
+        runner.logits_indices = torch.tensor([2, 3])
+        runner.input_batch = MagicMock()
+        runner.input_batch.sampling_metadata.generators = {1: torch.Generator().manual_seed(4)}
+        runner.sampler = MagicMock()
+        logits = torch.zeros(2, 8)
+
+        runner._sample(logits=logits, spec_decode_metadata=None)
+
+        runner.sampler.assert_not_called()
+        logits_arg, metadata_arg, positions = runner.sampler.sample_with_positions.call_args.args
+        self.assertIs(logits_arg, logits)
+        self.assertIs(metadata_arg, runner.input_batch.sampling_metadata)
+        self.assertEqual(positions.tolist(), [128, 511])
 
     def test_placeholder_spec_tokens_are_sanitized_only_for_forward(self):
         runner = self._build_runner()

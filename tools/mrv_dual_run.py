@@ -88,7 +88,7 @@ GIT_TIMEOUT_SECONDS = 30.0
 TOOLS_DIR = Path(__file__).resolve().parent
 DEFAULT_REPO_ROOT = TOOLS_DIR.parent
 MANIFEST_FIELDS = (
-    "repo_commit", "vllm_release_tag", "image_tag", "cann_version", "torch_npu_version", "model_id",
+    "repo_commit", "vllm_release_tag", "image_tag", "cann_version", "torch_version", "torch_npu_version", "model_id",
     "model_revision", "hardware", "graph_mode", "config_yaml", "backend_expected", "server_log_sha256",
     "commands", "generated_at",
 )  # fmt: skip

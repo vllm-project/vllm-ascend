@@ -1,0 +1,62 @@
+# GLM-5.1 W4A8 eager parity on one Atlas A2 node (8 x 910B3, 64 GiB each).
+# Validated with vLLM v0.33.0 (4ba787ec9), CANN 9.2.1 and torch-npu
+# 2.10.0.post7. Use the matching vLLM Ascend extension and custom_transformer
+# package. For a source checkout, expose the vendor directory in
+# ASCEND_CUSTOM_OPP_PATH and its op_api/lib in LD_LIBRARY_PATH.
+# Pass the local checkpoint with --var GLM51_CHECKPOINT=/path/to/GLM-5.1-w4a8.
+# Run this configuration with tools/mrv_parity_run.py. The planner switches
+# VLLM_USE_V2_MODEL_RUNNER for the MRV1 leg.
+env_common: &env_common
+  VLLM_USE_V2_MODEL_RUNNER: "1"
+  HCCL_OP_EXPANSION_MODE: AIV
+  HCCL_BUFFSIZE: "200"
+  HCCL_DETERMINISTIC: "true"
+  LCCL_DETERMINISTIC: "1"
+  ATB_MATMUL_SHUFFLE_K_ENABLE: "0"
+  ATB_LLM_LCOC_ENABLE: "0"
+  OMP_NUM_THREADS: "1"
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+  VLLM_BATCH_INVARIANT: "0"
+  VLLM_ASCEND_MRV2_SEEDED_SAMPLING: "1"
+  VLLM_WORKER_MULTIPROC_METHOD: spawn
+  VLLM_USE_MODELSCOPE: "false"
+  VLLM_ENGINE_READY_TIMEOUT_S: "5400"
+  SERVER_PORT: DEFAULT_PORT
+
+test_cases:
+  - name: GLM-5.1-W4A8-A2-MRV-parity
+    model: ${GLM51_CHECKPOINT}
+    envs:
+      <<: *env_common
+    server_cmd:
+      - --host
+      - 127.0.0.1
+      - --port
+      - $SERVER_PORT
+      - --revision
+      - 9e6baebede169f2daee1d1d73850c3cc479c75d4
+      - --tensor-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --seed
+      - "1024"
+      - --max-num-seqs
+      - "4"
+      - --max-model-len
+      - "8192"
+      - --max-num-batched-tokens
+      - "256"
+      - --trust-remote-code
+      - --gpu-memory-utilization
+      - "0.95"
+      - --quantization
+      - ascend
+      - --reasoning-parser
+      - glm45
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - glm47
+      - --no-enable-prefix-caching
+      - --enforce-eager
+      - --additional-config
+      - '{"ascend_compilation_config":{"fuse_norm_quant":false}}'

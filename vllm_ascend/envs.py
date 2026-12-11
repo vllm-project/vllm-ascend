@@ -92,6 +92,16 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Use MRV2's request-seed and token-position RNG for explicitly seeded MRV1
+    # requests. Accepts 1 (enabled) or 0 (default). Requires Triton and standard
+    # decoding, without speculative decoding or VLLM_BATCH_INVARIANT.
+    "VLLM_ASCEND_MRV2_SEEDED_SAMPLING": lambda: _bool_env("VLLM_ASCEND_MRV2_SEEDED_SAMPLING", False),
+    # Split residual addition from RMSNorm to avoid batch-shape-dependent
+    # rounding in AddRmsNormBias. Accepts 1 (enabled) or 0 (default).
+    "VLLM_ASCEND_UNFUSED_ADD_RMS_NORM": lambda: _bool_env("VLLM_ASCEND_UNFUSED_ADD_RMS_NORM", False),
+    # Sort each query's selected KV positions before standard BF16 SFA to
+    # stabilize accumulation across batches. Non-sensitive. 1 enables, 0 (default) disables.
+    "VLLM_ASCEND_CANONICAL_SFA_INDICES": lambda: _bool_env("VLLM_ASCEND_CANONICAL_SFA_INDICES", False),
 }
 
 # end-env-vars-definition

@@ -28,6 +28,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadata,
     AscendSFAMetadataBuilder,
     PreprocessType,
+    _canonical_sfa_indices,
     _int64_kv_slots,
     custom_kv_rmsnorm_rope,
     turboquant_kv_rmsnorm_rope,
@@ -113,6 +114,40 @@ class TestAscendSFABackend(TestBase):
 
 
 class TestAscendSFADeviceOperator(TestBase):
+    def test_canonical_sfa_indices_respect_terminators_and_duplicates(self):
+        limit = 8192
+        indices = torch.tensor([[[7, 1, 7, -1, 2]], [[-1, 4, 0, -1, -1]], [[limit - 1, 2, 5, 8, 0]]], dtype=torch.int32)
+        original = indices.clone()
+        expected = torch.tensor(
+            [[[1, 7, 7, -1, -1]], [[-1, -1, -1, -1, -1]], [[0, 2, 5, 8, limit - 1]]], dtype=torch.int32
+        )
+        torch.testing.assert_close(_canonical_sfa_indices(indices, limit), expected)
+        torch.testing.assert_close(indices, original)
+
+    def test_canonical_sfa_dispatch_only_sorts_opted_in_bf16(self):
+        impl = AscendSFAImpl.__new__(AscendSFAImpl)
+        impl.enable_sparse_sfa_turboquant = False
+        impl.qk_rope_head_dim = 64
+        indices = torch.tensor([[[3, 1, -1, 2]]], dtype=torch.int32)
+        lengths = torch.tensor([4], dtype=torch.int32)
+        for limit, cache_dtype, query_dtype, sorts in (
+            (None, torch.bfloat16, torch.bfloat16, False),
+            (8192, torch.bfloat16, torch.bfloat16, True),
+            (8192, torch.int8, torch.bfloat16, False),
+            (8192, torch.float16, torch.float16, False),
+        ):
+            with self.subTest(limit=limit, cache_dtype=cache_dtype, query_dtype=query_dtype):
+                impl._canonical_index_sentinel = limit
+                cache = (torch.empty(4, 1, dtype=cache_dtype),)
+                query = torch.ones(1, 1, 1, dtype=query_dtype)
+                with patch.object(DeviceOperator, "execute_sparse_flash_attention_process") as dispatch:
+                    impl._execute_sparse_flash_attention_process(query, query, cache, indices, None, lengths, lengths)
+                received = dispatch.call_args.args[4]
+                if sorts:
+                    torch.testing.assert_close(received, torch.tensor([[[1, 3, -1, -1]]], dtype=torch.int32))
+                else:
+                    self.assertIs(received, indices)
+
     def _make_common_inputs(self):
         ql_nope = torch.randn(3, 4, 8)
         q_pe = torch.randn(3, 4, 2)

@@ -1,6 +1,7 @@
 import ast
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -171,6 +172,10 @@ def make_options(tmp_path: Path, *, dry_run: bool = False, variables: dict[str, 
         dry_run=dry_run,
         allow_single_command=False,
         reuse_dir=False,
+        model_revision="test-revision",
+        cann_version="test-cann",
+        torch_version="test-torch",
+        torch_npu_version="test-torch-npu",
     )
 
 
@@ -303,7 +308,7 @@ def test_manifest_carries_the_plan_fields_and_per_backend_facts(tmp_path, monkey
     manifest = read_manifest(plan)
     for field in parity.MANIFEST_FIELDS:
         assert field in manifest
-    assert manifest["image_tag"] is None and manifest["cann_version"] is None
+    assert manifest["image_tag"] is None and manifest["cann_version"] == "test-cann"
     assert manifest["backend_expected"] == ["mrv1", "mrv2"]
     assert manifest["config_yaml"].endswith("fake.yaml")
     assert manifest["compare_exit"] == 0
@@ -411,6 +416,7 @@ def test_stop_kills_group_when_leader_already_exited(tmp_path: Path):
     executor.stop(launch, 1.0)
 
     assert not parity._process_group_alive(pgid)
+    assert None not in parity.LIVE_PORTS
 
 
 def test_parse_variables_rejects_a_pair_without_a_name():
@@ -1059,27 +1065,127 @@ def test_reuse_dir_archives_the_previous_comparison(tmp_path, monkeypatch):
 
 def test_manifest_self_description(tmp_path, monkeypatch):
     no_http(monkeypatch)
-    plan = make_plan(tmp_path)
+    plan = make_plan(tmp_path, env={"SERVER_PORT": "8080", "HCCL_BUFFSIZE": "200", "VLLM_USE_BREAKABLE_CUDAGRAPH": "1"})
     assert parity.execute_config(plan, make_options(tmp_path), FakeExecutor()) == 0
     manifest = read_manifest(plan)
     assert manifest["run_mode"] == "real"
     assert manifest["warning"] is None
-    assert manifest["identity_source"] == "unset"
-    for identity_field in parity.IDENTITY_FIELDS:
-        assert manifest[identity_field] is None
+    assert manifest["identity_source"] == "cli"
+    assert manifest["model_id"] == "org/model"
+    for identity_field in parity.REQUIRED_IDENTITY_FIELDS:
+        assert manifest[identity_field] == getattr(make_options(tmp_path), identity_field)
     backend = manifest["backends"]["mrv1"]
     assert backend["serve_command"].startswith("vllm serve org/model")
     assert set(backend["child_env_subset"]) <= set(parity.CHILD_ENV_KEYS)
     assert backend["child_env_subset"][parity.RUNNER_ENV] == parity.BACKEND_VALUES["mrv1"]
     assert "SERVER_PORT" in backend["child_env_subset"]
-    assert "HCCL_BUFFSIZE" not in backend["child_env_subset"]
+    assert backend["child_env_subset"]["HCCL_BUFFSIZE"] == "200"
+    assert backend["child_env_subset"]["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "1"
+
+
+@pytest.mark.parametrize(
+    "flags",
+    ["--served-model-name glm-5.1 second", "--served-model-name=glm-5.1", "--served-model-name $HTTP_MODEL"],
+)
+def test_collector_uses_first_http_alias_and_manifest_keeps_checkpoint(tmp_path, monkeypatch, flags):
+    no_http(monkeypatch)
+    plan = make_plan(tmp_path, command=f"vllm serve org/model {flags}", env={"HTTP_MODEL": "glm-5.1"})
+    assert parity.execute_config(plan, make_options(tmp_path), FakeExecutor()) == parity.EXIT_OK
+    manifest = read_manifest(plan)
+    assert manifest["model_id"] == "org/model"
+    collects = [cmd["argv"] for cmd in manifest["commands"] if cmd["stage"] == "collect"]
+    assert len(collects) == 2
+    assert all(cmd[cmd.index("--model") + 1] == "glm-5.1" for cmd in collects)
+
+
+def test_glm_w4a8_dry_run_uses_the_local_checkpoint_for_serve_and_collect(tmp_path, capsys):
+    checkpoint = str(tmp_path / "GLM-5.1-w4a8")
+    result = parity.main(
+        [
+            "run",
+            "--configs",
+            "GLM5_1-W4A8-A2-MRV-parity",
+            "--dest",
+            str(tmp_path / "dest"),
+            "--data-dir",
+            str(tmp_path / "data"),
+            "--dry-run",
+            "--var",
+            f"GLM51_CHECKPOINT={checkpoint}",
+        ]
+    )
+    assert result == parity.EXIT_OK
+    plan = json.loads(capsys.readouterr().out)
+    assert not plan["unresolved_variables"]
+    for backend in plan["backends"]:
+        assert checkpoint in backend["serve_command"]
+        argv = backend["collect_argv"]
+        assert argv[argv.index("--model") + 1] == checkpoint
+        assert backend["child_env_subset"]["HCCL_DETERMINISTIC"] == "true"
+        assert backend["child_env_subset"]["VLLM_ASCEND_MRV2_SEEDED_SAMPLING"] == "1"
+
+
+def test_glm_w4a8_piecewise_plans_use_standard_scheduling_and_pinned_graph_sizes(tmp_path, capsys):
+    checkpoint = str(tmp_path / "GLM-5.1-w4a8")
+    prompt_file = REPO_ROOT / GLM_DIR / "GLM5_1-W4A8-A2-MRV-prompts.jsonl"
+    result = parity.main(
+        [
+            "run",
+            "--configs",
+            "GLM5_1-W4A8-A2-MRV-piecewise",
+            "--requests",
+            str(prompt_file),
+            "--var",
+            f"GLM51_CHECKPOINT={checkpoint}",
+            "--dest",
+            str(tmp_path / "configs"),
+            "--data-dir",
+            str(tmp_path / "results"),
+            "--dry-run",
+        ]
+    )
+    assert result == parity.EXIT_OK
+    plan = json.loads(capsys.readouterr().out)
+    assert not plan["unresolved_variables"]
+    assert [backend["backend"] for backend in plan["backends"]] == ["mrv1", "mrv2"]
+    for backend in plan["backends"]:
+        command = shlex.split(backend["serve_command"])
+        graph = json.loads(command[command.index("--compilation-config") + 1])
+        assert graph == {"cudagraph_mode": "PIECEWISE", "cudagraph_capture_sizes": [1, 2, 4]}
+        assert "--cudagraph-metrics" in command
+        assert "--scheduler-cls" not in command
+        assert "--long-prefill-token-threshold" not in command
+        assert "--async-scheduling" not in command
+        assert backend["child_env_subset"]["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
+        assert command[command.index("--max-num-batched-tokens") + 1] == "64"
+        assert command[command.index("--served-model-name") + 1 : command.index("--revision")] == ["glm-5.1"]
+        collect = backend["collect_argv"]
+        assert collect[collect.index("--model") + 1] == "glm-5.1"
+        assert str(prompt_file) in collect
+        assert backend["child_env_subset"]["VLLM_ASCEND_CANONICAL_SFA_INDICES"] == "1"
+        assert backend["child_env_subset"]["VLLM_ASCEND_UNFUSED_ADD_RMS_NORM"] == "1"
+        assert backend["child_env_subset"]["VLLM_ASCEND_MRV2_SEEDED_SAMPLING"] == "1"
+
+
+def test_glm_w4a8_qualification_fixture_covers_glm_and_generic_prompts():
+    path = REPO_ROOT / GLM_DIR / "GLM5_1-W4A8-A2-MRV-prompts.jsonl"
+    cases = [json.loads(line) for line in path.read_text().splitlines()]
+    repository_cases = [json.loads(line) for line in parity.DEFAULT_REQUESTS.read_text().splitlines()]
+    assert [row["id"] for row in cases[:4]] == ["greedy-zh", "greedy-en", "greedy-code", "sampled-en"]
+    assert all(row["max_tokens"] == 24 for row in cases)
+    assert {row["id"] for row in cases[4:]} == {f"matrix-{row['id']}" for row in repository_cases}
+    assert len(cases) == 16
+    assert sum(row["temperature"] == 0 for row in cases) == 10
+    assert all(row["seed"] is not None for row in cases if row["temperature"] > 0)
+    expected = [{**row, "id": f"matrix-{row['id']}", "max_tokens": 24} for row in repository_cases]
+    assert cases[4:] == expected
 
 
 def test_manifest_records_cli_identity_and_stub_warning(tmp_path, monkeypatch):
     no_http(monkeypatch)
     plan = make_plan(tmp_path)
     plan.run_mode = "stub"
-    options = replace(make_options(tmp_path), image_tag="img:1", hardware="Atlas A2")
+    options = replace(make_options(tmp_path), image_tag="img:1", hardware="Atlas A2", torch_npu_version=None)
     assert parity.execute_config(plan, options, FakeExecutor()) == 0
     manifest = read_manifest(plan)
     assert manifest["run_mode"] == "stub"
@@ -1217,12 +1323,13 @@ def test_rehearse_four_tokens_is_inconclusive_and_keeps_its_reports(tmp_path):
 
 def test_commands_env_is_whitelisted(tmp_path, monkeypatch):
     no_http(monkeypatch)
-    plan = make_plan(tmp_path, env={"HCCL_BUFFSIZE": "1024", "SERVER_PORT": "8080"})
+    plan = make_plan(tmp_path, env={"HCCL_BUFFSIZE": "1024", "SERVER_PORT": "8080", "UNRELATED_ENV": "hidden"})
     assert parity.execute_config(plan, make_options(tmp_path), FakeExecutor()) == 0
     manifest = read_manifest(plan)
     for record in manifest["commands"]:
         assert set(record["env"]) <= set(parity.CHILD_ENV_KEYS), record["stage"]
-    assert all("HCCL_BUFFSIZE" not in record["env"] for record in manifest["commands"])
+    assert all("UNRELATED_ENV" not in record["env"] for record in manifest["commands"])
+    assert manifest["backends"]["mrv1"]["child_env_subset"]["HCCL_BUFFSIZE"] == "1024"
 
 
 def test_old_report_is_archived_and_never_accepted(tmp_path, monkeypatch, capsys):
@@ -1632,6 +1739,7 @@ def test_parity_tool_imports_only_the_standard_library_and_the_regex_whitelist()
         "hashlib",
         "http",
         "json",
+        "math",
         "os",
         "pathlib",
         "regex",
@@ -1650,3 +1758,76 @@ def test_parity_tool_imports_only_the_standard_library_and_the_regex_whitelist()
 
     assert modules <= allowed
     assert not modules & {"re", "vllm", "torch", "yaml", "vllm_ascend"}
+
+
+@pytest.mark.parametrize("missing", ("model_id", *parity.REQUIRED_IDENTITY_FIELDS))
+def test_real_run_requires_model_and_runtime_identity(tmp_path, missing):
+    options = make_options(tmp_path)
+    plan = make_plan(tmp_path)
+    if missing == "model_id":
+        plan.model = ""
+    else:
+        options = replace(options, **{missing: "  "})
+    executor = FakeExecutor()
+    assert parity.execute_config(plan, options, executor) == parity.EXIT_INPUT_ERROR
+    assert executor.launches == []
+    manifest = read_manifest(plan)
+    assert ("config model ID" if missing == "model_id" else missing.replace("_", "-")) in manifest["abort_reason"]
+    assert manifest["compare_verdict"] is None
+
+
+def test_collect_timeout_writes_manifest_and_stops_server(tmp_path):
+    data = tmp_path / "data"
+    port = free_port_pair()
+    assert (
+        parity.main(
+            [
+                "rehearse",
+                "--stub",
+                "--data-dir",
+                str(data),
+                "--requests",
+                str(write_prompts(tmp_path)),
+                "--port-base",
+                str(port),
+                "--collect-timeout",
+                "0.0001",
+            ]
+        )
+        == parity.EXIT_INPUT_ERROR
+    )
+    manifest = json.loads((data / "manifest.json").read_text())
+    assert "mrv1 collect timed out" in manifest["abort_reason"]
+    assert manifest["compare_verdict"] is None
+    assert set(manifest["backends"]) == {"mrv1"}
+    assert manifest["backends"]["mrv1"]["log_sha256"]
+    assert manifest["backends"]["mrv1"]["exit_status"] is not None
+    timed_out = manifest["commands"][-1]
+    assert timed_out["stage"] == "collect" and timed_out["backend"] == "mrv1"
+    assert timed_out["returncode"] is None and timed_out["timeout_s"] == 0.0001
+    assert not parity.port_is_open(port)
+
+
+def test_glm_mixed_dry_run_forwards_the_workload_to_both_backend_collectors(tmp_path, capsys):
+    result = parity.main(
+        [
+            "run",
+            "--glm-mixed",
+            "--configs",
+            "GLM5_1-W4A8-A2-MRV-parity",
+            "--dest",
+            str(tmp_path / "dest"),
+            "--data-dir",
+            str(tmp_path / "data"),
+            "--dry-run",
+            "--var",
+            f"GLM51_CHECKPOINT={tmp_path}/GLM-5.1-w4a8",
+        ]
+    )
+    assert result == parity.EXIT_OK
+    plan = json.loads(capsys.readouterr().out)
+    assert len(plan["backends"]) == 2
+    for lane in plan["backends"]:
+        cmd = lane["collect_argv"]
+        assert "--glm-mixed" in cmd and "--requests" not in cmd
+        assert cmd[cmd.index("--backend") + 1] == lane["backend"]

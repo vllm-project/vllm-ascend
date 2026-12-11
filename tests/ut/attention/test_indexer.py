@@ -357,6 +357,143 @@ def test_sfa_indexer_metadata_builder_builds_pcp_dcp_slots(
     )
 
 
+@pytest.mark.parametrize("use_v2,dcp_size,expected", [(True, 1, True), (False, 1, False), (True, 2, False)])
+def test_glm_paired_rope_runner_scope(monkeypatch, use_v2, dcp_size, expected):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="glm_moe_dsa"), dtype=torch.bfloat16),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=dcp_size),
+        use_v2_model_runner=use_v2,
+        speculative_config=None,
+    )
+    ascend = SimpleNamespace(is_sparse_li_c8_layer=lambda _: False, is_sparse_li_c4_layer=lambda _: False)
+    indexer = SimpleNamespace(
+        n_head=32,
+        head_dim=128,
+        topk_tokens=2048,
+        q_lora_rank=1536,
+        wq_b=Mock(),
+        wk_weights_proj=Mock(),
+        k_norm=Mock(),
+        softmax_scale=1.0,
+        k_cache=SimpleNamespace(prefix="model.layers.0.indexer.k_cache"),
+    )
+    monkeypatch.setattr("vllm_ascend.attention.indexer.HAS_TRITON", True)
+    monkeypatch.setattr("vllm_ascend.attention.indexer.get_current_vllm_config", lambda: config)
+    monkeypatch.setattr("vllm_ascend.attention.indexer.get_ascend_config", lambda: ascend)
+    monkeypatch.setattr("vllm_ascend.attention.indexer.is_pcp_decode_sharding_enabled", lambda _: False)
+
+    assert AscendSFAIndexerBackend(indexer, 64)._use_paired_rope is expected
+
+
+@pytest.mark.parametrize(
+    "dtype,scale_shape",
+    [
+        (torch.int8, (2, 1, 1)),
+        (torch.float8_e4m3fn, (2, 4)),
+        (torch.float8_e4m3fn, (2, 2, 2)),
+    ],
+)
+def test_glm_indexer_preserves_quantized_query_projection(monkeypatch, dtype, scale_shape):
+    indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    indexer.head_dim = 4
+    indexer.n_head = 2
+    weight = torch.empty(8, 4)
+    scale = torch.empty(8, 1)
+    quant_method = SimpleNamespace(quant_method=SimpleNamespace(group_size=64))
+    indexer.wq_b = SimpleNamespace(weight=weight, weight_scale=scale, quant_method=quant_method)
+    q_c, q_c_scale = torch.empty(2, 1, 4, dtype=dtype), torch.ones(scale_shape)
+    projected = torch.arange(16, dtype=torch.bfloat16).view(2, 8)
+    operation = Mock(return_value=projected)
+    monkeypatch.setattr(torch_npu, "npu_quant_matmul", operation)
+
+    actual = indexer._project_query((q_c, q_c_scale), torch.bfloat16)
+
+    q_arg, w_arg, s_arg = operation.call_args.args
+    assert q_arg.shape == (2, 4) and q_arg.data_ptr() == q_c.data_ptr()
+    assert w_arg is weight and s_arg is scale
+    kwargs = operation.call_args.kwargs
+    assert kwargs["output_dtype"] == torch.bfloat16
+    if dtype == torch.float8_e4m3fn:
+        assert kwargs["group_sizes"] == [1, 1, 64]
+        assert kwargs["pertoken_scale"].shape == (2, 2, 2)
+    else:
+        assert kwargs["pertoken_scale"].shape == (2, 1)
+    torch.testing.assert_close(actual, projected.view(2, 2, 4))
+
+
+@pytest.mark.parametrize("compute_topk,num_actual_tokens", [(True, 2), (True, 0), (False, 2)])
+def test_glm_indexer_rope_cache_write_precedes_selection(monkeypatch, compute_topk, num_actual_tokens):
+    indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    torch.nn.Module.__init__(indexer)
+    indexer.head_dim = 4
+    indexer.n_head = 2
+    indexer.qk_rope_head_dim = 2
+    indexer.is_rope_neox_style = False
+    indexer.enable_sparse_li_c4 = False
+    indexer.enable_sparse_li_c8 = False
+    indexer.use_pcp = False
+    indexer._use_fused_cache_store = False
+    indexer._use_paired_rope = True
+    hidden_states = torch.zeros(2, 4, dtype=torch.bfloat16)
+    combined = torch.arange(12, dtype=torch.bfloat16).reshape(2, 6)
+    query = torch.arange(16, dtype=torch.bfloat16).reshape(2, 8)
+    indexer.wk_weights_proj = Mock(return_value=(combined, None))
+    indexer.wq_b = Mock(return_value=(query, None))
+    indexer.k_norm = torch.nn.Identity()
+    slots = torch.tensor([3, 7])
+    expected_topk = torch.tensor([[7], [3]])
+    calls = []
+
+    def paired(q, k, cos, sin, **kwargs):
+        calls.append("paired")
+        return q + 2, k + 2
+
+    def single(value, cos, sin, **kwargs):
+        calls.append("single")
+        return value + 2
+
+    def write_cache(key, scale, slot_mapping):
+        calls.append("write")
+        assert scale is None
+        torch.testing.assert_close(key, combined[:, :4].view(2, 1, 4) + 2)
+        torch.testing.assert_close(slot_mapping, slots)
+
+    def select(q, weights, owner, metadata, scale):
+        calls.append("select")
+        assert owner is indexer and scale is None
+        torch.testing.assert_close(q, query.view(2, 2, 4) + 2)
+        torch.testing.assert_close(weights, combined[:, 4:])
+        return expected_topk
+
+    monkeypatch.setattr("vllm_ascend.attention.indexer.HAS_TRITON", True)
+    monkeypatch.setattr("vllm_ascend.attention.indexer.rope_forward_triton", paired)
+    monkeypatch.setattr("vllm_ascend.attention.indexer.rope_forward_triton_siso", single)
+    indexer.write_cache = write_cache
+    metadata = SimpleNamespace(
+        cos=torch.ones(2, 2),
+        sin=torch.zeros(2, 2),
+        slot_mapping=slots,
+        num_actual_tokens=num_actual_tokens,
+        actual_seq_lengths_query=torch.tensor([2]),
+        actual_seq_lengths_key=torch.tensor([2]),
+        topk_selector=select,
+    )
+
+    result = indexer(hidden_states, hidden_states, hidden_states, metadata, compute_topk=compute_topk)
+
+    indexer.wk_weights_proj.assert_called_once_with(hidden_states)
+    if not compute_topk:
+        assert result is None
+        assert calls == ["single", "write"]
+        indexer.wq_b.assert_not_called()
+    else:
+        assert result is expected_topk
+        if num_actual_tokens > 0:
+            assert calls == ["paired", "write", "select"]
+        else:
+            assert calls == ["single", "write", "single", "select"]
+
+
 def test_c4_cache_write_preserves_packed_bytes(monkeypatch):
     indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
     indexer.enable_sparse_li_c4 = True

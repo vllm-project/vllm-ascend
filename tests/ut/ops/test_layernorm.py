@@ -90,6 +90,31 @@ def test_RMSNorm_creates_bias_from_quant_description(default_vllm_config):
     assert not layer.bias.requires_grad
 
 
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_RMSNorm_unfused_residual_returns_sum_and_keeps_loaded_bias(default_vllm_config, monkeypatch, with_bias):
+    monkeypatch.setenv("VLLM_ASCEND_UNFUSED_ADD_RMS_NORM", "1")
+    default_vllm_config.quant_config.quant_description = {"model.layers.0.input_layernorm.bias": "W8A8"}
+    layer = ascend_layernorm.AscendRMSNorm(hidden_size=8, eps=1e-5)
+    bias = torch.arange(8, dtype=torch.float32) if with_bias else torch.zeros(8)
+    if with_bias:
+        layer._bias_weight_loader(layer.bias, bias)
+
+    inputs = torch.randn(4, 8)
+    residual = torch.randn_like(inputs)
+    with (
+        patch("torch_npu.npu_rms_norm", side_effect=mock_rms_norm) as rms_norm,
+        patch("vllm_ascend.ops.layernorm.enable_custom_op") as custom_op,
+    ):
+        output, summed = layer.forward_oot(inputs, residual)
+
+    actual_sum, actual_weight, actual_eps = rms_norm.call_args.args
+    torch.testing.assert_close(actual_sum, inputs + residual)
+    assert actual_weight is layer.weight and actual_eps == 1e-5
+    custom_op.assert_not_called()
+    torch.testing.assert_close(summed, inputs + residual)
+    torch.testing.assert_close(output, inputs + residual + 1 + bias)
+
+
 @patch("vllm_ascend.ops.layernorm.enable_custom_op", return_value=True)
 @patch("torch.ops._C_ascend.npu_add_rms_norm_bias", create=True, side_effect=mock_add_rms_norm_bias)
 @patch("torch_npu.npu_add_rms_norm", create=True, side_effect=mock_add_rms_norm)
