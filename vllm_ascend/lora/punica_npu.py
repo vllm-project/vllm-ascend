@@ -78,21 +78,6 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 device=device,
             )
 
-    def _update_base_metadata(
-        self,
-        mapping,
-        lora_index_to_id: list[int | None],
-        max_loras: int,
-        vocab_size: int,
-    ) -> None:
-        super()._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
-        if self._single_lora_mask is None:
-            return
-
-        token_count = self.indices_len[0]
-        assert token_count is not None
-        self._single_lora_mask[:token_count].copy_(self._token_lora_indices[:token_count].eq(0).unsqueeze(1))
-
     def update_metadata(
         self,
         mapping,
@@ -108,6 +93,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             vocab_size,
             **kwargs,
         )
+        if self._single_lora_mask is not None:
+            token_count = self.indices_len[0]
+            assert token_count is not None
+            self._single_lora_mask[:token_count].copy_(self._token_lora_indices[:token_count].eq(0).unsqueeze(1))
         # PunicaWrapperBase computes this only for prefill. Decode must also
         # choose between the active-LoRA and base-only quantized MoE paths.
         self.no_lora = not any(lora_id > 0 for lora_id in mapping.index_mapping)
