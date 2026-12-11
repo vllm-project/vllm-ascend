@@ -1990,6 +1990,36 @@ def test_cann_index_score_uses_dense_mode_without_mask() -> None:
     assert kwargs["local_blocks"] == 0
 
 
+def test_cann_prefill_uses_prequantized_index_query_and_scale() -> None:
+    operands = _index_score_call_operands()
+    operands["idx_q"] = operands["idx_q"].to(torch.int8)
+    key = operands["index_kv_cache"].to(torch.int8)
+    operands["index_kv_cache"] = (key, torch.ones((*key.shape[:-1], 1), dtype=torch.float32))
+    query_scale = torch.ones(operands["idx_q"].shape[:-1], dtype=torch.float32)
+    score = torch.zeros(2, 1, 16)
+    index_score = MagicMock(return_value=score)
+    with (
+        patch.dict("sys.modules", {"cann_ops_transformer.ops": SimpleNamespace(msa_index_score_v2=index_score)}),
+        patch.object(msa_m3_npu_module, "_quantize_index_int8", side_effect=AssertionError("query already quantized")),
+        patch.object(msa_m3_npu_module, "_minimax_m3_index_prefill_topk", return_value=score) as topk,
+    ):
+        actual = minimax_m3_index_prefill(
+            **operands,
+            context_lens=torch.zeros(1, dtype=torch.int32),
+            max_query_len=1,
+            max_seq_len=128,
+            topk=16,
+            init_blocks=0,
+            local_blocks=1,
+            query_scale=query_scale,
+        )
+    assert actual is score
+    assert index_score.call_args.args[0] is operands["idx_q"]
+    assert index_score.call_args.kwargs["query_scale"] is query_scale
+    assert index_score.call_args.kwargs.get("return_choice", 0) == 0
+    assert torch.equal(topk.call_args.args[0], score)
+
+
 @pytest.mark.parametrize(
     ("max_seq_len", "expected_score_width"),
     [

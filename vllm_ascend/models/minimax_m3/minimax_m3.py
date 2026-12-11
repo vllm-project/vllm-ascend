@@ -35,6 +35,7 @@ from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import (
     CacheConfig,
+    CUDAGraphMode,
     ModelConfig,
     ParallelConfig,
     VllmConfig,
@@ -102,7 +103,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
-from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -110,6 +111,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm_ascend.models.minimax_m3.msa_m3 import (
+    _USE_ASCENDC_INDEX_SCORE_PREFILL,
     AscendMiniMaxM3Indexer,
     AscendMiniMaxM3IndexerLinear,
     AscendMiniMaxM3IndexerMetadata,
@@ -356,6 +358,19 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             kv_cache_dtype=self.kv_cache_dtype,
             kv_cache_torch_dtype=self.kv_cache_torch_dtype,
         )
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        self._enable_prefill_index_rope_quant = (
+            HAS_TRITON
+            and _USE_ASCENDC_INDEX_SCORE_PREFILL
+            and tp_size == 4
+            and self.idx_head_dim == 128
+            and self.num_idx_heads == 1
+            and self.kv_cache_torch_dtype == torch.int8
+            and self.indexer.index_cache.dtype == torch.int8
+            and getattr(vllm_config.model_config, "enforce_eager", False)
+            and (transfer is None or (transfer.is_kv_producer and not transfer.is_kv_consumer))
+            and get_current_hardware_profile().supports(HardwareCapability.MINIMAX_M3_INT8_INDEX_ROPE_QUANT)
+        )
 
         compilation_config = vllm_config.compilation_config
         if self.layer_name in compilation_config.static_forward_context:
@@ -462,7 +477,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         qkv, _ = self.qkv_proj(hidden_states)
         main_qkv_size = self.q_size + 2 * self.kv_size
         if self.indexer_proj is None:
@@ -508,7 +523,19 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             )
 
         index_q, index_k = self._index_qk_norm(index_q, index_k)
-        if self.indexer.index_cache.dtype == torch.float8_e4m3fn:
+        index_query_scale = None
+        if self._can_fuse_prefill_index_rope_quant(positions, index_q, index_k):
+            from vllm_ascend.ops.triton.msa.minimax_indexq_rope_quant import minimax_indexq_rope_quant
+
+            index_q_int8, index_query_scale, rotated_k = minimax_indexq_rope_quant(
+                index_q.view(-1, 1, 128),
+                index_k.view(-1, 1, 128),
+                positions,
+                self.rotary_emb.cos_sin_cache,
+            )
+            index_q, index_k = index_q_int8.view_as(index_q), rotated_k.view_as(index_k)
+            logger.info_once("MiniMax A3 prefill is using fused Index Q RoPE/INT8 quantization.")
+        elif self.indexer.index_cache.dtype == torch.float8_e4m3fn:
             index_q, index_k = self.rotary_emb(
                 positions,
                 index_q,
@@ -518,7 +545,46 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         else:
             index_q, index_k = self.rotary_emb(positions, index_q, index_k)
 
-        return q, k, v, index_q, index_k
+        return q, k, v, index_q, index_k, index_query_scale
+
+    def _can_fuse_prefill_index_rope_quant(
+        self, positions: torch.Tensor, index_q: torch.Tensor, index_k: torch.Tensor
+    ) -> bool:
+        # Match the A3 32K/one-head ABI measured with the 1201 checkpoint.
+        if not (
+            self._enable_prefill_index_rope_quant
+            and index_q.shape == index_k.shape == (32768, 128)
+            and index_q.dtype == index_k.dtype == torch.bfloat16
+            and index_q.device.type == "npu"
+            and index_q.device == index_k.device == positions.device
+            and index_q.is_contiguous()
+            and index_k.is_contiguous()
+            and positions.shape == (32768,)
+            and positions.dtype in (torch.int32, torch.int64)
+            and positions.is_contiguous()
+            and getattr(self.rotary_emb, "is_neox_style", False)
+            and self.rotary_emb.rotary_dim == 64
+            and self.rotary_emb.cos_sin_cache.dtype == torch.bfloat16
+            and self.rotary_emb.cos_sin_cache.device == index_q.device
+            and self.rotary_emb.cos_sin_cache.is_contiguous()
+            and is_forward_context_available()
+            and not torch.compiler.is_compiling()
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            return False
+        context = get_forward_context()
+        metadata = context.attn_metadata
+        if context.cudagraph_runtime_mode != CUDAGraphMode.NONE or not isinstance(metadata, dict):
+            return False
+        index_md = metadata.get(self.indexer.index_cache.prefix)
+        return (
+            isinstance(index_md, AscendMiniMaxM3IndexerMetadata)
+            and index_md.num_actual_tokens == index_q.shape[0]
+            and index_md.num_decodes == 0
+            and index_md.num_prefills > 0
+            and index_md.prefill is not None
+            and getattr(index_md.prefill, "gather_page_ids", None) is None
+        )
 
     def _run_sparse_attention(
         self,
@@ -528,10 +594,16 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         index_query: torch.Tensor,
         index_key: torch.Tensor,
         attn_output: torch.Tensor,
+        *,
+        index_query_scale: torch.Tensor | None = None,
     ) -> None:
         """Insert KV, build sparse top-k indices, then run sparse attention."""
         self._insert_kv(key, value, index_key)
-        topk_idx = self.indexer(index_query)
+        topk_idx = (
+            self.indexer(index_query)
+            if index_query_scale is None
+            else self.indexer(index_query, query_scale=index_query_scale)
+        )
         self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
 
     def _can_fuse_sparse_prepare(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> bool:
@@ -612,17 +684,12 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             torch.ops.vllm.minimax_m3_fused_sparse_forward(qkv, positions, attn_out, self.layer_name, index_qk)
             projected, _ = self.o_proj(attn_out)
             return projected
-        q, k, v, index_q, index_k = self._sparse_prepare(positions, hidden_states)
+        q, k, v, index_q, index_k, index_query_scale = self._sparse_prepare(positions, hidden_states)
         attn_out = torch.empty_like(q)
-        torch.ops.vllm.minimax_m3_sparse_forward(
-            q,
-            k,
-            v,
-            index_q,
-            index_k,
-            attn_out,
-            self.layer_name,
-        )
+        if index_query_scale is not None:
+            self._run_sparse_attention(q, k, v, index_q, index_k, attn_out, index_query_scale=index_query_scale)
+        else:
+            torch.ops.vllm.minimax_m3_sparse_forward(q, k, v, index_q, index_k, attn_out, self.layer_name)
         projected, _ = self.o_proj(attn_out)
         return projected
 

@@ -564,6 +564,8 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
     def forward(
         self,
         index_query: torch.Tensor,
+        *,
+        query_scale: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor | None,
         torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
@@ -575,6 +577,13 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
             return None, None, None
         index_md = attn_metadata[self.index_cache.prefix]
         assert isinstance(index_md, AscendMiniMaxM3IndexerMetadata)
+        if query_scale is not None and (
+            not _USE_ASCENDC_INDEX_SCORE_PREFILL
+            or index_md.num_decodes
+            or index_md.prefill is None
+            or getattr(index_md.prefill, "gather_page_ids", None) is not None
+        ):
+            raise ValueError("Prequantized MiniMax Index Q requires unsharded native CANN prefill.")
 
         num_tokens = index_md.num_actual_tokens
         num_decode_tokens = index_md.num_decode_tokens
@@ -662,6 +671,7 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
                     topk=self.topk_blocks,
                     init_blocks=self.init_blocks,
                     local_blocks=self.local_blocks,
+                    **({"query_scale": query_scale[:num_tokens]} if query_scale is not None else {}),
                 )
             else:
                 score = minimax_m3_index_score(
@@ -746,12 +756,14 @@ class AscendMiniMaxM3Indexer(nn.Module):
     def forward(
         self,
         index_query: torch.Tensor,
+        *,
+        query_scale: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor | None,
         torch.Tensor | None,
         torch.Tensor | None,
     ]:
-        return self.impl(index_query)
+        return self.impl(index_query) if query_scale is None else self.impl(index_query, query_scale=query_scale)
 
 
 class AscendMiniMaxM3SparseBackend(AttentionBackend):
