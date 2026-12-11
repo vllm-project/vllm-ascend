@@ -574,24 +574,7 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
     shape = (num_pages, page_size, heads, dim)
     fresh_rows = min(destinations.numel(), current_k.shape[0], current_v.shape[0])
     if k.device.type != "npu" or not HAS_TRITON:
-        out_k = current_k.new_zeros(shape)
-        out_v = current_v.new_zeros(shape)
-        target_pages = range(num_pages) if restore_indices is None else restore_indices.tolist()
-        for dest_page in target_pages:
-            if 0 <= int(dest_page) < num_pages:
-                src_page = int(pages[int(dest_page)].item())
-                if 0 <= src_page < k.shape[0]:
-                    ks_page = k_scales[src_page].transpose(0, 1).unsqueeze(-1)
-                    out_k[int(dest_page)].copy_((k[src_page].float() * ks_page).to(out_k.dtype))
-                    out_v[int(dest_page)].copy_((v[src_page].float() * v_scale.unsqueeze(0)).to(out_v.dtype))
-        max_dest = num_pages * page_size
-        for row_idx in range(fresh_rows):
-            dest = int(destinations[row_idx].item())
-            if 0 <= dest < max_dest:
-                p, o = divmod(dest, page_size)
-                out_k[p, o].copy_(current_k[row_idx])
-                out_v[p, o].copy_(current_v[row_idx])
-        return out_k, out_v
+        raise RuntimeError("QSA INT8 Union page materialization requires NPU and Triton")
 
     if k.stride(-1) != 1 or k.stride(1) != heads * dim:
         k = k.contiguous()
