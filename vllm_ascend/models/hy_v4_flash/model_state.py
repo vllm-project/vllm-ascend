@@ -600,6 +600,10 @@ class FlashModelState(AscendModelState):
             hidden_states = self._flash_model.finish_hidden_states(hidden_states)
         return super().compute_sample_logits(hidden_states)
 
+    def can_skip_spec_cpu_length_sync(self) -> bool:
+        """Use the common runner's global device-length policy for DFly."""
+        return self._decode_optimizations and self._flash_model.uses_dfly
+
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
         self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL
         if (

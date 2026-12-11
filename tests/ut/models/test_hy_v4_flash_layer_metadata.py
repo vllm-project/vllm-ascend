@@ -83,25 +83,6 @@ def test_native_gate_dispatch_uses_own_layer(layer_context, monkeypatch, own_dec
         torch.testing.assert_close(result, gate.sigmoid())
 
 
-def test_native_context_receives_own_cache_group_metadata(layer_context, monkeypatch):
-    _, own, _ = layer_context
-    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
-    torch.nn.Module.__init__(layer)
-    layer.layer_name = "layers.8.attn"
-    layer.native_decode_attention = True
-    layer.learnable_sink_param = torch.empty(1)
-    layer.scale = 1.0
-    layer._fia_length_provider = lambda *args: "provider"
-    result = torch.ones(2, 4)
-    native = Mock(return_value=result)
-    monkeypatch.setattr(attention, "native_mla_context", native)
-    monkeypatch.setattr(attention, "_head_bmm", lambda context, weights: context)
-    actual = layer._attend_decoded(torch.empty(2, 1, 4), torch.zeros(2, 3), torch.empty(0), None)
-    assert actual is result
-    assert native.call_args.kwargs["metadata"] is own
-    assert native.call_args.kwargs["length_provider"] == "provider"
-
-
 def test_indexpool_encoding_selects_own_layer(layer_context, monkeypatch):
     from vllm_ascend.ops.triton.hy_v4_flash import indexpool_ops
 

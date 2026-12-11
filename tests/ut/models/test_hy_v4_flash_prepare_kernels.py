@@ -95,14 +95,14 @@ def test_native_context_respects_packed_reader_mask(prepacked):
         rows = PackedC8KV(torch.cat((nope, rope), -1).squeeze(2), mask)
     else:
         rows = (nope, rope, selected.lt(0)[:, None, None])
-    actual = attention_ops.native_mla_context(
+    actual = attention_ops.mla_context(
         query,
         selected,
         rows,
         sink,
         0.04,
     )
-    expected = attention_ops.native_mla_context(
+    expected = attention_ops.mla_context(
         query,
         selected,
         kv,

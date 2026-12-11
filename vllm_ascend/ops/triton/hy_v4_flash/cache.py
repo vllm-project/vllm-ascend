@@ -567,7 +567,7 @@ def empty_packed_c8_rows(queries, candidates, device):
 
 
 def gather_compact_c8_packed_rows(cache, block_table, block_size, positions, *, output=None):
-    """Read stable-packed BF16 KV for the CANN FIA input adapter."""
+    """Read stable-packed BF16 KV with its invalid mask for attention."""
 
     queries, candidates = positions.shape
     if output is None:

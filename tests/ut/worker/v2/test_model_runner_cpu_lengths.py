@@ -126,6 +126,25 @@ def test_update_seq_lens_skip_sync_keeps_mirror_rows():
     runner.num_computed_tokens_event.synchronize.assert_not_called()
 
 
+def test_hy4_global_device_lengths_skip_both_copy_and_wait():
+    from vllm_ascend.models.hy_v4_flash.model_state import FlashModelState
+
+    state = FlashModelState.__new__(FlashModelState)
+    state._decode_optimizations = True
+    state._flash_model = SimpleNamespace(uses_dfly=True)
+    runner = _make_runner(2, {"a": 0, "b": 1}, [100, 100])
+    runner.model_state = state
+    runner.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="hy_v4_flash"))
+    runner._can_skip_spec_cpu_length_sync = lambda: NPUModelRunner._can_skip_spec_cpu_length_sync(runner)
+    # No device stream is installed: the copy must return before touching it.
+    NPUModelRunner._copy_num_computed_tokens_to_cpu(runner)
+    output = _make_scheduler_output({"a": 1, "b": 1}, cached_req_ids=["a", "b"])
+    NPUModelRunner._update_seq_lens_cpu(runner, output, _make_batch_state(runner, output, ["a", "b"]))
+    runner.num_computed_tokens_event.synchronize.assert_not_called()
+    assert runner.num_computed_tokens_cpu.tolist() == [-99, -99]
+    assert runner.input_buffers.seq_lens_cpu.tolist() == [1, 1]
+
+
 def test_update_seq_lens_empty_cached_list():
     mapping = {"a": 0}
     runner = _make_runner(2, mapping, [7, 0])

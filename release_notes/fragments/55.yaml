@@ -1,0 +1,11 @@
+pr: 55
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash DFly serving on Ascend 950 skips the per-step token-count
+      CPU copy and wait through the shared runner's device-length policy.
+      CATLASS and compact C8 attention keep their existing kernels; other
+      shapes use the tensor-based FP32 fallback instead of generic FIA.
+    model: hy4-flash
+    hardware:
+      - 950DT

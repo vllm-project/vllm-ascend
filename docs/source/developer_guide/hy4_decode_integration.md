@@ -105,10 +105,25 @@ mapped Engram rows. Eager text Prefill reuses the embedding's rank-local
 lookup through that hook. `prepare_inputs_embeds()` handles multimodal
 embeddings and the existing Decode embedding preparation.
 
-Batch construction and speculative CPU length corrections follow the common
-Ascend runner. Attention metadata and graph selection consume those lengths
-before the model input hooks run. The backend callbacks above preserve the
-packed page contract while reusing the common vLLM allocator.
+Batch construction follows the common Ascend runner. On the supported
+Ascend 950 DFly path, HY4 opts into its existing global device-length policy:
+the runner skips both the speculative token-count D2H producer and the CPU
+wait. Rejection-corrected positions, execution lengths, IndexPool selection,
+C8 attention and draft preparation remain on device. The CPU metadata keeps
+the shared runner's optimistic length upper bound, including for short/long
+graph selection. No per-batch policy or separate request-history cache is added.
+
+HY4 no longer calls generic FIA or registers host-length graph updates.
+CATLASS and compact C8 attention retain their existing selection and kernels;
+the remaining unsupported-shape and eager paths use the existing FP32
+attention fallback with device tensors, packed-row masks and sink handling.
+The previously captured PD configuration had no FIA update tasks in either
+its short or long graphs. That capture evidence is not an accuracy or
+performance result for this revision. Full-model validation remains pending.
+
+Attention metadata and graph selection run before the model input hooks.
+The backend callbacks above preserve the packed page contract while reusing
+the common vLLM allocator.
 
 ## Mixed serving
 
