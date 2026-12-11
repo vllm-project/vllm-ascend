@@ -4,7 +4,7 @@
 
 import json
 import math
-from typing import Any
+from typing import Any, TypedDict
 
 import pytest
 from vllm import SamplingParams
@@ -19,6 +19,11 @@ pytestmark = pytest.mark.skipif(
     not _upstream_has_module("vllm.models.mistral.mistral_large4"),
     reason="vLLM without Mistral Large 4 (vllm-project/vllm#64534)",
 )
+
+
+class _GraphRunnerOptions(TypedDict, total=False):
+    compilation_config: dict[str, str | list[int]]
+
 
 NUM_LAYERS = 8
 VOCAB_SIZE = 4096
@@ -236,7 +241,7 @@ def _assert_replay_matches(baseline, replay) -> None:
 def test_mistral_large4_dummy_forward_and_logprob_replay(tmp_path, enforce_eager):
     model = tmp_path / "model"
     _write_model(model)
-    graph_config = (
+    graph_config: _GraphRunnerOptions = (
         {}
         if enforce_eager
         else {"compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2]}}
