@@ -73,6 +73,7 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         attention_config=SimpleNamespace(hisparse_config=None),
         kv_transfer_config=transfer_config,
+        speculative_config=None,
     )
     main = AscendMLAAttentionSpec(
         block_size=128,
@@ -152,7 +153,7 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         "_reshape_kv_cache_v2",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Must not use legacy reshape")),
     )
-    caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), None, [128])
+    caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
     (backing,) = allocations
     assert backing.numel() == expected_bytes
     assert all(view.untyped_storage().data_ptr() == backing.data_ptr() for views in caches.values() for view in views)
@@ -187,7 +188,9 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     decode_config = builder.get_kv_cache_config_from_groups(decode_runtime, groups, num_blocks=5)
     with monkeypatch.context() as decode_patch:
         decode_patch.setattr(attn_utils, "get_current_vllm_config", lambda: decode_runtime)
-        decode_caches = attn_utils.allocate_kv_cache_main(decode_config, torch.device("cpu"), None, [128])
+        decode_caches = attn_utils.allocate_kv_cache_main(
+            decode_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128]
+        )
 
     monkeypatch.setattr(base_worker.global_te, "register_buffer", lambda *_: None)
     producer = _register_push_worker(runtime, worker_config, caches, "p")
@@ -220,7 +223,8 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         for value, (source, _) in enumerate(pairs, start=1):
             source.view(torch.uint8).fill_(value)
         expected_writes = [(source.data_ptr(), destination.data_ptr(), source.nbytes) for source, destination in pairs]
-        batch = push_worker.LayerTransferBatch(name, (0, 0, 0), remote, (request,), ready)
+        partition = producer._get_transfer_partitions(remote, (0, 0, 0))[name]
+        batch = push_worker.LayerTransferBatch(name, (0, 0, 0), remote, (request,), ready, partition)
         assert producer._execute_layer_transfer(batch) is None
         for source, destination in pairs:
             torch.testing.assert_close(source.view(torch.uint8), destination.view(torch.uint8))

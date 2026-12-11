@@ -67,23 +67,31 @@ def test_page_views_partition_payload_and_preserve_padding(ratio, heads, v_dim, 
     assert (backing[-guard:] == 93).all()
 
 
-@pytest.mark.parametrize("block_size", [1, 512])
-def test_spec_keeps_real_head_dimensions_and_metadata(block_size):
+def test_spec_keeps_real_head_dimensions_and_metadata():
     original = FullAttentionSpec(
-        block_size=block_size, num_kv_heads=1, head_size=256, head_size_v=128, dtype=torch.float16, non_causal=True
+        block_size=512, num_kv_heads=1, head_size=256, head_size_v=128, dtype=torch.float16, non_causal=True
     )
-    spec = AscendC8MXFPAttentionBackend.customize_spec(original)
+    spec = mxfp_cache_spec(original)
     assert type(spec) is FullAttentionSpec
     assert (spec.head_size, spec.head_size_v) == (256, 128)
     assert spec.non_causal is True
     assert spec.state_content_bytes == 396
-    assert spec.page_size_bytes == block_size * 396
+    assert spec.page_size_bytes == 512 * 396
     assert original.state_content_bytes is None
 
 
 def test_d256_page_budget_includes_both_scales_once():
     assert mxfp_packet_size_bytes(1, 512, 256, 256) == 270336
     assert _spec().page_size_bytes == 270336
+
+
+def test_custom_spec_budgets_one_token_before_hybrid_alignment():
+    backend = AscendC8MXFPAttentionBackend
+    spec = backend.customize_spec(replace(_spec(), block_size=1, page_size_padded=None))
+    assert spec.page_size_bytes == 528
+
+    with pytest.raises(ValueError, match="block_size divisible"):
+        backend.get_runtime_shapes_and_dtypes(spec, 1)
 
 
 @pytest.mark.parametrize("ratio", [1, 2, 8])
@@ -136,8 +144,3 @@ def test_invalid_scheduler_geometry_is_rejected():
         mxfp_cache_views_for_spec(torch.empty(1, dtype=torch.int8), _spec(), 512)
     with pytest.raises(ValueError, match="smaller"):
         mxfp_cache_spec(replace(_spec(), page_size_padded=1))
-
-
-def test_runtime_views_reject_unaligned_kernel_block_size():
-    with pytest.raises(ValueError, match="block_size divisible by 64"):
-        AscendC8MXFPAttentionBackend.get_runtime_shapes_and_dtypes(_spec(), num_blocks=1, kernel_block_size=32)

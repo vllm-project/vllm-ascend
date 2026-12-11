@@ -274,11 +274,6 @@ class AscendDSABackend(AttentionBackend):
     ]
 
     @classmethod
-    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        # DSA kernels consume per-layer BNHC data and scale views.
-        return (KVCacheLayout.LBNHC,)
-
-    @classmethod
     def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
         """Accept the KV cache dtypes this part has an implementation for.
 
@@ -329,15 +324,23 @@ class AscendDSABackend(AttentionBackend):
     ) -> tuple[int, ...]:
         return num_blocks, block_size, num_kv_heads, head_size
 
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # Single-head DSA caches (num_kv_heads == 1) are byte-identical in
+        # LBNHC and LBHNC; keep LBNHC first as the default physical order.
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+
     @staticmethod
     def get_runtime_shapes_and_dtypes(
         spec: AttentionSpec,
         num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Return logical [B, H, N, C] data and optional scale shapes and dtypes."""
+        """Return physical [B, N, H, C] data and optional scale shapes and dtypes."""
+        del layout, kernel_block_size
         # V4's compressed-token count is defined by the storage spec.
-        prefix = (num_blocks, spec.num_kv_heads, spec.num_states)
+        prefix = (num_blocks, spec.num_states, spec.num_kv_heads)
         shapes: KVCacheRuntimeShapes = ((*prefix, spec.head_size),)
         dtypes: tuple[torch.dtype, ...] = (spec.dtype,)
         if getattr(spec, "scale_dim", 0):

@@ -91,7 +91,10 @@ def test_strided_paged_flash_attn_matches_golden(dtype, window, layout, causal, 
     impl.key_cache, impl.value_cache = k_view, v_view
     impl.num_heads, impl.num_kv_heads = 8, 1
     impl.scale, impl.sliding_window = head_dim**-0.5, window
-    impl.use_bnsd_kv_cache, impl.sinks = layout == "PA_BNBD", None
+    impl.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(kv_cache_layout="LBHNC" if layout == "PA_BNBD" else "LBNHC")
+    )
+    impl.sinks = None
     output = torch.empty_like(query)
 
     def run():

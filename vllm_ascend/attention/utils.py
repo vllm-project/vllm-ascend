@@ -81,7 +81,7 @@ MLAPO_MAX_SUPPORTED_TOKENS = 1024
 MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 64, 96))
 
 
-# Block, head, token and page-internal content dimensions, with the last in bytes.
+# Physical per-component shape in storage dtype elements (e.g. [B, N, H, D] or [B, H, N, D]).
 RuntimeComponentShape = tuple[int, ...]
 KVCacheRuntimeShapes = tuple[RuntimeComponentShape, ...]
 

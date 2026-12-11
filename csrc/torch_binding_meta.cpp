@@ -1330,67 +1330,6 @@ std::tuple<at::Tensor, at::Tensor> npu_dequant_swiglu_quant_meta(
     return {y, scale};
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_k2q_csr_meta(
-    const at::Tensor &q2k,
-    const at::Tensor &cu_seqlens,
-    const at::Tensor &cu_block_lens,
-    int64_t order_method,
-    int64_t total_rows,
-    int64_t max_kv,
-    int64_t use_simt,
-    int64_t q_global_offset = 0)
-{
-    (void)cu_seqlens;
-    (void)cu_block_lens;
-    (void)order_method;
-    (void)max_kv;
-    (void)use_simt;
-    (void)q_global_offset;
-
-    TORCH_CHECK(q2k.dim() == 3, "q2k must be 3-D [H, T, topk]");
-    const c10::SymInt H = q2k.sym_size(0);
-    const c10::SymInt T = q2k.sym_size(1);
-    const c10::SymInt topk = q2k.sym_size(2);
-    // ACLGraph capture should pass total_rows explicitly; fallback keeps shape valid.
-    const c10::SymInt tr = total_rows >= 0 ? c10::SymInt(total_rows) : c10::SymInt(1);
-    auto opts = q2k.options().dtype(at::kInt);
-    at::Tensor row_ptr = at::empty_symint(c10::SymDimVector{H, tr + 1}, opts);
-    at::Tensor q_ind = at::empty_symint(c10::SymDimVector{H, T * topk}, opts);
-    at::Tensor slot = at::empty_symint(c10::SymDimVector{H, T * topk}, opts);
-    return std::tuple<at::Tensor, at::Tensor, at::Tensor>(row_ptr, q_ind, slot);
-}
-
-at::Tensor npu_sparse_attention_score_prefill_meta(
-    const at::Tensor &query, const at::Tensor &key, const at::Tensor &value,
-    const at::Tensor &block_table,
-    const at::Tensor &k2q_row_ptr,
-    const at::Tensor &k2q_q_indices,
-    const at::Tensor &k2q_slot_indices,
-    int64_t num_key_value_heads, double scale_value, int64_t block_size,
-    int64_t top_k, int64_t inner_precise,
-    const c10::optional<at::Tensor> &actual_seq_lengths,
-    const c10::optional<at::Tensor> &actual_seq_lengths_kv)
-{
-    (void)key;
-    (void)value;
-    (void)block_table;
-    (void)k2q_row_ptr;
-    (void)k2q_q_indices;
-    (void)k2q_slot_indices;
-    (void)num_key_value_heads;
-    (void)scale_value;
-    (void)block_size;
-    (void)top_k;
-    (void)inner_precise;
-    (void)actual_seq_lengths;
-    (void)actual_seq_lengths_kv;
-    at::ScalarType out_dtype = query.scalar_type();
-    if (query.scalar_type() == at::kFloat8_e4m3fn) {
-        out_dtype = at::kBFloat16;
-    }
-    return at::empty_symint(query.sym_sizes(), query.options().dtype(out_dtype).device(c10::kMeta));
-}
-
 void npu_scatter_nd_update_sk_meta(
     at::Tensor& var,
     const at::Tensor& indices,
@@ -1520,44 +1459,6 @@ std::tuple<at::Tensor, at::Tensor> dequant_situ_quant_meta(
     at::Tensor y = at::empty_symint(y_shape, x.options().dtype(at::kChar));
     at::Tensor scale = at::empty_symint(scale_shape, x.options().dtype(at::kFloat));
     return {y, scale};
-}
-
-std::tuple<at::Tensor, at::Tensor> situ_mx_quant_meta(
-    const at::Tensor& x,
-    double beta,
-    double linear_beta,
-    bool activate_left,
-    int64_t dst_type)
-{
-    constexpr int64_t DST_TYPE_E5M2 = 35;
-    constexpr int64_t DST_TYPE_E4M3FN = 36;
-    constexpr int64_t MX_BLOCK_SPAN = 64;
-    constexpr int64_t MX_SCALE_ALIGN = 2;
-
-    TORCH_CHECK(x.dim() >= 1,
-                "situ_mx_quant: x must be at least 1-dimensional, but got ",
-                x.dim());
-    TORCH_CHECK(x.scalar_type() == at::kBFloat16,
-                "situ_mx_quant: x must be bfloat16, but got ", x.scalar_type());
-    TORCH_CHECK(beta > 0.0,
-                "situ_mx_quant: beta must be greater than 0, but got ", beta);
-    TORCH_CHECK(dst_type == DST_TYPE_E4M3FN || dst_type == DST_TYPE_E5M2,
-                "situ_mx_quant: dst_type must be 36 (E4M3FN) or 35 (E5M2), but got ",
-                dst_type);
-
-    (void)linear_beta;
-    (void)activate_left;
-
-    c10::SymDimVector y_shape(x.sym_sizes().begin(), x.sym_sizes().end());
-    y_shape.back() = y_shape.back() / 2;
-    c10::SymDimVector mxscale_shape(y_shape.begin(), y_shape.end());
-    mxscale_shape.back() = (mxscale_shape.back() + MX_BLOCK_SPAN - 1) / MX_BLOCK_SPAN;
-    mxscale_shape.emplace_back(MX_SCALE_ALIGN);
-
-    auto y_dtype = dst_type == DST_TYPE_E5M2 ? at::kFloat8_e5m2 : at::kFloat8_e4m3fn;
-    at::Tensor y = at::empty_symint(y_shape, x.options().dtype(y_dtype));
-    at::Tensor mxscale = at::empty_symint(mxscale_shape, x.options().dtype(at::kFloat8_e8m0fnu));
-    return {y, mxscale};
 }
 
 std::tuple<at::Tensor, at::Tensor> make_grouped_matmul_situ_quant_meta_output(
@@ -1774,7 +1675,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     //Gemma rmsnorm meta implementation
     ops.impl("npu_gemma_rms_norm", &vllm_ascend::meta::npu_gemma_rms_norm_meta);
     ops.impl("dequant_situ_quant", &vllm_ascend::meta::dequant_situ_quant_meta);
-    ops.impl("situ_mx_quant", &vllm_ascend::meta::situ_mx_quant_meta);
     ops.impl("gmm_swiglu_oai_mx_quant", &vllm_ascend::meta::gmm_swiglu_oai_mx_quant_meta);
 
     ops.impl("grouped_matmul_situ_quant", &vllm_ascend::meta::grouped_matmul_situ_quant_meta);
@@ -1816,9 +1716,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
              &vllm_ascend::meta::npu_generic_block_sparse_attention_metadata_meta);
     ops.impl("npu_sparse_flash_mla_metadata", &vllm_ascend::meta::npu_sparse_flash_mla_metadata_meta);
     ops.impl("npu_sparse_flash_mla", &vllm_ascend::meta::npu_sparse_flash_mla_meta);
-    ops.impl("npu_k2q_csr", &vllm_ascend::meta::npu_k2q_csr_meta);
-    ops.impl("npu_sparse_attention_score_prefill",
-             &vllm_ascend::meta::npu_sparse_attention_score_prefill_meta);
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm",
              &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_vllm_meta);
     // Fused sparse attention overlap

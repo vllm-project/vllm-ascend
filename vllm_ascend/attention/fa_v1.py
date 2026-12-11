@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
@@ -144,18 +145,20 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
 
 
 class AscendFlashAttentionBackend(AscendAttentionBackend):
-    uses_contiguous_cache_components = True
-
     @classmethod
     def get_runtime_shapes_and_dtypes(
         cls,
         spec: AttentionSpec,
         num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe FlashAttn K/V components using the padded dense cache spec."""
+        """Describe FlashAttn K/V components using AscendAttentionBackend's dense layout."""
         return AscendAttentionBackend.get_runtime_shapes_and_dtypes(
-            spec, num_blocks, kernel_block_size=kernel_block_size
+            spec,
+            num_blocks,
+            layout=layout,
+            kernel_block_size=kernel_block_size,
         )
 
     @staticmethod

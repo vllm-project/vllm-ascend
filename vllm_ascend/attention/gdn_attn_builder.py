@@ -31,7 +31,7 @@ from vllm.v1.attention.backends.utils import (
     mamba_get_block_table_tensor,
     split_decodes_and_prefills,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MambaSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
@@ -425,7 +425,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         spec_config = vllm_config.speculative_config
         if spec_config is None or not spec_config.enable_adaptive_verification:
             return None
-        return 1 + spec_config.num_speculative_tokens
+        if vllm_version_is("0.34.0"):
+            return 1 + spec_config.num_speculative_tokens
+        return 1 + vllm_config.num_spec_tokens_for_verification
 
     def __init__(
         self,
@@ -567,6 +569,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 # base token plus N speculative tokens. DSpark's
                 # sample_from_anchor only makes the draft-model forward use N
                 # queries; it must not change target batch reordering.
+                if not vllm_version_is("0.34.0"):
+                    num_spec = self.vllm_config.num_spec_tokens_for_verification
                 self.reorder_batch_threshold = 1 + num_spec
 
     def _copy_sequence_indices_to_device(
@@ -1617,15 +1621,6 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
 
 
 class AscendGDNAttentionBackend(GDNAttentionBackend):
-    @staticmethod
-    def get_runtime_shapes_and_dtypes(
-        spec: MambaSpec,
-        num_blocks: int,
-        kernel_block_size: int | None = None,
-    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
-        # The leading state dimension indexes manager blocks.
-        return tuple((num_blocks, *shape) for shape in spec.shapes), spec.dtypes
-
     @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
         # Decode kernels consume device boundaries; CPU lengths only size

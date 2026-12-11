@@ -22,7 +22,7 @@ from typing import Any
 import torch
 import torch_npu
 import vllm.envs as envs_vllm
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
@@ -40,6 +40,7 @@ from vllm.v1.attention.backends.registry import (  # type: ignore
 )
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
@@ -75,9 +76,49 @@ _FIA_V2_WORKSPACE_KEY = "npu_fused_infer_attention_score_v2.workspace"
 _PA_WORKSPACE_KEY = "npu_paged_attention.workspace"
 
 
+def _uses_hnd_kv_cache(vllm_config: VllmConfig) -> bool:
+    """Resolve whether dense GQA/MHA KV cache uses HND/BNSD ([B, H, N, D]) layout."""
+    layout = vllm_config.cache_config.kv_cache_layout or envs_vllm.VLLM_KV_CACHE_LAYOUT
+    return layout in ("LBHNC", "HND", "BLHNC")
+
+
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
 class AscendAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe standard GQA/MHA K/V components in physical [B, N, H, C] or [B, H, N, C] order."""
+        if cls is not AscendAttentionBackend:
+            raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
+        if (
+            spec.tokens_per_state != 1
+            or spec.num_head_slots is not None
+            or spec.state_content_bytes is not None
+            or spec.kv_quant_mode not in (KVQuantMode.NONE, KVQuantMode.FP8_PER_TENSOR, KVQuantMode.CUSTOM)
+        ):
+            raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("Attention kernel block size must divide the manager block size.")
+        runtime_blocks = num_blocks * (spec.block_size // block_size)
+        if layout is KVCacheLayout.LBHNC:
+            prefix = (runtime_blocks, spec.num_kv_heads, block_size)
+        elif layout is KVCacheLayout.LBNHC:
+            prefix = (runtime_blocks, block_size, spec.num_kv_heads)
+        else:
+            raise ValueError(f"{cls.get_name()} does not support KV cache layout {layout.name}.")
+        return ((*prefix, spec.head_size), (*prefix, spec.head_size_v)), (spec.dtype, spec.dtype)
 
     @staticmethod
     def get_name() -> str:
@@ -91,6 +132,15 @@ class AscendAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type["AscendAttentionBackendImpl"]:
+        from vllm_ascend.utils import is_qfa_int8_kv_quant
+
+        # get_impl_cls can run without a config context (unit tests call it
+        # bare); no config means the QFA INT8 scheme is not enabled, so fall back to
+        # the default impl.
+        if is_qfa_int8_kv_quant(get_current_vllm_config_or_none()):
+            from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl
+
+            return AscendQFA3Int8Impl
         return AscendAttentionBackendImpl
 
     @staticmethod
@@ -112,39 +162,9 @@ class AscendAttentionBackend(AttentionBackend):
         head_size: int,
         cache_dtype_str: str = "",
     ) -> tuple[int, ...]:
-        if envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND"):
+        if _uses_hnd_kv_cache(get_current_vllm_config()):
             return (2, num_blocks, num_kv_heads, block_size, head_size)
         return (2, num_blocks, block_size, num_kv_heads, head_size)
-
-    @classmethod
-    def get_runtime_shapes_and_dtypes(
-        cls,
-        spec: AttentionSpec,
-        num_blocks: int,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        if cls is not AscendAttentionBackend:
-            raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
-        if (
-            spec.tokens_per_state != 1
-            or spec.num_head_slots is not None
-            or spec.state_content_bytes is not None
-            or spec.kv_quant_mode not in (KVQuantMode.NONE, KVQuantMode.FP8_PER_TENSOR)
-        ):
-            raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
-        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
-        if block_size <= 0 or spec.block_size % block_size:
-            raise ValueError("Attention kernel block size must divide the manager block size.")
-        runtime_blocks = num_blocks * (spec.block_size // block_size)
-
-        prefix = (runtime_blocks, spec.num_kv_heads, block_size)
-        key_shape = (*prefix, spec.head_size)
-        value_shape = (*prefix, spec.head_size_v)
-        return (key_shape, value_shape), (spec.dtype, spec.dtype)
-
-    @staticmethod
-    def format_runtime_views(_spec: AttentionSpec, components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
-        return tuple(components)
 
     @staticmethod
     def swap_blocks(
@@ -257,6 +277,9 @@ class AscendMetadata:
     # for. Only used on the eager path -- graph capture bypasses the cache so
     # the metadata op executes inside the captured region.
     qfa_metadata_cache: dict = field(default_factory=dict)
+    # Per-step scratch for the QFA INT8 backend, the same
+    # step-cache pattern as qfa_metadata_cache.
+    qfa_int8_step_cache: dict = field(default_factory=dict)
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     uses_pcp_sharded_layout: bool = False
@@ -608,8 +631,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.alibi_slopes = alibi_slopes
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
-        self.kv_cache_layout = envs_vllm.VLLM_KV_CACHE_LAYOUT
-        self.use_bnsd_kv_cache = self.kv_cache_layout in ("LBHNC", "HND")
 
         assert self.num_heads % self.num_kv_heads == 0
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
@@ -626,15 +647,21 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if self.kv_cache_dtype in [torch.float16, torch.bfloat16, torch.float32]:
             self.enable_c8_quant = False
         else:
-            from vllm_ascend.utils import is_c8_mxfp_kv_quant
+            from vllm_ascend.utils import is_c8_mxfp_kv_quant, is_qfa_int8_kv_quant
 
-            # MXFP8 is switched on by --kv-cache-dtype itself, so it must
-            # not be gated by the recipe-derived C8 flag.
-            if not self.enable_c8_quant and not is_c8_mxfp_kv_quant(self.vllm_config):
+            # MXFP8 / QFA-INT8 are switched on by --kv-cache-dtype itself, so
+            # they must not be gated by the recipe-derived C8 flag.
+            if (
+                not self.enable_c8_quant
+                and not is_c8_mxfp_kv_quant(self.vllm_config)
+                and not is_qfa_int8_kv_quant(self.vllm_config)
+            ):
                 raise ValueError(
                     "The current GQA‑related models adopt static quantization. "
                     "KV quantization is configured via `--kv‑cache‑dtype` upon service startup, "
-                    "and the corresponding quantized weights are required."
+                    "and the corresponding quantized weights are required. Expected one of: "
+                    "QK_INT8_DYNAMIC_V_INT8 (per-layer quant_type, QFA INT8) or C8 "
+                    "(kv_cache_type), or run with --kv-cache-dtype mxfp8."
                 )
         self._use_layer_aware_fia_graph_replay = needs_layer_aware_fia_graph_replay()
         self._use_max_workspace_for_fia_graph = self._use_layer_aware_fia_graph_replay
@@ -644,6 +671,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # attn_metadata during graph replay. Record the captured layer name only
         # for that path.
         self._layer_name: str | None = None
+
+    @property
+    def use_bnsd_kv_cache(self) -> bool:
+        return _uses_hnd_kv_cache(self.vllm_config)
 
     def _graph_metadata_layer_name(self, layer: AttentionLayer | None = None) -> str | None:
         layer_name = layer.layer_name if layer is not None else self._layer_name

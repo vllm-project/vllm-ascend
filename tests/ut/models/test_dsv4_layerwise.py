@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
@@ -40,6 +41,7 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
     if independent is not None:
         extra["layerwise_independent_layers"] = independent
     runtime = SimpleNamespace(
+        additional_config={},
         attention_config=SimpleNamespace(hisparse_config=None),
         model_config=SimpleNamespace(
             hf_config=hf,
@@ -168,7 +170,7 @@ def allocate_test_views(monkeypatch, runtime, config, specs):
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(specs, layer))
     monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
     kernel_block_sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, kernel_block_sizes)
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_block_sizes)
     return caches, allocations
 
 
@@ -258,7 +260,8 @@ def test_push_from_rotating_a5_to_resident_peer_preserves_indexer_bytes(monkeypa
     handshake = MooncakeMetadataThread("127.0.0.1", 9000, remote.engine_id, {0: remote}, 1, 1, 1, 1, False, Event())
     remote_groups = msgspec.msgpack.decode(handshake.encoded_metadata, type=MooncakeTransferMetadataGroups)
     request = LayerTransferRequest("request", np.array([2], dtype=np.uint64), np.array([4], dtype=np.uint64), 0, 32)
-    batch = LayerTransferBatch(name, (0, 0, 0), remote_groups, (request,), Mock())
+    partition = producer._get_transfer_partitions(remote_groups, (0, 0, 0))[name]
+    batch = LayerTransferBatch(name, (0, 0, 0), remote_groups, (request,), Mock(), partition)
 
     def write(session, sources, destinations, lengths):
         # The Push worker coalesces the contiguous data and scale segments.

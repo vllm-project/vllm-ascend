@@ -19,7 +19,7 @@
 
 
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -61,11 +61,12 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
-from vllm_ascend.attention.attention_c8_mxfp import (
-    AscendC8MXFPAttentionBackend,
-    mxfp_cache_views_for_spec,
+from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
+from vllm_ascend.attention.attention_int8_gqa import (
+    qfa_int8_cache_spec,
+    qfa_int8_paged_cache_views,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl, AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
@@ -77,6 +78,7 @@ from vllm_ascend.attention.utils import (
     use_component_major_mla_pd_layout,
 )
 from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
     EncoderOnlyAttentionSpec,
     FullAttentionSpec,
     SlidingWindowSpec,
@@ -102,17 +104,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
-from vllm_ascend.models.qwen4_exp.cache_config import (
-    GDN,
-    HIDDEN,
-    PLE,
-    QSA_COMPRESSED,
-    QSA_MAIN,
-    QSA_RAW,
-    build_qwen4_kv_cache_layout,
-    make_qsa_kernel_page_cache,
-    make_slab_view,
-)
+from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -121,6 +113,7 @@ from vllm_ascend.utils import (
     get_kv_cache_tensor_layers,
     is_c8_mxfp_kv_quant,
     is_hidden_state_cache_spec,
+    is_qfa_int8_kv_quant,
     kv_cache_spec_uses_packed_sfa_main_cache,
     vllm_version_is,
 )
@@ -131,10 +124,11 @@ from vllm_ascend.worker.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
     from vllm.v1.worker.utils import customize_layer_config
 
@@ -270,6 +264,13 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
                 config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
                 configs[layer_name] = config
                 spec = config.spec
+        full_attention = (
+            type(spec) is FullAttentionSpec
+            if vllm_version_is("0.34.0")
+            else type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
+        )
+        if full_attention and is_qfa_int8_kv_quant(vllm_config):
+            spec = qfa_int8_cache_spec(spec)
         if not vllm_version_is("0.34.0"):
             spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
@@ -413,6 +414,7 @@ def build_attn_metadata(
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
     common_metadata_callback=None,
+    pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     if skip_ring_state_update is None:
@@ -467,7 +469,8 @@ def build_attn_metadata(
     step_metadata_builders: list[tuple[list[str], Any]] = []
     # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
-    common_v41_batch_metadata: dict[str, Any] = {}
+    common_v41_batch_metadata: dict[Hashable, Any] = {}
+    flashmla_swa_groups: list[SWAGroup] = []
     kv_cache_groups = kv_cache_config.kv_cache_groups
     batch_tq_slots = uses_turboquant_groups(kv_cache_groups)
     formatted_slot_mappings = None
@@ -511,7 +514,7 @@ def build_attn_metadata(
         slot_mapping = slot_mappings[i]
         # Hybrid drafters can configure causality per KV cache group.
         group_causal = causal if isinstance(causal, bool) else causal.get(i, True)
-        common_v41_metadata: dict[str, Any] = {}
+        common_v41_metadata: dict[Hashable, Any] = {}
 
         common_attn_metadata_extra_kwargs = (
             model_specific_attn_metadata.get_extra_common_attn_kwargs(i, num_reqs)
@@ -530,6 +533,7 @@ def build_attn_metadata(
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             seq_lens=seq_lens[:num_reqs],
             num_reqs=num_reqs,
+            num_computed_tokens_cpu=num_computed_tokens_cpu,
             num_actual_tokens=num_actual_tokens,
             max_query_len=max_query_len,
             block_table_tensor=block_table,
@@ -627,6 +631,9 @@ def build_attn_metadata(
                     skip_ring_state_update=skip_ring_state_update,
                     common_v41_metadata=common_v41_metadata,
                     common_v41_batch_metadata=common_v41_batch_metadata,
+                    flashmla_swa_groups=flashmla_swa_groups
+                    if pcp_context is None and not for_cudagraph_capture
+                    else None,
                     v41_prefill_override=v41_prefill_override,
                     v41_smla_override=smla_override,
                     # Upstream capture prepares metadata with runtime mode
@@ -659,6 +666,14 @@ def build_attn_metadata(
                     common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
+    # Builders queue compatible SWA groups so one launch can refresh their persistent
+    # row buffers before graph replay. Capture builds each group with explicit tensor arguments.
+    if flashmla_swa_groups:
+        from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import flush_swa_groups
+
+        flush_swa_groups(flashmla_swa_groups)
+    if pre_step_metadata_callback is not None:
+        pre_step_metadata_callback(attn_metadata)
     if step_metadata_builders:
         rows = min(num_actual_tokens, int(query_start_loc_cpu[num_actual_reqs]))
         prepared_metadata_ids: set[int] = set()
@@ -1035,6 +1050,8 @@ def _allocate_kv_cache(
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
     reuse_layout = get_layerwise_reuse_layout(kv_cache_config)
     if reuse_layout is not None:
+        if any(not getattr(spec, "supports_layerwise_reuse", True) for spec in layer_kv_cache_spec.values()):
+            raise ValueError("The requested cache layout does not support layerwise cache reuse.")
         return allocate_cache_backing(
             kv_cache_config,
             layer_kv_cache_spec,
@@ -1104,26 +1121,7 @@ def _allocate_kv_cache(
         kv_cache_config.num_blocks,
     )
     if qwen4_cache_layout is not None:
-        backing = _allocate_int8_cache_tensor(
-            qwen4_cache_layout.slot_count * qwen4_cache_layout.slot_backing_size,
-            alignment,
-            device,
-        )
-        for cache_owner in qwen4_cache_layout.owners:
-            if cache_owner.role in (PLE, HIDDEN):
-                # PLE indexed updates require dense blocks; r2's larger
-                # stride would materialize the entire state pool.
-                size = (
-                    cache_owner.spec.state_content_size_bytes
-                    if isinstance(cache_owner.spec, MambaSpec)
-                    else cache_owner.spec.page_size_bytes
-                )
-                kv_cache_raw_tensors[cache_owner.layer_name] = _allocate_int8_cache_tensor(
-                    kv_cache_config.num_blocks * size, alignment, device
-                )
-            else:
-                kv_cache_raw_tensors[cache_owner.layer_name] = backing
-        return kv_cache_raw_tensors
+        return qwen4_cache_layout.allocate_backing(lambda size: _allocate_int8_cache_tensor(size, alignment, device))
 
     # Hybrid groups share one backing; descriptors carry per-layer offsets.
     hybrid_backing: torch.Tensor | None = None
@@ -1317,6 +1315,10 @@ def _allocate_kv_cache(
                     # One packet-backed allocation holds K, V and both scales.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
+                if is_qfa_int8_kv_quant(vllm_config):
+                    # One packet allocation: K + FP32 K_descale + V.
+                    kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    continue
                 if attn_layers is None:
                     attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
                 layer = attn_layers.get(layer_name)
@@ -1426,7 +1428,7 @@ def create_cache_component_views(
     cache_shapes: Sequence[tuple[int, ...]],
     cache_dtypes: Sequence[torch.dtype],
     block_stride: int,
-) -> list[torch.Tensor]:
+) -> tuple[torch.Tensor, ...]:
     """Create dense page-internal components with a fixed physical page stride.
 
     Shared by DeepSeek attention and Mamba state views, whose component shapes
@@ -1442,6 +1444,8 @@ def create_cache_component_views(
         if offset % itemsize or block_stride % itemsize:
             raise ValueError(f"Cache component placement is not aligned to {dtype}.")
         component_bytes = math.prod(shape[1:]) * itemsize
+        if offset - base + component_bytes > block_stride:
+            raise ValueError("Cache components do not fit in a physical slot.")
         if offset - base + (shape[0] - 1) * block_stride + component_bytes > raw_tensor.nbytes:
             raise ValueError("Cache view exceeds the backing allocation")
         dense_strides = tuple(math.prod(shape[dim + 1 :]) for dim in range(len(shape)))
@@ -1454,14 +1458,14 @@ def create_cache_component_views(
             )
         )
         offset += component_bytes
-    return views
+    return tuple(views)
 
 
 def create_contiguous_cache_component_views(
     raw_tensor: torch.Tensor,
     cache_shapes: Sequence[tuple[int, ...]],
     cache_dtypes: Sequence[torch.dtype],
-) -> list[torch.Tensor]:
+) -> tuple[torch.Tensor, ...]:
     """Create contiguous component planes sequentially across a layer's byte slice."""
     base = raw_tensor.storage_offset() * raw_tensor.element_size()
     offset = 0
@@ -1475,17 +1479,7 @@ def create_contiguous_cache_component_views(
             raise ValueError("Cache view exceeds the backing allocation")
         views.append(raw_tensor.narrow(0, offset, size).view(dtype).view(shape))
         offset += size
-    return views
-
-
-def _get_hidden_state_cache_shape(spec: AttentionSpec, num_blocks: int) -> tuple[int, int, int, int]:
-    # Upstream basic_cache writes hidden states as [block, head, offset, content].
-    return (
-        num_blocks,
-        spec.num_heads,
-        spec.num_states,
-        spec.state_content_size_bytes // get_dtype_size(spec.dtype),
-    )
+    return tuple(views)
 
 
 def _runtime_cache_groups(
@@ -1504,7 +1498,7 @@ def create_kv_cache_runtime_views(
     attn_groups: Sequence[AttentionGroup],
     kernel_block_sizes: Sequence[int],
     shared_layers: Mapping[str, str],
-    layout: KVCacheLayout | None = None,
+    layout: KVCacheLayout = KVCacheLayout.LBNHC,
 ) -> dict[str, Any]:
     """Delegate component views to backends using the descriptor placements."""
     placements = {
@@ -1512,89 +1506,90 @@ def create_kv_cache_runtime_views(
         for descriptor in kv_cache_config.kv_cache_tensors
         for layer_index, name in enumerate(descriptor.layers)
     }
+
+    def _slice_layer(name: str, layer_spec: KVCacheSpec):
+        descriptor, layer_index = placements[name]
+        num_blocks = kv_cache_config.num_blocks_of(descriptor)
+        start = descriptor.offset + layer_index * descriptor.layer_stride
+        span = (num_blocks - 1) * descriptor.block_stride + layer_spec.page_size_bytes
+        if (
+            num_blocks <= 0
+            or start < 0
+            or descriptor.block_stride < layer_spec.page_size_bytes
+            or start + span > backing.nbytes
+        ):
+            raise ValueError(f"KV cache placement for {name} exceeds its backing allocation.")
+        return descriptor, num_blocks, start, backing[start : start + span]
+
     caches: dict[str, Any] = {}
-    runtime_layout = layout if layout is not None else KVCacheLayout.LBNHC
     for group, kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         spec = group.kv_cache_spec
         backend = group.backend
-        uses_contiguous = getattr(backend, "uses_contiguous_cache_components", False)
-        is_hidden_state_cache = is_hidden_state_cache_spec(spec)
-        is_mxfp = issubclass(backend, AscendC8MXFPAttentionBackend)
-        view_order = None
-        if uses_contiguous and not is_hidden_state_cache:
-            # GLM SFA, indexer, and draft GQA kernels consume contiguous NHD planes.
-            view_order = KVCacheLayout.LBNHC.layer_view_order
-        elif isinstance(spec, AttentionSpec) and not is_hidden_state_cache:
-            supported_layouts = backend.supported_kv_cache_layouts()
-            if supported_layouts is not None and runtime_layout not in supported_layouts:
-                raise ValueError(f"{backend.get_name()} does not support KV cache layout {runtime_layout.name}.")
-            if not runtime_layout.is_block_compact:
-                raise ValueError(
-                    f"Unified attention KV cache requires a block-compact layout, got {runtime_layout.name}."
-                )
-            if not is_mxfp:
-                view_order = runtime_layout.layer_view_order
+        get_shapes_and_dtypes = getattr(backend, "get_runtime_shapes_and_dtypes", None)
+        format_views = getattr(backend, "format_runtime_views", None)
+        backend_uses_contiguous = bool(getattr(backend, "uses_contiguous_cache_components", False))
         for name in group.layer_names:
-            descriptor, layer_index = placements[name]
-            num_blocks = kv_cache_config.num_blocks_of(descriptor)
-            start = descriptor.offset + layer_index * descriptor.layer_stride
-            span = (num_blocks - 1) * descriptor.block_stride + spec.page_size_bytes
-            if start < 0 or descriptor.block_stride < spec.page_size_bytes or start + span > backing.nbytes:
-                raise ValueError(f"KV cache placement for {name} exceeds its backing allocation.")
-            if is_hidden_state_cache:
-                # A single-layer descriptor also supports shared slots with a zero layer stride.
+            layer_spec = spec.kv_cache_specs[name] if isinstance(spec, UniformTypeKVCacheSpecs) else spec
+            descriptor, num_blocks, start, raw = _slice_layer(name, layer_spec)
+            if get_shapes_and_dtypes is not None:
+                cache_shapes, dtypes = get_shapes_and_dtypes(
+                    layer_spec,
+                    num_blocks,
+                    layout=layout,
+                    kernel_block_size=kernel_block_size,
+                )
+                uses_contiguous = backend_uses_contiguous
+            elif isinstance(layer_spec, MambaSpec):
+                # Upstream Mamba/GDN backends do not implement Ascend's hook;
+                # their multi-state shapes and dtypes live directly on MambaSpec.
+                cache_shapes = tuple((num_blocks, *shape) for shape in layer_spec.shapes)
+                dtypes = layer_spec.dtypes
+                uses_contiguous = False
+            elif isinstance(layer_spec, CircularBufferSpec) or is_hidden_state_cache_spec(layer_spec):
+                # Upstream single-tensor specs without an Ascend hook (e.g.
+                # extract_hidden_states and generic circular buffers) use
+                # upstream's [B, H, N, D] views directly. Narrow descriptor to
+                # this layer and keep layer_stride > 0 for compute_layout_strides.
                 layer_descriptor = replace(
                     descriptor, layers=[name], offset=start, layer_stride=descriptor.block_stride
                 )
                 (caches[name],) = create_kv_cache_views(
-                    backing, spec, num_blocks, KVCacheLayout.LBHNC, layer_descriptor
+                    backing,
+                    layer_spec,
+                    num_blocks,
+                    layout,
+                    layer_descriptor,
                 )
                 continue
-            cache_shapes, dtypes = backend.get_runtime_shapes_and_dtypes(
-                spec, num_blocks, kernel_block_size=kernel_block_size
-            )
-            if view_order is not None:
-                cache_shapes = tuple(
-                    (*(shape[dim] for dim in view_order), *shape[len(view_order) :]) for shape in cache_shapes
-                )
-            raw = backing[start : start + span]
+            else:
+                raise NotImplementedError(f"{backend.__name__} does not implement get_runtime_shapes_and_dtypes.")
             if uses_contiguous:
-                if descriptor.block_stride != spec.page_size_bytes:
+                if (
+                    getattr(layer_spec, "page_size_padded", None) is not None
+                    or descriptor.block_stride != layer_spec.page_size_bytes
+                ):
                     raise ValueError(
-                        f"Contiguous cache components for {name} require dense layer blocks "
-                        f"(block_stride={descriptor.block_stride}, page_size_bytes={spec.page_size_bytes})."
+                        f"Contiguous cache components for {name} require dense unpadded layer blocks "
+                        f"(block_stride={descriptor.block_stride}, page_size_bytes={layer_spec.page_size_bytes})."
                     )
                 components = create_contiguous_cache_component_views(raw, cache_shapes, dtypes)
             else:
                 block_stride = descriptor.block_stride
-                if cache_shapes and cache_shapes[0][0] != num_blocks:
-                    runtime_blocks = cache_shapes[0][0]
-                    if num_blocks <= 0 or runtime_blocks < num_blocks or runtime_blocks % num_blocks:
-                        raise ValueError("Runtime blocks must be a positive multiple of manager blocks.")
-                    blocks_per_page = runtime_blocks // num_blocks
-                    # Split the physical manager page, including padding, into equal kernel slots.
-                    page_bytes = spec.page_size_bytes
-                    if block_stride != page_bytes or block_stride % blocks_per_page:
+                ratio, rem = divmod(cache_shapes[0][0], num_blocks)
+                if rem != 0 or ratio <= 0:
+                    raise ValueError("Runtime blocks must be a positive multiple of manager blocks.")
+                if ratio > 1:
+                    # Splitting a manager page into multiple kernel slots requires adjacent
+                    # physical slots (block_stride == page_size_bytes divisible by ratio).
+                    if block_stride != layer_spec.page_size_bytes or block_stride % ratio != 0:
                         raise ValueError(
                             f"Splitting manager pages requires adjacent physical kernel slots. "
-                            f"Layer {name}: block_stride={block_stride}, page_bytes={page_bytes}, "
-                            f"manager_block_size={spec.block_size}, kernel_block_size={kernel_block_size}."
+                            f"Layer {name}: block_stride={block_stride}, page_bytes={layer_spec.page_size_bytes}, "
+                            f"manager_block_size={layer_spec.block_size}, kernel_block_size={kernel_block_size}."
                         )
-                    block_stride //= blocks_per_page
-                    slot_payload_bytes = sum(
-                        math.prod(shape[1:]) * get_dtype_size(dtype)
-                        for shape, dtype in zip(cache_shapes, dtypes, strict=True)
-                    )
-                    if slot_payload_bytes > block_stride:
-                        raise ValueError(f"Cache components for {name} do not fit in a physical kernel slot.")
+                    block_stride //= ratio
                 components = create_cache_component_views(raw, cache_shapes, dtypes, block_stride)
-
-            format_views = getattr(backend, "format_runtime_views", None)
-            wrap_views = getattr(backend, "wrap_kv_cache_views", None)
-            if format_views is not None:
-                caches[name] = format_views(spec, components)
-            else:
-                caches[name] = wrap_views(components) if wrap_views is not None else components
+            caches[name] = format_views(components) if format_views is not None else components
     for name, target in shared_layers.items():
         caches[name] = caches[target]
     return caches
@@ -1622,35 +1617,30 @@ def _resolve_cache_attention_groups(
 def unified_allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
-    layout: KVCacheLayout | None,
+    layout: KVCacheLayout,
     kernel_block_sizes: list[int],
-    *,
-    attn_groups: Sequence[AttentionGroup] | None = None,
-    shared_layers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Materialize the shared pool described by upstream byte placements.
 
-    Backends describe the logical components of each page. The worker uses
-    the resolved layout and descriptors to construct their physical views.
+    Backends interpret each layer's page through their runtime view interface;
+    allocation and component construction do not use the legacy reshape path.
     """
     if not kv_cache_config.kv_cache_tensors:
         return {}
     sizes = {descriptor.size for descriptor in kv_cache_config.kv_cache_tensors}
     if len(sizes) != 1:
         raise ValueError("Unified KV cache descriptors must share one backing allocation.")
-    attn_layers = None
-    if attn_groups is None or shared_layers is None:
-        attn_layers, resolved_shared, resolved_groups = _resolve_cache_attention_groups(
-            get_current_vllm_config(), kv_cache_config, kernel_block_sizes
-        )
-        shared_layers = resolved_shared if shared_layers is None else shared_layers
-        attn_groups = resolved_groups if attn_groups is None else attn_groups
     backing_size = sizes.pop()
+    if kv_cache_config.num_blocks <= 0 or backing_size <= 0:
+        raise ValueError("Unified KV cache requires positive block count and backing size.")
+    _, shared_layers, attn_groups = _resolve_cache_attention_groups(
+        get_current_vllm_config(), kv_cache_config, kernel_block_sizes
+    )
 
     # Preserve the existing 2 MiB base-address alignment for KV transfer.
     logger.info("Allocating unified KV cache: %d bytes", backing_size)
     buf = _allocate_int8_cache_tensor(backing_size, KV_CACHE_BUFFER_ALIGNMENT, device)
-    caches = create_kv_cache_runtime_views(
+    return create_kv_cache_runtime_views(
         kv_cache_config,
         buf,
         attn_groups,
@@ -1658,60 +1648,66 @@ def unified_allocate_kv_cache(
         shared_layers,
         layout,
     )
-    # The same resolved layout must drive dense attention cache reads and writes.
-    if layout is not None:
-        if attn_layers is None:
-            attn_layers = get_layers_from_vllm_config(get_current_vllm_config(), AttentionLayerBase)
-        use_bnsd = layout.layer_view_order == KVCacheLayout.LBHNC.layer_view_order
-        for name, layer in attn_layers.items():
-            if name in caches and isinstance(impl := getattr(layer, "impl", None), AscendAttentionBackendImpl):
-                backend = layer.get_attn_backend()
-                impl.use_bnsd_kv_cache = use_bnsd and not getattr(backend, "uses_contiguous_cache_components", False)
-    return caches
 
 
-def _uses_specialized_kv_allocator(
+_QWEN_UNIFIED_KV_CACHE_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
+_UNIFIED_KV_CACHE_MODEL_TYPES = (
+    "deepseek_v4",
+    "deepseek_v41",
+    "deepseek_v41_text",
+    "glm_moe_dsa",
+    *_QWEN_UNIFIED_KV_CACHE_MODEL_TYPES,
+)
+
+
+def _can_use_unified_kv_cache(
     vllm_config: VllmConfig,
     kv_cache_config: KVCacheConfig,
-    attn_groups: Sequence[AttentionGroup],
+    layout: KVCacheLayout,
 ) -> bool:
-    """KVPP, multi-group layerwise reuse, and sparse KV offload own dedicated layouts."""
-    return (
-        KVPPConfig.from_vllm_config(vllm_config).size > 1
-        or (get_layerwise_reuse_layout(kv_cache_config) is not None and len(kv_cache_config.kv_cache_groups) > 1)
-        or any(getattr(g.kv_cache_spec, "store_on_host", False) for g in attn_groups)
-    )
-
-
-def _can_use_glm_unified_kv_cache(
-    vllm_config: VllmConfig,
-    kv_cache_config: KVCacheConfig,
-    attn_groups: Sequence[AttentionGroup],
-    kernel_block_sizes: Sequence[int],
-) -> bool:
-    """Gate GLM's unified-pool path while legacy specialized modes remain active."""
-    if _uses_specialized_kv_allocator(vllm_config, kv_cache_config, attn_groups):
+    """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
+    model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
+    if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES:
         return False
-    if is_c8_mxfp_kv_quant(vllm_config) or enable_fa_quant(vllm_config):
+    if KVPPConfig.from_vllm_config(vllm_config).size > 1:
         return False
-    strides = {name: d.block_stride for d in kv_cache_config.kv_cache_tensors for name in d.layers}
-    return all(
-        hasattr(g.backend, "get_runtime_shapes_and_dtypes")
-        and (
-            not getattr(g.backend, "uses_contiguous_cache_components", False)
-            or (
-                getattr(g.kv_cache_spec, "page_size_padded", None) is None
-                and all(strides.get(name) == g.kv_cache_spec.page_size_bytes for name in g.layer_names)
-            )
-        )
-        for g, _ in _runtime_cache_groups(attn_groups, kernel_block_sizes)
-    )
+    if not layout.is_block_compact or layout.is_block_outermost:
+        return False
+    if any(getattr(group, "host_resident", False) for group in kv_cache_config.kv_cache_groups) or any(
+        getattr(spec, "store_on_host", False) for spec in _get_layer_kv_cache_specs(kv_cache_config).values()
+    ):
+        return False
+    if model_type in _QWEN_UNIFIED_KV_CACHE_MODEL_TYPES:
+        # Context-parallel caches and QFA INT8 still use their legacy layouts.
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        if (
+            getattr(parallel_config, "prefill_context_parallel_size", 1) > 1
+            or getattr(parallel_config, "decode_context_parallel_size", 1) > 1
+            or is_qfa_int8_kv_quant(vllm_config)
+        ):
+            return False
+    if model_type == "glm_moe_dsa":
+        # Multi-group layerwise cache reuse (e.g. GLM-5.2/5.3 with a DSpark/DFlash2
+        # draft group on an AscendStore prefill producer) can pack layers from
+        # different KV cache groups into one shared slot (layer_stride=0) isolated
+        # by disjoint block IDs. Component-major contiguous planes would cross block
+        # boundaries into the other group's pages, so fall back to legacy.
+        if len(kv_cache_config.kv_cache_groups) > 1 and get_layerwise_reuse_layout(kv_cache_config) is not None:
+            return False
+        spec_cfg = vllm_config.speculative_config
+        if (
+            spec_cfg is not None
+            and spec_cfg.method in ("dspark", "dflash2")
+            and getattr(spec_cfg.draft_model_config, "use_mla", False)
+        ):
+            return False
+    return True
 
 
 def allocate_kv_cache_main(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
-    layout: KVCacheLayout | None,
+    layout: KVCacheLayout,
     kernel_block_sizes: list[int],
     *,
     allocate: Callable[[int], torch.Tensor] | None = None,
@@ -1726,25 +1722,12 @@ def allocate_kv_cache_main(
     if allocate is not None:
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
-    model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
-    if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text", "qwen3_5_text", "qwen3_5_moe_text"):
+    if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout):
         return unified_allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
 
     attn_layers, shared_layers, attn_groups = _resolve_cache_attention_groups(
         vllm_config, kv_cache_config, kernel_block_sizes
     )
-
-    if model_type == "glm_moe_dsa" and _can_use_glm_unified_kv_cache(
-        vllm_config, kv_cache_config, attn_groups, kernel_block_sizes
-    ):
-        return unified_allocate_kv_cache(
-            kv_cache_config,
-            device,
-            layout,
-            kernel_block_sizes,
-            attn_groups=attn_groups,
-            shared_layers=shared_layers,
-        )
 
     raw_tensors = _allocate_kv_cache(
         kv_cache_config,
@@ -1777,7 +1760,7 @@ def allocate_kv_cache_main(
 def _reshape_mamba_kv_cache(
     raw_cache: torch.Tensor,
     kv_cache_spec: MambaSpec,
-) -> list[torch.Tensor]:
+) -> tuple[torch.Tensor, ...]:
     """Create logical state views over padded physical hybrid pages."""
     physical_page_size = (
         kv_cache_spec.page_size_padded if kv_cache_spec.page_size_padded is not None else kv_cache_spec.page_size_bytes
@@ -1789,7 +1772,7 @@ def _reshape_mamba_kv_cache(
     return create_cache_component_views(
         raw_cache,
         cache_shapes,
-        list(kv_cache_spec.dtypes),
+        kv_cache_spec.dtypes,
         physical_page_size,
     )
 
@@ -1800,13 +1783,12 @@ def _reshape_packed_attention_cache(
     kernel_pages = spec.block_size // kernel_block_size
     num_blocks = raw_cache.numel() // spec.page_size_bytes * kernel_pages
     shapes, dtypes = spec.get_packed_cache_layout(kernel_block_size)
-    views = create_cache_component_views(
+    return create_cache_component_views(
         raw_cache,
         [(num_blocks, *shape) for shape in shapes],
         dtypes,
         spec.page_size_bytes // kernel_pages,
     )
-    return tuple(views)
 
 
 def _reshape_kv_cache_v2(
@@ -1852,121 +1834,46 @@ def _reshape_kv_cache_v2(
                 )
                 continue
 
-            if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
+            if (
+                qwen4_cache_layout is None
+                and type(kv_cache_spec) is FullAttentionSpec
+                and kv_cache_spec.dtype == torch.float8_e4m3fn
+                and is_c8_mxfp_kv_quant(vllm_config)
+            ):
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("C8_MXFP requires one combined raw allocation per layer.")
                 kv_caches[layer_name] = mxfp_cache_views_for_spec(raw_cache, kv_cache_spec, kernel_block_size)
                 continue
 
+            if type(kv_cache_spec) is FullAttentionSpec and is_qfa_int8_kv_quant(vllm_config):
+                raw_cache = kv_cache_raw_tensors[layer_name]
+                if not isinstance(raw_cache, torch.Tensor):
+                    raise ValueError("QFA INT8 requires one combined raw allocation per layer.")
+                ratio = kv_cache_spec.block_size // kernel_block_size
+                page_pitch = raw_cache.numel() // (kv_cache_config.num_blocks * ratio)
+                kv_caches[layer_name] = qfa_int8_paged_cache_views(
+                    raw_cache,
+                    kv_cache_config.num_blocks * ratio,
+                    kv_cache_spec.num_kv_heads,
+                    kv_cache_spec.head_size,
+                    kernel_block_size,
+                    page_stride_bytes=page_pitch,
+                )
+                continue
+
             if qwen4_cache_layout is not None:
-                # Model-owned Qwen4 hybrid view construction: each
-                # owner addresses its role's regions inside its own slot of
-                # the shared contiguous backing.
-                owner = qwen4_cache_layout.owner(layer_name)
-                raw_slab = kv_cache_raw_tensors[layer_name]
-                if not isinstance(raw_slab, torch.Tensor):
-                    raise ValueError(f"Qwen4 hybrid cache for {layer_name} must use one raw tensor.")
-                slot_offset = owner.slot * qwen4_cache_layout.slot_backing_size
-                if get_layerwise_reuse_layout(kv_cache_config) is not None and owner.role not in (PLE, HIDDEN):
-                    # Reuse allocation already returns this owner's byte window.
-                    # Keep component offsets relative to that window.
-                    region_name = qwen4_cache_layout.region_name_for_owner(layer_name)
-                    slot_offset = -qwen4_cache_layout.region(region_name).offset
-                if owner.role == QSA_MAIN:
-                    assert isinstance(kv_cache_spec, FullAttentionSpec)
-                    region = qwen4_cache_layout.region("r0")
-                    kv_caches[layer_name] = make_qsa_kernel_page_cache(
-                        raw_slab,
-                        dtype=kv_cache_spec.dtype,
-                        num_blocks=kv_cache_config.num_blocks,
-                        manager_block_size=kv_cache_spec.block_size,
-                        kernel_block_size=kernel_block_size,
-                        num_kv_heads=kv_cache_spec.num_kv_heads,
-                        head_size=kv_cache_spec.head_size,
-                        head_size_v=kv_cache_spec.head_size_v,
-                        storage_offset=slot_offset + region.offset,
-                        block_stride=region.block_stride,
-                    )
+                views = qwen4_cache_layout.bind_owner_views(
+                    layer_name,
+                    kv_cache_raw_tensors[layer_name],
+                    kernel_block_size,
+                    selected_kernel_block_size,
+                    layerwise_reuse=get_layerwise_reuse_layout(kv_cache_config) is not None,
+                    kv_cache_layout=getattr(kv_cache_config, "kv_cache_layout", None),
+                )
+                if views is not None:
+                    kv_caches[layer_name] = views
                     continue
-                if owner.role in (QSA_RAW, QSA_COMPRESSED):
-                    assert isinstance(kv_cache_spec, AttentionSpec)
-                    # ``tokens_per_state`` is the compressed cache's physical
-                    # row ratio on current vLLM. QSA_RAW keeps the logical
-                    # 768-token scheduler block; QSA_COMPRESSED stores
-                    # block_size/ratio states per page.
-                    storage_block_size = kv_cache_spec.block_size if owner.role == QSA_RAW else kv_cache_spec.num_states
-                    region = qwen4_cache_layout.region("r4" if owner.role == QSA_RAW else "r5")
-                    expected_page_bytes = (
-                        storage_block_size
-                        * kv_cache_spec.num_kv_heads
-                        * kv_cache_spec.head_size
-                        * get_dtype_size(kv_cache_spec.dtype)
-                    )
-                    if expected_page_bytes != region.page_size_bytes:
-                        raise ValueError(
-                            f"{layer_name} Qwen4 hybrid page mismatch: "
-                            f"view={expected_page_bytes}, "
-                            f"region={region.page_size_bytes}."
-                        )
-                    num_view_blocks = kv_cache_config.num_blocks
-                    if owner.role == QSA_COMPRESSED:
-                        # Match MRV2's virtual block table and builder spec:
-                        # each kernel page owns selected_kernel_block_size / ratio keys.
-                        kernel_pages = kv_cache_spec.block_size // selected_kernel_block_size
-                        num_view_blocks *= kernel_pages
-                        storage_block_size = kv_cache_spec.get_num_kernel_states(selected_kernel_block_size)
-                    kv_caches[layer_name] = make_slab_view(
-                        raw_slab,
-                        dtype=kv_cache_spec.dtype,
-                        num_blocks=num_view_blocks,
-                        item_shape=(
-                            kv_cache_spec.num_kv_heads,
-                            storage_block_size,
-                            kv_cache_spec.head_size,
-                        ),
-                        storage_offset=slot_offset + region.offset,
-                    ).transpose(1, 2)
-                    continue
-                if owner.role == PLE:
-                    assert isinstance(kv_cache_spec, MambaSpec)
-                    kv_caches[layer_name] = [
-                        make_slab_view(
-                            raw_slab,
-                            dtype=kv_cache_spec.dtypes[0],
-                            num_blocks=kv_cache_config.num_blocks,
-                            item_shape=tuple(kv_cache_spec.shapes[0]),
-                            storage_offset=0,
-                        )
-                    ]
-                    continue
-                if owner.role == GDN:
-                    assert isinstance(kv_cache_spec, MambaSpec)
-                    region_names = ("r1", "r2")
-                    if len(region_names) != len(kv_cache_spec.shapes):
-                        raise RuntimeError(
-                            f"Invalid Qwen4 hybrid Mamba role/shape for {layer_name}: "
-                            f"role={owner.role}, shapes={kv_cache_spec.shapes}."
-                        )
-                    kv_caches[layer_name] = [
-                        make_slab_view(
-                            raw_slab,
-                            dtype=dtype,
-                            num_blocks=kv_cache_config.num_blocks,
-                            item_shape=tuple(shape),
-                            storage_offset=slot_offset + qwen4_cache_layout.region(region_name).offset,
-                            block_stride=qwen4_cache_layout.region(region_name).block_stride,
-                        )
-                        for shape, dtype, region_name in zip(
-                            kv_cache_spec.shapes,
-                            kv_cache_spec.dtypes,
-                            region_names,
-                            strict=True,
-                        )
-                    ]
-                    continue
-                if owner.role != HIDDEN:
-                    raise RuntimeError(f"Unsupported Qwen4 hybrid owner {owner}.")
 
             raw_cache = kv_cache_raw_tensors[layer_name]
             if isinstance(group_spec, AscendSFAIndexerCacheSpec):
@@ -1992,7 +1899,7 @@ def _reshape_kv_cache_v2(
                 if isinstance(raw_cache, torch.Tensor) and group_spec.scale_dim:
                     # Each kernel page contains its keys followed by its scales.
                     page_bytes = group_spec.page_size_bytes // parts_per_block
-                    kv_caches[layer_name] = tuple(create_cache_component_views(raw_cache, shapes, dtypes, page_bytes))
+                    kv_caches[layer_name] = create_cache_component_views(raw_cache, shapes, dtypes, page_bytes)
                 else:
                     kv_caches[layer_name] = tuple(
                         part.view(dtype).view(shape)
@@ -2020,7 +1927,14 @@ def _reshape_kv_cache_v2(
                 num_blocks = raw_cache.numel() // kv_cache_spec.page_size_bytes
                 if num_blocks < kv_cache_config.num_blocks:
                     raise ValueError(f"Hidden-state cache for {layer_name} has fewer blocks than KVCacheManager.")
-                kv_cache_shape = _get_hidden_state_cache_shape(kv_cache_spec, num_blocks)
+                # #51718 removes the backend shape hook and changes
+                # basic_cache writes to [block, :, offset, :].
+                kv_cache_shape = (
+                    num_blocks,
+                    kv_cache_spec.num_heads,
+                    kv_cache_spec.num_states,
+                    kv_cache_spec.state_content_size_bytes // get_dtype_size(kv_cache_spec.dtype),
+                )
                 typed_cache = raw_cache.view(kv_cache_spec.dtype)
                 page_size_padded = kv_cache_spec.page_size_padded
                 if page_size_padded is not None:

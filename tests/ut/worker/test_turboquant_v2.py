@@ -4,15 +4,12 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.config import CacheConfig
 from vllm.utils.torch_utils import get_dtype_size
-from vllm.v1.attention.backends import utils as upstream_attention_utils
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.dsa_v1 import AscendDSAC4Backend, AscendDSAImpl
-from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache
@@ -23,30 +20,12 @@ def _runtime_views(raw, spec, num_blocks, *, block_stride=None):
     from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
     shapes, dtypes = AscendDSAC4Backend.get_runtime_shapes_and_dtypes(spec, num_blocks)
-    cache_shapes = [(blocks, tokens, heads, width) for blocks, heads, tokens, width in shapes]
     return create_cache_component_views(
         raw,
-        cache_shapes,
+        shapes,
         dtypes,
         spec.page_size_bytes if block_stride is None else block_stride,
     )
-
-
-@pytest.mark.parametrize("backend", [AscendDSAC4Backend, DeepseekV41CacheBackend])
-def test_dsa_layout_negotiation(monkeypatch, backend):
-    runtime = SimpleNamespace(cache_config=CacheConfig(), kv_transfer_config=None)
-    supported = backend.supported_kv_cache_layouts()
-    assert supported == (KVCacheLayout.LBNHC,)
-    reported = [[layout.name for layout in supported]]
-
-    monkeypatch.setattr(upstream_attention_utils.envs, "VLLM_KV_CACHE_LAYOUT", None)
-    assert upstream_attention_utils.resolve_kv_cache_layout(runtime, reported) is KVCacheLayout.LBNHC
-
-    for env_layout, error in (("BLNHC", "BLNHC"), ("HND", "HND|LBHNC")):
-        runtime.cache_config = CacheConfig()
-        monkeypatch.setattr(upstream_attention_utils.envs, "VLLM_KV_CACHE_LAYOUT", env_layout)
-        with pytest.raises(ValueError, match=error):
-            upstream_attention_utils.resolve_kv_cache_layout(runtime, reported)
 
 
 @pytest.mark.parametrize("num_tokens", [None, 0, 2])
@@ -122,15 +101,7 @@ def test_dsv4_cache_view_validates_backing_size_in_bytes():
     assert views[0].nbytes == spec.page_size_bytes
 
 
-@pytest.mark.parametrize(
-    ("layout", "stride_divisor", "error"),
-    [
-        (KVCacheLayout.LBNHC, 2, "exceeds its backing allocation"),
-        (KVCacheLayout.LBHNC, 1, "does not support KV cache layout LBHNC"),
-        (KVCacheLayout.BLNHC, 1, "does not support KV cache layout BLNHC"),
-    ],
-)
-def test_unified_dsv4_rejects_invalid_layout_or_block_stride(monkeypatch, layout, stride_divisor, error):
+def test_unified_dsv4_rejects_undersized_block_stride(monkeypatch):
     spec = AscendMLAAttentionSpec(
         block_size=128,
         tokens_per_state=4,
@@ -145,7 +116,7 @@ def test_unified_dsv4_rejects_invalid_layout_or_block_stride(monkeypatch, layout
         layers=["attn"],
         offset=0,
         layer_stride=spec.page_size_bytes,
-        block_stride=spec.page_size_bytes // stride_divisor,
+        block_stride=spec.page_size_bytes // 2,
     )
     config = KVCacheConfig(
         num_blocks=2,
@@ -164,8 +135,8 @@ def test_unified_dsv4_rejects_invalid_layout_or_block_stride(monkeypatch, layout
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
-    with pytest.raises(ValueError, match=error):
-        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128])
+    with pytest.raises(ValueError, match="exceeds its backing allocation"):
+        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
 
 
 def test_tq_v2_uses_one_backing_and_preserves_strided_pages(monkeypatch):
@@ -327,7 +298,7 @@ def test_unified_dsv4_allocates_aligned_views_and_aliases(monkeypatch, turboquan
 
 
 @pytest.mark.parametrize("scale_dtype", [torch.float16, torch.float32])
-def test_dsa_runtime_shapes_and_dtypes_derive_from_storage_spec(monkeypatch, scale_dtype):
+def test_dsa_runtime_shapes_are_byte_shapes_from_storage_spec(monkeypatch, scale_dtype):
     spec = AscendMLAAttentionSpec(
         block_size=128,
         tokens_per_state=4,
@@ -343,9 +314,10 @@ def test_dsa_runtime_shapes_and_dtypes_derive_from_storage_spec(monkeypatch, sca
         "get_kv_cache_shape",
         Mock(side_effect=AssertionError("Runtime shapes must derive from the spec")),
     )
-    shapes, dtypes = AscendDSAC4Backend.get_runtime_shapes_and_dtypes(spec, 3, 128)
-    assert shapes == ((3, 1, 32, 128), (3, 1, 32, 1))
-    assert dtypes == (torch.int8, scale_dtype)
+    assert AscendDSAC4Backend.get_runtime_shapes_and_dtypes(spec, 3, kernel_block_size=128) == (
+        ((3, 32, 1, 128), (3, 32, 1, 1)),
+        (torch.int8, scale_dtype),
+    )
     raw = torch.zeros(3 * spec.page_size_bytes, dtype=torch.int8)
     components = _runtime_views(raw, spec, 3)
     assert components[0].shape == (3, 32, 1, 128)

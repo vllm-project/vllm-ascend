@@ -22,6 +22,7 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, TargetDeviceMetadata
 from vllm_ascend.worker.v2 import attn_utils
@@ -416,6 +417,7 @@ def test_prepare_attn_keeps_actual_counts_separate_from_padding(
     state = _MetadataState(
         vllm_config=SimpleNamespace(
             num_speculative_tokens=num_spec,
+            num_spec_tokens_for_verification=num_spec,
             parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         ),
         device_metadata=None,
@@ -428,6 +430,7 @@ def test_prepare_attn_keeps_actual_counts_separate_from_padding(
     input_batch = SimpleNamespace(
         num_reqs=2,
         num_reqs_after_padding=4,
+        mamba_prefill_checkpoints=None,
         num_tokens=2 * (num_spec + 1),
         num_tokens_after_padding=4 * (num_spec + 1),
         is_prefilling_np=np.array([False, False, False, False]),
@@ -485,6 +488,7 @@ def test_prepare_attn_classifies_one_token_prompt_tails(
     state = _MetadataState(
         vllm_config=SimpleNamespace(
             num_speculative_tokens=3,
+            num_spec_tokens_for_verification=3,
             speculative_config=SimpleNamespace(enable_adaptive_verification=adaptive),
             parallel_config=SimpleNamespace(),
         ),
@@ -497,6 +501,7 @@ def test_prepare_attn_classifies_one_token_prompt_tails(
     input_batch = SimpleNamespace(
         num_reqs=3,
         num_reqs_after_padding=3,
+        mamba_prefill_checkpoints=None,
         num_tokens=6 + 2 * num_draft_tokens,
         num_tokens_after_padding=6 + 2 * num_draft_tokens,
         is_prefilling_np=np.array([True, True, False]),
@@ -678,7 +683,9 @@ def test_mamba_padding_is_independent_of_pcp_context(
     mock_build_attn_metadata, graph_mode, use_pcp_padding, has_pcp_context
 ):
     state = _MetadataState(
-        vllm_config=SimpleNamespace(num_speculative_tokens=0, parallel_config=SimpleNamespace()),
+        vllm_config=SimpleNamespace(
+            num_speculative_tokens=0, num_spec_tokens_for_verification=0, parallel_config=SimpleNamespace()
+        ),
         max_model_len=1024,
         recoverssm=None,
         _align_mode=False,
@@ -687,6 +694,7 @@ def test_mamba_padding_is_independent_of_pcp_context(
     batch = SimpleNamespace(
         num_reqs=1,
         num_reqs_after_padding=2,
+        mamba_prefill_checkpoints=None,
         num_tokens=3,
         num_tokens_after_padding=8,
         is_dummy=False,
@@ -850,7 +858,7 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(_mock_config):
         kv_cache_config=kv_cache_config,
     )
     state_tensors = caches["linear_attn"]
-    assert isinstance(state_tensors, list)
+    assert isinstance(state_tensors, tuple)
     assert len(state_tensors) == len(spec.shapes)
 
     conv_state, ssm_state = state_tensors
@@ -964,7 +972,7 @@ def test_hybrid_cache_exposes_attention_views_and_mamba_states(_mock_config):
     key_cache, value_cache = caches["full_attn"]
     mtp_key_cache, mtp_value_cache = caches["mtp_attn"]
     mamba_states = caches["linear_attn"]
-    assert isinstance(mamba_states, list)
+    assert isinstance(mamba_states, tuple)
     conv_state, ssm_state = mamba_states
     assert conv_state.shape == (2, 2)
     assert ssm_state.shape == (2, 4)
@@ -1472,7 +1480,9 @@ def test_init_model_state_uses_override_then_default():
 def test_prepare_attn_uses_promised_varlen_capture_bound(mock_build_attn_metadata):
     """A 16x1 dummy capture must allow a real 9-token verification query."""
     state = _MetadataState(
-        vllm_config=SimpleNamespace(num_speculative_tokens=8, parallel_config=SimpleNamespace()),
+        vllm_config=SimpleNamespace(
+            num_speculative_tokens=8, num_spec_tokens_for_verification=8, parallel_config=SimpleNamespace()
+        ),
         max_model_len=32768,
         _align_mode=False,
         prefix_caching=False,
@@ -1480,6 +1490,7 @@ def test_prepare_attn_uses_promised_varlen_capture_bound(mock_build_attn_metadat
     input_batch = SimpleNamespace(
         num_reqs=16,
         num_reqs_after_padding=16,
+        mamba_prefill_checkpoints=None,
         num_tokens=16,
         num_tokens_after_padding=16,
         is_prefilling_np=np.zeros(16, dtype=bool),
@@ -1520,7 +1531,7 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
     builders = [SimpleNamespace(mamba_aligned_state_indices=None) for _ in range(24)]
     groups = [[SimpleNamespace(get_metadata_builder=lambda _, b=b: b)] for b in builders]
     state = _MetadataState(
-        vllm_config=SimpleNamespace(num_speculative_tokens=3, parallel_config=None),
+        vllm_config=SimpleNamespace(num_speculative_tokens=3, num_spec_tokens_for_verification=3, parallel_config=None),
         num_accepted_tokens_gpu=torch.tensor([1, 4, 2, 3], dtype=torch.int32),
         max_model_len=1024,
         recoverssm=None,
@@ -1535,6 +1546,7 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
     batch = SimpleNamespace(
         num_reqs=4,
         num_reqs_after_padding=6,
+        mamba_prefill_checkpoints=None,
         num_tokens=9,
         num_tokens_after_padding=12,
         is_prefilling_np=np.array([False, True, True, False]),
@@ -1585,8 +1597,8 @@ def test_gdn_group_reuse_respects_builder_spec_and_step_hooks():
     assert built == [[owner], [other_spec], [host]]
     assert [(gid, g, parent[0]) for gid, g, _, parent in followers] == [(1, follower, "owner")]
 
-    # A late hook consumes every layer before the common metadata build returns.
-    host.get_metadata_builder(0).prepare_step_metadata = lambda *args: None
+    # A group with its own hook must still get a full build.
+    follower.get_metadata_builder(0).prepare_step_metadata = lambda *args: None
     assert mamba_hybrid_module._partition_gdn_groups(groups) == (groups, [])
 
 
@@ -1694,3 +1706,98 @@ def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):
     step_raw = _allocate_kv_cache(step_cfg, {}, torch.device("cpu"))
     step_caches = _reshape_kv_cache_v2(step_groups, step_raw, "auto", [128, 128], {}, step_cfg)
     assert isinstance(step_caches["model.layers.0.self_attn.sparse_summary_cache"], torch.Tensor)
+
+
+@pytest.mark.parametrize("for_capture", [False, True])
+@pytest.mark.parametrize("update_kind", ["writes", "finalizers", "empty"])
+def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture, update_kind):
+    spec = _mamba_spec()
+    updater = MagicMock(wraps=GDNGraphStateUpdater())
+    expected = {"gdn.0": 0, "gdn.1": 1, "gdn.2": 2, "qsa": 3}
+    follower_states = torch.full((2, 1), -1, dtype=torch.int32)
+
+    def build(_prefix, common, **kwargs):
+        return int(common.block_table_tensor[0, 0])
+
+    def update(leader, table, _slots, *, graph_state_updates):
+        assert leader == 0
+        state_id = int(table[0, 0])
+        destination = follower_states[state_id - 1 : state_id]
+        if update_kind == "writes":
+            graph_state_updates.append((table, destination, 1, 1, -1, None))
+        elif update_kind == "finalizers":
+            graph_state_updates.append(lambda: destination.copy_(table))
+        return state_id
+
+    def prepare_step(metadata, layer_names, rows, prepared_metadata_ids):
+        assert metadata == expected
+        assert layer_names == ["qsa"]
+        assert rows == 1
+        assert not prepared_metadata_ids
+        if update_kind == "empty":
+            updater.apply.assert_not_called()
+        else:
+            updater.apply.assert_called_once()
+            assert follower_states[:, 0].tolist() == [1, 2]
+
+    def make_group(group_id, name, builder):
+        builder.build = MagicMock(side_effect=build)
+        builder.build_for_cudagraph_capture = MagicMock(side_effect=lambda common: builder.build(0, common))
+        return attn_utils.AttentionGroup(
+            backend=_FakeAttentionBackend,
+            layer_names=[name],
+            kv_cache_spec=spec,
+            kv_cache_group_id=group_id,
+            metadata_builders=[builder],
+        )
+
+    gdn_builders = [object.__new__(AscendGDNAttentionMetadataBuilder) for _ in range(3)]
+    groups = []
+    for group_id, builder in enumerate(gdn_builders):
+        builder.supports_update_block_table = True
+        builder.graph_state_updater = updater
+        builder.update_block_table = MagicMock(side_effect=update)
+        groups.append([make_group(group_id, f"gdn.{group_id}", builder)])
+    qsa = SimpleNamespace(prepare_step_metadata=MagicMock(side_effect=prepare_step))
+    groups.append([make_group(3, "qsa", qsa)])
+
+    state = _MetadataState(
+        vllm_config=SimpleNamespace(num_speculative_tokens=0, num_spec_tokens_for_verification=0, parallel_config=None),
+        max_model_len=16,
+        _align_mode=False,
+        prefix_caching=False,
+    )
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_reqs_after_padding=1,
+        mamba_prefill_checkpoints=None,
+        num_tokens=1,
+        num_tokens_after_padding=1,
+        is_prefilling_np=np.array([False]),
+        prefill_runs_as_decode_np=None,
+        max_query_len=1,
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        query_start_loc_np=np.array([0, 1], dtype=np.int32),
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        seq_lens_np=np.array([2], dtype=np.int32),
+        dcp_local_seq_lens=None,
+        positions=torch.tensor([1], dtype=torch.int64),
+        attn_state=None,
+    )
+
+    metadata = AscendMambaHybridModelState._build_attn_metadata_for_batch(
+        state,
+        batch,
+        CUDAGraphMode.FULL if for_capture else CUDAGraphMode.NONE,
+        tuple(torch.full((1, 1), i, dtype=torch.int32) for i in range(4)),
+        torch.zeros(4, 1, dtype=torch.int64),
+        groups,
+        SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec) for _ in groups]),
+        for_capture=for_capture,
+        use_pcp_padding=False,
+    )
+
+    assert metadata == expected
+    assert [builder.build.call_count for builder in gdn_builders] == [1, 0, 0]
+    assert [builder.update_block_table.call_count for builder in gdn_builders] == [0, 1, 1]
+    qsa.prepare_step_metadata.assert_called_once()
