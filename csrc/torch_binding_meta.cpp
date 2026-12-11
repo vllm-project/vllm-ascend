@@ -6,7 +6,6 @@
 #include <torch_npu/csrc/npu/Module.h>
 #include "acl/acl_base_rt.h"
 #include "utils.h"
-#include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
 
 /*
  * How to write a meta implementation for a custom operator (meta kernel):
@@ -509,26 +508,6 @@ std::tuple<at::Tensor, at::Tensor> npu_rms_norm_cast_meta(
     at::Tensor y_fp32 = at::empty_symint(
         x.sym_sizes(), x.options().dtype(at::kFloat));
     return {y, y_fp32};
-}
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor> qsa_union_inputs_meta(
-    const at::Tensor& compact_indices,
-    const at::Tensor& visible_lengths,
-    const at::Tensor& group_row_map)
-{
-    // dynamic union group count is preserved with sym_size(0).
-    // symbolic-meta-ok: candidate width is fixed by the model's top-k configuration.
-    const int64_t width = checked_qsa_union_width(compact_indices, visible_lengths, group_row_map);
-    const c10::SymInt groups = group_row_map.sym_size(0);
-    at::Tensor union_idx = at::empty_symint(
-        {c10::SymInt(1), groups, c10::SymInt(width)},
-        compact_indices.options());
-    at::Tensor union_count = at::empty_symint(
-        {c10::SymInt(1), groups}, compact_indices.options());
-    at::Tensor exact_mask = at::empty_symint(
-        {c10::SymInt(1), groups, c10::SymInt(width * 4)},
-        compact_indices.options());
-    return {union_idx, union_count, exact_mask};
 }
 
 std::tuple<at::Tensor, at::Tensor> npu_gemma_rms_norm_meta(
@@ -1731,7 +1710,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // Add_Rms_Norm_Bias
     ops.impl("npu_add_rms_norm_bias", &vllm_ascend::meta::npu_add_rms_norm_bias_meta);
     ops.impl("npu_rms_norm_cast", &vllm_ascend::meta::npu_rms_norm_cast_meta);
-    ops.impl("qsa_union_inputs", &vllm_ascend::meta::qsa_union_inputs_meta);
     // transpose_kv_cache_by_block
     ops.impl("transpose_kv_cache_by_block", &vllm_ascend::meta::transpose_kv_cache_by_block_meta);
     ops.impl("moe_gating_top_k_hash", &vllm_ascend::meta::moe_gating_top_k_hash_meta);

@@ -541,7 +541,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         return (
             HAS_TRITON
             and hidden_states.shape[0] <= _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS
-            and self.kv_cache_torch_dtype != torch.int8
+            and self.kv_cache_torch_dtype in (torch.bfloat16, torch.float8_e4m3fn)
             and hidden_states.device.type == "npu"
             and hidden_states.dtype == torch.bfloat16
             and positions.ndim == 1
@@ -553,7 +553,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             == self.k_norm.variance_epsilon
             == self.index_q_norm.variance_epsilon
             == self.index_k_norm.variance_epsilon
-            and getattr(self, "kv_cache_torch_dtype", torch.bfloat16) in (torch.bfloat16, torch.float8_e4m3fn)
         )
 
     def _run_fused_sparse_attention(
@@ -593,6 +592,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             self.num_idx_heads,
             self.q_norm.variance_epsilon,
             index_packed=index_qk,
+            # Union prefill and decode both consume FP8 Q. Other prefill
+            # backends retain their existing BF16 query contract.
+            query_fp8=key_cache.dtype == torch.float8_e4m3fn
+            and (main_meta.num_prefills == 0 or getattr(self.impl, "use_union_attention", False)),
         )
         topk_idx = self.indexer(index_query)
         self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
@@ -1343,12 +1346,24 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         self._set_aux_hidden_state_layers(layers)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+        # Redundant EPLB slots need their own mapping entries: without them the
+        # loader never writes the replicated experts, and those physical slots
+        # keep their uninitialized memory, so routed tokens read garbage.
+        num_redundant_experts = next(
+            (
+                layer.block_sparse_moe.n_redundant_experts
+                for layer in self.layers
+                if isinstance(layer, MiniMaxM3DecoderLayer) and layer.is_layer_sparse
+            ),
+            0,
+        )
         return fused_moe_make_expert_params_mapping(
             self,
             ckpt_gate_proj_name="w1",
             ckpt_down_proj_name="w2",
             ckpt_up_proj_name="w3",
             num_experts=self.config.num_local_experts,
+            num_redundant_experts=num_redundant_experts,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -1464,6 +1479,8 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 break
             else:
                 is_expert_weight = False
+                loaded_expert_weight = False
+                pp_missing = False
                 for mapping in expert_params_mapping:
                     param_name, weight_name, expert_id, shard_id = mapping
                     if weight_name not in name:
@@ -1473,6 +1490,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
 
                     if is_pp_missing_parameter(name_mapped, self):
                         mark_skipped("pp_missing")
+                        pp_missing = True
                         break
                     if name_mapped not in params_dict:
                         continue
@@ -1488,45 +1506,50 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                         return_success=True,
                     )
                     if success:
-                        mark_loaded(name_mapped)
-                        break
-                else:
-                    if is_expert_weight:
-                        mark_skipped("nonlocal_or_unmapped_expert")
-                        continue
+                        # One logical expert can own several local physical
+                        # slots with redundant experts: load every one of them
+                        # and count the checkpoint tensor only once.
+                        if not loaded_expert_weight:
+                            mark_loaded(name_mapped)
+                        loaded_expert_weight = True
+                if pp_missing or loaded_expert_weight:
+                    continue
+                if is_expert_weight:
+                    mark_skipped("nonlocal_or_unmapped_expert")
+                    continue
 
-                    if name.endswith(".bias") and name not in params_dict:
-                        mark_skipped("missing_bias")
-                        continue
+                if name.endswith(".bias") and name not in params_dict:
+                    mark_skipped("missing_bias")
+                    continue
 
-                    name = maybe_remap_kv_scale_name(name, params_dict)
-                    if name is None:
-                        mark_skipped("kv_scale_remap_missing")
-                        continue
+                name = maybe_remap_kv_scale_name(name, params_dict)
+                if name is None:
+                    mark_skipped("kv_scale_remap_missing")
+                    continue
 
-                    if is_pp_missing_parameter(name, self):
-                        mark_skipped("pp_missing")
-                        continue
-                    if name not in params_dict:
-                        mark_skipped("missing_param")
-                        continue
+                if is_pp_missing_parameter(name, self):
+                    mark_skipped("pp_missing")
+                    continue
+                if name not in params_dict:
+                    mark_skipped("missing_param")
+                    continue
 
-                    param = params_dict[name]
-                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                    if getattr(weight_loader, "supports_moe_loading", False):
-                        if loaded_weight.shape == param.shape:
-                            default_weight_loader(param, loaded_weight)
-                            mark_loaded(name)
-                            continue
-                        raise ValueError(
-                            f"FusedMoE parameter {name!r} reached the "
-                            "fallback loader with an incompatible shape: "
-                            f"checkpoint={tuple(loaded_weight.shape)}, "
-                            f"parameter={tuple(param.shape)}. Add an expert "
-                            "mapping for this checkpoint weight instead."
-                        )
-                    weight_loader(param, loaded_weight)
-                    mark_loaded(name)
+                param = params_dict[name]
+                weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                if getattr(weight_loader, "supports_moe_loading", False):
+                    if loaded_weight.shape == param.shape:
+                        default_weight_loader(param, loaded_weight)
+                        mark_loaded(name)
+                        continue
+                    raise ValueError(
+                        f"FusedMoE parameter {name!r} reached the "
+                        "fallback loader with an incompatible shape: "
+                        f"checkpoint={tuple(loaded_weight.shape)}, "
+                        f"parameter={tuple(param.shape)}. Add an expert "
+                        "mapping for this checkpoint weight instead."
+                    )
+                weight_loader(param, loaded_weight)
+                mark_loaded(name)
         logger.warning(
             "MiniMax M3 text load_weights loaded %d checkpoint tensors into "
             "%d parameter names; skipped %d tensors by reason: %s",

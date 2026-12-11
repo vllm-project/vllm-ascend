@@ -96,6 +96,7 @@ class TestDetermineAvailableMemoryMultiInstance(TestBase):
         profile_result.after_profile.free_memory = free_memory_after
         profile_result.non_kv_cache_memory = non_kv_cache_memory
         profile_result.non_torch_increase = 0
+        profile_result.torch_peak_increase = 0
         profile_result.before_profile.torch_peak = 0
         profile_result.weights_memory = non_kv_cache_memory
         return profile_result
