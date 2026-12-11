@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
@@ -5,7 +6,7 @@ import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from tests.ut.base import TestBase
-from tests.ut.quantization.conftest_quantization import create_mock_ascend_config, create_mock_vllm_config
+from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicFusedMoEMethod,
     AscendW4A8MXFPDynamicLinearMethod,
@@ -151,10 +152,8 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
     intermediate_size = 256
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_ascend_config")
-    def setUp(self, mock_ascend, mock_vllm):
+    def setUp(self, mock_vllm):
         mock_vllm.return_value = create_mock_vllm_config()
-        mock_ascend.return_value = create_mock_ascend_config()
         mx_profile = patch("vllm_ascend.quantization.methods.base.get_current_hardware_profile")
         mx_profile.start().return_value.supports_weight_format.return_value = True
         self.addCleanup(mx_profile.stop)
@@ -168,18 +167,25 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.mock_nz_npu.float4_e2m1fn_x2 = 296
         self.mock_nz_npu.npu_format_cast.side_effect = lambda tensor, *args, **kwargs: tensor
 
+    def test_validate_weight_shapes_for_routed_mxfp4(self):
+        layer = nn.Module()
+        self.scheme.group_size = 32
+
+        for activation in (MoEActivation.SILU, MoEActivation.SITU):
+            with self.subTest(activation=activation):
+                layer.activation = activation
+                with self.assertRaisesRegex(ValueError, r"divisible by 64.*got 288.*--enable-expert-parallel"):
+                    self.scheme.validate_weight_shapes(layer, 288)
+                self.scheme.validate_weight_shapes(layer, 320)
+                self.scheme.validate_weight_shapes(layer, 2304)
+
     def test_v2_eplb_uses_expert_weight_list(self):
         vllm_config = create_mock_vllm_config()
-        vllm_config.use_v2_model_runner = True
         vllm_config.parallel_config.enable_eplb = True
         with (
             patch(
                 "vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config",
                 return_value=vllm_config,
-            ),
-            patch(
-                "vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_ascend_config",
-                return_value=create_mock_ascend_config(),
             ),
             patch("vllm_ascend.quantization.methods.base.get_current_hardware_profile") as mx_profile,
         ):
@@ -208,6 +214,32 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
             self.assertEqual(result["w13_weight_scale"].shape[2], self.hidden_size // gs)
             self.assertEqual(result["w13_weight_scale"].dtype, torch.uint8)
             self.assertEqual(result["w2_weight_scale"].dtype, torch.uint8)
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
+    def test_unfused_gmm1_uses_mxfp4_antiquant_scale(self, mock_npu):
+        tokens = 4
+        layer = self._make_moe_layer()
+        inputs = SimpleNamespace(
+            hidden_states=torch.empty(tokens, self.hidden_size, dtype=torch.float8_e4m3fn),
+            dynamic_scale=torch.empty(tokens, 2, 2, dtype=torch.uint8),
+            group_list=torch.tensor([tokens] + [0] * (self.num_experts - 1), dtype=torch.int32),
+            group_list_type=1,
+            layer=layer,
+        )
+        projected = torch.empty(tokens, layer.w13_weight.size(1), dtype=torch.bfloat16)
+        mock_npu.npu_grouped_matmul.return_value = [projected]
+
+        self.assertIs(self.scheme.apply_gmm1(inputs), projected)
+
+        mock_npu.npu_grouped_matmul.assert_called_once()
+        kwargs = mock_npu.npu_grouped_matmul.call_args.kwargs
+        self.assertIsNone(kwargs["scale"])
+        self.assertIsNone(kwargs["scale_dtype"])
+        self.assertIs(kwargs["antiquant_scale"][0], layer.w13_weight_scale)
+        self.assertIs(kwargs["per_token_scale"][0], inputs.dynamic_scale)
+        self.assertEqual(kwargs["per_token_scale_dtype"], mock_npu.float8_e8m0fnu)
+        self.assertEqual(kwargs["x_dtype"], torch.float8_e4m3fn)
+        self.assertEqual(kwargs["weight_dtype"], mock_npu.float4_e2m1fn_x2)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
@@ -533,7 +565,6 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         layer.apply_router_weight_on_input = True
         layer.ascend_expert_map = None
         layer.global_redundant_expert_num = 0
-        layer.log2phy = None
         layer.ascend_mc2_mask = None
         layer.swiglu_alpha = 1.0
         layer.swiglu_beta = 0.0

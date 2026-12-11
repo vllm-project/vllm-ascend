@@ -32,14 +32,14 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, has_requests_to_run_as_prefill
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     get_kv_cache_compression_ratio,
-    get_storage_block_size,
 )
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.utils import vllm_version_is
 
 # Below this many query rows per rank, keep every rank scoring the whole
 # batch: short batches spend more on the extra TP gather than the removed
@@ -120,6 +120,22 @@ class AscendIndexerKPoolRowShard:
 _ROW_SHARD_EXCHANGE_WORKSPACE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
+def _row_shard_exchange_chunk_rows(capacity: int, world_size: int) -> int:
+    """Per-rank row chunk size that bounds the gathered output to O(capacity).
+
+    With ``chunk_rows = ceil(capacity / world_size)``, ``gather_out`` holds
+    ``world_size * chunk_rows`` rows (~1x ``topk_buffer``) and ``scratch``
+    holds ``chunk_rows`` rows (~1/tp), reducing the permanent shared workspace
+    from ``(1 + tp) * capacity`` to ``(1 + 1 / tp) * capacity`` (a ``1 / tp``
+    factor, e.g. -87.5% at TP8). Balanced splits (``max_rows <= chunk_rows``)
+    still run in a single collective; skewed splits exchange in chunks with
+    identical total communication bytes.
+    """
+    if capacity <= 0 or world_size <= 1:
+        return capacity
+    return (capacity + world_size - 1) // world_size
+
+
 def _row_shard_exchange_reservation_supported(parallel_config: Any, cudagraph_mode: Any) -> bool:
     """Config-level precheck: can the sharded exchange ever run here?
 
@@ -143,20 +159,21 @@ def _ensure_row_shard_exchange_workspace(
     Indexer layers execute sequentially within a step, each writing into the
     shared ``topk_indices_buffer``; the exchange transients share that
     lifetime, so one workspace serves all layers (and the MTP draft layers).
-    Slots are sized to the buffer's row capacity because a degenerate cost
-    split can concentrate all but ``world_size - 1`` rows on one rank: worst
-    case ``(1 + tp) * capacity * width * element_size`` bytes (577 MiB at
-    TP8 / 8192 rows / 2051 int32 columns), allocated once per process at
-    backend init -- before the memory profile -- so the KV-cache budget
-    accounts for it on every model runner (MRv2 profiles with skip_attn and
-    never executes the exchange).
+    Slots are sized to ``chunk_rows = ceil(capacity / world_size)`` so the
+    gathered tensor stays ``O(capacity)`` (~1x ``topk_buffer``, matching
+    upstream ``all_gatherv``) instead of ``world_size * capacity``: total
+    workspace is ``(1 + 1 / tp) * capacity * width * element_size`` bytes
+    (72 MiB vs 577 MiB at TP8 / 8192 rows / 2051 int32 columns, -87.5%),
+    allocated once per process at backend init -- before the memory profile --
+    so the KV-cache budget accounts for it on every model runner (MRv2 profiles
+    with skip_attn and never executes the exchange).
     """
     workspace = _ROW_SHARD_EXCHANGE_WORKSPACE.get(topk_buffer.device)
     if workspace is None:
-        capacity = topk_buffer.shape[0]
+        chunk_rows = _row_shard_exchange_chunk_rows(topk_buffer.shape[0], world_size)
         workspace = (
-            torch.empty((capacity, width), dtype=topk_buffer.dtype, device=topk_buffer.device),
-            torch.empty((world_size * capacity, width), dtype=topk_buffer.dtype, device=topk_buffer.device),
+            torch.empty((chunk_rows, width), dtype=topk_buffer.dtype, device=topk_buffer.device),
+            torch.empty((world_size * chunk_rows, width), dtype=topk_buffer.dtype, device=topk_buffer.device),
         )
         _ROW_SHARD_EXCHANGE_WORKSPACE[topk_buffer.device] = workspace
     assert workspace[0].shape[1] == width, "shared exchange workspace width mismatch"
@@ -170,27 +187,40 @@ def _exchange_row_shard_topk(
 ) -> None:
     """Gather per-rank index slices back into the global row order.
 
-    Ascend's TP communicator has no variadic all-gatherv, so pad each rank's
-    slice to the largest per-rank row count and slice the gathered tensor by
-    rank offsets. The padding rows never leave this exchange, and the staging
-    and gather tensors come from the process-wide workspace shared by all
-    indexer layers, so every exchange after model build allocates nothing.
+    Ascend's TP communicator lacks a non-blocking variadic all-gatherv, so
+    pad each rank's slice to the largest per-rank row count and slice the
+    gathered tensor by rank offsets. Slices exceeding ``chunk_rows =
+    ceil(capacity / world_size)`` are exchanged in chunks reusing the same
+    ``O(capacity)`` workspace without extra allocations; balanced splits still
+    execute in a single collective.
     """
-    scratch, gather_out = _ensure_row_shard_exchange_workspace(topk_buffer, width, get_tp_group().world_size)
+    tp_group = get_tp_group()
+    scratch, gather_out = _ensure_row_shard_exchange_workspace(topk_buffer, width, tp_group.world_size)
     local_rows = topk_buffer[shard.start : shard.stop, :width]
     num_rows = local_rows.shape[0]
     max_rows = max(shard.sizes)
-    assert scratch.shape[0] >= max_rows and gather_out.shape[0] >= len(shard.sizes) * max_rows
-    local = scratch[:max_rows]
-    local[:num_rows].copy_(local_rows)
-    if num_rows < max_rows:
-        local[num_rows:].fill_(-1)
-    gathered = gather_out[: len(shard.sizes) * max_rows]
-    torch.distributed.all_gather_into_tensor(gathered, local, group=get_tp_group().device_group)
-    offset = 0
-    for rank, size in enumerate(shard.sizes):
-        if size:
-            topk_buffer[offset : offset + size, :width].copy_(gathered[rank * max_rows : rank * max_rows + size])
+    chunk_rows = scratch.shape[0]
+    assert chunk_rows > 0 and gather_out.shape[0] >= len(shard.sizes) * chunk_rows
+    group = tp_group.device_group
+    for row_offset in range(0, max_rows, chunk_rows):
+        chunk_len = min(chunk_rows, max_rows - row_offset)
+        local = scratch[:chunk_len]
+        local_valid = max(0, min(num_rows - row_offset, chunk_len))
+        if local_valid:
+            local[:local_valid].copy_(local_rows[row_offset : row_offset + local_valid])
+        if local_valid < chunk_len:
+            local[local_valid:].fill_(-1)
+        gathered = gather_out[: len(shard.sizes) * chunk_len]
+        torch.distributed.all_gather_into_tensor(gathered, local, group=group)
+        offset = 0
+        for rank, size in enumerate(shard.sizes):
+            rank_valid = max(0, min(size - row_offset, chunk_len))
+            # This rank's slice is already in place at [shard.start:shard.stop],
+            # and peer slices write strictly disjoint [offset:offset+size] ranges.
+            if rank_valid and not (offset == shard.start and offset + size == shard.stop):
+                topk_buffer[offset + row_offset : offset + row_offset + rank_valid, :width].copy_(
+                    gathered[rank * chunk_len : rank * chunk_len + rank_valid]
+                )
             offset += size
 
 
@@ -200,7 +230,7 @@ def _get_kpool_pcp_global_metadata(
     global_batch = pcp_context.global_batch
     num_reqs = global_batch.num_reqs
     num_tokens = global_batch.num_tokens
-    if decode_sharded and not global_batch.has_prefill:
+    if decode_sharded and not has_requests_to_run_as_prefill(global_batch):
         # Capture and replay must compress the same global extent even when
         # fewer requests are scheduled. Padding has zero lengths and -1 slots.
         num_reqs = global_batch.num_reqs_after_padding
@@ -299,9 +329,6 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         # AttentionGroup.create_metadata_builders() passes a copied spec whose
         # block_size is the final per-group kernel block size.
         self.kernel_block_size = kv_cache_spec.block_size
-        self.storage_block_size = get_storage_block_size(kv_cache_spec)
-        if self.storage_block_size <= 0:
-            raise ValueError(f"Indexer KPool storage block size must be positive, got {self.storage_block_size}.")
         self.compress_ratio = compress_ratio
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
@@ -404,17 +431,29 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         # visible token count; earlier rows follow from CANN's causal mask.
         local_visible = seq_lens_cpu[active] - (query_lens_cpu[active] - local_stops[active]).clamp(min=0)
         active_indices = torch.nonzero(active, as_tuple=False).flatten()
-        block_table = common_attn_metadata.block_table_tensor[:num_reqs].index_select(
-            0, active_indices.to(common_attn_metadata.block_table_tensor.device)
-        )
+        cum_query_lens = torch.cumsum(local_query_lens, dim=0)
+        seq_lens = local_visible // self.compress_ratio
+        pool_tail = local_visible % self.compress_ratio
+        block_table = common_attn_metadata.block_table_tensor[:num_reqs]
+        if self.device.type == "npu" and block_table.device == self.device:
+            # Avoid synchronizing with the preceding step's queued compute.
+            row_metadata = torch.stack((active_indices, cum_query_lens, seq_lens, pool_tail)).pin_memory()
+            device_metadata = row_metadata.to(self.device, non_blocking=True)
+            active_indices, cum_query_lens, seq_lens, pool_tail = device_metadata.unbind(0)
+            block_table = block_table.index_select(0, active_indices)
+        else:
+            block_table = block_table.index_select(0, active_indices.to(block_table.device))
+            cum_query_lens = cum_query_lens.to(self.device)
+            seq_lens = seq_lens.to(self.device)
+            pool_tail = pool_tail.to(self.device)
         return AscendIndexerKPoolRowShard(
             start=start,
             stop=stop,
             sizes=sizes,
             positions=common_attn_metadata.positions[start:stop],
-            cum_query_lens=torch.cumsum(local_query_lens, dim=0).to(self.device),
-            seq_lens=(local_visible // self.compress_ratio).to(self.device),
-            pool_tail=(local_visible % self.compress_ratio).to(self.device),
+            cum_query_lens=cum_query_lens,
+            seq_lens=seq_lens,
+            pool_tail=pool_tail,
             block_table=block_table,
         )
 
@@ -485,7 +524,9 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         metadata = self._build_metadata(common_attn_metadata, graph_capture)
         metadata.indexer_row_shard = self._build_indexer_row_shard(common_attn_metadata, graph_capture)
         pcp_context = common_attn_metadata.pcp_context
-        if pcp_context is not None and (self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill):
+        if pcp_context is not None and (
+            self.is_pcp_decode_sharded or has_requests_to_run_as_prefill(pcp_context.global_batch)
+        ):
             cache_group_idx = common_attn_metadata.pcp_cache_group_idx
             if cache_group_idx is None:
                 raise RuntimeError("KPool PCP metadata requires the PCP cache-group index.")
@@ -697,7 +738,9 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
         slot_mapping = common_attn_metadata.slot_mapping[:num_input_tokens]
         pcp_context = common_attn_metadata.pcp_context
         write_common = common_attn_metadata
-        if pcp_context is not None and (self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill):
+        if pcp_context is not None and (
+            self.is_pcp_decode_sharded or has_requests_to_run_as_prefill(pcp_context.global_batch)
+        ):
             cache_group_idx = common_attn_metadata.pcp_cache_group_idx
             if cache_group_idx is None:
                 raise RuntimeError("KPool tail PCP metadata requires the PCP cache-group index.")
@@ -725,6 +768,7 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
             self._page_rows,
             max(1, retained_width) if self._lookahead else 0,
             self._tail_inputs[key],
+            use_slot_mapping=vllm_version_is("0.34.0"),
         )
         return AscendIndexerKPoolTailMetadata(
             block_table=block_table,

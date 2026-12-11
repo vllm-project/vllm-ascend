@@ -64,6 +64,8 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image for your hardware and start a container on each node.
 Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
 
@@ -358,7 +360,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
 
     export VLLM_RPC_TIMEOUT=3600000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=1800
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=1800
     export HCCL_BUFFSIZE=1200
 
@@ -445,7 +447,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
 
     export VLLM_RPC_TIMEOUT=3600000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=1800
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=1800
     export HCCL_BUFFSIZE=1200
 
@@ -683,7 +685,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_SOCKET_IFNAME=$nic_name
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=200
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -750,7 +752,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_SOCKET_IFNAME=$nic_name
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=200
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -837,6 +839,13 @@ Use `scheduler_config.enable_balance_scheduling` and
 `ascend_compilation_config.fuse_muls_add` inside `--additional-config`.
 The scheduler setting belongs under `scheduler_config` (the top-level form
 is deprecated); `fuse_muls_add` belongs under `ascend_compilation_config`.
+
+Balance scheduling itself is deprecated as of v0.33.0 and planned for removal
+in a future release. Enabled configurations remain active with a startup warning.
+Set `scheduler_config.enable_balance_scheduling=false` and remove the legacy
+top-level key to disable the global admission gate across DP ranks. This can
+change throughput, TTFT, and TPOT; remeasure them for your workload. See
+[RFC #23229](https://github.com/vllm-project/vllm-ascend/issues/23229).
 
 **A2-specific environment variables:**
 
@@ -975,7 +984,7 @@ layerwise setting and topology.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
@@ -1086,7 +1095,7 @@ layerwise setting and topology.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
@@ -1195,7 +1204,7 @@ layerwise setting and topology.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1800
 
@@ -1514,7 +1523,7 @@ layerwise setting and topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -1615,7 +1624,7 @@ layerwise setting and topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -1715,7 +1724,7 @@ layerwise setting and topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -1803,7 +1812,7 @@ layerwise setting and topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -2091,7 +2100,7 @@ layerwise setting and topology.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=7200
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=7200
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -2186,7 +2195,7 @@ layerwise setting and topology.
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=7200
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=7200
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -2421,6 +2430,47 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
     This GLM-5.3 W8A8C8 MXFP8 example uses one PP2/TP1/PCP8 Prefill instance across P0/P1 and a DP16/TP1 Decode group across D0/D1. Only P0 exposes a Prefill API; P1 is headless. Both roles use a 135,000-token limit, prefix caching and direct layerwise Mooncake transfer. AscendStore uses MemCache; Decode also offloads preempted KV cache to CPU.
 
+    Use the following MemCache configuration for this scenario. Replace
+    `<METADATA_SERVICE_IP>` with the metadata host address in all three files.
+    Point `MMC_LOCAL_CONFIG_PATH` to the role-specific local configuration.
+
+    Prefill local configuration:
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<METADATA_SERVICE_IP>:39100
+    ock.mmc.local_service.config_store_url = tcp://<METADATA_SERVICE_IP>:39101
+    ock.mmc.log_level = info
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_urma
+    ock.mmc.local_service.dram.size = 0GB
+    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.storage.enabled = false
+    ```
+
+    Decode local configuration:
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<METADATA_SERVICE_IP>:39100
+    ock.mmc.local_service.config_store_url = tcp://<METADATA_SERVICE_IP>:39101
+    ock.mmc.log_level = info
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_urma
+    ock.mmc.local_service.dram.size = 16GB
+    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.storage.enabled = false
+    ubsio.standalone.device_count = 1
+    ```
+
+    Metadata service configuration:
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<METADATA_SERVICE_IP>:39100
+    ock.mmc.meta_service.config_store_url = tcp://<METADATA_SERVICE_IP>:39101
+    ock.mmc.meta_service.metrics_url = http://<METADATA_SERVICE_IP>:39102
+    ock.mmc.meta.ha.enable = false
+    ock.mmc.log_level = info
+    ```
+
     ###### Prepare the Scripts
 
     1. prepare the script `launch_online_dp.py` on each Decode node:
@@ -2467,7 +2517,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
@@ -2553,8 +2603,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                           "backend": "memcache",
                           "lookup_rpc_port": "520",
                           "use_layerwise": true,
-                          "consumer_is_to_load": false,
-                          "consumer_is_to_put": false
+                          "layerwise_prefetch_layers": 4
                         }
                       }
                     ]
@@ -2609,7 +2658,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
@@ -2695,8 +2744,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                           "backend": "memcache",
                           "lookup_rpc_port": "520",
                           "use_layerwise": true,
-                          "consumer_is_to_load": false,
-                          "consumer_is_to_put": false
+                          "layerwise_prefetch_layers": 4
                         }
                       }
                     ]
@@ -2750,7 +2798,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1800
 
@@ -2830,9 +2878,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                         "kv_connector_extra_config": {
                           "backend": "memcache",
                           "lookup_rpc_port": "'"$((600 + $4))"'",
-                          "use_layerwise": false,
-                          "consumer_is_to_load": false,
-                          "consumer_is_to_put": false
+                          "use_layerwise": false
                         }
                       },
                       {
@@ -2931,7 +2977,13 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     - `MultiConnector` combines direct layerwise `MooncakeConnectorV2`
       transfer with `AscendStoreConnector`. Base KV ports are `29100` on
       Prefill and `29200` on Decode. AscendStore uses layerwise operation
-      on Prefill only; both consumer load/put flags are disabled.
+      on Prefill only.
+    - Both Prefill scripts set `"layerwise_prefetch_layers": 4` in
+      `AscendStoreConnector` to overlap DRAM reads for upcoming layers with computation.
+    - To enable [scheduler-side KV cache lookup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#use-scheduler-lookup),
+      set `"use_scheduler_lookup": true` in `AscendStoreConnector.kv_connector_extra_config`
+      on both Prefill nodes. This reduces the host-side preparation workers do
+      before each forward pass.
     - Decode also uses `PreemptOffloadConnector` with 4 GiB of CPU memory
       per rank (32 GiB per eight-rank node). MemCache lookup ports are
       `520` on Prefill and `600 + DP rank` on Decode.
@@ -3032,7 +3084,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -3154,7 +3206,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -3276,7 +3328,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -3387,7 +3439,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -3687,7 +3739,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
     export VLLM_SERVER_DEV_MODE=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=1800
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=1800
     export VLLM_HOST_IP="$LOCAL_IP"
     export HCCL_IF_IP="$LOCAL_IP"
@@ -3811,7 +3863,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
     export VLLM_SERVER_DEV_MODE=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=1800
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=1800
     export ASCEND_TRANSFER_TIMEOUT=10000
     export VLLM_HOST_IP="$LOCAL_IP"
@@ -4031,7 +4083,7 @@ Select the tab that matches your deployment hardware.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
@@ -4147,7 +4199,6 @@ Select the tab that matches your deployment hardware.
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
             export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
-            export DYNAMIC_EPLB=true
 
             unset ftp_proxy
             unset https_proxy
@@ -4164,7 +4215,7 @@ Select the tab that matches your deployment hardware.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=900
 
@@ -4385,7 +4436,7 @@ Select the tab that matches your deployment hardware.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -4488,7 +4539,7 @@ Select the tab that matches your deployment hardware.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -4590,7 +4641,7 @@ Select the tab that matches your deployment hardware.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -4681,7 +4732,7 @@ Select the tab that matches your deployment hardware.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -5005,7 +5056,7 @@ This option does not apply to the 950DT products FP8 examples or GLM-5.3-Flash.
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md); this chapter only covers model-specific issues.
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
 
 ### Q: How to enable function calling for GLM-5.2 and GLM-5.3?
 
@@ -5043,3 +5094,7 @@ For W4A4C8 accuracy scores, see [Accuracy Evaluation](#7-accuracy-evaluation).
 No. Keep thinking enabled for the GLM-5.3 commands on this page. If thinking is disabled for GLM-5.3,
 the model still generates reasoning text. vLLM returns this text in the
 `content` field, while vLLM-Ascend returns it in the `reasoning` field.
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

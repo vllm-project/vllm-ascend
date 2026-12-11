@@ -1,0 +1,376 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, vllm-ascend team
+# This file is distributed under the same license as the vllm-ascend package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: vllm-ascend\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-03 08:07+0000\n"
+"PO-Revision-Date: 2026-12-03 08:07+0000\n"
+"Last-Translator: \n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Language: zh_CN\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"Generated-By: detect_po_changes.py\n"
+
+msgid "# Shared Qwen PLE Table"
+msgstr "# 共享 Qwen PLE 表"
+
+msgid "## Feature Introduction"
+msgstr "## 特性介绍"
+
+msgid ""
+"The Shared Qwen PLE Table feature lets independent Qwen3.8-Flash-Next "
+"services read one immutable BF16 PLE table from a separate owner process. "
+"Each consumer keeps its own request state, TP/DP layout and KV cache, and "
+"materializes only the PLE rows selected by its tokens. The table owner holds"
+" one copy of the PLE table in host memory and serves consumers through "
+"MemFabric BM on A3 or HIXL on A2/A5."
+msgstr ""
+"共享 Qwen PLE 表特性允许相互独立的 Qwen3.8-Flash-Next 服务从一个独立的属主进程读取同一份不可变的 BF16 PLE "
+"表。每个消费方保留自己的请求状态、TP/DP 布局和 KV cache，并且只物化其 token 所选中的 PLE 行。表属主在主机内存中持有一份 "
+"PLE 表副本，并在 A3 上通过 MemFabric BM、在 A2/A5 上通过 HIXL 为消费方提供服务。"
+
+msgid ""
+"The feature reduces the host-table capacity each consumer must reserve, "
+"avoids a private PLE host table per rank, and keeps one owner alive across "
+"model restarts. It is available in this vLLM-Ascend release and requires "
+"Model Runner V2."
+msgstr ""
+"该特性降低了每个消费方必须预留的主机表容量，避免了每个 rank 各一份私有 PLE 主机表，并使单个属主在模型重启期间保持存活。该特性在本 vLLM-"
+"Ascend 版本中提供，且需要 Model Runner V2。"
+
+msgid "| Core Function | Description |"
+msgstr "| 核心功能 | 说明 |"
+
+msgid ""
+"| Shared immutable table | One owner loads the BF16 PLE table; consumers "
+"attach through the existing shared Engram backends. |"
+msgstr "| 共享不可变表 | 由一个属主加载 BF16 PLE 表；消费方通过现有的共享 Engram 后端接入。 |"
+
+msgid ""
+"| Selected-row fetch | A consumer fetches only the PLE rows referenced by "
+"its current batch and copies them to HBM. |"
+msgstr "| 按需获取选中行 | 消费方仅获取当前 batch 所引用的 PLE 行，并将其拷贝至 HBM。 |"
+
+msgid ""
+"| Transport reuse | A3 uses MemFabric BM; A2/A5 use the existing HIXL "
+"reader. |"
+msgstr "| 传输复用 | A3 使用 MemFabric BM；A2/A5 使用现有的 HIXL reader。 |"
+
+msgid ""
+"| Unchanged model execution | TP/DP collectives, graph replay and KV "
+"transfer are unchanged; only PLE storage moves. |"
+msgstr "| 模型执行不变 | TP/DP 集合通信、图回放和 KV 传输均保持不变；仅 PLE 的存储位置发生变化。 |"
+
+msgid "### Working Principle"
+msgstr "### 工作原理"
+
+msgid ""
+"1. The owner discovers the PLE layer, width and row count from the checkpoint configuration and safetensors index, then publishes the table.\n"
+"2. A consumer attaches once during model construction and records the owner generation and table identity.\n"
+"3. At each lookup, the consumer sends the selected row IDs. The owner packs those rows and returns them; no full table is copied to HBM.\n"
+"4. The consumer dequantizes or copies the packed rows into its local BF16 result and continues the existing TP/DP and graph path."
+msgstr ""
+"1. 属主从 checkpoint 配置和 safetensors 索引中解析出 PLE 层、宽度和行数，然后发布该表。\n"
+"2. 消费方在模型构建期间接入一次，并记录属主的 generation 和表标识。\n"
+"3. 每次查找时，消费方发送选中的行 ID。属主打包这些行并将其返回；不会把完整的表拷贝到 HBM。\n"
+"4. 消费方将打包的行反量化或拷贝到本地 BF16 结果中，然后继续走现有的 TP/DP 和图路径。"
+
+msgid "### Usage Scenarios"
+msgstr "### 使用场景"
+
+msgid "| Scenario | Backend | Transport |"
+msgstr "| 场景 | 后端 | 传输 |"
+
+msgid "| A3 supernode, BM host memory available | `a3` | MemFabric BM |"
+msgstr "| A3 超节点，BM 主机内存可用 | `a3` | MemFabric BM |"
+
+msgid "| A2 device RoCE | `a2` | HIXL RoCE |"
+msgstr "| A2 设备 RoCE | `a2` | HIXL RoCE |"
+
+msgid "| A5 device UB/URMA | `a5` | HIXL UB |"
+msgstr "| A5 设备 UB/URMA | `a5` | HIXL UB |"
+
+msgid ""
+"This feature applies to a single immutable BF16 PLE layer. It does not cover"
+" multiple PLE layers, mutable checkpoints, disk offload or multi-owner "
+"sharding in this Qwen integration."
+msgstr ""
+"该特性适用于单个不可变的 BF16 PLE 层。在此 Qwen 集成中，它不涵盖多个 PLE 层、可变 checkpoint、磁盘卸载或多属主分片。"
+
+msgid "### Constraints and Limitations"
+msgstr "### 约束与限制"
+
+msgid "| Category | Description |"
+msgstr "| 类别 | 说明 |"
+
+msgid ""
+"| Hardware | Atlas 800I A2, Atlas 800 A3 and Ascend 950 (A5). A5 requires "
+"device UB resources. |"
+msgstr "| 硬件 | Atlas 800I A2、Atlas 800 A3 和 昇腾 950（A5）。A5 需要设备 UB 资源。 |"
+
+msgid "| Engine | vLLM-Ascend with Model Runner V2. |"
+msgstr "| 引擎 | 使用 Model Runner V2 的 vLLM-Ascend。 |"
+
+msgid ""
+"| Model | Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM` / "
+"`Qwen4ExpForConditionalGeneration`) with one BF16 PLE layer. |"
+msgstr ""
+"| 模型 | 带有一个 BF16 PLE 层的 Qwen3.8-Flash-Next（`Qwen4ExpForCausalLM` / "
+"`Qwen4ExpForConditionalGeneration`）。 |"
+
+msgid ""
+"| Checkpoint | Immutable checkpoint with BF16 PLE shards. The owner and "
+"every consumer must use the same checkpoint identity. |"
+msgstr ""
+"| Checkpoint | 包含 BF16 PLE 分片的不可变 checkpoint。属主和每个消费方必须使用相同的 checkpoint 标识。 "
+"|"
+
+msgid ""
+"| Parallelism | HIXL requires ETP=TP and PCP=DCP=1. A3 consumers use their "
+"normal TP layout. |"
+msgstr "| 并行 | HIXL 要求 ETP=TP 且 PCP=DCP=1。A3 的消费方使用其常规 TP 布局。 |"
+
+msgid ""
+"| Unsupported features | Dummy loading, sleep mode, disk offload, "
+"speculative decoding, DBO and elastic EP. |"
+msgstr "| 不支持的特性 | Dummy loading、sleep 模式、磁盘卸载、投机解码、DBO 和弹性 EP。 |"
+
+msgid ""
+"| Network | A trusted fabric reachable by the owner and every consumer. "
+"Control traffic is neither authenticated nor encrypted. |"
+msgstr "| 网络 | 属主和每个消费方均可访问的可信互联网络。控制流量既不做认证也不加密。 |"
+
+msgid ""
+"| Recovery | No transparent owner failover. A failed owner or retained lease"
+" requires stopping consumers before owner recovery. |"
+msgstr "| 恢复 | 不支持属主透明故障切换。属主故障或租约未释放时，需要先停止消费方，再恢复属主。 |"
+
+msgid ""
+"| Capacity | HIXL consumers negotiate a receive buffer; it must cover the "
+"largest per-layer selected-row batch. |"
+msgstr "| 容量 | HIXL 消费方会协商接收缓冲区；该缓冲区必须能容纳单层最大的选中行 batch。 |"
+
+msgid "## Feature Usage"
+msgstr "## 特性使用"
+
+msgid "### Environment Preparation"
+msgstr "### 环境准备"
+
+msgid ""
+"- Deploy the model with Model Runner V2 and a positive `--shutdown-timeout`.\n"
+"- Ensure the owner endpoint and the HIXL/BM transport endpoints are reachable from every prefill and decode worker.\n"
+"- Use the same immutable checkpoint path on the owner and all consumers.\n"
+"- For A2/A5, build or install the matching `libengram_hixl.so`; the legacy library without `engram_hixl_create_v2` is not compatible.\n"
+"- For A5, generate the UB resource JSON for each device. A path containing `{physical}` is expanded with each process's physical device ID."
+msgstr ""
+"- 使用 Model Runner V2 部署模型，并设置一个正的 `--shutdown-timeout`。\n"
+"- 确保每个 prefill 和 decode worker 都能访问属主端点以及 HIXL/BM 传输端点。\n"
+"- 在属主和所有消费方上使用相同的不可变 checkpoint 路径。\n"
+"- 对于 A2/A5，需构建或安装匹配的 `libengram_hixl.so`；不含 `engram_hixl_create_v2` 的旧版库不兼容。\n"
+"- 对于 A5，需为每个设备生成 UB 资源 JSON。包含 `{physical}` 的路径会用每个进程的物理设备 ID 展开。"
+
+msgid "### Usage Example"
+msgstr "### 使用示例"
+
+msgid "#### A3 MemFabric"
+msgstr "#### A3 MemFabric"
+
+msgid "Start the owner in a supervised process:"
+msgstr "在受监管的进程中启动属主："
+
+msgid "Wait until the owner prints `POOL_READY`. Start each consumer with:"
+msgstr "等待属主打印 `POOL_READY`。然后使用以下命令启动每个消费方："
+
+msgid ""
+"Merge `shared_engram` into any existing `--additional-config`; keep the "
+"model's other fields."
+msgstr "将 `shared_engram` 合并到已有的 `--additional-config` 中；保留模型的其他字段。"
+
+msgid "#### A2 HIXL"
+msgstr "#### A2 HIXL"
+
+msgid "Consumer:"
+msgstr "消费方："
+
+msgid "#### A5 HIXL UB"
+msgstr "#### A5 HIXL UB"
+
+msgid ""
+"`listen_port` and `local_comm_res` are mutually exclusive. Owner and "
+"consumers must use the same transport configuration."
+msgstr "`listen_port` 与 `local_comm_res` 互斥。属主和消费方必须使用相同的传输配置。"
+
+msgid "### Verifying the Feature"
+msgstr "### 验证特性"
+
+msgid ""
+"1. The owner prints a JSON line with `\"stage\": \"POOL_READY\"` and the generation.\n"
+"2. Each consumer starts normally and its logs contain no `PLE host storage` line; the PLE parameter is external.\n"
+"3. A chat completion through the proxy returns normally, and every prefill/decode worker in the deployment remains healthy.\n"
+"4. Stop consumers before the owner. Normal shutdown returns the owner's active session count to zero."
+msgstr ""
+"1. 属主会打印一行 JSON，其中包含 `\"stage\": \"POOL_READY\"` 以及 generation。\n"
+"2. 每个消费方正常启动，其日志中不出现 `PLE host storage` 行；PLE 参数由外部提供。\n"
+"3. 通过代理发起一次 chat completion 能正常返回，且部署中的每个 prefill/decode worker 均保持健康。\n"
+"4. 先停止消费方，再停止属主。正常关闭后，属主的活跃会话数会归零。"
+
+msgid "## Configuration Parameters"
+msgstr "## 配置参数"
+
+msgid "### Owner"
+msgstr "### 属主"
+
+msgid "| Parameter | Description |"
+msgstr "| 参数 | 说明 |"
+
+msgid ""
+"| `--backend` | `a3` (MemFabric BM), `a2` (HIXL RoCE) or `a5` (HIXL UB). |"
+msgstr "| `--backend` | `a3`（MemFabric BM）、`a2`（HIXL RoCE）或 `a5`（HIXL UB）。 |"
+
+msgid "| `--model` | Immutable checkpoint directory. |"
+msgstr "| `--model` | 不可变 checkpoint 目录。 |"
+
+msgid "| `--endpoint` | Owner control address reachable by every consumer. |"
+msgstr "| `--endpoint` | 每个消费方均可访问的属主控制地址。 |"
+
+msgid "| `--engine-endpoint` | HIXL engine address; required for A2/A5. |"
+msgstr "| `--engine-endpoint` | HIXL 引擎地址；A2/A5 必填。 |"
+
+msgid "| `--device` | Owner NPU device index. |"
+msgstr "| `--device` | 属主的 NPU 设备索引。 |"
+
+msgid ""
+"| `--store-url` | A3 MemFabric store URL; defaults to an available port on "
+"the endpoint host. |"
+msgstr "| `--store-url` | A3 MemFabric store URL；默认为 endpoint 主机上的一个可用端口。 |"
+
+msgid ""
+"| `--shard-index`, `--shard-count` | A3 static owner sharding; consumers "
+"then pass endpoints in shard order. |"
+msgstr "| `--shard-index`、`--shard-count` | A3 静态 owner 分片；消费者随后按分片顺序传入端点。 |"
+
+msgid "| `--generation` | Shared generation for A3 sharded owners. |"
+msgstr "| `--generation` | A3 分片 owner 之间共享的 generation。 |"
+
+msgid "| `--library-path` | HIXL native library path. |"
+msgstr "| `--library-path` | HIXL 原生库路径。 |"
+
+msgid ""
+"| `--listen-port` | HIXL listen port; mutually exclusive with `--local-comm-"
+"res`. |"
+msgstr "| `--listen-port` | HIXL 监听端口；与 `--local-comm-res` 互斥。 |"
+
+msgid "| `--local-comm-res` | A5 UB resource JSON; supports `{physical}`. |"
+msgstr "| `--local-comm-res` | A5 UB 资源 JSON；支持 `{physical}`。 |"
+
+msgid "| `--fabric` | HIXL fabric: `roce` (default) or `ub`. |"
+msgstr "| `--fabric` | HIXL fabric：`roce`（默认）或 `ub`。 |"
+
+msgid "### Consumer"
+msgstr "### 消费者"
+
+msgid "| Field | Description |"
+msgstr "| 字段 | 描述 |"
+
+msgid ""
+"| `shared_engram.backend` | Must match the owner: `a3`, `a2` or `a5`. |"
+msgstr "| `shared_engram.backend` | 必须与 owner 一致：`a3`、`a2` 或 `a5`。 |"
+
+msgid ""
+"| `shared_engram.endpoint` / `endpoints` | One owner address, or an ordered "
+"list for A3/A2/A5 sharding. |"
+msgstr ""
+"| `shared_engram.endpoint` / `endpoints` | 单个 owner 地址，或用于 A3/A2/A5 分片的有序列表。"
+" |"
+
+msgid ""
+"| `shared_engram.capacity` | HIXL selected-row capacity; must cover the "
+"largest layer batch per rank. |"
+msgstr "| `shared_engram.capacity` | HIXL 选中行容量；必须覆盖每个 rank 上最大层的批次规模。 |"
+
+msgid "| `shared_engram.library_path` | HIXL native library path for A2/A5. |"
+msgstr "| `shared_engram.library_path` | A2/A5 使用的 HIXL 原生库路径。 |"
+
+msgid ""
+"| `shared_engram.listen_port` | HIXL listener; mutually exclusive with "
+"`local_comm_res`. |"
+msgstr "| `shared_engram.listen_port` | HIXL 监听端口；与 `local_comm_res` 互斥。 |"
+
+msgid "| `shared_engram.local_comm_res` | A5 UB resource JSON. |"
+msgstr "| `shared_engram.local_comm_res` | A5 UB 资源 JSON。 |"
+
+msgid ""
+"| `engram_config.cpu_offload` | Must be `true`; enables host PLE storage. |"
+msgstr "| `engram_config.cpu_offload` | 必须为 `true`；启用宿主侧 PLE 存储。 |"
+
+msgid "## Tuning Suggestions"
+msgstr "## 调优建议"
+
+msgid ""
+"For HIXL, set `capacity` from the maximum tokens in one lookup multiplied by"
+" the PLE heads handled by one rank, and keep it below 262144. The validated "
+"4096-token A2 full-model configuration uses `131072`; the default `65536` "
+"fails the capacity check in that topology."
+msgstr ""
+"对于 HIXL，`capacity` 应设置为单次查找的最大 token 数乘以单个 rank 处理的 PLE head 数，并保持在 262144 "
+"以下。经验证的 4096 token A2 全模型配置使用 `131072`；在该拓扑下默认值 `65536` 无法通过容量检查。"
+
+msgid ""
+"The consumer registers one receive buffer per worker. A larger capacity "
+"increases host-pinned staging memory on the owner; size it for the real "
+"batch limit rather than the largest possible value."
+msgstr ""
+"消费者会为每个 worker 注册一个接收缓冲区。容量越大，owner 上的 host-pinned "
+"中转内存占用越高；应根据真实批次上限来设置，而不是取尽可能大的值。"
+
+msgid "## FAQs"
+msgstr "## 常见问题"
+
+msgid "### `Shared PLE HIXL row capacity is insufficient`"
+msgstr "### `Shared PLE HIXL row capacity is insufficient`"
+
+msgid ""
+"Increase `shared_engram.capacity`, or lower `max_num_batched_tokens`. The "
+"value must cover `max_total_tokens × ngram_heads` for the rank."
+msgstr ""
+"增大 `shared_engram.capacity`，或降低 `max_num_batched_tokens`。该值必须覆盖该 rank 的 "
+"`max_total_tokens × ngram_heads`。"
+
+msgid "### `HIXL RegisterMem rc=503900`"
+msgstr "### `HIXL RegisterMem rc=503900`"
+
+msgid ""
+"On A2, register the buffer with "
+"`PYTORCH_NPU_ALLOC_CONF=expandable_segments:False` and retry. Capacity "
+"`131072` is validated with this setting."
+msgstr ""
+"在 A2 上，请使用 `PYTORCH_NPU_ALLOC_CONF=expandable_segments:False` 注册缓冲区后重试。容量 "
+"`131072` 已在该设置下通过验证。"
+
+msgid "### `engram_hixl_create_v2` is missing"
+msgstr "### `engram_hixl_create_v2` is missing"
+
+msgid ""
+"Use the rebuilt or image-provided `libengram_hixl.so`. The older NFS library"
+" exposes only `engram_hixl_create` and is not compatible with this consumer."
+msgstr ""
+"请使用重新构建的或镜像自带的 `libengram_hixl.so`。旧版 NFS 库只导出 "
+"`engram_hixl_create`，与该消费者不兼容。"
+
+msgid "### Consumers start but the model reports a missing PLE table"
+msgstr "### 消费者已启动，但模型报告缺少 PLE 表"
+
+msgid ""
+"Confirm that the consumer and owner use the same checkpoint and generation, "
+"and that no consumer was started with dummy loading or sleep mode. Restart "
+"consumers cleanly before retrying the owner."
+msgstr ""
+"确认消费者与 owner 使用相同的 checkpoint 和 generation，且没有任何消费者是以 dummy loading 或 sleep "
+"模式启动的。请先干净地重启消费者，再重试 owner。"
