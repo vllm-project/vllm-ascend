@@ -193,7 +193,8 @@ def test_dspark_full_replay_builds_v41_metadata_once(monkeypatch, graph_mode, ba
     monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
     monkeypatch.setattr(aclgraph_module, "use_updatable_graph", lambda _backend: False)
     manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
-    manager._graph_replay = MagicMock(return_value=object())
+    graph_replay = MagicMock(return_value=object())
+    monkeypatch.setattr(manager, "_graph_replay", graph_replay)
     seq_lens = torch.tensor([20, 30, 40])
     speculator = _speculator(
         query_cudagraph_manager=manager,
@@ -214,8 +215,8 @@ def test_dspark_full_replay_builds_v41_metadata_once(monkeypatch, graph_mode, ba
         assert result is (metadata if expected_proposal_builds else None)
         assert parent_build.call_count == expected_proposal_builds
         if graph_mode == CUDAGraphMode.FULL and backends:
-            assert manager.run_fullgraph(desc) is manager._graph_replay.return_value
-            manager._graph_replay.assert_called_once_with(desc, backends[0], 32, [metadata])
+            assert manager.run_fullgraph(desc) is graph_replay.return_value
+            graph_replay.assert_called_once_with(desc, backends[0], 32, [metadata])
             assert parent_build.call_count == expected_proposal_builds + 1
             replay_inputs = parent_build.call_args.kwargs
             assert replay_inputs["batch_desc"].num_reqs == 4
@@ -385,3 +386,394 @@ def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeyp
     manager.speculator.build_draft_attn_metadatas.assert_called_once_with(
         2, manager.speculator.input_batch.seq_lens_cpu_upper_bound
     )
+
+
+@pytest.mark.parametrize("updates,host_calls", [(True, 0), (False, 1)])
+def test_draft_graph_replays_in_place_via_speculator_device_update_flag(monkeypatch, updates, host_calls):
+    manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
+    manager.speculator = SimpleNamespace(
+        attn_backends={"draft.0": _BackendA},
+        supports_decode_metadata_update=updates,
+        input_batch=SimpleNamespace(seq_lens_cpu_upper_bound=object()),
+        build_draft_attn_metadatas=MagicMock(return_value=[{}]),
+    )
+    monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", lambda *args: "device")
+    monkeypatch.setattr(aclgraph_module, "use_updatable_graph", lambda backend: False)
+    monkeypatch.setattr(manager, "_graph_replay", lambda *args: "host")
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=5, num_reqs=1)
+    assert manager.run_fullgraph(desc) == ("host" if host_calls else "device")
+    assert manager.speculator.build_draft_attn_metadatas.call_count == host_calls
+
+
+@pytest.mark.parametrize(
+    ("use_dcp", "pcp_size", "pcp_manager", "mixed_unsupported", "expected_enabled", "expected_updates"),
+    [
+        (False, 1, None, False, True, True),
+        (True, 1, None, False, False, False),
+        (False, 2, None, False, False, False),
+        (False, 1, object(), False, False, False),
+        (False, 1, None, True, True, False),
+    ],
+)
+def test_set_attn_uses_opt_in_draft_metadata_hook_and_all_group_check(
+    monkeypatch, use_dcp, pcp_size, pcp_manager, mixed_unsupported, expected_enabled, expected_updates
+):
+    class _BackendNamed:
+        @staticmethod
+        def get_name():
+            return "CUSTOM_DRAFT_BACKEND"
+
+    class _OptInBuilder:
+        def __init__(self):
+            self.calls: list[dict[str, object]] = []
+            self.supports_draft_decode_metadata_update = False
+
+        def configure_draft_decode_metadata_update(self, *, causal: bool, query_width: int | None, enabled: bool):
+            self.calls.append({"causal": causal, "query_width": query_width, "enabled": enabled})
+            self.supports_draft_decode_metadata_update = enabled and not causal
+
+    class _FakeGroup:
+        def __init__(self, backend, builder):
+            self.backend = backend
+            self.metadata_builders = [] if builder is None else [builder]
+
+        def get_metadata_builder(self, ubatch_id: int = 0):
+            return self.metadata_builders[ubatch_id]
+
+        @property
+        def supports_draft_decode_metadata_update(self) -> bool:
+            return not self.metadata_builders or bool(self.get_metadata_builder().supports_draft_decode_metadata_update)
+
+    opt_in_builder = _OptInBuilder()
+    groups = [[_FakeGroup(_BackendNamed, opt_in_builder), _FakeGroup(_BackendNamed, None)]]
+    if mixed_unsupported:
+        unsupported_builder = SimpleNamespace(supports_draft_decode_metadata_update=False)
+        groups.append([_FakeGroup(_BackendNamed, unsupported_builder)])
+
+    draft_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size))
+
+    def parent_set_attn(self, _model_state, _cache, _block_tables, _input_buffers, _groups, **_kwargs):
+        self._context_slot_mappings = torch.zeros(2, dtype=torch.int64)
+        self.attn_groups = groups
+        self.supports_decode_metadata_update = False
+
+    monkeypatch.setattr(speculator_module, "set_current_vllm_config", lambda _cfg: nullcontext())
+    monkeypatch.setattr(speculator_module, "vllm_version_is", lambda _ver: False)
+    monkeypatch.setattr(speculator_module.DSparkSpeculator, "set_attn", parent_set_attn)
+    monkeypatch.setattr(
+        speculator_module,
+        "get_layers_from_vllm_config",
+        lambda _cfg, _cls, names: {name: SimpleNamespace(get_attn_backend=lambda: _BackendNamed) for name in names},
+    )
+    monkeypatch.setattr(
+        speculator_module,
+        "detect_draft_attn_architecture",
+        lambda *_args, **_kwargs: ("OTHER", False, False),
+    )
+    monkeypatch.setattr(speculator_module, "install_ascend_dflash_input_preparation", lambda: None)
+    monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: draft_config))
+
+    speculator = _speculator(
+        vllm_config=SimpleNamespace(cache_config=SimpleNamespace(block_size=128)),
+        draft_attn_layer_names={"draft.0"},
+        _group_causal={0: False, 1: True},
+        num_query_per_req=6,
+        use_dcp=use_dcp,
+        pcp_manager=pcp_manager,
+        context_kv_only=True,
+    )
+    cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["draft.0"])])
+    speculator.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
+
+    assert opt_in_builder.calls == [{"causal": False, "query_width": 6, "enabled": expected_enabled}]
+    assert speculator.supports_decode_metadata_update is expected_updates
+
+
+def _make_v41_builder(
+    *,
+    cache_kind: str = "swa",
+    device_type: str = "npu",
+    uses_a5: bool = False,
+    pcp: int = 1,
+    dcp: int = 1,
+    num_kv_heads: int = 1,
+    window_size: int = 128,
+    max_tokens: int = 64,
+):
+    from vllm_ascend.attention.dsa_v41 import AscendDSAV41SWAMetadataBuilder
+
+    builder = AscendDSAV41SWAMetadataBuilder.__new__(AscendDSAV41SWAMetadataBuilder)
+    builder._cache_kind = cache_kind
+    builder.device = SimpleNamespace(type=device_type)
+    builder._uses_a5_packed_cache = uses_a5
+    builder._build_query_metadata = True
+    builder._window_size = window_size
+    builder._max_tokens = max_tokens
+    builder._draft_swa_query_width = None
+    builder._dspark_swa_indices = None
+    builder._dspark_swa_lengths = None
+    builder.layer_names = ["draft.0.attn"]
+    builder.kv_cache_spec = SimpleNamespace(num_kv_heads=num_kv_heads, block_size=128, num_states=128)
+    builder.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=pcp,
+            decode_context_parallel_size=dcp,
+            tensor_parallel_size=1,
+        ),
+        speculative_config=SimpleNamespace(num_speculative_tokens=5),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(num_attention_heads=16, head_dim=512, index_topk=512)
+        ),
+    )
+    builder.supports_draft_decode_metadata_update = False
+    return builder
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "causal", "query_width", "enabled", "expected"),
+    [
+        # Eligible non-causal SWA builder.
+        ({}, False, 6, True, True),
+        # Speculator-level PCP/DCP fallback disables the hook cleanly.
+        ({}, False, 6, False, False),
+        # Causal draft layer falls back.
+        ({}, True, 6, True, False),
+        # A5 packed cache falls back.
+        ({"uses_a5": True}, False, 6, True, False),
+        # PCP > 1 falls back.
+        ({"pcp": 2}, False, 6, True, False),
+        # DCP > 1 falls back.
+        ({"dcp": 2}, False, 6, True, False),
+        # Multi-KV-head falls back.
+        ({"num_kv_heads": 2}, False, 6, True, False),
+        # Host CPU device falls back.
+        ({"device_type": "cpu"}, False, 6, True, False),
+        # Non-SWA cache kind falls back.
+        ({"cache_kind": "long_kv"}, False, 6, True, False),
+        # int32 offset overflow (including exact 2**31 boundary) fails closed BEFORE allocation.
+        ({"window_size": 128, "max_tokens": (1 << 23)}, False, 6, True, False),
+        ({"window_size": 128, "max_tokens": (1 << 23) - 1}, False, 6, True, True),
+    ],
+)
+def test_v41_configure_draft_decode_metadata_update_gating_and_overflow_fallback(
+    monkeypatch, kwargs, causal, query_width, enabled, expected
+):
+    from vllm_ascend.attention import dsa_v41 as dsa_v41_module
+
+    monkeypatch.setattr(dsa_v41_module, "HAS_TRITON", True)
+    builder = _make_v41_builder(**kwargs)
+    builder.configure_draft_decode_metadata_update(causal=causal, query_width=query_width, enabled=enabled)
+    assert builder.supports_draft_decode_metadata_update is expected
+    assert builder._dspark_swa_indices is None
+
+
+def test_v41_capture_fails_closed_when_positions_unbound_and_resyncs_speculator(monkeypatch):
+    from vllm_ascend.attention import dsa_v41 as dsa_v41_module
+
+    monkeypatch.setattr(dsa_v41_module, "HAS_TRITON", True)
+    builder = _make_v41_builder(device_type="cpu")
+    builder.device = torch.device("cpu")
+    builder.supports_draft_decode_metadata_update = True
+    built_req = SimpleNamespace(num_reqs=2, num_input_tokens=10, seq_lens=None, cache_seq_lens=None)
+    builder.build = MagicMock(return_value=built_req)
+
+    # Persistent positions missing at capture time -> fail closed before build/routing.
+    common_missing_pos = SimpleNamespace(
+        positions=None,
+        seq_lens=torch.tensor([10, 12], dtype=torch.int32),
+        slot_mapping=torch.arange(10, dtype=torch.int64),
+        max_query_len=5,
+    )
+    req = builder.build_for_cudagraph_capture(common_missing_pos)
+    assert req is built_req
+    assert builder.supports_draft_decode_metadata_update is False
+
+    # Indexless builder device (e.g. torch.device("npu")) must still match concrete npu:0 capture buffers,
+    # while mismatched device types (e.g. cpu tensor on npu builder) must fail closed.
+    builder_npu = _make_v41_builder(device_type="npu")
+    builder_npu.device = torch.device("npu")
+    fake_npu0 = SimpleNamespace(device=torch.device("npu", 0))
+    fake_cpu = SimpleNamespace(device=torch.device("cpu"))
+    assert builder_npu._can_bind_persistent_capture_buffers(
+        SimpleNamespace(positions=fake_npu0, seq_lens=fake_npu0, slot_mapping=fake_npu0, max_query_len=5)
+    )
+    assert not builder_npu._can_bind_persistent_capture_buffers(
+        SimpleNamespace(positions=fake_cpu, seq_lens=fake_npu0, slot_mapping=fake_npu0, max_query_len=5)
+    )
+
+    # DFlashAclGraphManager.capture re-syncs speculator._configure_decode_metadata_update()
+    # so subsequent FULL replays revert to host metadata rebuilds.
+    reconfigured = []
+    manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
+    manager.speculator = SimpleNamespace(_configure_decode_metadata_update=lambda: reconfigured.append(True))
+    monkeypatch.setattr(aclgraph_module, "communicator_switch", nullcontext)
+    monkeypatch.setattr(aclgraph_module, "model_capture_wrapper", lambda *args: nullcontext())
+    monkeypatch.setattr(DFlashCudaGraphManager, "capture", lambda *args, **kwargs: None)
+    manager.capture(
+        forward_fn=lambda *a: None,
+        input_buffers=object(),
+        block_tables=object(),
+        attn_groups=[],
+        kv_cache_config=object(),
+        max_model_len=128,
+    )
+    assert reconfigured == [True]
+
+
+def test_v41_in_graph_refresh_distinct_mutations_and_padded_row_masking(monkeypatch):
+    from vllm_ascend.attention import dsa_v41 as dsa_v41_module
+
+    builder = _make_v41_builder(device_type="cpu", window_size=128, max_tokens=10)
+    builder.device = torch.device("cpu")
+    builder.supports_draft_decode_metadata_update = True
+    builder._draft_swa_query_width = 5
+
+    # Persistent input buffers rewritten before each replay (2-req bucket, 10 tokens).
+    # Request 0 is live (tokens 0..4), request 1 is padded (query_start_loc = [0, 5, 5]).
+    # Padded rows 5..9 intentionally contain stale non-negative slots from an earlier replay.
+    query_start_loc = torch.tensor([0, 5, 5], dtype=torch.int32)
+    seq_lens = torch.tensor([12, 0], dtype=torch.int32)
+    draft_input_slots = torch.tensor([100, 101, 102, 103, 104, 777, 778, 779, 780, 781], dtype=torch.int64)
+    positions = torch.tensor([7, 8, 9, 10, 11, 0, 0, 0, 0, 0], dtype=torch.int64)
+
+    slot_mapping = torch.full((10, 2), -9, dtype=torch.int32)
+    flat_slot_mapping = torch.full((10,), -9, dtype=torch.int64)
+    smla_metadata = torch.zeros(4, dtype=torch.int32)
+    block_table = torch.zeros((2, 4), dtype=torch.int32)
+
+    req = dsa_v41_module.AscendDSAV41Metadata(
+        block_table=block_table,
+        query_start_loc=query_start_loc,
+        seq_lens=seq_lens,
+        slot_mapping=slot_mapping,
+        flat_slot_mapping=flat_slot_mapping,
+        compress_ratio=1,
+        storage_block_size=16,
+        is_compressor_state=False,
+        cache_kind="swa",
+        num_actual_tokens=10,
+        num_input_tokens=10,
+        num_reqs=2,
+        max_query_len=5,
+        max_seq_len=32,
+        positions=positions,
+        cache_seq_lens=seq_lens,
+        smla_metadata=smla_metadata,
+        draft_input_slots=draft_input_slots,
+    )
+    req.ori_sparse_indices, req.ori_topk_length = builder._dspark_query_indices(req)
+    # W + Q = 128 + 5 = 133 > 128 aligns to 256 static columns.
+    assert req.ori_sparse_indices.shape == (10, 1, 256)
+    indices_ptr = req.ori_sparse_indices.data_ptr()
+    lengths_ptr = req.ori_topk_length.data_ptr()
+    slot_ptr = req.slot_mapping.data_ptr()
+
+    def _cpu_slot_mapping(
+        slots,
+        pos,
+        q_start,
+        num_tokens,
+        num_actual_reqs,
+        num_actual_tokens,
+        page_size,
+        compress_ratio,
+        *,
+        coordinates_output,
+        flat_output,
+    ):
+        assert compress_ratio == 1
+        valid_end = min(int(q_start[num_actual_reqs].item()), num_actual_tokens)
+        idx = torch.arange(num_tokens)
+        valid = (idx < valid_end) & (slots >= 0)
+        safe = slots.clamp_min(0)
+        flat_output.copy_(torch.where(valid, slots, -1))
+        coordinates_output[:, 0].copy_(torch.where(valid, safe // page_size, -1))
+        coordinates_output[:, 1].copy_(torch.where(valid, safe % page_size, -1))
+        return coordinates_output, flat_output
+
+    rope_positions_seen = []
+    smla_calls = []
+
+    monkeypatch.setattr(dsa_v41_module, "build_packed_cache_slot_mapping", _cpu_slot_mapping)
+    monkeypatch.setattr(
+        dsa_v41_module,
+        "get_cos_and_sin_dsa",
+        lambda pos, use_cache, layer_names: rope_positions_seen.append((pos.clone(), use_cache, list(layer_names))),
+    )
+    monkeypatch.setattr(builder, "_write_standard_smla_metadata", lambda r, out, max_len: smla_calls.append(max_len))
+
+    # Pass 1: initial refresh verifies padded rows 5..9 output -1 even with stale non-negative slots.
+    builder.update_draft_decode_metadata(req)
+    assert req.flat_slot_mapping is not None
+    assert req.ori_sparse_indices is not None
+    assert req.ori_topk_length is not None
+    assert req.ori_sparse_indices.data_ptr() == indices_ptr
+    assert req.ori_topk_length.data_ptr() == lengths_ptr
+    assert req.slot_mapping.data_ptr() == slot_ptr
+    assert torch.all(req.slot_mapping[5:] == -1)
+    assert torch.all(req.flat_slot_mapping[5:] == -1)
+    assert torch.all(req.ori_sparse_indices[5:] == -1)
+    assert torch.all(req.ori_topk_length[5:] == 0)
+    snap_slots_1 = req.slot_mapping.clone()
+    snap_indices_1 = req.ori_sparse_indices.clone()
+
+    # Pass 2: mutate ONLY positions -> RoPE sees new positions; slot_mapping & ori_sparse_indices unchanged.
+    positions[:5].copy_(torch.tensor([20, 21, 22, 23, 24], dtype=torch.int64))
+    builder.update_draft_decode_metadata(req)
+    assert torch.equal(rope_positions_seen[-1][0][:5], torch.tensor([20, 21, 22, 23, 24]))
+    assert torch.equal(req.slot_mapping, snap_slots_1)
+    assert torch.equal(req.ori_sparse_indices, snap_indices_1)
+
+    # Pass 3: mutate ONLY draft_input_slots -> slot_mapping updates in-place; ori_sparse_indices unchanged.
+    draft_input_slots[:5].copy_(torch.tensor([200, 201, 202, 203, 204], dtype=torch.int64))
+    builder.update_draft_decode_metadata(req)
+    assert not torch.equal(req.slot_mapping[:5], snap_slots_1[:5])
+    assert torch.all(req.slot_mapping[5:] == -1)
+    assert torch.equal(req.ori_sparse_indices, snap_indices_1)
+
+    # Pass 4: mutate ONLY seq_lens -> ori_sparse_indices & ori_topk_length update in-place.
+    seq_lens[0] = 20
+    builder.update_draft_decode_metadata(req)
+    assert not torch.equal(req.ori_sparse_indices[:5], snap_indices_1[:5])
+    assert torch.all(req.ori_topk_length[:5] == 20)
+    assert torch.all(req.ori_sparse_indices[5:] == -1)
+    assert len(smla_calls) == 4
+
+
+def test_build_dspark_swa_indices_triton_forwards_non_contiguous_strides(monkeypatch):
+    from vllm_ascend.ops.triton.spec_decode import dspark_swa_indices as swa_triton
+
+    launched = []
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                launched.append((grid, args, kwargs))
+
+            return _launch
+
+    monkeypatch.setattr(swa_triton, "_build_dspark_swa_indices_kernel", _FakeKernel())
+    q_base = torch.tensor([0, 99, 5, 99, 10, 99], dtype=torch.int32)
+    s_base = torch.tensor([12, 99, 18, 99], dtype=torch.int32)
+    q_strided = q_base[::2]
+    s_strided = s_base[::2]
+    assert q_strided.stride(0) == 2 and s_strided.stride(0) == 2
+
+    idx_out = torch.empty((10, 1, 256), dtype=torch.int32)
+    len_out = torch.empty((10, 1), dtype=torch.int32)
+    out_idx, out_len = swa_triton.build_dspark_swa_indices_triton(
+        q_strided,
+        s_strided,
+        num_tokens=10,
+        index_width=256,
+        window_size=128,
+        indices_output=idx_out,
+        lengths_output=len_out,
+    )
+    assert out_idx is idx_out
+    assert out_len is len_out
+    assert len(launched) == 1
+    _, _, kwargs = launched[0]
+    assert kwargs["Q_STRIDE"] == 2
+    assert kwargs["SEQ_STRIDE"] == 2
+    assert kwargs["WINDOW_SIZE"] == 128
