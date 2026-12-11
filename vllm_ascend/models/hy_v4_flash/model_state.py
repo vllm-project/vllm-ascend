@@ -264,6 +264,18 @@ class FlashAclGraphManager(ModelAclGraphManager):
             self.graphs = long_graphs
             for layer in layers:
                 layer._short_indexpool_capture = False
+        device_only = [
+            sum(self._is_device_length_only_graph(graph) for graph in graphs.values())
+            for graphs in (self.graphs, self._short_graphs)
+        ]
+        graph_logger.info(
+            "HY4 target graphs without host updates: long=%d/%d, short=%d/%d; short history limit=%d.",
+            device_only[0],
+            len(self.graphs),
+            device_only[1],
+            len(self._short_graphs),
+            self._short_limit,
+        )
 
     def _init_candidates(self):
         super()._init_candidates()
@@ -294,7 +306,10 @@ class FlashAclGraphManager(ModelAclGraphManager):
         # Inspect the actual long capture, including operator fallback choices.
         # Any host-update task is conservatively unsupported, even if its
         # provider might not consume lengths. Unknown graph types also sync.
-        graph = self.graphs.get(desc)
+        return self._is_device_length_only_graph(self.graphs.get(desc))
+
+    @staticmethod
+    def _is_device_length_only_graph(graph):
         return isinstance(graph, UpdatableGraph) and not graph.tasks and not graph.provider_sizes
 
     @mask_write_host_scope
