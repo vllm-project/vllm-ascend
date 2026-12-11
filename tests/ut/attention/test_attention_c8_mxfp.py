@@ -13,7 +13,11 @@ class TestC8TransferConnector(TestBase):
         impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
         impl.vllm_config = SimpleNamespace(kv_transfer_config=None)
         impl.kv_sharing_target_layer_name = None
-        layer = SimpleNamespace(layer_name="model.layers.0.attn", v_cache_scale_float_reciprocal=torch.ones(1))
+        layer = SimpleNamespace(
+            layer_name="model.layers.0.attn",
+            v_cache_scale_float_reciprocal=torch.ones(1),
+            v_cache_scale=torch.full((64,), 120, dtype=torch.uint8),
+        )
         tensor = torch.ones(1, 1, 64)
         metadata = SimpleNamespace(num_actual_tokens=1)
         output = torch.zeros(1)

@@ -104,6 +104,13 @@ Those tests verify a single delegation without inspecting the cache device and a
 
 ## Example
 
+The same module also provides `scatter_v_scales(value_scale, cache, slot_mapping)`
+for static per-channel V scales. It writes both E8M0 bytes in each selected
+64-token pair of the PA_NZ V-scale view and skips padding slots. This lets
+different attention layers use separate pages in a shared allocation without
+overwriting one another's scales. Graph replay reads the current slot mapping
+from its captured buffer and preserves all unselected bytes.
+
 This example uses the C8 model's `B=512`, `D=256`, and two local KV heads. The allocation is reduced to four pages for demonstration. Four distinct slots receive scale byte 120.
 
 ```python

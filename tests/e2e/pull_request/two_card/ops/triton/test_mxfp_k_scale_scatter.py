@@ -20,12 +20,58 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.mxfp_k_scale import _scatter_k_scale_kernel
+from vllm_ascend.ops.triton.mxfp_k_scale import _scatter_k_scale_kernel, scatter_v_scales
 
 
 def _write_reference(raw, slots, values, blocks, heads, pitch, offset):
     cache = mxfp_paged_cache_views(raw[offset:], blocks, heads, 256, 256, 512, page_stride_bytes=pitch)[2]
     cache[slots // 512, :, slots % 512 // 16, :, slots % 16, :] = values
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("tokens", [5, 1029])
+def test_v_scale_scatter_respects_layer_ownership_on_replay(tokens):
+    blocks, heads, dim, block_size = 12, 2, 256, 512
+    offset = 4096
+    pitch = mxfp_packet_size_bytes(heads, block_size, dim, dim) + 256
+    raw = torch.full((offset + blocks * pitch,), 13, dtype=torch.int8, device="npu")
+    cache = mxfp_paged_cache_views(raw[offset:], blocks, heads, dim, dim, block_size, page_stride_bytes=pitch)[3]
+    expected = raw.cpu()
+    expected_cache = mxfp_paged_cache_views(
+        expected[offset:], blocks, heads, dim, dim, block_size, page_stride_bytes=pitch
+    )[3]
+
+    slots = torch.arange(tokens, dtype=torch.int64) + block_size + 63
+    slots[-1] = -1
+    scale_a = torch.arange(heads * dim, dtype=torch.int32).remainder(7).add(117).to(torch.uint8)
+    scale_b = scale_a + 3
+    # The slot buffer can be noncontiguous even when all cache pages share one pool.
+    device_slots = torch.empty((tokens, 2), dtype=torch.int64, device="npu")[:, 1]
+    device_slots.copy_(slots)
+    device_scale = scale_a.npu()
+
+    def write_reference(active_slots, scale):
+        for page, pair in {(s // block_size, s % block_size // 64) for s in active_slots.tolist() if s >= 0}:
+            expected_cache[page, :, :, pair, :, :].copy_(
+                scale.reshape(heads, dim // 16, 16, 1).expand(heads, dim // 16, 16, 2)
+            )
+
+    scatter_v_scales(device_scale, cache, device_slots)
+    write_reference(slots, scale_a)
+    torch.testing.assert_close(raw.cpu(), expected, rtol=0, atol=0)
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        scatter_v_scales(device_scale, cache, device_slots)
+    new_slots = torch.where(slots >= 0, slots + 5 * block_size, slots)
+    device_slots.copy_(new_slots)
+    device_scale.copy_(scale_b)
+    graph.replay()
+    write_reference(new_slots, scale_b)
+    torch.testing.assert_close(raw.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(
