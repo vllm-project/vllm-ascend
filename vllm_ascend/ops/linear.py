@@ -418,23 +418,20 @@ class AscendRowParallelLinear(RowParallelLinear):
 
         return super().forward(input_)
 
-    def try_forward_into(self, x: torch.Tensor, out: torch.Tensor) -> bool:
-        """Try to write a plain BF16 projection into a separate output buffer.
+    def try_forward_into(self, x: torch.Tensor, out: torch.Tensor, *, allow_plain_out: bool = True) -> bool:
+        """Try to write a BF16 projection into a separate output buffer.
 
         Return False without writing if the caller needs the regular forward path.
         The caller selects a supported hardware path and supplies an output
-        buffer that does not alias x or weight.
+        buffer that does not alias x or weight. Set allow_plain_out to False
+        to restrict direct writes to custom adapters that opt in.
         """
-        if (
-            type(self) is not AscendRowParallelLinear
-            or type(self.quant_method) is not AscendUnquantizedLinearMethod
-            or self.custom_op is not None
-            or not self.input_is_parallel
-            or (self.reduce_results and self.tp_size > 1)
-            or self.bias is not None
-            or not self.return_bias
-            or self.out_dtype is not None
-        ):
+        if type(self) is not AscendRowParallelLinear:
+            return False
+
+        custom_op = self.custom_op
+        can_write_out = allow_plain_out if custom_op is None else getattr(custom_op, "supports_output_buffer", False)
+        if can_write_out is not True:
             return False
 
         # Direct dispatch bypasses the ordinary module call.
@@ -445,13 +442,29 @@ class AscendRowParallelLinear(RowParallelLinear):
             or module._global_forward_hooks
             or module._global_forward_pre_hooks
             or "forward" in vars(self)
-            or "apply" in vars(self.quant_method)
             or self._compiled_call_impl is not None
             or torch.is_grad_enabled()
             or torch.is_autocast_enabled("npu")
         ):
             return False
 
+        if custom_op is not None:
+            projected, _ = custom_op.apply_impl(x, out)
+            if projected is not out:
+                raise RuntimeError("The custom linear op must return the supplied output buffer")
+            return True
+
+        # Raw matmul bypasses the linear method and its output handling.
+        if (
+            type(self.quant_method) is not AscendUnquantizedLinearMethod
+            or "apply" in vars(self.quant_method)
+            or self.bias is not None
+            or not self.return_bias
+            or self.out_dtype is not None
+            or not self.input_is_parallel
+            or (self.reduce_results and self.tp_size > 1)
+        ):
+            return False
         weight = self.weight
         if not (
             x.device.type == "npu"
