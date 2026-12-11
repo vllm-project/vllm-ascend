@@ -1,6 +1,6 @@
 # HY4 Flash 最小执行适配
 
-这份适配只提供普通自回归文本执行入口，作为分步适配的基础。目标是 Ascend 950DT、Model Runner V2、128×128 block-FP8 或 ModelSlim W4A8/W4A4 权重及 BF16 KV Cache。投机推理、PD 分离、ACLGraph 和性能优化另行引入。
+这份适配默认提供普通自回归文本执行入口，作为分步适配的基础。目标是 Ascend 950DT、Model Runner V2、128×128 block-FP8 或 ModelSlim W4A8/W4A4 权重及 BF16 KV Cache。DFly 运行时、PD 分离、ACLGraph 和性能优化另行引入。
 
 当前为实验性的短文本执行版本。功能冒烟不能替代完整模型精度和性能测试。
 
@@ -14,6 +14,7 @@
 - 公共 Engram 校验仅增加 HY4 架构分支，同机 DP 共享使用 HY4 自身加载逻辑；其他模型继续执行原校验。
 - eager 执行中的稳定表映射可直接复用 UVA 查表。INT8 表保留 CPU 按组反量化；不将 INT8 误发到 BF16 UVA 算子。共享表仍需 `--engram-config` 显式指定 `dp_shared_memory=true` 和同机 DP > 1。
 - VL 权重架构仅接通纯文本入口，图片和视频输入需要关闭。
+- 给独立 DFly 运行时暴露公共 cache-only KV 视图和逐 token Top-K 快照；不新增 KV 分配器或改变普通 attention 的数学计算。
 
 注意力按请求使用小查询块计算，IndexPool 从已缓存的 token key 重建分组。该基线保留完整历史，未实现滑窗回收或增量选页，长输入的速度和临时内存仍需真机检查。
 
@@ -59,4 +60,16 @@ W4 权重沿用同一模板，替换模型目录并添加 `--quantization ascend
 | BF16 UVA / INT8 分组反量化算子 | 真机 15 项通过 |
 | 全模型精度与吞吐 | 待验证，不沿用完整功能 PR 的结果 |
 | 128K 输入和 C32 | 待验证 |
-| 图片、视频、投机推理、PD、ACLGraph | 本次范围外 |
+| 图片、视频、PD、ACLGraph | 本次范围外 |
+
+## 与独立 DFly 运行时组合
+
+安装 [DFly PR #25715](https://github.com/vllm-project/vllm-ascend/pull/25715) 后，可在上述 ModelSlim 启动模板增加：
+
+```bash
+--speculative-config '{"method":"dfly","num_speculative_tokens":5,"enforce_eager":true}'
+```
+
+两端代码组合仍使用 colocated TP4+EP4、BF16 KV 和 eager。模型侧将公共缓存几何及本次目标推理的完整 Top-K 行提供给 draft，并在读取 embedding 前处理异步验证中已废弃的负 token 槽位。DFly 的配置、权重加载、提议和采样由独立运行时处理；这里不复制它的实现。
+
+该组合的真机冒烟及草拟、采信计数记录在两个 PR 中。长上下文、多请求、完整数据集精度、PD 和 ACLGraph 不由短回复验证覆盖。
