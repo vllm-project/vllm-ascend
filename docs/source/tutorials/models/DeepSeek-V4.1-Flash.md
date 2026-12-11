@@ -868,7 +868,10 @@ that includes that change to get the optimization with the same serving flags.
 
     Add `--attention-backend FLASHMLA_MEGA_ATTN_DSV41` to both the Prefill and
     Decode commands. This selects the FlashMLA attention implementation and its
-    packed KV layout for the target model. Use block size 128 and
+    packed KV layout for the target model. vLLM groups the cache layers and plans
+    their placement in a block-outermost layout on Ascend 950. Use `--block-size 128`
+    for main KV and the indexer. Target and DSpark sliding-window caches use
+    32-token pages with the same 128-token attention window. Use
     `TP=PP=PCP=DCP=1`, with sequence parallelism disabled and the eight-group
     MXFP8 output projection. Provision the external Ascend FlashMLA and
     DeepGEMM wheels, their TileLang and TileKernels runtime dependencies,

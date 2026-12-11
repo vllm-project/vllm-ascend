@@ -408,6 +408,80 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
     torch.testing.assert_close(backing, expected)
 
 
+@pytest.mark.parametrize("packed,flashmla", [(True, False), (False, False), (False, True)])
+def test_v41_planner_keeps_ascend_groups_outside_a5_flashmla(runtime, monkeypatch, packed, flashmla):
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    runtime.attention_config.backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 if flashmla else None
+    monkeypatch.setattr("vllm_ascend.core.kv_cache_config_builder.uses_a5_packed_cache", lambda: packed)
+    specs = collect_specs(runtime)
+    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False)
+    assert [list(get_group_layer_layouts(g)) for g in groups] == [
+        list(g.kv_cache_specs) for g in group_cache_specs(specs)
+    ]
+
+
+def test_flashmla_uses_upstream_cache_plan(runtime, monkeypatch):
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLASWABackend
+    from vllm_ascend.worker.v2 import attn_utils
+
+    runtime.attention_config.backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+    runtime.model_config.supports_kv_cache_grouping = False
+    runtime.cache_config.block_size = 128
+    layout = FlashMLASWABackend.supported_kv_cache_layouts()[0]
+    assert layout is KVCacheLayout.BLHNC
+    runtime.cache_config.get_resolved_kv_cache_layout = lambda: layout
+    monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: True)
+
+    monkeypatch.setattr("vllm_ascend.core.kv_cache_config_builder.uses_a5_packed_cache", lambda: True)
+
+    prefix = "model.layers.2.self_attn."
+    specs = {
+        prefix + "long_kv_cache": make_mla_cache_spec(
+            block_size=128, head_size=512, compress_ratio=2, use_flashmla=True
+        ),
+        prefix + "indexer.k_cache": make_index_cache_spec(block_size=128, head_size=128, compress_ratio=2),
+        prefix + "swa_cache": make_swa_cache_spec(
+            block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="auto", use_flashmla=True
+        ),
+    }
+    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    upstream = DefaultKVCacheConfigBuilder()
+    ascend = AscendKVCacheConfigBuilder()
+    groups = ascend.get_kv_cache_groups(runtime, inputs, resolve_dcp_interleave=False)
+    expected_groups = upstream.get_kv_cache_groups(runtime, inputs)
+    assert groups == expected_groups
+    actual = ascend.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
+    expected = upstream.get_kv_cache_config_from_groups(runtime, expected_groups, num_blocks=3)
+    assert actual.kv_cache_tensors == expected.kv_cache_tensors
+    assert (
+        kv_cache_planning._pool_bytes_per_block_from_builder(ascend, runtime, groups)
+        == expected.kv_cache_tensors[0].size // 3
+    )
+
+    # The indexer's scale plane and the long KV page both live inside a
+    # physical block. A write to the next block must use the planner's stride.
+    layers = {name: DeepseekV41CacheLayer(runtime, name, spec) for name, spec in specs.items()}
+    runtime.model_config.hf_text_config.model_type = "deepseek_v41_text"
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    block_sizes = [next(iter(get_group_layer_layouts(group).values())).block_size for group in groups]
+    caches = attn_utils.allocate_kv_cache_main(actual, torch.device("cpu"), layout, block_sizes)
+    long_kv = caches[prefix + "long_kv_cache"]
+    key, scales = caches[prefix + "indexer.k_cache"]
+    long_kv.zero_()
+    key.zero_()
+    scales.zero_()
+    scales[1].fill_(7)
+    assert torch.all(scales[1] == 7)
+    assert not any(t.count_nonzero() for t in (long_kv, key, scales[0], scales[2]))
+
+
 def test_production_layout_matches_design(config, runtime):
     runtime.cache_config.block_size = 128
     specs = build_v41_cache_specs(SimpleNamespace(**(vars(config) | {"head_dim": 512, "index_head_dim": 128})), runtime)
