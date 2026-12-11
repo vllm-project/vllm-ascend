@@ -52,6 +52,7 @@ def _build_speculator(
         self.candidate_sampler = dflash2_spec.CandidateSampler(max_num_reqs, num_speculative_steps, top_k, device)
 
     vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=4096),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1,
             data_parallel_size=1,
@@ -59,7 +60,7 @@ def _build_speculator(
             enable_eplb=False,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
-        )
+        ),
     )
     with patch.object(dflash2_spec.DFlash2Speculator, "__init__", fake_base_init):
         return AscendDMTP2Speculator(vllm_config, torch.device("cpu"))
@@ -125,7 +126,6 @@ def test_propose_t1_uses_pinned_prepare_prefill_inputs():
     )
     speculator.block_tables = SimpleNamespace(slot_mappings=torch.zeros(1, num_tokens, dtype=torch.int64))
     speculator.kv_cache_config = object()
-    speculator.max_model_len = 4096
     speculator.draft_is_prefilling = torch.zeros(num_reqs, dtype=torch.bool)
     speculator._group_causal = False
     speculator._build_attn_metadata = MagicMock(return_value={})
@@ -198,7 +198,7 @@ def test_dummy_run_profiles_t1_before_draft_without_kv(is_profile):
         num_tokens_after_padding=6,
         input_ids=torch.tensor([10, 11, 12, 13, 14, 0]),
         positions=torch.tensor([0, 1, 0, 1, 2, 0]),
-        query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
+        logits_indices=torch.tensor([1, 4], dtype=torch.int32),
     )
     final_hidden = torch.tensor([[0, 0], [1, 8], [0, 0], [0, 0], [9, 2], [0, 0]], dtype=torch.float32)
     trunk_hidden = torch.zeros_like(final_hidden)
