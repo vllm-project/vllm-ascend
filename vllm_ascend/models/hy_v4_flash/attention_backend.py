@@ -110,6 +110,34 @@ class FlashAttentionBackend(CacheOnlyAttentionBackend):
     def get_impl_cls():
         return FlashAttentionImpl
 
+    @staticmethod
+    def allocate_kv_cache(config, device, allocate, *, vllm_config):
+        """Use vLLM's allocator without changing the packed C8 page contract."""
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+        from vllm.v1.worker.utils import allocate_kv_cache
+
+        from vllm_ascend.ascend_config import KVPPConfig
+        from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+            get_layerwise_reuse_layout,
+        )
+
+        from .config import validate_packed_cache_layout
+
+        if KVPPConfig.from_vllm_config(vllm_config).size != 1:
+            return None
+        if get_layerwise_reuse_layout(config) is not None:
+            return None
+        specs = {
+            name: spec for group in config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
+        }
+        validate_packed_cache_layout(config, specs)
+        return allocate_kv_cache(config, device, KVCacheLayout.LBHNC, allocate=allocate)
+
+    @staticmethod
+    def reshape_kv_cache(raw_cache, spec, num_blocks):
+        return raw_cache.view(spec.dtype).view(num_blocks, spec.num_kv_heads, spec.block_size, spec.head_size)
+
 
 class FlashAttentionImpl(CacheOnlyAttentionImpl):
     @staticmethod

@@ -11,7 +11,7 @@ from vllm.config import CUDAGraphMode
 from vllm.logger import logger as graph_logger
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.triton_utils import triton
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 
 from vllm_ascend.ascend_forward_context import enable_read_only_prefill_mc2_mask
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
@@ -31,6 +31,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.prepare import (
     _target_embedding_prepare_kernel as _target_embedding_prepare_kernel,
 )
 from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding
+from vllm_ascend.target_prep_masks import mask_write_host_scope
 from vllm_ascend.utils import lmhead_tp_enable
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
@@ -296,6 +297,7 @@ class FlashAclGraphManager(ModelAclGraphManager):
         graph = self.graphs.get(desc)
         return isinstance(graph, UpdatableGraph) and not graph.tasks and not graph.provider_sizes
 
+    @mask_write_host_scope
     def run_fullgraph(self, desc):
         short_graph = getattr(self, "_short_graphs", {}).get(desc)
         state = self.model_runner.model_state
@@ -318,6 +320,12 @@ class FlashAclGraphManager(ModelAclGraphManager):
             desc.num_tokens,
         )
         return output
+
+    def _updatable_graph_replay(self, desc, attn_metadata):
+        graph = self.graphs[desc]
+        if isinstance(graph, UpdatableGraph) and not graph.tasks and not graph.provider_sizes:
+            return ModelCudaGraphManager.run_fullgraph(self, desc)
+        return super()._updatable_graph_replay(desc, attn_metadata)
 
     def _can_replay_short_graph(self, metadata):
         if not isinstance(metadata, dict):
@@ -600,16 +608,31 @@ class FlashModelState(AscendModelState):
                 for embedding in self._engram_embeddings
             )
 
-    def create_prefill_batch_preparer(self, max_num_reqs, device, padding):
-        if type(self) is FlashModelState and uses_eager_prefill_fusions(self.vllm_config):
-            from .prefill import FlashPrefill
+    def create_batch_preparer(self, runner):
+        from .prefill import FlashInputPreparer
 
-            enable_read_only_prefill_mc2_mask()
-            return FlashPrefill(max_num_reqs, device, padding)
-        return None
+        if type(self) is FlashModelState and (self._use_prefill_fusions or self._decode_optimizations):
+            if self._use_prefill_fusions:
+                enable_read_only_prefill_mc2_mask()
+            self._input_preparer = FlashInputPreparer(runner)
+        else:
+            self._input_preparer = None
+        return self._input_preparer
+
+    def add_request(self, req_index, new_req_data):
+        super().add_request(req_index, new_req_data)
+        preparer = getattr(self, "_input_preparer", None)
+        if preparer is not None:
+            preparer.forget_request(new_req_data.req_id)
+
+    def remove_request(self, req_id):
+        super().remove_request(req_id)
+        preparer = getattr(self, "_input_preparer", None)
+        if preparer is not None:
+            preparer.forget_request(req_id)
 
     def _prepare_prefill_inputs(self, input_batch: "AscendInputBatch", req_states):
-        prefill = cast(HY4PrefillInputs, input_batch.prepared_prefill)
+        prefill = cast(HY4PrefillInputs, getattr(input_batch, "prepared_prefill", None))
         rope_positions = prefill.rope_positions if prefill is not None else None
         if rope_positions is None:
             inputs = super().prepare_inputs(input_batch, req_states)
@@ -645,10 +668,11 @@ class FlashModelState(AscendModelState):
             hidden_states = self._flash_model.finish_hidden_states(hidden_states)
         return super().compute_sample_logits(hidden_states)
 
-    def can_skip_decode_cpu_length_wait(self, batch, desc, manager):
+    def can_skip_decode_cpu_length_wait(self, batch, desc, manager, *, known_lengths=None):
         # Prompt lengths and completed-prefill state are exact scheduler data;
         # they do not depend on acceptance counts from the last target step.
-        # Limit the first candidate to long prompts on the audited DFly path.
+        # A consumed snapshot is a lower bound for later pure Decode steps.
+        # Request add/remove hooks discard it on preemption, resume and slot reuse.
         if (
             not self._decode_optimizations
             or self.kvpp_is_dummy_run
@@ -660,15 +684,25 @@ class FlashModelState(AscendModelState):
         ):
             return False
         short_limit = getattr(manager, "_short_limit", None)
-        return (
+        lengths = known_lengths or {}
+        eligible = (
             short_limit is not None
-            and all(length > short_limit for length in batch.prefill_len_np)
+            and all(
+                max(prefill, lengths.get(req_id, 0)) > short_limit
+                for req_id, prefill in zip(batch.req_ids, batch.prefill_len_np, strict=True)
+            )
             and all(done >= length for done, length in zip(batch.num_computed_prefill_tokens_np, batch.prefill_len_np))
             and manager.has_device_length_only_graph(desc)
         )
+        if eligible:
+            graph_logger.info_once(
+                "HY4 FULL Decode uses device lengths after confirmed history exceeds the short-graph limit; "
+                "CPU snapshot production remains active."
+            )
+        return eligible
 
     def _prepare_attn_metadata(self, input_batch, cudagraph_mode, *args, **kwargs):
-        self._skip_decode_cpu_length_wait = getattr(input_batch, "hy4_skip_cpu_length_wait", False)
+        self._skip_decode_cpu_length_wait = getattr(input_batch, "skip_cpu_length_wait", False)
         self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL
         if (
             self._decode_optimizations
@@ -681,10 +715,12 @@ class FlashModelState(AscendModelState):
         return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
-        req_states = getattr(input_batch, "hy4_engram_req_states", None)
-        if req_states is None:
+        preparer = getattr(self, "_input_preparer", None)
+        if preparer is None:
             return self._prepare_attn_metadata(input_batch, cudagraph_mode, *args, **kwargs)
-        return self.prepare_attn_with_engram(input_batch, req_states, cudagraph_mode, *args, **kwargs)
+        return self.prepare_attn_with_engram(
+            input_batch, preparer.model_runner.req_states, cudagraph_mode, *args, **kwargs
+        )
 
     def prepare_attn_with_engram(self, input_batch, req_states, cudagraph_mode, *args, **kwargs):
         """Overlap native CPU lookup with metadata, then join on the caller stream."""
@@ -755,7 +791,7 @@ class FlashModelState(AscendModelState):
         input_ids = input_batch.input_ids[:num_tokens]
         self.execute_mm_encoder(scheduled_encoder_inputs)
         mm_embeds, is_mm_embed = self.gather_mm_embeddings(input_batch)
-        prefill = cast(HY4PrefillInputs, input_batch.prepared_prefill)
+        prefill = cast(HY4PrefillInputs, getattr(input_batch, "prepared_prefill", None))
         indices = prefill.vocab_indices if prefill is not None else None
         needs_mm_token_mask = is_mm_embed is not None and getattr(self.model, "_has_oov_mm_tokens", False)
         if indices is not None and not mm_embeds and not needs_mm_token_mask:
@@ -792,7 +828,10 @@ class FlashModelState(AscendModelState):
             and self.model.token_lookback_depth > 0
             and input_batch.num_tokens_after_padding > 0
             and self.rope_state is not None
-            and (input_batch.prepared_prefill is None or input_batch.prepared_prefill.lookback_token_ids is None)
+            and (
+                getattr(input_batch, "prepared_prefill", None) is None
+                or input_batch.prepared_prefill.lookback_token_ids is None
+            )
             # Original RopeState launches once for every mapping entry, while
             # hash uses num_reqs. Fall back if those scopes differ (padding).
             and input_batch.idx_mapping.ndim == 1
@@ -820,7 +859,7 @@ class FlashModelState(AscendModelState):
         depth = self.model.token_lookback_depth
         if depth == 0:
             return {}
-        prefill = input_batch.prepared_prefill
+        prefill = getattr(input_batch, "prepared_prefill", None)
         history = prefill.lookback_token_ids if prefill is not None else None
         if history is not None:
             return {"lookback_token_ids": history}

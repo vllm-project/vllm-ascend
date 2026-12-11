@@ -550,7 +550,14 @@ def test_packed_cache_uses_upstream_views_and_preserves_overlays(monkeypatch, dt
     monkeypatch.setattr(
         attn_utils,
         "_resolve_cache_attention_groups",
-        lambda *args: ({}, {"alias": "a"}, [SimpleNamespace(kv_cache_spec=spec) for spec in (full, sliding)]),
+        lambda *args: (
+            {},
+            {"alias": "a"},
+            [
+                SimpleNamespace(kv_cache_spec=spec, backend=attention_backend.FlashAttentionBackend)
+                for spec in (full, sliding)
+            ],
+        ),
     )
     views = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [4, 4])
     assert views["alias"] is views["a"]

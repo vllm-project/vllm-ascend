@@ -50,7 +50,7 @@ def _make_runner(*args, **kwargs):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.model = torch.nn.Module()
     runner._is_diffusion_gemma = False
-    runner._prefill_batch_preparer = None
+    runner._batch_preparer = None
     runner.ascend_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
@@ -1598,16 +1598,18 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     assert runner.eplb == "eplb"
     assert runner.req_states == "req"
     assert runner.input_buffers == input_buffers
-    assert runner._prefill_batch_preparer is None
+    assert runner._batch_preparer is None
     if hy4_prefill:
         from vllm_ascend.models.hy_v4_flash.model_state import FlashModelState
 
         runner.model_state = FlashModelState.__new__(FlashModelState)
         runner.model_state.vllm_config = vllm_config
+        runner.model_state._use_prefill_fusions = True
+        runner.model_state._decode_optimizations = False
     else:
         runner.model_state = object()
-    runner._init_prefill_batch_preparer()
-    assert (runner._prefill_batch_preparer is not None) is hy4_prefill
+    runner._init_batch_preparer()
+    assert (runner._batch_preparer is not None) is hy4_prefill
     assert runner.speculator is None
     assert runner.pd_dspark_aux_layer_ids == ()
     assert runner._dspark_prefill_progress == {}
@@ -2165,12 +2167,9 @@ def test_prepare_inputs_common_path(engram):
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
+    assert not hasattr(out, "hy4_engram_req_states")
     if not vllm_version_is("0.34.0"):
         assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
-    if engram:
-        assert out.hy4_engram_req_states is runner.req_states
-    else:
-        assert not hasattr(out, "hy4_engram_req_states")
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
 

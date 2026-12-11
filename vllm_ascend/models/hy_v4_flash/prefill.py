@@ -2,6 +2,7 @@
 """HY4 eager Prefill batch preparation."""
 
 from dataclasses import dataclass
+from weakref import ref
 
 import numpy as np
 import torch
@@ -16,7 +17,8 @@ from vllm_ascend.ops.triton.hy_v4_flash.prefill import (
 from vllm_ascend.ops.triton.hy_v4_flash.prefill import _load_block_table_ptr as _load_block_table_ptr
 from vllm_ascend.ops.triton.hy_v4_flash.prefill import _prefill_slot_mappings as _prefill_slot_mappings
 from vllm_ascend.ops.triton.hy_v4_flash.prefill import _prepare_prefill_row as _prepare_prefill_row
-from vllm_ascend.worker.v2.input_batch import PreparedPrefillInputs
+from vllm_ascend.target_prep_masks import mask_write_host_scope, try_prepare_positions_with_padding
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 
 def prepare_hy4_prefill_inputs(
@@ -125,10 +127,104 @@ def prepare_hy4_prefill_inputs(
 
 
 @dataclass
-class HY4PrefillInputs(PreparedPrefillInputs):
+class HY4PrefillInputs:
+    logits_indices: torch.Tensor
+    lookback_token_ids: torch.Tensor | None
+    attention_inputs: tuple[tuple[torch.Tensor, ...], torch.Tensor] | None
     rope_positions: torch.Tensor | None
     vocab_indices: torch.Tensor | None
     text_vocab_embeddings: bool = False
+
+
+@dataclass
+class HY4InputBatch(AscendInputBatch):
+    prepared_prefill: HY4PrefillInputs | None = None
+    skip_cpu_length_wait: bool = False
+
+
+class FlashInputPreparer:
+    """Own HY4 input policy while the runner retains the common preparation order."""
+
+    input_batch_cls = HY4InputBatch
+
+    def __init__(self, runner):
+        self._runner = ref(runner)
+        self.known_lengths: dict[str, int] = {}
+        self.prefill = None
+        if getattr(runner.model_state, "_use_prefill_fusions", False):
+            self.prefill = FlashPrefill(runner.max_num_reqs, runner.device, runner.input_buffers.is_padding)
+
+    @property
+    def model_runner(self):
+        runner = self._runner()
+        if runner is None:
+            raise RuntimeError("HY4 input preparer outlived its model runner")
+        return runner
+
+    def forget_request(self, req_id):
+        self.known_lengths.pop(req_id, None)
+
+    def observe_cpu_lengths(self, batch, cached_req_ids):
+        """Remember only snapshots whose event the caller has already consumed."""
+        lengths = self.model_runner.req_states.num_computed_tokens_cpu.numpy()[batch.idx_mapping_np]
+        cached = set(cached_req_ids)
+        self.known_lengths.update(
+            (req_id, int(length)) for req_id, length in zip(batch.req_ids, lengths, strict=True) if req_id in cached
+        )
+
+    def can_skip_cpu_length_wait(self, batch, desc):
+        runner = self.model_runner
+        spec = runner.speculative_config
+        if (
+            spec is None
+            or (getattr(spec, "custom_method", None) or spec.method) != "dfly"
+            or runner.speculator is None
+            or runner.sync_spec_pp_cpu_counts
+            or runner.use_pp
+            or runner.pcp_manager is not None
+            or runner.dcp_size != 1
+            or runner.adaptive_verification is not None
+            or runner.ascend_config.sparse_kv_offload_config.enabled
+            or self.prefill is not None
+            or desc.cg_mode != CUDAGraphMode.FULL
+            or batch.has_prefill
+        ):
+            return False
+        computed = runner.req_states.num_computed_tokens_np[batch.idx_mapping_np]
+        if not np.all(computed >= batch.prefill_len_np):
+            return False
+        for req_id, upper_bound in zip(batch.req_ids, computed, strict=True):
+            if upper_bound < self.known_lengths.get(req_id, 0):
+                self.forget_request(req_id)
+        return runner.model_state.can_skip_decode_cpu_length_wait(
+            batch, desc, runner.cudagraph_manager, known_lengths=self.known_lengths
+        )
+
+    def get_logits_metadata(self, num_reqs):
+        if self.prefill is not None and num_reqs <= self.prefill.local_positions.numel():
+            return self.prefill.logit_offsets[: num_reqs + 1], self.prefill.local_positions[:num_reqs]
+        return None
+
+    def prepare_batch(self, *args, **kwargs):
+        return None if self.prefill is None else self.prefill.prepare_batch(*args, **kwargs)
+
+    @mask_write_host_scope
+    def prepare_positions(self, *args):
+        return try_prepare_positions_with_padding(*args)
+
+    def get_padding_mask(self, num_tokens, num_tokens_after_padding):
+        if self.prefill is not None and num_tokens == num_tokens_after_padding <= self.prefill.no_padding.numel():
+            return self.prefill.no_padding[:num_tokens]
+        return None
+
+    def finish_batch(self, batch, prepared, skip_cpu_length_wait):
+        batch.prepared_prefill = prepared
+        batch.skip_cpu_length_wait = skip_cpu_length_wait
+
+    @staticmethod
+    def get_attention_inputs(batch):
+        prepared = getattr(batch, "prepared_prefill", None)
+        return prepared.attention_inputs if prepared is not None else None
 
 
 class FlashPrefill:

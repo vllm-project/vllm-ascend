@@ -22,6 +22,7 @@ from vllm_ascend.models.hy_v4_flash import config as flash_config
 from vllm_ascend.models.hy_v4_flash import model_state as runtime
 from vllm_ascend.models.hy_v4_flash.model_state import FlashAclGraphManager as Manager
 from vllm_ascend.models.hy_v4_flash.model_state import FlashModelState as State
+from vllm_ascend.models.hy_v4_flash.prefill import FlashInputPreparer
 from vllm_ascend.target_prep_masks import _enabled, mask_write_host_scope
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner as Runner
@@ -80,7 +81,6 @@ def setup():
     runner.dcp_size = 1
     runner.adaptive_verification = None
     runner.ascend_config = NS(sparse_kv_offload_config=NS(enabled=False))
-    runner._prefill_batch_preparer = None
     runner.model_state = state
     runner.cudagraph_manager = manager
     runner.req_states = NS(num_computed_tokens_np=np.array([131091, 131092]), req_id_to_index={"a": 1, "b": 0})
@@ -88,29 +88,30 @@ def setup():
     runner.input_buffers = NS(seq_lens_cpu=np.zeros(2, dtype=np.int32))
     runner.input_buffers.seq_lens_np = runner.input_buffers.seq_lens_cpu
     runner._can_skip_spec_cpu_length_sync = lambda: False
+    runner._batch_preparer = FlashInputPreparer(runner)
     return runner, state, manager, batch, desc
 
 
 def test_accepts_only_captured_device_length_graph():
     r, _, m, b, d = setup()
-    assert r._can_skip_decode_cpu_length_wait(b, d)
+    assert r._batch_preparer.can_skip_cpu_length_wait(b, d)
     m.graphs[d].tasks.append(object())
-    assert not r._can_skip_decode_cpu_length_wait(b, d)
+    assert not r._batch_preparer.can_skip_cpu_length_wait(b, d)
     m.graphs[d] = Graph(providers={"cpu_length": 1})
-    assert not r._can_skip_decode_cpu_length_wait(b, d)
+    assert not r._batch_preparer.can_skip_cpu_length_wait(b, d)
     m.graphs[d] = object()
-    assert not r._can_skip_decode_cpu_length_wait(b, d)
+    assert not r._batch_preparer.can_skip_cpu_length_wait(b, d)
     m.graphs.clear()
-    assert not r._can_skip_decode_cpu_length_wait(b, d)
+    assert not r._batch_preparer.can_skip_cpu_length_wait(b, d)
 
 
 def test_custom_method_normalization_and_legacy_dfly():
     r, _, _, b, d = setup()
-    assert r._can_skip_decode_cpu_length_wait(b, d)
+    assert r._batch_preparer.can_skip_cpu_length_wait(b, d)
     r.speculative_config = NS(method="dfly")
-    assert r._can_skip_decode_cpu_length_wait(b, d)
+    assert r._batch_preparer.can_skip_cpu_length_wait(b, d)
     r.speculative_config = NS(method="draft_model", custom_method="other")
-    assert not r._can_skip_decode_cpu_length_wait(b, d)
+    assert not r._batch_preparer.can_skip_cpu_length_wait(b, d)
 
 
 @pytest.mark.parametrize(
@@ -121,14 +122,13 @@ def test_custom_method_normalization_and_legacy_dfly():
         ("pcp_manager", object()),
         ("dcp_size", 2),
         ("adaptive_verification", object()),
-        ("_prefill_batch_preparer", object()),
         ("speculator", None),
     ],
 )
 def test_runner_fallbacks(field, value):
     r, _, _, b, d = setup()
     setattr(r, field, value)
-    assert not r._can_skip_decode_cpu_length_wait(b, d)
+    assert not r._batch_preparer.can_skip_cpu_length_wait(b, d)
 
 
 def test_phase_and_short_prompt_fallbacks():
@@ -140,13 +140,73 @@ def test_phase_and_short_prompt_fallbacks():
     ]:
         old = getattr(b, field)
         setattr(b, field, value)
-        assert not r._can_skip_decode_cpu_length_wait(b, d)
+        assert not r._batch_preparer.can_skip_cpu_length_wait(b, d)
         setattr(b, field, old)
     d = replace(d, cg_mode=CUDAGraphMode.NONE)
-    assert not r._can_skip_decode_cpu_length_wait(b, d)
+    assert not r._batch_preparer.can_skip_cpu_length_wait(b, d)
     d = replace(d, cg_mode=CUDAGraphMode.FULL)
     s.kvpp_is_dummy_run = True
-    assert not r._can_skip_decode_cpu_length_wait(b, d)
+    assert not r._batch_preparer.can_skip_cpu_length_wait(b, d)
+
+
+def test_short_prompt_uses_only_confirmed_history_to_select_device_lengths():
+    runner, _, manager, batch, desc = setup()
+    batch.prefill_len_np = np.array([256, 256])
+    batch.num_computed_prefill_tokens_np = batch.prefill_len_np.copy()
+    runner.req_states.num_computed_tokens_np[:] = 20000
+    preparer = runner._batch_preparer
+    # The optimistic scheduler counts must not promote a short request.
+    assert not preparer.can_skip_cpu_length_wait(batch, desc)
+    exact = np.array([2048, 2049])
+    runner.req_states.num_computed_tokens_cpu = NS(numpy=lambda: exact)
+    preparer.observe_cpu_lengths(batch, batch.req_ids)
+    assert not preparer.can_skip_cpu_length_wait(batch, desc)
+    exact[:] = [2049, 2050]
+    preparer.observe_cpu_lengths(batch, batch.req_ids)
+    assert preparer.can_skip_cpu_length_wait(batch, desc)
+    # A later host-update provider still forces synchronization.
+    manager.graphs[desc].provider_sizes = {"cpu_length": 1}
+    assert not preparer.can_skip_cpu_length_wait(batch, desc)
+
+
+def test_non_cached_rows_and_rollback_do_not_reuse_confirmed_history():
+    runner, _, _, batch, desc = setup()
+    batch.prefill_len_np = np.array([256, 256])
+    batch.num_computed_prefill_tokens_np = batch.prefill_len_np.copy()
+    preparer = runner._batch_preparer
+    preparer.observe_cpu_lengths(batch, ["a"])
+    assert set(preparer.known_lengths) == {"a"}
+    assert not preparer.can_skip_cpu_length_wait(batch, desc)
+    preparer.observe_cpu_lengths(batch, batch.req_ids)
+    assert preparer.can_skip_cpu_length_wait(batch, desc)
+    runner.req_states.num_computed_tokens_np[1] = 256
+    assert not preparer.can_skip_cpu_length_wait(batch, desc)
+    assert "a" not in preparer.known_lengths
+
+
+@pytest.mark.parametrize("lifecycle", ["add", "remove"])
+def test_request_lifecycle_discards_confirmed_length(lifecycle, monkeypatch):
+    runner, state, _, batch, desc = setup()
+    batch.prefill_len_np = np.array([256, 256])
+    batch.num_computed_prefill_tokens_np = batch.prefill_len_np.copy()
+    preparer = runner._batch_preparer
+    state._input_preparer = preparer
+    preparer.known_lengths.update(a=4096, b=4096)
+    assert preparer.can_skip_cpu_length_wait(batch, desc)
+    if lifecycle == "add":
+        monkeypatch.setattr(AscendModelState, "add_request", lambda *args: None)
+        state.add_request(1, NS(req_id="a"))
+    else:
+        monkeypatch.setattr(AscendModelState, "remove_request", lambda *args: None)
+        state.remove_request("a")
+    assert "a" not in preparer.known_lengths
+    assert not preparer.can_skip_cpu_length_wait(batch, desc)
+
+
+def test_prefill_preparer_never_skips_cpu_lengths():
+    runner, _, _, batch, desc = setup()
+    runner._batch_preparer.prefill = object()
+    assert not runner._batch_preparer.can_skip_cpu_length_wait(batch, desc)
 
 
 @pytest.mark.parametrize("rejected", [0, 1, 3, 5])
@@ -171,14 +231,14 @@ def test_skip_then_eager_consumes_latest_snapshot_with_reordered_requests(reject
     r.num_computed_tokens_cpu = Snapshot()
     r.num_computed_tokens_event = NS(synchronize=synchronize)
     scheduler = NS(num_scheduled_tokens={"a": 6, "b": 6}, scheduled_cached_reqs=NS(req_ids=["a", "b"]))
-    assert r._can_skip_decode_cpu_length_wait(b, d)
+    assert r._batch_preparer.can_skip_cpu_length_wait(b, d)
     r._update_seq_lens_cpu(scheduler, b, skip_wait=True)
     assert not waits and not copies
     np.testing.assert_array_equal(r.input_buffers.seq_lens_cpu, [131098, 131097])
     # Return to eager/mixed with a newer rejection-corrected snapshot. The
     # retained producer/event must be consumed before any exact CPU length.
     d = replace(d, cg_mode=CUDAGraphMode.NONE)
-    assert not r._can_skip_decode_cpu_length_wait(b, d)
+    assert not r._batch_preparer.can_skip_cpu_length_wait(b, d)
     b.req_ids = ["b", "a"]
     b.idx_mapping_np = np.array([0, 1])
     r._update_seq_lens_cpu(scheduler, b)
@@ -220,7 +280,8 @@ def test_prepare_attn_forwards_current_batch_state(has_requests):
     state = make_state()
     callback = Mock(return_value="prepared")
     current = object()
-    batch = NS(hy4_engram_req_states=current) if has_requests else NS()
+    batch = NS()
+    state._input_preparer = NS(model_runner=NS(req_states=current)) if has_requests else None
     expected: tuple[object, ...]
     if has_requests:
         state.prepare_attn_with_engram = callback
