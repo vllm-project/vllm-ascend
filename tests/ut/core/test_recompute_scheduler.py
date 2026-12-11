@@ -401,6 +401,24 @@ def test_first_request_preserves_ascend_speculative_padding_without_cached_token
     assert output.scheduled_spec_decode_tokens[request.request_id] == [-1, -1]
 
 
+def test_spec_padding_not_capped_by_long_prefill_threshold():
+    # A 1-token request padded to 1 + num_spec_tokens is not a long prefill;
+    # capping it to long_prefill_token_threshold would trip the
+    # pad_spec_decode assertion later in schedule().
+    scheduler = _make_schedule_test_scheduler()
+    scheduler.num_spec_tokens = 2
+    scheduler.num_lookahead_tokens = 2
+    scheduler.dynamic_sd_lookup = None
+    scheduler.scheduler_config.long_prefill_token_threshold = 2
+    request = create_request(request_id=1, num_tokens=1)
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens[request.request_id] == 3
+    assert output.scheduled_spec_decode_tokens[request.request_id] == [-1, -1]
+
+
 def _make_mm_recompute_scheduler():
     config = make_dyntra_test_config(block_size=16)
     config.kv_transfer_config = None
