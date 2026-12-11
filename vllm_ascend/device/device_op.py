@@ -1025,7 +1025,9 @@ class BaseDeviceAdaptor:
         scale: float,
         prebuilt_meta,
         fused_fwd,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        *,
+        return_intermediate_states: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run the A2/A3 Phase6 FLA NPU GDN prefill kernel."""
         # l2norm is done inside the kernel (use_qk_l2norm_in_kernel=True),
         # so the external l2norm_fwd calls are removed.
@@ -1050,7 +1052,8 @@ class BaseDeviceAdaptor:
             cu_seqlens = prebuilt_meta.cu_seqlens_kern
             initial_state_kern = initial_state[keep_meta]
 
-        output, final_state, *_ = fused_fwd(
+        intermediate_options = {"return_intermediate_states": True} if return_intermediate_states else {}
+        result = fused_fwd(
             q,
             k,
             v,
@@ -1069,11 +1072,15 @@ class BaseDeviceAdaptor:
             allow_neg_eigval=False,
             disable_recompute=False,
             state_v_first=True,
+            **intermediate_options,
         )
+        output, final_state, *_ = result
         if keep_meta is not None:
             full_final_state = initial_state.clone()
             full_final_state[keep_meta] = final_state
             final_state = full_final_state
+        if return_intermediate_states:
+            return output, final_state, result[5]
         return output, final_state
 
     @staticmethod
@@ -2082,7 +2089,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         scale: float,
         prebuilt_meta,
         fused_fwd,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        *,
+        return_intermediate_states: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run the A5 arch35 FLA NPU GDN prefill kernel."""
         use_chunk32 = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
         # Conv1d head-first output is exposed as BSND views by GDN. Recover
@@ -2117,7 +2126,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         # Preserve the existing chunk64 contract, including preprocessed beta.
         use_exp2 = not use_chunk32
         disable_recompute = not use_chunk32
-        output, final_state, *_ = fused_fwd(
+        intermediate_options = {"return_intermediate_states": True} if return_intermediate_states else {}
+        result = fused_fwd(
             q,
             k,
             v,
@@ -2136,11 +2146,15 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             allow_neg_eigval=False,
             disable_recompute=disable_recompute,
             state_v_first=True,
+            **intermediate_options,
         )
+        output, final_state, *_ = result
         if keep_meta is not None:
             full_final_state = initial_state.clone()
             full_final_state[keep_meta] = final_state
             final_state = full_final_state
+        if return_intermediate_states:
+            return output, final_state, result[5]
         return output, final_state
 
     @staticmethod

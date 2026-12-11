@@ -565,3 +565,8 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+A BF16 recurrent-state cache uses the existing native FLA prefill when that
+operator accepts `return_intermediate_states`. Other cache dtypes and older
+FLA packages keep the Triton recurrence. FLA emits dense BF16 chunk-start
+states only for batches that have checkpoint targets.

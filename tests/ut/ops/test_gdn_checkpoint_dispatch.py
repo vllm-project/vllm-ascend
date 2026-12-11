@@ -175,3 +175,39 @@ def test_chunk_forward_only_returns_converted_intermediates_when_requested(monke
         assert result[4] is q
         torch.testing.assert_close(result[5], h)
         torch.testing.assert_close(result[6], v_new)
+
+
+@pytest.mark.parametrize("chunk_size", [32, 64])
+def test_fla_checkpoint_selection(chunk_size):
+    lengths = [2 * chunk_size + 1, 0, chunk_size, chunk_size + 1]
+    cu = torch.tensor([0, lengths[0], lengths[0], sum(lengths[:3]), sum(lengths)])
+    offsets = torch.tensor([2 * chunk_size, 0, chunk_size, chunk_size])
+    # The compacted sequences have 3, 1 and 2 chunks respectively.
+    h = torch.arange(6, dtype=torch.bfloat16).view(1, 6, 1, 1, 1)
+    final = torch.arange(10, 14, dtype=torch.float32).view(4, 1, 1, 1)
+
+    selected = gdn_checkpoint.select_fla_checkpoint_states(h, final, cu, offsets, chunk_size)
+    torch.testing.assert_close(selected[[0, 2, 3]].flatten(), torch.tensor([2.0, 12.0, 5.0]))
+
+
+@pytest.mark.parametrize("chunk32", [False, True])
+def test_fla_checkpoint_export(monkeypatch, chunk32):
+    chunk_size = 32 if chunk32 else 64
+    final = torch.ones(1, 2, 4, 4)
+    h = torch.arange(64, dtype=torch.bfloat16).view(1, 2, 2, 4, 4)
+    metadata = SimpleNamespace(
+        checkpoint=SimpleNamespace(checkpoint_offsets=torch.tensor([chunk_size])),
+        prefill_query_start_loc=torch.tensor([0, 2 * chunk_size]),
+    )
+    layer = SimpleNamespace(
+        kv_cache=(torch.empty(2, 3, 4), torch.empty(2, 2, 4, 4)),
+        _checkpoint_exporter=SimpleNamespace(export=Mock()),
+    )
+    monkeypatch.setattr(
+        gdn_checkpoint, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda capability: chunk32)
+    )
+
+    gdn_checkpoint.export_fla_checkpoint_states(layer, metadata, torch.empty(2 * chunk_size, 4), h, final)
+
+    selected = layer._checkpoint_exporter.export.call_args.kwargs["recurrent_checkpoint"]
+    torch.testing.assert_close(selected, h[:, 1].to(torch.float32))
