@@ -7,6 +7,12 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend.models.qwen4_exp.c8_formats import (
+    INT8_C8_QUANT_MAX,
+    INT8_C8_SCALE_BYTES,
+    INT8_C8_SCALE_MIN,
+    qsa_int8_c8_indexer_cache_views,
+)
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_PAGE_SIZE,
     MXFP8_GROUP_SIZE,
@@ -83,6 +89,31 @@ def _pack_qsa_group_indices_kernel(
         packed,
         mask=(row < rows) & (columns < OUTPUT_WIDTH),
     )
+
+
+@triton.jit
+def _expand_qsa_decode_indices_kernel(
+    compact_ptr,
+    output_ptr,
+    compact_stride,
+    output_stride,
+    GROUPS: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    RESIDUAL_TOKENS: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
+    row = tl.program_id(0)
+    lane = tl.arange(0, BLOCK)
+    group_tokens = GROUPS * COMPRESS_RATIO
+    width = group_tokens + RESIDUAL_TOKENS
+    live = lane < width
+    # Triton-Ascend can check addresses of masked lanes before loading or storing.
+    address_lane = tl.minimum(lane, width - 1)
+    full_group = address_lane < group_tokens
+    column = tl.where(full_group, address_lane // COMPRESS_RATIO, GROUPS + address_lane - group_tokens)
+    index = tl.load(compact_ptr + row * compact_stride + column, mask=live, other=-1)
+    token = tl.where(index >= 0, index * COMPRESS_RATIO + address_lane % COMPRESS_RATIO, -1)
+    tl.store(output_ptr + row * output_stride + address_lane, tl.where(full_group, token, index), mask=live)
 
 
 @triton.jit(do_not_specialize=("num_rows", "num_blocks"))
@@ -163,15 +194,21 @@ def _compress_qsa_groups_kernel(
     norm_weight_ptr=None,
     rotary_cache_ptr=None,
     compressed_cache_ptr=None,
+    compressed_scales_ptr=None,
     ROTARY_CACHE_ROWS: tl.constexpr = 0,
     ROTARY_CACHE_STRIDE: tl.constexpr = 0,
     COMPRESSED_STRIDE_BLOCK: tl.constexpr = 0,
     COMPRESSED_STRIDE_TOKEN: tl.constexpr = 0,
     COMPRESSED_STRIDE_DIM: tl.constexpr = 0,
+    COMPRESSED_SCALE_STRIDE_BLOCK: tl.constexpr = 0,
+    COMPRESSED_SCALE_STRIDE_TOKEN: tl.constexpr = 0,
     COMPRESSED_PAGE_SIZE: tl.constexpr = 1,
     COMPRESSED_NUM_SLOTS: tl.constexpr = 0,
     NORM_EPS: tl.constexpr = 1e-6,
     FUSE_NORM_STORE: tl.constexpr = False,
+    FUSE_C8_STORE: tl.constexpr = False,
+    C8_QMAX: tl.constexpr = 127.0,
+    C8_SMIN: tl.constexpr = 1e-12,
     ROTARY_DIM: tl.constexpr = _FUSED_ROPE_DIM,
     MROPE_SECTION_H: tl.constexpr = _FUSED_MROPE_SECTIONS[1],
     MROPE_SECTION_W: tl.constexpr = _FUSED_MROPE_SECTIONS[2],
@@ -302,13 +339,27 @@ def _compress_qsa_groups_kernel(
         valid_slot = (compressed_slot >= 0) & (compressed_slot < COMPRESSED_NUM_SLOTS)
         # Keep masked addresses in bounds, as in _store_qsa_rows_kernel.
         slot = tl.minimum(tl.maximum(compressed_slot, 0), COMPRESSED_NUM_SLOTS - 1).to(tl.int64)
+        page = slot // COMPRESSED_PAGE_SIZE
+        token = slot % COMPRESSED_PAGE_SIZE
         destination = (
             compressed_cache_ptr
-            + slot // COMPRESSED_PAGE_SIZE * COMPRESSED_STRIDE_BLOCK
-            + slot % COMPRESSED_PAGE_SIZE * COMPRESSED_STRIDE_TOKEN
+            + page * COMPRESSED_STRIDE_BLOCK
+            + token * COMPRESSED_STRIDE_TOKEN
             + dims * COMPRESSED_STRIDE_DIM
         )
-        tl.store(destination, values, mask=valid_slot & (dims < HEAD_DIM))
+        if FUSE_C8_STORE:
+            values_f32 = values.to(tl.float32)
+            scale = tl.maximum(tl.max(tl.abs(values_f32), 0) / C8_QMAX, C8_SMIN)
+            quantized = tl.extra.cann.libdevice.nearbyint(values_f32 / scale)
+            quantized = tl.minimum(tl.maximum(quantized, -C8_QMAX), C8_QMAX).to(tl.int8)
+            tl.store(destination, quantized, mask=valid_slot & (dims < HEAD_DIM))
+            tl.store(
+                compressed_scales_ptr + page * COMPRESSED_SCALE_STRIDE_BLOCK + token * COMPRESSED_SCALE_STRIDE_TOKEN,
+                scale,
+                mask=valid_slot,
+            )
+        else:
+            tl.store(destination, values, mask=valid_slot & (dims < HEAD_DIM))
     else:
         tl.store(
             first_positions_ptr + row * stride_positions_row + position_dims * stride_positions_dim,
@@ -374,6 +425,40 @@ def pack_qsa_group_indices_npu(
         num_warps=1,
     )
     return out
+
+
+def try_expand_qsa_decode_indices(compact: torch.Tensor, out: torch.Tensor, compress_ratio: int) -> bool:
+    """Write expanded groups and their original tail into the resolver buffer."""
+    if (
+        not HAS_TRITON
+        or compact.device.type != "npu"
+        or compact.device != out.device
+        or compact.dtype != torch.int32
+        or out.dtype != torch.int32
+        or compact.ndim != 2
+        or out.ndim != 2
+        or compact.shape[0] != out.shape[0]
+        or compact.shape[0] == 0
+        or compact.stride(1) != 1
+        or out.stride(1) != 1
+    ):
+        return False
+    residual_tokens = compress_ratio - 1
+    groups = compact.shape[1] - residual_tokens
+    if compress_ratio < 2 or groups <= 0 or out.shape[1] != groups * compress_ratio + residual_tokens:
+        return False
+    _expand_qsa_decode_indices_kernel[(compact.shape[0],)](
+        compact,
+        out,
+        compact.stride(0),
+        out.stride(0),
+        GROUPS=groups,
+        COMPRESS_RATIO=compress_ratio,
+        RESIDUAL_TOKENS=residual_tokens,
+        BLOCK=triton.next_power_of_2(out.shape[1]),
+        num_warps=1,
+    )
+    return True
 
 
 def qsa_store_cache_rows(
@@ -443,7 +528,14 @@ def can_fuse_qsa_compress_norm_store(
     """
     if raw_keys.dtype != torch.bfloat16:
         return False
-    # TODO(A2/A3): Validate the INT8 indexer layout here when adding fused INT8 stores.
+    is_bf16_cache = compressed_cache.dtype == raw_keys.dtype and compressed_cache.shape[2:] == (
+        1,
+        _FUSED_INDEX_HEAD_DIM,
+    )
+    is_c8_cache = compressed_cache.dtype == torch.int8 and compressed_cache.shape[2:] == (
+        1,
+        _FUSED_INDEX_HEAD_DIM + INT8_C8_SCALE_BYTES,
+    )
     return (
         raw_keys.ndim == 3
         and raw_keys.shape[1:] == (1, _FUSED_INDEX_HEAD_DIM)
@@ -452,9 +544,8 @@ def can_fuse_qsa_compress_norm_store(
         and norm_weight.dtype == raw_keys.dtype
         and norm_weight.device == raw_keys.device
         and compressed_cache.ndim == 4
-        and compressed_cache.shape[2:] == (1, _FUSED_INDEX_HEAD_DIM)
         and all(compressed_cache.shape)
-        and compressed_cache.dtype == raw_keys.dtype
+        and (is_bf16_cache or is_c8_cache)
         and compressed_cache.device == raw_keys.device
     )
 
@@ -550,6 +641,11 @@ def qsa_compress_groups_with_ratio(
         load_rope_positions = False
     else:
         load_rope_positions = True
+    fuse_c8_store = compressed_cache is not None and compressed_cache.dtype == torch.int8
+    if fuse_c8_store:
+        compressed_codes, compressed_scales = qsa_int8_c8_indexer_cache_views(compressed_cache)
+    else:
+        compressed_codes, compressed_scales = compressed_cache, None
     # Reuse the pooling path's fixed 4-warp launch for the fused row program;
     # this change does not introduce or claim a new hardware-tuned setting.
     _compress_qsa_groups_kernel[(rows,)](
@@ -589,18 +685,24 @@ def qsa_compress_groups_with_ratio(
         BLOCK_D=triton.next_power_of_2(raw_keys.shape[2]),
         norm_weight_ptr=norm_weight,
         rotary_cache_ptr=rotary_cache,
-        compressed_cache_ptr=compressed_cache,
+        compressed_cache_ptr=compressed_codes,
+        compressed_scales_ptr=compressed_scales,
         ROTARY_CACHE_ROWS=rotary_cache.shape[0] if rotary_cache is not None else 0,
         ROTARY_CACHE_STRIDE=rotary_cache.stride(0) if rotary_cache is not None else 0,
-        COMPRESSED_STRIDE_BLOCK=compressed_cache.stride(0) if compressed_cache is not None else 0,
-        COMPRESSED_STRIDE_TOKEN=compressed_cache.stride(1) if compressed_cache is not None else 0,
-        COMPRESSED_STRIDE_DIM=compressed_cache.stride(3) if compressed_cache is not None else 0,
-        COMPRESSED_PAGE_SIZE=compressed_cache.shape[1] if compressed_cache is not None else 1,
-        COMPRESSED_NUM_SLOTS=compressed_cache.shape[0] * compressed_cache.shape[1]
-        if compressed_cache is not None
+        COMPRESSED_STRIDE_BLOCK=compressed_codes.stride(0) if compressed_codes is not None else 0,
+        COMPRESSED_STRIDE_TOKEN=compressed_codes.stride(1) if compressed_codes is not None else 0,
+        COMPRESSED_STRIDE_DIM=compressed_codes.stride(3) if compressed_codes is not None else 0,
+        COMPRESSED_SCALE_STRIDE_BLOCK=compressed_scales.stride(0) if compressed_scales is not None else 0,
+        COMPRESSED_SCALE_STRIDE_TOKEN=compressed_scales.stride(1) if compressed_scales is not None else 0,
+        COMPRESSED_PAGE_SIZE=compressed_codes.shape[1] if compressed_codes is not None else 1,
+        COMPRESSED_NUM_SLOTS=compressed_codes.shape[0] * compressed_codes.shape[1]
+        if compressed_codes is not None
         else 0,
         NORM_EPS=norm_eps,
         FUSE_NORM_STORE=fuse_norm_store,
+        FUSE_C8_STORE=fuse_c8_store,
+        C8_QMAX=float(INT8_C8_QUANT_MAX),
+        C8_SMIN=INT8_C8_SCALE_MIN,
         ROTARY_DIM=_FUSED_ROPE_DIM,
         MROPE_SECTION_H=_FUSED_MROPE_SECTIONS[1],
         MROPE_SECTION_W=_FUSED_MROPE_SECTIONS[2],

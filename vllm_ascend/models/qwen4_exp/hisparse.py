@@ -25,8 +25,13 @@ from vllm_ascend.attention.sfa_hisparse import (
     build_hisparse_prefill_staging_plan,
     finish_hisparse_kv_update,
 )
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.qwen4_exp.qsa import try_expand_qsa_decode_indices
 
+from .c8_formats import QSAKVCacheFormat, qsa_c8_row_width
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
+from .hisparse_c8 import attend_resolved_qsa_c8, attend_staged_qsa_c8, pack_qsa_c8_rows
 from .lightning_indexer import QSAIndexerMetadataProtocol
 from .qsa import AscendQSABackend, AscendQwen4ExpQSAAttention, _store_qsa_cache_rows
 
@@ -139,15 +144,43 @@ def bind_qsa_hisparse_kv_caches(forward_context: dict[str, AttentionLayerBase], 
 
 
 def init_qsa_hisparse(layer: AscendQwen4ExpQSAAttention, config: VllmConfig) -> None:
-    if layer.kv_cache_torch_dtype != torch.bfloat16:
-        raise NotImplementedError("QSA HiSparse requires BF16 KV")
+    kv_format = layer.qsa_kv_format
+    if kv_format is QSAKVCacheFormat.BF16:
+        if layer.kv_cache_torch_dtype != torch.bfloat16:
+            raise NotImplementedError("Unquantized QSA HiSparse requires BF16 KV")
+        row_width = layer.num_kv_heads * 2 * layer.head_dim
+        cache_dtype = layer.kv_cache_dtype
+    else:
+        # Use the normal byte-copy resolver ABI and bypass the MLA-specific C8
+        # runtime layout. These BF16 words are storage, never attention values.
+        row_width = qsa_c8_row_width(kv_format, layer.num_kv_heads, layer.head_dim) // 2
+        cache_dtype = "bfloat16"
     rows = get_sparse_mla_index_group_max_rows(config)
     # The resolver also needs a slot for each token in the partial group.
     scratch = layer.topk_indices_buffer.new_empty((rows, layer.indexer.output_width))
     layer.index_group, _ = SparseMLAIndexGroupBuilder(scratch, rows).register_layer(
-        True, config, row_width=layer.num_kv_heads * 2 * layer.head_dim, kv_cache_dtype=layer.kv_cache_dtype
+        True, config, row_width=row_width, kv_cache_dtype=cache_dtype
     )
     layer.hisparse_cache = layer.index_group.cache(0)
+    layer._hisparse_triton_decode_indices = (
+        kv_format is not QSAKVCacheFormat.BF16
+        and config.model_config.enforce_eager
+        and config.speculative_config is None
+        and config.parallel_config.prefill_context_parallel_size == 1
+        and (get_ascend_device_type(), kv_format)
+        in (
+            (AscendDeviceType.A3, QSAKVCacheFormat.INT8_C8),
+            (AscendDeviceType.A5, QSAKVCacheFormat.MXFP8_C8),
+        )
+    )
+    if (
+        layer._hisparse_triton_decode_indices
+        and kv_format is QSAKVCacheFormat.INT8_C8
+        and get_ascend_device_type() == AscendDeviceType.A3
+    ):
+        cache = layer.hisparse_cache
+        # Core publishes these live flags before the connector invalidates slots.
+        cache.runtime._ascend_qsa_eager_slot_invalidation = lambda: cache.decode_batch and not cache.dummy_batch
     layer.attn_backend = AscendQSAHiSparseBackend
 
 
@@ -212,11 +245,19 @@ def run_qsa_hisparse(
     group = layer.index_group
     cache = cast(HiSparseCacheHandle, layer.hisparse_cache)
     num_tokens = metadata.num_actual_tokens
+    kv_format = getattr(layer, "qsa_kv_format", QSAKVCacheFormat.BF16)
+    c8 = kv_format is not QSAKVCacheFormat.BF16
     group.prepare_for_batch(0, metadata)
     resident, slots, num_written = cache.write_target(num_tokens, metadata.slot_mapping.shape[0])
     if num_written > 0:
-        packed = torch.cat((key[:num_written], value[:num_written]), dim=-1).flatten(1)
-        _store_qsa_cache_rows(resident.unsqueeze(2), slots, packed)
+        key_rows, value_rows = key[:num_written], value[:num_written]
+        if c8:
+            packed = pack_qsa_c8_rows(layer, key_rows, value_rows)
+            store_view = resident.view(torch.uint8)
+        else:
+            packed = torch.cat((key_rows, value_rows), dim=-1).flatten(1)
+            store_view = resident
+        _store_qsa_cache_rows(store_view.unsqueeze(2), slots, packed)
     finish_hisparse_kv_update(cache, metadata)
 
     group_topk = layer.indexer.token_topk // GBSA_COMPRESS_RATIO
@@ -225,7 +266,14 @@ def run_qsa_hisparse(
     if num_decode_tokens:
         decode = slice(num_decode_tokens)
         logical = group.logical_topk_indices[decode]
-        logical.copy_(_expand_decode_indices(compact[decode]))
+        decode_indices = compact[decode]
+        use_triton_indices = (
+            getattr(layer, "_hisparse_triton_decode_indices", False)
+            and not metadata.hisparse_for_capture
+            and num_decode_tokens == num_tokens == metadata.num_input_tokens == metadata.num_decodes
+        )
+        if not use_triton_indices or not try_expand_qsa_decode_indices(decode_indices, logical, GBSA_COMPRESS_RATIO):
+            logical.copy_(_expand_decode_indices(decode_indices))
         group.set_logical_topk_ready(0)
         physical = cache.swap_in(
             metadata.req_id_per_token[decode],
@@ -234,7 +282,24 @@ def run_qsa_hisparse(
             block_size=metadata.block_size,
             num_valid_rows=metadata.query_start_loc[-1:],
         )
-        _attend_resolved_rows(query[decode], group.physical_kv_cache(0), physical, layer.num_kv_heads, output[decode])
+        physical_cache = group.physical_kv_cache(0)
+        decode_output = output[decode]
+        if c8:
+            lengths = attend_resolved_qsa_c8(
+                layer,
+                query[decode],
+                physical_cache,
+                physical,
+                decode_output,
+                allow_fused_gather=(
+                    kv_format is QSAKVCacheFormat.INT8_C8
+                    and not metadata.hisparse_for_capture
+                    and num_decode_tokens == num_tokens == metadata.num_decodes
+                ),
+            )
+            decode_output.masked_fill_(lengths[:, None, None] == 0, 0)
+        else:
+            _attend_resolved_rows(query[decode], physical_cache, physical, layer.num_kv_heads, decode_output)
     if num_decode_tokens == num_tokens:
         return
 
@@ -242,6 +307,14 @@ def run_qsa_hisparse(
     # Split the registered Host tensor's row axis without copying its storage.
     host = cache.runtime.host_cache.unflatten(0, (-1, metadata.block_size))
     staged, table, requests = group.stage_prefill_rows(0, host, metadata)
+    requests = requests[: num_tokens - num_decode_tokens]
+    positions = indexer_metadata.logical_positions[prefill]
+    lengths = indexer_metadata.seq_lens[metadata.num_decodes : metadata.num_reqs]
+    if c8:
+        attend_staged_qsa_c8(
+            layer, query[prefill], staged, compact[prefill], table, requests, positions, lengths, output[prefill]
+        )
+        return
     keys, values = staged.unflatten(-1, (layer.num_kv_heads, 2 * layer.head_dim)).split(layer.head_dim, dim=-1)
     # Staging has already remapped the pages, including long prefill chunks.
     qsa_gbsa_attention(
@@ -250,8 +323,8 @@ def run_qsa_hisparse(
         values.contiguous(),
         compact[prefill],
         table,
-        requests[: num_tokens - num_decode_tokens],
-        indexer_metadata.logical_positions[prefill],
-        indexer_metadata.seq_lens[metadata.num_decodes : metadata.num_reqs],
+        requests,
+        positions,
+        lengths,
         output[prefill],
     )

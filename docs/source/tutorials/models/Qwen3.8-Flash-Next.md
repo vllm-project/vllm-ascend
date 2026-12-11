@@ -2568,6 +2568,60 @@ Use the MemCache, MemFabric, and UBS IO logs or available metrics to check these
 - Keep `PYTHONHASHSEED=0` consistent across workers. `lookup_rpc_port` identifies a local IPC endpoint with a DP-index suffix; use distinct P/D identifiers and avoid collisions with other pools.
 - Retain `use_layerwise=false`: Prefill performs external prefix lookup and cache writes, while Decode receives KV/state through the P-to-D connector.
 
+### 5.6 C8 HiSparse on disaggregated Decode
+
+C8 HiSparse uses Model Runner V2 and Mooncake MemFabric Pull. Use the
+vLLM Core revision recorded in `.github/vllm-main-verified.commit` when
+building from source. Load the same calibrated checkpoint on Prefill and Decode.
+On A3, use a ModelSlim QSA INT8 C8 checkpoint with `--kv-cache-dtype auto`.
+On A5, use a QSA MXFP8 C8 checkpoint with `--kv-cache-dtype mxfp8`.
+
+Start with `--enforce-eager`, equal tensor parallel sizes, one local QSA KV
+head per rank, and PP, PCP, and DCP set to 1. Leave `--block-size` unset so
+the roles can negotiate the 128-token kernel pages used by C8 HiSparse.
+See the [HiSparse feature guide](../../user_guide/feature_guide/hisparse.md) for
+the platform's MemFabric and Host memory setup.
+
+On Prefill, keep the native C8 cache. Set `--kv-transfer-config` to
+`MooncakeConnectorV2` with `kv_role=kv_producer`, `transfer_backend=memfabric`
+and `use_layerwise=false`. Retain the port and parallel topology settings from
+the PD configuration.
+
+On Decode, add `--attention-config '{"hisparse_config":{"device_buffer_size":2176}}'`
+and use this `--kv-transfer-config`, filling in the Mooncake transport and
+topology settings to match Prefill.
+
+```json
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_consumer",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {
+          "host_pool_gib": 32,
+          "transfer_backend": "memfabric"
+        }
+      },
+      {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {
+          "transfer_backend": "memfabric",
+          "use_layerwise": false
+        }
+      }
+    ]
+  }
+}
+```
+
+Send a request through the PD proxy and confirm the Decode metrics show
+imported prefix tokens. For requests that exceed the Resident cache, confirm
+the HiSparse Host-to-device refill counter increases.
+
 ## 6 Functional Verification
 
 Verify generation through `/v1/chat/completions`, using the API address and model name for your deployment:

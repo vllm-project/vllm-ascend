@@ -264,6 +264,12 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
                 config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
                 configs[layer_name] = config
                 spec = config.spec
+        # A HiSparse C8 source already describes packed token rows. Core sizes
+        # its Host/Resident/Hot cache separately from the ordinary QSA/GDN slab.
+        opaque_hisparse = (
+            getattr(attn_module, "hisparse_cache", None) is not None
+            and getattr(spec, "state_content_bytes", None) is not None
+        )
         full_attention = (
             type(spec) is FullAttentionSpec
             if vllm_version_is("0.34.0")
@@ -273,6 +279,7 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             full_attention
             and is_c8_mxfp_kv_quant(vllm_config)
             and getattr(attn_module, "kv_cache_dtype", "mxfp8") == "mxfp8"
+            and not opaque_hisparse
         ):
             spec = mxfp_cache_spec(spec)
         elif full_attention and is_qfa_int8_kv_quant(vllm_config):
@@ -284,6 +291,7 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         if (
             isinstance(spec, AttentionSpec)
             and not is_hisparse_mla
+            and not opaque_hisparse
             and getattr(attn_module, "align_kv_cache_with_mamba", True)
         ):
             attention_layer_names.append(layer_name)

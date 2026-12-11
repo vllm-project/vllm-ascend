@@ -27,6 +27,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat, layer_kv_format
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
@@ -64,6 +65,14 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
         layers = get_layers_from_vllm_config(vllm_config, AscendQwen4ExpQSAAttention)
         self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(layers.values())
+        self._eager_c8_hisparse = (
+            any(
+                layer.hisparse_cache is not None and layer_kv_format(layer) is not QSAKVCacheFormat.BF16
+                for layer in layers.values()
+            )
+            and vllm_config.model_config.enforce_eager
+            and vllm_config.speculative_config is None
+        )
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs
@@ -135,7 +144,10 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         if for_capture is None and len(args) > 6:
             for_capture = args[6]
         full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
-        with qsa_metadata_build_scope(full_graph=full_graph):
+        eager_c8_hisparse = (
+            getattr(self, "_eager_c8_hisparse", False) and cudagraph_mode == CUDAGraphMode.NONE and not for_capture
+        )
+        with qsa_metadata_build_scope(full_graph=full_graph, eager_c8_hisparse=eager_c8_hisparse):
             metadata = super().prepare_attn(*args, **kwargs)
         self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
         return metadata

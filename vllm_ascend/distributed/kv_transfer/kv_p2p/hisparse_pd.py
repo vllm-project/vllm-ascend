@@ -5,7 +5,7 @@
 import ctypes
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
 
@@ -13,8 +13,9 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from vllm.config import ModelConfig, VllmConfig
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
@@ -38,9 +39,19 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat, qsa_c8_key_scale_bytes, qsa_c8_row_width
+from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 WriteAddresses = tuple[list[int], list[int], list[int]]
+_HostPageLayout = tuple[int, int, int, tuple[tuple[int, int], ...]]
+
+
+@dataclass(frozen=True)
+class _QSAC8Layer:
+    kv_format: QSAKVCacheFormat
+    head_dim: int
+    num_kv_heads: int
 
 
 def _contiguous_page_ranges(
@@ -62,6 +73,41 @@ def _contiguous_page_ranges(
 
 
 class _HiSparsePullThread(MooncakePullRecvingThread):
+    def __init__(self, *, qsa: bool, qsa_c8_layers: dict[int, _QSAC8Layer] | None = None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._qsa = qsa
+        self._qsa_c8_layers = qsa_c8_layers or {}
+
+    def _get_layer_remote_tp_rank_groups(
+        self,
+        local_layer_index,
+        remote_layer_index,
+        spec,
+        remote_metadata,
+        remote_pcp_size,
+        remote_tp_size,
+        remote_dcp_size,
+    ):
+        if local_layer_index in self._qsa_c8_layers:
+            self._validate_qsa_c8_pull_topology(remote_pcp_size, remote_tp_size, remote_dcp_size)
+            # The opaque Host descriptor is a byte row, not a native head view.
+            return [[self.tp_rank]]
+        return super()._get_layer_remote_tp_rank_groups(
+            local_layer_index,
+            remote_layer_index,
+            spec,
+            remote_metadata,
+            remote_pcp_size,
+            remote_tp_size,
+            remote_dcp_size,
+        )
+
+    def _validate_qsa_c8_pull_topology(self, remote_pcp_size, remote_tp_size, remote_dcp_size):
+        if self.pcp_size != 1 or remote_pcp_size != 1 or remote_tp_size != self.tp_size:
+            raise ValueError("QSA HiSparse Pull requires matching P/D TP and PCP=1")
+        if self.dcp_size != 1 or remote_dcp_size != 1:
+            raise ValueError("QSA C8 HiSparse Pull requires P/D DCP=1")
+
     def _append_spec_transfer_addresses(
         self,
         spec_index,
@@ -78,11 +124,17 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
     ) -> Callable[[], None] | None:
         if self.pcp_size != 1 or remote_dcp_size != 1:
             raise ValueError("HiSparse Pull requires D PCP=1 and P DCP=1")
+        if self._qsa and (remote_pcp_size != 1 or remote_tp_size != self.tp_size):
+            raise ValueError("QSA HiSparse Pull requires matching P/D TP and P PCP=1")
         host_layers = {
             pair: entries
             for pair, entries in transfer_entries_by_layer.items()
             if self.kv_cache_config.kv_cache_groups[self.group_indices[pair[0]]].host_resident
         }
+        if any(local_index in self._qsa_c8_layers for local_index, _ in host_layers):
+            self._validate_qsa_c8_pull_topology(remote_pcp_size, remote_tp_size, remote_dcp_size)
+            if self.tp_rank != remote_tp_rank:
+                raise ValueError("QSA C8 HiSparse Pull requires the matching producer TP rank")
         ordinary = {pair: entries for pair, entries in transfer_entries_by_layer.items() if pair not in host_layers}
         if ordinary:
             super()._append_spec_transfer_addresses(
@@ -101,9 +153,10 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         if not host_layers:
             return None
 
-        pages_to_reorder: dict[int, tuple[int, int, int]] = {}
+        pages_to_reorder: dict[int, _HostPageLayout] = {}
         spec = self.kv_cache_specs[spec_index]
         peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
+        # The READ API takes local destinations before remote sources.
         for (local_index, remote_index), entries in host_layers.items():
             self._append_host_layer_reads(
                 spec,
@@ -133,17 +186,33 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         length_chunks,
         pages_to_reorder,
     ):
-        row_bytes, components = self._host_pull_components(
-            spec, local_index, remote_index, remote_bases, remote_metadata
-        )
+        c8 = self._qsa_c8_layers.get(local_index)
+        if c8 is None:
+            tokens = spec.block_size
+            kv_heads = spec.num_kv_heads if self._qsa else 1
+            row_bytes, components = self._host_pull_components(
+                spec, local_index, remote_index, remote_bases, remote_metadata
+            )
+        else:
+            tokens, row_bytes, components = self._qsa_c8_host_pull_components(
+                c8, local_index, remote_index, remote_bases, remote_metadata
+            )
+            kv_heads = c8.num_kv_heads
+            local_pages = self.kv_cache_config.hisparse_host_num_blocks * self.block_size_scales[local_index][0]
+            remote_pages = remote_metadata.num_blocks * remote_metadata.block_size_scales[remote_index][0]
         local_base = self.kv_caches_base_addr[local_index][0]
         local_stride = self.block_strides[local_index][0]
-        page_bytes = spec.block_size * row_bytes
+        page_bytes = tokens * row_bytes
         can_coalesce = len(components) == 1 and local_stride == components[0][1] == page_bytes
         local_dsts: list[int] = []
         remote_srcs: list[int] = []
         lengths: list[int] = []
         for _, local_blocks, remote_blocks in entries:
+            if c8 is not None and (
+                any(not 0 <= block < local_pages for block in local_blocks)
+                or any(not 0 <= block < remote_pages for block in remote_blocks)
+            ):
+                raise ValueError("QSA C8 HiSparse Pull block ID is outside the advertised page pool")
             if can_coalesce:
                 if len(local_blocks) != len(remote_blocks):
                     raise ValueError("HiSparse Pull requires matching local and remote block counts")
@@ -164,66 +233,144 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 continue
             for local_block, remote_block in zip(local_blocks, remote_blocks, strict=True):
                 local_page = local_base + local_block * local_stride
-                if self._append_host_page_reads(
-                    local_page, remote_block, components, spec.block_size, row_bytes, local_dsts, remote_srcs, lengths
-                ):
-                    pages_to_reorder[local_page] = (spec.block_size, row_bytes, components[0][2])
+                local_dst = local_page
+                for remote_base, remote_stride, token_bytes, _ in components:
+                    component_bytes = tokens * token_bytes
+                    local_dsts.append(local_dst)
+                    remote_srcs.append(remote_base + remote_block * remote_stride)
+                    lengths.append(component_bytes)
+                    local_dst += component_bytes
+                if len(components) > 1:
+                    pages_to_reorder[local_page] = (
+                        tokens,
+                        row_bytes,
+                        kv_heads,
+                        tuple((size, offset) for _, _, size, offset in components),
+                    )
         if lengths:
             local_chunks.append(as_uint64_transfer_array(local_dsts))
             remote_chunks.append(as_uint64_transfer_array(remote_srcs))
             length_chunks.append(as_uint64_transfer_array(lengths))
 
     @staticmethod
-    def _append_host_page_reads(
-        local_page, remote_block, components, tokens_per_page, row_bytes, local_dsts, remote_srcs, lengths
-    ):
-        remote_pages = [
-            (base + remote_block * stride, token_bytes, row_offset)
-            for base, stride, token_bytes, row_offset in components
-        ]
-        # MemFabric READ accepts local destinations before remote sources.
-        if len(remote_pages) == 1:
-            remote_page, _, _ = remote_pages[0]
-            local_dsts.append(local_page)
-            remote_srcs.append(remote_page)
-            lengths.append(tokens_per_page * row_bytes)
-            return
-        offset = 0
-        for remote_page, token_bytes, _ in remote_pages:
-            component_bytes = tokens_per_page * token_bytes
-            local_dsts.append(local_page + offset)
-            remote_srcs.append(remote_page)
-            lengths.append(component_bytes)
-            offset += component_bytes
-        return True
-
-    @staticmethod
-    def _reorder_host_pages(pages: dict[int, tuple[int, int, int]]) -> None:
-        scratch = np.empty(max(tokens * row_bytes for tokens, row_bytes, _ in pages.values()), dtype=np.uint8)
-        for local_page, (tokens, row_bytes, first_component_bytes) in pages.items():
+    def _reorder_host_pages(pages: dict[int, _HostPageLayout]) -> None:
+        # Reorder once after the READ has written all components into each page.
+        # A retry must refill the page before reordering it again.
+        scratch = np.empty(max(tokens * row_bytes for tokens, row_bytes, _, _ in pages.values()), dtype=np.uint8)
+        for local_page, (tokens, row_bytes, kv_heads, components) in pages.items():
             page_bytes = tokens * row_bytes
             page = np.frombuffer((ctypes.c_uint8 * page_bytes).from_address(local_page), dtype=np.uint8)
-            source = scratch[:page_bytes]
-            source[:] = page
-            rows = page.reshape(tokens, row_bytes)
-            rows[:, :first_component_bytes] = source[: tokens * first_component_bytes].reshape(
-                tokens, first_component_bytes
-            )
-            rows[:, first_component_bytes:] = source[tokens * first_component_bytes :].reshape(
-                tokens, row_bytes - first_component_bytes
-            )
+            payload_bytes = tokens * sum(size for size, _ in components)
+            scratch[:payload_bytes] = page[:payload_bytes]
+            # READ leaves head-major components. Keep per-head component order in each row.
+            rows = page.reshape(tokens, kv_heads, -1)
+            cursor = 0
+            for size, offset in components:
+                end = cursor + tokens * size
+                head_start = offset // kv_heads
+                head_end = head_start + size // kv_heads
+                rows[..., head_start:head_end] = scratch[cursor:end].reshape(kv_heads, tokens, -1).transpose(1, 0, 2)
+                cursor = end
+            rows[..., payload_bytes // (tokens * kv_heads) :] = 0
+
+    def _qsa_c8_host_pull_components(self, c8, local_index, remote_index, bases, remote_metadata):
+        """Convert the producer's native QSA C8 planes to rank-local Host rows."""
+        if c8.num_kv_heads != 1 or len(self.kv_caches_base_addr[local_index]) != 1:
+            raise ValueError("QSA C8 HiSparse Pull requires one Host Source tensor and one KV head per TP rank")
+
+        local_size = self.layer_block_sizes[local_index]
+        local_scale = self.block_size_scales[local_index][0]
+        remote_size = remote_metadata.layer_block_sizes[remote_index]
+        remote_scales = remote_metadata.block_size_scales[remote_index]
+        if (
+            local_scale <= 0
+            or local_size % local_scale
+            or not remote_scales
+            or remote_scales[0] <= 0
+            or remote_size % remote_scales[0]
+            or any(scale != remote_scales[0] for scale in remote_scales)
+        ):
+            raise ValueError("QSA C8 HiSparse Pull requires integral, matching component page geometry")
+        tokens = local_size // local_scale
+        if tokens != 128 or tokens != remote_size // remote_scales[0]:
+            raise ValueError("QSA C8 HiSparse Pull requires matching 128-token physical K/V pages")
+
+        dim = c8.head_dim
+        k_scale_bytes = qsa_c8_key_scale_bytes(c8.kv_format, dim)
+        row_bytes = qsa_c8_row_width(c8.kv_format, 1, dim)
+        if (
+            self.block_lens[local_index] != [tokens * row_bytes]
+            or self.block_strides[local_index][0] < tokens * row_bytes
+        ):
+            raise ValueError("QSA C8 HiSparse Pull Host page does not match the packed C8 row layout")
+
+        kv_shape = (1, tokens, dim)
+        expected_shapes = [kv_shape, kv_shape]
+        expected_lens = [tokens * dim, tokens * dim, tokens * k_scale_bytes]
+        if c8.kv_format is QSAKVCacheFormat.INT8_C8:
+            expected_shapes.append((1, tokens))  # FP32 dynamic K scales.
+        else:
+            expected_shapes.extend(((1, tokens, k_scale_bytes), (1, 2, dim * 2)))
+            expected_lens.append(4 * dim)  # Static E8M0 V scale, already loaded on D.
+
+        shapes = remote_metadata.block_shapes[remote_index]
+        sizes = remote_metadata.block_lens[remote_index]
+        strides = remote_metadata.block_strides[remote_index]
+        if (
+            len(bases) != len(expected_shapes)
+            or len(remote_scales) != len(bases)
+            or len(strides) != len(bases)
+            or any(base <= 0 for base in bases)
+            or [tuple(shape) for shape in shapes] != expected_shapes
+            or list(sizes) != expected_lens
+            or any(stride < size for stride, size in zip(strides, sizes, strict=True))
+        ):
+            raise ValueError("QSA C8 HiSparse Pull producer components do not match the target format")
+
+        # A5's fourth plane is the static checkpoint V scale, not a per-token payload.
+        row_component_bytes = (dim, dim, k_scale_bytes)
+        row_offsets = (0, dim, 2 * dim)
+        return (
+            tokens,
+            row_bytes,
+            [
+                (base, stride, size, offset)
+                for base, stride, size, offset in zip(
+                    bases[:3], strides[:3], row_component_bytes, row_offsets, strict=True
+                )
+            ],
+        )
 
     def _host_pull_components(self, spec, local_index, remote_index, bases, remote_metadata):
-        """Describe P's MLA components and their offsets within a D Host row."""
+        """Describe the producer components and their offsets within a D Host row."""
         if len(self.kv_caches_base_addr[local_index]) != 1 or len(bases) not in (1, 2):
             raise ValueError("HiSparse Pull requires one Host Source and one or two P components")
+
+        page_bytes = self.block_lens[local_index][0]
+        if self._qsa:
+            tokens = spec.block_size
+            shape = (spec.num_kv_heads, tokens, spec.head_size)
+            row_bytes = spec.num_kv_heads * spec.head_size * spec.dtype.itemsize
+            component_page_bytes = tokens * row_bytes
+            strides = remote_metadata.block_strides[remote_index]
+            if (
+                len(bases) != 2
+                or list(remote_metadata.block_shapes[remote_index]) != [shape, shape]
+                or list(remote_metadata.block_lens[remote_index]) != [component_page_bytes] * 2
+                or page_bytes != 2 * component_page_bytes
+            ):
+                raise ValueError("QSA HiSparse Pull requires matching K and V pages")
+            return 2 * row_bytes, [
+                (base, stride, row_bytes, i * row_bytes)
+                for i, (base, stride) in enumerate(zip(bases, strides, strict=True))
+            ]
 
         return _mla_components(
             spec.block_size,
             bases,
             remote_metadata,
             remote_index,
-            self.block_lens[local_index][0],
+            page_bytes,
             spec,
             getattr(self, "model_config", None),
         )
@@ -272,6 +419,8 @@ def _mla_components(
 
 
 class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
+    _qsa = False
+
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.
         regions: dict[int, int] = {}
@@ -342,9 +491,29 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         self._host_pool_regions = {
             cache.untyped_storage().data_ptr(): cache.untyped_storage().nbytes() for cache in source_parts
         }
-        for group_id in transfer_group_ids:
+        for group_id in transfer_group_ids - host_group_ids:
             group = config.kv_cache_groups[group_id]
-            if group.role == "hisparse_indexer":
+            if self._qsa:
+                # The bound views carry recurrent components and the compressed
+                # indexer's kernel block remapping. Host keeps its allocator view.
+                for name in group.layer_names:
+                    kv_cache = getattr(context.get(name), "kv_cache", None)
+                    parts = as_kv_cache_tensors(kv_cache) if kv_cache is not None else ()
+                    if not parts or any(part.numel() == 0 for part in parts):
+                        raise RuntimeError(f"QSA HiSparse P/D requires bound KV views for layer {name!r}")
+                    if (
+                        name.endswith(".indexer.compressed_key_cache")
+                        and len(parts) == 1
+                        and parts[0].dtype == torch.uint8
+                    ):
+                        # P publishes FP8 key and FP32 scale separately. Advertise
+                        # compatible zero-copy views without changing the D indexer binding.
+                        from vllm_ascend.models.qwen4_exp.lightning_indexer import indexer_cache_views
+
+                        keys, scales = indexer_cache_views(parts[0])
+                        parts = (keys, scales.unsqueeze(-1))
+                    caches[name] = parts
+            elif group.role == "hisparse_indexer":
                 for name in group.layer_names:
                     stride = getattr(context[name], "hisparse_block_stride", 1)
                     if stride > 1:
@@ -372,11 +541,29 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
 
 
 class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
-    receiving_thread_cls = _HiSparsePullThread
+    def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig, *, qsa: bool) -> None:
+        self._qsa = qsa
+        super().__init__(vllm_config, engine_id, kv_cache_config)
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
         self._set_host_handshake_layout()
-        return super()._create_recving_thread(ready_event)
+        if not self._qsa:
+            return self._build_recving_thread(_HiSparsePullThread, ready_event, qsa=False)
+
+        metadata = self.xfer_handshake_metadata
+        assert isinstance(metadata, MooncakeTransferMetadata)
+        context = self.vllm_config.compilation_config.static_forward_context
+        source_layers = set(metadata.hisparse_host_layers)
+        c8_layers = {}
+        for index, name in enumerate(metadata.layer_names):
+            if name not in source_layers:
+                continue
+            layer = context[name]
+            kv_format = getattr(layer, "qsa_kv_format", QSAKVCacheFormat.BF16)
+            if kv_format is not QSAKVCacheFormat.BF16:
+                c8_layers[index] = _QSAC8Layer(kv_format, layer.head_dim, layer.num_kv_heads)
+
+        return self._build_recving_thread(_HiSparsePullThread, ready_event, qsa=True, qsa_c8_layers=c8_layers)
 
 
 class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
@@ -604,23 +791,46 @@ class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
         self._set_host_handshake_layout()
 
 
-def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> None:
-    """Validate the ordinary P -> HiSparse D layout before creating the Worker."""
-    if transfer.is_kv_consumer:
-        if kv_cache_config.hisparse_host_num_blocks is None:
-            raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
-        transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
-        if len(transferable) != 2 or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
-            raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
-    elif kv_cache_config.hisparse_host_num_blocks is not None:
-        raise ValueError("Mooncake memfabric producer must use ordinary Prefill KV")
+def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig, *, qsa: bool = False) -> None:
+    """Validate the producer or consumer cache layout before creating its worker."""
+    if not transfer.is_kv_consumer:
+        if kv_cache_config.hisparse_host_num_blocks is not None:
+            raise ValueError("Mooncake memfabric producer must use ordinary Prefill KV")
+        return
+
+    if kv_cache_config.hisparse_host_num_blocks is None:
+        raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
+    transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
+    if (
+        len(transferable) < 2
+        or not transferable[0].host_resident
+        or transferable[1].role != "hisparse_indexer"
+        or (not qsa and len(transferable) != 2)
+    ):
+        raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
+    if not qsa:
+        return
+
+    if kv_cache_config.hisparse_shared_host_pool:
+        raise ValueError("QSA HiSparse Pull requires a rank-local Host Source")
+    state_specs = [spec for group in transferable[2:] for spec in get_group_layer_layouts(group).values()]
+    has_ring = any(isinstance(spec, CircularBufferSpec) for spec in state_specs)
+    has_gdn = any(isinstance(spec, MambaSpec) and len(spec.shapes) == 2 for spec in state_specs)
+    if not (has_ring and has_gdn):
+        raise ValueError("QSA HiSparse Pull requires raw-key ring and GDN state transfer")
 
 
 class _HiSparseMooncakePullConnector(MooncakePullConnector):
     """Use the HiSparse Worker for MemFabric Pull."""
 
+    @classmethod
+    def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
+        if is_qsa_hisparse_enabled(vllm_config):
+            # Decode receives both components into token-major Host rows.
+            return None
+        return super().get_required_kvcache_layout(vllm_config)
+
     def _create_worker(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> _HiSparsePDWorker:
-        transfer = vllm_config.kv_transfer_config
-        assert transfer is not None
-        validate_hisparse_pd_config(transfer, kv_cache_config)
-        return _HiSparsePDWorker(vllm_config, str(self.engine_id), kv_cache_config)
+        qsa = is_qsa_hisparse_enabled(vllm_config)
+        validate_hisparse_pd_config(self.kv_transfer_config, kv_cache_config, qsa=qsa)
+        return _HiSparsePDWorker(vllm_config, str(self.engine_id), kv_cache_config, qsa=qsa)
