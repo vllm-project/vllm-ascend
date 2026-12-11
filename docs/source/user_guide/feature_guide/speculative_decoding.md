@@ -1,5 +1,7 @@
 # Speculative Decoding Guide
 
+This guide shows how to use Speculative Decoding with vLLM Ascend, covering the speculator-verifier principle, supported methods, sampling and verification settings, configuration parameters, and feature verification; it applies to users deploying LLM inference on Ascend NPUs.
+
 ## Feature Introduction
 
 This guide shows how to use Speculative Decoding with vLLM Ascend. Speculative decoding is a technique which improves inter-token latency in memory-bound LLM inference.
@@ -158,7 +160,7 @@ Set these options inside `speculative_config`:
 
 `suffix_decoding_max_spec_factor` and `suffix_decoding_min_token_prob` are
 upstream deprecated options and have no effect on this implementation.
-For common speculative decoding options, see [Common Configuration](#common-configuration).
+For common speculative decoding options, see [Configuration Parameters](#configuration-parameters).
 
 ##### How it works
 
@@ -181,8 +183,8 @@ history bytes = max_num_seqs * max_model_len * 4
 ```
 
 Scratch buffers require additional memory. These allocations are separate from
-the KV cache. Reducing `suffix_decoding_corpus_tokens` reduces corpus storage;
-reducing `max_num_seqs` or `max_model_len` reduces dense history storage.
+the KV cache. Reducing `suffix_decoding_corpus_tokens` reduces corpus storage.
+Reducing `max_num_seqs` or `max_model_len` reduces dense history storage.
 Disabling the corpus leaves request-local matching and its history allocation
 in place.
 
@@ -320,7 +322,7 @@ vllm serve Qwen/Qwen3.5-4B \
 ```
 
 For a target that uses an assistant, such as Gemma 4, set `model` in the
-speculative config to the matching assistant checkpoint. See the
+`speculative_config` to the matching assistant checkpoint. See the
 [Gemma 4 tutorial](../../tutorials/models/Gemma4.md) for deployment.
 
 !!! note "Single-layer MTP"
@@ -560,7 +562,7 @@ vllm serve Qwen/Qwen3-8B \
 
 #### Draft Sampling
 
-Draft sampling is greedy by default. For drafters that support probabilistic
+Draft sampling is greedy by default. For draft models that support probabilistic
 sampling, add this to `speculative_config` to sample at the request temperature.
 
 ```json
@@ -983,7 +985,7 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:spec_decode_num_draft_toke
 An increase in the counter confirms that speculative decoding generated draft tokens.
 See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en/latest/features/speculative_decoding/acceptance_metrics/#relationship-to-prometheus-metrics).
 
-## Configuration Parameters
+## Configuration Parameters {: #configuration-parameters}
 
 | Parameter | Type | Default | Required | Allowed values and meaning |
 | --- | --- | --- | --- | --- |
