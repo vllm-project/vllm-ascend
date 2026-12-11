@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -198,7 +199,7 @@ class CopySfaTopkSlotAllocator:
         if capacity <= 0:
             raise ValueError(f"fused_copy_sfa topk slot capacity must be positive, got {capacity}")
         self.capacity = capacity
-        self._free: list[int] = list(range(capacity))
+        self._free: deque[int] = deque(range(capacity))
         self._req_to_slot: dict[str, int] = {}
 
     def bind(self, req_id: str) -> int:
@@ -207,7 +208,7 @@ class CopySfaTopkSlotAllocator:
             return slot
         if not self._free:
             raise RuntimeError(f"fused_copy_sfa topk slot pool exhausted (capacity={self.capacity})")
-        slot = self._free.pop(0)
+        slot = self._free.popleft()
         self._req_to_slot[req_id] = slot
         return slot
 
