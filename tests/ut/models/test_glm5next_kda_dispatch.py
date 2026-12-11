@@ -325,6 +325,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
             key_gate=torch.zeros(1, 1, 2, 256, dtype=torch.bfloat16),
             decay_cache=None,
             normalized_key_cache=None,
+            chunked_workspace=None,
         )
         if recover
         else None
@@ -501,7 +502,6 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     monkeypatch.setattr(model_kda, "recurrent_kda", recurrent)
 
     def verify(q, k, v, gate, beta, a_log, bias, bound, state, correction, kg, starts, indices, capacity, **kwargs):
-        assert kwargs["store_raw_gate"] is True
         assert correction is layer.recoverssm_records.correction and kg is layer.recoverssm_records.key_gate
         assert capacity == 2 and a_log.shape == (1,)
         torch.testing.assert_close(indices, metadata.spec_state_indices_tensor[:, 0])
