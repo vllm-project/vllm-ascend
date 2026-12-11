@@ -38,7 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 
 
 class TestMooncakeOffload(unittest.TestCase):
-    def make_ring(self, buffers=1, hybrid=False, block_size=16, num_blocks=9, native_mtp=False, pcp_size=1, pcp_rank=0):
+    def make_ring(self, buffers=1, hybrid=False, block_size=16, num_blocks=9, native_mtp=False, *, store=None, **ranks):
         names = [f"model.layers.{layer}.kv" for layer in range(4)]
         spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype="uint8")
         if native_mtp:
@@ -76,12 +76,11 @@ class TestMooncakeOffload(unittest.TestCase):
             kv_cache_config=config,
             use_layerwise=True,
             cache_block_size=block_size,
-            pcp_size=pcp_size,
-            pcp_rank=pcp_rank,
             extra_config={"backend": "mooncake", "use_layerwise": True},
+            **ranks,
         )
         worker.vllm_config.speculative_config = None
-        worker.m_store = MemoryRangeStore()
+        worker.m_store = MemoryRangeStore() if store is None else store
         arrays = [np.zeros((num_blocks, block_size * 2), dtype=np.uint8) for _ in range(buffers)]
         if native_mtp:
             arrays.append(np.zeros((num_blocks, block_size * 2), dtype=np.uint8))
@@ -134,9 +133,9 @@ class TestMooncakeOffload(unittest.TestCase):
         return worker, arrays, errors
 
     @staticmethod
-    def make_metadata():
+    def make_metadata(snapshot_batch_id=None):
         metadata = AscendConnectorMetadata(set())
-        metadata.snapshot_batch_id = uuid4().hex
+        metadata.snapshot_batch_id = snapshot_batch_id or uuid4().hex
         return metadata
 
     @staticmethod
@@ -162,8 +161,8 @@ class TestMooncakeOffload(unittest.TestCase):
         )
         return request
 
-    def run_step(self, worker, arrays, request, previous=0):
-        metadata = self.make_metadata()
+    def run_step(self, worker, arrays, request, previous=0, *, snapshot_batch_id=None):
+        metadata = self.make_metadata(snapshot_batch_id)
         metadata.add_request(request)
         worker.prepare_layerwise_step(metadata)
         for layer in range(worker.num_layers):
@@ -177,13 +176,20 @@ class TestMooncakeOffload(unittest.TestCase):
         self.assertFalse(worker.m_store.open_reads)
 
     def test_real_shared_buffer_roundtrip_across_partial_and_aligned_chunks(self):
-        for buffers in (1, 2):
-            with self.subTest(buffers=buffers):
-                worker, arrays, errors = self.make_ring(buffers)
-                self.run_step(worker, arrays, self.request(20))
-                self.run_step(worker, arrays, self.request(32, previous=20), 20)
-                self.run_step(worker, arrays, self.request(48, previous=32, last=True), 32)
-                self.assertFalse(errors)
+        for buffers, pcp_size in ((1, 1), (2, 1), (1, 2)):
+            with self.subTest(buffers=buffers, pcp_size=pcp_size):
+                store = MemoryRangeStore()
+                workers = [self.make_ring(buffers, pcp_size=pcp_size, pcp_rank=r, store=store) for r in range(pcp_size)]
+                for previous, end in ((0, 20), (20, 32), (32, 48)):
+                    batch_id = uuid4().hex
+                    for worker, arrays, errors in workers:
+                        request = self.request(end, previous=previous, last=end == 48)
+                        self.run_step(worker, arrays, request, previous, snapshot_batch_id=batch_id)
+                        self.assertFalse(errors)
+                    if previous == 0:
+                        full_key = worker._make_layerwise_full_key(0, b"hash-0".hex())
+                        tail_key = worker._block_key_snapshots[request.req_id][0][1].key
+                        self.assertEqual(store.complete, {full_key, tail_key})
 
     def test_shared_metadata_is_built_once_per_group(self):
         worker, arrays, _ = self.make_ring()
@@ -198,39 +204,10 @@ class TestMooncakeOffload(unittest.TestCase):
         self.assertEqual(save.call_count, 1)
         self.assertEqual(load.call_count, 1)
 
-    def test_pcp_restores_shared_buffers_across_partial_chunks(self):
-        store = MemoryRangeStore()
-        workers = [self.make_ring(pcp_size=2, pcp_rank=rank) for rank in range(2)]
-        for worker, _, _ in workers:
-            worker.m_store = worker.kv_send_thread.m_store = worker.kv_recv_thread.m_store = store
-        for end, previous in ((20, 0), (32, 20), (48, 32)):
-            snapshot_batch_id = uuid4().hex
-            for worker, arrays, errors in workers:
-                request = self.request(end, previous=previous, last=end == 48)
-                metadata = self.make_metadata()
-                metadata.snapshot_batch_id = snapshot_batch_id
-                metadata.add_request(request)
-                worker.prepare_layerwise_step(metadata)
-                for layer in range(worker.num_layers):
-                    worker.wait_for_layer_load()
-                    rows = arrays[0][1:5].reshape(-1)
-                    if previous:
-                        np.testing.assert_array_equal(rows[: previous * 2], layer + 11)
-                    with attention_transfer_window():
-                        rows[previous * 2 : end * 2] = layer + 11
-                    worker.save_kv_layer(metadata)
-                self.assertFalse(errors)
-            if end == 20:
-                full_key = worker._make_layerwise_full_key(0, b"hash-0".hex())
-                tail_key = worker._block_key_snapshots[request.req_id][0][1].key
-                self.assertEqual(store.complete, {full_key, tail_key})
-        self.assertFalse(store.open_reads)
-
     def test_pcp_shared_prefix_with_different_save_offsets_opens_each_key_once(self):
         store = MemoryRangeStore()
         for rank in range(2):
-            worker, _, _ = self.make_ring(pcp_size=2, pcp_rank=rank)
-            worker.m_store = worker.kv_send_thread.m_store = worker.kv_recv_thread.m_store = store
+            worker, _, _ = self.make_ring(pcp_size=2, pcp_rank=rank, store=store)
             first, second = self.request(48), self.request(48)
             second.req_id = "second"
             second.save_start_token = 16
