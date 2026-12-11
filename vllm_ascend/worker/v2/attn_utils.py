@@ -87,7 +87,6 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import (
-    AscendContiguousSlidingWindowSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendPackedAttentionSpec,
@@ -190,15 +189,6 @@ def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], m
             )
 
 
-def _set_sliding_draft_cache_layout(spec: KVCacheSpec, layer: AttentionLayerBase) -> KVCacheSpec:
-    if isinstance(spec, SlidingWindowSpec) and spec.is_draft:
-        backend = layer.get_attn_backend()
-        backend_name = getattr(backend, "full_cls_name", lambda: None)()
-        if backend_name == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend"):
-            return AscendContiguousSlidingWindowSpec.from_spec(spec)
-    return spec
-
-
 def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
     """Build Ascend-specific KV cache specs for v2 worker patching."""
     return _collect_cache_layouts(vllm_config)[0]
@@ -289,7 +279,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             spec = qfa_int8_cache_spec(spec)
         if not vllm_version_is("0.34.0"):
             spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
-        spec = _set_sliding_draft_cache_layout(spec, attn_module)
         kv_cache_spec[layer_name] = spec
         is_hisparse_mla = type(spec) is MLAAttentionSpec and vllm_config.attention_config.hisparse_config is not None
         if (
@@ -2125,7 +2114,12 @@ def _reshape_kv_cache_v2(
                     k_cache, v_cache = _reshape_combined_mla_kv_cache(
                         raw_cache, k_shape, v_shape, k_dtype, page_stride_bytes, num_blocks_per_kv_block
                     )
-                elif isinstance(kv_cache_spec, AscendContiguousSlidingWindowSpec):
+                elif (
+                    isinstance(kv_cache_spec, SlidingWindowSpec)
+                    and kv_cache_spec.is_draft
+                    and getattr(group.backend, "full_cls_name", lambda: None)()
+                    == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+                ):
                     # ScatterPaKvCache writes to separate contiguous K/V destinations.
                     key, value = raw_cache.view(k_dtype).split((math.prod(k_shape), math.prod(v_shape)))
                     k_cache, v_cache = key.view(k_shape), value.view(v_shape)
