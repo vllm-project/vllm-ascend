@@ -19,12 +19,11 @@
 | `lower_bound` | Attribute | Bounded sigmoid gate; `None` selects negative softplus | float or None | Scalar |
 | `checkpoint_state` | Input | Read-only recurrent state | FP32 | `[P,H,D,D]` |
 | `correction_cache` | Output | Update corrections | FP32 | `[C,H,W,D]`, contiguous |
-| `kg_cache` | Output | Original keys and optional raw gate | BF16 | `[C,H,W,2*D]`, contiguous |
+| `kg_cache` | Output | Original keys in the first D elements; the second half is untouched | BF16 | `[C,H,W,2*D]`, contiguous |
 | `query_start_loc`, `state_indices` | Input | Token offsets and checkpoint pages | int32 | `[B+1]` contiguous, `[B]` strided |
 | `spec_query_len` | Attribute | Verify window | int | `W=4` or `8` |
 | `out` | Output | Optional output buffer; otherwise borrowed until the next Verify in this execution slot | BF16 | `[1,T,H,D]`, contiguous |
 | `decay_cache`, `normalized_key_cache` | Output | Required for the optimized path; optional in the public ABI | BF16 | `[C,H,W,D]`, contiguous |
-| `store_raw_gate` | Attribute | Write raw gate into the second half of `kg_cache`; otherwise leave it unchanged | bool | Default `True` |
 
 ## Constraints
 
@@ -32,7 +31,7 @@
 - Q/K/V are contiguous or views of packed QKV; head/dimension strides are `(D,1)`, also for `raw_g`. Checkpoint inner dimensions are contiguous; page stride is a multiple of `D`, with signed int32 row addressing.
 - `W <= 8` bounds the 16-row projection tiles. Two persistent FP32 workspaces of shape `[2*cube_cores,2,16,D]` and the output buffer are reserved before profiling and reused across layers through the worker workspace manager.
 - ACL Graph uses warmed executors; capture misses and unsupported layouts use the existing verifier. Standalone `torch.compile`/FakeTensor registration: N/A (internal Kimi helper).
-- JIT keys cover batch, packed layout, index/gate strides and gate/record modes; checkpoint capacity and token count remain dynamic. Warmup registers batches `1..C`, index strides `1`/`W`, packed QKV and the production gate/record mode under the existing `enable_jit_warmup` setting.
+- JIT keys cover batch, packed layout, index/gate strides and gate mode; checkpoint capacity and token count remain dynamic. Warmup registers batches `1..C`, index strides `1`/`W`, packed QKV and the production gate mode under the existing `enable_jit_warmup` setting.
 
 ## Origin and Differences
 
