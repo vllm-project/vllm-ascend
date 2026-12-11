@@ -263,7 +263,7 @@ def test_packed_cache_slots_respect_replaced_device_backend():
         return coordinates_output, flat_output
 
     builder._device_backend = SimpleNamespace(build_packed_cache_slot_mapping=replacement)
-    queued = []
+    queued: list[packed_cache_slot_mapping.PackedSlotGroup] = []
     builder._build_cache_slots(
         SimpleNamespace(slot_mapping=positions, query_start_loc=ends), request, packed_slot_groups=queued
     )
