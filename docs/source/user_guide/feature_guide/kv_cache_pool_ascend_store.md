@@ -1653,6 +1653,178 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 
 - Worker `-w` consumes subsequent command-line arguments. All `dscli start` options (e.g., `--timeout`) must be placed before `-w`.
 
+## Scenario 4: MFlashKV Backend
+
+The `mflashkv` backend provides a zero-DRAM, single-node NVMe-to-HBM prefix cache on **950DT&950PR products**.
+It delegates NVMe submission and UB-UDMA transfer to the optional external `mflashkv_ascend` package and the upstream `MiniMax-AI/MFlashKV` URMA kernel target (`mflashkv_target.ko`).
+
+### Constraints and Hardware Requirements
+
+- **Hardware**: Single-node **950DT&950PR products** with 1 to 8 dedicated non-OS, non-LVM NVMe drives.
+- **Host memory**: Uses `0 GiB` of host DRAM KV cache pool, a fixed `1 MiB` coherent DMA ring per NVMe queue (`96 MiB` per SSD for 96 queues), and a `76 MiB` POSIX shared memory index per SSD.
+- **Scope**: Whole-block transfer only (`use_layerwise=false`, `load_async=true`). Sleep/wakeup (`unregister_kv_caches`) and host-memory pool transfers are not supported.
+- **Privileged host setup**: Loading `mflashkv_target.ko` unbinds the native Linux `nvme` driver from the selected PCIe NVMe devices. Never bind an OS disk or LVM member.
+
+### Step 1: Build and Load the Upstream Target Driver
+
+Build the URMA target driver and `target_ctl` from `MiniMax-AI/MFlashKV` (URMA target) on the host using `make TRANSPORT=urma`.
+Run `urma_admin show` on the host to verify the active socket-local UB HCA names (for example, `udmac1d1e3` and `udmac0d1e3`; plane numbering varies by board).
+Then bind one or more dedicated NVMe drives with NVMe WRR 16:1 arbitration (`10` HIGH read queues + `2` LOW write queues per rank):
+
+```bash
+# Build URMA target module and target_ctl on host
+cd target && make TRANSPORT=urma -j$(nproc)
+
+# Unbind verified empty, non-LVM NVMe PCIe devices (example: 2 SSDs)
+for bdf in "<PCI_BDF_0>" "<PCI_BDF_1>"; do
+  echo "$bdf" | sudo tee /sys/bus/pci/drivers/nvme/unbind
+done
+
+# Build 96-queue priority list: 8 ranks x (10 HIGH=1, 2 LOW=3)
+PRIOS=""
+for r in $(seq 0 7); do
+  for i in $(seq 1 10); do PRIOS="${PRIOS:+${PRIOS},}1"; done
+  for i in $(seq 1 2); do PRIOS="${PRIOS:+${PRIOS},}3"; done
+done
+
+sudo insmod mflashkv_target.ko \
+  bdfs="<PCI_BDF_0>,<PCI_BDF_1>" \
+  serials="<NVME_SERIAL_0>,<NVME_SERIAL_1>" \
+  hca="<HOST_HCA_SOCKET1>" \
+  urma_eid="<CPU_EID_SOCKET1>" \
+  queue_count=96 \
+  queue_depth=256 \
+  arbitration="wrr" \
+  high_weight=16 \
+  medium_weight=1 \
+  low_weight=1 \
+  arbitration_burst=7 \
+  queue_priorities="$PRIOS"
+```
+
+Export per-QID URMA endpoint descriptors matching each socket's host UB HCA (`QID 1..48` for physical ranks 0-3, `QID 49..96` for physical ranks 4-7) into one directory per SSD:
+
+```bash
+for idx in 0 1; do
+  epd="/var/run/mflashkv/d${idx}"
+  mkdir -p "$epd"
+  for qid in $(seq 1 48); do
+    sudo ./target_ctl prepare-urma "$idx" "$qid" "$epd/ep_q$(printf '%03d' "$qid").bin" \
+      "<CPU_EID_SOCKET1>" "<HOST_HCA_SOCKET1>"
+  done
+  for qid in $(seq 49 96); do
+    sudo ./target_ctl prepare-urma "$idx" "$qid" "$epd/ep_q$(printf '%03d' "$qid").bin" \
+      "<CPU_EID_SOCKET0>" "<HOST_HCA_SOCKET0>"
+  done
+done
+```
+
+### Step 2: Install `mflashkv_ascend` and Write `mflashkv.json`
+
+Install the optional Python extension from `MiniMax-AI/MFlashKV` (`python/mflashkv_ascend`) into the vLLM runtime environment:
+
+```bash
+pip install --no-build-isolation --no-deps ./python/mflashkv_ascend
+```
+
+Create a typed JSON configuration file (`/etc/vllm/mflashkv.json`). Unknown fields fail fast at startup.
+Use `"endpoint_dir"` for a single NVMe drive, or `"endpoint_dirs"` (mutually exclusive, 1..8 unique directories) for multi-SSD striping across independent per-disk SHM regions inside one AIV kernel launch:
+
+```json
+{
+  "endpoint_dirs": ["/var/run/mflashkv/d0", "/var/run/mflashkv/d1"],
+  "hca_topology": [
+    {
+      "rank_start": 0,
+      "rank_end": 3,
+      "cpu_device": "<HOST_HCA_SOCKET1>",
+      "eid_pattern": "<NPU_EID_PREFIX_SOCKET1>"
+    },
+    {
+      "rank_start": 4,
+      "rank_end": 7,
+      "cpu_device": "<HOST_HCA_SOCKET0>",
+      "eid_pattern": "<NPU_EID_PREFIX_SOCKET0>"
+    }
+  ],
+  "shm_name": "/mflashkv_meta",
+  "max_blocks": 850000000,
+  "read_links_per_rank": 10,
+  "write_links_per_rank": 2
+}
+```
+
+### Step 3: Start vLLM with `AscendStoreConnector`
+
+Pass `mflashkv_config_file` (or inline `mflashkv_config`) inside `--kv-transfer-config`. No extra environment variable is required:
+
+```bash
+vllm serve /models/MiniMax-M3-MXFP8 \
+  --tensor-parallel-size 4 \
+  --data-parallel-size 2 \
+  --enable-expert-parallel \
+  --max-model-len 133120 \
+  --kv-transfer-config '{
+    "kv_connector": "AscendStoreConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "backend": "mflashkv",
+      "use_layerwise": false,
+      "load_async": true,
+      "lookup_rpc_port": "1",
+      "mflashkv_config_file": "/etc/vllm/mflashkv.json"
+    }
+  }'
+```
+
+Inspect runtime per-disk key balance, active-reader pin counts, and I/O error counters via `backend.get_stats()`.
+
+### Step 4: Client Restart Queue Reset and Safe Teardown
+
+Before restarting a stopped `vllm serve` process, reset each NVMe queue pair so SQ/CQ phase bits start clean. Pass `--reset` to `target_ctl prepare-urma` to recreate queues without unloading `mflashkv_target.ko`:
+
+```bash
+for idx in 0 1; do
+  epd="/var/run/mflashkv/d${idx}"
+  for qid in $(seq 1 48); do
+    sudo ./target_ctl prepare-urma --reset "$idx" "$qid" "$epd/ep_q$(printf '%03d' "$qid").bin" \
+      "<CPU_EID_SOCKET1>" "<HOST_HCA_SOCKET1>"
+  done
+  for qid in $(seq 49 96); do
+    sudo ./target_ctl prepare-urma --reset "$idx" "$qid" "$epd/ep_q$(printf '%03d' "$qid").bin" \
+      "<CPU_EID_SOCKET0>" "<HOST_HCA_SOCKET0>"
+  done
+done
+```
+
+To release the NVMe devices back to the Linux kernel driver after stopping vLLM:
+
+```bash
+sudo ./target_ctl stop 0
+sudo ./target_ctl stop 1
+sudo rmmod mflashkv_target
+for bdf in "<PCI_BDF_0>" "<PCI_BDF_1>"; do
+  echo "$bdf" | sudo tee /sys/bus/pci/drivers/nvme/bind
+done
+```
+
+### Backend Selection Matrix (950DT&950PR Products)
+
+Same-host measurements on **950DT&950PR products** (8-card, `MiniMax-M3-MXFP8`, `TP=4`, `DP=2`, `EP=8`, 128K input / 1K output, `conc=16`, two PCIe Gen4 x4 NVMe drives `16 GT/s x4`):
+
+| Dimension | No KV Pool (HBM-only) | Memcache (`512G` L2 + `80G` UBSIO, 2-SSD) | Memcache (`1,280G` L2 + `80G` UBSIO, 2-SSD) | MFlashKV 1-SSD (`10R/2W`, 0-DRAM) | MFlashKV 2-SSD (`10R/2W`, 0-DRAM) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Host DRAM KV pool (8-card) | `0 GiB` | `592 GiB` | `1,360 GiB` | `0 GiB` (`96 MiB` ring) | `0 GiB` (`192 MiB` ring) |
+| Multi-node sharing | No | Yes | Yes | No (single-node only) | No (single-node only) |
+| Kernel module required | No | No | No | Yes (`mflashkv_target.ko`) | Yes (`mflashkv_target.ko`) |
+| Cold write (`0%` reuse, 16 reqs) | **`148.70 tok/s`** | `145.17 tok/s` (`-2.4%`) | — | — | `121.63 tok/s` (`-18.2%`) |
+| Working set `<` DRAM (`24s`, `274.3 GiB`) | — | **`447.94 tok/s`** (`0G` SSD read) | — | `372.28 tok/s` (`9.97 s` P50) | `428.76 tok/s` (`95.7%`, `5.94 s` P50) |
+| Working set `>` DRAM (`64s`, `731.8 GiB`) | `164.14 tok/s` | `395.90 tok/s` (`84.9 ms` P99 ITL) | `430.81 tok/s` (`0G` SSD read) | `442.39 tok/s` (`+11.7%`) | **`492.32 tok/s`** (`+24.4%`, `54.7 ms` P99 ITL) |
+| I/O-bound `128K -> 128` (`64s`, `731.8 GiB`) | — | `147.06 tok/s` (`55.7 s`) | **`466.50 tok/s`** (`17.6 s`) | `74.90 tok/s` (`109.4 s`) | `145.06 tok/s` (`1.94x` vs 1-SSD, `56.5 s`) |
+| TB-scale working set (`96s`, `1,097.8 GiB`) | — | `415.16 tok/s` (`96.8 ms` P99 ITL) | — | — | **`532.24 tok/s`** (`+28.2%`, `46.0 ms` P99 ITL) |
+| Skewed Zipf (`alpha=1.1`, 64 reqs) | — | **`493.88 tok/s`** (`43.1 ms` P99 ITL) | — | — | `477.92 tok/s` (`96.8%`, `15.7 s` P99 TTFT) |
+| Recommended workload | Zero-reuse or short-context prompts | Latency-critical hot sets fitting in DRAM | Short-output hot sets with 1.3+ TiB DRAM | Single-SSD zero-DRAM prefix reuse | TB-scale long-context prefix reuse on DRAM-constrained hosts |
+
 ## Reference
 
 ### kv-transfer-config Common Parameters {: #kv-transfer-config-common-parameters }
@@ -1662,7 +1834,9 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `kv_load_failure_policy` | str | fail | No | recompute / fail | Behavior when KV loading fails: `recompute` rolls back and recomputes (does not yet support hybrid attention models like DeepSeek-V4, Qwen 3.5), `fail` terminates the request. When using MultiConnector, configure on the top-level `kv-transfer-config`. |
 | `lookup_rpc_port` | str | No default | Yes | Distinct service identifier (e.g., "0", "1") | Local IPC identifier between pooling scheduler and worker processes. DP replicas within a service are isolated automatically; independently launched services sharing the RPC base directory need unique values. The legacy name `mooncake_rpc_port` is deprecated; use `lookup_rpc_port`. |
 | `load_async` | bool | false | No | true / false | Whether to enable asynchronous loading. |
-| `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |
+| `backend` | str | mooncake | No | mooncake / memcache / yuanrong / mflashkv | KV Pool storage backend. |
+| `mflashkv_config_file` | str | Unset | Required for `backend=mflashkv` (unless inline `mflashkv_config` is set) | Path to JSON file | Typed JSON configuration file (`endpoint_dir` or `endpoint_dirs`) for `MFlashKVBackend` on 950DT&950PR products. |
+| `mflashkv_config` | dict | Unset | Alternative to `mflashkv_config_file` | Typed JSON object | Inline configuration dict for `MFlashKVBackend`. |
 | `save_decode_cache` | bool | false | No | true / false | Save complete Decode KV blocks on a consumer. Prefill writes are skipped until Decode saving starts, when missing Prefill ancestors can be filled. Supports blockwise and layerwise transfer. |
 | `enable_lookup` | bool | true on `kv_producer` and `kv_both`; false on `kv_consumer` | No | true / false | Whether this node queries KV Pool for reusable KV. |
 | `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Decode saving requires `save_decode_cache=true`. |
