@@ -39,6 +39,7 @@ def build_v41_cache_specs(config: Any, vllm_config: Any, prefix: str = "model"):
             head_size=width,
             dtype=torch.bfloat16,
             sliding_window=window,
+            bounded_replay=getattr(vllm_config.cache_config, "swa_bounded_replay", False),
             model_version="deepseek_v41",
         )
         if not role.is_kv_source:
@@ -58,6 +59,7 @@ def build_v41_cache_specs(config: Any, vllm_config: Any, prefix: str = "model"):
             dtype=torch.int8,
             tokens_per_state=role.compress_ratio,
             model_version="deepseek_v41",
+            state_content_bytes=index_width * torch.int8.itemsize + torch.float16.itemsize,
             scale_dim=1,
             scale_dtype=torch.float16,
         )

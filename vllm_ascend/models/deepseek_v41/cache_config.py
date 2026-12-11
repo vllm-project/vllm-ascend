@@ -120,6 +120,7 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
         dtype=dtype,
         tokens_per_state=compress_ratio,
         model_version="deepseek_v41",
+        state_content_bytes=head_size * dtype.itemsize + scale_dim * scale_dtype.itemsize,
         scale_dim=scale_dim,
         scale_dtype=scale_dtype,
     )
