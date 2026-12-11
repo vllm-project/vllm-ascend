@@ -285,6 +285,57 @@ def test_register_kv_caches_merges_page_spans(
         assert metadata.block_size_scales == [[1, 1]]
 
 
+def test_register_kv_caches_keeps_indexer_components_split(monkeypatch) -> None:
+    """An SFA indexer K/scale page is never published as one merged span.
+
+    KVPP and layerwise-reuse peers keep the indexer key and its scale in
+    separate buffers, so a merged span published on either side leaves the two
+    sides with different component counts and cannot be paired positionally by
+    a push or pull transfer.
+    """
+    spec = make_sfa_indexer_spec(replication_size=1)
+    num_blocks, page_stride = 4, 64
+    raw_cache = torch.empty(num_blocks * page_stride, dtype=torch.float16)
+    # Both views sit inside one page stride, so the generic MLA rule would
+    # merge them; the indexer spec must opt out of that span.
+    k_cache = torch.as_strided(raw_cache, size=(num_blocks, 8), stride=(page_stride, 1))
+    scale_cache = torch.as_strided(raw_cache, size=(num_blocks, 1), stride=(page_stride, 1), storage_offset=32)
+    page_bytes = page_stride * raw_cache.element_size()
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            make_kv_cache_tensor(
+                size=raw_cache.nbytes,
+                layers=["layer.0"],
+                layer_stride=raw_cache.nbytes,
+                block_stride=page_bytes,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
+    )
+    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
+    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
+    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
+    worker.kv_cache_config = config
+    worker.engine_id = "engine-d"
+    worker.te_rpc_port = 9000
+    worker.block_size = 16
+    worker.side_channel_host = "10.0.0.1"
+    worker.handshake_port = 5000
+    monkeypatch.setattr(base_worker, "global_te", MagicMock())
+    monkeypatch.setattr(base_worker, "validate_register_region_count", MagicMock())
+
+    worker.register_kv_caches({"layer.0": [k_cache, scale_cache]})
+
+    metadata = worker.xfer_handshake_metadata
+    assert metadata is not None
+    assert metadata.kv_caches_base_addr == [[k_cache.data_ptr(), scale_cache.data_ptr()]]
+    assert metadata.block_strides == [[page_bytes, page_bytes]]
+    assert metadata.block_lens == [[16, 2]]
+    assert metadata.block_size_scales == [[1, 1]]
+
+
 def test_shared_page_rejects_noncontiguous_blocks() -> None:
     raw_cache = torch.empty(4 * 64, dtype=torch.uint8)
     caches = (

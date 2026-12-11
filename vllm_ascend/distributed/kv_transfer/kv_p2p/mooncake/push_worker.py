@@ -870,9 +870,20 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         for req in batch.requests:
             if len(req.local_block_ids) != len(req.remote_block_ids):
                 raise ValueError("P/D block counts differ")
-        for cache_index, (local_addr, remote_addr) in enumerate(
-            zip(local.kv_caches_base_addr[local_index], worker.kv_caches_base_addr[remote_index], strict=True)
-        ):
+        # P and D must expose the same component list for this layer: the
+        # transfer arrays pair them positionally. A merged span on one side
+        # (key+scale packed into one page) against split components on the
+        # other would otherwise either misalign silently or fail with a bare
+        # zip() error raised inside a sender thread. Pull already validates
+        # this explicitly; mirror its check and message here.
+        local_addrs = local.kv_caches_base_addr[local_index]
+        remote_addrs = worker.kv_caches_base_addr[remote_index]
+        if len(local_addrs) != len(remote_addrs):
+            raise ValueError(
+                f"Mooncake KV tensor count mismatch for layer {batch.layer_name!r}: "
+                f"local={len(local_addrs)}, remote={len(remote_addrs)}"
+            )
+        for cache_index, (local_addr, remote_addr) in enumerate(zip(local_addrs, remote_addrs)):
             local_len = local.block_lens[local_index][cache_index]
             remote_len = pp.block_lens[remote_index][cache_index]
             if not whole:

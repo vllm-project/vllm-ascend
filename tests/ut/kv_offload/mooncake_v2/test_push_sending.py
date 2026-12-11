@@ -1682,6 +1682,25 @@ def test_build_attention_transfer_arrays_rejects_slice_length_mismatch(worker):
         worker._build_attention_transfer_arrays(bad_len, 0, 0, pp, tp_worker, worker.kv_cache_specs[0])
 
 
+def test_build_attention_transfer_arrays_rejects_tensor_count_mismatch(worker):
+    remote = remote_metadata()
+    pp = remote.metadata_by_pp_rank[0]
+    tp_worker = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
+    # P publishes key+scale as two components while D merged them into one page.
+    # Addresses live in the TP-level metadata, next to the local worker's list.
+    tp_worker.kv_caches_base_addr[0] = [*tp_worker.kv_caches_base_addr[0], 0x30000]
+    bad_count = push_worker.LayerTransferBatch(
+        "model.layers.0.attn",
+        (0, 0, 0),
+        remote,
+        (push_worker.LayerTransferRequest("d-3", (1,), (10,), 0, 4),),
+        Event(),
+        (0, 0, 2),
+    )
+    with pytest.raises(ValueError, match="KV tensor count mismatch.*local=1, remote=2"):
+        worker._build_attention_transfer_arrays(bad_count, 0, 0, pp, tp_worker, worker.kv_cache_specs[0])
+
+
 def test_mamba_layer_transfer_uses_write_arrays(worker, monkeypatch):
     backends = SimpleNamespace(MAMBA1="mamba1", MAMBA2="mamba2", GDN_ATTN="gdn")
     monkeypatch.setattr(base_worker, "MambaAttentionBackendEnum", backends, raising=False)
