@@ -4,7 +4,6 @@
 import ast
 import importlib
 import inspect
-import sys
 from collections import defaultdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -61,69 +60,6 @@ def test_skips_when_jit_warmup_disabled():
     registry.warmup.assert_not_called()
 
 
-@patch.object(kw, "HAS_TRITON", False)
-@pytest.mark.parametrize(
-    ("enabled", "heads", "has_tilelang", "layer_opted_in"),
-    [
-        (False, 16, True, True),
-        (True, 2, True, True),
-        (True, 4, True, True),
-        (True, 8, True, True),
-        (True, 16, True, True),
-        (True, 32, True, True),
-        (True, 64, True, True),
-        (True, 16, False, True),
-        (True, 16, True, False),
-    ],
-)
-def test_prefill_registers_in_worker_warmup_window(monkeypatch, enabled, heads, has_tilelang, layer_opted_in):
-    from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
-    from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
-
-    monkeypatch.setattr(kw, "HAS_TILELANG", has_tilelang)
-    worker, registry = _make_worker(enable_jit_warmup=enabled)
-    kernel = MagicMock(spec=AscendTileLangJitKernel)
-    dim = 128
-    width = heads * dim
-    device = MagicMock(type="npu")
-    state_stride = width * dim + dim
-    state = MagicMock(device=device, dtype=torch.float32)
-    strides = (state_stride, dim * dim, dim, 1)
-    state.stride.side_effect = lambda axis=None: strides if axis is None else strides[axis]
-    layer = SimpleNamespace(
-        use_tilelang_kda_prefill=layer_opted_in,
-        tilelang_kda_prefill=None,
-        kv_cache=(None, state),
-        head_dim=dim,
-        local_num_heads=heads,
-    )
-    layer.register_tilelang_warmup = lambda dtype: Glm5NextLinearAttention.register_tilelang_warmup(layer, dtype)
-
-    def register_keys(*args):
-        registry.register(kernel, (heads,))
-        return True
-
-    register = MagicMock(side_effect=register_keys)
-    launch = MagicMock()
-    monkeypatch.setitem(
-        sys.modules,
-        "vllm_ascend.ops.tilelang.kda_prefill",
-        SimpleNamespace(chunk_kda_prefill=launch, register_kda_prefill_warmup=register),
-    )
-    worker.vllm_config.compilation_config.static_forward_context = {"kda": layer}
-    registry.warmup = MagicMock()
-    kw.kernel_warmup(worker)
-    should_register = enabled and has_tilelang and layer_opted_in
-    assert register.call_count == int(should_register)
-    assert registry.warmup.call_count == int(should_register)
-    if should_register:
-        register.assert_called_once_with(device, heads, dim, state_stride, worker.vllm_config.model_config.dtype)
-        assert registry._registrations[kernel] == [(((heads,),), {})]
-        assert layer.tilelang_kda_prefill is launch
-    else:
-        assert layer.tilelang_kda_prefill is None
-
-
 @patch.object(kw, "HAS_TRITON", True)
 @pytest.mark.parametrize("enabled", [False, True])
 def test_indexer_cache_registration_precedes_compilation(enabled):
@@ -146,7 +82,8 @@ def test_indexer_cache_registration_precedes_compilation(enabled):
         side_effect=lambda: int8_ops._INDEXER_QUANT_CACHE_INT8_KERNEL in registry._registrations or pytest.fail()
     )
     with patch.object(kw, "_register_dspark_swa_indices_warmup", return_value=0):
-        kw.kernel_warmup(worker)
+        kw.register_late_triton_warmup(worker)
+    kw.kernel_warmup(worker)
     assert indexer.register_k_cache_warmup.call_count == int(enabled)
     assert registry.warmup.call_count == int(enabled)
 
@@ -162,6 +99,7 @@ def test_prunes_non_ascend_registrations_and_warms():
     registry._registrations[object()] = [((), {})]
     assert len(registry) == 2
 
+    del worker.vllm_config.compilation_config.static_forward_context
     registry.warmup = MagicMock()
     kw.kernel_warmup(worker)
 
@@ -477,6 +415,7 @@ def test_dcp_target_and_draft_owners_register_before_compilation(a3):
         patch.object(kw, "_register_dspark_swa_indices_warmup", return_value=0),
         patch.object(dcp_warmup, "register_dcp_warmup", side_effect=register),
     ):
+        kw.register_late_triton_warmup(worker)
         kw.kernel_warmup(worker)
     assert len(registered) == 2
     registry.warmup.assert_called_once()

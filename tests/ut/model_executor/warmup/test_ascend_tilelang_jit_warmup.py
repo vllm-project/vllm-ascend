@@ -203,6 +203,7 @@ def test_worker_filters_unavailable_backends(tilelang_first, has_triton, has_til
         patch.object(kw, "_register_dcp_warmup") as register_dcp,
         patch.object(kw, "_register_dspark_swa_indices_warmup", return_value=0) as register_dspark,
     ):
+        kw.register_late_triton_warmup(worker)
         kw.kernel_warmup(worker)
     available_kernels = []
     if has_triton:

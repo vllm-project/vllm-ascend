@@ -1559,6 +1559,7 @@ class TestNPUWorker(TestBase):
 
                 with (
                     patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
+                    patch.object(kw_module, "register_late_triton_warmup"),
                     patch.object(kw_module, "kernel_warmup") as mock_kernel_warmup,
                     patch("vllm_ascend.worker.worker.freeze_gc_heap"),
                 ):

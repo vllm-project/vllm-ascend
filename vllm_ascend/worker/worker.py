@@ -1146,8 +1146,9 @@ class NPUWorker(GPUWorker):
             logger.info("Compile and warming up model for size %d", size)
             self.model_runner._dummy_run(size)
 
-        from vllm_ascend.model_executor.warmup.kernel_warmup import kernel_warmup
+        from vllm_ascend.model_executor.warmup.kernel_warmup import kernel_warmup, register_late_triton_warmup
 
+        register_late_triton_warmup(self)
         kernel_warmup(self)
 
         npugraph_memory_bytes = 0

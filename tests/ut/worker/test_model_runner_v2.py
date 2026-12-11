@@ -1814,6 +1814,89 @@ def test_initialize_kv_cache_registers_kimi_verify_after_binding(warmup_enabled)
     assert order == ["bind", "state_copy", "register"]
 
 
+@pytest.mark.parametrize(
+    ("enabled", "has_tilelang", "warmup_enabled"),
+    [(True, True, True), (False, True, True), (True, False, True), (True, True, False)],
+)
+def test_initialize_kv_cache_registers_glm_kda_prefill_after_binding(enabled, has_tilelang, warmup_enabled):
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+
+    from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
+
+    layer = Glm5NextLinearAttention.__new__(Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.use_tilelang_kda_prefill = enabled
+    layer.tilelang_kda_prefill = None
+    layer.local_num_heads = 16
+    layer.head_dim = 128
+    state_stride = (layer.local_num_heads + 1) * layer.head_dim**2
+    strides = (state_stride, layer.head_dim**2, layer.head_dim, 1)
+    state = MagicMock(device=SimpleNamespace(type="npu"), dtype=torch.float32)
+    state.stride.side_effect = lambda axis=None: strides if axis is None else strides[axis]
+
+    runner = _make_runner()
+    runner.ascend_config.use_tilelang_kda_prefill = enabled
+    runner.compilation_config = SimpleNamespace(static_forward_context={"kda": layer})
+    runner.model_config = SimpleNamespace(
+        architecture="Glm5NextForCausalLM", hf_config=SimpleNamespace(), dtype=torch.bfloat16
+    )
+    runner.vllm_config = SimpleNamespace(
+        attention_config=AttentionConfig(),
+        compilation_config=runner.compilation_config,
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        kv_transfer_config=None,
+        kernel_config=SimpleNamespace(enable_jit_warmup=warmup_enabled),
+        model_config=runner.model_config,
+    )
+    runner.max_num_reqs = 8
+    runner.model_state = SimpleNamespace(pcp_manager=None, kvpp_runtime=None)
+    registry = runner.jit_warmup_registry = JitWarmupRegistry(runner.vllm_config)
+    config = KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
+    kernel = object()
+
+    def bind_cache(self, bound_config, kv_cache_allocation_context=None):
+        self.kv_cache_config = bound_config
+        self.attn_groups = []
+        self.block_tables = SimpleNamespace(block_tables=[])
+        layer.kv_cache = (None, state)
+        self.kv_caches_by_layer = {"kda": layer.kv_cache}
+
+    def register_keys(*args):
+        JitWarmupRegistry.register(kernel, state_stride)
+        return True
+
+    register = MagicMock(side_effect=register_keys)
+    launch = MagicMock()
+    with (
+        patch.object(GPUModelRunner, "initialize_kv_cache", bind_cache),
+        patch.dict(
+            "sys.modules",
+            {
+                "vllm_ascend.ops.tilelang.kda_prefill": SimpleNamespace(
+                    chunk_kda_prefill=launch, register_kda_prefill_warmup=register
+                )
+            },
+        ),
+        patch("vllm_ascend.worker.v2.model_runner.HAS_TILELANG", has_tilelang),
+        patch("vllm_ascend.worker.v2.model_runner.uses_a5_packed_cache", return_value=False),
+        patch("vllm_ascend.ops.kda_state_copy_plan.initialize_kda_state_copy"),
+        patch("vllm_ascend.worker.v2.model_runner.ModelAclGraphManager", return_value="acl"),
+        patch("vllm_ascend.worker.v2.model_runner.KVPPRuntime.create_from_kv_cache", return_value="kvpp"),
+    ):
+        runner.initialize_kv_cache(config)
+
+    if enabled and has_tilelang and warmup_enabled:
+        register.assert_called_once_with(
+            state.device, layer.local_num_heads, layer.head_dim, state_stride, torch.bfloat16
+        )
+        assert registry._registrations[kernel] == [((state_stride,), {})]
+        assert layer.tilelang_kda_prefill is launch
+    else:
+        register.assert_not_called()
+        assert len(registry) == 0
+        assert layer.tilelang_kda_prefill is None
+
+
 def test_initialize_kv_cache_forwards_allocation_context():
     """Forward allocation context before preparing KDA state-copy plans."""
     runner = _make_runner()

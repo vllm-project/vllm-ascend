@@ -40,6 +40,10 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
     )
     with (
         patch(
+            "vllm_ascend.model_executor.warmup.kernel_warmup.register_late_triton_warmup",
+            side_effect=lambda worker: events.append(("register",)),
+        ),
+        patch(
             "vllm_ascend.model_executor.warmup.kernel_warmup.kernel_warmup",
             side_effect=lambda worker: events.append(("kernels",)),
         ),
@@ -50,7 +54,7 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
     ):
         profile.return_value.supports.return_value = False
         NPUWorker.compile_or_warm_up_model(worker)
-    expected = [("dummy", 4), ("dummy", 2), ("kernels",)]
+    expected = [("dummy", 4), ("dummy", 2), ("register",), ("kernels",)]
     if not enforce_eager:
         expected.append(("capture",))
     expected.extend([("seed", 0), ("freeze_gc",)])
@@ -72,6 +76,7 @@ def test_triton_warmup_failure_prevents_capture():
         model_runner=MagicMock(),
     )
     with (
+        patch("vllm_ascend.model_executor.warmup.kernel_warmup.register_late_triton_warmup"),
         patch(
             "vllm_ascend.model_executor.warmup.kernel_warmup.kernel_warmup",
             side_effect=RuntimeError("KDA compilation failed"),

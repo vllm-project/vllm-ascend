@@ -29,7 +29,7 @@ import numpy as np
 import torch
 from vllm.compilation import breakable_cudagraph
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.distributed.parallel_state import get_pp_group
@@ -683,8 +683,7 @@ class NPUModelRunner(GPUModelRunner):
             else None
         )
 
-        # Register the exact bound state-copy layouts; kernel_warmup owns
-        # compilation before model dummy runs and graph capture.
+        # Register the bound state layouts for compilation before graph capture.
         from vllm_ascend.ops.kda_state_copy_plan import initialize_kda_state_copy
 
         registry = getattr(self, "jit_warmup_registry", None)
@@ -695,12 +694,21 @@ class NPUModelRunner(GPUModelRunner):
             )
             layers = self.vllm_config.compilation_config.static_forward_context
             kernel_config = getattr(self.vllm_config, "kernel_config", None)
-            if HAS_TILELANG and any(getattr(layer, "_requires_kda_state_copy", False) for layer in layers.values()):
-                from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import register_kda_verify
+            warmup_enabled = registry is not None and getattr(kernel_config, "enable_jit_warmup", True)
+            if HAS_TILELANG:
+                if warmup_enabled and getattr(self.ascend_config, "use_tilelang_kda_prefill", False):
+                    from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
 
-                register_kda_verify(
-                    layers, warmup=registry is not None and getattr(kernel_config, "enable_jit_warmup", True)
-                )
+                    kda_layers = get_layers_from_vllm_config(
+                        self.vllm_config, Glm5NextLinearAttention, self.kv_caches_by_layer
+                    )
+                    for layer in kda_layers.values():
+                        layer.register_tilelang_kda_prefill_warmup(self.model_config.dtype)
+
+                if any(getattr(layer, "_requires_kda_state_copy", False) for layer in layers.values()):
+                    from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import register_kda_verify
+
+                    register_kda_verify(layers, warmup=warmup_enabled)
 
         copy_mamba_state = getattr(self.model_state, "copy_state_after_kv_load", None)
         if (
