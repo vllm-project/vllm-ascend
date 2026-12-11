@@ -32,6 +32,7 @@ _FIXPIPE_UNIT_FLAG = 3
 
 class _RecurrenceKey(NamedTuple):
     heads: int
+    cores: int
     value_tile: int
     state_stride: int
 
@@ -432,17 +433,14 @@ class ChunkKdaPrefill(AscendTileLangJitKernel[_RecurrenceKey]):
     def kernel(self):
         return _recurrence
 
-    def _recurrence_args(self, key: _RecurrenceKey) -> tuple[int, int, int, int]:
-        return key.heads, _cube_core_count(self.device), key.value_tile, key.state_stride
-
     @kernel_launcher
     def __call__(self, key: _RecurrenceKey):
-        return (), self._recurrence_args(key)
+        return (), key
 
     def _warmed_recurrence(self, key: _RecurrenceKey):
         jit_impl = self.kernel()
         if jit_impl._kernel_cache:
-            native_key, _ = jit_impl.func.parse_args(*self._recurrence_args(key))
+            native_key, _ = jit_impl.func.parse_args(*key)
             if native_key in jit_impl._kernel_cache:
                 return self(key)
         return None
@@ -494,9 +492,9 @@ class ChunkKdaPrefill(AscendTileLangJitKernel[_RecurrenceKey]):
         state_stride = cache.stride(0)
         direct_tile = _direct_value_tile(heads, cores)
         value_tile = _HEAD_DIM if sequences * heads >= cores else direct_tile
-        recurrence = self._warmed_recurrence(_RecurrenceKey(heads, value_tile, state_stride))
+        recurrence = self._warmed_recurrence(_RecurrenceKey(heads, cores, value_tile, state_stride))
         if recurrence is None and value_tile != direct_tile:
-            recurrence = self._warmed_recurrence(_RecurrenceKey(heads, direct_tile, state_stride))
+            recurrence = self._warmed_recurrence(_RecurrenceKey(heads, cores, direct_tile, state_stride))
         if recurrence is None:
             return None
 
@@ -560,9 +558,9 @@ def register_kda_prefill_warmup(device, heads, head_dim, state_stride, projected
     if cores <= 0:
         return None
     value_tile = _direct_value_tile(heads, cores)
-    keys = (_RecurrenceKey(heads, value_tile, state_stride),)
+    keys = (_RecurrenceKey(heads, cores, value_tile, state_stride),)
     if value_tile < _HEAD_DIM:
-        keys += (_RecurrenceKey(heads, _HEAD_DIM, state_stride),)
+        keys += (_RecurrenceKey(heads, cores, _HEAD_DIM, state_stride),)
     prefill = _prefill_for_device(device)
     prefill.register_warmup(keys)
     return prefill.prefill
