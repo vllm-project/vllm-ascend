@@ -1,8 +1,8 @@
-# Multi Node Test
+# Multi-node CI tests
 
-Multi-Node CI is designed to test distributed scenarios of very large models, for example, disaggregated_prefill multi DP across multi nodes and so on.
+Multi-node CI tests distributed scenarios of very large models on a cluster of machines, for example disaggregated prefill with several data-parallel ranks.
 
-## How it works
+## Architecture
 
 The following picture shows the basic deployment view of the multi-node CI mechanism. It shows how the GitHub action interacts with [LWS](https://lws.sigs.k8s.io/docs/overview/) (a kind of Kubernetes CRD resource).
 
@@ -12,52 +12,96 @@ From the workflow perspective, we can see how the final test script is executed.
 
 ![alt text](../../assets/workflow.png)
 
-## Scheduling
+## Triggering multi-node cases
 
-Single-node, multi-card, and multi-node jobs are not serialized with `needs`
-or throttled with `max-parallel`. All workloads are submitted at the same time,
-and the LWS pods set `schedulerName: npu-scheduler`, which queues pending pods
-in FIFO order. This applies to scheduled runs as well as `/nightly` and
-`/weekly` comment-triggered runs.
+Multi-node cases run through the same `/nightly` (and `/weekly`) comment
+commands as every other nightly case; see
+[Nightly and weekly CI tests](./nightly_ci_test.md#trigger-tests-from-your-pr)
+for the command syntax and permissions. A3 multi-node and double-node cases are
+declared under `a3.multi_node.test_config` and `a3.double_node.test_config` in
+`.github/workflows/configs/nightly_config.yaml`, and `/nightly <name>` resolves
+them the same way as single-node names.
 
-The cluster does not use a dedicated-night taint, so the LWS template no longer
-sets `tolerations` and the workflows no longer run taint-cleanup steps.
+The `Nightly-A3` workflow builds the multi-node and double-node matrix at run
+time: the `setup-vars` job runs
+`.github/workflows/scripts/resolve_nightly_tests.py --mode=matrix` over
+`nightly_config.yaml`, and each entry becomes one matrix job of the reusable
+`.github/workflows/_e2e_nightly_multi_node.yaml`. The weekly `Weekly-A3`
+workflow (`.github/workflows/schedule_weekly_test_a3.yaml`) runs the same
+multi-node and double-node jobs from `weekly_config.yaml`. Neither workflow
+hardcodes a test matrix.
 
-When two branches run at the same time, the concurrency group includes the
-`vllm_ascend_branch` input even though both runs are triggered from `main`, so
-one branch no longer cancels the other. Log cleanup is also scoped to
-`${ASCEND_LOG_PREFIX}/<branch>` and leaves the other branch's in-flight logs
-untouched.
+A PR-triggered run carries `(PR)` in its run-name; scheduled runs use that
+marker to force-cancel in-flight PR runs before they start (see
+[Scheduling and timeouts](#scheduling-and-timeouts)).
 
-Scheduled nightly and weekly runs are dispatched with `request_id` empty and
-`test_cases=all`. Nightly and weekly workflows have no in-repo cron trigger;
-the external scheduler dispatches them through `workflow_dispatch` with
-`-f drain_pr_runs=true`. Before they create any workload, the `setup-vars` job
-force-cancels PR-triggered runs of the same workflow whose `run-name` contains
-`(PR)`, using `secrets.PAT_TOKEN`. This prevents an earlier PR run from keeping
-the shared FIFO queue busy past the nightly or weekly start time. The drain is
-opt-in because `request_id` is also empty for a normal manual dispatch; without
-`drain_pr_runs=true` a manually started run leaves PR runs alone. `force-cancel`
-bypasses the `if: always()` `Post process` step, so LWS resources created by a
-force-cancelled run may need to be cleaned up separately.
+## Test config reference
 
-## Timeouts
+Each multi-node case is described by a YAML config under
+`tests/SIT/cases/models/configs/<model-family>/`. The main fields:
 
-`_e2e_nightly_multi_node.yaml` separates the test-run budget from the overall
-job budget:
+| Field | Meaning |
+|-------|---------|
+| `test_name` | Free-form description of the case. |
+| `model` | Model id, typically under ModelScope's [vllm-ascend](https://www.modelscope.cn/organization/vllm-ascend) organization. |
+| `num_nodes` / `npu_per_node` | Cluster size: number of nodes and NPUs per node. |
+| `dp_load_balancing` | `internal` or `external`; selects `internal_dp/test_multi_node.py` or `external_dp/test_external_dp.py`. Missing values fall back to the legacy path with a warning; other values fail the test. |
+| `env_common` (YAML anchor) | Environment variables shared by all nodes. |
+| `disaggregated_prefill` | `enabled`, `prefiller_host_index`, `decoder_host_index` for P/D deployments. |
+| `deployment` | Per-node list of `envs` and the `vllm serve` command (`server_cmd`). The `name` field is optional description only. |
+| `benchmarks` | Benchmark keys (e.g. `acc`) with a `case_type` (`accuracy` / `performance`) and benchmark settings consumed by AISBench. |
+| `cluster_hosts` | Top-level list of node IPs, only needed for non-Kubernetes runs (see [Running multi-node tests locally](#run-multi-node-tests-locally)). |
 
-- `testcase_timeout` bounds the `Stream logs` step, i.e. the test execution
-  window. It defaults to 120 minutes (2h); the weekly A3 multi-node and
-  double-node jobs use the same 2h test window.
-- `job_timeout` bounds the whole job. It defaults to 360 minutes (6h) for
-  nightly runs, while the weekly A3 multi-node and double-node jobs pass 1200
-  minutes (20h). The extra headroom covers checkout, LWS creation, NPU queue
-  wait, log collection and artifact upload, so the job is not cancelled before
-  its logs are uploaded.
-- PR-triggered runs keep the shorter test window (240 minutes, or 1440 minutes
-  when AOP is enabled) and get 120 minutes of job headroom on top.
+The following example is the real `tests/SIT/cases/models/configs/DeepSeek/DeepSeek-V3.yaml`,
+trimmed to the fields most cases need:
 
-## How to contribute
+```yaml
+test_name: "test DeepSeek-V3 disaggregated_prefill"
+model: "vllm-ascend/DeepSeek-V3-W8A8"
+num_nodes: 2
+npu_per_node: 16
+dp_load_balancing: internal
+env_common: &env_common
+  VLLM_USE_MODELSCOPE: true
+  OMP_PROC_BIND: false
+  OMP_NUM_THREADS: 1
+  HCCL_BUFFSIZE: 1024
+  SERVER_PORT: 8080
+disaggregated_prefill:
+  enabled: true
+  # node index(a list) which meet all the conditions:
+  #  - prefiller
+  #  - no headless(have api server)
+  prefiller_host_index: [0]
+  # node index(a list) which meet all the conditions:
+  #  - decoder
+  decoder_host_index: [1]
+deployment:
+  - envs:
+      <<: *env_common
+    server_cmd: >
+      vllm serve "vllm-ascend/DeepSeek-V3-W8A8"
+      --host 0.0.0.0 --port $SERVER_PORT
+      # ... the full vllm serve flags, just like you run locally
+  - envs:
+      <<: *env_common
+    server_cmd: >
+      vllm serve "vllm-ascend/DeepSeek-V3-W8A8"
+      --host 0.0.0.0 --port $SERVER_PORT
+      # ... the decoder-side flags
+benchmarks:
+  acc:
+    case_type: accuracy
+    dataset_path: vllm-ascend/gsm8k-lite
+    request_conf: vllm_api_general_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_chat_prompt
+    max_out_len: 4096
+    batch_size: 512
+    baseline: 95
+    threshold: 10
+```
+
+## Adding a multi-node test case
 
 1. Upload custom weights
 
@@ -66,106 +110,42 @@ job budget:
 2. Add config yaml
 
     Add the config YAML under `tests/SIT/cases/models/configs/<model-family>/`
-    and pass that directory through `config_base_path` in the workflow or
-    `CONFIG_BASE_PATH` locally. Set `dp_load_balancing` in the YAML to
-    `internal` or `external` to select the corresponding runtime.
+    and pass that directory through `config_base_path` in the matrix entry (or
+    `CONFIG_BASE_PATH` locally). Set `dp_load_balancing` in the YAML to
+    `internal` or `external` to select the corresponding runtime. See
+    [Test config reference](#test-config-reference).
 
-    Suppose you have **2 nodes** running a 1P1D setup (1 Prefillers + 1 Decoder):
+3. Add the case to the nightly matrix
 
-    you may add a config file looks like:
+    Append an entry under `a3.multi_node.test_config` (or
+    `a3.double_node.test_config` for two-node cases) in
+    `.github/workflows/configs/nightly_config.yaml`. Every multi-node entry
+    must set `config_base_path`; `size` is the number of nodes. For example
+    (real entries from the current matrix):
 
     ```yaml
-    test_name: "test DeepSeek-V3 disaggregated_prefill"
-    # the model being tested
-    model: "vllm-ascend/DeepSeek-V3-W8A8"
-    # how large the cluster is
-    num_nodes: 2
-    npu_per_node: 16
-    # All env vars you need should add it here
-    env_common: &env_common
-      VLLM_USE_MODELSCOPE: true
-      OMP_PROC_BIND: false
-      OMP_NUM_THREADS: 100
-      HCCL_BUFFSIZE: 1024
-      SERVER_PORT: 8080
-    disaggregated_prefill:
-      enabled: true
-      # node index(a list) which meet all the conditions:
-      #  - prefiller
-      #  - no headless(have api server)
-      prefiller_host_index: [0]
-      # node index(a list) which meet all the conditions:
-      #  - decoder
-      decoder_host_index: [1]
-
-    # Add each node's vllm serve cli command just like you run locally
-    # Add each node's individual envs like follow
-    deployment:
-    - name: prefiller node # optional: just for description, not used in code
-      envs:
-        <<: *env_common
-        # Continue to add other envs if needed
-      server_cmd: >
-        vllm serve ...
-    - name: decoder node # optional: just for description, not used in code
-      envs:
-        <<: *env_common
-        # Continue to add other envs if needed
-      server_cmd: >
-        vllm serve ...
-    benchmarks:
-      perf:
-        # fill with performance test kwargs
-      acc:
-        # fill with accuracy test kwargs
+    a3:
+      multi_node:
+        test_config:
+          - name: QWEN3_235B_PD_3_5K_1_5k
+            config_file_path: QWEN3_235B_PD_3_5K_1_5k.yaml
+            config_base_path: tests/SIT/cases/models/configs/Qwen
+            size: 3
+      double_node:
+        test_config:
+          # A pytest-driven case skips the YAML config entirely:
+          - name: glm53-flash-pd-mooncake-128k
+            tests: tests/SIT/cases/features/kv_pool/test_glm53_flash_w8a8_a3.py::test_glm53_flash_pd_mooncake_128k
+            size: 2
     ```
 
-3. Add the case to nightly workflow
+    A pytest-driven entry uses `tests:` instead of `config_file_path` and does
+    not need a model YAML.
 
-Currently, the multi-node test workflow is defined in `.github/workflows/schedule_nightly_test_a3.yaml`.
-
-```yaml
-multi-node-tests:
-  name: multi-node
-  needs: [setup-vars, parse-trigger, build-image]
-  if: always() && needs.parse-trigger.outputs.run == 'true'
-  strategy:
-    fail-fast: false
-    matrix:
-      test_config:
-        - name: multi-node-deepseek-pd
-          config_file_path: DeepSeek-V3.yaml
-          config_base_path: tests/SIT/cases/models/configs/DeepSeek
-          size: 2
-        - name: QWEN3_235B_PD_3_5K_1_5k
-          config_file_path: QWEN3_235B_PD_3_5K_1_5k.yaml
-          config_base_path: tests/SIT/cases/models/configs/Qwen
-          size: 3
-        - name: GLM5_1-W8A8-EP-external
-          config_file_path: GLM5_1-W8A8-EP-external.yaml
-          config_base_path: tests/SIT/cases/models/configs/GLM
-          size: 4
-  uses: ./.github/workflows/_e2e_nightly_multi_node.yaml
-  with:
-    soc_version: a3
-    runner: linux-aarch64-a3-800t-0
-    image: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-a3'
-    replicas: 1
-    size: {% raw %}${{ matrix.test_config.size }}{% endraw %}
-    config_file_path: {% raw %}${{ matrix.test_config.config_file_path }}{% endraw %}
-    config_base_path: {% raw %}${{ matrix.test_config.config_base_path || '' }}{% endraw %}
-    name: {% raw %}${{ matrix.test_config.name }}{% endraw %}
-  secrets:
-    KUBECONFIG_B64: {% raw %}${{ secrets.KUBECONFIG_B64 }}{% endraw %}
-```
-
-The matrix above defines all the parameters required to add a multi-node use
-case. The parameters worth noting are `size`, `config_file_path`, and
-`config_base_path`. `size` defines the number of nodes required for your use
-case. `config_file_path` is the yaml file name, and `config_base_path` tells the
-loader which model-family directory contains the config. Every entry should set
-`config_base_path`; the YAML's `dp_load_balancing` field selects the internal or
-external DP runtime.
+4. Trigger the case from your PR with `/nightly <name>` — the matrix is read
+   from your PR branch, so the new case runs without merging. To run the case
+   in the weekly suite as well, add the same entry to
+   `.github/workflows/configs/weekly_config.yaml`.
 
 ## Run Multi-Node tests locally
 
@@ -178,6 +158,14 @@ This section assumes that you already have a [Kubernetes](https://kubernetes.io/
     See <https://lws.sigs.k8s.io/docs/installation/>, which can be used as a reference.
 
 - Step 2. Deploy the following yaml file `lws.yaml` as needed
+
+    This manifest mirrors `tests/e2e/common/multi_node/lws.yaml.jinja2`. The
+    `workerTemplate` differs from the `leaderTemplate` only in the container
+    name (`vllm-worker`), the missing `ports` list, and the missing `memory`
+    request. The `image` below is the template's fallback default; CI passes
+    `swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-ci-<branch>-a3`
+    (see [Triggering multi-node cases](#triggering-multi-node-cases)) — use
+    whatever image your cluster can pull.
 
     ```yaml
     apiVersion: leaderworkerset.x-k8s.io/v1
@@ -337,40 +325,9 @@ This section assumes that you already have a [Kubernetes](https://kubernetes.io/
     kubectl logs -f vllm-0 -n vllm-project
     ```
 
-    Should get something similar to this:
-
-    ```output
-    INFO 12-30 11:00:57 [__init__.py:43] Available plugins for group vllm.platform_plugins:
-    INFO 12-30 11:00:57 [__init__.py:45] - ascend -> vllm_ascend:register
-    INFO 12-30 11:00:57 [__init__.py:48] All plugins in this group will be loaded. Set `VLLM_PLUGINS` to control which plugins to load.
-    INFO 12-30 11:00:57 [__init__.py:217] Platform plugin ascend is activated
-    INFO 12-30 11:00:57 [importing.py:68] Triton not installed or not compatible; certain GPU-related functions will not be available.
-    ================================================================================================== test session starts ===================================================================================================
-    platform linux -- Python 3.12.13, pytest-8.4.2, pluggy-1.6.0 -- /usr/local/python3.12.13/bin/python3
-    cachedir: .pytest_cache
-    rootdir: /vllm-workspace/vllm-ascend
-    configfile: pyproject.toml
-    plugins: cov-7.0.0, asyncio-1.3.0, mock-3.15.1, anyio-4.12.0
-    asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
-    collected 1 item
-
-    tests/e2e/common/multi_node/internal_dp/test_multi_node.py::test_multi_node [2025-12-30 11:01:01] INFO multi_node_config.py:294: Loading config yaml: tests/SIT/cases/models/configs/DeepSeek/DeepSeek-V3.yaml
-    [2025-12-30 11:01:01] INFO multi_node_config.py:348: Resolving cluster IPs via DNS...
-    [2025-12-30 11:01:01] INFO multi_node_config.py:212: Node 0 envs: {'VLLM_USE_MODELSCOPE': 'True', 'OMP_PROC_BIND': 'False', 'OMP_NUM_THREADS': '100', 'HCCL_BUFFSIZE': '1024', 'SERVER_PORT': '8080', 'NUMEXPR_MAX_THREADS': '128', 'DISAGGREGATED_PREFILL_PROXY_SCRIPT': 'examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py', 'HCCL_IF_IP': '10.0.0.102', 'HCCL_SOCKET_IFNAME': 'eth0', 'GLOO_SOCKET_IFNAME': 'eth0', 'TP_SOCKET_IFNAME': 'eth0', 'LOCAL_IP': '10.0.0.102', 'NIC_NAME': 'eth0', 'MASTER_IP': '10.0.0.102'}
-    [2025-12-30 11:01:01] INFO multi_node_config.py:159: Launching proxy: python examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py --host 10.0.0.102 --port 6000 --prefiller-hosts 10.0.0.102 --prefiller-ports 8080 --decoder-hosts 10.0.0.138 --decoder-ports 8080
-    [2025-12-30 11:01:01] INFO conftest.py:107: Starting server with command: vllm serve vllm-ascend/DeepSeek-V3-W8A8 --host 0.0.0.0 --port 8080 --data-parallel-size 2 --data-parallel-size-local 2 --tensor-parallel-size 8 --seed 1024 --enforce-eager --enable-expert-parallel --max-num-seqs 16 --max-model-len 8192 --max-num-batched-tokens 8192 --quantization ascend --trust-remote-code --no-enable-prefix-caching --gpu-memory-utilization 0.9 --kv-transfer-config {"kv_connector": "MooncakeConnectorV1", "kv_role": "kv_producer", "kv_port": "30000",
-    "kv_connector_extra_config": {
-            "prefill": {
-                    "dp_size": 2,
-                    "tp_size": 8
-            },
-            "decode": {
-                    "dp_size": 2,
-                    "tp_size": 8
-            }
-        }
-    }
-    ```
+    The leader log shows the config being loaded, the cluster IPs being
+    resolved, the resolved per-node environment, and the `vllm serve` command
+    each node starts.
 
 ### 2. Test without Kubernetes
 
@@ -597,5 +554,78 @@ tail -F /tmp/external_dp_logs/node-0/rank-0.log \
 # node 1: ranks
 tail -F /tmp/external_dp_logs/node-1/rank-0.log \
         /tmp/external_dp_logs/node-1/rank-1.log
-        
+
 ```
+
+## Scheduling and timeouts
+
+Single-node, multi-card, and multi-node jobs are not serialized with `needs`
+or throttled with `max-parallel`. All workloads are submitted at the same time,
+and the LWS pods set `schedulerName: npu-scheduler`, which queues pending pods
+in FIFO order. This applies to scheduled runs as well as `/nightly` and
+`/weekly` comment-triggered runs. The A3 leg of `/nightly all` submits the
+whole A3 matrix at once and may hold more pending jobs than can run
+concurrently — prefer targeting specific test names when possible.
+
+The cluster does not use a dedicated-night taint, and the workflows no longer
+run taint-cleanup steps. The LWS template still sets a `tolerations` entry for
+`dedicated=night:NoSchedule` (`tests/e2e/common/multi_node/lws.yaml.jinja2`),
+which is inert without the matching taint.
+
+When two branches run at the same time, the concurrency group includes the
+`vllm_ascend_branch` input even though both runs are triggered from `main`, so
+one branch no longer cancels the other. Log cleanup is also scoped to
+`${ASCEND_LOG_PREFIX}/<branch>` and leaves the other branch's in-flight logs
+untouched.
+
+Scheduled nightly and weekly runs are dispatched with `request_id` empty and
+`test_cases=all`. Nightly and weekly workflows have no in-repo cron trigger;
+the external scheduler dispatches them through `workflow_dispatch` with
+`-f drain_pr_runs=true`. Before they create any workload, the `setup-vars` job
+force-cancels PR-triggered runs of the same workflow whose `run-name` contains
+`(PR)`, using `secrets.PAT_TOKEN`. This prevents an earlier PR run from keeping
+the shared FIFO queue busy past the nightly or weekly start time. The drain is
+opt-in because `request_id` is also empty for a normal manual dispatch; without
+`drain_pr_runs=true` a manually started run leaves PR runs alone. `force-cancel`
+bypasses the `if: always()` `Post process` step, so LWS resources created by a
+force-cancelled run may need to be cleaned up separately.
+
+`_e2e_nightly_multi_node.yaml` separates the test-run budget from the overall
+job budget:
+
+- `testcase_timeout` bounds the `Stream logs` step, i.e. the test execution
+  window. It defaults to 120 minutes (2h); the weekly A3 multi-node and
+  double-node jobs use the same 2h test window.
+- `job_timeout` bounds the whole job. It defaults to 360 minutes (6h) for
+  nightly runs, while the weekly A3 multi-node and double-node jobs pass 1200
+  minutes (20h). The extra headroom covers checkout, LWS creation, NPU queue
+  wait, log collection and artifact upload, so the job is not cancelled before
+  its logs are uploaded.
+- PR-triggered runs ignore these inputs and use a fixed budget: a 240-minute test
+  window (1440 minutes when AOP is enabled) inside a 360-minute job (1560 minutes
+  with AOP), which leaves 120 minutes of headroom.
+
+## Troubleshooting
+
+**How to obtain more detailed logs to pinpoint problems for multi-node tests?**
+
+- For most issues, the stdout pop-up logs from GitHub Actions are sufficient (this log always represents the logs from the first node).
+- If the logs from a first node are no longer sufficient to provide effective logging information, see the summary of your jobs to download log archive for the corresponding test, which includes the framework-side logs and plog information for each node, structured as follows:
+
+  ```text
+  .
+  ├── node0
+  │   ├── root
+  │   │   └── ascend
+  │   │       └── log
+  │   └── var
+  │       └── log
+  │           └── vllm-deepseek-v3-0f233d-0_logs.txt
+  └── node1
+      ├── root
+      │   └── ascend
+      │       └── log
+      └── var
+          └── log
+              └── vllm-deepseek-v3-0f233d-0-1_logs.txt
+  ```

@@ -91,6 +91,7 @@ class MemoryGVAStore:
             return -1
         self.copies.append((direction, list(addrs)))
         for gva, addr, size in zip(gvas, addrs, sizes, strict=True):
+            addr, size = int(addr), int(size)
             if direction == 0:
                 self.pool[gva : gva + size] = ctypes.string_at(addr, size)
             else:

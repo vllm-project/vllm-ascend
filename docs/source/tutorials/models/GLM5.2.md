@@ -2602,7 +2602,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                         "kv_connector_extra_config": {
                           "backend": "memcache",
                           "lookup_rpc_port": "520",
-                          "use_layerwise": true
+                          "use_layerwise": true,
+                          "layerwise_prefetch_layers": 4
                         }
                       }
                     ]
@@ -2742,7 +2743,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                         "kv_connector_extra_config": {
                           "backend": "memcache",
                           "lookup_rpc_port": "520",
-                          "use_layerwise": true
+                          "use_layerwise": true,
+                          "layerwise_prefetch_layers": 4
                         }
                       }
                     ]
@@ -2976,6 +2978,12 @@ Select the tab that matches the deployment hardware and its Prefill topology.
       transfer with `AscendStoreConnector`. Base KV ports are `29100` on
       Prefill and `29200` on Decode. AscendStore uses layerwise operation
       on Prefill only.
+    - Both Prefill scripts set `"layerwise_prefetch_layers": 4` in
+      `AscendStoreConnector` to overlap DRAM reads for upcoming layers with computation.
+    - To enable [scheduler-side KV cache lookup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#use-scheduler-lookup),
+      set `"use_scheduler_lookup": true` in `AscendStoreConnector.kv_connector_extra_config`
+      on both Prefill nodes. This reduces the host-side preparation workers do
+      before each forward pass.
     - Decode also uses `PreemptOffloadConnector` with 4 GiB of CPU memory
       per rank (32 GiB per eight-rank node). MemCache lookup ports are
       `520` on Prefill and `600 + DP rank` on Decode.
