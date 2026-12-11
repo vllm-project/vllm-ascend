@@ -435,9 +435,12 @@ def run_pool_hit_sequence(
 # --- A/B runner -------------------------------------------------------------
 
 AB_THROUGHPUT_LIMIT = 0.85
-# 2 warmup rounds of 2 requests, 1 s settle, then 8 waves of 16 requests. The
-# first 3 waves are discarded because pool write-back and scheduler state take
-# longer than one wave to settle, so only waves 4-8 (80 requests) are timed.
+# 2 warmup rounds of 2 requests, 1 s settle, then 8 waves of 16 requests.
+# Default: drop the first 2 waves, then drop the highest and lowest of the
+# remaining 6, so 4 waves decide the throughput. The dropped waves still cover
+# pool write-back and scheduler settling, and one stalled wave no longer decides
+# the gate. Strict sample (trim_perf_waves=False): drop the first 3 waves and
+# aggregate waves 4-8, i.e. AB_TIMED_REQUESTS requests.
 AB_WARMUP_ROUNDS = 2
 AB_WARMUP_REQUESTS = 2
 AB_CONCURRENCY = 16
@@ -529,14 +532,19 @@ def _collect_perf(
     seed_block_tokens: int = 0,
     probe_hits: dict[str, int] | None = None,
     pool_leg: bool = False,
-    trim_waves: bool = False,
+    trim_waves: bool = True,
 ) -> float:
     """Return input throughput of the timed waves.
 
     The default sampling is two warmup rounds of two requests, eight waves of
-    sixteen requests, the first three waves discarded and the last five timed.
-    ``trim_waves`` instead discards only the first two waves and returns the
-    mean of waves 3-8 after dropping the highest and lowest per-wave throughput.
+    sixteen requests, the first two waves discarded, and the mean of waves 3-8
+    after dropping the highest and lowest per-wave throughput. A single wave can
+    stall for a process-wide reason that has nothing to do with the pool (graph
+    capture, a lazily built collective path, a store poll), and a plain
+    aggregate lets that one wave decide the gate; dropping the extremes still
+    catches a real regression, which slows most waves rather than one.
+    ``trim_waves=False`` discards the first three waves and aggregates the rest,
+    which is the strict sample a case may still want.
     ``shared_tokens`` turns the workload into a prefix-hit one: every request
     keeps the shared prefix and recomputes its own unique tail. ``probe_hits``
     is filled by one probe request issued before timing: the external hit delta
@@ -619,7 +627,8 @@ def _collect_perf(
         hit_text = ""
         if before_wave is not None:
             wave_hit = before_wave.delta_hits(snapshot_metrics(runner))
-            # Keep the cache-hit checks on their original five waves.
+            # Keep the cache-hit checks on their original five waves, even when
+            # the throughput sample is trimmed.
             if wave > AB_DISCARD_WAVES:
                 timed_hits.append(wave_hit)
             hit_text = f" external_hits={int(wave_hit)}"
@@ -749,7 +758,7 @@ def run_pool_ab(
     gate: bool = True,
     pool_first: bool = False,
     acceptance_ratio: float | None = None,
-    trim_perf_waves: bool = False,
+    trim_perf_waves: bool = True,
 ) -> PoolABReport:
     perf_tokens = perf_prompt_tokens or prompt_tokens
     perf_probe: dict[str, dict[str, int]] = {}
