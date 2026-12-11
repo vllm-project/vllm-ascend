@@ -48,7 +48,7 @@ vLLM-Ascend already ships. Backend selection needs no patch: a config with
 """
 
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from importlib.util import find_spec
 from itertools import islice
 from typing import TYPE_CHECKING, Any, cast
@@ -911,7 +911,7 @@ def _use_ascend_mistral_layers(
 
     quant_description = getattr(quant_config, "quant_description", None)
     # The indexer has its own LayerNorm bias parameters.
-    norm_bias = (
+    norm_bias: AbstractContextManager[object] = (
         patch.object(
             quant_config,
             "rms_norm_has_bias",
