@@ -60,6 +60,7 @@ from vllm_ascend.models.glm5next.cache_config import (
 )
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
 from vllm_ascend.models.kimi_k3.cache_config import _get_kimi_k3_dspark_mixed_kv_cache_groups
+from vllm_ascend.models.kimi_k3.hisparse_kimi_cache import get_kimi_k31_hisparse_kv_cache_groups
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_cache_config,
     paired_sfa_cache_groups,
@@ -99,7 +100,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         """
         groups: list[KVCacheGroupSpec] | None
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
-            groups = paired_sfa_cache_groups(vllm_config, kv_cache_spec)
+            if _has_hisparse(vllm_config):
+                groups = get_kimi_k31_hisparse_kv_cache_groups(vllm_config, kv_cache_spec)
+            else:
+                groups = paired_sfa_cache_groups(vllm_config, kv_cache_spec)
         else:
             groups = get_step5_kv_cache_groups(vllm_config, kv_cache_spec, super().get_kv_cache_groups)
 
@@ -165,7 +169,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             # TODO: Support a shared HiSparse Host pool across TP ranks with AscendStore.
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
         with host_pool_plan:
-            if self._get_native_pool_bytes_per_block(vllm_config, kv_cache_groups) is None:
+            if (
+                _has_hisparse(vllm_config)
+                or self._get_native_pool_bytes_per_block(vllm_config, kv_cache_groups) is None
+            ):
                 return _attach_transfer_and_speculation_metadata(
                     vllm_config,
                     super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks),
@@ -192,6 +199,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups: list[KVCacheGroupSpec],
     ) -> int | None:
         """Return the pool cost used to build the native descriptors."""
+        if _has_hisparse(vllm_config):
+            return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             return paired_sfa_pool_bytes(kv_cache_groups)
         pools = _get_replicated_draft_pools(kv_cache_groups)
@@ -211,6 +220,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if _is_deepseek_v4_groups(kv_cache_groups):
             return _deepseek_v4_pool_bytes_per_block(kv_cache_groups)
         return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
+
+
+def _has_hisparse(vllm_config: VllmConfig) -> bool:
+    return getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
 
 
 def _get_replicated_draft_pools(
@@ -533,7 +546,7 @@ def get_ascend_kv_cache_config_from_groups(
         kv_cache_config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
             vllm_config, kv_cache_groups, num_blocks
         )
-    elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
+    elif vllm_config.model_config.hf_config.model_type == "kimi_k31" and not _has_hisparse(vllm_config):
         kv_cache_config = paired_sfa_cache_config(vllm_config, kv_cache_groups, num_blocks)
     elif is_step5_groups(kv_cache_groups):
         kv_cache_config = get_step5_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
