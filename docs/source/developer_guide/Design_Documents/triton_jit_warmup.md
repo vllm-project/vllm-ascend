@@ -1,6 +1,6 @@
 # Triton JIT warmup on Ascend
 
-This guide describes how to register and precompile Triton kernels during vLLM-Ascend startup. Use it with the upstream [JIT Kernel Warmup guide](https://docs.vllm.ai/en/latest/contributing/jit_kernel_warmup/) and the [vLLM revision verified by the target branch](https://github.com/vllm-project/vllm-ascend/blob/main/.github/vllm-main-verified.commit).
+This guide describes how to register and precompile Triton kernels during vLLM-Ascend startup. Use this guide with the upstream [JIT Kernel Warmup guide](https://docs.vllm.ai/en/latest/contributing/jit_kernel_warmup/) and the [vLLM revision verified by the target branch](https://github.com/vllm-project/vllm-ascend/blob/main/.github/vllm-main-verified.commit).
 
 ## Integration mechanism
 
@@ -18,7 +18,7 @@ Register an `AscendTritonJitKernel` instance inside the runner's active window. 
 
 1. **Initialize and register.** The runner activates its `jit_warmup_registry` while constructing selected components. Their `register_warmup(...)` calls record the wrapper and configuration; registration itself does not compile kernels.
 2. **Run configured dummy inputs.** The [worker](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/worker/worker.py) runs the configured model dummy inputs. These executions can already trigger Triton compilation.
-3. **Complete registration.** The worker calls [kernel_warmup(worker)](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/model_executor/warmup/kernel_warmup.py). It adds registrations that need final runtime metadata and removes wrappers that cannot compile through the Ascend base.
+3. **Complete registration.** The worker calls [kernel_warmup.py](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/model_executor/warmup/kernel_warmup.py). It adds registrations that need final runtime metadata and removes wrappers that cannot compile through the Ascend base.
 4. **Compile required variants.** `registry.warmup()` expands registered configurations through `get_warmup_keys`, deduplicates keys per wrapper and compiles each required variant. For a non-autotuned wrapper, the path is `compile → warmup_inputs → __call__ → launch → kernel.warmup`; it compiles without executing the kernel.
 5. **Capture and serve.** The worker captures graphs when enabled. Runtime wrapper calls use real tensors and the actual grid; Triton reuses matching cached artifacts. A variant not covered by warmup can still compile on first use.
 

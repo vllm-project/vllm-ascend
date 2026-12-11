@@ -232,24 +232,31 @@ def select_flash_attn(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "architecture,head_size,enforce_eager",
+    "architecture,head_size,enforce_eager,capability",
     [
-        ("MiniMaxM3SparseForCausalLM", 128, False),
-        ("MiniMaxM3SparseForConditionalGeneration", 128, False),
-        ("GlmMoeDsaForCausalLM", 128, False),
-        ("GlmMoeDsaForCausalLM", 192, True),
-        ("GlmMoeDsaForCausalLM", 256, False),
+        ("MiniMaxM3SparseForCausalLM", 128, False, False),
+        ("MiniMaxM3SparseForConditionalGeneration", 128, False, False),
+        ("GlmMoeDsaForCausalLM", 128, False, False),
+        ("GlmMoeDsaForCausalLM", 192, True, False),
+        ("GlmMoeDsaForCausalLM", 256, False, False),
+        ("KimiK31ForConditionalGeneration", 64, False, True),
+        ("KimiK31ForConditionalGeneration", 64, True, True),
+        ("OtherCapableTarget", 64, False, True),
     ],
 )
 def test_dspark_selects_flash_attn_for_eager_and_graph_drafts(
-    select_flash_attn, dflash2_config, architecture, enforce_eager, head_size
+    select_flash_attn, dflash2_config, architecture, enforce_eager, head_size, capability
 ):
     select, _ = select_flash_attn
     config = dflash2_config
     spec = config.speculative_config
     spec.method = "dspark"
     spec.enforce_eager = enforce_eager
-    spec.target_model_config = SimpleNamespace(hf_config=SimpleNamespace(architectures=[architecture]))
+    if capability:
+        config.parallel_config.decode_context_parallel_size = 8
+    spec.target_model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=[architecture], supports_dspark_device_length_flash_attn=capability)
+    )
     spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
     selector = AttentionSelectorConfig(head_size=head_size, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
 
@@ -260,8 +267,22 @@ def test_dspark_selects_flash_attn_for_eager_and_graph_drafts(
     spec.draft_model_config.architectures = ["DFlash2DraftModel"]
     assert not select(config, selector, "dspark_head")
     spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
-    spec.target_model_config.hf_config.architectures = ["OtherModel"]
+    spec.target_model_config.hf_config = SimpleNamespace(architectures=["OtherModel"])
     assert not select(config, selector, "dspark_head")
+
+
+@pytest.mark.parametrize("capability", [False, None])
+def test_dspark_requires_target_capability(select_flash_attn, dflash2_config, capability):
+    select, _ = select_flash_attn
+    spec = dflash2_config.speculative_config
+    spec.method = "dspark"
+    target = SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
+    if capability is not None:
+        target.supports_dspark_device_length_flash_attn = capability
+    spec.target_model_config = SimpleNamespace(hf_config=target)
+    spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
+    selector = AttentionSelectorConfig(head_size=64, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
+    assert not select(dflash2_config, selector, "dspark_head")
 
 
 @pytest.mark.parametrize("model_type", ["glm_moe_dsa", "glm5_next_text"])

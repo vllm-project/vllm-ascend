@@ -24,9 +24,10 @@
   output = next_state @ normalized_scaled_q
   ```
 
-  Verification records `correction` and the unnormalized `k/raw_g`. Commit
-  reconstructs `next_state` through the accepted prefix from those records and
-  the original checkpoint. Softplus uses its linear branch above 20.
+  Verification records `correction`, the unnormalized `k`, and the per-token
+  decay/normalized-key pair. Commit reconstructs `next_state` through the
+  accepted prefix from those records and the original checkpoint. Softplus
+  uses its linear branch above 20.
 - **Algorithm flow** (independent requests and heads, with value-dimension tiles):
   1. `_kda_recoverssm_verify_kernel` loads a request's checkpoint, advances a
      register-held recurrence, writes outputs and compact records, and leaves the
@@ -75,11 +76,13 @@ An optional argument's default is part of its description.
 | `lower_bound` | Attribute | Gate lower bound; `None` selects negative softplus instead of bounded sigmoid | Python float / `None` | Scalar / N/A |
 | `checkpoint_state` | Input | Persistent recurrent state `[P, H, V, K]`, read-only during verification | FP32 / BF16 | Paged ND, explicit strides |
 | `correction_cache` | Output | Per-token correction records `[R, H, Q, V]` indexed by request | FP32 | ND, explicit strides |
-| `kg_cache` | Output | Raw key and gate, `[R, H, Q, 2 * K]` indexed by request | Same dtype as `k` | ND, explicit strides |
+| `kg_cache` | Output | Raw key in the first `K` elements of each `[R, H, Q, 2 * K]` record; the gate half retains its prior contents | Same dtype as `k` | ND, explicit strides |
 | `query_start_loc` | Input | Nondecreasing token offsets `[B + 1]` | INT32 / INT64 | Strided 1D |
 | `state_indices` | Input | Source page per speculative row `[B]`; values at or below `NULL_BLOCK_ID` select null rows | INT32 | Strided 1D |
 | `spec_query_len` | Attribute | `Q`, normally `num_speculative_tokens + 1` | Python int | Positive scalar |
 | `out` | Output | Output `[1, T, H, V]`; default `None` allocates an output with `v`'s shape and dtype; returns the supplied buffer when present | Same dtype as `v` in validated callers | ND |
+| `decay_cache` | Output | Required per-token decay records `[R, H, Q, K]`, written by verify and consumed by commit | BF16 | Contiguous ND |
+| `normalized_key_cache` | Output | Required per-token normalized-key records `[R, H, Q, K]`, written by verify and consumed by commit | BF16 | Contiguous ND |
 
 ### `KDARecoverSSMCommitContext.create`
 
@@ -88,7 +91,7 @@ An optional argument's default is part of its description.
 | `layers` | Input | Nonempty sequence of layer objects exposing the fields below | Python sequence | N/A |
 | `spec_query_len` | Attribute | `Q`, shared by the local layers | Python int | Positive scalar |
 | `max_num_reqs` | Attribute | Capacity of the reusable commit-plan arrays | Python int | Positive scalar |
-| Returned context | Output | Retains references to layer-owned pages, stacks gate parameters and allocates address/stride tables and plan arrays | Context object | N/A |
+| Returned context | Output | Retains references to layer-owned pages and record buffers and allocates address/stride tables and plan arrays | Context object | N/A |
 
 Required layer fields:
 
@@ -96,11 +99,11 @@ Required layer fields:
 | --- | --- | --- | --- | --- |
 | `kv_cache[0]` | Input/Output | Convolution state; normalized view `[P, C, Q + W - 1]` | BF16 in validated callers | Paged ND; channel-first or token-first physical layout |
 | `kv_cache[1]` | Input/Output | Recurrent checkpoint `[P, H, V, K]` | FP32 / BF16 | Paged ND |
-| `recoverssm_records` | Input | Correction and key/gate scratch buffers with `R >= max_num_reqs` | FP32 and activation dtype | Request-indexed ND |
-| `A_log` | Input | Decay parameter with `H` elements, stacked as `[L, H]` internally | FP32 in validated callers | ND |
-| `dt_bias` | Input | Gate bias with `H * K` elements, stacked as `[L, H, K]` internally | FP32 in validated callers | ND |
-| `gate_lower_bound` | Attribute | Shared `lower_bound` across layers | Python float / `None` | Scalar / N/A |
-| `local_num_heads`, `head_dim` | Attribute | `H` and `K`, used to view gate parameters | Python int | Positive scalars |
+| `recoverssm_records` | Input | Correction, key/gate, and decay/normalized-key record buffers with `R >= max_num_reqs`; the decay and normalized-key buffers must be contiguous BF16 `[R, H, Q, K]` | FP32, BF16 and activation dtype | Request-indexed ND |
+
+`create` reads only `kv_cache` and `recoverssm_records`. `A_log`, `dt_bias` and
+`gate_lower_bound` remain inputs to `kda_recoverssm_verify` and are not required
+on the layer objects passed to `create`.
 
 Each context uses two cache tensors plus request-indexed `recoverssm_records`.
 
@@ -156,14 +159,22 @@ for single-layer calls; it does not introduce a layer-count constexpr.
   persistent state/history. Rejected suffix records are not read by commit.
 - The caller prepares convolution state before commit. Commit writes only the
   accepted checkpoint destinations and the first `W` convolution positions;
-  verification writes `out` and the valid correction/key/gate record spans.
-  On A5 the Kimi and GLM5Next integration also supplies two contiguous BF16
-  buffers of shape `[capacity, H, Q, K]` per layer. Verify stores the decay
-  and normalized key once per valid record. Commit loads both into FP32 for state updates. Together
-  the buffers require `4 * capacity * H * Q * K` bytes per layer. Callers
-  that omit these optional buffers can still commit from the raw records.
-  When the A5 model commit context has a complete decay address table, verify leaves the raw gate half of the
-  key/gate record untouched. Its allocation and strides are preserved. The standalone verify default writes both halves.
+  verification writes `out` and the valid correction/key/decay/normalized-key
+  record spans. The caller supplies two contiguous BF16 buffers of shape
+  `[capacity, H, Q, K]` per layer; verify requires both and stores the decay
+  and normalized key once per valid record. Commit loads both into FP32 for
+  state updates. Together the buffers require `4 * capacity * H * Q * K`
+  bytes per layer. The model commit context always carries a complete decay
+  address table. Verify writes only the key half of the key/gate record: the
+  gate half retains its prior contents, and its allocation and strides are
+  preserved. No Ascend kernel reads either half of that record: commit
+  consumes the normalized-key and decay records instead. The field stays
+  because `key_gate` is a required field of the upstream vLLM
+  `KDARecoverSSMRecords` contract, which vLLM's own RecoverSSM paths read, and
+  `AscendKDARecords.allocate` reuses that allocation (`2 * K` per token). On
+  this path the buffer costs
+  `4 * capacity * H * Q * K` bytes per layer, and verify still writes the key
+  half, `2 * B * H * Q * K` bytes per layer per step.
   Input/output buffers must not alias these write regions unexpectedly.
 - `block_table`, `num_computed_tokens` and `mamba_block_size` must either all be
   absent or all be supplied. Low-level align can additionally write a boundary
@@ -430,3 +441,5 @@ show how to allocate page views, call `kda_recoverssm_verify`, construct a commi
 context and commit accepted prefixes. Model activation and configuration are
 described in the model-specific feature guide. The operator test does not
 establish model dataset accuracy or serving performance.
+
+See [KDA RecoverSSM Chunked Verify](kda_chunked_verify.md) for the Atlas A3 verify path.

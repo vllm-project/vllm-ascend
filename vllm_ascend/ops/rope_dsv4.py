@@ -15,6 +15,7 @@ from vllm_ascend.utils import speculator_uses_target_hidden_states
 class RopeGlobalState:
     def __init__(self):
         self.full_rope_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.flashmla_rope_cache: dict[str, torch.Tensor] = {}
         self.runtime_buffer: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
         self.spec_runtime_buffer: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
         self.layer_info: dict[str, tuple[str, list[str]]] = {}
@@ -243,6 +244,8 @@ class ComplexExpRotaryEmbedding(nn.Module):
         base: int,
         scaling_factor: float,
         rope_groups: list[str] | None = None,
+        *,
+        use_flashmla: bool = False,
         **extra_kwargs,
     ) -> None:
         super().__init__()
@@ -301,6 +304,13 @@ class ComplexExpRotaryEmbedding(nn.Module):
         full_rope_cos, full_rope_sin = _ROPE_STATE.full_rope_cache[config_key]
         self.register_buffer("full_rope_cos", full_rope_cos, persistent=False)
         self.register_buffer("full_rope_sin", full_rope_sin, persistent=False)
+        if use_flashmla:
+            tables = _ROPE_STATE.flashmla_rope_cache
+            if config_key not in tables:
+                tables[config_key] = torch.cat(
+                    (full_rope_cos[:, 0, 0, ::2], full_rope_sin[:, 0, 0, ::2]), dim=-1
+                ).float()
+            self.register_buffer("flashmla_rope_table", tables[config_key], persistent=False)
 
         use_eagle = (
             vllm_config is not None
