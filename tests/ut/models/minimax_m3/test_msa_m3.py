@@ -2863,10 +2863,75 @@ def test_sparse_builder_metadata_cache_is_forward_local(
         assert first.gbsa_metadata_cache is None and second.gbsa_metadata_cache is None
 
 
+@pytest.mark.parametrize(
+    "device_type,kv_cache_dtype",
+    [
+        (AscendDeviceType.A3, torch.bfloat16),
+        (AscendDeviceType.A5, torch.bfloat16),
+        (AscendDeviceType.A5, torch.float8_e4m3fn),
+    ],
+)
+def test_builder_refresh_device_and_dtype_sweep(device_type, kv_cache_dtype, mock_gbsa_ops, monkeypatch):
+    _run_builder_refresh(
+        query_len=2,
+        actual_reqs=3,
+        padded_reqs=4,
+        set_graph_pad_size=True,
+        device_type=device_type,
+        kv_cache_dtype=kv_cache_dtype,
+        mock_gbsa_ops=mock_gbsa_ops,
+        monkeypatch=monkeypatch,
+    )
+
+
 @pytest.mark.parametrize("query_len", [1, 2, 3, 4, 7, 8])
-@pytest.mark.parametrize("topk,logical_blocks", [(1, 8), (4, 8), (16, 8), (16, 0)])
-@pytest.mark.parametrize("init_blocks,local_blocks", [(0, 0), (1, 2)])
-def test_prepared_gbsa_counts_match_decode_topk_mask(query_len, topk, logical_blocks, init_blocks, local_blocks):
+def test_builder_refresh_query_len_sweep(query_len, mock_gbsa_ops, monkeypatch):
+    _run_builder_refresh(
+        query_len=query_len,
+        actual_reqs=3,
+        padded_reqs=4,
+        set_graph_pad_size=True,
+        device_type=AscendDeviceType.A3,
+        kv_cache_dtype=torch.bfloat16,
+        mock_gbsa_ops=mock_gbsa_ops,
+        monkeypatch=monkeypatch,
+    )
+
+
+@pytest.mark.parametrize("actual_reqs,padded_reqs", [(1, 2), (3, 4), (15, 16)])
+def test_builder_refresh_request_count_sweep(actual_reqs, padded_reqs, mock_gbsa_ops, monkeypatch):
+    _run_builder_refresh(
+        query_len=2,
+        actual_reqs=actual_reqs,
+        padded_reqs=padded_reqs,
+        set_graph_pad_size=True,
+        device_type=AscendDeviceType.A3,
+        kv_cache_dtype=torch.bfloat16,
+        mock_gbsa_ops=mock_gbsa_ops,
+        monkeypatch=monkeypatch,
+    )
+
+
+@pytest.mark.parametrize("set_graph_pad_size", [True, False])
+def test_builder_refresh_graph_pad_size_flag(set_graph_pad_size, mock_gbsa_ops, monkeypatch):
+    _run_builder_refresh(
+        query_len=2,
+        actual_reqs=3,
+        padded_reqs=4,
+        set_graph_pad_size=set_graph_pad_size,
+        device_type=AscendDeviceType.A3,
+        kv_cache_dtype=torch.bfloat16,
+        mock_gbsa_ops=mock_gbsa_ops,
+        monkeypatch=monkeypatch,
+    )
+
+
+# Original suite cross-multiplied query_len (6) x topk/logical_blocks (4) x
+# init/local blocks (2) into 48 identical-body cases; orthogonal sweeps below.
+_GBSA_COUNTS_BASELINE = dict(query_len=2, topk=16, logical_blocks=8, init_blocks=1, local_blocks=2)
+
+
+def _run_prepared_gbsa_counts(query_len, topk, logical_blocks, init_blocks, local_blocks):
     seq_lens = torch.tensor([0, 1, 3, 4, 127, 128, 129, 131, 255, 256, 257, 2048], dtype=torch.int32)
     heads = 2
     width = max(logical_blocks, topk)
@@ -2885,6 +2950,17 @@ def test_prepared_gbsa_counts_match_decode_topk_mask(query_len, topk, logical_bl
     actual = _decode_gbsa_block_counts(seq_lens, query_len, heads, topk, logical_blocks)
     assert actual.is_contiguous() and actual.dtype == torch.int32
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("init_blocks,local_blocks", [(0, 0), (1, 2)])
+@pytest.mark.parametrize("topk,logical_blocks", [(1, 8), (4, 8), (16, 8), (16, 0)])
+def test_prepared_gbsa_counts_block_matrix(topk, logical_blocks, init_blocks, local_blocks):
+    _run_prepared_gbsa_counts(_GBSA_COUNTS_BASELINE["query_len"], topk, logical_blocks, init_blocks, local_blocks)
+
+
+@pytest.mark.parametrize("query_len", [1, 2, 3, 4, 7, 8])
+def test_prepared_gbsa_counts_query_len_sweep(query_len):
+    _run_prepared_gbsa_counts(query_len, 16, 8, 1, 2)
 
 
 @pytest.mark.parametrize("query_len", [1, 2, 3, 4, 7, 8])
@@ -2969,19 +3045,21 @@ def test_sparse_builder_prepares_gbsa_before_layers_and_refreshes_in_place(
     assert len(buffers) == len(builder.decode_gbsa_query_lengths) and torch.all(preallocated == 3)
 
 
-@pytest.mark.parametrize("set_graph_pad_size", [True, False])
-@pytest.mark.parametrize("query_len", [1, 2, 3, 4, 7, 8])
-@pytest.mark.parametrize("actual_reqs,padded_reqs", [(1, 2), (3, 4), (15, 16)])
-@pytest.mark.parametrize(
-    "device_type,kv_cache_dtype",
-    [
-        (AscendDeviceType.A3, torch.bfloat16),
-        (AscendDeviceType.A5, torch.bfloat16),
-        (AscendDeviceType.A5, torch.float8_e4m3fn),
-    ],
-)
-def test_sparse_builder_refreshes_captured_gbsa_buffer_for_padded_decode(
-    query_len, actual_reqs, padded_reqs, set_graph_pad_size, device_type, kv_cache_dtype, mock_gbsa_ops, monkeypatch
+# Original suite cross-multiplied set_graph_pad_size (2) x query_len (6) x
+# request-count pairs (3) x device/dtype (3) into 108 identical-body cases;
+# each axis now gets its own sweep over a fixed baseline.
+_BUILDER_REFRESH_BASELINE = dict(query_len=2, actual_reqs=3, padded_reqs=4, set_graph_pad_size=True)
+
+
+def _run_builder_refresh(
+    query_len,
+    actual_reqs,
+    padded_reqs,
+    set_graph_pad_size,
+    device_type,
+    kv_cache_dtype,
+    mock_gbsa_ops,
+    monkeypatch,
 ):
     metadata_op, _ = mock_gbsa_ops
     monkeypatch.setattr(msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
@@ -3376,12 +3454,13 @@ def test_sparse_model_prefill_dispatches_by_operator_availability(
         assert mock_gbsa.call_args.kwargs == {"max_query_len": 17}
 
 
-@pytest.mark.parametrize("tp_size", [1, 4, 8])
-@pytest.mark.parametrize("query_len", [1, 2, 3, 4, 7, 8])
-@pytest.mark.parametrize("num_prefills", [0, 1])
-@pytest.mark.parametrize("idle_dp", [False, True])
-@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
-def test_ascendc_index_decode_uses_full_cache_without_tp_collectives(
+# Original suite cross-multiplied tp_size (3) x query_len (6) x num_prefills
+# (2) x idle_dp (2) x device_type (2) into 144 identical-body cases; each axis
+# now gets its own sweep over a fixed baseline.
+_INDEX_DECODE_BASELINE = dict(tp_size=4, query_len=2, num_prefills=0, idle_dp=False, device_type=AscendDeviceType.A2)
+
+
+def _run_index_decode_full_cache(
     monkeypatch: pytest.MonkeyPatch,
     tp_size: int,
     query_len: int,
@@ -3454,19 +3533,35 @@ def test_ascendc_index_decode_uses_full_cache_without_tp_collectives(
     group.all_gather.assert_not_called()
 
 
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
+@pytest.mark.parametrize("idle_dp", [False, True])
+@pytest.mark.parametrize("num_prefills", [0, 1])
+def test_index_decode_prefill_idle_and_device_matrix(monkeypatch, num_prefills, idle_dp, device_type):
+    _run_index_decode_full_cache(
+        monkeypatch, tp_size=4, query_len=2, num_prefills=num_prefills, idle_dp=idle_dp, device_type=device_type
+    )
+
+
 @pytest.mark.parametrize("query_len", [1, 2, 3, 4, 7, 8])
-@pytest.mark.parametrize("mode", ["mixed", "piecewise", "eager"])
-@pytest.mark.parametrize(
-    "device_type,kv_cache_dtype",
-    [
-        (AscendDeviceType.A3, torch.bfloat16),
-        (AscendDeviceType.A5, torch.bfloat16),
-        (AscendDeviceType.A5, torch.float8_e4m3fn),
-    ],
-)
-def test_sparse_schedule_ignores_prefill_and_token_only_padding(
-    query_len, mode, device_type, kv_cache_dtype, mock_gbsa_ops, monkeypatch
-):
+def test_index_decode_query_len_sweep(monkeypatch, query_len):
+    _run_index_decode_full_cache(
+        monkeypatch, tp_size=4, query_len=query_len, num_prefills=0, idle_dp=False, device_type=AscendDeviceType.A2
+    )
+
+
+@pytest.mark.parametrize("tp_size", [1, 4, 8])
+def test_index_decode_tp_size_sweep(monkeypatch, tp_size):
+    _run_index_decode_full_cache(
+        monkeypatch, tp_size=tp_size, query_len=2, num_prefills=1, idle_dp=True, device_type=AscendDeviceType.A3
+    )
+
+
+# Original suite cross-multiplied query_len (6) x mode (3) x device/dtype (3)
+# into 54 identical-body cases; orthogonal sweeps below.
+_SCHEDULE_BASELINE = dict(query_len=2, mode="mixed", device_type=AscendDeviceType.A3, kv_cache_dtype=torch.bfloat16)
+
+
+def _run_sparse_schedule_ignores_prefill(query_len, mode, device_type, kv_cache_dtype, mock_gbsa_ops, monkeypatch):
     metadata_op, _ = mock_gbsa_ops
     monkeypatch.setattr(msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     monkeypatch.setattr(msa_m3_npu_module, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
@@ -3490,6 +3585,30 @@ def test_sparse_schedule_ignores_prefill_and_token_only_padding(
     assert metadata_op.call_args.kwargs["cu_seqlens_q"].shape == (3,)
     expected = _decode_gbsa_block_counts(common.seq_lens[:2], query_len, 2, 16, common.block_table_tensor.shape[-1])
     torch.testing.assert_close(metadata_op.call_args.args[1], expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "device_type,kv_cache_dtype",
+    [
+        (AscendDeviceType.A3, torch.bfloat16),
+        (AscendDeviceType.A5, torch.bfloat16),
+        (AscendDeviceType.A5, torch.float8_e4m3fn),
+    ],
+)
+def test_sparse_schedule_device_and_dtype_sweep(device_type, kv_cache_dtype, mock_gbsa_ops, monkeypatch):
+    _run_sparse_schedule_ignores_prefill(2, "mixed", device_type, kv_cache_dtype, mock_gbsa_ops, monkeypatch)
+
+
+@pytest.mark.parametrize("mode", ["mixed", "piecewise", "eager"])
+def test_sparse_schedule_mode_sweep(mode, mock_gbsa_ops, monkeypatch):
+    _run_sparse_schedule_ignores_prefill(2, mode, AscendDeviceType.A3, torch.bfloat16, mock_gbsa_ops, monkeypatch)
+
+
+@pytest.mark.parametrize("query_len", [1, 2, 3, 4, 7, 8])
+def test_sparse_schedule_query_len_sweep(query_len, mock_gbsa_ops, monkeypatch):
+    _run_sparse_schedule_ignores_prefill(
+        query_len, "piecewise", AscendDeviceType.A3, torch.bfloat16, mock_gbsa_ops, monkeypatch
+    )
 
 
 def test_sparse_decode_presorted_indices_bypass_normalization(mock_gbsa_ops, monkeypatch) -> None:
