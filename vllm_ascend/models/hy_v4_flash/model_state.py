@@ -13,14 +13,13 @@ from vllm.config import CUDAGraphMode
 from vllm.logger import logger as graph_logger
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.triton_utils import tl, triton
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 from vllm_ascend.ascend_forward_context import enable_read_only_prefill_mc2_mask
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
 from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding
-from vllm_ascend.target_prep_masks import mask_write_host_scope
 from vllm_ascend.utils import lmhead_tp_enable
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
@@ -444,7 +443,6 @@ class FlashAclGraphManager(ModelAclGraphManager):
         graph = self.graphs.get(desc)
         return isinstance(graph, UpdatableGraph) and not graph.tasks and not graph.provider_sizes
 
-    @mask_write_host_scope
     def run_fullgraph(self, desc):
         short_graph = getattr(self, "_short_graphs", {}).get(desc)
         state = self.model_runner.model_state
@@ -467,13 +465,6 @@ class FlashAclGraphManager(ModelAclGraphManager):
             desc.num_tokens,
         )
         return output
-
-    def _updatable_graph_replay(self, desc, attn_metadata):
-        graph = self.graphs[desc]
-        if isinstance(graph, UpdatableGraph) and not graph.tasks and not graph.provider_sizes:
-            # Keep the upstream replay hooks while avoiding an unused update stream.
-            return ModelCudaGraphManager.run_fullgraph(self, desc)
-        return super()._updatable_graph_replay(desc, attn_metadata)
 
     def _can_replay_short_graph(self, metadata):
         if not isinstance(metadata, dict):
