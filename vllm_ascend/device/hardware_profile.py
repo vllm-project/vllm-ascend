@@ -101,8 +101,6 @@ class HardwareCapability(Enum):
     DISTRIBUTED_COMMUNICATION_ADAPTATION = auto()
     # Use DSA C128-state kernel block sizes ``[4, 8, 16]`` instead of ``[8, 16, 32]``.
     DSA_C128_STATE_SMALL_BLOCK_SIZES = auto()
-    # Pre-cast multi-group BF16 DSA wo_a weights to FRACTAL_NZ for TransposeBatchMatMul (A2/A3).
-    DSA_WO_A_FRACTAL_NZ = auto()
     # Use the DeepSeek-V4/DSA compressed-KV-cache layout and compressor/indexer flow.
     DSV4_COMPRESSED_CACHE = auto()
     # Use the DeepSeek-V4.1 mixed-quant cache and packaged QLI/QSMLA ABI.
@@ -424,7 +422,6 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.STANDARD_WORKER_PATCHES,
         HardwareCapability.TRITON_BATCH_MEMCPY,
         HardwareCapability.TURBOQUANT_4BIT_NC_CACHE,
-        HardwareCapability.DSA_WO_A_FRACTAL_NZ,
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {

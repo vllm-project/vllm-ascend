@@ -55,7 +55,6 @@ from vllm_ascend.attention.utils import (
     get_sparse_flash_mla_plan_buffer_size,
 )
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.indexer import (
     AscendIndexerMetadata,
@@ -1724,43 +1723,6 @@ def test_quantized_wo_a_single_group_keeps_transpose_batchmatmul():
 
     batched.assert_called_once()
     torch.testing.assert_close(output, projected.reshape(5, -1))
-
-
-@pytest.mark.parametrize(
-    ("case", "expect_cast"),
-    [("supported_bf16", True), ("unsupported_hw", False), ("capturing", False), ("quantized", False)],
-)
-def test_wo_a_bf16_fractal_nz_cast(case, expect_cast):
-    impl = _make_impl()
-    impl.n_local_groups = 2
-    impl.support_fp8_attention = False
-    cast_weight = torch.randn(2, 4, 4, dtype=torch.bfloat16)
-    impl.wo_a = SimpleNamespace(
-        weight=torch.randn(2, 4, 4, dtype=torch.bfloat16),
-        weight_scale=torch.zeros(1) if case == "quantized" else None,
-    )
-    impl.wo_b = lambda x: x
-    x, out = torch.randn(4, 2, 4, dtype=torch.bfloat16), torch.empty(4, 8, dtype=torch.bfloat16)
-    profile = SimpleNamespace(
-        supports=lambda cap: case != "unsupported_hw" and cap is HardwareCapability.DSA_WO_A_FRACTAL_NZ
-    )
-
-    with (
-        patch("vllm_ascend.attention.dsa_v1.oproj_tp_enable", return_value=False),
-        patch("vllm_ascend.attention.dsa_v1.get_current_hardware_profile", return_value=profile),
-        patch("vllm_ascend.attention.dsa_v1.torch.npu.is_current_stream_capturing", return_value=(case == "capturing")),
-        patch("vllm_ascend.attention.dsa_v1.torch_npu.npu_format_cast", return_value=cast_weight) as format_cast,
-        patch("vllm_ascend.attention.dsa_v1.torch_npu.npu_transpose_batchmatmul", return_value=x),
-    ):
-        impl._forward_o_proj(x, out)
-        impl._forward_o_proj(x, out)
-
-    assert format_cast.call_count == int(expect_cast)
-    if expect_cast:
-        assert format_cast.call_args.args[1] == 29
-        torch.testing.assert_close(impl.wo_a.weight.data, cast_weight)
-    elif case == "capturing":
-        assert not getattr(impl, "_wo_a_nz_checked", False)
 
 
 def test_a5_bf16_keeps_multistream_overlap_enabled():
