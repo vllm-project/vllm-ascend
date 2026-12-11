@@ -15,6 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import ast
 import copy
 import functools
 import os
@@ -239,6 +240,28 @@ def npugraph_ex_compile(
         return compiled_fn, None
 
 
+def _cached_kernel_arity(source: str) -> int | None:
+    """Recognize a fixed unpack of the generated entry point's positional inputs."""
+    module = ast.parse(source)
+    kernels = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "kernel"]
+    if len(kernels) != 1:
+        return None
+    kernel = kernels[0]
+    params = kernel.args
+    if kernel.decorator_list or params.vararg is None or params.posonlyargs or params.args:
+        return None
+    # Only the entry unpack proves the arity. Later statements may rebind args.
+    first = kernel.body[0]
+    if not isinstance(first, ast.Assign) or len(first.targets) != 1:
+        return None
+    if not isinstance(first.value, ast.Name) or first.value.id != params.vararg.arg:
+        return None
+    target = first.targets[0]
+    if isinstance(target, (ast.Tuple, ast.List)) and all(isinstance(item, ast.Name) for item in target.elts):
+        return len(target.elts)
+    return None
+
+
 class AscendCompiler(CompilerInterface):
     """
     AscendCompiler is a custom compiler interface for the Ascend platform.
@@ -319,11 +342,41 @@ class AscendCompiler(CompilerInterface):
 
     def load(self, handle, graph, example_inputs, graph_index, compile_range):
         key, path = handle
+        # Validate and replay the same source snapshot.
+        py_code = None
+        if path:
+            try:
+                with open(path, encoding="utf-8") as cache_file:
+                    py_code = cache_file.read()
+            except FileNotFoundError:
+                pass
+            except (OSError, UnicodeError) as error:
+                logger.warning("npugraph_ex cache validation failed for key %s: %s; recompiling", key, error)
+
+        if py_code:
+            try:
+                cached_arity = _cached_kernel_arity(py_code)
+            except (SyntaxError, ValueError, RecursionError) as error:
+                logger.warning("Invalid npugraph_ex cache source for key %s: %s; recompiling", key, error)
+                py_code = None
+            else:
+                if cached_arity is None:
+                    logger.debug("Unknown npugraph_ex kernel input layout for key %s", key)
+                elif cached_arity != len(example_inputs):
+                    logger.warning(
+                        "npugraph_ex cache entry for key %s has a mismatched kernel signature "
+                        "(cached %d args vs %d graph inputs); ignoring it and recompiling",
+                        key,
+                        cached_arity,
+                        len(example_inputs),
+                    )
+                    py_code = None
+
         # Cache file may be absent when the graph was skipped at save time (e.g. it
         # contained Triton kernels whose kernel_side_table indices are process-local
         # and cannot be serialized).  Fall back to a fresh compilation so the Triton
         # kernels are properly registered in the current process.
-        if not path or not os.path.exists(path):
+        if not py_code:
             logger.info(
                 "npugraph_ex cache miss for key %s (file absent or not saved), recompiling",
                 key,
@@ -363,8 +416,6 @@ class AscendCompiler(CompilerInterface):
 
         from npugraph_ex.npu_fx_compiler import _CompiledFxArtifacts, _CompiledFxGraph
 
-        with open(path) as f:
-            py_code = f.read()
         artifacts = _CompiledFxArtifacts()
         artifacts.py_code = py_code
         logger.info("Loaded npugraph_ex compilation cache from %s", path)
