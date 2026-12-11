@@ -64,12 +64,19 @@ def test_a5_dsv4_c4_fp8_parity(qlen, strided):
         "layout_q": "TND",
         "ori_win_left": 127,
     }
-    meta_kwargs = dict(num_heads_q=64, num_heads_kv=1, head_dim=512,
-                       batch_size=2, max_seqlen_q=qlen, max_seqlen_kv=512, cmp_topk=512)
-    attend_kwargs = dict(ori_block_table=ori_pages, cmp_block_table=cmp_pages, cmp_sparse_indices=indices,
-                         sinks=torch.zeros(64, dtype=torch.float32, device="npu"), softmax_scale=512 ** -0.5)
-    legacy_kwargs = dict(layout_kv="PA_ND", kv_quant_mode=1, tile_size=64, rope_head_dim=64,
-                         ori_mask_mode=4, cmp_mask_mode=3)
+    meta_kwargs = dict(
+        num_heads_q=64, num_heads_kv=1, head_dim=512, batch_size=2, max_seqlen_q=qlen, max_seqlen_kv=512, cmp_topk=512
+    )
+    attend_kwargs = dict(
+        ori_block_table=ori_pages,
+        cmp_block_table=cmp_pages,
+        cmp_sparse_indices=indices,
+        sinks=torch.zeros(64, dtype=torch.float32, device="npu"),
+        softmax_scale=512**-0.5,
+    )
+    legacy_kwargs = dict(
+        layout_kv="PA_ND", kv_quant_mode=1, tile_size=64, rope_head_dim=64, ori_mask_mode=4, cmp_mask_mode=3
+    )
     legacy = torch.ops._C_ascend
     old_meta = legacy.npu_kv_quant_sparse_attn_sharedkv_metadata(
         has_ori_kv=True, has_cmp_kv=True, **legacy_kwargs, **meta_kwargs, **kwargs
