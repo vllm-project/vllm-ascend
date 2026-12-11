@@ -31,7 +31,12 @@ from vllm_ascend.ops.triton.qwen4_exp.c8 import (  # noqa: E402
     store_qsa_c8_rows,
 )
 from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_compress_groups_with_ratio  # noqa: E402
-from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages  # noqa: E402
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE  # noqa: E402
+from vllm_ascend.ops.triton.qwen4_exp.union_cache import (  # noqa: E402
+    _mark_pages,
+    _mark_pages_vectorized,
+    materialize_prepared_pages,
+)
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
@@ -302,15 +307,52 @@ def test_c8_union_page_materialization():
     )
     exp_k0 = (key[3].float() * ks_3d[3].transpose(0, 1).unsqueeze(-1)).bfloat16()
     exp_v0 = (value[3].float() * v_scale).bfloat16()
+    exp_k1 = torch.zeros_like(exp_k0)
+    exp_v1 = torch.zeros_like(exp_v0)
+    exp_k1[0] = current_kv[0][0]
+    exp_v1[0] = current_kv[1][0]
+    exp_k1[5] = current_kv[0][1]
+    exp_v1[5] = current_kv[1][1]
     exp_k2 = (key[2].float() * ks_3d[2].transpose(0, 1).unsqueeze(-1)).bfloat16()
     exp_v2 = (value[2].float() * v_scale).bfloat16()
     exp_k2[3] = current_kv[0][2]
     exp_v2[3] = current_kv[1][2]
     torch.testing.assert_close(part_k[0], exp_k0, rtol=0, atol=0)
     torch.testing.assert_close(part_v[0], exp_v0, rtol=0, atol=0)
-    torch.testing.assert_close(part_k[1, 0], current_kv[0][0], rtol=0, atol=0)
-    torch.testing.assert_close(part_v[1, 0], current_kv[1][0], rtol=0, atol=0)
-    torch.testing.assert_close(part_k[1, 5], current_kv[0][1], rtol=0, atol=0)
-    torch.testing.assert_close(part_v[1, 5], current_kv[1][1], rtol=0, atol=0)
+    torch.testing.assert_close(part_k[1], exp_k1, rtol=0, atol=0)
+    torch.testing.assert_close(part_v[1], exp_v1, rtol=0, atol=0)
     torch.testing.assert_close(part_k[2], exp_k2, rtol=0, atol=0)
     torch.testing.assert_close(part_v[2], exp_v2, rtol=0, atol=0)
+
+    # Verify NPU parity between Triton `_mark_pages` and `_mark_pages_vectorized`.
+    mark_indices = torch.tensor(
+        [[0, 33, 99, -1, 0, 0, 0], [1, 32, -1, -1, 0, 0, 0], [0, 31, -1, -1, 0, 0, 0]],
+        dtype=torch.int32,
+        device="npu",
+    )
+    mark_pos = torch.tensor([134, 129, 127], dtype=torch.int32, device="npu")
+    mark_lens = torch.tensor([260, 130, 128], dtype=torch.int32, device="npu")
+    mark_reqs = torch.tensor([0, 1, 2], dtype=torch.int32, device="npu")
+    mark_table = torch.tensor([[5, 2, 7], [4, 6, -1], [1, 3, -1]], dtype=torch.int32, device="npu")
+    used_vec = torch.zeros(8, dtype=torch.int32, device="npu")
+    used_tri = torch.zeros(8, dtype=torch.int32, device="npu")
+    _mark_pages_vectorized(mark_indices, mark_pos, mark_lens, mark_reqs, mark_table, used_vec, groups=4, num_pages=8)
+    _mark_pages[(mark_indices.shape[0],)](
+        mark_indices,
+        mark_pos,
+        mark_lens,
+        mark_reqs,
+        mark_table,
+        used_tri,
+        mark_indices.stride(0),
+        mark_table.stride(0),
+        mark_table.stride(1),
+        mark_table.shape[0],
+        mark_table.shape[1],
+        8,
+        PAGE_SIZE=GBSA_PAGE_SIZE,
+        COMPRESS_RATIO=GBSA_COMPRESS_RATIO,
+        GROUPS=4,
+        TILE=4,
+    )
+    assert torch.equal(used_tri, used_vec)

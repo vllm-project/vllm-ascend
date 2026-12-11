@@ -602,7 +602,10 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
     if v_scale.stride(-1) != 1 or v_scale.stride(0) != dim:
         v_scale = v_scale.contiguous()
 
-    out_k, out_v = current_k.new_empty(shape), current_v.new_empty(shape)
+    if restore_indices is not None:
+        out_k, out_v = current_k.new_zeros(shape), current_v.new_zeros(shape)
+    else:
+        out_k, out_v = current_k.new_empty(shape), current_v.new_empty(shape)
     rows = min(_RESTORE_INT8_ROWS, page_size)
     restore_count = num_pages if restore_indices is None else restore_indices.numel()
     cores = _vector_core_count()

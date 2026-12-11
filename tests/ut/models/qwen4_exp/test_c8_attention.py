@@ -6,16 +6,22 @@ import pytest
 import torch
 
 from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
-from vllm_ascend.models.qwen4_exp import gbsa, lightning_indexer
+from vllm_ascend.models.qwen4_exp import gbsa, lightning_indexer, qsa
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAIndexerFormat,
+    QSAInt8C8Spec,
     QSAKVCacheFormat,
     qsa_int8_c8_indexer_cache_views,
     quantize_qsa_rows,
 )
 from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
 from vllm_ascend.ops.triton.qwen4_exp.c8 import qli_padded_query_heads, store_qsa_c8_kv_rows
-from vllm_ascend.ops.triton.qwen4_exp.union_cache import _mark_pages_vectorized, materialize_prepared_pages
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
+from vllm_ascend.ops.triton.qwen4_exp.union_cache import (
+    _mark_pages,
+    _mark_pages_vectorized,
+    materialize_prepared_pages,
+)
 
 
 def cpu_gbsa(query, keys, values, indices, counts, block_shape, **kwargs):
@@ -188,6 +194,7 @@ def test_int8_union_page_materialization_with_restore_indices_and_overlay():
     torch.testing.assert_close(out_v[0, 0, 0], torch.full((128,), 5.0, dtype=torch.bfloat16))
     torch.testing.assert_close(out_k[1, 0, 0], fresh_k[0, 0])
     torch.testing.assert_close(out_v[1, 0, 0], fresh_v[0, 0])
+    assert (out_k[1, 1:] == 0).all() and (out_v[1, 1:] == 0).all()
 
 
 def test_grouped_int8_prefill_schedule_not_shadowed_by_input_adapter(monkeypatch):
@@ -231,12 +238,51 @@ def test_grouped_int8_prefill_schedule_not_shadowed_by_input_adapter(monkeypatch
     token_to_req = torch.zeros(tokens, dtype=torch.int32)
     positions = torch.arange(tokens, dtype=torch.int32)
     query_start_loc = torch.tensor([0, tokens], dtype=torch.int32)
-    main_meta = SimpleNamespace(
+    common = SimpleNamespace(
+        pcp_context=None,
+        graph_pad_size=-1,
+        is_prefilling=torch.tensor([True]),
+        query_start_loc_cpu=query_start_loc,
+        query_start_loc=query_start_loc,
         num_actual_tokens=tokens,
-        max_query_len=tokens,
-        block_table=block_table,
-        c8_prefill_kv_length=tokens,
+        num_reqs=1,
+        seq_lens_cpu_upper_bound=seq_lens,
     )
+    monkeypatch.setattr(
+        qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder,
+        "build",
+        lambda *a, **kw: SimpleNamespace(
+            block_table=block_table,
+            num_actual_tokens=tokens,
+            max_query_len=tokens,
+        ),
+    )
+    builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
+    builder.kv_cache_spec = QSAInt8C8Spec(
+        block_size=1664,
+        num_kv_heads=1,
+        head_size=128,
+        head_size_v=128,
+        dtype=torch.int8,
+    )
+    attn_cfg = SimpleNamespace(hisparse_config=None)
+    # Disaggregated P-only producers take the Union BF16 prefill path.
+    builder.vllm_config = SimpleNamespace(
+        attention_config=attn_cfg,
+        kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
+    )
+    assert builder.uses_prefill_union()
+    producer_meta = builder.build(0, common)
+    assert producer_meta.qsa_request_plan is not None
+    assert getattr(producer_meta, "c8_prefill_kv_length", None) is None
+
+    # Standalone / non-producer INT8 C8 instances keep `uses_prefill_union() == False`
+    # and populate `c8_prefill_kv_length` in `build()`.
+    builder.vllm_config = SimpleNamespace(attention_config=attn_cfg, kv_transfer_config=None)
+    assert not builder.uses_prefill_union()
+    main_meta = builder.build(0, common)
+    assert main_meta.c8_prefill_kv_length == tokens
+    assert getattr(main_meta, "qsa_request_cu_q", None) is None
     side_meta = SimpleNamespace(
         num_actual_tokens=tokens,
         max_query_len=tokens,
@@ -291,17 +337,42 @@ def test_grouped_int8_prefill_schedule_not_shadowed_by_input_adapter(monkeypatch
 
 
 def test_vectorized_sparse_page_marker_matches_reference():
-    indices = torch.full((3, 7), -1, dtype=torch.int32)
+    indices = torch.full((4, 7), -1, dtype=torch.int32)
     indices[0, :3] = torch.tensor([0, 33, 99], dtype=torch.int32)
     indices[1, :2] = torch.tensor([1, 32], dtype=torch.int32)
     indices[2, :2] = torch.tensor([0, 1], dtype=torch.int32)
-    positions = torch.tensor([134, 129, -1], dtype=torch.int32)
-    lengths = torch.tensor([260, 130], dtype=torch.int32)
-    requests = torch.tensor([0, 1, -1], dtype=torch.int32)
-    table = torch.tensor([[5, 2, 7], [4, 6, -1]], dtype=torch.int32)
+    indices[3, :2] = torch.tensor([0, 31], dtype=torch.int32)
+    positions = torch.tensor([134, 129, -1, 127], dtype=torch.int32)
+    lengths = torch.tensor([260, 130, 128], dtype=torch.int32)
+    requests = torch.tensor([0, 1, -1, 2], dtype=torch.int32)
+    table = torch.tensor([[5, 2, 7], [4, 6, -1], [1, 3, -1]], dtype=torch.int32)
     used = torch.zeros(8, dtype=torch.int32)
     _mark_pages_vectorized(indices, positions, lengths, requests, table, used, groups=4, num_pages=8)
     # Row 0 (visible=135, complete < 33): group 0 -> page 5, 33 ignored, tail -> page 2.
     # Row 1 (visible=130, complete < 32): group 1 -> page 4, 32 ignored, tail -> page 6.
     # Row 2 (invalid request -1 / pos -1): ignored.
-    assert used.tolist() == [0, 0, 1, 0, 1, 1, 1, 0]
+    # Row 3 (visible=128, exact multiple of 4): groups 0, 31 -> page 1, no tail page 3.
+    assert used.tolist() == [0, 1, 1, 0, 1, 1, 1, 0]
+
+    interpreter_mod = pytest.importorskip("triton.runtime.interpreter")
+    interp_mark = interpreter_mod.InterpretedFunction(_mark_pages.fn)
+    used_triton = torch.zeros_like(used)
+    interp_mark[(indices.shape[0],)](
+        indices,
+        positions,
+        lengths,
+        requests,
+        table,
+        used_triton,
+        indices.stride(0),
+        table.stride(0),
+        table.stride(1),
+        table.shape[0],
+        table.shape[1],
+        8,
+        PAGE_SIZE=GBSA_PAGE_SIZE,
+        COMPRESS_RATIO=GBSA_COMPRESS_RATIO,
+        GROUPS=4,
+        TILE=4,
+    )
+    assert torch.equal(used_triton, used)
