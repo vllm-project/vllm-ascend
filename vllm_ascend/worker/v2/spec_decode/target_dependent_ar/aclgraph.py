@@ -194,18 +194,18 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",
             "prefill" if self.is_draft_model_prefill else "decode",
         )
-        graph = self.graphs[desc]
         assert self.update_stream is not None
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
             desc.num_reqs,
             desc.num_tokens,
             self.is_draft_model_prefill,
         )
-        if not graph.tasks:
+        if not self.graphs[desc].tasks:
             return super().run_fullgraph(desc)
-        return self._updatable_graph_replay(graph, desc, draft_attn_metadatas)
+        return self._updatable_graph_replay(desc, draft_attn_metadatas)
 
-    def _updatable_graph_replay(self, graph, desc, draft_attn_metadatas):
+    def _updatable_graph_replay(self, desc, draft_attn_metadatas):
+        graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
         source = self.speculator.build_param_source(
             desc.num_reqs,

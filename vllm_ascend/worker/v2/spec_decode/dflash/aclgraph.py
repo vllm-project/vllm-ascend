@@ -84,8 +84,7 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
             # Length preparation and FlashAttn tiling run inside the graph,
             # reading the draft's persistent device buffers on every replay.
             return super().run_fullgraph(desc)
-        graph = self.graphs[desc]
-        if graph.tasks:
+        if self.graphs[desc].tasks:
             metadata = self.speculator.draft_graph_replay_metadata
             assert metadata is not None, "FIA graph replay requires attention metadata from the draft builder."
             return self._updatable_graph_replay(desc, metadata)
