@@ -1768,12 +1768,15 @@ class StubHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         """Completions endpoint used by ``collect``."""
         length = int(self.headers.get("Content-Length", "0"))
-        if length:
-            self.rfile.read(length)
+        request = json.loads(self.rfile.read(length)) if length else {}
         if self.path.split("?")[0] != "/v1/completions":
             self.send_json(404, {"error": "not found"})
             return
         tokens = list(STUB_PROMPT_TOKENS[: self.tokens])
+        token_ids = list(range(self.tokens))
+        logprob_tokens = (
+            [f"token_id:{token}" for token in token_ids] if request.get("return_tokens_as_token_ids") else tokens
+        )
         logprobs = list(STUB_PROMPT_LOGPROBS[: self.tokens])
         self.send_json(
             200,
@@ -1785,7 +1788,8 @@ class StubHandler(BaseHTTPRequestHandler):
                     {
                         "index": 0,
                         "text": " ".join(tokens),
-                        "logprobs": {"tokens": tokens, "token_logprobs": logprobs},
+                        "logprobs": {"tokens": logprob_tokens, "token_logprobs": logprobs},
+                        "token_ids": token_ids if request.get("return_token_ids") else None,
                         "finish_reason": "length",
                     }
                 ],

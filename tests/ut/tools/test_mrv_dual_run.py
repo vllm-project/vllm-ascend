@@ -33,9 +33,13 @@ EXPECTED_PINS = {
     f"{GLM_DIR}/GLM-5.2-W8A8C8-layerwise-PD.yaml": (59, "0"),
     f"{GLM_DIR}/GLM-5.3-Flash-W8A8-130k-PD.yaml": (41, "1"),
     f"{GLM_DIR}/GLM5_1_W4A4_A5.yaml": (9, "1"),
+    f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-exclusive.yaml": (4, "1"),
     f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-piecewise.yaml": (4, "1"),
     f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-parity.yaml": (10, "1"),
+    f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-prefill-replay.yaml": (4, "1"),
+    f"{GLM_DIR}/GLM5_1-W4A8-A2-single-node.yaml": (22, "1"),
     f"{GLM_DIR}/GLM5_1-W8A8-A2-single-node.yaml": (54, "1"),
+    f"{GLM_DIR}/qwen25-7b-harness-smoke.yaml": (16, "1"),
 }
 EXPECTED_CARRIERS = {
     "test_cases": {
@@ -45,9 +49,13 @@ EXPECTED_CARRIERS = {
         f"{GLM_DIR}/GLM-5.2-W4A8-MTP-A3-V2.yaml",
         f"{GLM_DIR}/GLM-5.2-W4A8C8-SFA-DCP.yaml",
         f"{GLM_DIR}/GLM5_1_W4A4_A5.yaml",
+        f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-exclusive.yaml",
         f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-piecewise.yaml",
         f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-parity.yaml",
+        f"{GLM_DIR}/GLM5_1-W4A8-A2-MRV-prefill-replay.yaml",
+        f"{GLM_DIR}/GLM5_1-W4A8-A2-single-node.yaml",
         f"{GLM_DIR}/GLM5_1-W8A8-A2-single-node.yaml",
+        f"{GLM_DIR}/qwen25-7b-harness-smoke.yaml",
     },
     "deployment": {
         f"{GLM_DIR}/GLM-5.1-W8A8C8-A3_128k_90_50.yaml",

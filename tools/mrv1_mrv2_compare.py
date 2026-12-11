@@ -20,7 +20,7 @@
 coexist inside a single server. The comparison is therefore two-stage:
 
 1. ``collect`` replays one prompt set against a running server and stores the
-   generated token strings plus their logprobs as JSONL. Run it twice: once
+   generated token IDs plus their logprobs as JSONL. Run it twice: once
    against a server started with ``VLLM_USE_V2_MODEL_RUNNER=0`` and once
    against a server started with ``VLLM_USE_V2_MODEL_RUNNER=1``.
 2. ``compare`` diffs the two JSONL files and emits a Markdown or JSON report.
@@ -29,10 +29,12 @@ Only the Python standard library is imported, so ``compare`` runs on a
 CPU-only host without vLLM or torch_npu.
 
 Records are JSONL objects. ``collect`` writes ``{id, backend,
-prompt_sha1, temperature, sampling_params, tokens, logprobs, finish_reason, parsed_ok}`` (plus
-``error`` when a request failed); ``tokens`` are the decoded token strings from
-``logprobs.tokens`` unless the GLM mixed cohort requests explicit token IDs, and
-``logprobs`` is aligned with them. ``compare`` also reads ``temperature`` to decide
+prompt_sha1, temperature, sampling_params, tokens, token_ids, logprobs, finish_reason, parsed_ok}`` (plus
+``error`` when a request failed); ``tokens`` are the ``token_id:<id>`` strings from
+``logprobs.tokens``, and ``logprobs`` is aligned with the returned ``token_ids``.
+Decoded completion ``text`` is retained for display only. All exact-match and
+logprob-alignment decisions use token IDs; legacy records without IDs fail and
+must be collected again. ``compare`` also reads ``temperature`` to decide
 whether the greedy exact-match rule applies, so it treats a record without one
 as unusable input. Both terminal finish reasons and the recorded sampling parameters must
 agree. Pairs of legacy records without sampling parameters can still be compared.
@@ -331,6 +333,23 @@ def is_greedy(record: dict[str, Any]) -> bool:
     return float(record["temperature"]) == GREEDY_TEMPERATURE
 
 
+def valid_token_ids(value: Any) -> bool:
+    """Whether a value contains real token IDs, excluding booleans and negatives."""
+    return isinstance(value, list) and all(type(token) is int and token >= 0 for token in value)
+
+
+def comparison_tokens(record: dict[str, Any], label: str, failures: list[str]) -> list[str] | None:
+    """Require aligned ID evidence; decoded strings cannot establish token identity."""
+    ids = record.get("token_ids")
+    if not valid_token_ids(ids) or len(ids) != len(record["tokens"]):
+        failures.append(
+            f"{record['id']}: {label} record lacks valid token_ids aligned with tokens; "
+            "collect it again with token ID support"
+        )
+        return None
+    return [f"token_id:{token}" for token in ids]
+
+
 def first_divergence(tokens_a: list[str], tokens_b: list[str]) -> int:
     """Index of the first differing token, or the shorter length for a prefix."""
     for position, (token_a, token_b) in enumerate(zip(tokens_a, tokens_b, strict=False)):
@@ -465,15 +484,16 @@ def compare_record(
     """Diff one MRV1 record against the MRV2 record that carries the same id."""
     thresholds = Thresholds() if thresholds is None else thresholds
     record_id = record_a["id"]
-    tokens_a = record_a["tokens"]
-    tokens_b = record_b["tokens"]
-    exact_tokens = tokens_a == tokens_b
+    failures: list[str] = []
+    ids_a = comparison_tokens(record_a, "--a", failures)
+    ids_b = comparison_tokens(record_b, "--b", failures)
+    tokens_a, tokens_b = ids_a or [], ids_b or []
+    exact_tokens = ids_a is not None and ids_b is not None and ids_a == ids_b
     greedy = is_greedy(record_a) and is_greedy(record_b)
     parsed_ok = bool(record_a["parsed_ok"]) and bool(record_b["parsed_ok"])
-    position_total = max(len(tokens_a), len(tokens_b))
+    position_total = max(len(record_a["tokens"]), len(record_b["tokens"]))
     position_matches = sum(1 for token_a, token_b in zip(tokens_a, tokens_b, strict=False) if token_a == token_b)
 
-    failures: list[str] = []
     if record_a["prompt_sha1"] != record_b["prompt_sha1"]:
         failures.append(f"{record_id}: prompt_sha1 differs, the two runs did not receive the same prompt")
     if record_a["backend"] != "mrv1" or record_b["backend"] != "mrv2":
@@ -514,7 +534,7 @@ def compare_record(
     divergence_at: int | None = None
     fragment_a = ""
     fragment_b = ""
-    if not exact_tokens:
+    if not exact_tokens and ids_a is not None and ids_b is not None:
         divergence_at = first_divergence(tokens_a, tokens_b)
         fragment_a = token_fragment(tokens_a, divergence_at)
         fragment_b = token_fragment(tokens_b, divergence_at)
@@ -573,8 +593,8 @@ def compare_record(
     return TokenDiff(
         record_id=record_id,
         greedy=greedy,
-        tokens_a=len(tokens_a),
-        tokens_b=len(tokens_b),
+        tokens_a=len(record_a["tokens"]),
+        tokens_b=len(record_b["tokens"]),
         exact_tokens=exact_tokens,
         position_total=position_total,
         position_matches=position_matches,
@@ -1025,11 +1045,11 @@ def build_completion_payload(request: dict[str, Any], model: str, *, glm_mixed: 
         "prompt": request["prompt"],
         "max_tokens": int(request.get("max_tokens", DEFAULT_MAX_TOKENS)),
         "logprobs": LOGPROB_TOP_K,
+        "return_tokens_as_token_ids": True,
+        "return_token_ids": True,
     }
     if glm_mixed:
-        payload.update(
-            ignore_eos=True, logprobs=GLM_MIXED_LOGPROBS, return_tokens_as_token_ids=True, return_token_ids=True
-        )
+        payload.update(ignore_eos=True, logprobs=GLM_MIXED_LOGPROBS)
     for name in ("temperature", "top_p"):
         value = request.get(name)
         if value is not None:
@@ -1094,12 +1114,13 @@ def collect_one(
         "temperature": payload.get("temperature"),
         "sampling_params": {name: payload[name] for name in SAMPLING_FIELDS if name in payload},
         "tokens": [],
+        "token_ids": [],
         "logprobs": [],
         "finish_reason": None,
         "parsed_ok": False,
     }
-    if payload.get("return_token_ids"):
-        record.update(prompt_token_ids=payload["prompt"], token_ids=[])
+    if valid_token_ids(payload["prompt"]):
+        record["prompt_token_ids"] = payload["prompt"]
     try:
         if start_barrier is not None:
             start_barrier.wait(timeout=10)
@@ -1107,18 +1128,27 @@ def collect_one(
         response = post_completion(base_url, payload, timeout)
         tokens, logprobs, finish_reason = extract_choice(response)
         record.update(tokens=tokens, logprobs=logprobs, finish_reason=finish_reason)
-        if payload.get("return_token_ids"):
-            choice = response["choices"][0]
-            ids = choice.get("token_ids")
-            if not isinstance(ids, list) or not all(type(token) is int and token >= 0 for token in ids):
-                raise CollectError("mixed completion is missing a valid token_ids list")
-            record.update(token_ids=ids, response_id=response.get("id"), usage=response.get("usage"))
-            if (
-                len(response["choices"]) != 1
-                or choice.get("index") != 0
-                or tokens != [f"token_id:{token}" for token in ids]
-            ):
-                raise CollectError("mixed completion tokens disagree with the returned token_ids")
+        choice = response["choices"][0]
+        ids = choice.get("token_ids")
+        if not valid_token_ids(ids):
+            raise CollectError("completion is missing a valid token_ids list")
+        record.update(
+            token_ids=ids, text=choice.get("text"), response_id=response.get("id"), usage=response.get("usage")
+        )
+        if (
+            len(response["choices"]) != 1
+            or choice.get("index") != 0
+            or tokens != [f"token_id:{token}" for token in ids]
+        ):
+            raise CollectError("completion tokens disagree with the returned token_ids")
+        prompt_ids = choice.get("prompt_token_ids")
+        if prompt_ids is not None:
+            if not valid_token_ids(prompt_ids):
+                raise CollectError("completion has an invalid prompt_token_ids list")
+            if "prompt_token_ids" in record and prompt_ids != record["prompt_token_ids"]:
+                raise CollectError("completion prompt_token_ids disagree with the submitted token IDs")
+            record["prompt_token_ids"] = prompt_ids
+        if payload.get("ignore_eos"):
             expected = payload["max_tokens"]
             usage = record["usage"]
             if (

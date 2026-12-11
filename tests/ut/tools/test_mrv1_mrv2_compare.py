@@ -14,6 +14,11 @@ PROMPT_SET = REPO_ROOT / "tools" / "mrv1_mrv2_prompts.jsonl"
 ENV_VAR = compare_tool.BACKEND_ENV_VAR
 
 
+def fixture_token_ids(tokens: list[str]) -> list[int]:
+    """Give the synthetic fixture vocabulary stable, distinct IDs."""
+    return [int.from_bytes(b"\x01" + token.encode("utf-8"), "big") for token in tokens]
+
+
 def make_record(
     record_id: str,
     tokens: list[str],
@@ -22,6 +27,7 @@ def make_record(
     temperature: float = 0.0,
     parsed_ok: bool = True,
     prompt: str = "same prompt",
+    token_ids: list[int] | None = None,
 ) -> dict:
     if logprobs is None:
         logprobs = [-0.1 * (position + 1) for position in range(len(tokens))]
@@ -30,6 +36,7 @@ def make_record(
         "backend": backend,
         "prompt_sha1": compare_tool.prompt_sha1(prompt),
         "tokens": list(tokens),
+        "token_ids": fixture_token_ids(tokens) if token_ids is None else token_ids,
         "logprobs": list(logprobs),
         "finish_reason": "length",
         "parsed_ok": parsed_ok,
@@ -384,6 +391,8 @@ def test_collect_dry_run_builds_payloads(
         "prompt": "hello",
         "max_tokens": 8,
         "logprobs": 5,
+        "return_tokens_as_token_ids": True,
+        "return_token_ids": True,
         "temperature": 0.0,
         "top_p": 0.9,
         "seed": 1234,
@@ -511,7 +520,7 @@ def test_non_greedy_divergence_skips_logprobs_of_that_position(tmp_path: Path):
 
     assert code == compare_tool.EXIT_OK
     assert "non-comparable positions (tokens differ) | 1 |" in report
-    assert "| `s1` | 1 | `n` | `NN` |" in report
+    assert "| `s1` | 1 | `token_id:366` | `token_id:85582` |" in report
     assert "## Verdict: PASS" in report
 
 
@@ -553,7 +562,7 @@ def test_incomparable_positions_reach_the_json_report(tmp_path: Path):
     assert code == compare_tool.EXIT_OK
     payload = json.loads(out.read_text(encoding="utf-8"))
     assert payload["metrics"]["incomparable_positions"] == 1
-    assert payload["records"][0]["incomparable"] == [{"position": 1, "a": "n", "b": "NN"}]
+    assert payload["records"][0]["incomparable"] == [{"position": 1, "a": "token_id:366", "b": "token_id:85582"}]
     assert payload["records"][0]["exact_rate"] == 0.5
     assert payload["records"][0]["comparable_positions"] == 1
     assert payload["records"][0]["logprob_coverage"] == 1.0
@@ -1132,8 +1141,8 @@ def test_json_fragments_carry_no_markdown_escape(tmp_path: Path):
 
     assert code == compare_tool.EXIT_MISMATCH
     record = json.loads(out.read_text(encoding="utf-8"))["records"][0]
-    assert record["fragment_a"] == "alpha | beta | gamma"
-    assert record["fragment_b"] == "alpha | beta | ZETA"
+    assert record["fragment_a"] == " | ".join(f"token_id:{token}" for token in records_a[0]["token_ids"])
+    assert record["fragment_b"] == " | ".join(f"token_id:{token}" for token in records_b[0]["token_ids"])
     assert "\\|" not in record["verdict_reason"]
 
 
@@ -1162,7 +1171,16 @@ def test_terminal_finish_reasons_are_required_and_compared(tmp_path, reason_a, r
 def test_collected_sampling_parameters_reject_different_requests(tmp_path, monkeypatch, field):
     request = {"id": "p1", "prompt": "hello", "temperature": 0.7, "seed": -17, "top_p": 0.85, "top_k": 40}
     expected = {"temperature": 0.7, "seed": -17, "top_p": 0.85, "top_k": 40, "max_tokens": 128}
-    response = {"choices": [{"finish_reason": "length", "logprobs": {"tokens": ["t"], "token_logprobs": [-0.5]}}]}
+    response = {
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "length",
+                "token_ids": [17],
+                "logprobs": {"tokens": ["token_id:17"], "token_logprobs": [-0.5]},
+            }
+        ]
+    }
     monkeypatch.setattr(compare_tool, "post_completion", lambda *_: response)
 
     def collect(settings, backend):
@@ -1170,8 +1188,10 @@ def test_collected_sampling_parameters_reject_different_requests(tmp_path, monke
         return compare_tool.collect_one(settings, payload, backend, "unused", 1)
 
     a = collect(request, "mrv1")
+    assert a["parsed_ok"]
     assert a["sampling_params"] == expected
     b = collect({**request, field: expected[field] / 2 if field == "top_p" else 1}, "mrv2")
+    assert b["parsed_ok"]
     code, report = run_compare(tmp_path, *write_pair(tmp_path, [a], [b]))
     assert code == compare_tool.EXIT_MISMATCH
     assert "sampling_params differ" in report
@@ -1308,3 +1328,122 @@ def test_broken_mixed_start_barrier_persists_request_failure_without_sending(mon
     record = compare_tool.collect_one(case, payload, "mrv2", "unused", 1, start_barrier=barrier)
     assert not record["parsed_ok"] and "BrokenBarrierError" in record["error"]
     assert record["id"] == "0-long" and record["sampling_params"]["seed"] == -17
+
+
+def test_identical_decoded_tokens_with_different_ids_fail_greedy_parity(tmp_path):
+    # Byte fallback IDs 94 and 95 can both be returned as an empty decoded string.
+    tokens = ["A"] * 15 + [""]
+    a = make_record("byte-tail", tokens, [-1.0] * 16, token_ids=[32] * 15 + [94])
+    b = make_record("byte-tail", tokens, [-1.0] * 16, backend="mrv2", token_ids=[32] * 15 + [95])
+    code, report = run_compare(tmp_path, *write_pair(tmp_path, [a], [b]))
+    diff = compare_tool.compare_record(a, b, 0.05, True)
+
+    assert code == compare_tool.EXIT_MISMATCH
+    assert not diff.exact_tokens and diff.divergence_at == 15
+    assert diff.position_matches == diff.logprob_positions == 15
+    assert "token_id:94" in report and "token_id:95" in report
+
+
+def test_sampled_logprobs_are_aligned_by_id_despite_identical_decoded_tokens():
+    tokens = [""] * 20
+    a = make_record("sample", tokens, [-1.0] * 20, temperature=0.7, token_ids=[32] * 19 + [94])
+    b = make_record("sample", tokens, [-1.0] * 19 + [-9.0], backend="mrv2", temperature=0.7, token_ids=[32] * 19 + [95])
+    diff = compare_tool.compare_record(a, b, 0.05, True)
+
+    assert diff.verdict == compare_tool.VERDICT_PASS
+    assert not diff.exact_tokens and diff.exact_rate == 0.95
+    assert diff.position_matches == diff.logprob_positions == 19
+    assert diff.max_logprob_delta == 0.0
+    assert [position.position for position in diff.incomparable] == [19]
+
+
+def test_decoded_display_strings_do_not_override_matching_token_ids():
+    a = make_record("display", [""] * 16, token_ids=[94] * 16)
+    b = make_record("display", ["\ufffd"] * 16, backend="mrv2", token_ids=[94] * 16)
+
+    diff = compare_tool.compare_record(a, b, 0.05, True)
+
+    assert diff.verdict == compare_tool.VERDICT_PASS and diff.exact_tokens
+    assert diff.position_matches == diff.logprob_positions == 16
+
+
+@pytest.mark.parametrize("both_missing", [False, True])
+def test_legacy_records_without_ids_fail_with_a_recollection_report(tmp_path, both_missing):
+    a = make_record("legacy", [""] * 16)
+    b = make_record("legacy", [""] * 16, backend="mrv2")
+    del a["token_ids"]
+    if both_missing:
+        del b["token_ids"]
+
+    code, report = run_compare(tmp_path, *write_pair(tmp_path, [a], [b]))
+    diff = compare_tool.compare_record(a, b, 0.05, True)
+
+    assert code == compare_tool.EXIT_MISMATCH
+    assert "collect it again with token ID support" in report
+    assert not diff.exact_tokens and diff.position_matches == diff.logprob_positions == 0
+
+
+@pytest.mark.parametrize("ids", [None, [True] * 16, [-1] * 16, ["94"] * 16, [94] * 15, [94] * 17])
+def test_invalid_or_unaligned_record_token_ids_cannot_pass(tmp_path, ids):
+    a = {**make_record("bad-ids", [""] * 16), "token_ids": ids}
+    b = make_record("bad-ids", [""] * 16, backend="mrv2")
+    code, report = run_compare(tmp_path, *write_pair(tmp_path, [a], [b]))
+
+    assert code == compare_tool.EXIT_MISMATCH
+    assert "lacks valid token_ids aligned with tokens" in report
+
+
+@pytest.mark.parametrize("prompt_ids", [None, [100, 101]])
+def test_ordinary_collection_records_response_ids_without_treating_text_as_ids(monkeypatch, prompt_ids):
+    request = {"id": "ordinary", "prompt": "hello", "temperature": 0.0, "max_tokens": 16, "seed": 1024}
+    payload = compare_tool.build_completion_payload(request, "glm-5.1")
+    choice = {
+        "index": 0,
+        "finish_reason": "stop",
+        "text": "",
+        "prompt_token_ids": prompt_ids,
+        "token_ids": [94, 95],
+        "logprobs": {"tokens": ["token_id:94", "token_id:95"], "token_logprobs": [-0.5, -0.25]},
+    }
+    monkeypatch.setattr(compare_tool, "post_completion", lambda *_: {"choices": [choice]})
+
+    record = compare_tool.collect_one(request, payload, "mrv1", "unused", 1)
+
+    assert payload["return_token_ids"] and payload["return_tokens_as_token_ids"]
+    assert record["parsed_ok"] and record["finish_reason"] == "stop"
+    assert record["token_ids"] == [94, 95] and record["logprobs"] == [-0.5, -0.25]
+    assert record["text"] == "" and record["sampling_params"]["seed"] == 1024
+    if prompt_ids is None:
+        assert "prompt_token_ids" not in record
+    else:
+        assert record["prompt_token_ids"] == prompt_ids
+
+
+@pytest.mark.parametrize("defect", ["missing", "boolean", "negative", "length", "decoded", "prompt_ids"])
+def test_ordinary_collection_rejects_missing_or_inconsistent_id_evidence(monkeypatch, defect):
+    request = {"id": "ordinary", "prompt": "hello", "temperature": 0.0}
+    payload = compare_tool.build_completion_payload(request, "glm-5.1")
+    choice = {
+        "index": 0,
+        "finish_reason": "length",
+        "token_ids": [94],
+        "logprobs": {"tokens": ["token_id:94"], "token_logprobs": [-1.0]},
+    }
+    if defect == "missing":
+        del choice["token_ids"]
+    elif defect == "boolean":
+        choice["token_ids"] = [True]
+    elif defect == "negative":
+        choice["token_ids"] = [-1]
+    elif defect == "length":
+        choice["token_ids"] = [94, 95]
+    elif defect == "decoded":
+        choice["logprobs"]["tokens"] = [""]
+    else:
+        choice["prompt_token_ids"] = "hello"
+    monkeypatch.setattr(compare_tool, "post_completion", lambda *_: {"choices": [choice]})
+
+    record = compare_tool.collect_one(request, payload, "mrv1", "unused", 1)
+
+    assert not record["parsed_ok"] and "token_ids" in record["error"]
+    assert "prompt_token_ids" not in record

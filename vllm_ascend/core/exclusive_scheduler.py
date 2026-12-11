@@ -2,7 +2,7 @@
 
 """Isolate long sparse-attention prefills in the GLM parity configuration."""
 
-from itertools import chain, islice, takewhile
+from itertools import chain, takewhile
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
@@ -45,6 +45,7 @@ class ExclusiveLongPrefillAsyncScheduler(AsyncScheduler):
         self._previous_was_long = False
         self._owner: Request | None = None
         self._ordinary: set[Request] | None = None
+        self._waiting_readiness: dict[Request, bool] = {}
 
     def _isolation_enabled(self, request: Request) -> bool:
         return (
@@ -58,17 +59,47 @@ class ExclusiveLongPrefillAsyncScheduler(AsyncScheduler):
     def _is_long_prefill(self, request: Request) -> bool:
         return request.num_computed_tokens < request.num_prompt_tokens and self._isolation_enabled(request)
 
-    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+    def _waiting_candidates(self) -> list[Request]:
         free = max(0, self.max_num_active_reqs - len(self.running) - self.num_waiting_for_streaming_input)
+        if not free or self.pause_state == PauseState.PAUSED_ALL:
+            return []
         admissions = self.waiting if self.pause_state == PauseState.UNPAUSED else ()
-        waiting = list(islice(chain(self.kv_holding_waiting, admissions), free))
+        waiting = []
+        for request in chain(self.kv_holding_waiting, admissions):
+            # Native readiness may promote a grammar request or record its error.
+            # Reuse the result in the native scan so those effects occur only once.
+            ready = super()._handle_blocked_waiting_request(request)
+            self._waiting_readiness[request] = ready
+            if not ready or (request.num_stale_output_tokens and not request.drop_stale_output):
+                continue
+            waiting.append(request)
+            if len(waiting) == free or self._is_long_prefill(request):
+                break
+        return waiting
+
+    def _handle_blocked_waiting_request(self, request: Request) -> bool:
+        if request in self._waiting_readiness:
+            return self._waiting_readiness[request]
+        return super()._handle_blocked_waiting_request(request)
+
+    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        try:
+            return self._schedule_exclusive(throttle_prefills)
+        finally:
+            self._waiting_readiness.clear()
+            self._owner = None
+            self._ordinary = None
+
+    def _schedule_exclusive(self, throttle_prefills: bool) -> SchedulerOutput:
+        waiting = self._waiting_candidates()
         long_prefills = [r for r in self.running if self._is_long_prefill(r)]
         if waiting and self._is_long_prefill(waiting[0]):
             long_prefills.append(waiting[0])
         self._last_long_turn = {r: self._last_long_turn.get(r, self.current_step) for r in long_prefills}
         ordinary = [r for r in self.running if not self._is_long_prefill(r)]
         ordinary.extend(takewhile(lambda r: not self._is_long_prefill(r), waiting))
-        # A new long can enter only at the actual head. Native skip/requeue semantics retain its place.
+        # A new long can enter only at the first ready position. Leave queue
+        # mutation and blocked-request skip/requeue ordering to the native scan.
         if long_prefills and (not ordinary or not self._previous_was_long):
             self._owner = min(long_prefills, key=self._last_long_turn.__getitem__)
         elif long_prefills or len(ordinary) < len(self.running) + len(waiting):
@@ -84,8 +115,6 @@ class ExclusiveLongPrefillAsyncScheduler(AsyncScheduler):
             return out
         finally:
             self._previous_was_long = owner is not None
-            self._owner = None
-            self._ordinary = None
 
     def _reserve_prefill_lookahead(self, request: Request, computed: int, budget: int) -> int:
         budget = super()._reserve_prefill_lookahead(request, computed, budget)

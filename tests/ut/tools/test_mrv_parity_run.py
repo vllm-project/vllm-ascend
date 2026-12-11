@@ -439,7 +439,8 @@ def test_stub_runner_lines_cover_the_three_modes():
     assert len(parity.runner_log_lines("mrv1", "both")) == 2
 
 
-def test_stub_server_answers_health_and_completions():
+@pytest.mark.parametrize("return_ids", [False, True])
+def test_stub_server_answers_health_and_completions(return_ids):
     port = free_port_pair()
     tool = Path(parity.__file__).resolve()
     process = subprocess.Popen(
@@ -459,13 +460,20 @@ def test_stub_server_answers_health_and_completions():
                 time.sleep(0.1)
         request = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/completions",
-            data=b'{"prompt":"hi"}',
+            data=json.dumps(
+                {"prompt": "hi", "return_token_ids": return_ids, "return_tokens_as_token_ids": return_ids}
+            ).encode(),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
         with urllib.request.urlopen(request, timeout=5) as response:
             payload = json.loads(response.read())
-        assert payload["choices"][0]["logprobs"]["tokens"] == list(parity.STUB_PROMPT_TOKENS)
+        choice = payload["choices"][0]
+        ids = list(range(len(parity.STUB_PROMPT_TOKENS)))
+        expected = [f"token_id:{token}" for token in ids] if return_ids else list(parity.STUB_PROMPT_TOKENS)
+        assert choice["logprobs"]["tokens"] == expected
+        assert choice["token_ids"] == (ids if return_ids else None)
+        assert choice["text"] == " ".join(parity.STUB_PROMPT_TOKENS)
     finally:
         process.terminate()
         process.wait(timeout=20)
