@@ -269,9 +269,14 @@ def _categorical_finalize_kernel(
         block_ids,
         PADDED_NUM_BLOCKS,
     )
-    selected_block = tl.minimum(tl.min(candidate_blocks, axis=0), num_blocks - 1)
+    min_cand_block = tl.min(candidate_blocks, axis=0)
+    fallback_block = tl.max(
+        tl.where(valid_block_mask & (block_mass > 0.0), block_ids, 0),
+        axis=0,
+    )
+    selected_block = tl.where(min_cand_block < PADDED_NUM_BLOCKS, min_cand_block, fallback_block)
     block_prefix_before = tl.sum(tl.where(valid_block_mask & (block_ids < selected_block), block_mass, 0.0), axis=0)
-    remaining_threshold = global_threshold - block_prefix_before
+    remaining_threshold = tl.maximum(global_threshold - block_prefix_before, 0.0)
 
     # Rebuild token masses only for the selected block.
     block_offsets = tl.arange(0, BLOCK_SIZE)
@@ -343,9 +348,31 @@ def _categorical_finalize_kernel(
     fallback_offset = tl.max(tl.where(valid_token_mask & (token_mass > 0.0), block_offsets, 0), axis=0)
     selected_offset = tl.where(selected_offset < BLOCK_SIZE, selected_offset, fallback_offset)
 
-    categorical_token = selected_block * BLOCK_SIZE + selected_offset
-    zero_mass_fallback = tl.where(has_total_mass, selected_block * BLOCK_SIZE, 0)
-    categorical_token = tl.where(has_selected_block_mass, categorical_token, zero_mass_fallback)
+    categorical_token = tl.minimum(selected_block * BLOCK_SIZE + selected_offset, vocab_size - 1).to(tl.int64)
+    needs_argmax_fallback = is_random & (~(has_total_mass & has_selected_block_mass))
+    if needs_argmax_fallback:
+        # Cold fallback when residual mass underflows to zero (e.g. a sharp
+        # single-token post-top_p distribution where fp32 target_prob ==
+        # draft_prob == 1.0): scan target_logits for the exact target argmax
+        # instead of emitting token 0 (<bos>), keeping zero hot-path cost.
+        best_max = tl.full((), float("-inf"), tl.float32)
+        best_token = tl.full((), 0, tl.int64)
+        for block_idx in tl.range(0, num_blocks):
+            fb_offsets = block_idx * BLOCK_SIZE + block_offsets
+            fb_mask = fb_offsets < vocab_size
+            fb_logits = tl.load(
+                target_logits_ptr + resample_token_idx * target_logits_stride + fb_offsets,
+                mask=fb_mask,
+                other=float("-inf"),
+            ).to(tl.float32)
+            fb_logits = tl.where(fb_logits != fb_logits, float("-inf"), fb_logits)
+            fb_max = tl.max(fb_logits, axis=0)
+            fb_argmax = tl.argmax(fb_logits, axis=0)
+            fb_token = (block_idx * BLOCK_SIZE + fb_argmax).to(tl.int64)
+            is_better = fb_max > best_max
+            best_max = tl.where(is_better, fb_max, best_max)
+            best_token = tl.where(is_better, fb_token, best_token)
+        categorical_token = best_token
     sampled_token = tl.where(is_greedy_bonus, greedy_sampled_token, categorical_token)
 
     # Greedy rejection already wrote the target argmax in the verification kernel.
