@@ -29,7 +29,7 @@ using namespace AscendC;
 
 constexpr uint32_t BUFFER_NUM_RESIDENT = 1;
 
-template <typename D_IN, bool FUSED_PREFIX = false, bool PREFILL_CACHE = false>
+template <typename D_IN, bool FUSED_PREFIX = false, bool PREFILL_CACHE = false, bool EXPERT_ADD = false>
 class AttnResFwdResident {
 public:
     __aicore__ inline AttnResFwdResident(TPipe *pipe, const AttnResFwdTilingData *tilingData)
@@ -75,6 +75,9 @@ public:
         if (fuseAdd_) {
             addendGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.addend));
             prefixOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.prefixOut));
+        }
+        if constexpr (EXPERT_ADD) {
+            expertAddendGm_.tensor.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.expertAddend));
         }
         if (tiling_->fusedChain != 0) {
             prefixOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.prefixOut));
@@ -360,6 +363,12 @@ private:
             return;
         }
         const uint64_t offset = static_cast<uint64_t>(tokenIdx) * hiddenSize_;
+        if constexpr (EXPERT_ADD) {
+            PrepareExpertPrefix(inQue_, prefixSumGm_, addendGm_, expertAddendGm_.tensor, offset, hiddenSize_,
+                                fusedPrefix_, vRow_, outFp32_);
+            WriteFusedPrefix(tokenIdx, offset);
+            return;
+        }
         LocalTensor<D_IN> row = CopyInRow(prefixSumGm_, offset);
         CopyB16Row(fusedPrefix_, row);
         FreeInRow(row);
@@ -375,6 +384,11 @@ private:
             PipeBarrier<PIPE_V>();
             FreeInRow(row);
         }
+        WriteFusedPrefix(tokenIdx, offset);
+    }
+
+    __aicore__ inline void WriteFusedPrefix(uint32_t tokenIdx, uint64_t offset)
+    {
         if (!fuseAdd_ && tiling_->blockWriteIdx < 0) {
             return;
         }
@@ -450,6 +464,7 @@ private:
     GlobalTensor<float> invRmsGm_;
     GlobalTensor<float> probsGm_;
     GlobalTensor<D_IN> addendGm_;
+    ExpertInput<D_IN, EXPERT_ADD> expertAddendGm_;
     GlobalTensor<D_IN> prefixOutGm_;
     GlobalTensor<D_IN> outputNormGm_;
     GlobalTensor<D_IN> materializedGm_;

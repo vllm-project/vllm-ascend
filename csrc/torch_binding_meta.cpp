@@ -6,6 +6,7 @@
 #include <torch_npu/csrc/npu/Module.h>
 #include "acl/acl_base_rt.h"
 #include "utils.h"
+#include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_meta.h"
 #include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
 #include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_meta.h"
 
@@ -1828,6 +1829,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("attn_res_fwd", &vllm_ascend::meta::attn_res_fwd_meta);
     ops.impl("causal_conv1d_update_packed_qkv_beta",
              &vllm_ascend::meta::causal_conv1d_update_packed_qkv_beta_meta);
+    ops.impl("attn_res_fwd_with_expert_add", &vllm_ascend::meta::attn_res_fwd_with_expert_add_meta);
     // Sparse flash attention
     ops.impl("npu_sparse_flash_attention", &vllm_ascend::meta::npu_sparse_flash_attention_meta);
     ops.impl("npu_generic_block_sparse_attention_metadata",
