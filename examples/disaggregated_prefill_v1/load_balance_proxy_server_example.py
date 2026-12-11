@@ -366,9 +366,44 @@ def next_req_id() -> str:
     return str(uuid.uuid4())
 
 
-def calculate_prefill_score(request_length: int) -> float:
-    length_score = request_length / 4.0
-    return length_score * 0.0345 + 120.0745
+PROMPT_TOKENS_HEADER = "X-Prompt-Tokens"
+
+
+def prompt_tokens_from_headers(headers) -> int | None:
+    """Read the optional prompt-token count forwarded by the gateway.
+
+    Returns ``None`` when the header is absent, the value is not a positive
+    integer, or no header mapping was supplied, so the proxy keeps its
+    historical byte-based estimate for clients that do not send it.
+    """
+    if headers is None:
+        return None
+    raw = headers.get(PROMPT_TOKENS_HEADER)
+    if not raw:
+        return None
+    try:
+        tokens = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return tokens if tokens > 0 else None
+
+
+def calculate_prefill_score(request_length: int, prompt_tokens: int | None = None) -> float:
+    """Estimate prefill work for least-loaded routing.
+
+    ``request_length`` is the raw body size. Dividing it by four approximates
+    the token count for text, but badly overestimates payloads that carry
+    base64 images. When the gateway forwards the real prompt token count the
+    estimate is exact, and a quadratic attention term keeps long prompts from
+    ranking cheaper than they are.
+    """
+    length_score = prompt_tokens if prompt_tokens is not None else request_length / 4.0
+    score = length_score * 0.0345 + 120.0745
+    if prompt_tokens is not None:
+        # Attention cost grows with the square of the sequence length. This term
+        # is ~2% of the linear term at 8k tokens and ~40% at 128k.
+        score += length_score * length_score * 1e-7
+    return score
 
 
 def calculate_decode_score(request_length: int) -> float:
@@ -1106,10 +1141,11 @@ async def assign_instances(
     request_length: int,
     *,
     is_initial_request: bool,
+    prompt_tokens: int | None = None,
 ) -> InstanceInfo:
     runtime = get_runtime()
     args = get_global_args()
-    prefiller_score = calculate_prefill_score(request_length)
+    prefiller_score = calculate_prefill_score(request_length, prompt_tokens)
     decoder_score = calculate_decode_score(request_length)
     request_id = req_data.get("request_id") or next_req_id()
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
@@ -1170,12 +1206,15 @@ async def reassign_instances(
     previous_instance: InstanceInfo,
     *,
     previous_prefiller_kv_released: bool,
+    prompt_tokens: int | None = None,
 ) -> InstanceInfo:
     runtime = get_runtime()
     if not previous_prefiller_kv_released:
         await runtime.schedule("release_prefill_kv", previous_instance.prefiller_key, previous_instance.prefiller_score)
     await _release_decoder_once(runtime, previous_instance)
-    return await assign_instances(api, req_data, request_length, is_initial_request=False)
+    return await assign_instances(
+        api, req_data, request_length, is_initial_request=False, prompt_tokens=prompt_tokens
+    )
 
 
 async def _replay_first_chunk(first_chunk: bytes, gen: Any):
@@ -1205,7 +1244,10 @@ async def handle_completions_impl(api: str, request: Request):
             req_data["request_id"] = request_id
         req_body = await request.body()
         request_length = len(req_body)
-        instance_info = await assign_instances(api, req_data, request_length, is_initial_request=True)
+        prompt_tokens = prompt_tokens_from_headers(request.headers)
+        instance_info = await assign_instances(
+            api, req_data, request_length, is_initial_request=True, prompt_tokens=prompt_tokens
+        )
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
         # A streaming frame may carry several tokens (--stream-interval > 1),
@@ -1387,6 +1429,9 @@ async def handle_completions_impl(api: str, request: Request):
                                     tmp_request_length,
                                     instance_info,
                                     previous_prefiller_kv_released=released_kv,
+                                    prompt_tokens=(
+                                        prompt_tokens + completion_tokens if prompt_tokens is not None else None
+                                    ),
                                 )
                                 released_kv = False
                                 logger.info(
