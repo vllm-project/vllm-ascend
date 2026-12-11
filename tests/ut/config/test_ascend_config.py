@@ -19,7 +19,7 @@ import math
 import os
 import subprocess
 import sys
-from copy import copy
+from copy import copy, deepcopy
 from importlib.util import find_spec as real_find_spec
 from statistics import NormalDist
 from types import SimpleNamespace
@@ -57,6 +57,7 @@ from vllm_ascend.ascend_config import (
 )
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.platform import _fix_upstream_eplb_config
 from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabled
 
 
@@ -352,8 +353,9 @@ class TestAscendConfig(TestBase):
             ).load_collection_phase,
             "decode",
         )
+        # A static config without a placement path is rejected in
+        # AscendConfig.derive_and_validate, where --enable-eplb is known.
         invalid_cases: tuple[dict[str, Any], ...] = (
-            {"mode": "static"},
             {"mode": "auto"},
             {"expert_placement_path": ""},
             {"expert_placement_path": "   "},
@@ -721,6 +723,7 @@ class TestAscendConfig(TestBase):
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_init_ascend_config_with_additional_config(self, mock_fix_incompatible_config):
         test_vllm_config = VllmConfig()
+        test_vllm_config.parallel_config.enable_eplb = True
         test_vllm_config.additional_config = {
             "ascend_compilation_config": {
                 "fuse_norm_quant": False,
@@ -2803,3 +2806,287 @@ class TestEngramSharedMemoryDefaults(TestBase):
         config.engram_config = None
         AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig()).derive_and_validate(config)
         self.assertIsNone(config.engram_config)
+
+
+class TestEplbPhaseForcing(TestBase):
+    def test_phase_forced_to_all_with_data_parallel(self):
+        config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        config.parallel_config.data_parallel_size = 4
+        config.parallel_config.enable_eplb = True
+        config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
+        ascend_config = AscendConfig(
+            sparse_kv_offload_config=SparseKVOffloadConfig(),
+            eplb_config=EplbConfig(load_collection_phase="prefill"),
+        )
+
+        with patch("vllm_ascend.ascend_config.logger.warning_once") as warning:
+            ascend_config.derive_and_validate(config)
+
+        self.assertEqual(ascend_config.eplb_config.load_collection_phase, "all")
+        warning.assert_called_once()
+        rendered_warning = warning.call_args.args[0] % warning.call_args.args[1:]
+        self.assertIn("load_collection_phase", rendered_warning)
+        self.assertIn("data_parallel_size", rendered_warning)
+        # additional_config stays as the user wrote it: the forcing is applied
+        # to the derived AscendConfig, not to the user's input dict.
+        expected_config = {"eplb_config": {"load_collection_phase": "prefill"}}
+        self.assertEqual(config.additional_config, expected_config)
+
+    def test_phase_kept_with_single_data_parallel_rank(self):
+        config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        config.parallel_config.data_parallel_size = 1
+        config.parallel_config.enable_eplb = True
+        config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
+        ascend_config = AscendConfig(
+            sparse_kv_offload_config=SparseKVOffloadConfig(),
+            eplb_config=EplbConfig(load_collection_phase="prefill"),
+        )
+
+        with patch("vllm_ascend.ascend_config.logger.warning_once") as warning:
+            ascend_config.derive_and_validate(config)
+
+        self.assertEqual(ascend_config.eplb_config.load_collection_phase, "prefill")
+        warning.assert_not_called()
+        expected_config = {"eplb_config": {"load_collection_phase": "prefill"}}
+        self.assertEqual(config.additional_config, expected_config)
+
+
+class TestEplbConfig(TestBase):
+    """additional_config.eplb_config is validated on the derived AscendConfig."""
+
+    @staticmethod
+    def _build(eplb_config):
+        return AscendConfig(
+            sparse_kv_offload_config=SparseKVOffloadConfig(),
+            eplb_config=EplbConfig.from_additional_config(eplb_config),
+        )
+
+    @staticmethod
+    def _validate(eplb_config, vllm_config):
+        # Same order as NPUPlatform.check_and_update_config.
+        ascend_config = TestEplbConfig._build(eplb_config)
+        ascend_config.derive_and_validate(vllm_config)
+        _fix_upstream_eplb_config(vllm_config, ascend_config)
+        return ascend_config
+
+    @staticmethod
+    def _vllm_config(enable_eplb=True):
+        config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        config.parallel_config.enable_eplb = enable_eplb
+        return config
+
+    def test_static_config(self):
+        config = self._vllm_config()
+        config.parallel_config.pipeline_parallel_size = 2
+        config.parallel_config.eplb_config.use_async = False
+        config.parallel_config.eplb_config.__dict__["_vllm_ascend_eplb_auto_selected"] = True
+
+        with (
+            patch("vllm_ascend.ascend_config.logger.warning") as derive_warning,
+            patch("vllm_ascend.platform.logger.warning") as platform_warning,
+        ):
+            ascend_config = self._validate(
+                {"mode": "static", "load_collection_phase": "decode", "expert_placement_path": "  deployment.json  "},
+                config,
+            )
+
+        derive_warning.assert_not_called()
+        platform_warning.assert_not_called()
+        self.assertNotIn("_vllm_ascend_eplb_auto_selected", config.parallel_config.eplb_config.__dict__)
+        self.assertEqual(ascend_config.eplb_config.expert_placement_path, "deployment.json")
+
+        # Dynamic mode also accepts expert_placement_path (for placement export).
+        self._validate({"mode": "dynamic", "expert_placement_path": "deployment.json"}, config)
+
+    def test_static_rejects_incomplete_or_unsupported_config(self):
+        for failure in ("disabled", "missing_path", "bad_mode", "bad_json", "sharded_state", "bigtensorloader"):
+            with self.subTest(failure=failure):
+                config = self._vllm_config()
+                config.parallel_config.pipeline_parallel_size = 1
+                fields = {"mode": "static", "expert_placement_path": "deployment.json"}
+                if failure == "disabled":
+                    config.parallel_config.enable_eplb = False
+                elif failure == "missing_path":
+                    fields.pop("expert_placement_path")
+                elif failure == "bad_mode":
+                    fields["mode"] = "auto"
+                elif failure == "bad_json":
+                    fields["expert_placement_path"] = "/tmp/.json"
+                else:
+                    config.load_config.load_format = failure
+                with self.assertRaises(ValueError):
+                    self._validate(fields, config)
+
+    def test_rejects_eplb_settings_without_enable_eplb(self):
+        config = self._vllm_config(enable_eplb=False)
+        for fields in (
+            {"mode": "static", "expert_placement_path": "deployment.json"},
+            {"load_collection_phase": "prefill"},
+            {"expert_placement_path": "/tmp/placement.json"},
+        ):
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "requires --enable-eplb"):
+                self._validate(fields, config)
+
+        # Disabled drafts inherit the target-only settings and stay allowed.
+        config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
+        with draft_config_context():
+            self._validate({"load_collection_phase": "prefill"}, config)
+
+    def test_static_without_path_reports_enable_eplb_first(self):
+        config = self._vllm_config(enable_eplb=False)
+
+        # The problem to report is that EPLB is off, not that the placement path is missing.
+        with self.assertRaisesRegex(ValueError, r"mode='static' requires --enable-eplb"):
+            self._validate({"mode": "static"}, config)
+
+        # With EPLB on, the missing placement path is what gets reported.
+        config.parallel_config.enable_eplb = True
+        with self.assertRaisesRegex(
+            ValueError, "Static EPLB requires additional_config.eplb_config.expert_placement_path"
+        ):
+            self._validate({"mode": "static"}, config)
+
+    def test_allows_v2_load_collection_phase(self):
+        config = self._vllm_config()
+        self._validate({"load_collection_phase": "prefill"}, config)
+        self.assertIsNone(config.parallel_config.eplb_config.communicator)
+
+    def test_allows_v2_stair_config(self):
+        eplb_config = EplbConfig.from_additional_config({"stair_config": {"rank_transfer_limit": 2}})
+        self.assertEqual(eplb_config.stair_config.rank_transfer_limit, 2)
+
+    def test_expert_placement_path(self):
+        config = self._vllm_config()
+        config.parallel_config.pipeline_parallel_size = 2
+        ascend_config = self._validate({"expert_placement_path": "/tmp/placement.json"}, config)
+        self.assertEqual(ascend_config.eplb_config.expert_placement_path, "/tmp/placement.json")
+
+        config.parallel_config.enable_eplb = False
+        with self.assertRaisesRegex(ValueError, "requires --enable-eplb"):
+            self._build({"expert_placement_path": "/tmp/placement.json"}).derive_and_validate(config)
+
+        with self.assertRaisesRegex(ValueError, "must point to a .json file"):
+            self._build({"expert_placement_path": "/tmp/.json"})
+
+    def test_allows_load_collection_phase_with_dbo_and_spec_decode(self):
+        config = self._vllm_config()
+        config.parallel_config.enable_dbo = True
+        config.speculative_config = SimpleNamespace(num_speculative_tokens=2)
+        self._validate({"load_collection_phase": "decode"}, config)
+
+    def test_warns_and_forces_async_mode(self):
+        config = self._vllm_config()
+        config.parallel_config.eplb_config.communicator = "torch_gloo"
+        config.parallel_config.eplb_config.use_async = False
+
+        with patch("vllm_ascend.platform.logger.warning") as warning:
+            self._validate({}, config)
+
+        self.assertTrue(config.parallel_config.eplb_config.use_async)
+        self.assertEqual(config.parallel_config.eplb_config.communicator, "torch_gloo")
+        warning.assert_called_once()
+
+    def test_keeps_explicit_hixl_when_forcing_async(self):
+        config = self._vllm_config()
+        config.parallel_config.eplb_config.communicator = "hixl"
+        config.parallel_config.eplb_config.use_async = False
+
+        with patch("vllm_ascend.platform.logger.warning") as warning:
+            self._validate({}, config)
+
+        self.assertTrue(config.parallel_config.eplb_config.use_async)
+        self.assertEqual(config.parallel_config.eplb_config.communicator, "hixl")
+        warning.assert_called_once()
+
+    def test_rejects_nccl_before_sync_normalization(self):
+        config = self._vllm_config()
+        config.parallel_config.eplb_config.communicator = "torch_nccl"
+        config.parallel_config.eplb_config.use_async = False
+
+        with self.assertRaisesRegex(ValueError, "torch_gloo"):
+            self._validate({}, config)
+        self.assertFalse(config.parallel_config.eplb_config.use_async)
+
+    def test_async_keeps_gloo_auto_select(self):
+        config = self._vllm_config()
+        config.parallel_config.eplb_config.communicator = None
+        config.parallel_config.eplb_config.use_async = True
+
+        with patch("vllm_ascend.platform.logger.warning") as warning:
+            self._validate({}, config)
+
+        self.assertIsNone(config.parallel_config.eplb_config.communicator)
+        warning.assert_not_called()
+
+    def test_async_rejects_nccl_communicator(self):
+        config = self._vllm_config()
+        config.parallel_config.eplb_config.communicator = "torch_nccl"
+
+        with self.assertRaisesRegex(ValueError, "torch_gloo"):
+            self._validate({}, config)
+
+    def test_async_rejects_nixl_communicator(self):
+        config = self._vllm_config()
+        config.parallel_config.eplb_config.communicator = "nixl"
+
+        with self.assertRaisesRegex(ValueError, "got 'nixl'"):
+            self._validate({}, config)
+
+    def test_async_allows_hixl_communicator(self):
+        config = self._vllm_config()
+        config.parallel_config.eplb_config.communicator = "hixl"
+        self._validate({}, config)
+        self.assertEqual(config.parallel_config.eplb_config.communicator, "hixl")
+
+    def test_from_additional_config_warns_and_ignores_unsupported_fields(self):
+        eplb_config = {
+            "load_collection_phase": "prefill",
+            "unsupported_option": True,
+            "policy": "stair",
+            "not_a_v2_parameter": 1,
+        }
+        original = deepcopy(eplb_config)
+
+        with patch("vllm_ascend.ascend_config.logger.warning_once") as warning:
+            typed = EplbConfig.from_additional_config(eplb_config)
+
+        self.assertEqual(typed, EplbConfig(load_collection_phase="prefill"))
+        # The user's input is left exactly as written.
+        self.assertEqual(eplb_config, original)
+        warning.assert_called_once()
+        rendered_warning = warning.call_args.args[0] % warning.call_args.args[1:]
+        for supported_field in ("load_collection_phase", "stair_config", "rank_transfer_limit"):
+            self.assertIn(supported_field, rendered_warning)
+        for ignored_field in ("unsupported_option", "policy", "not_a_v2_parameter"):
+            self.assertIn(ignored_field, rendered_warning)
+
+    def test_from_additional_config_warns_and_ignores_unsupported_stair_fields(self):
+        eplb_config = {"stair_config": {"rank_transfer_limit": 2, "hysteresis_relative": 0.1, "unknown_option": 1}}
+        original = deepcopy(eplb_config)
+
+        with patch("vllm_ascend.ascend_config.logger.warning_once") as warning:
+            typed = EplbConfig.from_additional_config(eplb_config)
+
+        self.assertEqual(typed, EplbConfig(stair_config={"rank_transfer_limit": 2}))
+        self.assertEqual(eplb_config, original)
+        warning.assert_called_once()
+        rendered_warning = warning.call_args.args[0] % warning.call_args.args[1:]
+        self.assertIn("placement_search_backtrack_limit", rendered_warning)
+        self.assertIn("stair_config.hysteresis_relative", rendered_warning)
+        self.assertIn("stair_config.unknown_option", rendered_warning)
+
+    def test_from_additional_config_rejects_non_dict_input(self):
+        with self.assertRaisesRegex(TypeError, "must be a dictionary"):
+            EplbConfig.from_additional_config("static")
+
+    def test_init_ascend_config_keeps_user_eplb_input(self):
+        test_vllm_config = VllmConfig()
+        test_vllm_config.parallel_config.enable_eplb = True
+        additional_config = {"eplb_config": {"load_collection_phase": "prefill", "unsupported_option": True}}
+        test_vllm_config.additional_config = additional_config
+        self.addCleanup(clear_ascend_config)
+        with patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"):
+            ascend_config = init_ascend_config(test_vllm_config)
+
+        self.assertEqual(ascend_config.eplb_config, EplbConfig(load_collection_phase="prefill"))
+        self.assertEqual(test_vllm_config.additional_config, additional_config)

@@ -319,6 +319,13 @@ def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.exp
     return normalized
 
 
+# Keys of additional_config.eplb_config (and of its stair_config) that the
+# Model Runner V2 EPLB supports. Any other key is warned about and left out of
+# the typed config.
+_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
+_V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
+
+
 @config
 class EplbConfig:
     """Ascend extensions to the upstream EPLB configuration."""
@@ -330,14 +337,48 @@ class EplbConfig:
     stair_config: StairConfig = dataclasses.field(default_factory=StairConfig)
     expert_placement_path: str | None = None
 
+    @classmethod
+    def from_additional_config(cls, eplb_config: Any) -> EplbConfig:
+        """Build the typed config from ``additional_config.eplb_config``.
+
+        ``eplb_config`` is the raw dict as the user wrote it; any other type,
+        including an ``EplbConfig`` instance, is rejected. ``additional_config``
+        is never rewritten: keys that EPLB does not support are reported and
+        left out of the copy handed to pydantic, whose ``extra="forbid"`` would
+        otherwise reject them.
+        """
+        if not isinstance(eplb_config, dict):
+            raise TypeError("additional_config.eplb_config must be a dictionary.")
+        unsupported_fields = sorted(set(eplb_config) - _V2_EPLB_CONFIG_FIELDS)
+        stair_config = eplb_config.get("stair_config")
+        unsupported_stair_fields = (
+            sorted(set(stair_config) - _V2_STAIR_CONFIG_FIELDS) if isinstance(stair_config, dict) else []
+        )
+        if unsupported_fields or unsupported_stair_fields:
+            ignored_fields = unsupported_fields + [f"stair_config.{field}" for field in unsupported_stair_fields]
+            # warning_once drops repeated messages, so it takes one formatted
+            # string: its arguments have to be hashable, and lists are not.
+            message = (
+                "Model Runner V2 EPLB currently supports only these parameters: "
+                f"additional_config.eplb_config fields {sorted(_V2_EPLB_CONFIG_FIELDS)}; "
+                f"stair_config fields {sorted(_V2_STAIR_CONFIG_FIELDS)}. "
+                f"The following parameters are unsupported and will be ignored: {ignored_fields}."
+            )
+            logger.warning_once(message)
+            fields = {key: value for key, value in eplb_config.items() if key in _V2_EPLB_CONFIG_FIELDS}
+            if isinstance(stair_config, dict):
+                fields["stair_config"] = {
+                    key: value for key, value in stair_config.items() if key in _V2_STAIR_CONFIG_FIELDS
+                }
+            eplb_config = fields
+        return cls(**eplb_config)  # type: ignore[call-arg]
+
     @model_validator(mode="after")
     def _validate_config(self):
         if self.load_collection_phase not in ["all", "prefill", "decode"]:
             raise ValueError('load_collection_phase must be one of ["all", "prefill", "decode"]')
         if self.expert_placement_path is not None:
             self.expert_placement_path = validate_expert_placement_path(self.expert_placement_path)
-        elif self.mode == "static":
-            raise ValueError("Static EPLB requires eplb_config.expert_placement_path")
         return self
 
 
@@ -963,6 +1004,7 @@ class AscendConfig:
                 "switch for measuring the EPLB performance ceiling and must not be "
                 "used in production."
             )
+        self._derive_eplb_config(vc)
         self._check_mooncake_c8_kv_cache_quant(vc)
 
         # enable_shared_expert_dp = val and ep and tp>1
@@ -1220,6 +1262,44 @@ class AscendConfig:
             logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
         return self
 
+    def _derive_eplb_config(self, vllm_config: VllmConfig) -> None:
+        """Validate and derive the EPLB settings that come from ``additional_config``.
+
+        ``_fix_incompatible_config`` runs before this config exists and only
+        fixes the vllm_config parts other than ``additional_config``, so the
+        checks that read ``additional_config.eplb_config`` belong here. The
+        user's ``additional_config`` itself is never rewritten. The upstream
+        ``parallel_config.eplb_config`` fixes that depend on the EPLB mode are
+        applied by the platform afterwards, once this config exists.
+        """
+        parallel_config = vllm_config.parallel_config
+        if not parallel_config.enable_eplb and not is_draft_config_context():
+            # Disabled drafts inherit the target-only settings below but never
+            # collect EPLB load. Keep target validation strict.
+            if self.eplb_config.mode == "static":
+                raise ValueError("additional_config.eplb_config.mode='static' requires --enable-eplb.")
+            if self.eplb_config.load_collection_phase != "all":
+                raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
+            if self.eplb_config.expert_placement_path is not None:
+                raise ValueError("additional_config.eplb_config.expert_placement_path requires --enable-eplb.")
+        # Checked here rather than when the EplbConfig is built, so that a static
+        # configuration without --enable-eplb reports --enable-eplb and not the path.
+        if self.eplb_config.mode == "static" and self.eplb_config.expert_placement_path is None:
+            raise ValueError("Static EPLB requires additional_config.eplb_config.expert_placement_path.")
+        # Phase-filtered load collection is not supported with data parallelism
+        # yet: owner-counted MoE paths cannot tell which DP rank sent a token,
+        # so a mixed-phase step is dropped and the other phase's windows starve.
+        # Force "all" on the derived config so data-parallel deployments keep
+        # the supported behavior; additional_config stays as the user wrote it.
+        if self.eplb_config.load_collection_phase != "all" and parallel_config.data_parallel_size > 1:
+            logger.warning_once(
+                "additional_config.eplb_config.load_collection_phase=%r is not "
+                "supported with data_parallel_size=%d yet; it is forced to 'all'.",
+                self.eplb_config.load_collection_phase,
+                parallel_config.data_parallel_size,
+            )
+            self.eplb_config.load_collection_phase = "all"
+
     @property
     def uses_packed_sfa_main_cache(self) -> bool:
         """Whether SFA stores its main KV cache in one packed tensor."""
@@ -1261,7 +1341,7 @@ class AscendConfig:
         The shared expert is fused into the routed MegaMoe operator. The
         capability ``CANN_MEGAMOE_SHARED_EXPERT_FUSION`` states that the platform
         can run it; the payload family follows the machine's routed MegaMoe
-        contract (A5 MXFP, A3 arch22 INT8). Both assume the shared expert and the
+        contract (A5 MXFP, arch22 (A2/A3) INT8). Both assume the shared expert and the
         routed experts share the residual width. Latent-MoE models (e.g. Kimi K3)
         project the residual stream before the routed FFN and expose
         ``routed_expert_hidden_size``; the shared expert cannot be fused in that
@@ -1275,7 +1355,7 @@ class AscendConfig:
         if not hardware_profile.supports(HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION):
             raise NotImplementedError(
                 "enable_fused_mc2=3 (MegaMoe shared-expert fusion) is only supported on "
-                "A5 (MXFP) or A3 (INT8); the current hardware profile does not support it. "
+                "A5 (MXFP) or A2/A3 (arch22 INT8); the current hardware profile does not support it. "
                 "Set additional_config.enable_fused_mc2 to 0, 1, or 2."
             )
 
@@ -2198,6 +2278,9 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # dump_config: keep the mutual-exclusion / materialize logic as a factory
     # pre-step; the resolved path is passed as the dump_config_path field.
     dump_config_path = AscendConfig._resolve_dump_config_path(additional_config)
+    # Unsupported eplb_config keys are dropped from the typed config instead of
+    # being filtered in additional_config; extra="forbid" would reject them.
+    eplb_config = EplbConfig.from_additional_config(additional_config.get("eplb_config", {}))
 
     from vllm_ascend.observability.runtime_config import (
         ADDITIONAL_CONFIG_STRIP_KEYS as _RUNTIME_CONFIG_STRIP_KEYS,
@@ -2227,6 +2310,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # injected fields (factory passes explicitly; a copy in additional_config would conflict)
         "scheduler_config",
         "sparse_kv_offload_config",
+        "eplb_config",
         # Factory-injected: derived from additional_config.enable_kvpp + TP.
         "enable_kvpp",
         "kvpp_config",
@@ -2276,6 +2360,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     new_config = AscendConfig(  # type: ignore[call-arg]
         scheduler_config=sched,
         sparse_kv_offload_config=sparse_kv,
+        eplb_config=eplb_config,
         kvpp_config=kvpp_config,
         dump_config_path=dump_config_path,
         runtime_config_path=runtime_boot.path,
