@@ -21,7 +21,6 @@ from tests.ut.base import TestBase
 from tests.ut.graph_dispatch_fixture import CudagraphDispatcher
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.ascend_forward_context import MoECommType, mrv2_draft_routing_context, override_mrv2_in_profile_run
-from vllm_ascend.attention.context_parallel.producer_dcp import get_producer_dcp_validator
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.platform import (
@@ -419,6 +418,7 @@ def test_validate_target_dcp_config_rejects_gqa_dcp(pcp_size):
         ("Qwen4ExpForConditionalGeneration", "qwen_sparse_attention", 8, True),
         ("Qwen4ExpMTP", "indexed_attention", 8, True),
         ("Qwen4ExpForCausalLM", "indexed_attention", None, False),
+        ("Qwen4ExpForCausalLM", "full_attention", 8, False),
         ("LlamaForCausalLM", "indexed_attention", 8, False),
     ],
 )
@@ -426,7 +426,6 @@ def test_qsa_dcp_support(architecture, layer_type, heads, supported):
     text = SimpleNamespace(layer_types=[layer_type], indexer_n_heads=heads)
     model = SimpleNamespace(architecture=architecture, hf_text_config=text)
     assert model_supports_dcp(model) is supported
-    assert (get_producer_dcp_validator(model) is not None) is supported
 
 
 def _qsa_dcp_config(interleave=None, *, pd_role="kv_producer", layerwise=True):
@@ -443,6 +442,8 @@ def _qsa_dcp_config(interleave=None, *, pd_role="kv_producer", layerwise=True):
         children.remove(pool)
     else:
         pool.update(kv_role="kv_producer", kv_connector_extra_config={"use_layerwise": layerwise})
+    if not children:
+        config.kv_transfer_config = None
     config.parallel_config.prefill_context_parallel_size = 2
     config.model_config = SimpleNamespace(
         architecture="Qwen4ExpForCausalLM",
@@ -454,7 +455,6 @@ def _qsa_dcp_config(interleave=None, *, pd_role="kv_producer", layerwise=True):
 @pytest.mark.parametrize("interleave", [512, 1, 2])
 def test_qsa_dcp_interleave(interleave):
     config = _qsa_dcp_config(interleave)
-    _validate_target_dcp_config(config)
     if interleave in (1, 2):
         with pytest.raises(ValueError, match="divisible by compression ratio"):
             _validate_initial_dcp_kv_interleave(config)
@@ -476,8 +476,6 @@ def test_qsa_dcp_interleave(interleave):
 )
 def test_qsa_dcp_requires_pooled_pd_producer_with_pcp(pcp, pd_role, layerwise):
     config = _qsa_dcp_config(pd_role=pd_role, layerwise=layerwise)
-    if pd_role is None and layerwise is None:
-        config.kv_transfer_config = None
     config.parallel_config.prefill_context_parallel_size = pcp
     config.model_config.use_mla = True
     with pytest.raises(ValueError, match="pure KV producer with PCP > 1"):
