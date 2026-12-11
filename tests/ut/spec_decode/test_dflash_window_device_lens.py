@@ -26,8 +26,9 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_speculator_module
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
+from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLADecodeMetadata, AscendMLAImpl, AscendMLAMetadata
-from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator, draft_metadata_request_count
+from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 
 
 @pytest.mark.parametrize(
@@ -133,34 +134,35 @@ def test_mla_draft_eager_and_acl_get_exact_lengths(monkeypatch):
     monkeypatch.setattr(DFlashSpeculator, "_build_attn_metadata", upstream_build)
     for expected in ([1034, 1040], [1035, 1047]):
         spec.input_buffers.seq_lens[:2] = torch.tensor(expected)
-        with draft_metadata_request_count(spec, 2):
-            eager = spec._build_uniform_attn_metadata(
-                num_reqs=2,
-                batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.NONE, num_tokens=16, num_reqs=2),
-                num_query_per_req=8,
-                seq_lens_cpu_upper_bound=upper_bound,
-                step=8,
-                causal=True,
-            )
-            replay = spec.build_draft_attn_metadatas(4, upper_bound)[0]
+        eager = spec._build_uniform_attn_metadata(
+            num_reqs=2,
+            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.NONE, num_tokens=16, num_reqs=2),
+            num_query_per_req=8,
+            seq_lens_cpu_upper_bound=upper_bound,
+            step=8,
+            causal=True,
+        )
+        replay = spec._build_uniform_attn_metadata(
+            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=32, num_reqs=4),
+            num_reqs=2,
+            num_query_per_req=8,
+            seq_lens_cpu_upper_bound=upper_bound,
+            step=8,
+            causal=True,
+        )
         assert eager["draft.0"].decode.actual_seq_lengths_q == [8, 16]
         assert replay["draft.0"].decode.actual_seq_lengths_q == [8, 16, 24, 32]
         for inputs, kv_lens in zip(supplied, (expected, [*expected, 0, 0]), strict=True):
             assert inputs["attn_state"] == AscendAttentionState.ChunkedPrefill
-            flags = inputs["is_prefilling"]
-            assert flags.tolist() == [False] * len(kv_lens)
-            assert flags.data_ptr() == spec.draft_is_prefilling.data_ptr()
+            assert inputs.get("is_prefilling") is None
             lengths = inputs["seq_lens_cpu"]
             assert lengths.device.type == "cpu" and lengths.dtype == torch.int32
             assert lengths.tolist() == kv_lens
         supplied.clear()
 
 
-def test_full_proposal_skips_only_metadata_rebuilt_on_replay(monkeypatch):
+def test_full_proposal_builds_current_metadata(monkeypatch):
     spec = _spec([1034, 1040, 0, 0])
-    spec.query_cudagraph_manager = dflash_speculator_module.DFlashAclGraphManager.__new__(
-        dflash_speculator_module.DFlashAclGraphManager
-    )
     built = {"draft.0": SimpleNamespace(decode=SimpleNamespace(actual_seq_lengths_q=[]))}
     calls = []
 
@@ -184,23 +186,20 @@ def test_full_proposal_skips_only_metadata_rebuilt_on_replay(monkeypatch):
             causal=True,
         )
 
-    with draft_metadata_request_count(spec, 2):
-        assert build(full_desc) is None
-        assert calls == []
-        assert spec.build_draft_attn_metadatas(4, spec.input_buffers.seq_lens) == [built]
-        assert calls == [CUDAGraphMode.FULL]
-        assert spec._building_replay_metadata is False
-        assert build(eager_desc) is built
-        assert calls == [CUDAGraphMode.FULL, CUDAGraphMode.NONE]
+    assert build(full_desc) is built
+    assert calls == [CUDAGraphMode.FULL]
+    assert spec.draft_graph_replay_metadata is built
+    assert build(eager_desc) is built
+    assert calls == [CUDAGraphMode.FULL, CUDAGraphMode.NONE]
 
-        spec.attn_backends = {"draft.0": dflash_speculator_module.AscendFlashAttentionBackend}
-        assert build(full_desc) is built
-        assert calls == [CUDAGraphMode.FULL, CUDAGraphMode.NONE, CUDAGraphMode.FULL]
+    spec.attn_backends = {"draft.0": AscendFlashAttentionBackend}
+    assert build(full_desc) is built
+    assert calls == [CUDAGraphMode.FULL, CUDAGraphMode.NONE, CUDAGraphMode.FULL]
 
-        spec.attn_backends = {"draft.0": AscendMLABackend}
-        spec.use_a3_mla_sink = True
-        assert build(full_desc) is None
-        assert calls == [CUDAGraphMode.FULL, CUDAGraphMode.NONE, CUDAGraphMode.FULL]
+    spec.attn_backends = {"draft.0": AscendMLABackend}
+    spec.use_a3_mla_sink = True
+    assert build(full_desc) is built
+    assert calls == [CUDAGraphMode.FULL, CUDAGraphMode.NONE, CUDAGraphMode.FULL, CUDAGraphMode.FULL]
 
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
@@ -232,10 +231,14 @@ def test_window_at_model_limit_preserves_valid_draft_rows(monkeypatch, mode):
         decode=decode,
     )
     monkeypatch.setattr(AscendDFlashSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
-    _capture_factory(monkeypatch, [])
-    monkeypatch.setattr(
-        DFlashSpeculator, "_build_attn_metadata", lambda *args, **kwargs: dict.fromkeys(spec.attn_backends, metadata)
-    )
+    supplied: list[dict[str, Any]] = []
+    _capture_factory(monkeypatch, supplied)
+
+    def upstream_build(*args, **kwargs):
+        decode.seq_lens_list = supplied[-1]["seq_lens_cpu"].tolist()
+        return dict.fromkeys(spec.attn_backends, metadata)
+
+    monkeypatch.setattr(DFlashSpeculator, "_build_attn_metadata", upstream_build)
     sample_pos_copies = 0
     copy_tensor = torch.Tensor.copy_
 
@@ -246,20 +249,17 @@ def test_window_at_model_limit_preserves_valid_draft_rows(monkeypatch, mode):
         return copy_tensor(dst, src, *args, **kwargs)
 
     monkeypatch.setattr(torch.Tensor, "copy_", count_copy)
-    with draft_metadata_request_count(spec, 2):
-        built = spec._build_uniform_attn_metadata(
-            num_reqs=2,
-            batch_desc=BatchExecutionDescriptor(cg_mode=mode, num_tokens=8 * num_rows, num_reqs=num_rows),
-            num_query_per_req=8,
-            seq_lens_cpu_upper_bound=lengths,
-            step=8,
-            causal=True,
-        )
-        if mode == CUDAGraphMode.FULL:
-            replay = spec.build_draft_attn_metadatas(num_rows, lengths)[0]["window"].decode
-            assert replay.actual_seq_lengths_q == built["window"].decode.actual_seq_lengths_q
-            assert replay.seq_lens_list == built["window"].decode.seq_lens_list
-        assert sample_pos_copies == 1
+    built = spec._build_uniform_attn_metadata(
+        num_reqs=2,
+        batch_desc=BatchExecutionDescriptor(cg_mode=mode, num_tokens=8 * num_rows, num_reqs=num_rows),
+        num_query_per_req=8,
+        seq_lens_cpu_upper_bound=lengths,
+        step=8,
+        causal=True,
+    )
+    if mode == CUDAGraphMode.FULL:
+        assert spec.draft_graph_replay_metadata is built
+    assert sample_pos_copies == 1
 
     # Reconstruct the newest visible key for each physical query as FIA does.
     # The first sampled row must see key 4093 (window [3070, 4093]).
@@ -282,9 +282,19 @@ def test_window_at_model_limit_preserves_valid_draft_rows(monkeypatch, mode):
     if mode == CUDAGraphMode.FULL:
         # A fresh proposal in the same graph bucket now has six valid queries.
         spec.sample_pos[:7].sub_(2)
-        with draft_metadata_request_count(spec, 2):
-            fresh = spec.build_draft_attn_metadatas(num_rows, lengths)[0]["window"].decode
-        assert fresh.actual_seq_lengths_q[:2] == [6, 8]
+        spec.sample_pos[7:].sub_(1)
+        fresh = spec._build_uniform_attn_metadata(
+            batch_desc=BatchExecutionDescriptor(cg_mode=mode, num_tokens=8 * num_rows, num_reqs=num_rows),
+            num_reqs=2,
+            num_query_per_req=8,
+            seq_lens_cpu_upper_bound=lengths,
+            step=8,
+            causal=True,
+        )
+        assert spec.draft_graph_replay_metadata is fresh
+        window = fresh["window"].decode
+        assert window.actual_seq_lengths_q[:2] == [6, 8]
+        assert window.seq_lens_list == [4096, 0, 2047, 0]
         assert sample_pos_copies == 2
 
 
@@ -299,6 +309,7 @@ def test_flashmla_window_supplies_unclipped_first_positions(monkeypatch, a3_sink
     def limit_query_positions(positions, limit):
         bounds.append((positions.tolist(), limit))
         yield
+        bounds.pop()
 
     spec._windowed_flashmla_builders = (SimpleNamespace(limit_query_positions=limit_query_positions),)
     spec.num_speculative_steps = 7
@@ -308,16 +319,29 @@ def test_flashmla_window_supplies_unclipped_first_positions(monkeypatch, a3_sink
     monkeypatch.setattr(AscendDFlashSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
     supplied: list[dict[str, Any]] = []
     _capture_factory(monkeypatch, supplied)
-    monkeypatch.setattr(DFlashSpeculator, "_build_attn_metadata", lambda *args, **kwargs: {})
+
+    def upstream_build(*args, **kwargs):
+        assert bounds == expected
+        decode = SimpleNamespace(actual_seq_lengths_q=None)
+        return {"draft.0": SimpleNamespace(decode=decode, external_flashmla=object())}
+
+    monkeypatch.setattr(DFlashSpeculator, "_build_attn_metadata", upstream_build)
     monkeypatch.setattr(dflash_speculator_module, "prepare_draft_fia_lengths", lambda *_a, **_kw: pytest.fail("D2H"))
 
     for max_len, expected in [(4095, []), (4096, [([4092, 4096, 2040], 4096)]), (4096, [([4090, 4096, 2040], 4096)])]:
-        bounds.clear()
         spec.draft_max_seq_len = max_len
-        with draft_metadata_request_count(spec, 3):
-            spec.build_draft_attn_metadatas(4, spec.input_buffers.seq_lens)
+        metadata = spec._build_uniform_attn_metadata(
+            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=32, num_reqs=4),
+            num_reqs=3,
+            num_query_per_req=8,
+            seq_lens_cpu_upper_bound=spec.input_buffers.seq_lens,
+            step=8,
+            causal=True,
+        )
         inputs = supplied[-1]
-        assert not inputs["is_prefilling"].any() and inputs["seq_lens_cpu"] is None
-        assert bounds == expected
-        if bounds:
+        assert inputs.get("is_prefilling") is None and inputs["seq_lens_cpu"] is None
+        assert spec.draft_graph_replay_metadata is metadata
+        assert metadata["draft.0"].decode.actual_seq_lengths_q is None
+        assert not bounds
+        if expected:
             spec.sample_pos[0] -= 2
