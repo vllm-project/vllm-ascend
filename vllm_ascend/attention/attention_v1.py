@@ -42,6 +42,7 @@ from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: igno
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention import shared_prefix_decode
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
@@ -726,6 +727,19 @@ class AscendAttentionBackendImpl(AttentionImpl):
         layer=None,
     ) -> torch.Tensor:
         key, value, block_size, block_table, actual_seq_lengths_kv = self._get_fia_params(key, value, attn_metadata)
+
+        layers = shared_prefix_decode.captured_prefix_layers.get()
+        if (
+            layers is not None
+            and layer is None
+            and self.sliding_window is None
+            and not self.enable_c8_quant
+            and attn_metadata.causal
+            and shared_prefix_decode.eligible_for_capture(query, key, value, block_size, block_table)
+        ):
+            layers.add(self._layer_name)
+            shared_prefix_decode.capture_attention(self, query, key, value, block_table, output)
+            return output, attn_metadata.actual_seq_lengths_q[-1]
 
         num_tokens = attn_metadata.actual_seq_lengths_q[-1]
         actual_seq_lengths_q = attn_metadata.actual_seq_lengths_q

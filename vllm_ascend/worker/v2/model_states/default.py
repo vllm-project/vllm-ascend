@@ -523,6 +523,8 @@ class AscendModelState(DefaultModelState):
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
         """Override prepare_attn method because `build_attn_metadata` is different from vllm."""
+        if hasattr(self, "shared_prefix_batch"):
+            self.shared_prefix_batch = None if for_capture else input_batch
         self._check_finegrained_tp_idle_graph_step(cudagraph_mode)
         if for_capture:
             expert_offload.prepare_capture(self.model, input_batch)

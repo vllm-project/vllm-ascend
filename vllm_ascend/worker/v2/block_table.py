@@ -74,6 +74,16 @@ class AscendBlockTables(BlockTables):
             device=self.device,
         )
 
+    # Installed only when the optional second graph has been captured.
+    shared_prefix_pages = None
+
+    def append_block_ids(self, req_index, new_block_ids, overwrite):
+        super().append_block_ids(req_index, new_block_ids, overwrite)
+        if self.shared_prefix_pages is not None:
+            if getattr(self, "redirect_writes_to_null_block", False):
+                new_block_ids = tuple([0] * len(ids) for ids in new_block_ids)
+            self.shared_prefix_pages.update(req_index, new_block_ids, self.num_blocks.np, overwrite)
+
     def compute_slot_mappings(
         self,
         idx_mapping: torch.Tensor,
