@@ -367,9 +367,9 @@ def test_glm_recoverssm_prefill_preserves_host_chunk_plan(offsets):
     torch.testing.assert_close(metadata.prefill_query_start_loc, expected_starts)
     assert metadata.prefill_state_indices.tolist() == [5, 6]
     assert metadata.prefill_has_initial_state.tolist() == [False, True]
-    if chunk.cu_seqlens_kern is None:
+    if offsets[-2] < offsets[-1]:
         assert chunk.cu_seqlens_kern is None
-        assert len(chunk.chunk_indices_chunk64_host) == 2 * (256 + int(offsets[2] == 8192))
+        assert len(chunk.chunk_indices_chunk64_host) == 512
     else:
         assert chunk.cu_seqlens_kern == (0, 8192)
         assert chunk.chunk_indices_chunk64_host[-2:] == (0, 127)

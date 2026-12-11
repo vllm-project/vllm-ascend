@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, TypeVar
 
 import torch
@@ -15,9 +15,28 @@ CompileKeyT = TypeVar("CompileKeyT")
 class AscendTileLangJitKernel(VllmTileLangJitKernel[CompileKeyT]):
     """Upstream TileLang warmup with NPU device and ACL Graph checks."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, compile_keys: Callable[[Iterable[CompileKeyT]], None] | None = None) -> None:
         super().__init__()
         self._device_index: int | None = None
+        self._compile_keys = compile_keys
+
+    def get_warmup_keys(self, keys: Iterable[CompileKeyT], /) -> list[CompileKeyT]:
+        return list(keys)
+
+    def warmup_inputs(self, compile_key: CompileKeyT) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def compile(self, compile_key: CompileKeyT) -> None:
+        if self._compile_keys is None:
+            super().compile(compile_key)
+        else:
+            self._compile_keys((compile_key,))
+
+    def compile_many(self, compile_keys: Iterable[CompileKeyT]) -> None:
+        if self._compile_keys is None:
+            super().compile_many(compile_keys)
+        else:
+            self._compile_keys(compile_keys)
 
     def _check_device(self) -> None:
         device_index = torch.npu.current_device()

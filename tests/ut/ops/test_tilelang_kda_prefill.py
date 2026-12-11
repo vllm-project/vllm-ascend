@@ -44,23 +44,25 @@ def kda_prefill():
 
 
 def test_compile_many_overlaps_recurrence_keys(kda_prefill, monkeypatch):
-    owner = kda_prefill._KdaPrefillJitKernel(torch.device("privateuseone:0"))
+    device = torch.device("privateuseone:0")
+    warmup = kda_prefill._warmup_for_device(device)
     keys = tuple(kda_prefill._RecurrenceKey(8, tile, 131200) for tile in (32, 128))
     barrier = Barrier(2, timeout=5)
 
-    def compile_program(key, program):
-        assert program == key.value_tile
+    def compile_program(compile_device, program):
+        assert compile_device == device
         barrier.wait()
-        owner._compiled_cache[key] = get_ident()
+        return get_ident()
 
-    monkeypatch.setattr(owner, "_make_program", lambda key: key.value_tile)
+    monkeypatch.setattr(kda_prefill, "_cube_core_count", lambda _: 32)
+    monkeypatch.setattr(kda_prefill, "_program", lambda heads, cores, value_tile, state_stride: value_tile)
     compile_kernel = Mock(side_effect=compile_program)
-    monkeypatch.setattr(owner, "_compile_program", compile_kernel)
-    owner.compile_many((*keys, keys[0]))
-    owner.compile_many(keys)
+    monkeypatch.setattr(kda_prefill, "_compile_program", compile_kernel)
+    warmup.warmup((*keys, keys[0]))
+    warmup.warmup(keys)
     assert compile_kernel.call_count == 2
-    assert all(owner.kernel(key) is not None for key in keys)
-    assert owner.kernel(keys[0]) != owner.kernel(keys[1])
+    compiled = kda_prefill._compiled_recurrences(device)
+    assert compiled[keys[0]] != compiled[keys[1]]
 
 
 @pytest.mark.parametrize(
@@ -71,7 +73,7 @@ def test_registration_scales_with_device_cube_cores(kda_prefill, monkeypatch, co
     device = Mock(type="npu")
     owner = Mock()
     monkeypatch.setattr(kda_prefill, "_cube_core_count", lambda _: cores)
-    monkeypatch.setattr(kda_prefill, "_kernel_for_device", lambda _: owner)
+    monkeypatch.setattr(kda_prefill, "_warmup_for_device", lambda _: owner)
     state_stride = (heads * 128 + 1) * 128
     assert not kda_prefill.register_kda_prefill_warmup(device, heads, 128, None, torch.bfloat16)
     assert kda_prefill.register_kda_prefill_warmup(device, heads, 128, state_stride, torch.bfloat16) is bool(tiles)
@@ -131,10 +133,10 @@ def test_direct_state_selects_warmed_recurrence(
     g = npu_tensor(w.shape, torch.float32)
     aqk = npu_tensor((1, heads, offsets[-1], 64), torch.bfloat16)
     recurrence = Mock()
-    owner = Mock(kernel=Mock(side_effect=lambda key: recurrence if key.value_tile in warmed_tiles else None))
+    compiled = Mock(get=Mock(side_effect=lambda key: recurrence if key.value_tile in warmed_tiles else None))
     cann_prepare = Mock(return_value=(g, aqk, None, w, u, None, kg, qg, *([None] * 5)))
     monkeypatch.setattr(kda_prefill, "_cube_core_count", lambda _: cores)
-    monkeypatch.setattr(kda_prefill, "_kernel_for_device", lambda _: owner)
+    monkeypatch.setattr(kda_prefill, "_compiled_recurrences", lambda _: compiled)
     monkeypatch.setattr(kda_prefill, "npu_chunk_kda_fwd_prepare", cann_prepare)
 
     result = kda_prefill.chunk_kda_prefill(
@@ -154,7 +156,7 @@ def test_direct_state_selects_warmed_recurrence(
         chunk_indices_host=chunk_indices_host if has_chunk_indices else None,
         cu_tokens=cu_tokens if warmed_tiles else None,
     )
-    keys = [call.args[0] for call in owner.kernel.call_args_list]
+    keys = [call.args[0] for call in compiled.get.call_args_list]
     expected = [kda_prefill._RecurrenceKey(heads, tile, cache.stride(0)) for tile in expected_tiles]
     assert keys == expected
     if warmed_tiles:

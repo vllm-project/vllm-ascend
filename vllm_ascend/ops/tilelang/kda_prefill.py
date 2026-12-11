@@ -6,7 +6,7 @@ import fcntl
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
-from functools import cache, lru_cache
+from functools import cache, lru_cache, partial
 from hashlib import sha256
 from math import log
 from pathlib import Path
@@ -369,64 +369,51 @@ def _program(heads, cores, value_tile, *, state_stride):
     return kda_chunk64_prefill_recurrence
 
 
-class _KdaPrefillJitKernel(AscendTileLangJitKernel[_RecurrenceKey]):
-    """Own explicitly shaped PrimFuncs compiled only by startup warmup."""
+@cache
+def _compiled_recurrences(device: torch.device) -> dict[_RecurrenceKey, Callable]:
+    return {}
 
-    def __init__(self, device: torch.device):
-        super().__init__()
-        self.device = device
 
-    def get_warmup_keys(self, keys):
-        return keys
+def _compile_program(device: torch.device, program) -> Callable:
+    with torch.npu.device(device), ExitStack() as resources:
+        if tilelang_env.is_cache_enabled():
+            digest = sha256(program.script(show_meta=True).encode()).hexdigest()
+            directory = Path(tilelang_env.TILELANG_CACHE_DIR) / ".vllm-ascend-kda-locks"
+            with suppress(OSError):
+                directory.mkdir(parents=True, exist_ok=True)
+                lock = resources.enter_context((directory / f"{digest}.lock").open("a"))
+                fcntl.flock(lock, fcntl.LOCK_EX)
+        return tilelang.compile(
+            program,
+            target="ascend",
+            execution_backend="tvm_ffi",
+            pass_configs={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: True},
+        )
 
-    def warmup_inputs(self, compile_key):
-        return {"key": compile_key}
 
-    def kernel(self, key) -> Callable | None:
-        return self._compiled_cache.get(key)
+def _compile_recurrences(device: torch.device, compile_keys: Iterable[_RecurrenceKey]) -> None:
+    compiled = _compiled_recurrences(device)
+    keys = tuple(dict.fromkeys(key for key in compile_keys if key not in compiled))
+    if not keys:
+        return
+    cores = _cube_core_count(device)
+    programs = {key: _program(key.heads, cores, key.value_tile, state_stride=key.state_stride) for key in keys}
+    if len(keys) == 1:
+        key = keys[0]
+        compiled[key] = _compile_program(device, programs[key])
+        return
 
-    def _make_program(self, key):
-        return _program(key.heads, _cube_core_count(self.device), key.value_tile, state_stride=key.state_stride)
-
-    def _compile_program(self, key, program):
-        with torch.npu.device(self.device), ExitStack() as resources:
-            if tilelang_env.is_cache_enabled():
-                digest = sha256(program.script(show_meta=True).encode()).hexdigest()
-                directory = Path(tilelang_env.TILELANG_CACHE_DIR) / ".vllm-ascend-kda-locks"
-                with suppress(OSError):
-                    directory.mkdir(parents=True, exist_ok=True)
-                    lock = resources.enter_context((directory / f"{digest}.lock").open("a"))
-                    fcntl.flock(lock, fcntl.LOCK_EX)
-            self._compiled_cache[key] = tilelang.compile(
-                program,
-                target="ascend",
-                execution_backend="tvm_ffi",
-                pass_configs={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: True},
-            )
-
-    def compile(self, key):
-        if key not in self._compiled_cache:
-            self._compile_program(key, self._make_program(key))
-
-    def compile_many(self, compile_keys: Iterable[_RecurrenceKey]) -> None:
-        keys = tuple(dict.fromkeys(key for key in compile_keys if key not in self._compiled_cache))
-        if len(keys) < 2:
-            for key in keys:
-                self.compile(key)
-            return
-        programs = {key: self._make_program(key) for key in keys}
-
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            futures = [executor.submit(self._compile_program, key, programs[key]) for key in keys[1::2]]
-            for key in keys[::2]:
-                self._compile_program(key, programs[key])
-            for future in futures:
-                future.result()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        futures = {key: executor.submit(_compile_program, device, programs[key]) for key in keys[1::2]}
+        for key in keys[::2]:
+            compiled[key] = _compile_program(device, programs[key])
+        for key, future in futures.items():
+            compiled[key] = future.result()
 
 
 @cache
-def _kernel_for_device(device: torch.device) -> _KdaPrefillJitKernel:
-    return _KdaPrefillJitKernel(device)
+def _warmup_for_device(device: torch.device) -> AscendTileLangJitKernel[_RecurrenceKey]:
+    return AscendTileLangJitKernel(compile_keys=partial(_compile_recurrences, device))
 
 
 @lru_cache(maxsize=16)
@@ -455,7 +442,7 @@ def register_kda_prefill_warmup(device, heads, head_dim, state_stride, projected
     keys = (_RecurrenceKey(heads, value_tile, state_stride),)
     if value_tile < _HEAD_DIM:
         keys += (_RecurrenceKey(heads, _HEAD_DIM, state_stride),)
-    _kernel_for_device(device).register_warmup(keys)
+    _warmup_for_device(device).register_warmup(keys)
     return True
 
 
@@ -538,13 +525,13 @@ def chunk_kda_prefill_direct_state(
         return None
 
     sequences = len(cu_seqlens_host) - 1
-    owner = _kernel_for_device(q.device)
+    compiled = _compiled_recurrences(q.device)
     state_stride = cache.stride(0)
     direct_tile = _direct_value_tile(heads, cores)
     value_tile = _HEAD_DIM if sequences * heads >= cores else direct_tile
-    recurrence = owner.kernel(_RecurrenceKey(heads, value_tile, state_stride))
+    recurrence = compiled.get(_RecurrenceKey(heads, value_tile, state_stride))
     if recurrence is None and value_tile != direct_tile:
-        recurrence = owner.kernel(_RecurrenceKey(heads, direct_tile, state_stride))
+        recurrence = compiled.get(_RecurrenceKey(heads, direct_tile, state_stride))
     if recurrence is None:
         return None
 

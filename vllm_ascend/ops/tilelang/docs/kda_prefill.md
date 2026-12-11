@@ -21,8 +21,9 @@ The shared policy in `kda_prefill_policy.py` admits batches with 2, 4, 8, 16,
 32 or 64 local heads and positive request lengths. It uses the sequence bounds
 after any PCP gather and compaction of empty sequences. The GLM KDA layer
 selects TileLang and reuses the prefill token offsets and host chunk indices
-from batch metadata. The GLM metadata builders prepare compact device offsets
-once per batch when it contains empty sequences. All admitted batches use
+from batch metadata. For empty sequences, GLM metadata preparation computes
+compact offsets and live rows, then applies the rows to each cache group's
+state indices and initial-state flags after binding its block table. All admitted batches use
 precompiled `npu_chunk_kda_fwd_prepare`.
 Single requests use the fixed-length interface. Multi-request batches supply
 host sequence boundaries and chunk indices, including for ragged requests.
@@ -61,8 +62,8 @@ when it is narrower.
 ## Startup and testing
 
 Each GLM KDA layer registers keys through `JitWarmupRegistry` when it binds its
-recurrent cache. One wrapper per device owns the compiled launchers.
-The `AscendTileLangJitKernel` wrapper compiles explicit PrimFuncs at startup.
+recurrent cache. The shared `AscendTileLangJitKernel` wrapper runs the device's
+PrimFunc compilation callback at startup.
 Their tensor signatures carry the dynamic dimensions, so registration needs
 no placeholder tensors. Serving calls a compiled handle only after a key
 lookup succeeds. A miss falls through to CANN without entering TileLang JIT.
