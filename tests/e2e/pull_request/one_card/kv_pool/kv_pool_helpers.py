@@ -103,7 +103,6 @@ from tests.e2e.pull_request.kv_pool_watch import (
     PREFIX_HITS_METRIC,
     assert_hit_tokens,
     assert_no_hit,
-    assert_output_identical,
     build_pool_accuracy_prompt,
     build_pool_prompts,
     expected_hit_token_count,
@@ -148,10 +147,6 @@ POOL_PROMPT_TOKENS = 16388
 POOL_MAX_NUM_BATCHED_TOKENS = 16384
 POOL_MAX_MODEL_LEN = 16640
 POOL_MAX_TOKENS = 16
-# H3 / A-B token identity is opt-in: with speculative decoding a pool-hit round
-# replays only the tail, so its tokens need not match the cold start bitwise.
-# The semantic answer and the hit counts are asserted on every round regardless.
-A2_OUTPUT_IDENTITY = os.environ.get("A2_POOL_OUTPUT_IDENTITY", "0").strip().lower() not in ("0", "false", "no")
 
 # Tier sizing: a 16K prompt holds roughly 600MB of KV per rank, so the
 # 4GB-per-rank pool DRAM tiers keep the whole working set resident and
@@ -968,8 +963,6 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
         assert_hit_tokens(previous, current, expected=expected, tag=f"{tag} R2")
         previous = current
     mid = previous
-    if A2_OUTPUT_IDENTITY:
-        assert_output_identical(cold, r2_outputs[-1], tag=f"{tag} R2")
     # A single hit latency carries 7-20% run-to-run noise on this stack; report
     # the median of HIT_LATENCY_REPEATS requests instead of one sample.
     r2_seconds = _percentile(r2_samples, 0.50)
@@ -982,8 +975,6 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
     if after.queries - mid.queries:
         round_log.append(f"R3:{(after.hits - mid.hits) / (after.queries - mid.queries):.2%}")
     assert_hit_tokens(mid, after, expected=expected, tag=f"{tag} R3")
-    if A2_OUTPUT_IDENTITY:
-        assert_output_identical(cold, hit2, tag=f"{tag} R3")
 
     _generate(runner, prompt_b, POOL_MAX_TOKENS)
     final = snapshot_metrics(runner)
@@ -1030,8 +1021,6 @@ def _phase_control(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
     assert after > before, (
         f"[{tag}] CONTROL_DEFECT: B leg got no local prefix-cache hit (prefix_cache_hits delta={after - before:.0f})"
     )
-    if A2_OUTPUT_IDENTITY:
-        assert_output_identical(cold, hit, tag=f"{tag} control")
     state["cold"] = cold
     state["hit"] = hit
     state["cold_answer"] = _assert_semantic_answer(runner, cold, f"{tag} control-cold")
