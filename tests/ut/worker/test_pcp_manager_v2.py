@@ -1878,20 +1878,32 @@ def test_capture_input_uses_upstream_staging_path():
     partition.assert_not_called()
 
 
+def _make_slot_block_tables(slot_dtype: torch.dtype):
+    return SimpleNamespace(
+        cp_interleave=1,
+        input_block_tables=(torch.zeros((4, 2), dtype=torch.int32),),
+        num_kv_cache_groups=1,
+        slot_mappings=torch.empty((1, 4), dtype=slot_dtype),
+    )
+
+
 @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
 def test_pcp_slot_buffers_match_block_tables(slot_dtype):
-    def init_buffers(manager, **kwargs):
-        manager._global_batch_slot_mappings = torch.empty((1, 4), dtype=torch.int64)
-        manager._gathered_kv_slot_mappings = torch.empty((1, 8), dtype=torch.int64)
-        manager._pad_slot_id = torch.tensor(-1, dtype=torch.int64)
-        manager.pcp_world_size = 2
+    block_tables = _make_slot_block_tables(slot_dtype)
+    manager = AscendPCPManager(
+        2,
+        0,
+        torch.device("cpu"),
+        max_num_reqs=2,
+        max_num_tokens=4,
+        block_tables=block_tables,
+    )
 
-    block_tables = SimpleNamespace(slot_mappings=torch.empty((1, 4), dtype=slot_dtype))
-    with patch.object(PCPManager, "__init__", init_buffers):
-        manager = AscendPCPManager(2, 0, torch.device("cpu"), block_tables=block_tables)
-
+    assert manager._global_batch_slot_mappings is not None
+    assert manager._gathered_kv_slot_mappings is not None
     assert manager._global_batch_slot_mappings.dtype == slot_dtype
     assert manager._gathered_kv_slot_mappings.dtype == slot_dtype
+    assert manager._pad_slot_id.dtype == slot_dtype
     manager._global_batch_slot_mappings.copy_(torch.tensor([[3200, 3201, -1, 3203]]))
     manager._padded_gather_idx = torch.tensor([3, 0, 1, 2])
     manager._gathered_kv_write_mask = torch.tensor([True, True, False, True])
@@ -1906,6 +1918,47 @@ def test_pcp_slot_buffers_match_block_tables(slot_dtype):
     assert dummy.tolist() == [[-1, -1, -1, -1]]
     assert dummy.dtype == slot_dtype
     assert dummy.data_ptr() == buffer_ptr
+
+
+def test_pcp_deferred_set_block_tables_aligns_slot_dtype():
+    """Real runner init builds PCPManager with block_tables=None and attaches tables later."""
+    manager = AscendPCPManager(
+        2,
+        0,
+        torch.device("cpu"),
+        max_num_reqs=2,
+        max_num_tokens=4,
+        block_tables=None,
+    )
+    assert manager._global_batch_slot_mappings is None
+    assert manager._gathered_kv_slot_mappings is None
+
+    manager.set_block_tables(_make_slot_block_tables(torch.int32))
+
+    assert manager._global_batch_slot_mappings is not None
+    assert manager._gathered_kv_slot_mappings is not None
+    assert manager._global_batch_slot_mappings.dtype == torch.int32
+    assert manager._gathered_kv_slot_mappings.dtype == torch.int32
+    assert manager._pad_slot_id.dtype == torch.int32
+
+    manager._global_batch_slot_mappings.copy_(torch.tensor([[3200, 3201, -1, 3203]], dtype=torch.int32))
+    manager._padded_gather_idx = torch.tensor([3, 0, 1, 2])
+    manager._gathered_kv_write_mask = torch.tensor([True, True, False, True])
+    buffer_ptr = manager._gathered_kv_slot_mappings.data_ptr()
+
+    gathered = manager._convert_to_gathered_slot_mappings(manager._global_batch_slot_mappings)
+    assert gathered.tolist() == [[3203, 3200, -1, -1]]
+    assert gathered.dtype == torch.int32
+    assert gathered.data_ptr() == buffer_ptr
+
+    dummy = manager.get_dummy_slot_mappings(2)
+    assert dummy.tolist() == [[-1, -1, -1, -1]]
+    assert dummy.dtype == torch.int32
+    assert dummy.data_ptr() == buffer_ptr
+
+    manager.set_block_tables(None)
+    assert manager._global_batch_slot_mappings is None
+    assert manager._gathered_kv_slot_mappings is None
 
 
 @pytest.mark.parametrize("pcp_rank", [0, 7])

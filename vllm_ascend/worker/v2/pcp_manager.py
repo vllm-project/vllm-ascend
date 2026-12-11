@@ -174,15 +174,6 @@ class AscendPCPManager(PCPManager):
             moe_gathers_tokens=moe_gathers_tokens,
         )
         self._kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = {}
-        # PCP supplies its own output buffers to compute_slot_mappings, so their
-        # dtype must match Ascend block-table slots for cache-write operators.
-        if block_tables is not None:
-            slot_dtype = block_tables.slot_mappings.dtype
-            if self._global_batch_slot_mappings is not None:
-                self._global_batch_slot_mappings = torch.empty_like(self._global_batch_slot_mappings, dtype=slot_dtype)
-            if self._gathered_kv_slot_mappings is not None:
-                self._gathered_kv_slot_mappings = torch.empty_like(self._gathered_kv_slot_mappings, dtype=slot_dtype)
-            self._pad_slot_id = self._pad_slot_id.to(slot_dtype)
 
         # vLLM #53515 made the PCP-local buffers persistent and uses them for
         # graph capture. Preserve that ownership while providing the extra CPU
@@ -208,6 +199,26 @@ class AscendPCPManager(PCPManager):
             # the scheduled tokens that upstream assigns to rank segments.
             # _pad_hidden_restore_idx writes both scheduled and padding rows.
             self._hidden_restore_idx_buffer = torch.empty(max_num_tokens, dtype=torch.int64, device=device)
+
+    def set_block_tables(self, block_tables: BlockTables | None) -> None:
+        super().set_block_tables(block_tables)
+        if block_tables is None:
+            return
+        slot_dtype = block_tables.slot_mappings.dtype
+        # PCP supplies its own output buffers to compute_slot_mappings, so their
+        # dtype must match Ascend block-table slots for cache-write operators.
+        if self._global_batch_slot_mappings is not None and self._global_batch_slot_mappings.dtype != slot_dtype:
+            shape = self._global_batch_slot_mappings.shape
+            device = self._global_batch_slot_mappings.device
+            self._global_batch_slot_mappings = None
+            self._global_batch_slot_mappings = torch.empty(shape, dtype=slot_dtype, device=device)
+        if self._gathered_kv_slot_mappings is not None and self._gathered_kv_slot_mappings.dtype != slot_dtype:
+            shape = self._gathered_kv_slot_mappings.shape
+            device = self._gathered_kv_slot_mappings.device
+            self._gathered_kv_slot_mappings = None
+            self._gathered_kv_slot_mappings = torch.empty(shape, dtype=slot_dtype, device=device)
+        if self._pad_slot_id.dtype != slot_dtype:
+            self._pad_slot_id = self._pad_slot_id.to(slot_dtype)
 
     def set_runner_state(
         self,
