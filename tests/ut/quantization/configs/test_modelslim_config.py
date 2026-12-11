@@ -739,6 +739,34 @@ class TestGetCacheScaleMapper(TestBase):
             return_value=SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="mxfp8")),
         )
 
+    def test_qfa_int8_quant_flag_detected_from_per_layer_quant_type(self):
+        config = AscendModelSlimConfig(
+            {
+                "model.layers.3.self_attn.quant_type": "QK_INT8_DYNAMIC_V_INT8",
+                "model.layers.0.linear_attn.quant_type": "W8A8_DYNAMIC",
+            }
+        )
+        self.assertTrue(config.enable_qfa_int8_quant)
+
+    def test_qfa_int8_quant_flag_false_without_declaration(self):
+        config = AscendModelSlimConfig(
+            {
+                "model.layers.0.linear_attn.quant_type": "W8A8_DYNAMIC",
+                "kv_cache_type": "C8",
+            }
+        )
+        self.assertFalse(config.enable_qfa_int8_quant)
+
+    def test_qfa_int8_quant_flag_refreshes_on_reassignment(self):
+        # External code (e.g. qwen4_exp/mtp.py) rebuilds quant_description
+        # wholesale; the derived flag must follow without an explicit rescan.
+        config = AscendModelSlimConfig({"model.layers.3.self_attn.quant_type": "QK_INT8_DYNAMIC_V_INT8"})
+        self.assertTrue(config.enable_qfa_int8_quant)
+        config.quant_description = {"model.layers.3.self_attn.quant_type": "W8A8_DYNAMIC"}
+        self.assertFalse(config.enable_qfa_int8_quant)
+        config._update_quant_description({"mtp.layers.0.self_attn.quant_type": "QK_INT8_DYNAMIC_V_INT8"})
+        self.assertTrue(config.enable_qfa_int8_quant)
+
     def test_mxfp_c8_recipe_detected_from_per_layer_quant_type(self):
         # Newer ModelSlim checkpoints drop the model-wide kv_cache_type and
         # state the recipe per layer instead; only full-attention layers of a

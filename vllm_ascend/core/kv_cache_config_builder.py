@@ -90,6 +90,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_kv_cache_groups,
     get_qwen4_exp_pool_bytes_per_block,
+    is_qsa_hisparse_enabled,
 )
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
@@ -223,6 +224,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         ]
 
     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
+        if is_qsa_hisparse_enabled(vllm_config):
+            # Core places the Host, device and dense MTP groups together.
+            return super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
         host_pool_plan: AbstractContextManager[None] = nullcontext()
         attention = getattr(vllm_config, "attention_config", None)
         if getattr(attention, "hisparse_config", None) is not None:

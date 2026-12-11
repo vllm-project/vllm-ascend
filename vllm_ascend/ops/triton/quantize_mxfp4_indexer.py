@@ -7,6 +7,8 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.fold_indexer_cache import FOLDED_GROUP_ROWS, FOLDED_ROW_BYTES
+
 _INDEXER_WIDTH = 128
 _GROUP_SIZE = 32
 _GROUP_COUNT = _INDEXER_WIDTH // _GROUP_SIZE
@@ -111,15 +113,34 @@ def _write_mxfp4_indexer_cache_kernel(
     slots_ptr,
     data_cache_ptr,
     scale_cache_ptr,
+    folded_ptr,
+    query_sf_ptr,
+    head_weight_ptr,
+    dense_sf_ptr,
+    bf16_weight_ptr,
+    Heads: tl.constexpr,
+    token_heads,
     DATA_PAGE_STRIDE,
     DATA_ROW_STRIDE,
     SCALE_PAGE_STRIDE,
     SCALE_ROW_STRIDE,
+    folded_page_stride,
+    folded_group_stride,
+    FoldRows: tl.constexpr,
     BLOCK_WIDTH: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     GROUP_COUNT: tl.constexpr,
 ):
     row = tl.program_id(0)
+    # Index K may be padding while the corresponding decode query is live.
+    # Format every query row, independently of the K write mask below.
+    if Heads:
+        i = row * Heads + tl.arange(0, Heads)
+        packed_sf = tl.load(query_sf_ptr + i)
+        tl.store(dense_sf_ptr + i, packed_sf.to(tl.int16))
+        packed_scale_word_bits: tl.constexpr = 16
+        tl.store(dense_sf_ptr + token_heads + i, (packed_sf >> packed_scale_word_bits).to(tl.int16))
+        tl.store(bf16_weight_ptr + i, tl.load(head_weight_ptr + i).to(tl.bfloat16))
     # Cache page strides can make the byte offset exceed INT32_MAX even when
     # the page index itself fits in int32 (for example, page 16384 with a
     # 128-KiB page starts at byte 2**31).  Widen before multiplying by the
@@ -182,6 +203,13 @@ def _write_mxfp4_indexer_cache_kernel(
     packed = (_fp4_e2m1_code(even) & 0x0F) | ((_fp4_e2m1_code(odd) & 0x0F) << 4)
     data_base = page * DATA_PAGE_STRIDE + slot * DATA_ROW_STRIDE
     tl.store(data_cache_ptr + data_base + pair_offsets, packed, mask=valid)
+    if FoldRows:
+        group = slot // FoldRows
+        lane = slot % FoldRows
+        group_base = folded_ptr + page * folded_page_stride + group * folded_group_stride
+        key_bytes = BLOCK_WIDTH // 2
+        tl.store(group_base + lane * key_bytes + pair_offsets, packed, mask=valid)
+        tl.store(group_base + FoldRows * key_bytes + lane * GROUP_COUNT + group_offsets, exponents, mask=valid)
 
 
 def quantize_mxfp4_indexer(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -215,7 +243,10 @@ def write_mxfp4_indexer_cache(
     slots: torch.Tensor,
     data_cache: torch.Tensor,
     scale_cache: torch.Tensor,
-) -> None:
+    *,
+    dense_query: tuple[torch.Tensor, torch.Tensor] | None = None,
+    folded: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Quantize ``x[T,128]`` and write strided A5 cache planes in one launch."""
     if x.ndim != 2 or x.shape[1] != _INDEXER_WIDTH:
         raise ValueError(f"index K must be [T,{_INDEXER_WIDTH}], got {tuple(x.shape)}")
@@ -229,17 +260,58 @@ def write_mxfp4_indexer_cache(
         raise ValueError(f"scale cache must end in {expected_scale_tail}, got {tuple(scale_cache.shape)}")
     if data_cache.dtype != torch.uint8 or scale_cache.dtype != torch.uint8:
         raise ValueError("A5 index cache data and scale planes must be uint8")
+    if folded is not None:
+        pages, rows = data_cache.shape[:2]
+        if rows % FOLDED_GROUP_ROWS:
+            raise ValueError("A5 index page size must be divisible by eight")
+        expected_folded = (pages, rows // FOLDED_GROUP_ROWS, 1, FOLDED_ROW_BYTES)
+        if (
+            folded.shape != expected_folded
+            or folded.stride(-1) != 1
+            or folded.dtype != torch.uint8
+            or folded.device != data_cache.device
+        ):
+            raise ValueError("A5 folded index cache requires a byte plane with eight K/scale pairs per group")
+    heads = 0
+    query_sf = weights = dense_sf = bf16_weights = None
+    if dense_query is not None:
+        sf, w = dense_query
+        if (
+            w.shape == (x.shape[0], 32)
+            and w.dtype == torch.float32
+            and w.is_contiguous()
+            and sf.shape in ((*w.shape, 2, 2), (*w.shape, 4))
+            and sf.dtype == torch.uint8
+            and sf.is_contiguous()
+            and sf.storage_offset() % 4 == 0
+        ):
+            heads = w.shape[1]
+            query_sf = sf.view(-1, 4).view(torch.int32)
+            weights = w
+            dense_sf = torch.empty_strided((w.numel(), 2), (1, w.numel()), dtype=torch.int16, device=w.device)
+            bf16_weights = torch.empty_like(w, dtype=torch.bfloat16)
     if x.shape[0]:
         _write_mxfp4_indexer_cache_kernel[(x.shape[0],)](
             x.contiguous(),
             slots.contiguous(),
             data_cache,
             scale_cache,
+            folded,
+            query_sf,
+            weights,
+            dense_sf,
+            bf16_weights,
+            heads,
+            heads * x.shape[0] if heads else 0,
             data_cache.stride(0),
             data_cache.stride(1),
             scale_cache.stride(0),
             scale_cache.stride(1),
+            folded.stride(0) if folded is not None else 0,
+            folded.stride(1) if folded is not None else 0,
+            FoldRows=FOLDED_GROUP_ROWS if folded is not None else 0,
             BLOCK_WIDTH=_INDEXER_WIDTH,
             GROUP_SIZE=_GROUP_SIZE,
             GROUP_COUNT=_GROUP_COUNT,
         )
+    return None if dense_sf is None else (dense_sf, bf16_weights)

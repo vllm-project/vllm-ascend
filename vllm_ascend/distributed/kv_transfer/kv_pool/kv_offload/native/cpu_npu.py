@@ -25,8 +25,17 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
-from vllm.v1.kv_offload.cpu.gpu_worker import compute_sub_block_ptrs
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+
+from vllm_ascend.cpu_binding import register_pinned_host_memory
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.34.0"):
+    from vllm.v1.kv_offload.cpu.gpu_worker import (
+        compute_sub_block_ptrs as compute_release_sub_block_ptrs,
+    )
+else:
+    from vllm.v1.kv_offload.cpu.worker import TensorRows, compute_sub_block_ptrs
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import DevicePointers
@@ -92,6 +101,28 @@ class Transfer:
     batch_src: torch.Tensor
     batch_dst: torch.Tensor
     batch_sizes: torch.Tensor
+    failed: bool = False
+    use_stream_fence: bool = False
+
+    @property
+    def fence(self) -> torch.npu.Stream | torch.npu.Event:
+        return self.stream if self.use_stream_fence else self.end_event
+
+    def synchronize(self) -> None:
+        if self.use_stream_fence:
+            self.stream.synchronize()
+            return
+        try:
+            self.end_event.synchronize()
+        except RuntimeError:
+            self.drain_after_event_error()
+
+    def drain_after_event_error(self) -> None:
+        logger.exception("KV offload completion failed for job %d", self.job_id)
+        self.failed = True
+        self.use_stream_fence = True
+        # If the stream itself cannot be drained, propagate the device error.
+        self.stream.synchronize()
 
 
 def _new_descriptor_buffers(
@@ -147,7 +178,7 @@ class SingleDirectionNPUOffloadingHandler:
         self.dst_blocks_per_chunk = blocks_per_chunk if npu_to_cpu else 1
         self.direction = DIRECTION_D2H if npu_to_cpu else DIRECTION_H2D
 
-        self._transfer_events: dict[int, torch.npu.Event] = {}
+        self._transfers_by_id: dict[int, Transfer] = {}
         self._transfers: deque[Transfer] = deque()
         self._stream_pool: list[torch.npu.Stream] = []
         self._event_pool: list[torch.npu.Event] = []
@@ -177,32 +208,41 @@ class SingleDirectionNPUOffloadingHandler:
             # partially written block.
             stream.wait_stream(torch.npu.current_stream())
         if self._transfers:
-            stream.wait_event(self._transfers[-1].end_event)
+            previous = self._transfers[-1]
+            if previous.use_stream_fence:
+                stream.wait_stream(previous.stream)
+            else:
+                stream.wait_event(previous.end_event)
 
-        with torch.npu.stream(stream):
-            start_event.record(stream)
-            if num_copy_ops > 0:
-                torch.ops._C_ascend.swap_blocks_batch(
-                    src,
-                    dst,
-                    sizes,
-                    self.direction,
-                )
-            end_event.record(stream)
-
-        self._transfer_events[job_id] = end_event
-        self._transfers.append(
-            Transfer(
-                job_id=job_id,
-                stream=stream,
-                start_event=start_event,
-                end_event=end_event,
-                num_bytes=num_transfer_bytes,
-                batch_src=batch_src,
-                batch_dst=batch_dst,
-                batch_sizes=batch_sizes,
-            )
+        transfer = Transfer(
+            job_id=job_id,
+            stream=stream,
+            start_event=start_event,
+            end_event=end_event,
+            num_bytes=num_transfer_bytes,
+            batch_src=batch_src,
+            batch_dst=batch_dst,
+            batch_sizes=batch_sizes,
         )
+        self._transfers_by_id[job_id] = transfer
+        self._transfers.append(transfer)
+        try:
+            with torch.npu.stream(stream):
+                start_event.record(stream)
+                if num_copy_ops > 0:
+                    torch.ops._C_ascend.swap_blocks_batch(src, dst, sizes, self.direction)
+                end_event.record(stream)
+        except RuntimeError:
+            logger.exception(
+                "KV offload %s submission failed for job %d", "NPU->CPU" if self.npu_to_cpu else "CPU->NPU", job_id
+            )
+            transfer.failed = True
+            # Fence any copies submitted before the batch failed. A later
+            # job or a store flush must still wait for those copies.
+            try:
+                end_event.record(stream)
+            except RuntimeError:
+                transfer.drain_after_event_error()
         return True
 
     def _pointer_descriptors(self, device_ptrs: DevicePointers, cpu_spec: LoadStoreSpec):
@@ -244,13 +284,15 @@ class SingleDirectionNPUOffloadingHandler:
             assert len(group_blocks) == num_chunks
             for ref in refs:
                 end = op_offset + group_size
-                compute_sub_block_ptrs(
-                    group_blocks,
-                    blocks_per_chunk,
-                    cpu_out[op_offset:end],
-                    (self.dst_tensors if self.npu_to_cpu else self.src_tensors)[ref.tensor_idx],
-                    skip_count=skip,
-                )
+                tensor = (self.dst_tensors if self.npu_to_cpu else self.src_tensors)[ref.tensor_idx]
+                if vllm_version_is("0.34.0"):
+                    compute_release_sub_block_ptrs(
+                        group_blocks, blocks_per_chunk, cpu_out[op_offset:end], tensor, skip_count=skip
+                    )
+                else:
+                    compute_sub_block_ptrs(
+                        group_blocks, blocks_per_chunk, cpu_out[op_offset:end], TensorRows.of(tensor), skip_count=skip
+                    )
                 op_offset = end
             cpu_offset += num_chunks
         assert cpu_offset == len(cpu_blocks)
@@ -259,9 +301,23 @@ class SingleDirectionNPUOffloadingHandler:
 
     def get_finished(self) -> list[TransferResult]:
         results: list[TransferResult] = []
-        while self._transfers and self._transfers[0].end_event.query():
-            transfer = self._transfers.popleft()
-            transfer_time = transfer.start_event.elapsed_time(transfer.end_event) * 1e-3
+        while self._transfers:
+            transfer = self._transfers[0]
+            transfer_time = None
+            try:
+                if not transfer.fence.query():
+                    break
+                if not transfer.failed:
+                    transfer_time = transfer.start_event.elapsed_time(transfer.end_event) * 1e-3
+            except RuntimeError:
+                transfer.drain_after_event_error()
+            self._transfers.popleft()
+            del self._transfers_by_id[transfer.job_id]
+            # The fence or stream drain has finished all DMA reads of these descriptors.
+            self._buffer_pool.append((transfer.batch_src, transfer.batch_dst, transfer.batch_sizes))
+            if transfer.failed:
+                results.append(TransferResult(job_id=transfer.job_id, success=False))
+                continue
             results.append(
                 TransferResult(
                     job_id=transfer.job_id,
@@ -272,26 +328,23 @@ class SingleDirectionNPUOffloadingHandler:
             )
             self._stream_pool.append(transfer.stream)
             self._event_pool.extend((transfer.end_event, transfer.start_event))
-            self._buffer_pool.append(
-                (
-                    transfer.batch_src,
-                    transfer.batch_dst,
-                    transfer.batch_sizes,
-                )
-            )
-            del self._transfer_events[transfer.job_id]
         return results
 
     def wait(self, job_ids: set[int]) -> None:
         for job_id in job_ids:
-            event = self._transfer_events.get(job_id)
-            if event is not None:
-                event.synchronize()
+            transfer = self._transfers_by_id.get(job_id)
+            if transfer is None:
+                continue
+            transfer.synchronize()
+            # Only step-synchronous loads are waited on before model execution.
+            if transfer.failed and not self.npu_to_cpu:
+                raise RuntimeError(f"KV offload sync load job {job_id} failed")
 
     def shutdown(self) -> None:
         while self._transfers:
-            self._transfers.popleft().end_event.synchronize()
-        self._transfer_events.clear()
+            self._transfers[0].synchronize()
+            self._transfers.popleft()
+        self._transfers_by_id.clear()
         self._stream_pool.clear()
         self._event_pool.clear()
         self._buffer_pool.clear()
@@ -361,6 +414,10 @@ class NPUOffloadingWorker(OffloadingWorker):
                 cpu_tensors.append(cpu_tensor)
 
             self._pin_shared_region(pin_shared_mmap, worker_slot_only)
+            if mmap_region is None and pin_memory and cpu_tensors:
+                # PyTorch's pinned allocator registered host memory too. A
+                # later process-wide migratepages must skip it as well.
+                register_pinned_host_memory()
 
             self._store_handler = SingleDirectionNPUOffloadingHandler(
                 npu_tensors=npu_tensors,
@@ -450,6 +507,9 @@ class NPUOffloadingWorker(OffloadingWorker):
             self._unpin_shared_region()
             return
 
+        # The shared mmap is pinned now: a later process-wide migratepages must
+        # leave it alone (see cpu_binding.bind_memory).
+        register_pinned_host_memory()
         pinned_bytes = sum(tensor.numel() * tensor.element_size() for tensor in self._pinned_tensors)
         logger.info(
             "Pinned shared offload mmap %s %.2f GB in %d range(s)",

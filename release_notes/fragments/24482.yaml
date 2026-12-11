@@ -1,0 +1,9 @@
+pr: 24482
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 on Ascend 950 can score decode indices directly from existing C1 and C2 cache pages
+      by selecting the DeepSelect indexer backend. This avoids redundant QLI planning in supported full-graph
+      decode batches. Install the deep-select-ascend wheel in the A5 image to use this option.
+    model: DeepSeek V4.1
+    hardware: [A5]

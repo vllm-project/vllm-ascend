@@ -139,7 +139,7 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
         state._suspended = False
         state.parallel_config = SimpleNamespace(
             enable_elastic_ep=False,
-            eplb_config=SimpleNamespace(log_balancedness_interval=1),
+            eplb_config=SimpleNamespace(log_balancedness_interval=1, rebalance=True),
         )
         state.device = torch.device("cpu")
         state.model_states = {}
