@@ -20,8 +20,7 @@ def l2norm_fwd_kernel2_loop(X, Y, eps, M, N: tl.constexpr, MBLOCK: tl.constexpr,
     rindex = tl.arange(0, N)[None, :]
 
     for chunk in range(NUM_CHUNKS):
-        # int64 so that N * row_idx does not overflow int32 for large batches.
-        row_idx = (base_row + chunk * MBLOCK + tl.arange(0, MBLOCK)[:, None]).to(tl.int64)
+        row_idx = base_row + chunk * MBLOCK + tl.arange(0, MBLOCK)[:, None]
         xmask = row_idx < M
 
         xs = tl.load(X + (rindex + N * row_idx), mask=xmask, other=0.0).to(tl.float32)

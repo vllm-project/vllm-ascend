@@ -35,7 +35,8 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 # Registers torch.ops.vllm.ascend_sp_padding_mask_impl.
 import vllm_ascend.models.common.ops.sequence_parallel  # noqa: F401
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.fused_moe import prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
@@ -271,6 +272,17 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
         forward_context = get_forward_context()
         is_padding = forward_context.is_padding
         if is_padding is None or _EXTRA_CTX.in_profile_run or self.moe_config.pcp_size > 1:
+            return mc2_mask
+
+        # Ascend 950 (A5) MegaMoe takes x_active_mask=None, so a fused-MC2
+        # step would compute this mask only for the operator call to drop it.
+        # A2/A3 MegaMoe and the plain dispatch_ffn_combine path still consume
+        # the mask, so the skip is limited to the A5 fused-MC2 combination.
+        if (
+            _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
+            and _EXTRA_CTX.use_mega_moe
+            and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
+        ):
             return mc2_mask
 
         cache = forward_context.additional_kwargs.setdefault(_MC2_RUNNER_PADDING_MASK_KEY, {})

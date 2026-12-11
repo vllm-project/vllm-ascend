@@ -17,7 +17,14 @@ from vllm_ascend._310p.worker.v2.spec_decode import aclgraph as aclgraph_module
 from vllm_ascend._310p.worker.v2.spec_decode.aclgraph import AutoRegressiveAclGraphManager310
 
 
-def test_decode_capture_retains_only_recorded_metadata():
+@pytest.mark.parametrize(
+    ("is_vllm_034", "warmup_kwargs", "capture_kwargs", "capture_mode"),
+    [
+        pytest.param(False, {}, {}, CUDAGraphMode.FULL, id="main"),
+        pytest.param(True, {"warmup": True}, {"warmup": False}, CUDAGraphMode.NONE, id="v0.34.0"),
+    ],
+)
+def test_decode_capture_retains_only_recorded_metadata(is_vllm_034, warmup_kwargs, capture_kwargs, capture_mode):
     manager = object.__new__(AutoRegressiveAclGraphManager310)
     manager.max_num_reqs = 2
     manager.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1))
@@ -29,23 +36,24 @@ def test_decode_capture_retains_only_recorded_metadata():
         tensor_refs.append(weakref.ref(seq_lens))
         return {"layer": SimpleNamespace(seq_lens=seq_lens, block_tables=torch.zeros((2, 3), dtype=torch.int32))}
 
-    manager.speculator = SimpleNamespace(
+    manager.speculator = MagicMock(
         device=torch.device("cpu"),
         block_tables=SimpleNamespace(get_dummy_slot_mappings=lambda count: torch.zeros(count)),
         kv_cache_config=object(),
         current_draft_step=torch.zeros(1, dtype=torch.int32),
         _build_draft_attn_metadata=build_metadata,
+        _run_model=lambda *args: (torch.zeros(2, 1), None),
     )
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=2, num_reqs=2)
-    warmup_desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=1, num_reqs=1)
 
     def capture(self, create_forward_fn, **kwargs):
         del self, kwargs
-        create_forward_fn(warmup_desc, True)
+        create_forward_fn(desc, **warmup_kwargs)(CUDAGraphMode.NONE)
         assert not manager._decode_capture_attn_metadata
-        create_forward_fn(desc, False)
+        create_forward_fn(desc, **capture_kwargs)(capture_mode)
 
     with (
+        patch.object(aclgraph_module, "vllm_version_is", return_value=is_vllm_034),
         patch.object(aclgraph_module, "communicator_switch", return_value=nullcontext()),
         patch.object(aclgraph_module, "model_capture_wrapper", return_value=nullcontext()),
         patch.object(aclgraph_module, "prepare_inputs_to_capture"),
