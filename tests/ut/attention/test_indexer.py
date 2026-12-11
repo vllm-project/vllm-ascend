@@ -542,6 +542,7 @@ def test_c4_without_pcp_preserves_inputs(monkeypatch):
 def test_pcp_indexer_gather_overlaps_q_before_cache_write(
     monkeypatch, key_dtype, scale_dtype, local_tokens, compute_topk, decode_tokens, shard_decode
 ):
+    """Q projection overlaps the PCP gather, which completes before writing KV."""
     indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
     torch.nn.Module.__init__(indexer)
     indexer.use_pcp = True

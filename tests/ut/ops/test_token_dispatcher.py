@@ -1354,3 +1354,46 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         self.assertIsNotNone(result.group_list)
         self.assertIsNotNone(result.dynamic_scale)
         self.assertEqual(result.group_list_type, 1)
+
+
+@pytest.mark.parametrize("capability", ["absent", "unsupported", "supported"])
+def test_allgather_local_expert_mask_is_selected_by_layer(capability, monkeypatch):
+    from vllm_ascend.ops.fused_moe import token_dispatcher as dispatcher_module
+    from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dispatch_input
+
+    ids = torch.tensor([[0, 1]], dtype=torch.int32)
+    weights = torch.tensor([[0.25, 0.75]])
+    expert_map = torch.tensor([0, -1], dtype=torch.int32)
+    hidden = torch.ones(1, 8)
+    expected = torch.tensor([[0.25, 0.0]])
+    custom_mask = SimpleNamespace(
+        supports=MagicMock(return_value=capability == "supported"),
+        apply=MagicMock(return_value=expected),
+    )
+    layer = object() if capability == "absent" else SimpleNamespace(local_expert_weight_mask=custom_mask)
+    fixture = build_token_dispatch_input_fixture(
+        hidden_states=hidden, topk_ids=ids, topk_weights=weights, expert_map=expert_map
+    )
+    inputs = build_token_dispatch_input(
+        fused_experts_input=SimpleNamespace(
+            layer=layer,
+            hidden_states=hidden,
+            topk_ids=ids,
+            topk_weights=weights,
+            routing=fixture.routing,
+            quant=fixture.quant,
+        )
+    )
+    monkeypatch.setattr(dispatcher_module, "get_ep_group", lambda: SimpleNamespace(rank_in_group=0))
+    monkeypatch.setattr(
+        dispatcher_module.DeviceOperator,
+        "npu_moe_init_routing",
+        lambda *a, **kw: (hidden, torch.tensor([0]), torch.tensor([1]), None),
+    )
+    dispatcher = TokenDispatcherWithAllGather(top_k=2, num_local_experts=1)
+    result = dispatcher.token_dispatch(inputs)
+    torch.testing.assert_close(result.combine_metadata.topk_weights, expected)
+    if capability == "supported":
+        custom_mask.apply.assert_called_once_with(expert_map, ids, weights, dtype=torch.float32)
+    else:
+        custom_mask.apply.assert_not_called()

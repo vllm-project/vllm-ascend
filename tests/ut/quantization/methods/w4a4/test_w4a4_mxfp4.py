@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
+import pytest
 import torch
 import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -335,7 +336,8 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         mlp_compute_input.group_list = torch.tensor([4], dtype=torch.int64)
         mlp_compute_input.group_list_type = 0
 
-        self.scheme.apply_gmm1(mlp_compute_input)
+        with patch("vllm_ascend.quantization.methods.base.torch_npu", mock_npu):
+            self.scheme.apply_gmm1(mlp_compute_input)
 
         kwargs = mock_npu.npu_grouped_matmul.call_args.kwargs
         self.assertEqual(kwargs["x_dtype"], mock_npu.float4_e2m1fn_x2)
@@ -713,3 +715,83 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         self.assertEqual(out_scale_2d.shape, (4, 2, 2))
         self.assertIs(out_x_3d, existing_x)
         self.assertIs(out_scale_3d, existing_scale_3d)
+
+
+@pytest.fixture
+def clipped_scheme(monkeypatch):
+    from vllm_ascend.quantization.methods.w4a4 import w4a4_mxfp4 as quant
+
+    config = SimpleNamespace(
+        quant_config=SimpleNamespace(quant_description={"group_size": 32}),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="hy_v4_flash")),
+        kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
+    )
+    monkeypatch.setattr(quant, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(quant, "require_mx_weight_format", Mock())
+    fused = Mock(return_value=("packed-fp4", "scale"))
+    groups = Mock(return_value="token-counts")
+    monkeypatch.setattr(quant.torch_npu, "npu_swiglu_mx_quant", fused, raising=False)
+    monkeypatch.setattr(quant, "cumsum_group_list", groups)
+    monkeypatch.setattr(quant, "maybe_normalize_mxfp_scale_layout", lambda _: "normalized-scale")
+    return quant, config, fused, groups
+
+
+@pytest.mark.parametrize(
+    "role,group_size,model_type,expected",
+    [
+        ("kv_producer", 32, "hy_v4_flash", True),
+        ("kv_consumer", 32, "hy_v4_flash", False),
+        ("kv_producer", 64, "hy_v4_flash", False),
+        ("kv_producer", 32, "other", False),
+    ],
+)
+def test_clamp_capability_is_scoped(clipped_scheme, role, group_size, model_type, expected):
+    quant, config, _, _ = clipped_scheme
+    config.quant_config.quant_description["group_size"] = group_size
+    config.model_config.hf_text_config.model_type = model_type
+    config.kv_transfer_config.kv_role = role
+    assert quant.AscendW4A4MXFP4DynamicFusedMoEMethod().fused_clamped_silu is expected
+
+
+@pytest.mark.parametrize("group_type", [0, 1])
+def test_clipped_path_preserves_fp4_and_limit(clipped_scheme, group_type):
+    quant, _, fused, groups = clipped_scheme
+    scheme = quant.AscendW4A4MXFP4DynamicFusedMoEMethod()
+    scheme.apply_gmm1 = Mock(return_value="gate-up")
+    inp = SimpleNamespace(
+        activation=MoEActivation.SILU,
+        swiglu_limit=10.0,
+        group_list_type=group_type,
+        group_list=SimpleNamespace(shape=(64,)),
+    )
+    assert scheme.apply_gmm1_act_quant(inp) == ("packed-fp4", "normalized-scale")
+    scheme.apply_gmm1.assert_called_once_with(inp)
+    fused.assert_called_once_with(
+        "gate-up",
+        group_index="token-counts",
+        group_mode=0,
+        activate_left=True,
+        dst_type=scheme.act_quant_type,
+        scale_alg=0,
+        swiglu_mode=2,
+        clamp_limit=10.0,
+        glu_alpha=1.0,
+        glu_bias=0.0,
+    )
+    groups.assert_called_once_with(inp.group_list, group_type, 1)
+
+
+@pytest.mark.parametrize("group_type,groups", [(2, 64), (0, 257)])
+def test_unsupported_group_layout_keeps_clamped_fallback(monkeypatch, clipped_scheme, group_type, groups):
+    from vllm_ascend.ops.fused_moe import moe_mlp
+
+    quant, _, fused, _ = clipped_scheme
+    activation = Mock(return_value="clamped-activation")
+    monkeypatch.setattr(moe_mlp, "_unified_apply_activation", activation)
+    scheme = quant.AscendW4A4MXFP4DynamicFusedMoEMethod()
+    scheme.apply_act_quant = Mock(return_value=("fp4", "scale"))
+    inp = SimpleNamespace(group_list_type=group_type, group_list=SimpleNamespace(shape=(groups,)))
+    assert scheme._apply_clamped_silu_quant(inp, "gate-up") == ("fp4", "scale")
+    activation.assert_called_once_with(inp, "gate-up", scheme)
+    scheme.apply_act_quant.assert_called_once_with(inp, "clamped-activation")
+    fused.assert_not_called()

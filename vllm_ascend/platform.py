@@ -408,6 +408,18 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:
+        from vllm.config import get_current_vllm_config_or_none
+
+        from vllm_ascend.device.device_config import is_950
+
+        config = get_current_vllm_config_or_none()
+        if (
+            config is not None
+            and config.parallel_config.use_sequence_parallel_moe
+            and getattr(getattr(config.model_config, "hf_text_config", None), "model_type", None) == "hy_v4_flash"
+            and is_950()
+        ):
+            return "vllm_ascend.models.hy_v4_flash.parallel.FlashSequenceCommunicator"
         return "vllm_ascend.distributed.device_communicators.npu_communicator.NPUCommunicator"
 
     @classmethod
@@ -2491,6 +2503,12 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
     spec = vllm_config.speculative_config
     if spec is not None and model_config is spec.draft_model_config:
         model_config = spec.target_model_config
+    if model_config is not None and model_config.architecture in (
+        "HYV4FlashForCausalLM",
+        "HYV4FlashVLForConditionalGeneration",
+    ):
+        # FlashEngram allocates and validates its own TP-local tables.
+        return
     if model_config is not None and model_config.architecture in (
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",

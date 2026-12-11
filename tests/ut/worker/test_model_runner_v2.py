@@ -1499,26 +1499,38 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
 
 
 @pytest.mark.parametrize(
-    ("use_pp", "backend_name", "env_buffer_size"),
+    ("use_pp", "backend_name", "env_buffer_size", "hy4_prefill"),
     [
-        pytest.param(False, None, None, id="pp1"),
-        pytest.param(True, "gloo", None, id="gloo"),
-        pytest.param(True, "hccl", None, id="hccl-default-buffer"),
-        pytest.param(True, "hccl", "64", id="hccl-small-buffer"),
-        pytest.param(True, "hccl", "512", id="hccl-large-buffer"),
+        pytest.param(False, None, None, False, id="pp1"),
+        pytest.param(False, None, None, True, id="hy4-prefill"),
+        pytest.param(True, "gloo", None, False, id="gloo"),
+        pytest.param(True, "hccl", None, False, id="hccl-default-buffer"),
+        pytest.param(True, "hccl", "64", False, id="hccl-small-buffer"),
+        pytest.param(True, "hccl", "512", False, id="hccl-large-buffer"),
     ],
 )
-def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_size):
+def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_size, hy4_prefill):
     if env_buffer_size is None:
         monkeypatch.delenv("HCCL_BUFFSIZE", raising=False)
     else:
         monkeypatch.setenv("HCCL_BUFFSIZE", env_buffer_size)
 
     vllm_config = SimpleNamespace(
+        kv_transfer_config=None,
         parallel_config=SimpleNamespace(enable_eplb=False, pipeline_parallel_size=2 if use_pp else 1),
         offload_config=OffloadConfig(),
     )
     ascend_config = SimpleNamespace(eplb_config=SimpleNamespace(load_collection_phase="all"), dump_config_path=None)
+    input_buffers: Any = "buf"
+    if hy4_prefill:
+        vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_producer")
+        vllm_config.model_config = SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="hy_v4_flash"), enforce_eager=True
+        )
+        vllm_config.speculative_config = None
+        input_buffers = SimpleNamespace(is_padding=torch.zeros(8, dtype=torch.bool))
+        monkeypatch.setattr("vllm_ascend.models.hy_v4_flash.config.HAS_TRITON", True)
+        monkeypatch.setattr("vllm_ascend.models.hy_v4_flash.config.is_950", lambda: True)
 
     # Complete the fake with the fields NPUModelRunner reads (mirrors FinegrainedTPConfig).
     ascend_config.finegrained_tp_config = FinegrainedTPConfig(
@@ -1565,7 +1577,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         patch.object(GPUModelRunner, "__init__", parent_init),
         patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController", return_value="eplb"),
         patch("vllm_ascend.worker.v2.model_runner.AscendRequestState", return_value="req"),
-        patch("vllm_ascend.worker.v2.model_runner.AscendInputBuffers", return_value="buf"),
+        patch("vllm_ascend.worker.v2.model_runner.AscendInputBuffers", return_value=input_buffers),
         patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
         patch("vllm_ascend.worker.v2.model_runner.set_mc2_tokens_capacity"),
         patch("vllm_ascend.worker.v2.model_runner.set_mc2_mask"),
@@ -1584,7 +1596,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         runner = NPUModelRunner(vllm_config, torch.device("cpu"))
     assert runner.eplb == "eplb"
     assert runner.req_states == "req"
-    assert runner.input_buffers == "buf"
+    assert runner.input_buffers == input_buffers
     assert runner.speculator is None
     assert runner.pd_dspark_aux_layer_ids == ()
     assert runner._dspark_prefill_progress == {}
@@ -1614,6 +1626,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
 @pytest.mark.parametrize("method", ["mtp", "ngram", "ngram_gpu"])
 def test_init_spec_pp_full_graph_and_speculator(method):
     vllm_config = SimpleNamespace(
+        kv_transfer_config=None,
         parallel_config=SimpleNamespace(enable_eplb=True, pipeline_parallel_size=2),
         offload_config=OffloadConfig(),
     )
@@ -2131,13 +2144,17 @@ def _run_prepare_inputs(
         return prepared, batch
 
 
-def test_prepare_inputs_common_path():
+@pytest.mark.parametrize("engram", [False, True])
+def test_prepare_inputs_common_path(engram):
     runner, scheduler_output, batch_req_state, batch_desc = _prepare_inputs_runner()
+    if engram:
+        runner.model_state.prepare_attn_with_engram = Mock()
     scheduler_output.mamba_prefill_checkpoints = {1: {"r1": (2, 7)}}
     batch_req_state.prefill_runs_as_decode_np = np.array([False, False])
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
+    assert not hasattr(out, "hy4_engram_req_states")
     if not vllm_version_is("0.34.0"):
         assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
     runner.eplb.set_batch_phase.assert_called_once_with(True)
@@ -2539,7 +2556,7 @@ def test_zero_block_ids_validates_ids_before_writes(block_ids, bad_id):
 
     entry = runner._c8_mxfp_v_scale_caches[0]
     num_blocks = entry.value_scale_cache.shape[0] // entry.kernel_blocks_per_page
-    with pytest.raises(IndexError, match=f"out of range: {bad_id} \(num_blocks={num_blocks}\)"):
+    with pytest.raises(IndexError, match=rf"out of range: {bad_id} \(num_blocks={num_blocks}\)"):
         runner.kv_block_zeroer.zero_block_ids(block_ids)
 
     delegate.zero_block_ids.assert_not_called()
@@ -3377,7 +3394,7 @@ def test_device_length_rejected_position_sweep(rejected):
 )
 def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, device, expected_sync):
     num_reqs = len(host) - 1
-    host_queries = np.full(num_reqs + 3, -1, dtype=np.int32)
+    host_queries: np.ndarray = np.full(num_reqs + 3, -1, dtype=np.int32)
     host_queries[: num_reqs + 1] = host
     device_queries = MagicMock()
     transfer = device_queries.__getitem__.return_value.cpu

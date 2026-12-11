@@ -554,6 +554,7 @@ def test_compile_and_apply_use_pd_mega_moe_mode(context, role, capacity, force_l
 @pytest.mark.parametrize("mx_source", ["dynamic", "native", "wrong_scale", "wrong_rows"])
 @pytest.mark.parametrize("force_eplb", [False, True])
 def test_mega_gate_writes_routing_directly_before_mega_moe(context, experts, topk, mx_source, force_eplb, monkeypatch):
+    """The fused gate publishes routing before MegaMoE consumes it."""
     from vllm_ascend.ops.fused_moe import force_eplb as balance
     from vllm_ascend.ops.fused_moe import routed_experts
 

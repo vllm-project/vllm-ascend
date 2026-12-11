@@ -2,9 +2,8 @@
 
 ## Responsibilities
 
-Model code owns embedding tables, request state and auxiliary streams. The
-Triton implementations live in `ops/triton`; moving them does not change the
-table layout or arithmetic.
+Model code owns embedding tables, request state and auxiliary streams. Shared
+Triton implementations live in `ops/triton`. HY4-specific kernels live with the model.
 
 | Source | Operation and layout |
 | --- | --- |
@@ -16,6 +15,55 @@ table layout or arithmetic.
 | `engram_hash.py` | Map tokens to requests, read preceding tokens from the current chunk, lookback window or slot cache, then calculate per-layer n-gram hashes. Image/dead tokens stop valid history. Empty requests must not steal another request's tokens. |
 | `engram_lookback.py` | Gather the tokens preceding each request's chunk from device token history. Respect request-state reordering and fill missing history and padded requests with `-1`. |
 | `engram_gate.py` | Fuse the FP32 normalization, key/query weighting, gate and residual addition used by native A5 Engram checkpoints. Retain the unfused operation order rather than contracting the residual into an FMA. |
+
+## HY4 Flash on Ascend 950DT
+
+The model-specific kernels live in [engram_kernels.py](../hy_v4_flash/engram_kernels.py).
+HY4 keeps table ownership and checkpoint loading in its model layer. The
+worker schedules native host lookup and owns the pinned buffers until
+the device has consumed them. The model uses the V4.1 host registration
+implementation for private and DP-shared UVA tables.
+
+- `engram_kernels.py` gathers HY4 rows into FP32 outputs shaped
+  `[tokens, local_heads, width]`. A negative hash produces zero. A positive
+  hash outside the local vocabulary is clamped to the shard boundary. FP8
+  tables use one BF16 scale per row. Contiguous BF16 mappings retain their
+  batched and repeated-row paths.
+- HY4 groupwise INT8 checkpoints use the model lookup fallback. It gathers
+  the INT8 codes, multiplies by their FP32 group scales and zeroes hashes
+  outside the local vocabulary shard before returning rows on the input device.
+- `engram_kernels.py` applies HY4's learned per-channel residual scales. The
+  single-channel, four-channel and fused-residual Prefill paths use the same
+  gate calculation, including BF16 rounding after scaling, square root and sign.
+  Decode retains its packed and individual projection paths.
+
+### Four-layer BF16 Decode lookup
+
+On a dedicated HY4 Flash Decode worker with FULL graphs and Triton on Ascend 950,
+Engram `cpu_offload=true` automatically selects read-only NPU mappings for private
+or DP-shared CPU BF16 tables, without an additional Decode switch.
+The CPU still loads the checkpoint. With all
+tables mapped, the hash kernel writes only the graph hashes. The lookup
+consumes them on the same stream before replay. A missing mapping retains
+the CPU lookup and its compact hash staging buffer. Shared registration
+errors still propagate at startup.
+
+`try_gather_decode_engram_rows` takes INT32 hashes of shape
+`[4, tokens, heads]`, four INT64 pointer tables, four exclusive vocabulary
+ends, and four contiguous FP32 outputs of shape `[tokens, heads, width]`.
+The caller owns each mapping and its graph buffers. Each pointer table
+starts with the device address of a complete contiguous BF16 table of
+shape `[vocab_end, width]`. The hash view may retain a larger layer stride.
+The kernel launches once across four layers, uses 64-bit address offsets,
+zeros negative IDs and clamps large IDs separately for each layer.
+The token count is dynamic. It only writes the active output views.
+
+The wrapper returns true after submission or for an empty prefix.
+Unsupported layouts return false before launch. Sharded tables and other
+layer counts use the individual mapped gathers. The reference is PyTorch
+BF16 indexing followed by the negative-ID mask and FP32 conversion.
+Run `pytest tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_bf16_engram.py`
+on Ascend 950 for bitwise comparison and buffer-boundary checks.
 
 ## Current hardware usage
 
@@ -229,3 +277,15 @@ Cases cover nonconsecutive owner ranks, table offsets, the reserved zero row,
 a partial final shard, noncontiguous token strides, and chunk boundaries within
 a token's heads. BF16 and INT8 run on supported NPUs; native MXFP8 cases require
 the `ENGRAM_MXFP8` hardware capability. This test does not exercise RDMA or URMA.
+
+## HY4 INT8 accuracy test
+
+The test exercises the model prefetch fallback with CPU-resident INT8 codes
+and FP32 group scales. It compares exact values on the output device against
+a CPU reference with the shard mask. It covers the HY4
+16-head, 96-wide layout, high- and low-reuse batches, and strided hashes that
+include invalid IDs and shard offsets above the int32 range.
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_int8_engram.py
+```

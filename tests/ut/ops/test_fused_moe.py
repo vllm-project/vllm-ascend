@@ -436,6 +436,7 @@ def test_ascend_routed_experts_replaces_only_unquantized_method_after_parent_ini
         routed_experts_module,
         "get_current_vllm_config",
         lambda: SimpleNamespace(
+            kv_transfer_config=None,
             model_config=SimpleNamespace(is_deepseek_mla=False),
         ),
     )
@@ -2802,6 +2803,7 @@ def test_sp_multistream_down_projection_overlaps_combine_and_orders_reduce_scatt
     parallel_mode,
     early_reduce_scatter,
 ):
+    """Down projection overlaps routed combine while reduction waits for both."""
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.layer = SimpleNamespace(
         gate_up_proj=SimpleNamespace(),

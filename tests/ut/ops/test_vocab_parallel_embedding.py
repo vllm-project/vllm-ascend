@@ -376,6 +376,31 @@ def _exchange_embedding(monkeypatch, mode, tp_rank=0, tp_size=1, exchange_rank=0
 
 
 @pytest.mark.parametrize(
+    "model_type, role, tp_size, expected",
+    [
+        (None, None, 2, False),
+        ("other", "kv_producer", 2, False),
+        ("hy_v4_flash", "kv_consumer", 2, False),
+        ("hy_v4_flash", "kv_producer", 1, False),
+        ("hy_v4_flash", "kv_producer", 2, True),
+    ],
+)
+def test_hy4_vocab_indices_require_sharded_prefill(monkeypatch, model_type, role, tp_size, expected):
+    from vllm_ascend.models.hy_v4_flash import vocab
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=True, hf_text_config=SimpleNamespace(model_type=model_type)),
+        kv_transfer_config=SimpleNamespace(kv_role=role),
+    )
+    monkeypatch.setattr(vocab, "HAS_TRITON", True)
+    monkeypatch.setattr(vocab, "is_950", lambda: True)
+    layer, _ = _exchange_embedding(monkeypatch, VocabParallelMode.STANDARD, tp_size=tp_size)
+    assert layer.sharded_lookup is None
+    vocab.PrefillVocabLookup.configure(layer, config)
+    assert isinstance(layer.sharded_lookup, vocab.PrefillVocabLookup) is expected
+
+
+@pytest.mark.parametrize(
     "mode,tp_size",
     [
         (VocabParallelMode.PCP_X_TP, 1),

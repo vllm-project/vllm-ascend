@@ -28,3 +28,13 @@ class PreparedLinearInput:
     quantized: torch.Tensor
     scale: torch.Tensor | None
     output_dtype: torch.dtype
+
+    @property
+    def ndim(self) -> int:
+        return self.quantized.ndim
+
+    def is_contiguous(self) -> bool:
+        # Values and scales live in separate tensors. Upstream linear layers
+        # may flatten a contiguous Tensor, while this pair must stay together
+        # until the quantization method consumes it.
+        return False

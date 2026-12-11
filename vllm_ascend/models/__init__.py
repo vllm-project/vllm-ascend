@@ -2,6 +2,19 @@ from vllm import ModelRegistry
 
 
 def register_model():
+    from vllm.v1.worker.gpu.spec_decode import speculator_config
+
+    target_configs = getattr(speculator_config, "_CONFIG_BY_TARGET_MODEL_TYPE", {}).get("dfly", {})
+    if "hy_v4_flash" in target_configs:
+        target_configs["hy_v4_flash"] = "vllm_ascend.models.hy_v4_flash.dfly_config.AscendFlashDFlyConfig"
+    ModelRegistry.register_model(
+        "HYV4FlashForCausalLM",
+        "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "HYV4FlashVLForConditionalGeneration",
+        "vllm_ascend.models.hy_v4_flash.vl_model:HYV4FlashVLForConditionalGeneration",
+    )
     ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",

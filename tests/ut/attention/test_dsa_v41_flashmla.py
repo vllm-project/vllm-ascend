@@ -487,6 +487,7 @@ def test_flashmla_prefill_workspace_covers_longest_request():
 
 @pytest.mark.parametrize("budget_rows", [8, 16])
 def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch, budget_rows):
+    """Prefill batches candidate indices and reuses the same long-history KV view."""
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
     impl.flashmla = SimpleNamespace(prefill=object())
     impl.role = SimpleNamespace(is_kv_source=True)
