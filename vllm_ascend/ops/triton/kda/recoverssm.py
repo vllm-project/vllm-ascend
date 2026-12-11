@@ -37,6 +37,10 @@ RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
 # defers each row's accepted tokens into the next verify's in-kernel fold.
 _DEFERRED_REPLAY_BATCH_THRESHOLD = 32
 
+# The reverse replay map stores record slots, where 0 is valid. NULL_BLOCK_ID
+# cannot be its empty marker: upstream defines it as 0 for the state caches.
+_NO_REPLAY_SLOT = -1
+
 
 # Live deferral contexts; the verify wrapper looks its staged plan up here.
 _deferred_replay_contexts: list["KDARecoverSSMCommitContext"] = []
@@ -1119,7 +1123,9 @@ class KDARecoverSSMCommitContext:
             replay_owner=torch.full((max_num_reqs,), NULL_BLOCK_ID, dtype=torch.int32, device=device),
             # Keyed by checkpoint slot, whose range is the mamba page count,
             # not the request capacity.
-            replay_owner_slot=torch.full((state_ref.shape[0],), NULL_BLOCK_ID, dtype=torch.int32, device=device),
+            replay_owner_slot=torch.full(
+                (state_ref.shape[0],), _NO_REPLAY_SLOT, dtype=torch.int32, device=device
+            ),
             replay_rows=torch.arange(max_num_reqs, dtype=torch.int32, device=device),
             replay_lens=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
             replay_eager=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
@@ -1209,7 +1215,7 @@ class KDARecoverSSMCommitContext:
             # checkpoint slot, so the reverse map finds that record slot
             # wherever the row sits now.
             slots = self.replay_owner_slot[states].to(torch.int64)
-            valid = slots != NULL_BLOCK_ID
+            valid = slots != _NO_REPLAY_SLOT
             safe_slots = slots.clamp(min=0)
             owner_ok = valid & (self.replay_owner[safe_slots].to(torch.int64) == states)
             # Rows without a pending replay keep writing records to their own
@@ -1221,7 +1227,7 @@ class KDARecoverSSMCommitContext:
             )
             # Consumed by this step's verify, so no later commit folds them twice.
             self.replay_pending[safe_slots[owner_ok]] = 0
-            self.replay_owner_slot[states] = NULL_BLOCK_ID
+            self.replay_owner_slot[states] = _NO_REPLAY_SLOT
         self.replay_eager.zero_()
         if eager is not None:
             self.replay_eager[:num_spec_decodes].copy_(eager, non_blocking=True)
@@ -1237,11 +1243,11 @@ class KDARecoverSSMCommitContext:
         """
         states = state_indices.to(torch.int64).clamp(min=0)
         record_slots = self.replay_owner_slot[states].to(torch.int64)
-        valid = record_slots != NULL_BLOCK_ID
+        valid = record_slots != _NO_REPLAY_SLOT
         safe_slots = record_slots.clamp(min=0)
         self.replay_pending[safe_slots[valid]] = 0
         self.replay_owner[safe_slots[valid]] = NULL_BLOCK_ID
-        self.replay_owner_slot[states] = NULL_BLOCK_ID
+        self.replay_owner_slot[states] = _NO_REPLAY_SLOT
 
     def _gate_deferred_commit(
         self,
@@ -1276,7 +1282,7 @@ class KDARecoverSSMCommitContext:
         self.replay_owner_slot[states] = torch.where(
             deferred,
             slots.to(torch.int32),
-            torch.full_like(slots.to(torch.int32), NULL_BLOCK_ID),
+            torch.full_like(slots.to(torch.int32), _NO_REPLAY_SLOT),
         )
         if align_mode:
             self.state_commit_lens[:batch].masked_fill_(deferred, 0)
