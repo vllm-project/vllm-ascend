@@ -1061,6 +1061,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._slot_mapping = torch.full((max_tokens,), -1, dtype=torch.int64, device=device)
         self._slot_mapping_2d = torch.full((max_tokens, 2), -1, dtype=torch.int32, device=device)
         self._flat_slot_mapping = torch.full((max_tokens,), -1, dtype=torch.int64, device=device)
+        self._swa_group_buffers: tuple[torch.Tensor, torch.Tensor] | None = None
         self._seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._max_tokens = max_tokens
         self._dspark_swa_indices = None
@@ -1308,10 +1309,44 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         AscendDSAV41StateMetadataBuilder._build_compressor_cache(self, common, req, **kwargs)
         return req
 
+    def _batch_swa_slots(self, slots: torch.Tensor, block_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+        # The first SWA builder owns fixed-stride rows for all groups. A graph
+        # captured at one padded length must keep the same addresses at replay.
+        if self._swa_group_buffers is None:
+            shape = (slots.shape[0], self._flat_slot_mapping.shape[0])
+            self._swa_group_buffers = (
+                self._slot_mapping_2d.new_empty((*shape, 2)),
+                self._flat_slot_mapping.new_empty(shape),
+            )
+        coordinates, flat = self._swa_group_buffers
+        tokens = slots.shape[1]
+        coordinates, flat = coordinates[:, :tokens], flat[:, :tokens]
+        # slot_mappings is a strided slice of the runner's [groups, max_tokens].
+        slots = slots.contiguous()
+        valid = slots >= 0
+        physical = slots.clamp_min(0)
+        blocks = torch.div(physical, block_size, rounding_mode="floor")
+        offsets = physical.remainder(block_size)
+        coordinates.copy_(torch.stack((torch.where(valid, blocks, -1), torch.where(valid, offsets, -1)), dim=-1))
+        flat.copy_(torch.where(valid, slots, -1))
+        return coordinates, flat
+
     def _build_cache_slots(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         # SWA uses original-token coordinates; circular state has no token slots.
         # Long KV and index K are addressed in completed compression groups.
         compressed = req.cache_kind in {"long_kv", "index_k"}
+        if req.cache_kind == "swa" and "v41_group_slots" in kwargs:
+            slots, group_id = kwargs["v41_group_slots"]
+            key = f"swa_slots:b{req.storage_block_size}"
+            if key not in self.common_v41_batch_metadata:
+                owner = kwargs.get("v41_swa_slot_owner", self)
+                self.common_v41_batch_metadata[key] = owner._batch_swa_slots(
+                    slots[:, : req.num_input_tokens], req.storage_block_size
+                )
+            coordinates, flat = self.common_v41_batch_metadata[key]
+            req.slot_mapping = coordinates[group_id]
+            req.flat_slot_mapping = flat[group_id]
+            return
         if req.is_compressor_state:
             # State writes use ring ownership metadata; this buffer stays PAD.
             req.slot_mapping = self._slot_mapping[: req.num_input_tokens]
