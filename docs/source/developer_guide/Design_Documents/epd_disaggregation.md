@@ -439,3 +439,174 @@ vllm bench serve --backend openai-chat --endpoint /v1/chat/completions \
   --random-mm-limit-mm-per-prompt '{"image":1,"video":0}' \
   --random-mm-bucket-config '{"224,224,1":1.0}'
 ```
+
+## Regression follow-up: 2026-12-11
+
+The seven runtime/proxy/test fixes were replayed onto PR #22877 at
+`dc6eecdd3`, followed by preservation of backend HTTP statuses and a CPU test
+fixture correction. The integrated revision tested below is `31f8a634a`.
+Earlier full EPD hardware validation used local revision `9ab43782c`: ten
+repository E2E cases passed, including Qwen2.5-VL-7B encoder/fault/concurrency
+cases and Qwen3-VL-8B layerwise handoff. Those results are not a rerun of EPD
+on the newer integration base.
+
+### Full unit suite
+
+Both revisions used vLLM 0.34.0 (`62d4bc3c7`), torch 2.10.0,
+torch-npu 2.10.0.post7, pytest 8.4.2, and six workers with file-level
+distribution. No failure cutoff, deselection, or assertion relaxation was used.
+
+| Ascend revision | Passed | Skipped | Failed |
+| --- | ---: | ---: | ---: |
+| Previous PR head `dc6eecdd3` | 27,190 | 155 | 9 |
+| Integrated fixes `31f8a634a` | 27,260 | 155 | 5 |
+
+All five failures also occur on the previous PR head:
+
+- Four `test_packed_dequant_preserves_signed_codes_and_scales` cases detect
+  the host's `/dev/davinci_manager` despite CPU mocks and attempt NPU access.
+- `test_dispatch_cap_matches_installed_kernel` detects an installed
+  `fla_npu` kernel with an eight-token window, whereas the repository expects
+  the newer window-loop kernel. This dependency mismatch remains unresolved.
+
+The previous PR also had four failures in GDN dispatch, environment parsing
+and 310P attention masks; their absence is not attributed to these fixes. One newly added BF16
+registration test originally lacked optional Triton mocks on CPU; it was
+corrected and the complete suite was rerun. The final suite is not fully green.
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q \
+  -n 6 --dist loadfile --maxfail=0 tests/ut --junitxml=full-unit.xml
+```
+
+On this NPU host, a test-process-only `PATH` shim made `npu-smi` return 1 so
+the existing `tests/ut/conftest.py` selected its CPU mocks. `TMPDIR` pointed
+to the workspace volume. The system tools and device files were unchanged.
+The earlier attempt with device access aborted after worker crashes and a
+full container temporary filesystem; it is excluded from the completed totals.
+
+### Same-card text comparison
+
+Historical MRV1 used Ascend `17f07e31f` and vLLM v0.33.0 `4ba787ec9`;
+integrated MRV2 used Ascend `31f8a634a` and vLLM 0.34.0 `62d4bc3c7`.
+Both ran Qwen3-0.6B on physical 910B3 NPU 0, sequentially in
+MRV1 → MRV2 → MRV2 → MRV1 order. Each fresh server received 16 non-streaming
+and 16 streaming warmup/check requests, followed by three rounds of 64
+streaming requests at concurrency four. Each mode therefore has 896 responses
+and six timed rounds per runner. Reported values are medians of those rounds.
+
+The shared settings were BF16, TP=1, eager, 4096-token context and batching
+limits, four sequences, memory utilization 0.45, no prefix caching or async
+scheduling, temperature 0, seed 42, thinking disabled, and at most 32 output
+tokens. Eight repeated prompts cover facts, arithmetic, Chinese, Python,
+colors, caching, translation and a longer summary. Input lengths were
+`26,25,19,21,21,24,21,290`; output lengths were `2,15,15,32,7,24,8,10`.
+
+| Default mode (`VLLM_BATCH_INVARIANT=0`) | Requests/s | Output tokens/s | P50 TTFT (ms) | P50 latency (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Historical MRV1 | 4.718 | 66.643 | 107.01 | 723.54 |
+| Integrated MRV2 | 5.036 | 71.129 | 102.30 | 685.47 |
+
+MRV2 throughput was 6.73% higher and TTFT 4.40% lower in this experiment;
+the earlier 2.34% throughput decrease measured on different cards was not
+reproduced. This is a comparison of complete software stacks, not an isolated
+runner optimization: their Transformers/tokenizers versions were
+5.14.1/0.22.2 and 5.19.0/0.23.1 respectively. No general speedup is claimed.
+
+Default-mode exact output checks passed for 895/896 responses. One streaming
+translation in the second MRV2 process changed from "Today the sun was
+shining well." to "Today the sun was very bright." Both used eight output
+tokens, so the timed workload lengths were unchanged. Request IDs, completion
+markers, usage and finish reasons matched. This run is not an all-exact
+accuracy pass and its failed comparison result is retained.
+
+Both versions used CANN 9.2.1, torch 2.10.0 and torch-npu 2.10.0.post7.
+Sampled process memory was 28,280 MB for MRV1 and 28,272 MB for MRV2, including
+the reserved KV cache, not just weights. All four model servers exited with
+code 0 and released their NPU processes and listening port.
+
+#### Deterministic-mode follow-up
+
+The same 896-request ABBA experiment with `VLLM_BATCH_INVARIANT=1` produced
+stable outputs within each runner, but one of the eight prompts consistently
+used different wording across versions: the MRV1 cache explanation had 24
+tokens and MRV2 had 23. Thus 840/896 responses matched the MRV1 reference
+exactly; deterministic execution does not establish cross-version equality.
+Measured MRV1/MRV2 throughput was 3.676/3.782 requests/s and TTFT was
+163.05/162.50 ms. Output lengths differ here, so these request rates are not
+used to claim a runner speedup.
+
+A separate control ran the previous PR head `dc6eecdd3` with the same
+vLLM 0.34 environment, deterministic mode, physical card and 224-request
+workload. All 224 outputs matched integrated MRV2, including the cache
+explanation and non-streaming token IDs. The stable wording difference
+therefore predates these fixes. This control measured 3.787 requests/s and
+162.81 ms TTFT; it is one control startup, not another ABBA experiment.
+
+The default-mode isolated translation difference remains recorded; neither
+experiment establishes universal token-for-token equality between historical
+MRV1 and current MRV2. The EPD-versus-colocated checks described above are
+separate, same-version comparisons.
+
+### Reproduction settings and remaining validation
+
+Use independent historical/current Python environments and source checkouts.
+Select `VLLM_USE_V2_MODEL_RUNNER=0` only for historical MRV1, and `1` for
+MRV2. Keep the existing CANN paths when prepending the selected Ascend/vLLM
+checkouts to `PYTHONPATH`. The complete common server command is:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 VLLM_USE_V2_MODEL_RUNNER=1 \
+VLLM_BATCH_INVARIANT=0 OMP_NUM_THREADS=4 PYTHONHASHSEED=0 \
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
+python -m vllm.entrypoints.cli.main serve /path/to/Qwen3-0.6B \
+  --served-model-name t3-vl --host 127.0.0.1 --port 19600 \
+  --enforce-eager --dtype bfloat16 --max-model-len 4096 \
+  --max-num-batched-tokens 4096 --max-num-seqs 4 \
+  --gpu-memory-utilization 0.45 --enable-request-id-headers \
+  --no-enable-prefix-caching --no-async-scheduling \
+  --additional-config '{"ascend_compilation_config":{"fuse_norm_quant":false}}'
+```
+
+The installed `custom_transformer` vendor directory must be present in
+`ASCEND_CUSTOM_OPP_PATH` and its `op_api/lib` in `LD_LIBRARY_PATH`. Wait for
+`/health`, replay the fixed prompts with the request settings above, then
+send SIGTERM and wait for exit before starting the next runner on that card.
+Preserve per-request responses and per-round measurements, including failed
+comparisons; do not substitute an HTTP 200 for output validation.
+
+The exact repeated inputs and common chat request body are:
+
+```python
+prompts = [
+    "What is the capital of France? Answer with the city name only.",
+    "Calculate 7 times 8. Answer with the number only.",
+    "用一句话描述蓝色的大海。",
+    "Write a Python function that adds two integers.",
+    "Name three primary colors, separated by commas.",
+    "Explain why a cache helps model inference in one sentence.",
+    "Translate into English: 今天阳光很好。",
+    "Summarize in one sentence: " + "The tokenizer splits each sentence into smaller tokens. " * 30,
+]
+body = {
+    "model": "t3-vl", "temperature": 0, "seed": 42, "max_tokens": 32,
+    "chat_template_kwargs": {"enable_thinking": False},
+    "messages": [{"role": "user", "content": prompts[index % len(prompts)]}],
+    "stream": streaming,
+}
+if streaming:
+    body["stream_options"] = {"include_usage": True}
+else:
+    body["return_token_ids"] = True
+```
+
+Use one unique `x-request-id` per request and check the returned chat ID and
+single SSE completion marker. The reference client used `requests.post`,
+`iter_lines(chunk_size=1)` and `ThreadPoolExecutor(max_workers=4)`. Start the
+round timer before constructing the pool; divide 64 by its completion time
+for requests/s. TTFT is measured to the first nonempty content delta.
+
+This validation does not clear the five baseline UT failures. It also does
+not establish compatibility with fetched main `d4083dcc1`, which requires
+torch/torch-npu 2.13 rather than this host's 2.10 stack. Main-branch merge/CI
+and EPD hardware validation on the newly integrated base remain outstanding.

@@ -84,7 +84,7 @@ it does not forward requests between the proxy and PD.
 
 ## Requirements
 
-- Install compatible vLLM, vLLM Ascend, CANN, and Mooncake builds. See [Install Mooncake](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#install-mooncake)
+- Install compatible vLLM, vLLM Ascend, CANN, and Mooncake builds. See [Install Mooncake](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#4-mooncake-component-preparation)
   for installation guidance.
 - Each producer must use TP=1, PP=1, and DP=1. Scale encoding by starting
   independent producer instances.
@@ -93,7 +93,7 @@ it does not forward requests between the proxy and PD.
   memory-utilization fractions for your model and hardware.
 - Ensure HTTP services, EC control addresses, and Mooncake transport endpoints
   are reachable from their peers. For cross-node and container setup, follow
-  [Verify Multi-Node Communication Environment](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#verify-multi-node-communication-environment)
+  [Verify Multi-Node Communication Environment](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#2-network-preparation-and-verification)
   and the container instructions in that guide.
 
 For cross-Encoder caching:
@@ -135,14 +135,14 @@ Before serving:
    `ASCEND_RT_VISIBLE_DEVICES` must use the device identifiers accepted by that
    installation; do not assume host physical IDs equal process-local IDs.
 2. For RoCE, check each selected device's IP, link, and peer reachability with
-   `hccn_tool` and the [Verify Multi-Node Communication Environment](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#verify-multi-node-communication-environment).
+   `hccn_tool` and the [Verify Multi-Node Communication Environment](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#2-network-preparation-and-verification).
 3. For HCCS/FabricMem, verify the fabric domain, device visibility, permissions,
    and the A3 communication checks. A missing RoCE IP does not by itself rule
    out HCCS/FabricMem. Conversely, topology output showing HCCS does not verify
    Host-memory allocation or mapping.
 4. Mount the devices, driver libraries, configuration files such as
    `/etc/hccn.conf`, and network resources required by the chosen path, following
-   the [container guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#run-with-docker).
+   the [container guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#3-container-environment-preparation).
    Keep the driver, userspace libraries, and Mooncake build compatible.
 
 The connector leaves `HCCL_INTRA_PCIE_ENABLE`, `HCCL_INTRA_ROCE_ENABLE`,
@@ -200,7 +200,7 @@ Notes:
   `ec_connector_module_path` (the upstream factory cannot find it otherwise)
   and requires the `memcache_hybrid` package plus `MMC_LOCAL_CONFIG_PATH`.
 - The Mooncake connector requires a working Mooncake deployment; see
-  [Install Mooncake](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#install-mooncake).
+  [Install Mooncake](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#4-mooncake-component-preparation).
 
 ## 1. Prepare the serving environment
 
