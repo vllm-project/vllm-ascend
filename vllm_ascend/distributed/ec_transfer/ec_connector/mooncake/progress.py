@@ -84,15 +84,35 @@ def wait_with_ec_progress(engine: Any, future: Any, original: Any) -> Any:
 
 def install_ec_progress_wait() -> None:
     """Install in the engine child before construction; disabled nodes delegate."""
-    from vllm.v1.engine.core import EngineCore
+    from vllm.v1.engine.core import EngineCore, EngineCoreProc
 
-    original = EngineCore._wait_for_output
-    if getattr(original, "_ascend_ec_progress", False):
-        return
+    class ProgressFuture:
+        """Preserve the original input/abort polling before its blocking result."""
 
-    @wraps(original)
-    def wait(engine: Any, future: Any) -> Any:
-        return wait_with_ec_progress(engine, future, original)
+        def __init__(self, engine: Any, future: Any) -> None:
+            self.engine = engine
+            self.future = future
 
-    wait._ascend_ec_progress = True
-    EngineCore._wait_for_output = wait
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.future, name)
+
+        def result(self) -> Any:
+            return wait_with_ec_progress(self.engine, self.future, lambda engine, future: future.result())
+
+    def wrap_wait(original: Any) -> Any:
+        @wraps(original)
+        def wait(engine: Any, future: Any) -> Any:
+            connector = engine.scheduler.get_ec_connector()
+            if not getattr(getattr(connector, "_scheduler", None), "_progress_while_waiting", False):
+                return original(engine, future)
+            return original(engine, ProgressFuture(engine, future))
+
+        wait._ascend_ec_progress = True
+        return wait
+
+    # EngineCoreProc overrides the base method to handle input during a step.
+    # Patch each explicit implementation, not an inherited method twice.
+    for cls in (EngineCore, EngineCoreProc):
+        original = cls.__dict__.get("_wait_for_output")
+        if original is not None and not getattr(original, "_ascend_ec_progress", False):
+            cls._wait_for_output = wrap_wait(original)

@@ -3,6 +3,7 @@
 """Host-only scheduling regressions; also runnable directly without an NPU."""
 
 import importlib.util
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -103,6 +104,31 @@ class WaitProgressTest(unittest.TestCase):
         engine.model_executor.is_failed = True
         with self.assertRaisesRegex(RuntimeError, "Executor failed"):
             progress.wait_with_ec_progress(engine, SimpleNamespace(poll=lambda: False), Mock())
+
+    def test_process_override_retains_input_handling_and_progresses(self):
+        engine, consumer = self.setup_engine()
+        handled = []
+
+        class Base:
+            def _wait_for_output(self, future):
+                return future.result()
+
+        class Proc(Base):
+            def _wait_for_output(self, future):
+                handled.append("original input and abort processing")
+                future.poll()
+                return future.result()
+
+        core = SimpleNamespace(EngineCore=Base, EngineCoreProc=Proc)
+        future = SimpleNamespace(poll=Mock(side_effect=[False, False, True]), result=Mock(return_value=23))
+        with patch.dict(sys.modules, {"vllm.v1.engine.core": core}), patch.object(progress.time, "sleep"):
+            progress.install_ec_progress_wait()
+            installed = Proc._wait_for_output
+            progress.install_ec_progress_wait()
+            self.assertIs(Proc._wait_for_output, installed)
+            self.assertEqual(Proc._wait_for_output(engine, future), 23)
+        self.assertEqual(handled, ["original input and abort processing"])
+        self.assertEqual(consumer._drain_push_notifications.call_count, 2)
 
 
 if __name__ == "__main__":
