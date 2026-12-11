@@ -21,9 +21,6 @@ msgstr ""
 msgid "# Prefill-Decode Disaggregation (Qwen2.5-VL)"
 msgstr "# 预填充-解码分离（Qwen2.5-VL）"
 
-msgid "## Getting Started"
-msgstr "## 快速开始"
-
 msgid ""
 "Using the Qwen2.5-VL-7B-Instruct model as an example, use vLLM-Ascend "
 "{{vllm_ascend_version}} (with vLLM {{vllm_version}}) on 1 Atlas 800T A2 "
@@ -34,19 +31,8 @@ msgstr ""
 "{{vllm_ascend_version}}（搭配 vLLM "
 "{{vllm_version}}）部署“1P1D”架构（同一节点上一个预填充器和一个解码器）。假设 IP 地址为 192.0.0.1。"
 
-msgid "## Verify Communication Environment"
-msgstr "## 验证通信环境"
-
-msgid "### Verification Process"
-msgstr "### 验证流程"
-
 msgid "1. Single Node Verification:"
 msgstr "1. 单节点验证："
-
-msgid ""
-"Execute the following commands in sequence. The results must all be "
-"`success` and the status must be `UP`:"
-msgstr "依次执行以下命令。结果必须全部为 `success`，且状态必须为 `UP`："
 
 msgid "2. Check NPU HCCN Configuration:"
 msgstr "2. 检查 NPU HCCN 配置："
@@ -61,12 +47,6 @@ msgstr "3. 获取 NPU IP 地址"
 
 msgid "5. Check NPU TLS Configuration"
 msgstr "5. 检查 NPU TLS 配置"
-
-msgid "## Run with Docker"
-msgstr "## 使用 Docker 运行"
-
-msgid "## Install Mooncake"
-msgstr "## 安装 Mooncake"
 
 msgid ""
 "Mooncake is the serving platform for Kimi, a leading LLM service provided by Moonshot AI. Installation and Compilation Guide: <https://github.com/kvcache-ai/Mooncake?tab=readme-ov-file#build-and-use-binaries>.\n"
@@ -95,9 +75,6 @@ msgstr ""
 "- 根据您的具体 Python 安装调整 Python 路径\n"
 "- 确保 `/usr/local/lib` 和 `/usr/local/lib64` 位于您的 `LD_LIBRARY_PATH` 中"
 
-msgid "## Prefiller/Decoder Deployment"
-msgstr "## 预填充器/解码器部署"
-
 msgid ""
 "We can run the following scripts to launch a server on the prefiller/decoder"
 " NPU, respectively."
@@ -109,9 +86,6 @@ msgstr "=== \"预填充器\""
 msgid "=== \"Decoder\""
 msgstr "=== \"解码器\""
 
-msgid "## Example Proxy for Deployment"
-msgstr "## 部署示例代理"
-
 msgid ""
 "Run a proxy server on the same node with the prefiller service instance. You"
 " can get the proxy program in the repository's examples: "
@@ -122,9 +96,6 @@ msgstr ""
 "在与预填充器服务实例相同的节点上运行代理服务器。您可以在仓库的示例中获取代理程序：[load\\_balance\\_proxy\\_server\\_example.py](https://github.com/vllm-"
 "project/vllm-"
 "ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)"
-
-msgid "## Verification"
-msgstr "## 验证"
 
 msgid "Check service health using the proxy server endpoint."
 msgstr "使用代理服务器端点检查服务健康状态。"
@@ -221,9 +192,6 @@ msgstr "该值单位为秒：`1800` 表示超时前可等待 30 分钟。"
 msgid "| --prefiller-ports | All prefiller ports |"
 msgstr "| --prefiller-ports | 所有 prefiller 端口 |"
 
-msgid "### Decode health probes without a prefill service"
-msgstr "### 不依赖 prefill 服务的 Decode 健康探测"
-
 msgid ""
 "With `MooncakeConnectorV2`, send a request directly to D with\n"
 "`do_virtual: true` and `do_remote_prefill: true` in `kv_transfer_params` to\n"
@@ -261,5 +229,69 @@ msgstr ""
 "探测成功可确认请求在 D 上完成。由于未传输历史 KV 缓存，\n"
 "生成的文本并不代表精度结果。"
 
-msgid "### Normal PD inference"
-msgstr "### 常规 PD 推理"
+msgid "!!! warning \"Proxy API compatibility\""
+msgstr "!!! warning \"代理 API 兼容性\""
+
+msgid ""
+"The example proxy exposes generation routes for `POST /v1/completions` and\n"
+"    `POST /v1/chat/completions` only. It does **not** support the OpenAI Responses\n"
+"    API (`POST /v1/responses`) or the Anthropic Messages API (`POST /v1/messages`).\n"
+"    These unsupported routes return HTTP 404; the proxy does not forward them\n"
+"    to the backend or translate their request and response formats."
+msgstr ""
+"示例代理仅暴露用于 `POST /v1/completions` 和\n"
+"    `POST /v1/chat/completions` 的生成路由。它**不**支持 OpenAI Responses\n"
+"    API（`POST /v1/responses`）或 Anthropic Messages API（`POST /v1/messages`）。\n"
+"    这些不受支持的路由会返回 HTTP 404；代理不会将它们转发\n"
+"    到后端，也不会转换其请求和响应格式。"
+
+msgid ""
+"Backend vLLM support for these APIs does not make them available through the\n"
+"    proxy. Configure clients to use Completions or Chat Completions; changing\n"
+"    only the base URL of a Responses or Messages client is insufficient.\n"
+"    The `messages` field in a Chat Completions request is distinct from the\n"
+"    unsupported `/v1/messages` endpoint."
+msgstr ""
+"后端 vLLM 对这些 API 的支持并不会使它们可通过\n"
+"    代理使用。请将客户端配置为使用 Completions 或 Chat Completions；仅更改\n"
+"    Responses 或 Messages 客户端的 base URL 是不够的。\n"
+"    Chat Completions 请求中的 `messages` 字段与\n"
+"    不受支持的 `/v1/messages` 端点不同。"
+
+msgid "## 1. Introduction"
+msgstr "## 1. 简介"
+
+msgid "## 2. Network Preparation and Verification"
+msgstr "## 2. 网络准备与验证"
+
+msgid ""
+"Execute the following commands in sequence. The results must all be "
+"`success` and the status must be `UP`."
+msgstr "请按顺序执行以下命令。所有结果均须为 `success`，且状态须为 `UP`。"
+
+msgid "## 3. Container Environment Preparation"
+msgstr "## 3. 容器环境准备"
+
+msgid "## 4. Mooncake Component Preparation"
+msgstr "## 4. Mooncake 组件准备"
+
+msgid "## 5. Deployment Configuration Reference"
+msgstr "## 5. 部署配置参考"
+
+msgid "### 5.1 Timeouts and KV Leases"
+msgstr "### 5.1 超时与 KV 租约"
+
+msgid "## 6. Start Prefiller and Decoder"
+msgstr "## 6. 启动 Prefiller 与 Decoder"
+
+msgid "## 7. Example Proxy for Deployment"
+msgstr "## 7. 部署用的示例代理"
+
+msgid "## 8. Verify the Deployment"
+msgstr "## 8. 验证部署"
+
+msgid "### 8.1 Decode health probes without a prefill service"
+msgstr "### 8.1 在没有 Prefill 服务时进行 Decode 健康探测"
+
+msgid "### 8.2 Normal PD inference"
+msgstr "### 8.2 正常 PD 推理"

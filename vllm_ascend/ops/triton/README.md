@@ -36,17 +36,21 @@ examples and links together.
 | Module | Runner ownership | Documentation |
 | --- | --- | --- |
 | [engram_lookback.py](engram_lookback.py) | `models/deepseek_v41/engram/model_state.py` | [engram.md](docs/engram.md) |
-| [apply_grammar_bitmask.py](apply_grammar_bitmask.py) | `patch/worker/patch_triton.py` | [apply_grammar_bitmask.md](docs/apply_grammar_bitmask.md) |
+| [apply_grammar_bitmask.py](apply_grammar_bitmask.py) | `triton_kernel_overrides.py` | [apply_grammar_bitmask.md](docs/apply_grammar_bitmask.md) |
 | [block_table/compute_slot_mappings.py](block_table/compute_slot_mappings.py) | `worker/v2/block_table.py` | [compute_slot_mappings.md](docs/compute_slot_mappings.md) |
-| [mamba/precopy.py](mamba/precopy.py) | `patch/worker/patch_triton.py` | [mamba_precopy.md](docs/mamba_precopy.md) |
+| [mamba/precopy.py](mamba/precopy.py) | `triton_kernel_overrides.py` | [mamba_precopy.md](docs/mamba_precopy.md) |
 | [mamba/postprocess.py](mamba/postprocess.py) | `patch/worker/patch_mamba_utils.py` | [mamba_postprocess.md](docs/mamba_postprocess.md) |
-| [metrics/num_nans.py](metrics/num_nans.py) | `patch/worker/patch_triton.py` | [num_nans.md](docs/num_nans.md) |
-| [sample/categorical_sample.py](sample/categorical_sample.py) | `patch/worker/patch_triton.py` | [categorical_sample.md](docs/categorical_sample.md) |
-| [sample/fill_logprob_token_idx.py](sample/fill_logprob_token_idx.py) | `patch/worker/patch_triton.py` | [fill_logprob_token_ids.md](docs/fill_logprob_token_ids.md) |
-| [sample/sampling_mask.py](sample/sampling_mask.py) | `patch/worker/patch_triton.py` | [sampling_mask.md](docs/sampling_mask.md) |
-| [sample/thinking_budget.py](sample/thinking_budget.py) | `patch/worker/patch_triton.py` | [thinking_budget.md](docs/thinking_budget.md) |
+| [metrics/num_nans.py](metrics/num_nans.py) | `triton_kernel_overrides.py` | [num_nans.md](docs/num_nans.md) |
+| [sample/categorical_sample.py](sample/categorical_sample.py) | `triton_kernel_overrides.py` | [categorical_sample.md](docs/categorical_sample.md) |
+| [sample/fill_logprob_token_idx.py](sample/fill_logprob_token_idx.py) | `triton_kernel_overrides.py` | [fill_logprob_token_ids.md](docs/fill_logprob_token_ids.md) |
+| [sample/sampling_mask.py](sample/sampling_mask.py) | `triton_kernel_overrides.py` | [sampling_mask.md](docs/sampling_mask.md) |
+| [sample/thinking_budget.py](sample/thinking_budget.py) | `triton_kernel_overrides.py` | [thinking_budget.md](docs/thinking_budget.md) |
 | [spec_decode/prepare_dflash_inputs.py](spec_decode/prepare_dflash_inputs.py) | `worker/v2/spec_decode/dflash/speculator.py` | [prepare_dflash_inputs.md](docs/prepare_dflash_inputs.md) |
 | [spec_decode/resample.py](spec_decode/resample.py) | `worker/v2/spec_decode/rejection_sampler_utils.py` | [resample.md](docs/resample.md) |
+| [spec_decode/suffix_local_scan.py](spec_decode/suffix_local_scan.py) | MRV2 Suffix launch interface | [suffix_local_scan.md](docs/suffix_local_scan.md) |
+| [spec_decode/suffix_corpus.py](spec_decode/suffix_corpus.py) | MRV2 Suffix launch interface | [suffix_corpus.md](docs/suffix_corpus.md) |
+| [spec_decode/suffix_observe.py](spec_decode/suffix_observe.py) | MRV2 Suffix launch interface | [suffix_observe.md](docs/suffix_observe.md) |
+| [spec_decode/suffix_finalize.py](spec_decode/suffix_finalize.py) | MRV2 Suffix launch interface | [suffix_finalize.md](docs/suffix_finalize.md) |
 | [mamba/gdn_prepare.py](mamba/gdn_prepare.py) | `attention/gdn_attn_builder.py` | [gdn_prepare.md](docs/gdn_prepare.md) |
 | [mamba/aligned_indices.py](mamba/aligned_indices.py) | `worker/v2/model_states/mamba_hybrid.py` | [aligned_indices.md](docs/aligned_indices.md) |
 | [mamba/cached_decode.py](mamba/cached_decode.py) | `attention/gdn_attn_builder.py` | [cached_decode.md](docs/cached_decode.md) |
@@ -103,6 +107,7 @@ configuration rather than the runner input or sampling interface.
 | [fla/chunk_scaled_dot_kkt.py](fla/chunk_scaled_dot_kkt.py) | Linear attention |
 | [fla/cumsum.py](fla/cumsum.py) | Linear attention |
 | [fla/fused_qkvzba_split_reshape.py](fla/fused_qkvzba_split_reshape.py) | Linear attention |
+| [fla/fused_gdn_prepare.py](fla/fused_gdn_prepare.py) | Packed GDN preparation; [operator documentation](docs/fused_gdn_prepare.md) |
 | [fla/l2norm.py](fla/l2norm.py) | Linear attention |
 | [fla/layernorm_guard.py](fla/layernorm_guard.py) | Linear attention |
 | [fla/solve_tril.py](fla/solve_tril.py) | Linear attention |
@@ -114,8 +119,10 @@ configuration rather than the runner input or sampling interface.
 | [gdn/gdn_recoverssm_verify.py](gdn/gdn_recoverssm_verify.py) | GDN RecoverSSM verify. [Operator documentation](docs/gdn_recoverssm_verify.md) |
 | [glm5_next_cann_keypool.py](glm5_next_cann_keypool.py) | Model/attention primitive or shared utility |
 | [glm5_next_kpool_tail_compress.py](glm5_next_kpool_tail_compress.py) | Model/attention primitive or shared utility |
+| [pad_rows.py](pad_rows.py) | [Row padding and cropping](docs/pad_rows.md) |
 | [glm5_next_lightning_indexer.py](glm5_next_lightning_indexer.py) | Model/attention primitive or shared utility |
 | [kda/chunk_delta_h.py](kda/chunk_delta_h.py) | KDA computation |
+| [kda/chunked_verify.py](kda/chunked_verify.py) | GLM KDA RecoverSSM chunked verification. [Operator documentation](docs/kda_chunked_verify.md) |
 | [kda/conv_state.py](kda/conv_state.py) | KDA computation |
 | [kda/cumsum.py](kda/cumsum.py) | KDA computation |
 | [kda/fused_recurrent_kda.py](kda/fused_recurrent_kda.py) | KDA computation |
@@ -149,17 +156,19 @@ configuration rather than the runner input or sampling interface.
 | [muls_add.py](muls_add.py) | Model/attention primitive or shared utility |
 | [mxfp_k_scale.py](mxfp_k_scale.py) | Model/attention primitive or shared utility |
 | [packed_cache_slot_mapping.py](packed_cache_slot_mapping.py) | Model/attention primitive or shared utility |
+| [paged_mqa_rows.py](paged_mqa_rows.py) | DeepSeek V4.1 [paged MQA row preparation](docs/paged_mqa_rows.md) |
 | [pcp_kv_cache.py](pcp_kv_cache.py) | Model/attention primitive or shared utility |
 | [prepare_indexer_indices.py](prepare_indexer_indices.py) | Model/attention primitive or shared utility |
 | [prepare_nonempty_keypool_inputs.py](prepare_nonempty_keypool_inputs.py) | Model/attention primitive or shared utility |
 | [quantize_indexer_query.py](quantize_indexer_query.py) | Model/attention primitive or shared utility |
-| [quantize_mxfp4_indexer.py](quantize_mxfp4_indexer.py) | Model/attention primitive or shared utility |
+| [quantize_mxfp4_indexer.py](quantize_mxfp4_indexer.py) | DeepSeek V4.1 [MXFP4 index cache writer](docs/quantize_mxfp4_indexer.md) |
 | [query_gather_prep.py](query_gather_prep.py) | Model/attention primitive or shared utility |
-| [qwen4_exp/gbsa.py](qwen4_exp/gbsa.py) | Model/attention primitive or shared utility |
+| [qwen4_exp/gbsa_input_preparation.py](qwen4_exp/gbsa_input_preparation.py) | [QSA group packing, visibility and GBSA inputs](docs/qwen4_exp_qsa_dispatch.md) for the [GBSA model wrapper](../../models/qwen4_exp/gbsa.py) |
 | [qwen4_exp/hc.py](qwen4_exp/hc.py) | HyperConnection glue operators; row-block `gate_mix`, final-injection `combine_final`, and row-wise `combine_norm` are documented in [qwen4_exp_hc_gate_mix.md](docs/qwen4_exp_hc_gate_mix.md), [qwen4_exp_hc_combine_final.md](docs/qwen4_exp_hc_combine_final.md), and [qwen4_exp_hc_combine_norm.md](docs/qwen4_exp_hc_combine_norm.md). |
 | [qwen4_exp/lightning_v2_prepare.py](qwen4_exp/lightning_v2_prepare.py) | Native QSA LightningIndexerV2 input preparation; [operator documentation](docs/prepare_qsa_lightning_v2_inputs.md) |
 | [qwen4_exp/ple_lookup.py](qwen4_exp/ple_lookup.py) | BF16 PLE host lookup with shard-local and shared-table row addressing; see [operator documentation](docs/ple_lookup.md). |
-| [qwen4_exp/qsa.py](qwen4_exp/qsa.py) | Model/attention primitive; [compressed-key preparation](docs/qsa_compress_groups_with_ratio.md) |
+| [qwen4_exp/qsa.py](qwen4_exp/qsa.py) | [Compressed-key preparation](docs/qsa_compress_groups_with_ratio.md) and [FP8 indexer and MXFP8 cache writes](docs/qsa.md) |
+| [qwen4_exp/union_cache.py](qwen4_exp/union_cache.py) | [QSA Union page selection, restoration and current-token overlay](docs/union_cache.md) |
 | [rms_norm.py](rms_norm.py) | Model/attention primitive or shared utility |
 | [rope.py](rope.py) | Model/attention primitive or shared utility |
 | [sfa_indexer_store.py](sfa_indexer_store.py) | Indexer cache publication; see [operator documentation](docs/sfa_indexer_store.md). |

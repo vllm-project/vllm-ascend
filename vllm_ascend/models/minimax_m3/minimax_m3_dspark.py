@@ -11,8 +11,11 @@ metadata use the supplied vLLM/vLLM-Ascend implementations unchanged.
 Draft configuration and quantization metadata use upstream normalization.
 """
 
+from copy import copy
+
 import torch.nn.functional as F
 from torch import nn
+from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3Attention,
@@ -135,22 +138,28 @@ class MiniMaxFlashDraftLayer(DFlashQwen3DecoderLayer):
         nn.Module.__init__(self)
         self.hidden_size = config.hidden_size
         sliding_window, causal = _resolve_layer_attention(config, layer_idx)
-        self.self_attn = DFlashQwen3Attention(
-            hidden_size=config.hidden_size,
-            num_heads=config.num_attention_heads,
-            num_kv_heads=config.num_key_value_heads,
-            rope_parameters=dict(config.rope_parameters),
-            max_position=config.max_position_embeddings,
-            head_dim=config.head_dim,
-            rms_norm_eps=config.rms_norm_eps,
-            attention_bias=False,
-            sliding_window=sliding_window,
-            causal=causal,
-            is_neox_style=True,
-            cache_config=cache_config,
-            quant_config=quant_config,
-            prefix=f"{prefix}.self_attn",
-        )
+        # DSpark retains the target ModelConfig for layer offsets and vocabulary.
+        # Expose the actual draft only while constructing its attention layers,
+        # so backend selection does not depend on the loader's model tag.
+        attn_config = copy(vllm_config)
+        attn_config.model_config = vllm_config.speculative_config.draft_model_config
+        with set_current_vllm_config(attn_config, prefix=prefix):
+            self.self_attn = DFlashQwen3Attention(
+                hidden_size=config.hidden_size,
+                num_heads=config.num_attention_heads,
+                num_kv_heads=config.num_key_value_heads,
+                rope_parameters=dict(config.rope_parameters),
+                max_position=config.max_position_embeddings,
+                head_dim=config.head_dim,
+                rms_norm_eps=config.rms_norm_eps,
+                attention_bias=False,
+                sliding_window=sliding_window,
+                causal=causal,
+                is_neox_style=True,
+                cache_config=cache_config,
+                quant_config=quant_config,
+                prefix=f"{prefix}.self_attn",
+            )
         self.self_attn.q_norm = GemmaRMSNorm(config.head_dim, eps=config.rms_norm_eps)
         self.self_attn.k_norm = GemmaRMSNorm(config.head_dim, eps=config.rms_norm_eps)
         self.mlp = MiniMaxM3MLP(

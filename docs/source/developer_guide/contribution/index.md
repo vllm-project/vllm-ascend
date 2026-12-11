@@ -1,147 +1,53 @@
-# Contributing
+# Contribute to vLLM Ascend
 
-## Building and Testing
+vLLM Ascend is the hardware plugin that runs vLLM on Ascend NPUs. It is developed in the open. Bug reports, tests, operators, model support, and documentation fixes all come from contributors.
 
-It's recommended to set up a local development environment to build vllm-ascend and run tests
-before you submit a PR.
+This page is the starting point. It shows where each kind of work is documented and what happens to a pull request from the day you open it to the day it merges.
 
-### Set up a development environment
+## Find the page for your change
 
-Theoretically, the vllm-ascend build is only supported on Linux because
-`vllm-ascend` dependency `torch_npu` only supports Linux.
+| You want to | Read |
+| --- | --- |
+| Report a bug or request a feature | [Issue Workflow Guidelines](../../community/issue-workflow-guidelines.md) |
+| Fix a bug or add a feature | [Set up a development environment](./setup.md), then [Code style](./code_style.md) |
+| Add or change a test | [Write and run tests](./testing.md) |
+| Understand a CI result or a failure | [How CI works](./ci.md) |
+| Run one E2E test on your pull request | [Run E2E tests on a PR](./e2e_ci_test.md) |
+| Run a nightly or weekly test case | [Nightly and weekly CI tests](./nightly_ci_test.md) |
+| Add or debug a multi-node test | [Multi-node CI tests](./multi_node_test.md) |
+| Collect a performance profile from a pull request | [Profile from a PR comment](./ci_profiling.md) |
+| Add a Triton or TileLang operator | [Operator contribution quality bar](./operator_quality_bar.md), then [Triton operators](./triton_operators.md) or [TileLang operators](./contributing_tilelang_operators.md) |
+| Add support for a model | The [model adapter skill](https://github.com/vllm-project/vllm-ascend/tree/main/.agents/skills/vllm-ascend-model-adapter). The model registry is [`vllm_ascend/models/__init__.py`](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/models/__init__.py). |
+| Change a vLLM behavior from the plugin | [Patch](../Design_Documents/patch.md) |
+| Write or fix documentation | [Writing documentation](./doc_writing.md) |
+| Change a dependency version | [Dependency version management](./dependency_version_management.md) |
 
-But you can still set up a development environment on Linux/Windows/macOS for linting and running basic
-tests.
+## The life of a pull request
 
-#### Run lint locally
+Every pull request goes through the same stages. The bots and the maintainers do their part. Your part is to do the local work, start CI, and answer what the gate comment asks for.
 
-```bash
-# Choose a base dir (~/vllm-project/) and set up venv
-cd ~/vllm-project/
-python3 -m venv .venv
-source ./.venv/bin/activate
+| Stage | What you do | What to expect |
+| --- | --- | --- |
+| 1. Set up | Install the lint tools. For tests, start a container. | [Set up a development environment](./setup.md) |
+| 2. Make the change | Follow the code style. Add a test, and register a new test file. | [Code style](./code_style.md), [Write and run tests](./testing.md) |
+| 3. Check locally | Run `bash format.sh ci` and the unit tests that cover the change. | mypy only runs in CI. |
+| 4. Open the pull request | Give the title a change-type tag. Fill in the description, including the release note decision. | CI starts once. A bot rewrites the description and posts a welcome comment. |
+| 5. Run CI | Comment `/run` after every push. Comment `/e2e <path>` while iterating on one test. | Without a label, the lint checks and the recommended unit tests run. The E2E suite runs when a maintainer adds a label. |
+| 6. Review | Answer review comments. Ask for a test label if nobody has added one. | Every changed file needs an approval from one of its owners. The author does not count. |
+| 7. Merge | Resolve conflicts. | The `ci-gate` check passes when CI and the owner approvals are in place. A maintainer merges. |
 
-# Clone vllm-ascend and install
-git clone --branch main https://github.com/vllm-project/vllm-ascend.git
-cd vllm-ascend
+[Submit a pull request](./pull_requests.md) describes stages 4 to 7 in detail. [How CI works](./ci.md) describes stage 5.
 
-# Install lint requirement and enable pre-commit hook
-pip install -r requirements-lint.txt
+## Using an AI coding agent
 
-# Run lint (You need to install pre-commits deps via proxy network at first time)
-bash format.sh
-```
+[`AGENTS.md`](https://github.com/vllm-project/vllm-ascend/blob/main/AGENTS.md) at the repository root is the instruction file for AI coding agents. It holds the rules an agent needs before it opens a pull request: the checklist, how to register a new test, how to decide on a release note, and the conventions that CI enforces. They are the same rules as on these pages.
 
-#### Run CI locally
+When you contribute with an agent, you are still the author of the pull request. Read the diff, run the checks, and report only the tests that were actually run.
 
-After completing "Run lint" setup, you can run CI (Continuous integration) locally:
+## Community
 
-```bash
-cd ~/vllm-project/
-
-# Install the vLLM commit verified by the main-branch plugin checkout.
-VLLM_COMMIT=$(tr -d '[:space:]' < vllm-ascend/.github/vllm-main-verified.commit)
-git init vllm
-git -C vllm fetch --depth 1 https://github.com/vllm-project/vllm.git "$VLLM_COMMIT"
-git -C vllm checkout --detach FETCH_HEAD
-cd vllm
-VLLM_TARGET_DEVICE="empty" pip install .
-cd ..
-
-# Install requirements
-cd vllm-ascend
-# For Linux:
-pip install -r requirements-dev.txt
-# For non-Linux:
-cat requirements-dev.txt | grep -Ev '^#|^--|^$|^-r' | while read PACKAGE; do pip install "$PACKAGE"; done
-cat requirements.txt | grep -Ev '^#|^--|^$|^-r' | while read PACKAGE; do pip install "$PACKAGE"; done
-
-# Run ci:
-bash format.sh ci
-```
-
-#### Submit the commit
-
-Use `-s` to add the DCO sign-off and write the [commit message](#commit-message-content) in your editor.
-
-```bash
-git commit -s
-```
-
-🎉 Congratulations! You have completed the development environment setup.
-
-### Testing locally
-
-You can refer to [Testing](./testing.md) to set up a testing environment and running tests locally.
-
-### Local native build cache
-
-When a source build compiles native csrc actions, their reusable local entries are
-stored in the ignored `csrc/build_cache` directory. Set
-`VLLM_ASCEND_BUILD_CACHE_DIR` to an absolute path to use a different directory.
-This is local build state, not a remote OBS snapshot; deleting it while no
-build is running only makes the next relevant source build cold. Builds that
-disable custom-kernel compilation do not exercise the custom-operator action
-cache.
-
-If you change a generated operator input, compiler command, or toolchain
-dependency, review the [cache identity and CMake integration contract](../Design_Documents/persistent_csrc_build_cache.md#cmake-integration-contract)
-in the design document.
-
-## DCO and Signed-off-by
-
-When contributing changes to this project, you must agree to the DCO. Commits must include a `Signed-off-by:` header which certifies agreement with the terms of the DCO (Developer Certificate of Origin).
-
-Using `-s` with `git commit` will automatically add this header.
-
-## Commit message content
-
-Keep the commit body brief.
-
-- **Problem** — Describe when the issue occurs and how it affects users or developers.
-  For a feature, explain which capability is missing.
-- **Fix** — Explain what this commit changes and why it addresses the problem.
-- **Validation** — Summarize what you checked and the outcome in one sentence. Mention any relevant check still pending.
-
-Put detailed accuracy and performance results under **How was this patch tested?** in the
-[PR template](https://github.com/vllm-project/vllm-ascend/blob/main/.github/PULL_REQUEST_TEMPLATE.md#how-was-this-patch-tested).
-
-## PR Title and Classification
-
-Only specific types of PRs will be reviewed. The PR title is prefixed appropriately to indicate the type of change. Please use one of the following:
-
-- `[Attention]` for new features or optimization in attention.
-- `[Communicator]` for new features or optimization in communicators.
-- `[ModelRunner]` for new features or optimization in model runner.
-- `[Platform]` for new features or optimization in platform.
-- `[Worker]` for new features or optimization in worker.
-- `[Core]` for new features or optimization in the core vllm-ascend logic (such as platform, attention, communicators, model runner).
-- `[Kernel]` for changes affecting compute kernels and ops.
-- `[BugFix]` for bug fixes.
-- `[Doc]` for documentation fixes and improvements.
-- `[Test]` for tests (such as unit tests).
-- `[CI]` for build or continuous integration improvements.
-- `[Misc]` for PRs that do not fit the above categories. Please use this sparingly.
-
-!!! note
-
-    If the PR spans more than one category, please include all relevant prefixes.
-
-## Release Notes
-
-If users can notice your change, include a release note fragment in the same PR:
-`release_notes/fragments/<PR number>.yaml`. This covers new model, hardware, or operator
-support, new features, changes to user-facing APIs, parameters, or configuration, behavior
-or default changes, dependency and toolchain updates, performance improvements, and
-important bug fixes. Internal changes, such as refactors, tests, CI, tooling, and
-documentation edits, do not need a fragment.
-
-The fragment is reviewed together with the code. When unsure whether a fragment is needed,
-add one: extra entries can be dropped by the release manager at release time, while a missing
-entry is hard to recover later. See `release_notes/README.md` in the repository root for the
-principles, the format, and the template.
-
-## Others
-
-You may find more information about contributing to vLLM Ascend backend plugin on [<u>docs.vllm.ai</u>](https://docs.vllm.ai/en/latest/contributing).
-If you encounter any problems while contributing, feel free to submit a PR to improve the documentation to help other developers.
+- [Slash Commands](../../community/slash-commands.md): every command you can post on a pull request or issue, with its syntax and who may use it.
+- [AI Review](../../community/ai-review.md): the optional AI code review of a pull request.
+- [Versioning Policy](../../community/versioning_policy.md): the plugin versions, the release compatibility matrix, and the branch policy.
+- [Governance](../../community/governance.md): how the project is run and how maintainers are nominated.
+- [Contributors](../../community/contributors.md): who has contributed.

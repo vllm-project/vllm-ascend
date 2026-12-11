@@ -25,6 +25,14 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+    infer_cache_transfer_granularity,
+    infer_cacheable_group_ids,
+    infer_group_block_sizes,
+    infer_group_cache_families,
+    infer_tp_mismatch_info,
+    uses_hybrid_kv_cache,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
@@ -35,16 +43,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     BoundaryPut,
     LoadSpec,
     ReqMeta,
-    RequestTracker,
     StoreLookupResult,
-    infer_cache_transfer_granularity,
-    infer_cacheable_group_ids,
-    infer_group_block_sizes,
-    infer_group_cache_families,
-    infer_tp_mismatch_info,
-    normalize_block_ids_by_group,
-    uses_hybrid_kv_cache,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import (
+    RequestTracker,
+    normalize_block_ids_by_group,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_key_suffixes, transfers_mtp_cache
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -65,6 +70,9 @@ else:
 class BaseKVPoolScheduler(ABC):
     """Shared request tracking, metadata, and cache lifecycle for pool schedulers."""
 
+    shared_pool_enabled = False
+    shared_mtp_lookahead: int | None = None
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -72,9 +80,16 @@ class BaseKVPoolScheduler(ABC):
         kv_cache_config: KVCacheConfig | None = None,
     ):
         self.vllm_config = vllm_config
+        if transfers_mtp_cache(vllm_config):
+            self.shared_mtp_lookahead = vllm_config.num_prefill_lookahead_tokens
         self.use_layerwise = use_layerwise
         self.kv_cache_config = kv_cache_config
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        self.shared_groups = None
+        if "store_tp_size" in extra_config:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import get_shared_groups
+
+            self.shared_groups = get_shared_groups(vllm_config, kv_cache_config)
         self.backend_name, backend_class = resolve_backend(extra_config)
         self.layerwise_offload: bool = False
         hf_text_config = getattr(vllm_config.model_config, "hf_text_config", None)
@@ -108,6 +123,7 @@ class BaseKVPoolScheduler(ABC):
         self.dcp_size = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1)
 
         speculative_config = getattr(vllm_config, "speculative_config", None)
+        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.use_eagle = False
         self.use_eagle_block_drop = False
         if vllm_version_is("0.34.0"):
@@ -119,6 +135,8 @@ class BaseKVPoolScheduler(ABC):
             )
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
+        if self.shared_groups is not None:
+            self.cacheable_group_ids = self.shared_groups["prefix_groups"]
         self.swa_group_ids: set[int] = set()
         if kv_cache_groups is not None:
             for group_id in self.cacheable_group_ids:
@@ -139,6 +157,7 @@ class BaseKVPoolScheduler(ABC):
         # Layerwise and HiSparse external transfers use complete pages.
         self.enable_partial_hash_hits = (
             not use_layerwise
+            and self.shared_groups is None
             and not has_hisparse_cache_layout(kv_cache_config)
             and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
@@ -155,6 +174,7 @@ class BaseKVPoolScheduler(ABC):
             "discard_partial_chunks", True
         )
         self._unfinished_requests: dict[str, tuple[Request, list[list[int]]]] = {}
+        self._newly_allocated_req_ids: set[str] = set()
         self._async_loading_req_ids: set[str] = set()
 
         self._block_pool: BlockPool | None = None
@@ -170,6 +190,7 @@ class BaseKVPoolScheduler(ABC):
             use_hybrid=self.use_hybrid,
         )
         self.tp_mismatch = tp_mismatch_info.enabled
+        self.shared_pool_enabled = "store_tp_size" in extra_config
 
         if backend_class is None:
             raise ValueError(f"Unsupported KV pool backend: {self.backend_name}")
@@ -232,7 +253,7 @@ class BaseKVPoolScheduler(ABC):
             use_eagle=self.use_eagle,
             retention_interval=self.retention_interval,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
-            num_hash_lookahead_tokens=0 if vllm_version_is("0.34.0") else self.vllm_config.num_hash_lookahead_tokens,
+            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
         )
 
     def _floor_to_cache_transfer_granularity(self, token_len: int) -> int:
@@ -263,8 +284,6 @@ class BaseKVPoolScheduler(ABC):
         return num_mamba_speculative_blocks_by_group
 
     def _max_pool_prefix_tokens(self, num_prompt_tokens: int) -> int:
-        if vllm_version_is("0.34.0"):
-            return num_prompt_tokens
         # The lookup may read the final complete stored page and reuse a
         # partial prefix. Reserve the final logit token after the page is found.
         return max(0, num_prompt_tokens - self.vllm_config.num_hash_lookahead_tokens)
@@ -302,7 +321,7 @@ class BaseKVPoolScheduler(ABC):
         num_external_hit_tokens = lookup_result.hit_length
 
         store_skip_tokens = num_external_hit_tokens
-        if self.use_eagle and not self.enable_partial_hash_hits:
+        if self.use_eagle and not self.enable_partial_hash_hits and not self.num_hash_lookahead_tokens:
             # Keep the draft model's recomputation zone intact: the
             # generation-point hidden states must be freshly computed, and the
             # local prefix-cache path already drops its trailing block
@@ -404,6 +423,7 @@ class BaseKVPoolScheduler(ABC):
             local_block_ids = normalize_block_ids_by_group(blocks.get_block_ids())
 
         self._unfinished_requests[request.request_id] = (request, local_block_ids)
+        self._newly_allocated_req_ids.add(request.request_id)
         if request.request_id not in self.load_specs:
             # No KV tokens from external KV cache, return
             logger.debug(
@@ -459,32 +479,42 @@ class BaseKVPoolScheduler(ABC):
     def _build_req_meta(
         self,
         request_tracker: RequestTracker,
-        block_hashes,
+        request: Request,
         load_spec: LoadSpec | None,
         prompt_token_ids: list[int],
         skip_save: bool | None,
     ):
-        last_chunk_tokens_num = self._get_last_chunk_tokens_num(prompt_token_ids)
-        return ReqMeta.from_request_tracker(
+        if self.shared_pool_enabled and load_spec and load_spec.can_load and not load_spec.layerwise_previous_step:
+            request_tracker.shared_pool_prefix_end = load_spec.kvpool_cached_tokens
+        if self.layerwise_offload:
+            # A trailing partial chunk still needs the previous step's checkpoint.
+            last_chunk_tokens_num = request_tracker.prefill_end_tokens or len(prompt_token_ids)
+        else:
+            last_chunk_tokens_num = self._get_last_chunk_tokens_num(prompt_token_ids)
+        meta = ReqMeta.from_request_tracker(
             request_tracker,
             self.cache_transfer_granularity,
             load_spec=load_spec,
             skip_save=skip_save,
-            block_hashes=block_hashes,
+            block_hashes=request.block_hashes,
             is_last_chunk=request_tracker.token_len >= last_chunk_tokens_num,
             discard_partial_chunks=self._discard_partial_chunks,
             original_block_size=self.original_block_size,
-            kv_cache_group_families=self.kv_cache_group_families,
             save_partial_block=self.layerwise_offload,
             hash_block_size=self.hash_block_size,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
         )
+        if self.num_hash_lookahead_tokens > 0 and meta is not None and meta.token_ids is not None:
+            start, end = meta.save_start_token, meta.save_end_token
+            meta.token_ids = request.all_token_ids[start : end + self.num_hash_lookahead_tokens]
+        return meta
 
     def _process_new_request(
         self,
         request: Request,
         scheduler_output: SchedulerOutput,
         force_skip_save: bool,
+        writeback_start: int = 0,
     ) -> ReqMeta | None:
         # Model Runner V2 resumes through scheduled_new_reqs with a full block
         # table. Clear the marker so the next RUNNING delta extends this table
@@ -506,7 +536,7 @@ class BaseKVPoolScheduler(ABC):
             req_id=request.req_id,
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=block_ids_by_group,
-            num_saved_tokens=0,
+            num_saved_tokens=self._floor_to_cache_transfer_granularity(writeback_start),
             token_ids=(prefill_tokens[:num_tokens_to_compute].copy() if self.enable_kv_events else None),
             num_prompt_tokens=len(request.prompt_token_ids),
             prefill_end_tokens=len(prefill_tokens),
@@ -518,7 +548,7 @@ class BaseKVPoolScheduler(ABC):
         self._request_trackers[request.req_id] = request_tracker
         return self._build_req_meta(
             request_tracker,
-            request_real.block_hashes,
+            request_real,
             load_spec,
             prefill_tokens,
             force_skip_save,
@@ -560,7 +590,7 @@ class BaseKVPoolScheduler(ABC):
         self._request_trackers[req_id] = request_tracker
         return self._build_req_meta(
             request_tracker,
-            request_real.block_hashes,
+            request_real,
             load_spec,
             list(request_real.all_token_ids),
             force_skip_save,
@@ -607,7 +637,7 @@ class BaseKVPoolScheduler(ABC):
         skip_save = force_skip_save and not (is_decoding and self.save_decode_cache)
         meta = self._build_req_meta(
             request_tracker,
-            request.block_hashes,
+            request,
             load_spec,
             request.prompt_token_ids,
             skip_save,
@@ -662,11 +692,12 @@ class BaseKVPoolScheduler(ABC):
             block_hashes=request.block_hashes,
             discard_partial_chunks=self._discard_partial_chunks,
             original_block_size=self.original_block_size,
-            kv_cache_group_families=self.kv_cache_group_families,
             hash_block_size=self.hash_block_size,
         )
 
-    def build_connector_meta(self, scheduler_output: SchedulerOutput) -> AscendConnectorMetadata:
+    def build_connector_meta(
+        self, scheduler_output: SchedulerOutput, *, writeback_starts: dict[str, int] | None = None
+    ) -> AscendConnectorMetadata:
         """Attach the connector metadata to the request object.
 
         This function should NOT modify other fields in the scheduler_output
@@ -687,10 +718,13 @@ class BaseKVPoolScheduler(ABC):
             self._preempted_req_ids.discard(finished_req_id)
 
         for req_id in scheduler_output.preempted_req_ids:
-            self._preempted_req_ids.update(scheduler_output.preempted_req_ids)
+            self._preempted_req_ids.add(req_id)
             self._request_trackers.pop(req_id, None)
-            self._unfinished_requests.pop(req_id, None)
-            self._async_loading_req_ids.discard(req_id)
+            # Preserve new allocations, including loads not yet scheduled for compute.
+            if req_id not in self._newly_allocated_req_ids:
+                self._unfinished_requests.pop(req_id, None)
+                self._async_loading_req_ids.discard(req_id)
+        self._newly_allocated_req_ids.clear()
 
         meta = AscendConnectorMetadata(
             scheduler_output.preempted_req_ids,
@@ -698,8 +732,11 @@ class BaseKVPoolScheduler(ABC):
             cancelled_load_req_ids=cancelled_load_req_ids,
         )
 
+        writeback_starts = writeback_starts or {}
         for request in scheduler_output.scheduled_new_reqs:
-            req_meta = self._process_new_request(request, scheduler_output, force_skip_save)
+            req_meta = self._process_new_request(
+                request, scheduler_output, force_skip_save, writeback_starts.get(request.req_id, 0)
+            )
             if req_meta is not None:
                 meta.add_request(req_meta)
 
@@ -713,6 +750,7 @@ class BaseKVPoolScheduler(ABC):
                 if (
                     not new_block_ids
                     and not self.tp_mismatch
+                    and not self.shared_pool_enabled
                     and not self.layerwise_offload
                     and not self.save_decode_cache
                     and not self.enable_partial_hash_hits
@@ -987,7 +1025,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         # Core drops the Mamba checkpoint whenever EAGLE block drop is on,
         # whichever groups carry the eagle flag.
         if vllm_version_is("0.34.0"):
-            boundary = get_mamba_prefill_checkpoint_position(prompt_tokens, hash_block_size, coord.use_eagle)
+            boundary = get_mamba_prefill_checkpoint_position(
+                prompt_tokens, hash_block_size, coord.use_eagle, coord.num_hash_lookahead_tokens
+            )
         else:
             boundary = get_reusable_prefix_length(prompt_tokens, coord.num_hash_lookahead_tokens, hash_block_size)
         # Any other sub-block Mamba hand-off is a shared-prefix junction. Its
@@ -1075,25 +1115,27 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         if request.request_id in self._failed_external_load_req_ids:
             return None
         num_prompt_tokens = len(request.prompt_token_ids)
-        prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
-        if len(self.cacheable_group_ids) != len(self.original_block_size):
-            # Private compressor state is rebuilt from a whole token page.
-            token_len = self._floor_to_cache_transfer_granularity(min(prompt_token_len, max(num_prompt_tokens - 1, 0)))
-        elif self.enable_partial_hash_hits:
-            token_len = prompt_token_len
+        if self.enable_partial_hash_hits:
+            # The coordinator reserves lookahead from the original prompt length.
+            token_len = num_prompt_tokens
         else:
-            token_len = (
-                self._floor_to_cache_transfer_granularity(prompt_token_len)
-                if self._discard_partial_chunks
-                else prompt_token_len
-            )
+            token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
+            if len(self.cacheable_group_ids) != len(self.original_block_size):
+                # Private compressor state is rebuilt from a whole token page.
+                token_len = self._floor_to_cache_transfer_granularity(min(token_len, max(num_prompt_tokens - 1, 0)))
+            elif self._discard_partial_chunks or self.num_hash_lookahead_tokens:
+                token_len = self._floor_to_cache_transfer_granularity(token_len)
         if token_len < self.cache_transfer_granularity or num_computed_tokens >= token_len:
             return None
         if self.client is None or self.client.closed:
             self.client = LookupKeyClient(self.vllm_config)
+        kwargs = {}
+        if self.shared_mtp_lookahead is not None:
+            kwargs["draft_suffixes"] = draft_key_suffixes(request, self.hash_block_size, self.shared_mtp_lookahead)
         return self.client.lookup(
             token_len,
             request.block_hashes,
             self.kv_cache_group_ids,
             hbm_hit_tokens=num_computed_tokens,
+            **kwargs,
         )

@@ -147,10 +147,18 @@ def test_generic_uniform_spec_falls_back_to_default_grouping():
     assert set(result[0].layer_names) == {"layer.a", "layer.b"}
 
 
-@pytest.mark.parametrize("backend", ["memcache", "mooncake"])
-def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend):
+@pytest.mark.parametrize(
+    ("backend", "supported_backends", "error"),
+    [
+        ("memcache", ("memcache",), None),
+        ("mooncake", ("memcache", "mooncake"), None),
+        ("mooncake", ("memcache",), "requires the memcache backend"),
+        ("memcache", None, "requires an explicitly supported backend"),
+    ],
+)
+def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend, supported_backends, error):
     runtime = make_runtime()
-    runtime.model_config.hf_text_config = SimpleNamespace(model_type="glm5_next_text")
+    runtime.model_config.hf_text_config = SimpleNamespace(model_type="test_cache_reuse_model")
     runtime.cache_config = SimpleNamespace(
         num_gpu_blocks_override=None,
         prefix_cache_retention_interval=0,
@@ -172,8 +180,15 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend):
 
         groups = [KVCacheGroup.from_layers(make_layer_cache_configs(layers))]
     rules = {FullAttentionSpec: True}
-    monkeypatch.setattr(builder_module, "get_spec_reuse_rules", lambda _: rules)
-    monkeypatch.setattr(cache_planner, "get_spec_reuse_rules", lambda _: rules)
+    kwargs = {} if supported_backends is None else {"supported_backends": supported_backends}
+    policy = cache_planner.CacheReusePolicy(spec_reuse_rules=rules, **kwargs)
+    monkeypatch.setattr(builder_module, "get_cache_reuse_policy", lambda _: policy)
+    monkeypatch.setattr(cache_planner, "get_cache_reuse_policy", lambda _: policy)
+
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            builder._get_pool_bytes_per_block(runtime, groups)
+        return
 
     backing_bytes_per_block = builder._get_pool_bytes_per_block(runtime, groups)
     assert backing_bytes_per_block is not None and backing_bytes_per_block == 2 * spec.page_size_bytes

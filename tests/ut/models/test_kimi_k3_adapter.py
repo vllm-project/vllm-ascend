@@ -102,6 +102,16 @@ def test_kimi_moe_constructs_routed_gmm_projections(monkeypatch, use_latent_moe)
         output_transform.assert_not_called()
 
 
+def test_kimi_routed_overlap_uses_the_quantization_scheme_hook():
+    activation = torch.empty(3, 8, dtype=torch.bfloat16)
+    prepared = object()
+    scheme = SimpleNamespace(prepare_input_for_overlap=MagicMock(return_value=prepared))
+    projection = SimpleNamespace(quant_method=SimpleNamespace(quant_method=scheme))
+
+    assert kimi_k3.AscendKimiK3RoutedLinear.prepare_moe_overlap_input(projection, activation) is prepared
+    scheme.prepare_input_for_overlap.assert_called_once_with(projection, activation)
+
+
 @pytest.mark.parametrize("runtime_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
 @pytest.mark.parametrize("capturing", [False, True])
 @pytest.mark.parametrize("nz_layout", [False, True])
