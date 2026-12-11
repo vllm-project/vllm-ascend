@@ -1152,6 +1152,95 @@ class TestAscendSFAImpl(TestBase):
 
         self.impl = AscendSFAImpl(**self.impl_kwargs)
 
+    def test_tilelang_qsfa_prefill_is_opt_in_on_eager_pcp_producers(self):
+        config = self.impl.vllm_config
+        config.cache_config.cache_dtype = "fp8"
+        config.model_config.dtype = torch.bfloat16
+        config.model_config.hf_text_config = SimpleNamespace(num_hidden_layers=45, index_kpool=4, index_topk=2048)
+        kwargs = dict(self.impl_kwargs, num_heads=64, num_kv_heads=1, qk_rope_head_dim=0, kv_lora_rank=512)
+        with (
+            patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config", return_value=config),
+            patch("vllm_ascend.attention.sfa_v1.get_ascend_config", return_value=self.mock_ascend_config),
+            patch("vllm_ascend.attention.sfa_v1.get_tensor_model_parallel_world_size", return_value=1),
+            patch("vllm_ascend.attention.sfa_v1.kv_cache_dtype_str_to_dtype", return_value=torch.float8_e4m3fn),
+            patch("vllm_ascend.attention.sfa_v1.get_current_hardware_profile") as hardware,
+            patch("vllm_ascend.attention.sfa_v1.enable_sp", return_value=False),
+            patch.object(AscendSFAImpl, "_initialize_pcp_o_proj"),
+            patch("vllm_ascend.attention.sfa_v1.HAS_TILELANG", True),
+            patch("vllm_ascend.attention.sfa_v1.register_qsfa_prefill_warmup") as warmup,
+        ):
+            for role, pcp, eager, enabled, device, expected in (
+                ("P", 4, True, True, AscendDeviceType.A5, True),
+                ("P", 8, True, True, AscendDeviceType.A5, True),
+                ("P", 8, True, False, AscendDeviceType.A5, False),
+                ("P", 8, False, True, AscendDeviceType.A5, False),
+                ("P", 1, True, True, AscendDeviceType.A5, False),
+                ("P", 8, True, True, AscendDeviceType.A3, False),
+                ("D", 8, True, True, AscendDeviceType.A5, False),
+                ("PD", 8, True, True, AscendDeviceType.A5, False),
+                ("", 8, True, True, AscendDeviceType.A5, False),
+            ):
+                with self.subTest(role=role, pcp=pcp, eager=eager, enabled=enabled, device=device):
+                    config.kv_transfer_config = SimpleNamespace(is_kv_consumer="D" in role, is_kv_producer="P" in role)
+                    config.model_config.enforce_eager = eager
+                    config.parallel_config.tensor_parallel_size = 1
+                    config.parallel_config.data_parallel_size = 1
+                    config.parallel_config.prefill_context_parallel_size = pcp
+                    config.parallel_config.decode_context_parallel_size = 1
+                    self.mock_ascend_config.ascend_fusion_config.fusion_ops_tilelang_qsfa = enabled
+                    hardware.return_value = get_hardware_profile(device)
+                    warmup.reset_mock()
+                    impl = AscendSFAImpl(**kwargs)
+                    self.assertIs(impl.use_tilelang_qsfa_prefill, expected)
+                    if expected:
+                        warmup.assert_called_once_with(kwargs["scale"])
+                    else:
+                        warmup.assert_not_called()
+
+    @patch("vllm_ascend.attention.sfa_v1.DeviceOperator.execute_sparse_flash_attention_process")
+    @patch("vllm_ascend.attention.sfa_v1.run_qsfa_prefill")
+    def test_tilelang_qsfa_dispatches_only_pure_sharded_prefill(self, tilelang_qsfa, native_qsfa):
+        self.impl.use_tilelang_qsfa_prefill = True
+        self.impl.qk_rope_head_dim = 0
+        self.impl.enable_sparse_sfa_c8 = True
+        query = torch.empty(2, 64, 512)
+        cache = torch.empty(1, 128, 1, 528, dtype=torch.float8_e4m3fn)
+        indices = torch.empty(2, 1, 2051, dtype=torch.int32)
+        ends = torch.tensor([2], dtype=torch.int32)
+        lengths = torch.tensor([4096], dtype=torch.int32)
+        table = torch.zeros(1, 32, dtype=torch.int32)
+        for prefills, decodes, sharded, short, supported in (
+            (1, 0, True, False, True),
+            (1, 0, True, False, False),
+            (0, 2, True, False, True),
+            (1, 1, True, False, True),
+            (1, 0, False, False, True),
+            (1, 0, True, True, True),
+        ):
+            with self.subTest(prefills=prefills, decodes=decodes, sharded=sharded, short=short, supported=supported):
+                tilelang_qsfa.reset_mock()
+                native_qsfa.reset_mock()
+                tilelang_qsfa.return_value = query if supported else None
+                metadata = SimpleNamespace(
+                    block_size=128,
+                    block_table=table,
+                    num_prefills=prefills,
+                    num_decode_tokens=decodes,
+                    uses_pcp_sharded_layout=sharded,
+                    qsfa_short_prefill=short,
+                )
+                output = self.impl._execute_sparse_flash_attention_process(
+                    query, None, (cache,), indices, metadata, ends, lengths
+                )
+                eligible = prefills and not decodes and sharded and not short
+                self.assertEqual(tilelang_qsfa.call_count, int(bool(eligible)))
+                if eligible and supported:
+                    self.assertIs(output, query)
+                    native_qsfa.assert_not_called()
+                else:
+                    self.assertIs(output, native_qsfa.return_value)
+                    native_qsfa.assert_called_once()
+
     def test_custom_qsfa_dispatch_for_a3_glm_int8(self):
         config = self.impl.vllm_config
         impl_kwargs = dict(self.impl_kwargs, kv_lora_rank=512, qk_rope_head_dim=64, qk_head_dim=128)
