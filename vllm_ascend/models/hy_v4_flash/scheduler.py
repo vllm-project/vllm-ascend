@@ -8,7 +8,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 
-class _MooncakePrefixLookup:
+class _MooncakePrefixLookup(Scheduler):
     def _get_local_prefix_cache_hit(self, request, max_cache_hit_length=None):
         manager = self.kv_cache_manager
         coordinator = manager.coordinator

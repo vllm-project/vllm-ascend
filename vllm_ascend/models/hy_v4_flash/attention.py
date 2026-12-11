@@ -4,6 +4,7 @@
 
 import os
 from functools import lru_cache
+from typing import Any, cast
 
 import torch
 import torch_npu
@@ -92,6 +93,8 @@ def _prefill_output_gate_stream(device):
 
 class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
     supports_dcp = False
+    ops: Any
+    _decode_key_projection: torch.Tensor | None
 
     def __init__(self, vllm_config, config, layer_idx, prefix, *, reuse_target=False):
         super().__init__()
@@ -496,7 +499,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         q = q.reshape(-1, self.local_heads, self.nope_dim + self.rope_dim)
         if (
             full_prefill
-            and meta.query_start_loc[-1] == q.shape[0] > 0
+            and cast(FlashAttentionMetadata, meta).query_start_loc[-1] == q.shape[0] > 0
             and self.use_eager_prefill_rotary
             and HAS_TRITON
             and q.device.type == "npu"
@@ -730,7 +733,8 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         return self._read_index_rows(cache, table, block_size, logical, position_ndim)
 
     def _update_index_pool(self, cache, block_size, meta, keys, positions):
-        ratio = self.indexer.ratio
+        indexer = cast(FlashIndexPool, self.indexer)
+        ratio = indexer.ratio
         segments = []
         eager_prefill = self.use_cann_prefill and is_prefill_batch(meta)
         for request, seq_len in enumerate(meta.seq_lens):
@@ -756,17 +760,17 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             # factor table on a cache miss can add latency to a no-history batch.
             eager_prefill
             and any(past for _, _, past, _, _ in segments)
-            and self.indexer.use_eager_fp8_encoding
+            and indexer.use_eager_fp8_encoding
             and self.use_fp8_cache
             and ratio == 4
-            and self.indexer.rope_dim == 64
+            and indexer.rope_dim == 64
             and keys.shape[1] == INDEX_DIM == 128
             and keys.dtype is torch.bfloat16
             and keys.is_contiguous()
             and keys.device == cache.device == positions.device
             and positions.dtype == torch.int64
             and positions.ndim in (1, 2)
-            and (positions.ndim == 1 or (positions.shape[0] == 3 and self.indexer.sections))
+            and (positions.ndim == 1 or (positions.shape[0] == 3 and indexer.sections))
             and sum(count // ratio for _, _, _, _, count in segments) <= 4096
             and self.kv_storage_width % 8 == 0
             and cache.storage_offset() % 8 == 0
@@ -792,7 +796,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 positions.ndim,
                 segments,
             )
-            pooled = self.indexer.encode_keys(
+            pooled = indexer.encode_keys(
                 raw,
                 history_positions,
                 eager_prefill=True,
@@ -824,7 +828,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             if eager_prefill:
                 raw = raw_keys[0] if len(raw_keys) == 1 else torch.cat(raw_keys)
                 key_pos = key_positions[0] if len(key_positions) == 1 else torch.cat(key_positions, dim=-1)
-                pooled = self.indexer.encode_keys(
+                pooled = indexer.encode_keys(
                     raw,
                     key_pos,
                     eager_prefill=True,
@@ -832,7 +836,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                     position_start=first_new if shared else 0,
                 )
             else:
-                pooled = self.indexer.encode_keys(torch.cat(raw_keys), torch.cat(key_positions, dim=-1))
+                pooled = indexer.encode_keys(torch.cat(raw_keys), torch.cat(key_positions, dim=-1))
 
         offset = 0
         for request, first_token, _, _, rows in segments:
@@ -933,7 +937,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         return (packed, scale, q_scheme.dynamic_mx_quant_scale_alg, (query.output_size, kv.output_size)), None
 
     def _project_prefill_shared_input(self, hidden_states):
-        q_scheme, kv_scheme = self._prefill_shared_input_schemes
+        q_scheme, kv_scheme = cast(tuple[Any, Any], self._prefill_shared_input_schemes)
         query, kv = self.q_a_proj, self.kv_a_proj_with_mqa
         prepared = q_scheme.prepare_input_for_overlap(query, hidden_states)
         assert prepared is not None

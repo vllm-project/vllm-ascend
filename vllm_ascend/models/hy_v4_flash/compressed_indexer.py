@@ -45,6 +45,8 @@ def _encode_prefill_indexpool_fp8(vectors, *, output_dtype=torch.float32):
 
 
 class FlashIndexPool(nn.Module):
+    _decode_inverse_frequency: torch.Tensor | None
+    _decode_rope_axis: torch.Tensor | None
     metadata_layer_name: str | None = None
 
     def __init__(

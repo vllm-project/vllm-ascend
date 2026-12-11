@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from copy import copy
 from dataclasses import replace
 from functools import cache
+from typing import Any, cast
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
@@ -341,6 +342,9 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
 
 
 class AscendHYV4FlashModel(HYV4FlashModel):
+    config: Any
+    engram_hash: Any
+    _engram_prefetch_stream: Any
     decoder_layer_cls = AscendHYV4FlashDecoderLayer
     engram_cls = FlashEngram
     engram_hash_cls = FlashNgramHashState
@@ -503,9 +507,9 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                 index = self.engram_hash_indices[layer_index]
                 hidden = layer.hc_attn_layer.prepare_input(hidden)
                 if rows is None:
-                    hidden = layer.engram_layer(hidden, hashes[index])
+                    hidden = layer.engram_layer(hidden, cast(torch.Tensor, hashes)[index])
                 else:
-                    hidden = layer.engram_layer(hidden, hashes[index], embedding_rows=rows[index])
+                    hidden = layer.engram_layer(hidden, cast(torch.Tensor, hashes)[index], embedding_rows=rows[index])
             if pending is not None:
                 attention = layer._mega_mhc_boundary(
                     *pending,
@@ -554,7 +558,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                     tensor.record_stream(stream)
             outputs = {}
             for index, embedding in embeddings.items():
-                rows = embedding.prefetch_rows(hashes[index])
+                rows = embedding.prefetch_rows(cast(torch.Tensor, hashes)[index])
                 ready = torch.npu.Event()
                 ready.record(stream)
                 outputs[index] = (rows, ready)

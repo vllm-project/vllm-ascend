@@ -21,7 +21,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from abc import ABC, abstractmethod
-from typing import Generic
+from typing import Generic, cast
 
 import torch
 import torch_npu
@@ -42,6 +42,7 @@ from vllm_ascend.lora.fused_moe import (
 )
 from vllm_ascend.lora.quant_moe import validate_quant_moe_lora_activation_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
+    LocalExpertWeightMask,
     MoEAllGatherCombineMetadata,
     MoEAllToAllCombineMetadata,
     MoEMC2CombineMetadata,
@@ -465,7 +466,9 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
                 torch.float8_e4m3fn,
             )
             weight_dtype = torch.bfloat16 if bf16_combine else topk_weights.dtype
-            topk_weights = mask.apply(expert_map, topk_ids, topk_weights, dtype=weight_dtype)
+            topk_weights = cast(LocalExpertWeightMask, mask).apply(
+                expert_map, topk_ids, topk_weights, dtype=weight_dtype
+            )
         expert_tokens = expert_tokens.to(torch.int64)
         group_list_type = 1  # `count` mode
 

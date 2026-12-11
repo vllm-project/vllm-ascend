@@ -1090,8 +1090,6 @@ def gather_compact_c8_batch(cache, block_table, block_size, positions, queries_p
     Retain the single-request reader for unsupported layouts or oversized rows.
     Existing FP32 dequantization and the final BF16 store stay unchanged.
     """
-    from .fia_lengths import PackedC8KV
-
     queries, candidates = positions.shape
     values, mask = output
     if queries_per_request <= 0 or queries % queries_per_request or block_table.ndim != 2:

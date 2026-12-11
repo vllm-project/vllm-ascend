@@ -11,7 +11,7 @@ This branch uses upstream vLLM `9d86a6a39254f81fc16a0d45b6c1c4c6162f9d27` and th
 Install vLLM from that revision directly, then install the plugin.
 
 Use Python 3.12 and the native dependencies pinned by this revision's
-[requirements.txt](../../../requirements.txt) and A5 image. The aligned main
+[requirements.txt](https://github.com/vllm-project/vllm-ascend/blob/main/requirements.txt) and A5 image. The aligned main
 requires torch 2.13.0, torch-npu 2.13.0.post1 and triton-ascend 3.6.0.post2.
 CANN/HIXL and CANN transformer custom operators are external dependencies.
 Register torch-npu before probing Triton or loading RoPE kernels.
@@ -25,7 +25,7 @@ bash examples/hy4flash/start_hy4flash.sh /path/to/HY4-Flash --port 8100
 
 Set `HY4_MODEL_PATH` to supply the checkpoint when the positional argument is omitted.
 The launcher resolves its torch-npu entry point relative to the script. See the
-[PD launch examples](../../../examples/hy4flash/pd_118/README.md) for separate
+[PD launch examples](https://github.com/vllm-project/vllm-ascend/blob/28c4bb4c50ff3a51b12b4dbbb2f50d50172ee075/examples/hy4flash/pd_118/README.md) for separate
 Prefill and Decode services. Update model, source and CANN paths for your host.
 Mooncake's `kv_connector_extra_config.ascend_local_comm_res_path` must point
 to that host's per-device transport descriptors. Start the PD proxy separately.

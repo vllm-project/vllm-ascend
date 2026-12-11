@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterable
+from typing import cast
 from weakref import ref
 
 import torch
@@ -310,7 +311,7 @@ class DFlyAttention(AscendHYV4FlashAttention):
     def __init__(self, vllm_config, config, layer_idx, prefix):
         super().__init__(vllm_config, config, layer_idx, prefix, reuse_target=True)
         self.fuse_swa_q_norm = is_950() and hasattr(torch.ops.npu, "npu_rms_norm_dynamic_mx_quant")
-        self.target_attention = None
+        self.target_attention = cast(ref[AscendHYV4FlashAttention], None)
         self.context = None
         self._decode_index_constants = {}
         self.post_proj_norm = (
@@ -424,7 +425,7 @@ class DFlyLayer(HYV4DecoderLayer):
         self.input_layernorm = RMSNorm(hidden, eps)
         self.post_attention_layernorm = RMSNorm(hidden, eps)
         self.self_attn = DFlyAttention(vllm_config, config, index, f"{prefix}.self_attn")
-        self.mlp = None
+        self.mlp = cast(nn.Module, None)
 
     def _forward_normal(self, positions, hidden_states, residual):
         if residual is None:

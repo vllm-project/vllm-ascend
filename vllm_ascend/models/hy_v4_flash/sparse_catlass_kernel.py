@@ -11,6 +11,7 @@
 
 import builtins
 from dataclasses import dataclass
+from typing import Any
 
 import catlass.tla as tla
 import torch
@@ -533,9 +534,9 @@ def _single_query_insert_nz(dst, src, rows, dst_rows, src_rows, cols):
 
 _DECODE_CHUNK_ROWS = 16
 NPU_ARCH = "--npu-arch 3510"
-_EXECUTOR_CACHE = {}
+_EXECUTOR_CACHE: dict[tuple[Any, ...], Any] = {}
 _EXECUTOR_CACHE_LIMIT = 16
-_DEV_PROP = {}
+_DEV_PROP: dict[str, int] = {}
 
 
 def _cube_cores(device):

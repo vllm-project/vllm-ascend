@@ -107,7 +107,7 @@ def validate_packed_cache_layout(config: KVCacheConfig, specs: dict[str, KVCache
     sizes = {descriptor.size for descriptor in config.kv_cache_tensors}
     if len(sizes) != 1:
         raise ValueError("HY4 packed KV cache requires one shared backing allocation.")
-    seen = set()
+    seen: set[str] = set()
     for tensor in config.kv_cache_tensors:
         names = set(tensor.layers)
         if not names or len(names) != len(tensor.layers) or names & seen or not names <= specs.keys():

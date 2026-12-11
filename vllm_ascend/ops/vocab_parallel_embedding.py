@@ -19,6 +19,7 @@
 from dataclasses import dataclass
 from enum import Enum, auto
 from math import lcm
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -305,7 +306,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         self.update_param_tp_status()
 
     # A model can provide a lookup for standard vocabulary shards.
-    sharded_lookup = None
+    sharded_lookup: Any = None
 
     def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
         """Publish the padded batch length for lookup outside model forward."""

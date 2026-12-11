@@ -6,7 +6,7 @@ import ctypes
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.config import CUDAGraphMode
@@ -34,6 +34,7 @@ from .engram_kernels import (
     scatter_engram_rows,
     try_gather_decode_engram_rows,
 )
+from .prefill import HY4PrefillInputs
 from .rope import Hy4PrefillRopeState, has_prefill_rope_row, prefill_rope_position
 from .sparse_catlass import validate_backend as validate_catlass_backend
 
@@ -387,6 +388,8 @@ def try_prepare_target_embeddings(state, scheduled_encoder_inputs, input_batch, 
 
 
 class FlashAclGraphManager(ModelAclGraphManager):
+    graphs: dict[Any, Any]
+
     def capture(self, model, model_state, *args, **kwargs):
         super().capture(model, model_state, *args, **kwargs)
         self._short_graphs = {}
@@ -688,6 +691,9 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None, *, executor
 
 
 class FlashModelState(AscendModelState):
+    rope_state: Any
+    _prefill_vocab_embedding: Any
+    _graph_hashes: Any
     aclgraph_manager_cls = FlashAclGraphManager
 
     def __init__(self, vllm_config, model, encoder_cache, device):
@@ -775,7 +781,7 @@ class FlashModelState(AscendModelState):
         return None
 
     def _prepare_prefill_inputs(self, input_batch: "AscendInputBatch", req_states):
-        prefill = input_batch.prepared_prefill
+        prefill = cast(HY4PrefillInputs, input_batch.prepared_prefill)
         rope_positions = prefill.rope_positions if prefill is not None else None
         if rope_positions is None:
             inputs = super().prepare_inputs(input_batch, req_states)
@@ -921,7 +927,7 @@ class FlashModelState(AscendModelState):
         input_ids = input_batch.input_ids[:num_tokens]
         self.execute_mm_encoder(scheduled_encoder_inputs)
         mm_embeds, is_mm_embed = self.gather_mm_embeddings(input_batch)
-        prefill = input_batch.prepared_prefill
+        prefill = cast(HY4PrefillInputs, input_batch.prepared_prefill)
         indices = prefill.vocab_indices if prefill is not None else None
         needs_mm_token_mask = is_mm_embed is not None and getattr(self.model, "_has_oov_mm_tokens", False)
         if indices is not None and not mm_embeds and not needs_mm_token_mask:

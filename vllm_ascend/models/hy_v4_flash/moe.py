@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import Any
+
 import torch
 import torch_npu
 from vllm import envs
@@ -21,7 +23,7 @@ from .config import uses_eager_prefill_fusions, uses_prefill_ops
 ROUTER_TILE_ROWS = 64
 
 
-class _RouterWeightPreparation:
+class _RouterWeightPreparation(UnquantizedLinearMethod):
     def process_weights_after_loading(self, layer):
         weight_fp32 = layer.weight.detach()
         weight_bf16 = weight_fp32.to(torch.bfloat16).contiguous()
@@ -42,6 +44,7 @@ class _AscendFlashRouterLinearMethod(_RouterWeightPreparation, AscendUnquantized
 
 
 class FlashGateLinear(GateLinear):
+    quant_method: Any
     metadata_layer_name: str | None = None
     mixed_serving = False
 

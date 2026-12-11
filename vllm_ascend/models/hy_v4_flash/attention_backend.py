@@ -3,7 +3,7 @@
 """Paged MLA execution and attention backend registration for HY4 Flash on Ascend."""
 
 from functools import partial
-from typing import ClassVar
+from typing import Any, ClassVar, cast
 
 import torch
 from vllm.config.cache import CacheDType
@@ -244,7 +244,7 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                     )
         if index_stream is not None:
             main_stream.wait_stream(index_stream)
-            for projection in projected_index:
+            for projection in cast(tuple[torch.Tensor, ...], projected_index):
                 projection.record_stream(main_stream)
         return _attend_eager(
             layer,
@@ -507,7 +507,7 @@ def _attend_eager(
     reuse_output=False,
     index_projections=None,
 ):
-    parts = [] if reuse_output else None
+    parts: list[torch.Tensor] | None = [] if reuse_output else None
 
     def write_output(start, stop, value):
         value = value.reshape_as(out[start:stop])
@@ -658,7 +658,7 @@ def _attend_eager(
             # Every query has a complete window, one row wider in history
             # than the preceding query. Use overlapping views of the gather.
             selected = shared_positions.unfold(0, layer.window, 1)
-            kv_selected = shared_kv.unfold(0, layer.window, 1).transpose(1, 2)
+            kv_selected = cast(torch.Tensor, shared_kv).unfold(0, layer.window, 1).transpose(1, 2)
             if snapshot is not None:
                 snapshot[start:stop, : layer.window].copy_(selected)
             value = layer._attend_decoded(query[start:stop], selected, kv_selected, wv, token_start=start)
@@ -742,7 +742,7 @@ def _attend_eager(
                     q_index, w_index = index_query[lo:hi], index_weight[lo:hi]
                     c8_rows = min(compressed_indexer.C8_BATCH_ROWS, (loop_stop - lo) // chunk * chunk)
                     if lo < li_c8_end:
-                        selected = li_c8_selected[lo - li_c8_start : hi - li_c8_start]
+                        selected = cast(torch.Tensor, li_c8_selected)[lo - li_c8_start : hi - li_c8_start]
                     elif (
                         use_c8_indexer
                         and hi - lo == QUERY_CHUNK
@@ -767,7 +767,7 @@ def _attend_eager(
                         )
                         logger.info_once("HYV4 Prefill uses the CANN C8 Lightning Indexer.")
                         if use_cann_sparse:
-                            sparse_prefill.rows.append(selected)
+                            cast(_SparsePrefillAttention, sparse_prefill).rows.append(selected)
                             processed_until = end
                             continue
                         # Ordinary attention consumes the same candidates a query tile at a time.
@@ -806,7 +806,7 @@ def _attend_eager(
                                 tail=tail,
                                 tp_shard=layer.shard_prefill_li and all_prefill,
                             )
-                            sparse_prefill.rows.append(selected)
+                            cast(_SparsePrefillAttention, sparse_prefill).rows.append(selected)
                             processed_until = end
                             continue
                         selected = compressed_indexer.select(
@@ -838,7 +838,7 @@ def _attend_eager(
                     visible = torch.arange(visible_len, device=hidden.device)
                     selected = visible.expand(hi - lo, -1).masked_fill(visible > logical[:, None], -1)
                 if use_cann_sparse:
-                    sparse_prefill.rows.append(selected)
+                    cast(_SparsePrefillAttention, sparse_prefill).rows.append(selected)
                     continue
                 if fuse_sparse_prefill:
                     scores, kv_selected = layer.ops.gather_c8_qk(query[lo:hi], cache, block_table, block_size, selected)
@@ -855,7 +855,7 @@ def _attend_eager(
                 kv_selected,
                 wv,
                 scores=scores,
-                query_fp32=prefill_query[lo - start : hi - start] if reuse_window else None,
+                query_fp32=cast(torch.Tensor, prefill_query)[lo - start : hi - start] if reuse_window else None,
                 fuse_prefill_logits=early_fusion and reuse_window,
                 token_start=lo,
             )
@@ -1022,7 +1022,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         # Cache only read-only tensors within this forward and stream.
         context = get_forward_context()
         stream = torch.npu.current_stream(query.device).npu_stream
-        key = (id(meta), num_tokens, query.device, stream)
+        key: tuple[Any, ...] = (id(meta), num_tokens, query.device, stream)
         geometry = context.additional_kwargs.setdefault("hy4_decode_geometry", {}).setdefault(key, {})
     layout = geometry.get("logical")
     if layout is None:
@@ -1309,7 +1309,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         batched_selected = torch.stack(per_request)
     if batch_sparse:
         logger.info_once("HYV4 Flash gathers sparse Decode C8 cache rows for the whole rank with CANN.")
-        selected = batched_selected
+        selected = cast(torch.Tensor, batched_selected)
         if snapshot is not None:
             snapshot[:num_tokens, : selected.shape[-1]].copy_(selected.flatten(0, 1))
         context = _compact_c8_context(

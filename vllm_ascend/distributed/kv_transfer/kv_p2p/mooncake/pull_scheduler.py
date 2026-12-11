@@ -562,7 +562,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                 return False
         return True
 
-    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
+    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
         params = request.kv_transfer_params
         if (
             params

@@ -3,6 +3,7 @@
 """HY4 Flash attention ops."""
 
 from functools import lru_cache
+from typing import TypeGuard
 
 import torch
 import torch_npu
@@ -15,7 +16,7 @@ from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 from . import cache, indexpool_ops
-from .attention_metadata import PackedC8KV
+from .attention_metadata import FlashAttentionMetadata, PackedC8KV
 from .config import uses_decode_fusions as uses_decode_fusions
 
 gather_c8_qk = cache.gather_c8_qk
@@ -295,12 +296,12 @@ def expand_decode_candidates(groups, visible):
     return output
 
 
-def is_prefill_batch(batch):
+def is_prefill_batch(batch: FlashAttentionMetadata | None) -> TypeGuard[FlashAttentionMetadata]:
     """Pure prefill requires a known flag for every request in this batch."""
     return batch is not None and bool(batch.prefill_reqs) and all(batch.prefill_reqs)
 
 
-def is_decode_batch(batch):
+def is_decode_batch(batch: FlashAttentionMetadata | None) -> TypeGuard[FlashAttentionMetadata]:
     return batch is not None and bool(batch.prefill_reqs) and not any(batch.prefill_reqs)
 
 

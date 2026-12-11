@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from copy import copy
-from typing import NamedTuple
+from typing import Any, NamedTuple, cast
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
@@ -434,8 +434,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
             self.model.layers,
             self.index_layers,
             self.kv_layers,
-            self.query_block_tables,
-            self.query_indices,
+            cast(list[torch.Tensor], self.query_block_tables),
+            cast(list[torch.Tensor], self.query_indices),
             strict=True,
         ):
             current = target_metadata[source.layer_name].block_table if num_reqs else None
@@ -608,7 +608,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
         self._prepare_query(inputs, num_reqs, padded_batch)
         metadata = self._query_attention_state(desc, num_reqs, attn_metadata)
         if desc.cg_mode == CUDAGraphMode.FULL:
-            manager.run_fullgraph(desc)
+            cast(Any, manager).run_fullgraph(desc)
             logger.info_once("FULL ACLGraph replay is active for HYV4 Flash DFly draft (%d requests).", padded_batch)
         else:
             self._run_query_model(desc.num_tokens, metadata, desc.cg_mode)

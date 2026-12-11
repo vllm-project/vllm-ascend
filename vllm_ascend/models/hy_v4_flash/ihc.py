@@ -3,6 +3,7 @@
 """HY4 Flash ihc."""
 
 from functools import cache
+from typing import cast
 
 import torch
 import torch_npu
@@ -373,9 +374,9 @@ def _inverse_rms(
         if precise:
             means.extend(row.mean(-1, keepdim=True) for row in squares[start:stop].split(1, dim=0))
         else:
-            means.append(default[start:stop])
+            means.append(cast(torch.Tensor, default)[start:stop])
     if has_padding:
-        means.append(default[max(0, batch.query_start_loc[-1] - row_offset) :])
+        means.append(cast(torch.Tensor, default)[max(0, batch.query_start_loc[-1] - row_offset) :])
     return (torch.cat(means, dim=0) + eps).rsqrt()
 
 
@@ -736,6 +737,7 @@ class FlashHCLayer(HYV4HCLayer):
 
 
 class FlashHCHeadLayer(HYV4HCHeadLayer):
+    _native_head_phi: torch.Tensor | None
     metadata_layer_name: str | None = None
 
     def __init__(self, *args, **kwargs):

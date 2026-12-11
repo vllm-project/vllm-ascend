@@ -74,7 +74,7 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
         transfer_block_ids_by_spec: dict[
             str,
             dict[
-                tuple[int, int, tuple[tuple[int, ...], ...], int, tuple[int, ...]],
+                tuple[int, int, int, tuple[tuple[int, ...], ...], int, tuple[int, ...]],
                 list[tuple[int, list[int], list[int]]],
             ],
         ] = {}
