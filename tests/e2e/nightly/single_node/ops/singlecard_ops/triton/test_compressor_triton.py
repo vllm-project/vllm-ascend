@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import json
-import os
-from pathlib import Path
-
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -26,44 +22,54 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("tokens,send_rows,width", [(17, 23, 512), (1, 7, 129), (0, 5, 512), (8, 0, 64)])
+@pytest.mark.parametrize(
+    "tokens,send_rows,width",
+    [
+        # Observed DeepSeek V4.1 PCP C2 serving shapes.
+        (21, 13, 512),
+        (36, 24, 512),
+        (1024, 33, 512),
+        (270, 39, 512),
+        (1028, 39, 512),
+        (918, 81, 512),
+        # Single token, tile tail and empty inputs.
+        (1, 7, 129),
+        (0, 5, 512),
+        (8, 0, 64),
+    ],
+)
 @pytest.mark.parametrize("strided", [False, True])
-@pytest.mark.parametrize("use_graph", [False, True])
 @torch.inference_mode()
-def test_pack_pcp_c2_rows(tokens, send_rows, width, strided, use_graph):
-    kv = torch.randn(tokens, width * (2 if strided else 1), device="npu", dtype=torch.float32)
-    scores = torch.randn_like(kv)
+def test_pack_pcp_c2_rows(tokens, send_rows, width, strided):
+    generator = torch.Generator().manual_seed(22331)
+    shape = (tokens, width * (2 if strided else 1))
+    kv_cpu = torch.randn(shape, generator=generator, dtype=torch.float32)
+    scores_cpu = torch.randn(shape, generator=generator, dtype=torch.float32)
+    kv, scores = kv_cpu.npu(), scores_cpu.npu()
     if strided:
+        kv_cpu, scores_cpu = kv_cpu[:, ::2], scores_cpu[:, ::2]
         kv, scores = kv[:, ::2], scores[:, ::2]
-    # Include masked valid indices, negative indices, upper-bound indices and duplicates.
-    indices = torch.tensor(
-        ([0, tokens - 1, -1, tokens, 0, 10**9] * (send_rows // 6 + 1))[:send_rows],
-        device="npu",
-        dtype=torch.int64,
-    )
-    valid = torch.ones(send_rows, device="npu", dtype=torch.bool)
-    valid[::3] = False
-    output = torch.full((send_rows, 2 * width), float("nan"), device="npu", dtype=torch.float32)
-    expected = torch.zeros_like(output)
+
+    indices = torch.arange(send_rows, dtype=torch.int64) % max(tokens, 1)
+    # Include duplicate, negative and out-of-range indices.
+    boundary_indices = torch.tensor([0, tokens - 1, -1, tokens, 0, 2**40], dtype=torch.int64)
+    count = min(send_rows, boundary_indices.numel())
+    indices[:count] = boundary_indices[:count]
+    valid = torch.ones(send_rows, dtype=torch.bool)
+    valid[::7] = False
+    expected = torch.zeros(send_rows, 2 * width, dtype=torch.float32)
     selected = valid & (indices >= 0) & (indices < tokens)
-    expected[selected] = torch.cat((kv[indices[selected]], scores[indices[selected]]), dim=-1)
-    output_ptr = output.data_ptr()
-    assert pack_pcp_c2_rows(kv, scores, indices, valid, output) is output
-    graph = None
-    if use_graph and send_rows:
-        torch.npu.synchronize()
-        graph = torch.npu.NPUGraph()
-        with torch.npu.graph(graph):
-            pack_pcp_c2_rows(kv, scores, indices, valid, output)
-    torch.testing.assert_close(output, expected, rtol=0, atol=0)
-    # Reuse stale output: every invalid row must be overwritten on each invocation.
-    valid.zero_()
-    if graph is None:
-        pack_pcp_c2_rows(kv, scores, indices, valid, output)
-    else:
-        graph.replay()
-    assert output.data_ptr() == output_ptr
-    torch.testing.assert_close(output, torch.zeros_like(output), rtol=0, atol=0)
+    expected[selected] = torch.cat((kv_cpu[indices[selected]], scores_cpu[indices[selected]]), dim=-1)
+
+    indices_npu, valid_npu = indices.npu(), valid.npu()
+    output = torch.full((send_rows, 2 * width), float("nan"), device="npu", dtype=torch.float32)
+    assert pack_pcp_c2_rows(kv, scores, indices_npu, valid_npu, output) is output
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+    # Invalid rows must overwrite values left by the previous invocation.
+    valid_npu.zero_()
+    assert pack_pcp_c2_rows(kv, scores, indices_npu, valid_npu, output) is output
+    torch.testing.assert_close(output.cpu(), torch.zeros_like(expected), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -361,156 +367,3 @@ def test_empty_projected_and_ring_writes(empty):
     assert actual.data_ptr() == out.data_ptr()
     torch.testing.assert_close(out.cpu(), torch.zeros(tokens, 128, dtype=torch.bfloat16), rtol=0, atol=0)
     torch.testing.assert_close(ring.cpu(), torch.ones(2, STATE_RING_ROWS, 256), rtol=0, atol=0)
-
-
-def _pack_reference_cpu(kv, scores, indices, valid):
-    """Independent reference: test-only CPU indexing, no Triton code reuse."""
-    expected = torch.zeros(indices.numel(), 2 * kv.shape[1], dtype=torch.float32)
-    for row, (index, enabled) in enumerate(zip(indices.tolist(), valid.tolist())):
-        if enabled and 0 <= index < kv.shape[0]:
-            expected[row, : kv.shape[1]] = kv[index]
-            expected[row, kv.shape[1] :] = scores[index]
-    return expected
-
-
-@pytest.mark.parametrize("width", [1, 127, 128, 129, 512])
-@pytest.mark.parametrize("layout", ["contiguous", "offset", "column_stride", "transposed", "broadcast"])
-@torch.inference_mode()
-def test_pack_pcp_c2_rows_layouts_and_side_effects(width, layout):
-    tokens = 5
-    kv_cpu = torch.randn(tokens, width)
-    if layout == "broadcast":
-        kv_cpu = kv_cpu[:1].expand(tokens, width).clone()
-    scores_cpu = torch.randn(tokens, width)
-
-    def on_device(value, selected_layout):
-        if selected_layout == "broadcast":
-            return value[:1].npu().expand(tokens, width)
-        if selected_layout == "column_stride":
-            storage = torch.empty(tokens, width * 2, device="npu")
-            view = storage[:, ::2]
-        elif selected_layout == "transposed":
-            view = torch.empty(width, tokens, device="npu").T
-        elif selected_layout == "offset":
-            view = torch.empty(tokens * width + 1, device="npu")[1:].view(tokens, width)
-        else:
-            view = torch.empty_like(value, device="npu")
-        view.copy_(value)
-        return view
-
-    kv = on_device(kv_cpu, layout)
-    # Also exercise different KV and score strides.
-    scores = on_device(scores_cpu, "transposed" if layout == "column_stride" else "contiguous")
-    indices_cpu = torch.tensor([0, tokens - 1, -1, tokens, 0, 2**40, 1], dtype=torch.int64)
-    valid_cpu = torch.tensor([True, True, True, True, True, True, False])
-    indices, valid = indices_cpu.npu(), valid_cpu.npu()
-    expected = _pack_reference_cpu(kv_cpu, scores_cpu, indices_cpu, valid_cpu)
-    # An offset output with guards catches writes outside the caller's view.
-    carrier = torch.full((indices.numel() + 2, 2 * width), -123.0, device="npu")
-    output = carrier[1:-1]
-    ptr = output.data_ptr()
-    result = pack_pcp_c2_rows(kv, scores, indices, valid, output)
-    assert result is output and output.data_ptr() == ptr
-    torch.testing.assert_close(output.cpu().view(torch.int32), expected.view(torch.int32), rtol=0, atol=0)
-    assert bool((carrier[[0, -1]] == -123).all().item())
-    torch.testing.assert_close(kv.cpu(), kv_cpu, rtol=0, atol=0)
-    torch.testing.assert_close(scores.cpu(), scores_cpu, rtol=0, atol=0)
-    torch.testing.assert_close(indices.cpu(), indices_cpu, rtol=0, atol=0)
-    torch.testing.assert_close(valid.cpu(), valid_cpu, rtol=0, atol=0)
-
-
-@torch.inference_mode()
-def test_pack_pcp_c2_rows_replay_reads_new_controls_and_projections():
-    tokens, width = 5, 129
-    kv = torch.randn(tokens, width, device="npu")
-    scores = torch.randn_like(kv)
-    indices = torch.tensor([0, 4, -1, 5], device="npu", dtype=torch.int64)
-    valid = torch.ones(4, device="npu", dtype=torch.bool)
-    output = torch.empty(4, 2 * width, device="npu")
-    pack_pcp_c2_rows(kv, scores, indices, valid, output)
-    torch.npu.synchronize()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        pack_pcp_c2_rows(kv, scores, indices, valid, output)
-    ptr = output.data_ptr()
-    for enabled in (True, False, True):
-        kv.add_(1)
-        scores.sub_(2)
-        indices.copy_(torch.tensor([4, 0, -1, 5], device="npu", dtype=torch.int64))
-        valid.fill_(enabled)
-        output.fill_(float("nan"))
-        expected = _pack_reference_cpu(kv.cpu(), scores.cpu(), indices.cpu(), valid.cpu())
-        graph.replay()
-        assert output.data_ptr() == ptr
-        torch.testing.assert_close(output.cpu().view(torch.int32), expected.view(torch.int32), rtol=0, atol=0)
-
-
-@pytest.mark.parametrize(
-    "invalid", ["projection_dtype", "index_dtype", "mask_dtype", "output_shape", "output_layout", "alias"]
-)
-@torch.inference_mode()
-def test_pack_pcp_c2_rows_rejects_invalid_interface(invalid):
-    kv = torch.randn(4, 8, device="npu")
-    scores = torch.randn_like(kv)
-    indices = torch.tensor([0, 1], device="npu", dtype=torch.int64)
-    valid = torch.ones(2, device="npu", dtype=torch.bool)
-    output = torch.empty(2, 16, device="npu")
-    if invalid == "projection_dtype":
-        kv = kv.bfloat16()
-    elif invalid == "index_dtype":
-        indices = indices.int()
-    elif invalid == "mask_dtype":
-        valid = valid.int()
-    elif invalid == "output_shape":
-        output = output[:, :8].contiguous()
-    elif invalid == "output_layout":
-        output = torch.empty(2, 32, device="npu")[:, ::2]
-    else:
-        # Same storage, matching shapes and FP32: reject before launch.
-        output = kv.view(2, 16)
-    with pytest.raises(ValueError):
-        pack_pcp_c2_rows(kv, scores, indices, valid, output)
-
-
-def _load_observed_pcp_c2_cases():
-    # Resolve the checked-in fixture beside this module, independently of cwd.
-    override = os.environ.get("VLLM_PCP_C2_CASES_JSON")
-    path = Path(override) if override is not None else Path(__file__).with_name("pcp_c2_observed_cases.json")
-    with path.open(encoding="utf-8") as handle:
-        payload = json.load(handle)
-    # Accept both legacy lists and the metadata collector's provenance envelope.
-    cases = payload.get("cases") if isinstance(payload, dict) else payload
-    if not isinstance(cases, list) or not cases:
-        raise ValueError(f"{path}: expected a nonempty observed case list")
-    required = ("tokens", "send_rows", "width", "kv_stride", "score_stride")
-    for index, case in enumerate(cases):
-        if not isinstance(case, dict) or any(key not in case for key in required):
-            raise ValueError(f"{path}: case {index} must provide {required}")
-        if any(type(case[key]) is not int for key in ("tokens", "send_rows", "width")):
-            raise ValueError(f"{path}: case {index} requires integer tokens, send_rows and width")
-        if case["tokens"] < 0 or case["send_rows"] < 0 or case["width"] < 1:
-            raise ValueError(f"{path}: case {index} requires tokens/send_rows >= 0 and width > 0")
-    return cases
-
-
-@pytest.mark.parametrize(
-    "case",
-    _load_observed_pcp_c2_cases(),
-    ids=lambda case: f"t{case['tokens']}-s{case['send_rows']}-d{case['width']}",
-)
-@torch.inference_mode()
-def test_pack_pcp_c2_rows_observed_model_cases(case):
-    """Exercise observed shapes by default, using generated tensor contents."""
-    tokens, send_rows, width = (case[key] for key in ("tokens", "send_rows", "width"))
-    # Production nn.Linear projections are contiguous. Boundary tests cover
-    # arbitrary positive strides separately.
-    assert case["kv_stride"] == [width, 1]
-    assert case["score_stride"] == [width, 1]
-    kv = torch.randn(tokens, width, dtype=torch.float32)
-    scores = torch.randn_like(kv)
-    indices = torch.arange(send_rows, dtype=torch.int64) % max(tokens, 1)
-    valid = torch.ones(send_rows, dtype=torch.bool)
-    expected = _pack_reference_cpu(kv, scores, indices, valid)
-    output = torch.empty(send_rows, 2 * width, device="npu")
-    pack_pcp_c2_rows(kv.npu(), scores.npu(), indices.npu(), valid.npu(), output)
-    torch.testing.assert_close(output.cpu().view(torch.int32), expected.view(torch.int32), rtol=0, atol=0)

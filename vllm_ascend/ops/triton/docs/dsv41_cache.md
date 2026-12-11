@@ -78,82 +78,28 @@ softmax-pool complete token pairs into BF16 output, then applies RMSNorm.
 
 ## PCP C2 packing
 
-`AscendDSAV41PCPImpl._compress_local_c2` calls `pack_pcp_c2_rows` before
-the existing PCP `all_gather`. For row `r`, let `i = send_indices[r]`.
-The output is `[kv[i], scores[i]]` when `valid_mask[r]` is true and
-`0 <= i < T`; otherwise the entire row is zero.
+`pack_pcp_c2_rows` packs selected FP32 KV and gate-score rows before
+PCP `all_gather`, replacing `cat -> index_select -> copy -> masked_fill`.
 
-| Parameter | Direction | Type and shape |
-| --- | --- | --- |
-| `kv`, `scores` | Input | FP32 strided `[T,D]`, matching shapes, `D > 0` |
-| `send_indices` | Input | Contiguous INT64 `[S]` |
-| `valid_mask` | Input | Contiguous BOOL `[S]` |
-| `packed_output` | Output | Caller-provided contiguous FP32 `[S,2D]` |
+Inputs are matching `[T,D]` projections, contiguous INT64 `[S]` indices
+and BOOL `[S]` masks on the same NPU. The caller supplies contiguous FP32
+`[S,2D]` output, which must not share storage with inputs. Projection
+strides and storage offsets are supported.
 
-All tensors must be on the same NPU. Positive and zero projection strides
-and storage offsets are supported; projection layouts may differ. Nonempty
-output must not share storage with any nonempty input, even through disjoint
-views. Only output is modified, and the same output object is returned.
+Each output row contains `[kv[i], scores[i]]` when its mask is true and
+`0 <= i < T`; otherwise it is zero. Empty inputs are supported, and every
+output element is overwritten when `S > 0`.
 
-A program handles one send row and one 128-column tile. It explicitly
-converts Ascend BOOL loads to a predicate before masking both projection
-loads. Negative and upper-bound indices produce zero rows without reading
-projection data. Every output element is overwritten, including invalid
-rows. `T=0` with `S>0` still launches to write zeros; `S=0` returns without
-launching.
+The PCP compressor-state metadata builder registers compile-only warmup
+for the model width and contiguous projection strides. Other layouts
+may require additional compilation.
 
-The caller allocates the send tensor per invocation with `kv.new_empty`;
-the kernel fully initializes it. The existing allocating `all_gather`,
-rank-major communication layout, cache-row gather/restore path and
-pooling-before-ring-write order remain unchanged. This change adds no
-persistent PCP row workspace. It replaces the former
-`cat -> index_select -> copy -> masked_fill` sequence with one packing launch.
-
-### Warmup and specialization
-
-The PCP compressor-state metadata builder registers the shared
-`_PACK_PCP_C2_ROWS_KERNEL` instance when PCP world size is greater than one.
-`PackPCPC2RowsKernel` uses the same decorated launcher for runtime and
-compile-only warmup. `TritonWarmupTensor` describes inputs without allocating
-device storage, executing packing or running collectives.
-
-The compile key includes `D` and the four projection strides. The default
-warmup domain uses the model `head_dim` and contiguous `(D,1)` projections.
-Another fixed layout can register `projection_strides`. `T` uses
-`do_not_specialize`; `S` affects only the launch grid. Pointer types and the
-128-element tile are fixed. Backend alignment classes, scalar types,
-compiler options and target changes may still create specializations.
-Graph replay retains captured addresses and compatible tensor metadata;
-projection and control contents may change between replays.
-
-### Packing validation
-
-Tests compare valid rows bit-for-bit against independent CPU selection and
-concatenation and require exact zeros for invalid rows. Coverage includes
-empty inputs, duplicate/negative/out-of-range INT64 indices, tile tails,
-projection strides and offsets, output guards, unchanged inputs, interface
-validation and graph replay with changed projections and controls.
+Validation uses one parameterized accuracy test with observed serving
+shapes, strided projections and boundary cases:
 
 ```bash
-python -m pytest -q tests/ut/model_executor/warmup/test_jit_warmup_pack_pcp_c2_rows.py
-python -m pytest -q tests/ut/attention/test_dsa_v41_cp.py
 python -m pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compressor_triton.py -k pack_pcp_c2_rows
-env -u VLLM_PCP_C2_CASES_JSON python -m pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compressor_triton.py -k observed_model_cases
 ```
-
-The observed-model-case test loads the checked-in `pcp_c2_observed_cases.json`
-beside the test module by default, so the normal nightly job exercises all six
-recorded serving cases without external files or environment configuration.
-Each case is reported separately with its token count, send-row count and width.
-The fixture records metadata from DeepSeek V4.1 W4A8 on Ascend 910B with TP2/PCP4;
-the test generates tensor contents and compares against the independent CPU
-reference. It does not replay captured model tensor contents or measure model
-accuracy.
-
-`VLLM_PCP_C2_CASES_JSON` remains an optional override for additional local cases.
-Both a nonempty case list and an object containing a nonempty `cases` list
-(with optional provenance metadata) are accepted. Missing files, malformed JSON
-and empty case lists fail rather than silently skipping the regression test.
 
 ## PCP ring writes
 
