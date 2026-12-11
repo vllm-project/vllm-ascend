@@ -962,6 +962,15 @@ class NPUModelRunner(GPUModelRunner):
         skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(self.vllm_config) and not requires_lmhead_dp_sync(
             self.vllm_config
         )
+        # Without DP coordination an idle replica sees only its own skip vote.
+        # Qwen C4 MTP experts must join the same collectives as the active replica.
+        if (
+            skip_dp_metadata_sync
+            and getattr(scheduler_output, "skip_drafts", False)
+            and getattr(self.model_state, "requires_dp_mtp_participation", False) is True
+        ):
+            scheduler_output.skip_drafts = False
+            logger.info_once("Qwen MXFP4 Decode keeps MTP active across uncoordinated expert-parallel replicas.")
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True

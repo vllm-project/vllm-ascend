@@ -81,6 +81,13 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         # A one-token prompt extension still needs Union attention on the original BF16 K/V.
         if vllm_config.cache_config.cache_dtype == "mxfp4":
             self.prepare_prefill_dispatch = prepare_c4_prefill_dispatch
+            parallel = vllm_config.parallel_config
+            self.requires_dp_mtp_participation = (
+                getattr(vllm_config.kv_transfer_config, "kv_role", None) == "kv_consumer"
+                and getattr(vllm_config.speculative_config, "method", None) == "mtp"
+                and parallel.data_parallel_size > 1
+                and parallel.enable_expert_parallel
+            )
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs
