@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
 
@@ -153,17 +154,8 @@ def bare_worker(coord, db, store, kv_role="kv_both"):
     return worker
 
 
-@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="legacy EAGLE drop is specific to vLLM 0.34.0")
-@pytest.mark.parametrize(
-    "kv_role, prompt_length, expected_hit",
-    [
-        pytest.param("kv_producer", 21, 20, id="prefill-reuses-checkpoint"),
-        pytest.param("kv_producer", 20, 0, id="prefill-reserves-last-token"),
-        pytest.param("kv_consumer", 21, 0, id="consumer-keeps-eagle-drop"),
-        pytest.param("kv_both", 21, 0, id="mixed-role-keeps-eagle-drop"),
-    ],
-)
-def test_legacy_mtp_external_lookup_uses_prefill_checkpoint(kv_role, prompt_length, expected_hit):
+@pytest.fixture
+def legacy_mtp_prefix_in_pool():
     coord = coordinator.AscendStoreCoordinator(
         groups(),
         16,
@@ -184,12 +176,53 @@ def test_legacy_mtp_external_lookup_uses_prefill_checkpoint(kv_role, prompt_leng
     for group, hash_index in ((0, 3), (0, 4), (1, 4)):
         key = db._get_key_prefix(group) + metadata.block_hash_to_str(hashes[hash_index])
         store.values[key] = b"cached"
+    return coord, hashes, db, store
 
+
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="legacy EAGLE drop is specific to vLLM 0.34.0")
+@pytest.mark.parametrize(
+    "kv_role, prompt_length, expected_hit",
+    [
+        pytest.param("kv_producer", 21, 20, id="prefill-reuses-checkpoint"),
+        pytest.param("kv_producer", 20, 0, id="prefill-reserves-last-token"),
+        pytest.param("kv_consumer", 21, 0, id="consumer-keeps-eagle-drop"),
+        pytest.param("kv_both", 21, 0, id="mixed-role-keeps-eagle-drop"),
+    ],
+)
+def test_legacy_mtp_external_lookup_uses_prefill_checkpoint(
+    kv_role, prompt_length, expected_hit, legacy_mtp_prefix_in_pool
+):
+    coord, hashes, db, store = legacy_mtp_prefix_in_pool
     worker = bare_worker(coord, db, store, kv_role)
     result = worker.lookup_scheduler(prompt_length, hashes, [0, 1], hbm_hit_tokens=0)
 
     assert result.hit_length == expected_hit
     assert result.tail_key_boundaries == (((0, 20), (1, 20)) if expected_hit else ())
+
+
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="legacy EAGLE drop is specific to vLLM 0.34.0")
+def test_legacy_mtp_multi_connector_uses_child_role_for_external_lookup(legacy_mtp_prefix_in_pool):
+    from vllm_ascend.patch.platform.patch_kv_cache_coordinator import _skips_eagle_block_drop
+
+    pool_config = KVTransferConfig(kv_connector="AscendStoreConnector", kv_role="kv_producer")
+    connector = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": pool_config.kv_connector, "kv_role": pool_config.kv_role},
+                {"kv_connector": "MooncakeHybridConnector", "kv_role": "kv_consumer"},
+            ]
+        },
+    )
+    assert connector.is_kv_producer and connector.is_kv_consumer
+    assert not _skips_eagle_block_drop(connector)
+
+    coord, hashes, db, store = legacy_mtp_prefix_in_pool
+    worker = bare_worker(coord, db, store, pool_config.kv_role)
+    result = worker.lookup_scheduler(21, hashes, [0, 1], hbm_hit_tokens=0)
+    assert result.hit_length == 20
+    assert result.tail_key_boundaries == ((0, 20), (1, 20))
 
 
 @pytest.mark.parametrize("store_job_id", [None, 99])

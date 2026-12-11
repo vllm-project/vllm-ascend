@@ -1297,9 +1297,9 @@ class BaseKVPoolWorker(ABC):
             pool = ExternalCachedBlockPool(
                 self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
             )
-            # Pure P/D prefill uses verified prompt state and already skips
-            # the legacy EAGLE drop for both HBM lookup and GDN chunking.
-            # Use that boundary here too: a GDN checkpoint cannot be rolled back.
+            # Match _skips_eagle_block_drop for dedicated Prefill so the GDN
+            # checkpoint stays recoverable. Under MultiConnector, HBM/GDN use
+            # the process-wide roles and this worker sees the AscendStore child role.
             hit = coordinator.find_partial_hit_tokens(
                 hashes,
                 token_len,
