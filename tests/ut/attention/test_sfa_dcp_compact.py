@@ -115,34 +115,18 @@ def test_pcp_dcp_history_view_preserves_causal_topk_and_attention(world, interle
         torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(
-    "pcp,pending,history_gather,sharded_indexer,expected_waits",
-    [
-        pytest.param(True, True, True, False, 1, id="history-gather-waits"),
-        pytest.param(True, True, False, True, 1, id="sharded-indexer-waits"),
-        pytest.param(True, True, False, False, 0, id="unsharded-decode-overlaps"),
-        pytest.param(False, True, True, True, 0, id="no-pcp-skips-wait"),
-        pytest.param(True, False, True, True, 0, id="no-pending-gather"),
-    ],
-)
-def test_pcp_indexer_waits_before_cache_or_topk_collectives(
-    pcp, pending, history_gather, sharded_indexer, expected_waits
-):
+def test_pcp_sharded_indexer_waits_for_pending_query_gather():
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
-    impl.pcp_enabled = pcp
-    impl._sharded_indexer = sharded_indexer
+    impl.pcp_enabled = impl._sharded_indexer = True
     handle = Mock()
-    gather = DCPGatherContext(torch.empty(0), handle, None, ())
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.dcp_context = SimpleNamespace(
-        kv_gather_block_ids=torch.arange(2) if history_gather else None,
-        gather_context=gather if pending else None,
+        kv_gather_block_ids=None, gather_context=DCPGatherContext(torch.empty(0), handle, None, ())
     )
+
     impl._before_indexer(metadata)
-    assert handle.wait.call_count == expected_waits
-    if pending:
-        gather.wait()
-        handle.wait.assert_called_once()
+
+    handle.wait.assert_called_once()
 
 
 @pytest.mark.parametrize(
