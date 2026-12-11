@@ -85,8 +85,8 @@ upstream_model.sp_all_gather = sp_all_gather
 
 
 def _qwen4_exp_sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
-    """Skip the decoder TP scatter when GDN already reduced TP x PCP."""
-    if get_pcp_group().world_size > 1:
+    """On A3, skip the decoder TP scatter when GDN already reduced TP x PCP."""
+    if get_ascend_device_type() == AscendDeviceType.A3 and get_pcp_group().world_size > 1:
         metadata = get_forward_context().attn_metadata or {}
         local_rows = next(
             (
