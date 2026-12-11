@@ -290,6 +290,9 @@ jobs:
               - 'tests/e2e/*.py'
               - 'tests/e2e/*.sh'
               - 'tools/**'
+              # Developer-run tooling tests; not in any CI lane (same policy
+              # as .github/workflows/scripts/tests).
+              - '!tools/tests/**'
               - 'CMakeLists.txt'
               # Requires a run-enabling label, but stays out of ci_pipeline so
               # ready-precise is not escalated to the full suite.
@@ -352,6 +355,9 @@ jobs:
               - '!tests/e2e/pull_request/**/test_*.py'
               - 'examples/**'
               - 'tools/**'
+              # Developer-run tooling tests; not in any CI lane (same policy
+              # as .github/workflows/scripts/tests).
+              - '!tools/tests/**'
               - 'Dockerfile*'
               - '.github/workflows/*.yml'
               - '.github/workflows/*.yaml'

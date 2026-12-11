@@ -29,6 +29,7 @@ from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
     KVCacheGroupSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
 )
@@ -290,7 +291,7 @@ class Qwen4KVCacheLayout:
         }[self.owner(layer_name).role]
 
 
-def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
+def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool) -> str | None:
     if isinstance(spec, HiddenStateCacheSpec):
         return HIDDEN
     if layer_name.endswith(".raw_key_cache") and isinstance(spec, CircularBufferSpec):
@@ -301,6 +302,10 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
         and get_kv_cache_compression_ratio(spec) > 1
     ):
         return QSA_COMPRESSED
+    # DFlash2 draft sliding-window layers own private KV storage; they are
+    # not QSA main/raw/compressed owners.
+    if is_draft and isinstance(spec, SlidingWindowSpec):
+        return HIDDEN
     if layer_name.endswith(".attn") and isinstance(spec, FullAttentionSpec):
         return QSA_MAIN
     if isinstance(spec, MambaSpec):
@@ -370,9 +375,21 @@ def build_qwen4_kv_cache_layout(
     owner_group_ids: dict[str, int] = {}
     unknown: list[tuple[str, KVCacheSpec]] = []
     for group_id, group in enumerate(kv_cache_groups):
+        is_draft = getattr(group, "is_eagle_group", False)
+        manager_config = getattr(group, "manager_config", None)
+        is_dflash_window = False
+        if manager_config is not None:
+            # Native groups retain the draft allocation policy, rather than
+            # the legacy group-level EAGLE flag.
+            from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+
+            is_dflash_window = manager_config.manager_cls is DFlashSlidingWindowManager
         for layer_name, spec in get_group_layer_layouts(group).items():
             owner_group_ids[layer_name] = group_id
-            role = _classify_spec(layer_name, spec)
+            if is_dflash_window and type(spec) is AttentionSpec:
+                role: str | None = HIDDEN
+            else:
+                role = _classify_spec(layer_name, spec, is_draft or is_dflash_window)
             if role is None:
                 unknown.append((layer_name, spec))
             else:

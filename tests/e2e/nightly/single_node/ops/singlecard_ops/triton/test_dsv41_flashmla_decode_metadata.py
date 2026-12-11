@@ -8,6 +8,7 @@ import torch
 
 from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftMetadataBuilder
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import can_batch, flush_swa_groups
 from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
     allocate_swa_rows,
@@ -190,13 +191,15 @@ def test_dspark_flashmla_graph_reads_refreshed_swa_rows():
         torch.testing.assert_close(writes, torch.where(live, page * page_size + rows, -1))
 
 
+@pytest.mark.skipif(not is_950(), reason="Native FlashMLA replay requires Ascend 950 (A5)")
 @pytest.mark.parametrize("page_size", [128, 64])
 def test_flashmla_replay_uses_refreshed_long_row_owner(page_size):
-    from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import write
     from vllm_ascend.third_party import flashmla
 
     if not flashmla.is_flashmla_available():
         pytest.skip("requires the Ascend FlashMLA extension")
+
+    from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import write
 
     device = "npu"
     num_tokens = 256

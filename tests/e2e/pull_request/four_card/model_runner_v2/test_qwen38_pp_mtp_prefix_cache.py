@@ -57,6 +57,7 @@ def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
     from vllm.utils.network_utils import get_open_port
 
     return MemcacheKVPoolConfig(
+        standalone_dram_size="40GB",  # TP2 x PP2 x 10GB
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
         config={
@@ -224,6 +225,8 @@ def test_qwen38_pp_mtp_prefix_cache():
             lcm_block_size=POOL_LCM_BLOCK_SIZE,
             min_hit_tokens=expected_pool_hit_tokens(POOL_PROMPT_TOKENS, POOL_LCM_BLOCK_SIZE),
             reset_local_cache=True,
+            # MTP splits cold/hit trajectories at the tail, so H3 does not hold.
+            check_output=False,
             answer_secret=POOL_SECRET,
             tag=tag,
         )

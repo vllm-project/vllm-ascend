@@ -11,8 +11,51 @@ from vllm.model_executor import custom_op, parameter
 from vllm.model_executor.layers import linear
 
 import vllm_ascend.models.glm5next.kda as model_kda
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm5next.model import Glm5NextForCausalLM
 from vllm_ascend.models.glm5next.recoverssm_config import validate_glm_recoverssm
+from vllm_ascend.ops.triton.kda import chunked_verify
+
+
+@pytest.mark.parametrize(
+    ("device_type", "overrides", "expected_workspace"),
+    [(AscendDeviceType.A3, {"num_spec": num_spec}, True) for num_spec in (2, 3, 4, 5)]
+    + [
+        (AscendDeviceType.A2, {}, False),
+        (AscendDeviceType.A5, {}, False),
+        (AscendDeviceType._310P, {}, False),
+        (AscendDeviceType.A3, {"num_spec": 1}, False),
+        (AscendDeviceType.A3, {"num_spec": 6}, False),
+        (AscendDeviceType.A3, {"pcp_size": 2}, False),
+        (AscendDeviceType.A3, {"state_dtype": torch.float32}, False),
+        (AscendDeviceType.A3, {"max_num_seqs": 15}, False),
+        (AscendDeviceType.A3, {"local_num_heads": 12}, False),
+    ],
+)
+def test_chunked_verify_workspace_dispatch(monkeypatch, device_type, overrides, expected_workspace):
+    monkeypatch.setattr(model_kda, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    workspace = object()
+    manager = Mock()
+    manager.get_persistent_resource.return_value = workspace
+    monkeypatch.setattr(chunked_verify, "current_workspace_manager", lambda: manager)
+    layer_config = {"num_spec": 3, "pcp_size": 1, "local_num_heads": 8, **overrides}
+    state_dtype = layer_config.pop("state_dtype", torch.bfloat16)
+    max_num_seqs = layer_config.pop("max_num_seqs", 16)
+    layer = SimpleNamespace(
+        A_log=SimpleNamespace(device=torch.device("cpu")),
+        get_state_dtype=lambda: (torch.bfloat16, state_dtype),
+        **layer_config,
+    )
+
+    result = model_kda.Glm5NextLinearAttention._init_chunked_verify_workspace(layer, max_num_seqs)
+
+    if expected_workspace:
+        assert result is workspace
+        manager.get_persistent_resource.assert_called_once()
+    else:
+        assert result is None
+        manager.get_persistent_resource.assert_not_called()
 
 
 @pytest.fixture
@@ -20,7 +63,9 @@ def parallel_groups(monkeypatch):
     monkeypatch.setattr(
         model_kda,
         "get_ascend_config",
-        lambda: SimpleNamespace(finegrained_tp_config=SimpleNamespace(qkv_iproj_tensor_parallel_size=1)),
+        lambda: SimpleNamespace(
+            finegrained_tp_config=SimpleNamespace(qkv_iproj_tensor_parallel_size=1),
+        ),
     )
     # Exercise inherited vLLM loaders without Ascend's OOT class replacement.
     for name in ("ColumnParallelLinear", "RowParallelLinear"):
@@ -150,7 +195,7 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
         model_kda,
         "get_ascend_config",
         lambda: SimpleNamespace(
-            finegrained_tp_config=SimpleNamespace(qkv_iproj_tensor_parallel_size=input_proj_tp_size)
+            finegrained_tp_config=SimpleNamespace(qkv_iproj_tensor_parallel_size=input_proj_tp_size),
         ),
     )
     config = SimpleNamespace(
@@ -206,6 +251,12 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
             )
 
         monkeypatch.setattr(model_kda.RowParallelLinear, "__init__", init_static_row)
+    if not recover:
+
+        def unexpected_workspace(*args, **kwargs):
+            pytest.fail("Chunked Verify workspace initialization requires RecoverSSM")
+
+        monkeypatch.setattr(model_kda.Glm5NextLinearAttention, "_init_chunked_verify_workspace", unexpected_workspace)
     layer = model_kda.Glm5NextLinearAttention(config, vllm_config, prefix="model.layers.0.linear_attn")
     assert layer.use_recoverssm is recover
     assert layer._needs_output_buffer is needs_output_buffer
