@@ -40,6 +40,7 @@ from vllm_ascend.attention.dsa_v1 import (
     AscendDSAMetadataBuilder,
     AscendDSAReqMetadata,
     OProjBufferPool,
+    _copy_sas_metadata_into_buffer,
     build_compressor_metadata_out,
     build_dspark_swa_indices,
     build_vision_bidirectional_swa_indices,
@@ -267,22 +268,26 @@ def _make_builder(
 
 
 @pytest.mark.parametrize(
-    ("metadata_op", "expected_sas_size"),
+    ("metadata_op", "formula_size", "expected_sas_size"),
     [
-        (None, 1024),
-        (sparse_flash_mla_metadata, 2048),
-        (mixed_quant_sparse_flash_mla_metadata_fp8, 2048),
-        (mixed_quant_sparse_flash_mla_metadata_turboquant, 2048),
+        (None, 1024, 1024),
+        (sparse_flash_mla_metadata, 1024, 2048),
+        (mixed_quant_sparse_flash_mla_metadata_fp8, 2048, 2048),
+        (mixed_quant_sparse_flash_mla_metadata_turboquant, 3072, 3072),
     ],
 )
 def test_sas_metadata_buffers_match_selected_operator(
     metadata_op,
+    formula_size: int,
     expected_sas_size: int,
 ):
     plan = _mock_dsa_kv_plan(get_dsa_sparse_attn_metadata_op=metadata_op)
     plan.requires_block_offset_slots = False
     plan.uses_sparse_flash_mla = False
-    with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan):
+    with (
+        patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan),
+        patch("vllm_ascend.attention.dsa_v1.get_sparse_flash_mla_plan_buffer_size", return_value=formula_size),
+    ):
         builder = _make_builder(4, num_speculative_tokens=3)
 
     assert builder.compressor_ratio == 4
@@ -290,6 +295,23 @@ def test_sas_metadata_buffers_match_selected_operator(
     assert len(builder.spec_sas_metadata) == 3
     assert all(buffer.numel() == expected_sas_size for buffer in builder.spec_sas_metadata)
     assert builder.qli_metadata_buffer.numel() == QLI_METADATA_BUFFER_SIZE
+
+
+def test_copy_sas_metadata_adapts_plan_length_in_place():
+    buffer = torch.empty(2048, dtype=torch.int32)
+    pointer = buffer.data_ptr()
+    for length in (1024, 2048, 1024):
+        plan = torch.arange(length, dtype=torch.int32)
+        assert _copy_sas_metadata_into_buffer(buffer, plan, 2048) is buffer
+        assert buffer.data_ptr() == pointer
+        torch.testing.assert_close(buffer, plan)
+
+    with pytest.raises(ValueError, match="Invalid DSA SAS plan"):
+        _copy_sas_metadata_into_buffer(buffer, torch.empty(1536, dtype=torch.int32), 2048)
+    with pytest.raises(ValueError, match="exceeds storage capacity"):
+        _copy_sas_metadata_into_buffer(
+            torch.empty(1024, dtype=torch.int32), torch.arange(2048, dtype=torch.int32), 2048
+        )
 
 
 @pytest.mark.parametrize(
@@ -955,8 +977,8 @@ def test_build_req_metadata_clears_graph_padding_rows():
     assert torch.count_nonzero(metadata.block_table[1:]).item() == 0
 
 
-@pytest.mark.parametrize("use_sparse_flash_mla", [False, True])
-def test_build_req_metadata_for_drafting_uses_decode_buffer_and_cpu_lengths(use_sparse_flash_mla):
+@pytest.mark.parametrize(("use_sparse_flash_mla", "plan_size"), [(False, 1024), (True, 1024), (True, 2048)])
+def test_build_req_metadata_for_drafting_uses_decode_buffer_and_cpu_lengths(use_sparse_flash_mla, plan_size):
     initial_plan = _mock_dsa_kv_plan(
         get_dsa_sparse_attn_metadata_op=sparse_flash_mla_metadata if use_sparse_flash_mla else None,
     )
@@ -983,7 +1005,9 @@ def test_build_req_metadata_for_drafting_uses_decode_buffer_and_cpu_lengths(use_
     )
     decode_cu_seqlens_ori_kv = torch.tensor([0, 9, 16], dtype=torch.int32)
     decode_cu_seqlens_cmp_kv = torch.tensor([0, 2, 4], dtype=torch.int32)
-    generated_metadata = torch.arange(builder.sas_metadata_buffer_size, dtype=torch.int32)
+    assert spec_sas_metadata is not None
+    pointer = spec_sas_metadata[0].data_ptr()
+    generated_metadata = torch.arange(plan_size, dtype=torch.int32)
     metadata_op = MagicMock(return_value=generated_metadata)
     plan = _mock_dsa_kv_plan(
         get_dsa_sparse_attn_metadata_op=metadata_op,
@@ -1019,6 +1043,7 @@ def test_build_req_metadata_for_drafting_uses_decode_buffer_and_cpu_lengths(use_
     assert call_kwargs["cu_seqlens_cmp_kv"] is decode_cu_seqlens_cmp_kv
     assert metadata.sas_metadata is spec_sas_metadata[0]
     assert metadata.sas_metadata is not None
+    assert metadata.sas_metadata.data_ptr() == pointer
     assert torch.equal(metadata.sas_metadata, generated_metadata)
     assert torch.equal(
         metadata.slot_mapping,

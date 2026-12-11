@@ -1,0 +1,7 @@
+pr: 23650
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup and inference error for DeepSeek-V4 on Ascend 950DT
+      when sparse attention returns a metadata plan with a different length
+      than the device-based estimate.
