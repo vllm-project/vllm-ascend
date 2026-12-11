@@ -33,6 +33,10 @@ from vllm.platforms import Platform, PlatformEnum
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.attention.context_parallel.producer_dcp import (
+    get_producer_dcp_validator,
+    validate_producer_dcp_config,
+)
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
@@ -53,7 +57,6 @@ from vllm_ascend.utils import (
     bootstrap_custom_op_env,
     check_kv_extra_config,
     enable_sfa_dcp_replicated_indexer,
-    get_model_dcp_validator,
     is_c8_mxfp_kv_quant,
     is_moe_model,
     model_supports_dcp,
@@ -1983,7 +1986,7 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
 
     use_dcp = parallel_config.decode_context_parallel_size > 1
     use_sparse = model_uses_sfa_sparse(vllm_config.model_config)
-    validator = get_model_dcp_validator(vllm_config.model_config) if use_dcp else None
+    validator = get_producer_dcp_validator(vllm_config.model_config) if use_dcp else None
     if validator is not None:
         parallel_config.cp_kv_cache_interleave_size = validator.resolve_kv_interleave(vllm_config, block_size)
     # Consecutive KV tokens assigned to one DCP rank before switching ranks.
@@ -2081,7 +2084,7 @@ def adjust_dcp_kv_cache_interleave_size(
     else:
         block_sizes = [group.block_size for group in kv_cache_groups if group.prefix_cacheable]
         block_size = min(block_sizes or [group.block_size for group in kv_cache_groups])
-    validator = get_model_dcp_validator(vllm_config.model_config)
+    validator = get_producer_dcp_validator(vllm_config.model_config)
     if validator is not None:
         block_size = validator.resolve_kv_interleave(vllm_config, block_size)
     if block_size != 1:
@@ -2585,12 +2588,15 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
 
 def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
     """Validate DCP support for the target model."""
-    if vllm_config.parallel_config.decode_context_parallel_size > 1 and not model_supports_dcp(
-        vllm_config.model_config
-    ):
+    if vllm_config.parallel_config.decode_context_parallel_size <= 1:
+        return
+    if not model_supports_dcp(vllm_config.model_config):
         raise ValueError(
             "Decode Context Parallelism (DCP) is not supported for GQA/MQA models with this attention backend."
         )
+    validator = get_producer_dcp_validator(vllm_config.model_config)
+    if validator is not None:
+        validate_producer_dcp_config(vllm_config, validator)
 
 
 def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
