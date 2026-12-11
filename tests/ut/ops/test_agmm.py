@@ -75,12 +75,23 @@ def test_only_dynamic_int8_projection(layer):
     assert not agmm.is_agmm_supported(layer)
 
 
+def test_agmm_with_residual_dispatches_by_layer_name():
+    layers = {"first": Mock(), "second": Mock()}
+    x, residual, positions = torch.ones(2, 8), torch.zeros(2, 8), torch.arange(3)
+    with patch.object(agmm, "get_forward_context") as context:
+        context.return_value.no_compile_layers = layers
+        for name, layer in layers.items():
+            result = agmm.agmm_with_residual(x, residual, positions, name, 4)
+            assert result is layer.agmm_with_residual.return_value
+            layer.agmm_with_residual.assert_called_once_with(x, residual, positions)
+
+
 def test_agmm_fake_returns_unpadded_projection_and_local_residual():
     x = torch.empty((512, 16), dtype=torch.bfloat16, device="meta")
     residual = torch.empty_like(x, dtype=torch.float32)
     positions = torch.empty(2047, dtype=torch.long, device="meta")
 
-    output, updated_residual = agmm._agmm_with_residual_fake(x, residual, positions, "attn", 7)
+    output, updated_residual = torch.ops.vllm.agmm_with_residual(x, residual, positions, "attn", 7)
 
     assert output.shape == (2047, 7)
     assert output.dtype == x.dtype

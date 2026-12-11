@@ -30,6 +30,7 @@ from vllm_ascend.models.minimax_m3.minimax_m3 import (
     MiniMaxM3SparseAttention,
     MiniMaxM3SwiGLUOAI,
 )
+from vllm_ascend.ops import agmm
 
 
 def test_c8_key_scales_follow_physical_page_stride():
@@ -706,20 +707,19 @@ class TestAGMMIntegration(unittest.TestCase):
         qkv = torch.zeros(1024, 4)
         positions = torch.arange(1023)
         with (
-            patch.object(m3, "get_forward_context") as context,
             patch.object(m3, "maybe_fused_add_norm_quant", return_value=(activation, x)) as producer,
             patch.object(m3, "all_gather_matmul", return_value=qkv) as mm,
             patch.object(m3, "sp_all_gather") as gather,
         ):
-            context.return_value.no_compile_layers = {"attn": SimpleNamespace(agmm_modules=(norm, proj))}
-            y, residual = m3.minimax_m3_rms_norm_quant_agmm(x, x, positions, "attn", 4)
+            attn = SimpleNamespace(agmm_modules=(norm, proj))
+            y, residual = MiniMaxM3SparseAttention.agmm_with_residual(attn, x, x, positions)
             producer.assert_called_once_with(x, x, norm, proj)
             mm.assert_called_once_with(data, proj.weight, scale, proj.weight_scale_fp32)
             torch.testing.assert_close(y, qkv[:1023])
             self.assertIs(residual, x)
             mm.side_effect = RuntimeError("collective failed")
             with self.assertRaisesRegex(RuntimeError, "collective failed"):
-                m3.minimax_m3_rms_norm_quant_agmm(x, x, positions, "attn", 4)
+                MiniMaxM3SparseAttention.agmm_with_residual(attn, x, x, positions)
             norm.assert_not_called()
             gather.assert_not_called()
             proj.assert_not_called()
@@ -734,15 +734,14 @@ class TestAGMMIntegration(unittest.TestCase):
             proj = Mock(requires_unquantized_input=True, custom_op=None, return_value=(torch.zeros(tokens, 4), None))
             with (
                 self.subTest(reason=reason),
-                patch.object(m3, "get_forward_context") as context,
                 patch.object(m3, "maybe_fused_add_norm_quant", wraps=m3.maybe_fused_add_norm_quant) as producer,
                 patch.object(m3, "as_quantized_activation", wraps=m3.as_quantized_activation) as unpack,
                 patch.object(m3, "all_gather_matmul") as mm,
                 patch.object(m3, "sp_all_gather", return_value=normalized.repeat(2, 1)) as gather,
             ):
                 shard = x.half() if reason == "input" else x
-                context.return_value.no_compile_layers = {"attn": SimpleNamespace(agmm_modules=(norm, proj))}
-                y, r = m3.minimax_m3_rms_norm_quant_agmm(shard, residual, torch.arange(tokens), "attn", 4)
+                attn = SimpleNamespace(agmm_modules=(norm, proj))
+                y, r = MiniMaxM3SparseAttention.agmm_with_residual(attn, shard, residual, torch.arange(tokens))
                 self.assertEqual(producer.call_count, int(reason == "producer"))
                 self.assertEqual(unpack.call_count, producer.call_count)
                 norm.assert_called_once_with(shard, residual)
@@ -770,6 +769,7 @@ class TestAGMMIntegration(unittest.TestCase):
         class Attention:
             layer_name = "attn"
             qkv_proj = Projection()
+            agmm_with_residual = MiniMaxM3SparseAttention.agmm_with_residual
 
             def __call__(self, positions, hidden_states, precomputed_qkv):
                 return precomputed_qkv
@@ -801,13 +801,13 @@ class TestAGMMIntegration(unittest.TestCase):
         lib = torch.library.Library("vllm", "IMPL", "CPU")
         self.addCleanup(lib._destroy)
         with (
-            patch.object(m3, "get_forward_context") as context,
+            patch.object(agmm, "get_forward_context") as context,
             patch.object(m3, "maybe_fused_add_norm_quant", side_effect=quantize),
             patch.object(m3, "sp_all_gather", side_effect=lambda x: x.repeat(4, 1)) as gather,
             patch.object(m3, "all_gather_matmul", side_effect=lambda x, *_: x[:, :7].bfloat16().repeat(4, 1)) as mm,
         ):
             context.return_value.no_compile_layers = {"attn": decoder.self_attn}
-            lib.impl("minimax_m3_rms_norm_quant_agmm", m3.minimax_m3_rms_norm_quant_agmm)
+            lib.impl("agmm_with_residual", agmm.agmm_with_residual)
             compiled = torch.compile(forward, backend=backend, fullgraph=True, dynamic=True)
             shapes = ((511, 2043), (512, 2047), (513, 2052), (511, 2042))
             for rows, tokens in shapes:
@@ -818,7 +818,7 @@ class TestAGMMIntegration(unittest.TestCase):
         self.assertEqual([call.args[0].shape[0] for call in gather.call_args_list], [511, 511])
         self.assertEqual([call.args[0].shape[0] for call in mm.call_args_list], [512, 513])
         self.assertEqual(len(graphs), 1)
-        op = torch.ops.vllm.minimax_m3_rms_norm_quant_agmm
+        op = torch.ops.vllm.agmm_with_residual
         self.assertEqual(sum(node.target in (op, op.default) for node in graphs[0].graph.nodes), 1)
 
     def test_model_binds_only_local_supported_packed_projections(self):
@@ -872,7 +872,7 @@ class TestAGMMIntegration(unittest.TestCase):
         decoder.post_attention_layernorm.return_value = (x, residual_out)
         with (
             patch(f"{MiniMaxM3DecoderLayer.__module__}.sp_all_gather") as gather,
-            patch.object(torch.ops.vllm, "minimax_m3_rms_norm_quant_agmm") as dispatch,
+            patch.object(torch.ops.vllm, "agmm_with_residual") as dispatch,
         ):
             dispatch.return_value = (qkv, residual_out)
             MiniMaxM3DecoderLayer.forward(decoder, positions, x, residual, True)
@@ -898,7 +898,7 @@ class TestAGMMIntegration(unittest.TestCase):
                 self.subTest(reason=reason),
                 patch.object(m3, "sp_shard", return_value=x),
                 patch.object(m3, "sp_all_gather", return_value=x.repeat(4, 1)) as gather,
-                patch.object(torch.ops.vllm, "minimax_m3_rms_norm_quant_agmm") as dispatch,
+                patch.object(torch.ops.vllm, "agmm_with_residual") as dispatch,
             ):
                 MiniMaxM3DecoderLayer.forward(decoder, positions, x, residual, sp)
                 dispatch.assert_not_called()

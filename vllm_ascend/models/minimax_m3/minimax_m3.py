@@ -126,7 +126,7 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
     _use_fused_qkv_indexer,
 )
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _quantize_index_int8
-from vllm_ascend.ops.agmm import all_gather_matmul, is_agmm_supported, register_agmm_with_residual
+from vllm_ascend.ops.agmm import all_gather_matmul, is_agmm_supported
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
@@ -603,6 +603,24 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         topk_idx = self.indexer(index_query)
         self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
 
+    def agmm_with_residual(
+        self, x: torch.Tensor, residual: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        norm, proj = self.agmm_modules
+        full_num_tokens = positions.shape[0]
+        if x.shape[0] >= _AGMM_MIN_LOCAL_TOKENS and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16:
+            normalized, residual = maybe_fused_add_norm_quant(x, residual, norm, proj)
+            activation = as_quantized_activation(normalized, kInt8DynamicTokenSym)
+            if activation is not None:
+                qkv = all_gather_matmul(activation.data, proj.weight, activation.scale, proj.weight_scale_fp32)
+                return qkv[:full_num_tokens], residual
+        else:
+            normalized, residual = norm(x, residual)
+
+        # The shared helper may have already normalized the shard without quantizing it.
+        qkv, _ = proj(sp_all_gather(normalized)[:full_num_tokens])
+        return qkv, residual
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1021,31 +1039,6 @@ class MiniMaxM3Attention(nn.Module):
         return output
 
 
-def minimax_m3_rms_norm_quant_agmm(
-    x: torch.Tensor, residual: torch.Tensor, positions: torch.Tensor, layer_name: str, output_size: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    norm, proj = get_forward_context().no_compile_layers[layer_name].agmm_modules
-    full_num_tokens = positions.shape[0]
-    if x.shape[0] >= _AGMM_MIN_LOCAL_TOKENS and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16:
-        normalized, residual = maybe_fused_add_norm_quant(x, residual, norm, proj)
-        activation = as_quantized_activation(normalized, kInt8DynamicTokenSym)
-        if activation is not None:
-            qkv = all_gather_matmul(activation.data, proj.weight, activation.scale, proj.weight_scale_fp32)
-            return qkv[:full_num_tokens], residual
-    else:
-        normalized, residual = norm(x, residual)
-
-    # The shared helper may have already normalized the shard without quantizing it.
-    qkv, _ = proj(sp_all_gather(normalized)[:full_num_tokens])
-    return qkv, residual
-
-
-register_agmm_with_residual(
-    op_name="minimax_m3_rms_norm_quant_agmm",
-    op_func=minimax_m3_rms_norm_quant_agmm,
-)
-
-
 class MiniMaxM3DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -1187,7 +1180,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             input_is_sequence_parallel = False
         # Self Attention
         if hasattr(self.self_attn, "agmm_modules") and input_is_sequence_parallel and residual is not None:
-            qkv, residual = torch.ops.vllm.minimax_m3_rms_norm_quant_agmm(
+            qkv, residual = torch.ops.vllm.agmm_with_residual(
                 hidden_states,
                 residual,
                 positions,
