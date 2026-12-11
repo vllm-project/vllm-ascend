@@ -4,7 +4,7 @@
   <a href="template-supplement.md"><b>English</b></a> | <a href="template-supplement.zh.md"><b>中文</b></a>
 </p>
 
-> **说明**：本文档为《模型部署技术文档模板》的补充参考手册，旨在帮助文档编写者理解 `Sphinx + MyST-Parser` 和 `MkDocs + Material` 两种框架之间的语法差异,避免实际写作中因框架差异出现渲染异常等问题。
+> **说明**：本文档为《模型部署技术文档模板》的补充参考手册，旨在帮助文档编写者理解 `Sphinx + MyST-Parser` 和 `MkDocs + Material` 两种框架之间的语法差异，避免实际写作中因框架差异出现渲染异常等问题。
 
 ## 1 框架概述
 
@@ -25,7 +25,7 @@
 | **提示框（Note）** | `!!! note "标题"` | `:::{note}` ... `:::` |
 | **警告框** | `!!! warning "标题"` | `:::{warning}` ... `:::` / `{caution}` |
 | **Jinja 模板转义** | `{% raw %}` ... `{% endraw %}` | 无需转义 |
-| **中文锚点生成** | 过滤中文字符<br>`## 5. 在线部署` → `#5` | 保留中文字符<br>`## 5. 在线部署` → `#5.-在线部署` |
+| **中文锚点生成** | 过滤中文字符<br>`## 5. 在线部署` → `#5` | 保留中文字符<br>`## 5. 在线部署` → `#5-在线部署` |
 
 ## 3 文档导航配置
 
@@ -48,7 +48,7 @@ nav:
   - tutorials/models/DeepSeek-V3.2.md
 ```
 
-**注意**：nav 配置主要影响文档在导航栏中的显示
+**注意**：`nav` 配置主要影响文档在导航栏中的显示。
 
 ### 3.3 nav_titles.py：导航标题映射
 
@@ -78,7 +78,7 @@ hooks:
 
 ### 4.1 MkDocs + Material
 
-使用 `=== "标签名"` 语法。当前 vLLM-Ascend 文档已启用 `content.tabs.link`，同名标签在不同 Tab 组之间会自动联动。
+使用 `=== "标签名"` 语法。当前 vLLM Ascend 文档已启用 `content.tabs.link`，同名标签在不同 Tab 组之间会自动联动。
 
 **示例：**
 
@@ -202,7 +202,7 @@ export IMAGE=quay.io/ascend/vllm-ascend:|vllm_ascend_version|
 
 ### 6.2 Sphinx + MyST-Parser
 
-使用 `::{note}` 指令语法，内容通过 **冒号层级 + 缩进** 控制范围，需要显式闭合。
+使用 `:::{note}` 指令语法，内容通过 **冒号层级 + 缩进** 控制范围，需要显式闭合。
 
 **基本语法：**
 
@@ -230,7 +230,7 @@ Atlas 300I DUO uses its platform-specific CANN 9.1.0 package; refer to the 310P 
 
 ### 7.1 问题背景
 
-在 vLLM-Ascend 的文档中，有时需要展示包含 Jinja 模板语法的代码示例（如 prompt 模板、RAG 评测脚本等），两种框架的处理方式不同。这些示例中本身包含 `{{ variable }}` 语法。
+在 vLLM Ascend 的文档中，有时需要展示包含 Jinja 模板语法的代码示例（如 prompt 模板、RAG 评测脚本等），两种框架的处理方式不同。这些示例本身包含 `{{ variable }}` 语法。
 MkDocs 使用 Jinja2 作为模板引擎，文档正文中的 `{{ }}` 会被视为模板变量进行渲染，导致原本希望展示的 Jinja 示例代码出现异常。
 
 | 框架 | 对 `{{ }}` 的处理 | 风险 |
@@ -240,7 +240,7 @@ MkDocs 使用 Jinja2 作为模板引擎，文档正文中的 `{{ }}` 会被视�
 
 ### 7.2 解决方案
 
-> **适用分支**：`main`（latest 版本）及 v0.24.0 之后的所有版本
+> **适用分支**：`main`（latest 版本）及 `v0.24.0` 之后的所有版本
 
 使用 `{% raw %}` ... `{% endraw %}` 块包裹 Jinja 模板代码，告诉 MkDocs 的模板引擎**不对块内内容进行任何解析**，原样输出。
 

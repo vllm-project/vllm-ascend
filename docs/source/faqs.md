@@ -34,7 +34,7 @@ Below series are NOT supported yet:
 
 From a technical view, vllm-ascend supports devices if TorchNPU is supported. Otherwise, we have to implement it by using custom ops. We also welcome you to join us to improve together.
 
-### 2. How to get our docker containers?
+### 2. How to get our Docker containers?
 
 You can get our containers at `Quay.io`, e.g., [<u>vllm-ascend</u>](https://quay.io/repository/ascend/vllm-ascend?tab=tags) and [<u>CANN</u>](https://quay.io/repository/ascend/cann?tab=tags).
 
@@ -89,7 +89,7 @@ There are many channels that you can communicate with our community developers /
 
 ### 5. What features does vllm-ascend V1 support?
 
-Find more details on [<u>supported features</u>](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/support_matrix/supported_features.html).
+Find more details on [supported features](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/support_matrix/supported_features.html).
 
 ### 6. How to solve the problem of "Failed to infer device type" or "libatb.so: cannot open shared object file"?
 
@@ -122,8 +122,8 @@ first initialization error, correct its cause, and restart the affected process.
 The shared transfer engine is published only after initialization succeeds. Once
 native construction or initialization fails, further attempts in that process
 are rejected because Mooncake `0.3.11.post1` can leak native transport resources
-on failure. This guard prevents repeated failures from accumulating resources;
-it does not reclaim resources leaked by the first failure.
+on failure. This guard prevents repeated failures from accumulating resources.
+It does not reclaim resources leaked by the first failure.
 
 The upstream cleanup fix, [Mooncake #2332](https://github.com/kvcache-ai/Mooncake/pull/2332),
 is included in the `v0.3.12` source. Retrying remains disabled until the minimum
@@ -249,7 +249,7 @@ Recommended mitigation strategies:
 Root cause analysis:
 ACL graph capture can still fail when the runtime resources required by the selected graph sizes exceed what the current software/hardware stack can provide. This is most visible in `PIECEWISE` scenarios because the number of captured graphs scales with model depth and capture-size coverage. vLLM Ascend applies capture-size pruning for selected hardware profiles. If capture still fails, upgrade the matching HDK/CANN stack or reduce the configured graph sizes explicitly. The runtime guidance is intentionally narrow: it is only added when capture fails with the confirmed stream-resource signature above.
 
-### 18. How to install custom version of torch_npu?
+### 18. How to install custom version of TorchNPU?
 
 TorchNPU will be overridden when installing vllm-ascend. If you need to install a specific version of TorchNPU, you can manually install the specified version of TorchNPU after vllm-ascend is installed.
 
@@ -278,7 +278,7 @@ This is often due to system compatibility issues. You can resolve this by using 
 
 2. Transfer the image archive
 
-   Copy the `vllm_ascend_<tag>.tar` file (where `<tag>` is the image tag you used) to your target machine
+   Copy the `vllm_ascend_<tag>.tar` file (where `<tag>` is the image tag you used) to your target machine.
 
 ### 20. Why am I getting an error when executing the script to start a Docker container? The error message is: "operation not permitted"
 
@@ -326,7 +326,7 @@ Single-node deployment is recommended when the model fits within the memory of a
 
 ### 25. What is the difference between FIA and PA operators for attention?
 
-FIA (Fused Infer Attention) is the default attention operator in vLLM-Ascend. In some batch-size settings (particularly medium concurrency), FIA may exhibit suboptimal performance. The PA (Page Attention) operator can be manually enabled via `pa_shape_list` in `--additional-config`. When the runtime batch size matches a value in `pa_shape_list`, the framework switches to PA. This is a temporary tuning knob — future FIA optimizations will make this parameter obsolete.
+FIA (Fused Infer Attention) is the default attention operator in vLLM Ascend. In some batch-size settings (particularly medium concurrency), FIA may exhibit suboptimal performance. The PA (Page Attention) operator can be manually enabled via `pa_shape_list` in `--additional-config`. When the runtime batch size matches a value in `pa_shape_list`, the framework switches to PA. This is a temporary tuning knob — future FIA optimizations will make this parameter obsolete.
 
 ### 26. Why do host pinned memory allocations fail with 207001 / EL0018 "out of memory" when the host still has free memory? {: #faq-host-pinned-memory-207001 }
 
@@ -341,7 +341,7 @@ torch.OutOfMemoryError: allocate_host_memory_slowpath:
   reason=driver error: out of memory
 ```
 
-`207001` (torch_npu) and `EL0018` (CANN runtime) report the same failed host
+`207001` (TorchNPU) and `EL0018` (CANN runtime) report the same failed host
 pinned allocation.
 
 **Root cause:** the Ascend driver backs host pinned memory with 2 MB compound

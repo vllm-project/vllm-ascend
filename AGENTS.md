@@ -28,6 +28,8 @@ Read linked documentation when it applies to the current task, using the relevan
 - [Commit Messages and Pull Requests](#commit-messages-and-pull-requests)
     - [Duplicate-work checks](#duplicate-work-checks)
     - [Commit Message Format](#commit-message-format)
+    - [Pull Request Title Format](#pull-request-title-format)
+    - [Pull Request Template](#pull-request-template)
 - [Quick Start for Contributors](#quick-start-for-contributors)
 - [References](#references)
 
@@ -110,7 +112,7 @@ E2E, multi-card, and performance tests require real NPU hardware. Do not attempt
 
 ### Naming Conventions
 
-- **Classes**: `PascalCase` (e.g., `NPUModelRunner`, `ACLGraphManager`)
+- **Classes**: `PascalCase` (e.g., `NPUModelRunner`, `AclGraphManager`)
 - **Functions/Methods**: `snake_case` (e.g., `forward_pass`, `compute_attention`)
 - **Constants**: `ALL_UPPER_CASE`
 - **Variables**: `snake_case` (e.g., `token_ids`, `sequence_lengths`)
@@ -237,7 +239,7 @@ they need to do anything.
 **Write a fragment for**: new models, hardware, or operators; new features; changes to
 user-facing APIs, parameters, environment variables, or configuration; breaking changes,
 deprecations, and default behavior changes; dependency and toolchain updates (CANN,
-torch_npu, triton-ascend, vLLM alignment); performance improvements; and bug fixes users
+TorchNPU, Triton-Ascend, vLLM alignment); performance improvements; and bug fixes users
 could have hit (hangs, OOM, wrong outputs, broken metrics).
 
 **Do not write a fragment for**: internal refactors, code moves, logging and typing
