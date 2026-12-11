@@ -53,7 +53,7 @@ Please follow the [Installation Guide](https://docs.vllm.ai/projects/ascend/en/l
 
 !!! note
 
-    Make sure your vLLM and vLLM Ascend are installed after your Python configuration is completed, because these packages will build binary files using Python in current environment. If you install vLLM and vLLM Ascend before completing [Configure your environment](#2configure-your-environment), the binary files will not use the optimized Python.
+    Make sure your vLLM and vLLM Ascend are installed after your Python configuration is completed, because these packages will build binary files using Python in current environment. If you install vLLM and vLLM Ascend before completing [Configure your environment](#2-configure-your-environment), the binary files will not use the optimized Python.
 
 ## Optimizations
 
