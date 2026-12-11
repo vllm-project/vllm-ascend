@@ -181,8 +181,14 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
 
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.use_cann_megamoe", return_value=True)
+    @patch(
+        "vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.torch_npu.npu_format_cast",
+        side_effect=lambda weight, _fmt, **_kwargs: weight.clone(),
+    )
+    # The w2 experts go through the shared FP4 recipe, which casts in its own
+    # module and reads torch_npu's FP4 enum there.
     @patch("vllm_ascend.quantization.nz.torch_npu")
-    def test_megamoe_exposes_runtime_weights_to_eplb(self, mock_nz_npu, _mock_use_megamoe, mock_vllm):
+    def test_megamoe_exposes_runtime_weights_to_eplb(self, mock_nz_npu, _mock_cast, _mock_use_megamoe, mock_vllm):
         mock_nz_npu.npu_format_cast.side_effect = lambda weight, _fmt, **_kwargs: weight.clone()
         mock_vllm.return_value = create_mock_vllm_config()
         layer = nn.Module()
@@ -222,13 +228,11 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
                 torch.testing.assert_close(expert_scale.view(torch.uint8), expected, rtol=0, atol=0)
 
         w13, w2, w13_scale, w2_scale = self.scheme.get_eplb_weight_views(layer)
-        self.assertIs(w13[0], layer.cann_mega_moe_w13_weight_list[0])
+        self.assertIs(w13, layer.cann_mega_moe_w13_weight_list)
         self.assertIs(w2[0], layer.cann_mega_moe_w2_weight_list[0])
         self.assertIs(w13_scale, scale_lists[0])
         self.assertIs(w2_scale, scale_lists[1])
-        casts = mock_nz_npu.npu_format_cast.call_args_list
-        self.assertEqual(w13.nz_cast_spec.cast_kwargs(), casts[0].kwargs)
-        self.assertEqual(w2.nz_cast_spec.cast_kwargs(), casts[-1].kwargs)
+        self.assertEqual(w2.nz_cast_spec.cast_kwargs(), mock_nz_npu.npu_format_cast.call_args.kwargs)
 
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.use_cann_megamoe", return_value=False)
