@@ -331,7 +331,7 @@ def test_two_operator_boundary_reuses_lengths_and_normalizes_empty_rows(monkeypa
         output = torch.ones(4, 8, 512, dtype=q.dtype)
         lse = torch.full((8, 4), torch.inf)
         provider_outputs.append((output, lse))
-        return output, lse, None, None
+        return output, lse
 
     adapter = sink.A3MLAAdapter(sink.A3MLAConfig(8, 0.125, mask_mode=3 if causal else 0), attention_op, metadata_op)
 
@@ -503,7 +503,7 @@ def test_a3_callers_forward_the_matching_output_mask(monkeypatch, path):
         # Finite invalid-row sentinels must be masked by the eventual consumer.
         output = torch.ones(2, 8, 512, dtype=q.dtype)
         assert kwargs["return_softmax_lse"] is (path != "ordinary")
-        return (output, torch.zeros(8, 2), None, None) if kwargs["return_softmax_lse"] else output
+        return (output, torch.zeros(8, 2)) if kwargs["return_softmax_lse"] else output
 
     adapter = sink.A3MLAAdapter(sink.A3MLAConfig(8, 0.125), provider, None)
     cache = adapter.allocate_cache(1, device="cpu")
