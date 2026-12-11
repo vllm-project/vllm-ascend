@@ -42,13 +42,14 @@ pytestmark = pytest.mark.skipif(
 @torch.inference_mode()
 def test_pack_pcp_c2_rows(tokens, send_rows, width, strided):
     generator = torch.Generator().manual_seed(22331)
-    shape = (tokens, width * (2 if strided else 1))
+    shape = (tokens, 2 * width + 1 if strided else width)
     kv_cpu = torch.randn(shape, generator=generator, dtype=torch.float32)
     scores_cpu = torch.randn(shape, generator=generator, dtype=torch.float32)
     kv, scores = kv_cpu.npu(), scores_cpu.npu()
     if strided:
-        kv_cpu, scores_cpu = kv_cpu[:, ::2], scores_cpu[:, ::2]
-        kv, scores = kv[:, ::2], scores[:, ::2]
+        kv_cpu, scores_cpu = kv_cpu[:, 1::2], scores_cpu[:, 1::2]
+        kv, scores = kv[:, 1::2], scores[:, 1::2]
+        assert kv.storage_offset() == scores.storage_offset() == 1
 
     indices = torch.arange(send_rows, dtype=torch.int64) % max(tokens, 1)
     # Include duplicate, negative and out-of-range indices.
@@ -66,9 +67,37 @@ def test_pack_pcp_c2_rows(tokens, send_rows, width, strided):
     assert pack_pcp_c2_rows(kv, scores, indices_npu, valid_npu, output) is output
     torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
 
+    graph = None
+    # Replay one observed shape in both contiguous and offset-strided layouts.
+    # The eager call above has already compiled the exact layout before capture.
+    if (tokens, send_rows, width) == (21, 13, 512):
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            pack_pcp_c2_rows(kv, scores, indices_npu, valid_npu, output)
+
+        # Change tensor contents while retaining every captured address.
+        kv_cpu.add_(1)
+        scores_cpu.mul_(2)
+        indices.copy_(indices.roll(1))
+        valid.logical_not_()
+        kv.copy_(kv_cpu)
+        scores.copy_(scores_cpu)
+        indices_npu.copy_(indices)
+        valid_npu.copy_(valid)
+        expected.zero_()
+        selected = valid & (indices >= 0) & (indices < tokens)
+        expected[selected] = torch.cat((kv_cpu[indices[selected]], scores_cpu[indices[selected]]), dim=-1)
+        output.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
     # Invalid rows must overwrite values left by the previous invocation.
     valid_npu.zero_()
-    assert pack_pcp_c2_rows(kv, scores, indices_npu, valid_npu, output) is output
+    if graph is None:
+        assert pack_pcp_c2_rows(kv, scores, indices_npu, valid_npu, output) is output
+    else:
+        graph.replay()
     torch.testing.assert_close(output.cpu(), torch.zeros_like(expected), rtol=0, atol=0)
 
 
