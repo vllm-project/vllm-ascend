@@ -10,6 +10,65 @@ import torch
 from vllm_ascend import utils
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.models.deepseek_v41 import indexer
+from vllm_ascend.third_party import deepgemm
+
+
+class TestV41MQAPrefill(TestCase):
+    def test_prefill_respects_page_order_causal_bounds_and_request_local_indices(self):
+        key = torch.arange(12, dtype=torch.uint8).view(3, 4, 1, 1).expand(3, 4, 1, 64)
+        key_scale = torch.zeros(3, 4, 1, 4, dtype=torch.uint8)
+        metadata = SimpleNamespace(
+            num_actual_reqs=3,
+            query_start_loc_cpu=torch.tensor([0, 2, 3, 4]),
+            seq_lens_cpu=torch.tensor([12, 4, 1]),
+            block_table=torch.tensor([[2, 0], [1, -1], [-1, -1]], dtype=torch.int32),
+            storage_block_size=4,
+            compress_ratio=2,
+        )
+        shared = SimpleNamespace(
+            topk_indices=torch.empty(4, 2, dtype=torch.int32),
+            topk_lengths=torch.empty(4, 1, dtype=torch.int32),
+            candidates=torch.empty(4, 1, 8, dtype=torch.int32),
+        )
+        seen = []
+
+        def dense_mqa(q, kv, weights, starts, ends, width):
+            self.assertEqual(q[0].dtype, torch.int8)
+            self.assertEqual(q[1].dtype, torch.int16)
+            self.assertEqual(weights.dtype, torch.bfloat16)
+            self.assertEqual(starts.tolist(), [0])
+            seen.append((kv[0][:, 0].tolist(), ends.tolist()))
+            scores = torch.zeros(1, width, dtype=torch.bfloat16)
+            scores[:, : kv[0].shape[0]] = kv[0][:, 0]
+            return scores
+
+        def topk(scores, valid, output):
+            for row, length in enumerate(valid.tolist()):
+                output[row].fill_(-1)
+                count = min(length, output.shape[1])
+                output[row, :count] = scores[row, :length].topk(count).indices
+
+        with (
+            patch.object(deepgemm, "load_deepgemm", return_value=SimpleNamespace(fp8_fp4_mqa_logits=dense_mqa)),
+            patch.object(indexer, "_topk", side_effect=topk),
+            patch.object(indexer, "_PREFILL_MAX_QUERY_CHUNK", 1),
+        ):
+            selected = indexer.select_prefill_mqa(
+                (key, key_scale),
+                torch.zeros(4, 32, 64, dtype=torch.uint8),
+                torch.zeros(4, 32, 4, dtype=torch.uint8),
+                torch.ones(4, 32),
+                torch.tensor([10, 11, 3, 0]),
+                metadata,
+                shared,
+                produce_candidates=False,
+                use_candidates=False,
+                block_size=8,
+            )
+
+        self.assertEqual(seen, [([8, 9, 10, 11, 0, 1], [5]), ([8, 9, 10, 11, 0, 1], [6]), ([4, 5], [2])])
+        self.assertEqual(selected.tolist(), [[3, 2], [3, 2], [1, 0], [-1, -1]])
+        self.assertEqual(shared.topk_lengths.tolist(), [[2], [2], [2], [0]])
 
 
 class TestV41MQADecode(TestCase):

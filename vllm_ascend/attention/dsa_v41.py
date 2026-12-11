@@ -770,6 +770,34 @@ class AscendDSAV41Impl:
         assert prepared_indexer is not None
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
+        swa = metadata.swa
+        index = metadata.indexer.cache
+        if (
+            self.use_deepselect_indexer
+            and getattr(attn.indexer, "packed_cache_ops", None) is not None
+            and prepared_indexer.quantized_query is not None
+            and swa.num_prefills == swa.num_actual_reqs > 0
+            and swa.num_decodes == 0
+            and swa.causal is True
+            and num_tokens == swa.num_actual_tokens
+            and index.max_cache_seq_len > 0
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+        ):
+            from vllm_ascend.models.deepseek_v41.indexer import select_prefill_mqa, supports_prefill_mqa
+
+            if supports_prefill_mqa():
+                return select_prefill_mqa(
+                    source_cache,
+                    prepared_indexer.quantized_query,
+                    prepared_indexer.query_scale,
+                    prepared_indexer.weights,
+                    positions,
+                    index,
+                    shared,
+                    produce_candidates=self.role.is_candidate_source,
+                    use_candidates=self.role.uses_candidate_filter,
+                    block_size=self.topology.candidate_block_size,
+                )
         if self._can_use_mqa(prepared_indexer, metadata):
             slots = metadata.swa.flat_slot_mapping
             plans = metadata.swa.flashmla_mqa_plans
