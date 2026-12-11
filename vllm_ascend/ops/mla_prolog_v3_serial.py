@@ -28,6 +28,8 @@ def _validate_options(
     ckvkr_repo_mode: int,
     quant_scale_repo_mode: int,
     actual_seq_len: Optional[torch.Tensor],
+    quant_scale_ckv: Optional[torch.Tensor],
+    quant_scale_ckr: Optional[torch.Tensor],
     acl_dtypes: Tuple[Optional[int], ...],
     has_rope: bool,
 ) -> None:
@@ -39,6 +41,10 @@ def _validate_options(
     repo_mode = int(kv_cache_quant_mode == KV_CACHE_QUANT_GROUPED_INT8)
     if ckvkr_repo_mode != repo_mode or quant_scale_repo_mode != repo_mode:
         raise NotImplementedError("KV mode 3 requires merged KV/KR and per-group scale storage")
+    if (quant_scale_ckv is not None and quant_scale_ckv.numel() != 0) or (
+        quant_scale_ckr is not None and quant_scale_ckr.numel() != 0
+    ):
+        raise NotImplementedError("quant_scale_ckv and quant_scale_ckr are unsupported")
     if (actual_seq_len is not None and actual_seq_len.numel() != 0) or any(
         dtype is not None for dtype in acl_dtypes
     ):
@@ -92,7 +98,6 @@ def npu_mla_prolog_v3_serial(
     """
     import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401, PLC0415
 
-    del quant_scale_ckv, quant_scale_ckr
     has_rope = (rope_sin is not None and rope_sin.numel() != 0) or (rope_cos is not None and rope_cos.numel() != 0)
     _validate_options(
         weight_quant_mode,
@@ -101,13 +106,21 @@ def npu_mla_prolog_v3_serial(
         ckvkr_repo_mode,
         quant_scale_repo_mode,
         actual_seq_len,
+        quant_scale_ckv,
+        quant_scale_ckr,
         (token_x_dtype, weight_dq_dtype, weight_uq_qr_dtype, weight_dkv_kr_dtype, kv_cache_dtype),
         has_rope,
     )
     heads, head_dim, _ = weight_uk.shape
     full_quant = weight_quant_mode == WEIGHT_QUANT_INT8
-    down_w_scale = down_scale.flatten() if full_quant else None
-    up_w_scale = dequant_scale_w_uq_qr.flatten() if full_quant else None
+    if full_quant:
+        if down_scale is None or dequant_scale_w_uq_qr is None or dequant_scale_x is None:
+            raise ValueError("W8A8 MLA Prolog requires down_scale, dequant_scale_w_uq_qr, and dequant_scale_x")
+        down_w_scale = down_scale.flatten()
+        up_w_scale = dequant_scale_w_uq_qr.flatten()
+    else:
+        down_w_scale = None
+        up_w_scale = None
 
     if full_quant:
         down = torch_npu.npu_quant_matmul(token_x, down_weight, down_w_scale, output_dtype=torch.int32)
@@ -147,6 +160,7 @@ def npu_mla_prolog_v3_serial(
     query = torch_npu.npu_transpose_batchmatmul(qc, weight_uk, perm_y=[1, 0, 2])
 
     query_norm = qn_int8 if full_quant else cq
+    query_norm_scale_tensor = qn_scale
     if token_x.ndim == BATCHED_INPUT_NDIM:
         leading = token_x.shape[:2]
         query = query.unflatten(0, leading)
@@ -154,10 +168,13 @@ def npu_mla_prolog_v3_serial(
             query_rope = query_rope.unflatten(0, leading)
             if query_norm_flag:
                 query_norm = query_norm.unflatten(0, leading)
+                query_norm_scale_tensor = query_norm_scale_tensor.unflatten(0, leading)
     if not query_norm_flag:
         query_norm = weight_uq_qr.new_empty((0,))
     nope_scale = token_x.new_empty((0,), dtype=torch.float32)
     query_norm_scale = (
-        qn_scale.unsqueeze(-1) if full_quant and query_norm_flag else token_x.new_empty((0,), dtype=torch.float32)
+        query_norm_scale_tensor.unsqueeze(-1)
+        if full_quant and query_norm_flag
+        else token_x.new_empty((0,), dtype=torch.float32)
     )
     return query, query_rope, nope_scale, query_norm, query_norm_scale

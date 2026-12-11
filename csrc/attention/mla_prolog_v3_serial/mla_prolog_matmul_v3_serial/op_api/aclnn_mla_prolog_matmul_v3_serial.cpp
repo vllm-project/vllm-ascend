@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 #include "aclnn_mla_prolog_matmul_v3_serial.h"
 
 #include "aclnn_kernels/common/op_error_check.h"
@@ -20,6 +21,22 @@ const aclTensor* MatMulV3Nd(const aclTensor* x1, const aclTensor* x2, const aclT
 
 using namespace op;
 
+namespace {
+const aclTensor* CreateNdReshapedView(const aclTensor* tensor, const op::Shape& shape, aclOpExecutor* executor)
+{
+    auto* view = executor->CreateView(tensor, shape, tensor->GetViewOffset());
+    if (view == nullptr) {
+        return nullptr;
+    }
+    view->SetStorageShape(shape);
+    view->SetOriginalShape(shape);
+    view->SetStorageFormat(Format::FORMAT_ND);
+    view->SetOriginalFormat(Format::FORMAT_ND);
+    view->SetViewFormat(Format::FORMAT_ND);
+    return view;
+}
+} // namespace
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -34,6 +51,10 @@ aclnnStatus aclnnMlaPrologMatmulV3SerialGetWorkspaceSize(
     OP_CHECK_NULL(out, return ACLNN_ERR_PARAM_NULLPTR);
     OP_CHECK_NULL(workspaceSize, return ACLNN_ERR_PARAM_NULLPTR);
     OP_CHECK_NULL(executor, return ACLNN_ERR_PARAM_NULLPTR);
+    const auto& selfShape = self->GetViewShape();
+    OP_CHECK(selfShape.GetDimNum() >= 2,
+             OP_LOGE(ACLNN_ERR_PARAM_INVALID, "self rank must be >= 2"),
+             return ACLNN_ERR_PARAM_INVALID);
 
     auto uniqueExecutor = CREATE_EXECUTOR();
     CHECK_RET(uniqueExecutor.get() != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
@@ -41,6 +62,19 @@ aclnnStatus aclnnMlaPrologMatmulV3SerialGetWorkspaceSize(
     const aclTensor* x1 = l0op::Contiguous(self, uniqueExecutor.get());
     CHECK_RET(x1 != nullptr, ACLNN_ERR_INNER_NULLPTR);
     x1 = l0op::ReFormat(x1, Format::FORMAT_ND);
+
+    const bool flattenLeading = selfShape.GetDimNum() > 2;
+    if (flattenLeading) {
+        int64_t rows = 1;
+        for (size_t i = 0; i + 1 < selfShape.GetDimNum(); ++i) {
+            rows *= selfShape.GetDim(i);
+        }
+        op::Shape shape2d;
+        shape2d.AppendDim(rows);
+        shape2d.AppendDim(selfShape.GetDim(selfShape.GetDimNum() - 1));
+        x1 = CreateNdReshapedView(x1, shape2d, uniqueExecutor.get());
+        CHECK_RET(x1 != nullptr, ACLNN_ERR_INNER_NULLPTR);
+    }
 
     const aclTensor* x2 = mat2;
     if (ge::GetPrimaryFormat(x2->GetStorageFormat()) == Format::FORMAT_FRACTAL_NZ) {
@@ -60,6 +94,11 @@ aclnnStatus aclnnMlaPrologMatmulV3SerialGetWorkspaceSize(
 
     const aclTensor* mmOut = l0op::MatMulV3Nd(x1, x2, nullptr, false, false, false, 1L, uniqueExecutor.get());
     CHECK_RET(mmOut != nullptr, ACLNN_ERR_INNER_NULLPTR);
+
+    if (flattenLeading) {
+        mmOut = CreateNdReshapedView(mmOut, out->GetViewShape(), uniqueExecutor.get());
+        CHECK_RET(mmOut != nullptr, ACLNN_ERR_INNER_NULLPTR);
+    }
 
     auto copyRet = l0op::ViewCopy(mmOut, out, uniqueExecutor.get());
     CHECK_RET(copyRet != nullptr, ACLNN_ERR_INNER_NULLPTR);

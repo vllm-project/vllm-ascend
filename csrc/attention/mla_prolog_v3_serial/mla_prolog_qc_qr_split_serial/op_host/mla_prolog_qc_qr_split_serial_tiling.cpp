@@ -1,14 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 #include "mla_prolog_qc_qr_split_serial_tiling.h"
 
 #include <limits>
 
 #include "err/ops_err.h"
 #include "log/log.h"
-#include "register/op_impl_registry.h"
-#include "securec.h"
-#include "tiling/platform/platform_ascendc.h"
 #include "../op_kernel/mla_prolog_qc_qr_split_serial_const.h"
-#include "../op_kernel/mla_prolog_qc_qr_split_serial_tiling_data.h"
+#include "../op_kernel/mla_prolog_qc_qr_split_serial_tiling_key.h"
 
 using namespace MlaPrologQcQrSplitSerial;
 
@@ -120,9 +119,12 @@ ge::graphStatus MlaPrologQcQrSplitSerialTilingFunc(gert::TilingContext *context)
                 OP_LOGE("MlaPrologQcQrSplitSerial", "packed last dimension mismatch"), return ge::GRAPH_FAILED);
     uint64_t totalTokens64 = 1;
     for (size_t i = 0; i + 1 < shape.GetDimNum(); ++i) {
-        OP_CHECK_IF(shape.GetDim(i) < 0, OP_LOGE("MlaPrologQcQrSplitSerial", "negative token dimension"),
+        const int64_t dim = shape.GetDim(i);
+        OP_CHECK_IF(dim < 0 || (dim != 0 && totalTokens64 > std::numeric_limits<uint32_t>::max() /
+                                static_cast<uint64_t>(dim)),
+                    OP_LOGE("MlaPrologQcQrSplitSerial", "invalid or overflowing token dimension"),
                     return ge::GRAPH_FAILED);
-        totalTokens64 *= static_cast<uint64_t>(shape.GetDim(i));
+        totalTokens64 *= static_cast<uint64_t>(dim);
     }
     OP_CHECK_IF(totalTokens64 > std::numeric_limits<uint32_t>::max(),
                 OP_LOGE("MlaPrologQcQrSplitSerial", "token count overflow"), return ge::GRAPH_FAILED);
@@ -132,6 +134,7 @@ ge::graphStatus MlaPrologQcQrSplitSerialTilingFunc(gert::TilingContext *context)
                 OP_LOGE("MlaPrologQcQrSplitSerial", "failed to query platform"), return ge::GRAPH_FAILED);
 
     const uint32_t totalTokens = static_cast<uint32_t>(totalTokens64);
+    const uint32_t numHeadsU32 = static_cast<uint32_t>(numHeads);
     const bool doDequant = (inputDesc->GetDataType() == ge::DT_INT32);
     uint32_t doRope = 0;
     OP_CHECK_IF(!CheckRopeInputs(context, totalTokens64, dimRope, doRope),
@@ -143,15 +146,16 @@ ge::graphStatus MlaPrologQcQrSplitSerialTilingFunc(gert::TilingContext *context)
                 OP_LOGE("MlaPrologQcQrSplitSerial", "int32 dequant requires fp32 dequant_scale_w and dequant_scale_x"),
                 return ge::GRAPH_FAILED);
 
-    MlaPrologQcQrSplitSerialTilingData td{};
-    td.totalTokens = totalTokens;
-    td.numHeads = static_cast<uint32_t>(numHeads);
-    td.dimHead = static_cast<uint32_t>(dimHead);
-    td.dimRope = static_cast<uint32_t>(dimRope);
-    td.doRope = doRope;
-    td.doDequant = doDequant ? 1u : 0u;
+    MlaPrologQcQrSplitSerialTilingData td;
+    td.set_totalTokens(totalTokens);
+    td.set_numHeads(numHeadsU32);
+    td.set_dimHead(static_cast<uint32_t>(dimHead));
+    td.set_dimRope(static_cast<uint32_t>(dimRope));
+    td.set_doRope(doRope);
+    td.set_doDequant(doDequant ? 1u : 0u);
 
     uint64_t tilingKey = MLA_QCQR_SERIAL_TK_BF16_DIRECT;
+    uint32_t totalTasks = 0;
     if (doDequant) {
         tilingKey = MLA_QCQR_SERIAL_TK_INT32_DEQUANT_DIRECT;
         OP_CHECK_IF(ubSize <= HOST_RESERVED_UB + SCALE_X_QUEUE_RESERVE,
@@ -163,7 +167,7 @@ ge::graphStatus MlaPrologQcQrSplitSerialTilingFunc(gert::TilingContext *context)
         uint64_t bestWork = std::numeric_limits<uint64_t>::max();
         bool bestDivisible = false;
         for (uint32_t cand : candidates) {
-            const uint32_t hc = cand < td.numHeads ? cand : td.numHeads;
+            const uint32_t hc = cand < numHeadsU32 ? cand : numHeadsU32;
             const uint64_t chunkElems = static_cast<uint64_t>(hc) * headWidth;
             const uint64_t fixedUb = DOUBLE_BUFFER_NUM * chunkElems * sizeof(float);
             const uint64_t perRowUb = chunkElems * (DOUBLE_BUFFER_NUM * sizeof(int32_t) +
@@ -172,10 +176,9 @@ ge::graphStatus MlaPrologQcQrSplitSerialTilingFunc(gert::TilingContext *context)
                 continue;
             }
             const uint64_t maxTg = (ubAvail - fixedUb) / perRowUb;
-            const uint32_t nhc = CeilDiv(td.numHeads, hc);
-            const bool divisible = (td.numHeads % hc) == 0u;
+            const uint32_t nhc = CeilDiv(numHeadsU32, hc);
+            const bool divisible = (numHeadsU32 % hc) == 0u;
             if (totalTokens >= aivNum) {
-                // Large T: pick largest UB-fitting chunk, preferring even divisors of numHeads when >= 12.
                 if (headChunk == 0 || (!bestDivisible && divisible && hc >= PREFERRED_HEAD_DIVISOR)) {
                     headChunk = hc;
                     maxTokenGroup = maxTg;
@@ -186,14 +189,13 @@ ge::graphStatus MlaPrologQcQrSplitSerialTilingFunc(gert::TilingContext *context)
                 }
                 continue;
             }
-            // Small T (< aivNum): minimize worst-case head-tokens per core; avoid splitting unless it strictly reduces max work.
             if (headChunk != 0 && hc < MIN_SMALL_T_HEAD_CHUNK) {
                 break;
             }
             const uint64_t tasksPerCore = CeilDiv(totalTokens * nhc, aivNum);
             const uint64_t maxWork = tasksPerCore * static_cast<uint64_t>(hc);
             const bool strictlyBetter = (maxWork < bestWork);
-            const bool betterTie = (maxWork == bestWork) && !bestDivisible && divisible && (headChunk != td.numHeads);
+            const bool betterTie = (maxWork == bestWork) && !bestDivisible && divisible && (headChunk != numHeadsU32);
             if (headChunk == 0 || strictlyBetter || betterTie) {
                 headChunk = hc;
                 maxTokenGroup = maxTg;
@@ -206,27 +208,29 @@ ge::graphStatus MlaPrologQcQrSplitSerialTilingFunc(gert::TilingContext *context)
         if (maxTokenGroup > MAX_DEQUANT_TOKEN_GROUP) {
             maxTokenGroup = MAX_DEQUANT_TOKEN_GROUP;
         }
-        const uint32_t numHeadChunks = CeilDiv(td.numHeads, headChunk);
+        const uint32_t numHeadChunks = CeilDiv(numHeadsU32, headChunk);
         const uint32_t desiredPerChunkTasks = CeilDiv(aivNum, numHeadChunks);
         uint32_t desiredTg = totalTokens > desiredPerChunkTasks ? CeilDiv(totalTokens, desiredPerChunkTasks) : 1u;
         if (desiredTg > maxTokenGroup) {
             desiredTg = static_cast<uint32_t>(maxTokenGroup);
         }
-        uint32_t tokenGroup = tokenGroupAttr == nullptr || *tokenGroupAttr == 0 ? desiredTg :
-                              static_cast<uint32_t>(*tokenGroupAttr);
         OP_CHECK_IF(tokenGroupAttr != nullptr && *tokenGroupAttr < 0,
                     OP_LOGE("MlaPrologQcQrSplitSerial", "invalid token_group"), return ge::GRAPH_FAILED);
+        uint32_t tokenGroup = (tokenGroupAttr == nullptr || *tokenGroupAttr == 0) ? desiredTg :
+                              static_cast<uint32_t>(*tokenGroupAttr);
         tokenGroup = tokenGroup == 0 ? 1u : tokenGroup;
         OP_CHECK_IF(tokenGroup > maxTokenGroup,
                     OP_LOGE("MlaPrologQcQrSplitSerial", "token_group exceeds UB capacity"), return ge::GRAPH_FAILED);
         if (totalTokens != 0 && tokenGroup > totalTokens) {
             tokenGroup = totalTokens;
         }
-        td.headChunk = headChunk;
-        td.numHeadChunks = numHeadChunks;
-        td.tokenGroup = tokenGroup;
-        td.tokenTasks = CeilDiv(totalTokens, tokenGroup);
-        td.totalTasks = td.tokenTasks * numHeadChunks;
+        const uint32_t tokenTasks = CeilDiv(totalTokens, tokenGroup);
+        totalTasks = tokenTasks * numHeadChunks;
+        td.set_headChunk(headChunk);
+        td.set_numHeadChunks(numHeadChunks);
+        td.set_tokenGroup(tokenGroup);
+        td.set_tokenTasks(tokenTasks);
+        td.set_totalTasks(totalTasks);
     } else {
         tilingKey = doRope != 0 ? MLA_QCQR_SERIAL_TK_BF16_ROPE : MLA_QCQR_SERIAL_TK_BF16_DIRECT;
         const uint64_t ropeScratchBytes = doRope != 0 ?
@@ -236,17 +240,18 @@ ge::graphStatus MlaPrologQcQrSplitSerialTilingFunc(gert::TilingContext *context)
         const uint64_t bytesPerRow =
             doRope != 0 ? (4ULL * static_cast<uint64_t>(numHeads) * static_cast<uint64_t>(dimHead + 2 * dimRope) +
                            8ULL * static_cast<uint64_t>(dimRope))
-                        : (8ULL * static_cast<uint64_t>(numHeads) * static_cast<uint64_t>(dimHead + dimRope));
+                        : (4ULL * static_cast<uint64_t>(numHeads) * static_cast<uint64_t>(dimHead + dimRope));
         OP_CHECK_IF(ubSize <= reservedUb, OP_LOGE("MlaPrologQcQrSplitSerial", "insufficient UB"),
                     return ge::GRAPH_FAILED);
         const uint64_t maxTokenGroup = (ubSize - reservedUb) / bytesPerRow;
-        OP_CHECK_IF(maxTokenGroup == 0, OP_LOGE("MlaPrologQcQrSplitSerial", "insufficient UB"), return ge::GRAPH_FAILED);
+        OP_CHECK_IF(maxTokenGroup == 0, OP_LOGE("MlaPrologQcQrSplitSerial", "insufficient UB"),
+                    return ge::GRAPH_FAILED);
         const uint32_t desiredTokenGroup =
             totalTokens > SMALL_TOKEN_COUNT ? static_cast<uint32_t>(maxTokenGroup) : 1;
-        uint32_t tokenGroup = tokenGroupAttr == nullptr || *tokenGroupAttr == 0 ? desiredTokenGroup :
-                              static_cast<uint32_t>(*tokenGroupAttr);
         OP_CHECK_IF(tokenGroupAttr != nullptr && *tokenGroupAttr < 0,
                     OP_LOGE("MlaPrologQcQrSplitSerial", "invalid token_group"), return ge::GRAPH_FAILED);
+        uint32_t tokenGroup = (tokenGroupAttr == nullptr || *tokenGroupAttr == 0) ? desiredTokenGroup :
+                              static_cast<uint32_t>(*tokenGroupAttr);
         tokenGroup = tokenGroup == 0 ? 1 : tokenGroup;
         OP_CHECK_IF(tokenGroup > maxTokenGroup,
                     OP_LOGE("MlaPrologQcQrSplitSerial", "token_group exceeds UB capacity: %u > %llu",
@@ -254,24 +259,25 @@ ge::graphStatus MlaPrologQcQrSplitSerialTilingFunc(gert::TilingContext *context)
         if (totalTokens != 0 && tokenGroup > totalTokens) {
             tokenGroup = totalTokens;
         }
-        td.headChunk = td.numHeads;
-        td.numHeadChunks = 1u;
-        td.tokenGroup = tokenGroup;
-        td.tokenTasks = CeilDiv(totalTokens, tokenGroup);
-        td.totalTasks = td.tokenTasks;
+        const uint32_t tokenTasks = CeilDiv(totalTokens, tokenGroup);
+        totalTasks = tokenTasks;
+        td.set_headChunk(numHeadsU32);
+        td.set_numHeadChunks(1u);
+        td.set_tokenGroup(tokenGroup);
+        td.set_tokenTasks(tokenTasks);
+        td.set_totalTasks(totalTasks);
     }
 
     auto raw = context->GetRawTilingData();
-    OP_CHECK_IF(raw == nullptr || raw->GetCapacity() < sizeof(td),
+    OP_CHECK_IF(raw == nullptr || raw->GetCapacity() < td.GetDataSize(),
                 OP_LOGE("MlaPrologQcQrSplitSerial", "invalid raw tiling buffer"), return ge::GRAPH_FAILED);
-    OP_CHECK_IF(memcpy_s(raw->GetData(), raw->GetCapacity(), &td, sizeof(td)) != EOK,
-                OP_LOGE("MlaPrologQcQrSplitSerial", "failed to copy tiling"), return ge::GRAPH_FAILED);
-    raw->SetDataSize(sizeof(td));
+    td.SaveToBuffer(raw->GetData(), raw->GetCapacity());
+    raw->SetDataSize(td.GetDataSize());
     auto workspaces = context->GetWorkspaceSizes(1);
     OP_CHECK_IF(workspaces == nullptr, OP_LOGE("MlaPrologQcQrSplitSerial", "null workspace sizes"),
                 return ge::GRAPH_FAILED);
     workspaces[0] = 0;
-    context->SetBlockDim(td.totalTasks == 0 ? 1 : (td.totalTasks < aivNum ? td.totalTasks : aivNum));
+    context->SetBlockDim(totalTasks == 0 ? 1 : (totalTasks < aivNum ? totalTasks : aivNum));
     context->SetTilingKey(tilingKey);
     return ge::GRAPH_SUCCESS;
 }
@@ -293,4 +299,4 @@ ge::graphStatus TilingPrepareForMlaPrologQcQrSplitSerial(gert::TilingParseContex
 IMPL_OP_OPTILING(MlaPrologQcQrSplitSerial)
     .Tiling(MlaPrologQcQrSplitSerialTilingFunc)
     .TilingParse<MlaPrologQcQrSplitSerialCompileInfo>(TilingPrepareForMlaPrologQcQrSplitSerial);
-}
+} // namespace optiling

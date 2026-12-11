@@ -27,6 +27,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_mla_prolog_norm_serial(
     int64_t weightQuantMode, int64_t kvCacheQuantMode, int64_t tileSize,
     double epsQ, double epsKv, c10::string_view cacheMode, double qcQrScale, double kcScale)
 {
+    TORCH_CHECK(x.dim() >= 2, "npu_mla_prolog_norm_serial expects x.dim() >= 2, got ", x.dim());
+    TORCH_CHECK(gammaQ.dim() == 1, "npu_mla_prolog_norm_serial expects 1D gamma_q, got ", gammaQ.dim());
+    TORCH_CHECK(gammaKv.dim() == 1, "npu_mla_prolog_norm_serial expects 1D gamma_kv, got ", gammaKv.dim());
     const bool fullQuant = weightQuantMode == WEIGHT_QUANT_FULL;
     int64_t rows = 1;
     for (int64_t axis = 0; axis + 1 < x.dim(); ++axis) {
@@ -64,6 +67,7 @@ std::tuple<at::Tensor, at::Tensor> npu_mla_prolog_qc_qr_split_serial(
     const c10::optional<at::Tensor> &dequantScaleX,
     int64_t numHeads, int64_t dimHead, int64_t dimRope, int64_t tokenGroup)
 {
+    TORCH_CHECK(input.dim() >= 2, "npu_mla_prolog_qc_qr_split_serial expects input.dim() >= 2, got ", input.dim());
     int64_t totalTokens = 1;
     for (int64_t axis = 0; axis + 1 < input.dim(); ++axis) {
         totalTokens *= input.size(axis);
@@ -85,6 +89,8 @@ std::tuple<at::Tensor, at::Tensor> npu_mla_prolog_qc_qr_split_serial(
 
 at::Tensor npu_mla_prolog_matmul_v3_serial(const at::Tensor &x, const at::Tensor &weight)
 {
+    TORCH_CHECK(x.dim() >= 2, "npu_mla_prolog_matmul_v3_serial expects x.dim() >= 2, got ", x.dim());
+    TORCH_CHECK(weight.dim() == 2, "npu_mla_prolog_matmul_v3_serial expects 2D weight, got ", weight.dim());
     std::vector<int64_t> outputShape(x.sizes().begin(), x.sizes().end());
     outputShape.back() = weight.size(1);
     auto output = at::empty(outputShape, x.options());

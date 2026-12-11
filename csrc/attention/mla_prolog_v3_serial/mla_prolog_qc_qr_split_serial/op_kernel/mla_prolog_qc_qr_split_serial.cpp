@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 #include "kernel_operator.h"
 #include "mla_prolog_qc_qr_split_serial_const.h"
-#include "mla_prolog_qc_qr_split_serial_tiling_data.h"
+#include "mla_prolog_qc_qr_split_serial_tiling_key.h"
 
 using namespace AscendC;
 using namespace MlaPrologQcQrSplitSerial;
@@ -275,10 +277,10 @@ private:
                 Cast(outRow, f32Work, RoundMode::CAST_RINT, curElems);
                 PipeBarrier<PIPE_V>();
             }
-            const auto sxDone = static_cast<event_t>(pipe_->FetchEventID<HardEvent::S_MTE2>());
-            SetFlag<HardEvent::S_MTE2>(sxDone);
-            WaitFlag<HardEvent::S_MTE2>(sxDone);
-            pipe_->ReleaseEventID<HardEvent::S_MTE2>(sxDone);
+            const auto sxDone = static_cast<event_t>(pipe_->FetchEventID<HardEvent::S_V>());
+            SetFlag<HardEvent::S_V>(sxDone);
+            WaitFlag<HardEvent::S_V>(sxDone);
+            pipe_->ReleaseEventID<HardEvent::S_V>(sxDone);
         }
 
         deqOutQueue_.EnQue(out);
@@ -480,8 +482,8 @@ private:
         inputQueue_.FreeTensor(input);
     }
 
-    const MlaPrologQcQrSplitSerialTilingData *td_;
-    TPipe *pipe_;
+    const MlaPrologQcQrSplitSerialTilingData *td_{nullptr};
+    TPipe *pipe_{nullptr};
     bool hasScaleW_{false};
     uint32_t inputHeadWidth_{0};
     uint32_t inputTokenWidth_{0};
@@ -512,10 +514,9 @@ extern "C" __global__ __aicore__ void mla_prolog_qc_qr_split_serial(
     GM_ADDR workspace, GM_ADDR tiling)
 {
     (void)workspace;
-    REGISTER_TILING_DEFAULT(MlaPrologQcQrSplitSerialTilingData);
-    GET_TILING_DATA(tilingData, tiling);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     TPipe pipe;
+    GET_TILING_DATA(tilingData, tiling);
     KernelMlaPrologQcQrSplitSerial op;
     op.Init(mm_uq_qr, rope_sin, rope_cos, dequant_scale_w, dequant_scale_x, qc, query_rope, &tilingData, &pipe);
     if (TILING_KEY_IS(MLA_QCQR_SERIAL_TK_INT32_DEQUANT_DIRECT)) {

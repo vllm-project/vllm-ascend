@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 #ifndef MLA_PROLOG_NORM_SERIAL_CONST_H
 #define MLA_PROLOG_NORM_SERIAL_CONST_H
 
@@ -32,9 +33,7 @@ constexpr uint32_t FP16_PER_REPEAT = 128;
 constexpr uint32_t BLOCKS_PER_REPEAT = FP32_PER_REPEAT / FP32_PER_BLOCK;
 constexpr uint32_t CONTIGUOUS_REPEAT_STRIDE = 8;
 constexpr uint32_t CAST_REPEAT_STRIDE = 4;
-constexpr uint32_t MAX_VECTOR_REPEATS = 255;
 constexpr uint32_t DOUBLE_BUFFER_NUM = 2;
-constexpr uint32_t NORM_SECTION_COUNT = 2;
 constexpr uint32_t GATHER_EVEN_ELEMENTS = 1;
 constexpr uint32_t GATHER_ODD_ELEMENTS = 2;
 constexpr uint64_t FULL_VECTOR_MASK = 0xFFFFFFFFFFFFFFFFULL;
@@ -75,12 +74,8 @@ constexpr size_t ATTR_CACHE_MODE = 5;
 constexpr size_t ATTR_QC_QR_SCALE = 6;
 constexpr size_t ATTR_KC_SCALE = 7;
 
-constexpr int64_t MAX_ROWS = 65536;
-constexpr int64_t BF16_SMALL_MAX_ROWS = 64;
 constexpr uint64_t MIN_DEQUANT_UB_BYTES = 180224;
 constexpr uint64_t MIN_NORM_UB_BYTES = 131072;
-constexpr uint64_t BF16_RESERVED_UB_BYTES = 8192;
-constexpr float DEFAULT_EPSILON = 1e-5f;
 
 #ifdef __CCE_AICORE__
 using namespace AscendC;
@@ -98,9 +93,9 @@ constexpr uint32_t KV_REDUCTION_REPEAT_STRIDE = KV_REPEATS / FP32_PER_BLOCK;
 constexpr uint32_t ROPE_INPUT_TENSOR_COUNT = 2;
 constexpr float INT8_QUANT_MAX = 127.0f;
 
-// queryOutQueue layout when quantFlag == true:
+// outQueue layout when QUANT == true:
 //   [0 .. TILE_ROWS * Q_WIDTH)           : int8 quantized Q
-//   [TILE_ROWS * Q_WIDTH .. +256 B)      : float quantScale (64 floats, first nRows valid)
+//   [TILE_ROWS * Q_WIDTH .. +256 B)      : float quantScale (64 floats, first curRows valid)
 constexpr uint32_t QUERY_QUANT_SCALE_OFFSET_BYTES = TILE_ROWS * Q_WIDTH * sizeof(int8_t);
 constexpr uint32_t QUERY_QUANT_OUT_BYTES = QUERY_QUANT_SCALE_OFFSET_BYTES + FP32_PER_REPEAT * sizeof(float);
 constexpr uint32_t QUERY_BF16_OUT_BYTES = TILE_ROWS * Q_WIDTH * sizeof(bfloat16_t);
@@ -163,7 +158,7 @@ __aicore__ inline BinaryRepeatParams BinaryRopeCombine()
 }
 __aicore__ inline BrcbRepeatParams BrcbContig() { return {1, BLOCKS_PER_REPEAT}; }
 
-// Byte offsets inside smallBuf. Keep the original allocation sizes and alignment.
+// Byte offsets inside smallBuf (all 256-byte aligned).
 constexpr uint32_t SMALL_BUF_SLOT_BYTES = 256;
 constexpr uint32_t SMALL_BUF_WIDE_SLOT_BYTES = 2 * SMALL_BUF_SLOT_BYTES;
 constexpr uint32_t SB_RED_Q = 0;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 #ifndef MLA_PROLOG_QC_QR_SPLIT_SERIAL_CONST_H
 #define MLA_PROLOG_QC_QR_SPLIT_SERIAL_CONST_H
 

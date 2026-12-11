@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 add_op_to_compiled_list()
 if (BUILD_OPEN_PROJECT)
     target_sources(op_host_aclnnInner PRIVATE
@@ -8,7 +10,7 @@ endif()
 add_ops_compile_options(
     OP_NAME MlaPrologNormSerial
     OPTIONS
-        --cce-auto-sync=on
+        --cce-auto-sync=off
         -Wno-deprecated-declarations
         -Werror
 )

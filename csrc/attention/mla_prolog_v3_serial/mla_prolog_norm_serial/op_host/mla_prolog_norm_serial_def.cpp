@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 #include "register/op_def_registry.h"
 
 namespace ops {
@@ -52,6 +54,7 @@ public:
         this->Attr("cache_mode").AttrType(REQUIRED).String();
         this->Attr("qc_qr_scale").AttrType(REQUIRED).Float();
         this->Attr("kc_scale").AttrType(REQUIRED).Float();
+
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)
             .DynamicFormatFlag(true)
@@ -59,6 +62,7 @@ public:
             .DynamicShapeSupportFlag(true)
             .NeedCheckSupportFlag(false)
             .ExtendCfgInfo("softsync.flag", "true");
+        this->AICore().AddConfig("ascend910b", config);
         this->AICore().AddConfig("ascend910_93", config);
     }
 };

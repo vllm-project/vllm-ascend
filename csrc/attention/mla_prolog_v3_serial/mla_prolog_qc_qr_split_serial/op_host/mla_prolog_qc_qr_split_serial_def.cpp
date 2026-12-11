@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 #include "register/op_def_registry.h"
 
 namespace ops {
@@ -28,4 +30,4 @@ public:
     }
 };
 OP_ADD(MlaPrologQcQrSplitSerial);
-}
+} // namespace ops

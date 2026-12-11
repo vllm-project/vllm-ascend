@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 #ifndef ACLNN_MLA_PROLOG_NORM_SERIAL_H
 #define ACLNN_MLA_PROLOG_NORM_SERIAL_H
 
@@ -19,10 +21,10 @@ ACLNN_API aclnnStatus aclnnMlaPrologNormSerialGetWorkspaceSize(
     aclOpExecutor** executor);
 
 ACLNN_API aclnnStatus aclnnMlaPrologNormSerial(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor,
-                                         aclrtStream stream);
+                                               aclrtStream stream);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif
+#endif // ACLNN_MLA_PROLOG_NORM_SERIAL_H

@@ -1804,6 +1804,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_mla_prolog_norm_serial_meta(
     int64_t weightQuantMode, int64_t kvCacheQuantMode, int64_t tileSize,
     double epsQ, double epsKv, c10::string_view cacheMode, double qcQrScale, double kcScale)
 {
+    TORCH_CHECK(x.dim() >= 2, "npu_mla_prolog_norm_serial expects x.dim() >= 2, got ", x.dim());
+    TORCH_CHECK(gammaQ.dim() == 1, "npu_mla_prolog_norm_serial expects 1D gamma_q, got ", gammaQ.dim());
     constexpr int64_t WEIGHT_QUANT_FULL = 2;
     const bool fullQuant = weightQuantMode == WEIGHT_QUANT_FULL;
     c10::SymInt rows = 1;
@@ -1845,6 +1847,7 @@ std::tuple<at::Tensor, at::Tensor> npu_mla_prolog_qc_qr_split_serial_meta(
     const c10::optional<at::Tensor> &dequantScaleX,
     int64_t numHeads, int64_t dimHead, int64_t dimRope, int64_t tokenGroup)
 {
+    TORCH_CHECK(input.dim() >= 2, "npu_mla_prolog_qc_qr_split_serial expects input.dim() >= 2, got ", input.dim());
     c10::SymInt totalTokens = 1;
     for (int64_t axis = 0; axis + 1 < input.dim(); ++axis) {
         totalTokens = totalTokens * input.sym_size(axis);
@@ -1864,6 +1867,8 @@ std::tuple<at::Tensor, at::Tensor> npu_mla_prolog_qc_qr_split_serial_meta(
 
 at::Tensor npu_mla_prolog_matmul_v3_serial_meta(const at::Tensor &x, const at::Tensor &weight)
 {
+    TORCH_CHECK(x.dim() >= 2, "npu_mla_prolog_matmul_v3_serial expects x.dim() >= 2, got ", x.dim());
+    TORCH_CHECK(weight.dim() == 2, "npu_mla_prolog_matmul_v3_serial expects 2D weight, got ", weight.dim());
     c10::SymDimVector outputShape(x.sym_sizes().begin(), x.sym_sizes().end());
     outputShape.back() = weight.sym_size(1);
     return at::empty_symint(outputShape, x.options());
