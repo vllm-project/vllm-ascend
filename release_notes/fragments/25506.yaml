@@ -1,6 +1,0 @@
-pr: 25506
-entries:
-  - category: performance
-    text: >-
-      Reduce prefix-cache reuse overhead for GDN models on Ascend by avoiding
-      unrelated cache-group copies and staging buffers for disjoint pages.
