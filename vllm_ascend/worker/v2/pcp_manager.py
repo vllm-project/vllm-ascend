@@ -226,7 +226,7 @@ class AscendPCPManager(PCPManager):
         global_input_buffers: AscendInputBuffers,
     ) -> None:
         """Set runner state that upstream's constructor does not receive."""
-        self.bind_config(vllm_config)
+        self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.global_input_buffers = global_input_buffers
 
@@ -241,10 +241,6 @@ class AscendPCPManager(PCPManager):
         self._is_draft_prefill_sharded = speculator.vllm_config.parallel_config.prefill_context_parallel_size > 1
         self._dispatch_prefill_runs_as_decode_np = None
 
-    def bind_config(self, vllm_config: VllmConfig) -> None:
-        self.vllm_config = vllm_config
-        self.shard_decode_requests: bool = self.shard_decode_requests and self.is_decode_sharded
-
     # TODO(vllm-project/vllm#69512): Remove the local short-prefill
     # classification, dispatch sizing, and PCP partitioning overrides
     # once all supported vLLM versions provide equivalent behavior.
@@ -256,7 +252,7 @@ class AscendPCPManager(PCPManager):
         backend, without making a fresh one-token prompt use decode.
         This classification only applies to PCP-only decode request sharding.
         """
-        if batch_state is None or not self.is_decode_sharded or not batch_state.has_prefill:
+        if batch_state is None or not self.shard_decode_requests or not batch_state.has_prefill:
             return batch_state
 
         num_new_tokens = batch_state.num_scheduled_tokens
@@ -335,17 +331,6 @@ class AscendPCPManager(PCPManager):
                 tail_len = tail_width + int(tail_index < extra)
             yield req_idx, tail_offset, tail_len
 
-    @property
-    def max_num_local_reqs(self) -> int:
-        """Request-row capacity already reserved by PCP partitioning."""
-        assert self._input_buffers is not None
-        return self._input_buffers.max_num_reqs
-
-    @property
-    def is_decode_sharded(self) -> bool:
-        """Use the shared policy after the runner injects vllm_config."""
-        return self.vllm_config.parallel_config.pcp_shard_decode_requests
-
     def get_num_tokens_for_dispatch(
         self,
         num_scheduled_tokens: np.ndarray,
@@ -388,7 +373,7 @@ class AscendPCPManager(PCPManager):
         Dispatch sizes the graph for the largest rank-local batch, while the
         global batch keeps every request for cache updates and sampling.
         """
-        if not self.is_decode_sharded or batch_desc.cg_mode != CUDAGraphMode.FULL:
+        if not self.shard_decode_requests or batch_desc.cg_mode != CUDAGraphMode.FULL:
             return None
         # FULL graphs are dispatched only for uniform decode batches.
         assert batch_desc.num_reqs is not None and batch_desc.uniform_token_count is not None
@@ -478,7 +463,7 @@ class AscendPCPManager(PCPManager):
         """Refresh Ascend-only local metadata after upstream PCP partitioning."""
         local_batch.is_dummy = getattr(global_batch, "is_dummy", False)
         self._pad_hidden_restore_idx(global_batch)
-        if not self.is_decode_sharded:
+        if not self.shard_decode_requests:
             local_batch = self._pad_replicated_decode_graph(global_batch, local_batch)
         elif padded_num_reqs is not None:
             self._pad_uniform_query_start_loc(global_batch, local_batch)
@@ -662,7 +647,7 @@ class AscendPCPManager(PCPManager):
         """
         return (
             self.vllm_config.speculative_config is not None
-            and self.is_decode_sharded
+            and self.shard_decode_requests
             and self._global_batch is not None
             and not self._global_batch.is_dummy
         )
@@ -819,7 +804,7 @@ class AscendPCPManager(PCPManager):
             assert slot_mappings is not None
             num_tokens = input_batch.num_tokens_after_padding
             query_len, remainder = divmod(num_tokens, input_batch.num_reqs_after_padding)
-            if self.is_decode_sharded and remainder == 0:
+            if self.shard_decode_requests and remainder == 0:
                 return self._build_sharded_dummy_attention_context(input_batch, query_len)
             restore_start = self.pcp_rank * num_tokens
             return AscendPCPAttentionContext(

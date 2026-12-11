@@ -133,7 +133,6 @@ def test_decode_sharding_uses_parallel_config(cudagraph_mode, speculative, pcp_s
         assert manager is None
     else:
         assert manager.vllm_config is config
-        assert manager.is_decode_sharded is expected_sharding
         assert manager.shard_decode_requests is expected_sharding
 
 
@@ -154,7 +153,7 @@ def _make_factory_pcp_manager(config, rank, *, bind_runner_state=False, batch_ca
         if bind_runner_state:
             manager.set_runner_state(config, SimpleNamespace(), SimpleNamespace())
         else:
-            manager.bind_config(config)
+            manager.vllm_config = config
     return manager
 
 
@@ -335,7 +334,7 @@ def test_hisparse_uses_standard_decode_sharding(pcp_size):
     config.attention_config = SimpleNamespace(hisparse_config={})
     config.parallel_config.prefill_context_parallel_size = pcp_size
     manager = AscendPCPManager(pcp_size, 0, torch.device("cpu"), shard_decode_requests=True)
-    manager.bind_config(config)
+    manager.vllm_config = config
     assert config.parallel_config.pcp_shard_decode_requests
     assert manager.shard_decode_requests
     counts = np.array([1, 4], dtype=np.int32)
@@ -405,7 +404,7 @@ def test_kpool_decode_capture_permutations_are_refreshed_by_partition(rank, quer
     manager = AscendPCPManager(
         2, rank, torch.device("cpu"), shard_decode_requests=True, max_num_reqs=3, max_num_tokens=32
     )
-    manager.bind_config(config)
+    manager.vllm_config = config
     manager.global_input_buffers = AscendInputBuffers(3, 32, torch.device("cpu"))
     manager._block_tables = SimpleNamespace(
         get_dummy_block_tables=lambda num_reqs: (torch.zeros(num_reqs, 1, dtype=torch.int32),)
@@ -481,7 +480,7 @@ def test_pcp_manager_keeps_upstream_gather_indices(kpool, dcp_size):
         max_num_tokens=32,
         dcp_world_size=dcp_size,
     )
-    manager.bind_config(config)
+    manager.vllm_config = config
     buffers = AscendInputBuffers(3, 32, torch.device("cpu"))
     with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
         batch = AscendInputBatch.make_dummy(3, 3, buffers)
@@ -791,16 +790,10 @@ def test_full_decode_request_layout_is_token_sized_only_without_drafts():
     assert manager._full_decode_requests_are_token_sized(decode_batch) is False
 
 
-class _ReplicatedPCPManager(AscendPCPManager):
-    """Exercise replicated layouts explicitly, independently of speculation."""
-
-    @property
-    def is_decode_sharded(self):
-        return False
-
-
 def _make_replicated_pcp_manager():
-    manager = _ReplicatedPCPManager(2, 0, torch.device("cpu"), max_num_reqs=8, max_num_tokens=32)
+    manager = AscendPCPManager(
+        2, 0, torch.device("cpu"), shard_decode_requests=False, max_num_reqs=8, max_num_tokens=32
+    )
     manager.vllm_config = _make_pcp_config(
         CUDAGraphMode.FULL_DECODE_ONLY,
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
@@ -1150,7 +1143,7 @@ def test_partition_slot_mappings_and_refresh(pcp_size, route, slot_dtype, mode, 
             block_tables=tables,
             dcp_world_size=pcp_size if route == "dcp" else 1,
         )
-        manager.bind_config(config)
+        manager.vllm_config = config
         with (
             patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
             patch("vllm_ascend.worker.v2.pcp_manager.async_copy_to_gpu", side_effect=_mock_async_copy_to_cpu),
@@ -1215,7 +1208,7 @@ def test_eager_dp_keeps_real_local_pcp_slot_stride():
         block_tables=tables,
         dcp_world_size=2,
     )
-    manager.bind_config(config)
+    manager.vllm_config = config
     with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
         local = manager.partition_batch(batch, desc)
     assert local.num_tokens_after_padding == stride
@@ -1242,7 +1235,7 @@ def test_engram_refresh_preserves_parent_slot_layout(pcp_size, rank, route, slot
         block_tables=tables,
         dcp_world_size=pcp_size if route == "dcp" else 1,
     )
-    manager.bind_config(config)
+    manager.vllm_config = config
     with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
         local = manager.partition_batch(batch, desc)
     slots = manager.prepare_slot_mappings()
@@ -1331,10 +1324,11 @@ def test_partition_batch_preserves_fia_dummy_layout() -> None:
     global_batch.positions[:4].copy_(torch.tensor([10, 999, 999, 999], dtype=torch.int64))
     global_batch.is_padding[:4].fill_(False)
 
-    manager = _ReplicatedPCPManager(
+    manager = AscendPCPManager(
         pcp_world_size=2,
         pcp_rank=0,
         device=torch.device("cpu"),
+        shard_decode_requests=False,
         max_num_reqs=2,
         max_num_tokens=4,
     )
@@ -1421,7 +1415,9 @@ def test_partition_batch_preserves_speculative_target_inputs(pcp_rank) -> None:
     global_batch.attn_state = build_attn_state(
         config, global_batch.seq_lens_np, 2, global_batch.num_scheduled_tokens, np.ones(2, dtype=np.int32)
     )
-    manager = _ReplicatedPCPManager(2, pcp_rank, torch.device("cpu"), max_num_reqs=2, max_num_tokens=5)
+    manager = AscendPCPManager(
+        2, pcp_rank, torch.device("cpu"), shard_decode_requests=False, max_num_reqs=2, max_num_tokens=5
+    )
     manager.vllm_config = config
 
     with (
@@ -1760,7 +1756,7 @@ def test_validate_config_pcp_dp_graph_modes(dp_size, cudagraph_mode):
 @pytest.mark.parametrize("pcp_rank", [0, 1])
 @pytest.mark.parametrize("has_stale_batch", [False, True])
 def test_dummy_attention_context_uses_current_batch(pcp_rank, has_stale_batch):
-    manager = _ReplicatedPCPManager(2, pcp_rank, torch.device("cpu"))
+    manager = AscendPCPManager(2, pcp_rank, torch.device("cpu"), shard_decode_requests=False)
     # Exercise the replicated dummy layout explicitly.
     manager.vllm_config = _make_pcp_config(
         CUDAGraphMode.NONE,
@@ -1952,7 +1948,9 @@ def test_speculative_decode_keeps_draft_tokens_on_pcp_ranks(pcp_rank):
     batch.is_padding = torch.zeros(4, dtype=torch.bool)
     batch.num_draft_tokens = 3
     batch.num_draft_tokens_per_req = np.array([3], dtype=np.int32)
-    manager = _ReplicatedPCPManager(8, pcp_rank, torch.device("cpu"), max_num_reqs=1, max_num_tokens=32)
+    manager = AscendPCPManager(
+        8, pcp_rank, torch.device("cpu"), shard_decode_requests=False, max_num_reqs=1, max_num_tokens=32
+    )
     manager.vllm_config = _make_pcp_config(CUDAGraphMode.FULL_DECODE_ONLY)
     manager.vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     with (
@@ -2041,6 +2039,7 @@ def test_pcp_short_prefill_dispatch_mask_does_not_leak_between_steps(next_step):
         batch_state = batch_state._replace(num_computed_prefill_tokens_np=np.array([0, 128], dtype=np.int32))
     elif next_step == "dcp":
         manager.vllm_config.parallel_config.decode_context_parallel_size = 2
+        manager.shard_decode_requests = False
 
     result = manager.prepare_pcp_batch_req_state(batch_state)
     assert result is batch_state
@@ -2120,7 +2119,9 @@ def test_sharded_draft_prefill_handoff_across_pcp_ranks() -> None:
     world = 2
     managers, local_batches = [], []
     for rank in range(world):
-        manager = _ReplicatedPCPManager(world, rank, torch.device("cpu"), max_num_reqs=4, max_num_tokens=32)
+        manager = AscendPCPManager(
+            world, rank, torch.device("cpu"), shard_decode_requests=False, max_num_reqs=4, max_num_tokens=32
+        )
         manager.vllm_config = _make_pcp_config(CUDAGraphMode.NONE, speculative_config=SimpleNamespace(method="mtp"))
         global_batch = _make_global_pcp_batch()
         global_batch.is_dummy = False
@@ -2202,11 +2203,19 @@ def test_draft_prefill_capture_accepts_draft_slot_mappings(dcp_size: int, num_re
     path (replicated DCP>1 decode, or a non-uniform PIECEWISE dummy) views
     as [G, PCP, T] and fails on.
     """
-    manager = AscendPCPManager(2, 0, torch.device("cpu"), max_num_reqs=4, max_num_tokens=16)
     vllm_config = _make_pcp_config(CUDAGraphMode.PIECEWISE, speculative_config=SimpleNamespace(method="mtp"))
     vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    manager = AscendPCPManager(
+        2,
+        0,
+        torch.device("cpu"),
+        shard_decode_requests=vllm_config.parallel_config.pcp_shard_decode_requests,
+        max_num_reqs=4,
+        max_num_tokens=16,
+        dcp_world_size=dcp_size,
+    )
     manager.vllm_config = vllm_config
-    assert manager.is_decode_sharded == (dcp_size == 1)
+    assert manager.shard_decode_requests == (dcp_size == 1)
     manager._draft_layer_names = frozenset({"draft.attn"})
     manager._local_block_tables = (torch.full((8, 4), 7, dtype=torch.int32),)
     manager._gathered_kv_slot_mappings = torch.full((1, 32), 5, dtype=torch.int64)
@@ -2304,10 +2313,3 @@ def test_pcp_global_table_uses_attention_group_mapping(kernel_block_size):
     refreshed = second.for_attention_group(group)
     assert refreshed.global_block_tables[0].data_ptr() == view.global_block_tables[0].data_ptr()
     torch.testing.assert_close(refreshed.global_block_table_num_blocks[0], counts[0, :1] * factor)
-
-
-@pytest.mark.parametrize("capacity", [2, 7, 16])
-def test_local_request_capacity_comes_from_pcp_input_buffers(capacity):
-    manager = AscendPCPManager.__new__(AscendPCPManager)
-    manager._input_buffers = SimpleNamespace(max_num_reqs=capacity)
-    assert manager.max_num_local_reqs == capacity
