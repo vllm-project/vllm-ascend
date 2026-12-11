@@ -69,19 +69,17 @@ def _packaged_indexer_cache_op():
 def _write_mxfp4_index_key(key, slot_mapping, data_cache, scale_cache) -> None:
     """Quantize index K rows to packed E2M1 + E8M0 and write both cache planes.
 
-    Selection is purely about availability: the packaged Ascend C operator is
-    the reference the A5 DeepSeek-V4.1 path uses, and the Triton writer covers
-    images that do not ship it. They quantize independently, so their E8M0
-    rounding can differ by one exponent step; both were accuracy-checked. A
-    genuine operator error therefore surfaces instead of silently switching
-    writers.
+    Only the packaged Ascend C operator is used: it is the same kernel the A5
+    DeepSeek-V4.1 path uses for its cache writes, and V4 has no in-tree writer to
+    fall back to (a missing operator is reported instead of silently changing the
+    quantization path).
     """
     write = _packaged_indexer_cache_op()
     if write is None:
-        from vllm_ascend.ops.triton.quantize_mxfp4_indexer import write_mxfp4_indexer_cache_linear
-
-        write_mxfp4_indexer_cache_linear(key, slot_mapping, data_cache=data_cache, scale_cache=scale_cache)
-        return
+        raise RuntimeError(
+            "The MXFP4 indexer cache requires cann_ops_transformer.ops.indexer_quant_cache on Ascend 950; "
+            "install or upgrade the CANN operator package (DeepSeek-V4 has no in-tree fallback)."
+        )
     if not key.is_contiguous():
         # The packaged operator takes a contiguous operand; the Triton writer
         # would copy it internally as well.
@@ -1643,15 +1641,15 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         """Quantize indexer query. A5: fp8 by default, MXFP4 when opted in."""
         if layout.mxfp4:
             # The Ascend C dynamic MX quantizer returns the packed E2M1 plane and
-            # the (D/64, 2) E8M0 plane directly, at ~100x the throughput of the
-            # hand-written Triton packer.
+            # the (D/64, 2) E8M0 plane directly; the hand-written Triton packer it
+            # replaced was ~100x slower and is no longer wired into V4.
             mx_quant = getattr(torch_npu, "npu_dynamic_mx_quant", None)
-            if mx_quant is not None:
-                return mx_quant(q, dst_type=torch_npu.float4_e2m1fn_x2)
-
-            from vllm_ascend.ops.triton.quantize_mxfp4_indexer import quantize_mxfp4_indexer
-
-            return quantize_mxfp4_indexer(q)
+            if mx_quant is None:
+                raise RuntimeError(
+                    "The MXFP4 indexer query quantizer requires torch_npu.npu_dynamic_mx_quant; "
+                    "upgrade torch_npu (DeepSeek-V4 has no in-tree fallback)."
+                )
+            return mx_quant(q, dst_type=torch_npu.float4_e2m1fn_x2)
         q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
         return q_quant, q_scale
 

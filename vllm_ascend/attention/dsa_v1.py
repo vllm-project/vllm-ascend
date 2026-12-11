@@ -102,10 +102,15 @@ else:
 
 SAS_METADATA_BUFFER_SIZE = 1024
 QLI_METADATA_BUFFER_SIZE = 1024
-# Metadata word counts belong to the operator ABI, not to the cache dtype: the
-# in-tree operator validates exactly 1024 words, while the packaged pair
-# declares up to 2048 (its current builds publish 1024 and accept either).
-QLI_METADATA_ABI_SIZES = {"in_tree": QLI_METADATA_BUFFER_SIZE, "packaged": 2048}
+# Metadata word counts belong to the operator ABI, not to the cache dtype. The
+# in-tree operator validates exactly 1024 words. The packaged pair has published
+# both 1024 (CANN 9.3.0.P253) and 2048 (earlier builds), so it accepts either and
+# the buffer is sized to the widest count seen.
+QLI_METADATA_ABI_SIZES = {
+    "in_tree": frozenset({QLI_METADATA_BUFFER_SIZE}),
+    "packaged": frozenset({1024, 2048}),
+}
+QLI_METADATA_BUFFER_SIZES = {abi: max(sizes) for abi, sizes in QLI_METADATA_ABI_SIZES.items()}
 
 
 class OProjBufferPool:
@@ -2048,7 +2053,12 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
 
     @property
     def qli_metadata_size(self) -> int:
-        """Metadata words the bound operator ABI validates, independent of dtype."""
+        """Buffer size for the bound operator ABI, independent of the dtype."""
+        return QLI_METADATA_BUFFER_SIZES[self.qli_metadata_abi]
+
+    @property
+    def qli_metadata_abi_sizes(self) -> frozenset[int]:
+        """Metadata word counts the bound operator ABI publishes or accepts."""
         return QLI_METADATA_ABI_SIZES[self.qli_metadata_abi]
 
     def _build_qli_metadata(
@@ -2092,10 +2102,11 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
                 f"The {self.qli_metadata_abi!r} QLI metadata ABI needs a {metadata_size}-word buffer, "
                 f"but the builder holds {self.qli_metadata_buffer.numel()}"
             )
-        if qli_metadata.numel() > metadata_size:
+        accepted = self.qli_metadata_abi_sizes
+        if qli_metadata.numel() not in accepted:
             raise RuntimeError(
                 f"QLI metadata for the {layout.name!r} indexer cache publishes {qli_metadata.numel()} int32 "
-                f"words, more than the {self.qli_metadata_abi!r} ABI's {metadata_size}"
+                f"words; the {self.qli_metadata_abi!r} ABI accepts {sorted(accepted)}"
             )
         self.qli_metadata_buffer[: qli_metadata.numel()] = qli_metadata
         if use_specialized_metadata:

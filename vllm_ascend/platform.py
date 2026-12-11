@@ -909,11 +909,16 @@ class NPUPlatform(Platform):
         indexer_kv_dtype = vllm_config.attention_config.indexer_kv_dtype
         if indexer_kv_dtype == "fp8":
             assert profile.supports(HardwareCapability.FP8_ATTENTION)
-        elif indexer_kv_dtype == "mxfp4" and not profile.supports(HardwareCapability.MXFP4_INDEXER):
-            raise ValueError(
-                "indexer_kv_dtype='mxfp4' requires a device that implements the packed MXFP4 "
-                "indexer cache (Ascend 950 A5); use 'fp8' on A5 or 'int8' on A2/A3."
-            )
+        elif indexer_kv_dtype == "mxfp4":
+            if not profile.supports(HardwareCapability.MXFP4_INDEXER):
+                raise ValueError(
+                    "indexer_kv_dtype='mxfp4' requires a device that implements the packed MXFP4 "
+                    "indexer cache (Ascend 950 A5); use 'fp8' on A5 or 'int8' on A2/A3."
+                )
+            # The V4 MXFP4 indexer has no in-tree quantizer/cache writer: the
+            # whole path is the packaged CANN operator family. Check it before
+            # the engine spends minutes loading weights, not at the first forward.
+            _require_mxfp4_indexer_operators()
         if vllm_config.cache_config.cache_dtype == "fp8":
             assert profile.supports(HardwareCapability.FP8_ATTENTION)
 
@@ -1146,6 +1151,31 @@ def _normalize_sleep_backend(model_config) -> None:
     elif model_config.sleep_mode_backend != "camem":
         raise ValueError(
             "Only the in-tree camem backend is supported on Ascend; third-party backends are not supported yet."
+        )
+
+
+def _require_mxfp4_indexer_operators() -> None:
+    """Fail fast when the packaged MXFP4 indexer operator family is unavailable.
+
+    ``cann_ops_transformer`` is JIT-compiled per operator, so an image can ship
+    the package while missing the indexer ones. Import lazily: this runs during
+    config validation, before any NPU context exists, and finding the module is
+    enough here - the per-operator presence is reported on first use.
+    """
+    import importlib.util
+
+    if importlib.util.find_spec("cann_ops_transformer") is None:
+        raise ValueError(
+            "indexer_kv_dtype='mxfp4' requires the cann_ops_transformer package "
+            "(indexer_quant_cache + quant_lightning_indexer); install or upgrade CANN, "
+            "or use indexer_kv_dtype='fp8'."
+        )
+    import torch_npu
+
+    if getattr(torch_npu, "npu_dynamic_mx_quant", None) is None:
+        raise ValueError(
+            "indexer_kv_dtype='mxfp4' requires torch_npu.npu_dynamic_mx_quant; "
+            "upgrade torch_npu, or use indexer_kv_dtype='fp8'."
         )
 
 
