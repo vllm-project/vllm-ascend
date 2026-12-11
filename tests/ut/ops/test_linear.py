@@ -251,6 +251,7 @@ class TestAscendRowParallelLinear(BaseLinearTest):
             matmul.assert_called_once_with(x, weight.t.return_value, out=out)
             matmul.reset_mock()
 
+            self.assertFalse(layer.try_forward_into(x, out, allow_plain_out=False))
             with layer.register_forward_hook(MagicMock()):
                 self.assertFalse(layer.try_forward_into(x, out))
             with patch.dict(layer._parameters, bias=torch.nn.Parameter(torch.zeros(8))):
@@ -260,6 +261,29 @@ class TestAscendRowParallelLinear(BaseLinearTest):
             out.shape = (2, 7)
             self.assertFalse(layer.try_forward_into(x, out))
             matmul.assert_not_called()
+
+    @torch.inference_mode()
+    def test_try_forward_into_custom_op_requires_the_supplied_buffer(self):
+        with patch("vllm_ascend.ops.linear.get_parallel_op", return_value=(None, 0, 1)):
+            layer = AscendRowParallelLinear(input_size=4, output_size=8, bias=False, params_dtype=torch.bfloat16)
+        x = torch.ones(2, 4, dtype=torch.bfloat16)
+        out = torch.empty(2, 8, dtype=torch.bfloat16)
+        apply_impl = MagicMock(side_effect=lambda _, output: (output.fill_(1), None))
+        layer.custom_op = SimpleNamespace(apply_impl=apply_impl)
+
+        with patch.object(torch, "is_autocast_enabled", return_value=False):
+            self.assertFalse(layer.try_forward_into(x, out))
+            apply_impl.assert_not_called()
+
+            layer.custom_op.supports_output_buffer = True
+            self.assertTrue(layer.try_forward_into(x, out, allow_plain_out=False))
+            apply_impl.assert_called_once_with(x, out)
+            torch.testing.assert_close(out, torch.ones_like(out))
+
+            apply_impl.side_effect = None
+            apply_impl.return_value = (torch.empty_like(out), None)
+            with self.assertRaisesRegex(RuntimeError, "must return the supplied output buffer"):
+                layer.try_forward_into(x, out)
 
     @patch("vllm_ascend.ops.linear.get_current_vllm_config", return_value=MagicMock())
     @patch(
