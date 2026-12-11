@@ -86,20 +86,28 @@ def test_grouped_copy_falls_back(runner, monkeypatch, pairs, tables):
     assert all(a is b for a, b in zip(original, runner.kv_caches_by_layer.values()))
 
 
-def test_grouped_copy_refreshes_views_when_cache_changes(runner, monkeypatch):
+@pytest.mark.parametrize("components", [list, tuple])
+def test_grouped_copy_refreshes_views_when_component_changes(runner, monkeypatch, components):
     copies = [KVCacheBlockCopy(0, 2)]
     output = make_output(copies, new_tables=[([2], [])])
+    conv_state = runner.kv_caches_by_layer["gdn"]
+    old_ssm_state = torch.arange(32, 64).reshape(4, 8)
+    runner.kv_caches_by_layer["gdn"] = components([conv_state, old_ssm_state])
+
     monkeypatch.setattr(GPUModelRunner, "update_requests", lambda self, output: None)
     runner.update_requests(output)
+    assert torch.equal(conv_state[2], conv_state[0])
+    assert torch.equal(old_ssm_state[2], old_ssm_state[0])
 
-    old = runner.kv_caches_by_layer["gdn"]
-    old[2].fill_(-1)
-    replacement = torch.arange(32, 64).reshape(4, 8)
-    runner.kv_caches_by_layer["gdn"] = replacement
+    conv_state[2].fill_(-2)
+    old_ssm_state[2].fill_(-1)
+    new_ssm_state = torch.arange(64, 96).reshape(4, 8)
+    runner.kv_caches_by_layer["gdn"] = components([conv_state, new_ssm_state])
     runner.update_requests(output)
 
-    assert torch.equal(replacement[2], replacement[0])
-    assert (old[2] == -1).all()
+    assert torch.equal(conv_state[2], conv_state[0])
+    assert torch.equal(new_ssm_state[2], new_ssm_state[0])
+    assert (old_ssm_state[2] == -1).all()
 
 
 def test_grouped_copy_falls_back_with_replay_tensor(runner, monkeypatch):

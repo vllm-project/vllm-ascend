@@ -58,13 +58,10 @@ def copy_kv_cache_blocks_inplace(
             blocks[copy.dst_block_id].copy_(source_blocks[index])
 
 
-def prepare_kv_cache_copy_pages(
+def iter_kv_cache_copy_tensors(
     kv_caches: Iterable[torch.Tensor | Sequence[torch.Tensor | None] | None],
-    num_blocks: int,
-) -> list[torch.Tensor]:
-    """Resolve aliases and prepare logical page views without copying data."""
-    cache_tensors: list[torch.Tensor] = []
-    seen_tensors: set[tuple[torch.device, int, tuple[int, ...], tuple[int, ...], int]] = set()
+) -> Iterator[torch.Tensor]:
+    """Yield the component tensors used for block copies."""
     for entry in kv_caches:
         if entry is None:
             continue
@@ -73,16 +70,25 @@ def prepare_kv_cache_copy_pages(
         else:
             tensors = entry
         for tensor in tensors:
-            if tensor is None:
-                continue
-            data_ptr = tensor.data_ptr()
-            # Hybrid models can overlay layers of different kinds on one
-            # allocation, so views at the same address can differ in geometry.
-            key = (tensor.device, data_ptr, tuple(tensor.shape), tuple(tensor.stride()), tensor.element_size())
-            if key in seen_tensors:
-                continue
-            seen_tensors.add(key)
-            cache_tensors.append(tensor)
+            if tensor is not None:
+                yield tensor
+
+
+def prepare_kv_cache_copy_pages(
+    kv_caches: Iterable[torch.Tensor | Sequence[torch.Tensor | None] | None],
+    num_blocks: int,
+) -> list[torch.Tensor]:
+    """Resolve aliases and prepare logical page views without copying data."""
+    cache_tensors: list[torch.Tensor] = []
+    seen_tensors: set[tuple[torch.device, int, tuple[int, ...], tuple[int, ...], int]] = set()
+    for tensor in iter_kv_cache_copy_tensors(kv_caches):
+        # Hybrid models can overlay layers of different kinds on one
+        # allocation, so views at the same address can differ in geometry.
+        key = (tensor.device, tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()), tensor.element_size())
+        if key in seen_tensors:
+            continue
+        seen_tensors.add(key)
+        cache_tensors.append(tensor)
 
     if not cache_tensors:
         return []
