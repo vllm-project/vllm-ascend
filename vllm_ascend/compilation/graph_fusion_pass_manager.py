@@ -72,7 +72,10 @@ class GraphFusionPassManager:
             from .passes.muls_add_pass import MulsAddFusionPass
 
             self.passes.append(MulsAddFusionPass(config))
-        fuse_gemm_comms = enable_sp(config)
+        # The fused MC2 MoE operator owns the device AI CPU (KFC) communication
+        # resources; a second MC2 operator in the same graph fails
+        # HcclAllocComResourceByTiling, so keep GEMM+RS fusion off next to it.
+        fuse_gemm_comms = enable_sp(config) and not get_ascend_config().enable_fused_mc2
         if fuse_gemm_comms and profile.supports(HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION):
             from .passes.mm_reduce_scatter_fusion_pass import MatmulReduceScatterFusionPass
 

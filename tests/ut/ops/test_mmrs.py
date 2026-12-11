@@ -65,6 +65,7 @@ def harness():
         patch.object(mmrs, "get_forward_context", return_value=context),
         patch.object(mmrs, "get_current_vllm_config", return_value=make_config()),
         patch.object(mmrs, "get_current_hardware_profile", return_value=profile),
+        patch.object(mmrs, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)),
         patch.object(
             mmrs.torch_npu, "get_npu_format", return_value=mmrs.ACL_FORMAT_FRACTAL_ND, create=True
         ) as weight_format,
@@ -300,6 +301,22 @@ def test_non_parallel_input_is_split_before_fallback(harness):
     torch.testing.assert_close(applied, x[:, :256].contiguous())
     torch.testing.assert_close(output, h.scatter(h.projection(h.layer, x[:, :256], None)))
     h.fused.assert_not_called()
+
+
+def test_fused_moe_owns_the_ai_cpu_communication_resources(harness):
+    # A fused MC2 MoE operator keeps the device AI CPU (KFC) resources for its
+    # own reduce-scatter. A second MC2 operator in the same process fails
+    # HcclAllocComResourceByTiling (507018), so fusion must stay disabled even
+    # for an otherwise eligible pure-prefill batch.
+    h = harness
+    with patch.object(mmrs, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=2)):
+        op = make_op(h.layer)
+    assert op._static_reason is not None
+    assert op.enabled is False
+    x = torch.ones(4, 256, dtype=torch.bfloat16)
+    torch.testing.assert_close(op.run(x), h.scatter(h.projection(h.layer, x, None)))
+    h.fused.assert_not_called()
+    h.reduce_scatter.assert_called_once()
 
 
 @pytest.mark.parametrize("gate", ["lora", "decode_node", "pcp", "dcp", "hardware"])

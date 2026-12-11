@@ -80,6 +80,7 @@ def test_enable_wo_b_mmrs_installs_op_and_sets_shard_size():
         patch("vllm_ascend.ops.linear_op.get_tp_group", return_value=group),
         patch.object(mmrs_module, "get_current_vllm_config", return_value=config),
         patch.object(mmrs_module, "get_current_hardware_profile", return_value=profile),
+        patch.object(mmrs_module, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)),
         patch.object(mmrs_module.torch_npu, "npu_mm_reduce_scatter_base", create=True),
     ):
         enabled = layer._enable_wo_b_mm_reduce_scatter()
@@ -111,12 +112,35 @@ def test_enable_wo_b_mmrs_skips_ineligible_configs(case):
         patch("vllm_ascend.ops.linear_op.get_tp_group", return_value=group),
         patch.object(mmrs_module, "get_current_vllm_config", return_value=config),
         patch.object(mmrs_module, "get_current_hardware_profile", return_value=profile),
+        patch.object(mmrs_module, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)),
         patch.object(mmrs_module.torch_npu, "npu_mm_reduce_scatter_base", create=True),
     ):
         enabled = layer._enable_wo_b_mm_reduce_scatter()
 
     assert enabled is False
     assert wo_b.custom_op is original_custom_op
+    assert layer.self_attn.output_token_shard_size == 1
+
+
+def test_enable_wo_b_mmrs_skips_when_fused_moe_owns_comm_resources():
+    # The fused MC2 MoE operator reserves the device AI CPU (KFC) resources;
+    # installing MMRS next to it fails HcclAllocComResourceByTiling (507018).
+    wo_b = _make_wo_b(tp_size=4)
+    layer = _make_decoder_layer(use_sp=True, wo_b=wo_b)
+    group, config, profile = _patch_mmrs_env(tp_size=4)
+
+    with (
+        patch.object(dsv41_model_module, "oproj_tp_enable", return_value=False),
+        patch("vllm_ascend.ops.linear_op.get_tp_group", return_value=group),
+        patch.object(mmrs_module, "get_current_vllm_config", return_value=config),
+        patch.object(mmrs_module, "get_current_hardware_profile", return_value=profile),
+        patch.object(mmrs_module, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=2)),
+        patch.object(mmrs_module.torch_npu, "npu_mm_reduce_scatter_base", create=True),
+    ):
+        enabled = layer._enable_wo_b_mm_reduce_scatter()
+
+    assert enabled is False
+    assert wo_b.custom_op is None
     assert layer.self_attn.output_token_shard_size == 1
 
 
