@@ -18,7 +18,7 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import resolve_qsa_kv_layout
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, VllmConfig
+    from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 
 
 def supports_dcp(model_config: "ModelConfig") -> bool:
@@ -35,13 +35,16 @@ def supports_dcp(model_config: "ModelConfig") -> bool:
     )
 
 
-def resolve_kv_interleave(vllm_config: "VllmConfig", block_size: int) -> int:
-    parallel = vllm_config.parallel_config
+def validate_topology(parallel: "ParallelConfig") -> None:
     if parallel.decode_context_parallel_size != parallel.prefill_context_parallel_size:
         raise ValueError(
             "QSA DCP can only shard the PCP axis "
             f"(PCP={parallel.prefill_context_parallel_size}, DCP={parallel.decode_context_parallel_size})."
         )
+
+
+def resolve_kv_interleave(vllm_config: "VllmConfig", block_size: int) -> int:
+    parallel = vllm_config.parallel_config
     interleave = parallel.cp_kv_cache_interleave_size
     if interleave == 1 and parallel._allow_auto_resolve_cp_interleave_size:
         interleave = block_size
