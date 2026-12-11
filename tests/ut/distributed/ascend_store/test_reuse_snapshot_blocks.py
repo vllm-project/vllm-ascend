@@ -72,7 +72,6 @@ def worker():
     w._make_layerwise_partial_key = lambda r, group, block, end: f"{r.req_id}:snapshot:{block}:{end}"
     w._invalid_block_ids, w._invalid_block_ids_lock = set(), threading.Lock()
     w._save_disabled = threading.Event()
-    w.layerwise_max_transfer_blocks = 0
     w.m_store = Store()
     w._data_plane = GvaDataPlane(w)
     reset(w)
@@ -85,6 +84,8 @@ def set_rotating_window(w, spec):
 
 
 def reset(w):
+    w._scheduler_gva_read_lease = None
+    w._uses_scheduler_lease = False
     w._step_load_keys = set()
     w._masked_runs_cache = {}
     w.layer_save_tasks, w.layer_load_tasks = [[], []], [[], []]

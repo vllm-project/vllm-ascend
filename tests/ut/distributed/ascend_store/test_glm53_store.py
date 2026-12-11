@@ -379,7 +379,8 @@ class TestGLM53Store(unittest.TestCase):
                         for buf in buffers.values()
                     )
                 )
-                ctypes.memmove(gva if direction == 0 else address, address if direction == 0 else gva, size)
+                dst, src = (gva, address) if direction == 0 else (address, gva)
+                ctypes.memmove(int(dst), int(src), int(size))
             return 0
 
         source = [[1], [2], [3], [4], [5]]

@@ -153,6 +153,8 @@ class HardwareCapability(Enum):
     KDA_INT8_QUANT_OVERLAP = auto()
     # The packed KDA convolution kernel accepts 16 projection shards.
     KDA_PACKED_CONV_LOCAL_TP16 = auto()
+    # GLM RecoverSSM can use the Triton chunked verification path.
+    KDA_CHUNKED_VERIFY = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
@@ -421,6 +423,7 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.KDA_PACKED_CONV_LOCAL_TP16,
+    HardwareCapability.KDA_CHUNKED_VERIFY,
     HardwareCapability.NATIVE_INT8_SPARSE,
     HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
     HardwareCapability.ENGRAM_ROTATED_GATE,

@@ -68,11 +68,11 @@ msgstr ""
 " | Ascend 镜像源（稳定版）<https://repo.huaweicloud.com/ascend/repos/pypi> |"
 
 msgid ""
-"| memfabric-hybrid / memcache-hybrid | 1.5.0.dev20261207 | "
+"| memfabric-hybrid / memcache-hybrid | 1.5.0.dev20261112 | "
 "`requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend mirror "
 "(nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |"
 msgstr ""
-"| memfabric-hybrid / memcache-hybrid | 1.5.0.dev20261207 | "
+"| memfabric-hybrid / memcache-hybrid | 1.5.0.dev20261112 | "
 "`requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend "
 "镜像源（nightly）<https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |"
 
@@ -89,11 +89,11 @@ msgid "| flashinfer_ascend_a3 | 0.1.0.dev0 | `requirements.txt` | Ascend nightly
 msgstr "| flashinfer_ascend_a3 | 0.1.0.dev0 | `requirements.txt` | Ascend nightly 源 <https://repo.huaweicloud.com/ascend/repos/pypi/nightly>（Linux aarch64 wheel） |"
 
 msgid ""
-"| flash_attn_npu | 0.6.0 | Image build "
+"| flash_attn_npu | 0.6.0.post2 | Image build "
 "—<br>`Dockerfile`<br>`Dockerfile.openEuler`<br>`Dockerfile.a3`<br>`Dockerfile.a3.openEuler`<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler`"
 " | PyPI <https://pypi.org/simple/> (sdist only) |"
 msgstr ""
-"| flash_attn_npu | 0.6.0 | 镜像构建 "
+"| flash_attn_npu | 0.6.0.post2 | 镜像构建 "
 "—<br>`Dockerfile`<br>`Dockerfile.openEuler`<br>`Dockerfile.a3`<br>`Dockerfile.a3.openEuler`<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler`"
 " | PyPI <https://pypi.org/simple/>（仅 sdist） |"
 

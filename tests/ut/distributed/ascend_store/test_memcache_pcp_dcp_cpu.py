@@ -15,6 +15,7 @@ import json
 import logging
 import unittest
 from copy import copy
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -54,11 +55,11 @@ def _load_production():
         "hashlib": hashlib,
         "json": json,
         "copy": copy,
+        "dataclass": dataclass,
+        "field": field,
         "hash_config": _config_hash,
         "get_pp_indices": lambda total, rank, size: (rank * total // size, (rank + 1) * total // size),
     }
-    key_source = (_STORE / "backend/layerwise_keys.py").read_text(encoding="utf-8")
-    exec(compile(key_source, "layerwise_keys.py", "exec"), namespace)
 
     def load(path, names, class_name=None):
         tree = ast.parse((_STORE / path).read_text(encoding="utf-8"))
@@ -86,6 +87,7 @@ def _load_production():
         and any(isinstance(target, ast.Name) and target.id == "_PCP_DCP_KEY_NAMESPACE" for target in node.targets)
     ]
     exec(compile(ast.Module(body=constants, type_ignores=[]), "memcache_constants", "exec"), namespace)
+    load("backend/layerwise_keys.py", {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest"})
     load("backend/memcache_backend.py", {"_cp_layout_namespace"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
     load("pool_worker.py", {"_global_group_alloc_size"}, "BaseKVPoolWorker")
@@ -230,7 +232,6 @@ class TestMemcachePCPDCP(unittest.TestCase):
             num_mamba_speculative_blocks_by_group={},
             tp_size=1,
             put_step=1,
-            layerwise_max_transfer_blocks=1,
             store_scheduler=SimpleNamespace(batch_is_readable=lambda keys: [key in available for key in keys]),
         )
         for group in (0, 1):
