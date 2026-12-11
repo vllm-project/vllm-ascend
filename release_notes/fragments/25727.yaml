@@ -1,0 +1,4 @@
+pr: 25727
+entries:
+  - category: feature
+    text: DeepSeek V4.1 FlashMLA on Ascend 950 now uses block-outermost KV cache planning. With --block-size 128, main KV and indexer pages retain 128 tokens while sliding-window caches use 32-token pages, increasing the available KV capacity in the tested eight-device configuration.
