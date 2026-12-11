@@ -124,11 +124,31 @@ with a multi-token output, then submit a different prompt while it is generating
 Check that both responses finish and inspect the scheduler trace to verify
 that a prefill and a decode ran in the same iteration.
 
-## Optimization controls
+## Automatic optimization selection
 
-| Additional-config key | Default | Supported path |
-| --- | --- | --- |
-| `hy4flash_dfly_dp_graph` | `false` | TP1/DP draft graph with DFly and `FULL_DECODE_ONLY`, including fine-grained LM head TP. |
+DFly captures its draft graph by default when full graphs are enabled and the
+draft is not forced eager. DP graph capture requires a local TP1 draft and
+compatible target vocabulary collectives, including fine-grained LM head TP.
+Unsupported parallel layouts retain eager drafting. Use the standard compilation
+and speculative eager settings to control graph execution.
+
+With Engram `cpu_offload=true`, dedicated Decode workers on Ascend 950 with
+Triton and FULL graphs automatically map supported BF16 tables read-only.
+Private and DP-shared tables use the same policy. TP1 can gather four mapped
+BF16 tables in one launch. Other table types and execution modes retain the
+existing lookup paths.
+
+CATLASS is the default sparse C8 attention backend for supported Ascend 950
+inputs. Install `ascend-catlass==2.3.0` in the serving environment. Prefill requires
+BF16 queries with 32 local heads, head dimension 576, at least 2,048 query rows,
+and a full-history proof with pooling ratio 4 and history budget 511. Decode
+requires the same query dtype and head geometry with 2,048 candidates. Both
+paths read 64/128-token paged KV directly. Unsupported inputs retain CANN;
+dependency and kernel failures propagate. Prefill checks the dependency at
+initialization. Decode preserves per-query causal visibility, learned sinks,
+invalid-index masks and zero-length graph-padding requests. Compilation cache
+misses are serialized across local workers; graph replay and cache hits do not
+take that lock. These paths change neither weights nor the KV-transfer format.
 
 Paged IndexPool selection and compact C8 sparse/sliding-window attention are
 selected automatically for supported PD Decode batches. Draft graph capture

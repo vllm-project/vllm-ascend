@@ -902,8 +902,6 @@ class AscendConfig:
     enable_sp_by_pass: bool = False
     enable_sparse_sfa_turboquant: bool = False
     enable_sparse_sfa_c8: bool = False
-    enable_sparse_prefill_catlass: bool = False
-    enable_sparse_decode_catlass: bool = False
     enable_sparse_li_c8: bool = False
     enable_sparse_li_c4: bool = False
     pd_tp_ratio: int = 1
@@ -2315,8 +2313,6 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # Consumed in derive_and_validate as the SP MoE switch. Not an
         # AscendConfig field, so strip it before extra="forbid" validation.
         "enable_flashcomm1",
-        # Consumed by the HYV4 Flash model and its attention metadata builder.
-        "hy4flash_dfly_dp_graph",
         # injected fields (factory passes explicitly; a copy in additional_config would conflict)
         "scheduler_config",
         "sparse_kv_offload_config",

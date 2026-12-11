@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional direct-paged HY4 C8 prefill; retain the CANN path for other inputs."""
+"""Direct-paged HY4 C8 prefill; retain the CANN path for unsupported inputs."""
 
 from functools import lru_cache
 
 import torch
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 
 SPARSE_TOPK = 2048
@@ -15,15 +14,15 @@ _MAX_PHYSICAL_PAGES = (1 << 32) // _PAGE_SIZE
 
 
 def validate_backend() -> None:
-    """Check the optional kernel at producer initialization, before the first request."""
-    if not is_950() or not get_ascend_config().enable_sparse_prefill_catlass:
+    """Check the default kernel at producer initialization, before the first request."""
+    if not is_950():
         return
     try:
         from vllm_ascend.ops.catlass.hy_v4_flash import sparse_catlass_kernel as kernel
     except (ImportError, OSError) as exc:
         raise RuntimeError(
-            "enable_sparse_prefill_catlass requires ascend-catlass 2.3.0 in the HY4 producer environment. "
-            "Install a compatible ascend-catlass runtime or disable the option to use CANN."
+            "HY4 sparse Prefill requires ascend-catlass 2.3.0 in the producer environment. "
+            "Install a compatible ascend-catlass runtime."
         ) from exc
     if not callable(getattr(kernel, "paged_sparse_attention", None)):
         raise RuntimeError("HY4 CATLASS is missing its quant_mode=2 kernel entry point.")
@@ -34,7 +33,6 @@ def supports_layout(query, cache, table, block_size, seq_len, sink):
     return (
         query.device.type == "npu"
         and is_950()
-        and get_ascend_config().enable_sparse_prefill_catlass
         and query.dtype == torch.bfloat16
         and query.ndim == 3
         and query.shape[1:] == (32, 576)

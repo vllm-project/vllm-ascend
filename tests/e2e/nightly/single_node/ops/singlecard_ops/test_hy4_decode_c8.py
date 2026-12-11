@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """C8 Decode and paged IndexPool checks on Ascend 950 with CANN 9.3."""
 
-from types import SimpleNamespace
-
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -80,7 +78,7 @@ def test_c8_graph_replay_matches_fp32_attention(rows, heads, width):
     "batch,queries,causal,length",
     [(2, 6, True, 2112), (8, 6, True, 2112), (24, 6, True, 2112), (8, 6, True, 133120), (1, 2048, False, 2112)],
 )
-def test_catlass_paged_attention_matches_fp32(monkeypatch, batch, queries, causal, length):
+def test_catlass_paged_attention_matches_fp32(batch, queries, causal, length):
     pytest.importorskip("catlass")
     from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass_kernel import paged_sparse_attention
 
@@ -106,9 +104,6 @@ def test_catlass_paged_attention_matches_fp32(monkeypatch, batch, queries, causa
     if causal:
         from vllm_ascend.ops.catlass.hy_v4_flash import sparse_catlass_decode
 
-        monkeypatch.setattr(
-            sparse_catlass_decode, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_decode_catlass=True)
-        )
         # Decode IndexPool emits INT64 token positions, including -1 padding.
         result = sparse_catlass_decode.attend(
             q.npu(),

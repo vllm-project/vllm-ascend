@@ -39,11 +39,10 @@ implementation for private and DP-shared UVA tables.
 
 ### HY4 host lookup control and four-layer Decode lookup
 
-HY4 uses the same `--engram-config '{"cpu_offload":true}'` control as
-DeepSeek V4.1 for both Prefill and Decode host lookup. No additional-config
-option or environment variable is required. On a dedicated Decode worker
-with FULL graphs on Ascend 950, eligible BF16 or TP1 group-16 INT8 tables
-use read-only mappings, including mapped FP32 scales for INT8. The CPU still loads the checkpoint. With all
+On a dedicated HY4 Flash Decode worker with FULL graphs and Triton on Ascend 950,
+Engram `cpu_offload=true` automatically selects read-only NPU mappings for private
+or DP-shared CPU BF16 tables, without an additional Decode switch.
+The CPU still loads the checkpoint. With all
 tables mapped, the hash kernel writes only the graph hashes. The lookup
 consumes them on the same stream before replay. A missing mapping retains
 the CPU lookup and its compact hash staging buffer. Shared registration

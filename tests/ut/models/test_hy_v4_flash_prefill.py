@@ -507,7 +507,6 @@ def test_eager_sparse_prefill_dispatch(
     catlass = attention_backend.sparse_catlass
     monkeypatch.setattr(catlass, "MIN_QUERY_ROWS", 16)
     monkeypatch.setattr(catlass, "is_950", lambda: True)
-    monkeypatch.setattr(catlass, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_prefill_catlass=True))
 
     seq_len = history + rows
     pages = (seq_len + 63) // 64
@@ -572,13 +571,12 @@ def test_eager_sparse_prefill_dispatch(
     torch.testing.assert_close(out, torch.ones_like(out))
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_catlass_dependency_is_checked_only_when_enabled(monkeypatch, enabled):
+@pytest.mark.parametrize("supported_device", [False, True])
+def test_catlass_dependency_is_required_on_supported_device(monkeypatch, supported_device):
     catlass = attention_backend.sparse_catlass
-    monkeypatch.setattr(catlass, "is_950", lambda: True)
-    monkeypatch.setattr(catlass, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_prefill_catlass=enabled))
+    monkeypatch.setattr(catlass, "is_950", lambda: supported_device)
     monkeypatch.setitem(sys.modules, f"{catlass.__package__}.sparse_catlass_kernel", None)
-    if enabled:
+    if supported_device:
         with pytest.raises(RuntimeError, match="requires ascend-catlass"):
             catlass.validate_backend()
     else:

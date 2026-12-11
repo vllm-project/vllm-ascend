@@ -161,12 +161,6 @@ def test_window_boundary_and_zero_value_sink():
 
 
 def test_full_swa_shared_read_preserves_windows_and_ignores_padding_pages(monkeypatch):
-    from vllm_ascend.ops.catlass.hy_v4_flash import sparse_catlass_decode
-
-    # Compare both C8 read paths with the optional CATLASS backend disabled.
-    monkeypatch.setattr(
-        sparse_catlass_decode, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_decode_catlass=False)
-    )
     queries, heads, window, page_size = 6, 8, 512, 64
     width = 576
     seq_lens = torch.tensor([64, 514, 4096])

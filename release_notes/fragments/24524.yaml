@@ -8,7 +8,11 @@ entries:
       and Decode. Dedicated Prefill also supports W4A4 weights with a W4A8
       Decode service. PD serving uses the common MooncakeConnectorV2 pull
       implementation and scheduler. Use matching Prefill and Decode plugin
-      versions with the same packed KV layout and page geometry.
+      versions with the same packed KV layout and page geometry. Supported
+      DFly drafts capture graphs automatically when full graphs are enabled.
+      CPU-offloaded BF16 Engram tables use read-only UVA on supported Decode
+      workers. Supported sparse C8 attention uses CATLASS by default; install
+      ascend-catlass 2.3.0 in the serving environment.
     highlight: true
     model: hy4-flash
     hardware:

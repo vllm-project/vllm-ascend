@@ -266,17 +266,11 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
     def init_cudagraph_manager(self, cudagraph_mode):
         if not cudagraph_mode.has_full_cudagraphs() or self.speculative_config.enforce_eager:
             return
-        enable_dp_graph = self.vllm_config.additional_config.get("hy4flash_dfly_dp_graph", False)
-        if not isinstance(enable_dp_graph, bool):
-            raise ValueError("hy4flash_dfly_dp_graph must be a boolean")
-        if self.dp_size > 1:
-            if not enable_dp_graph:
-                return
-            if not self._supports_dp_graph():
-                logger.warning_once(
-                    "HYV4 DFly DP ACLGraph requires a local TP1 draft; keeping eager drafting for this layout."
-                )
-                return
+        if self.dp_size > 1 and not self._supports_dp_graph():
+            logger.warning_once(
+                "HYV4 DFly DP ACLGraph requires a local TP1 draft; keeping eager drafting for this layout."
+            )
+            return
         compilation = self.vllm_config.compilation_config
         width = self.num_query_per_req
         max_reqs = self.query_capacity

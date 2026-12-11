@@ -28,7 +28,6 @@ from vllm.models.hy_v4_flash.common.engram import FlashNgramHashState as Upstrea
 from vllm.models.hy_v4_flash.common.engram import head_range
 from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_decode_batch, is_prefill_batch
 
@@ -728,7 +727,6 @@ class FlashEngram(nn.Module):
             and is_950()
             and is_decode_consumer(vllm_config)
             and vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
-            and get_ascend_config().enable_decode_engram_uva
         )
         self.multi_head_embedding = FlashEmbedding(
             sizes,

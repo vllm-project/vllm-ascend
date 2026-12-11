@@ -34,7 +34,7 @@ def make_speculator(capacity=3):
     )
     spec.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=256),
-        additional_config={"hy4flash_dfly_dp_graph": True},
+        additional_config={},
         parallel_config=parallel,
         compilation_config=SimpleNamespace(decode_cudagraph_capture_request_sizes=[1, 3]),
     )
@@ -78,7 +78,7 @@ def make_speculator(capacity=3):
     return spec
 
 
-def test_local_tp1_draft_can_capture_without_changing_target(monkeypatch):
+def test_local_tp1_draft_captures_by_default_without_changing_target(monkeypatch):
     spec = make_speculator()
     monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "__init__", lambda *a, **kw: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: "private-pool")
@@ -152,13 +152,11 @@ def test_dp_axis_collectives_stay_eager(case):
     assert spec.cudagraph_manager is None
 
 
-@pytest.mark.parametrize("case", ["disabled", "eager", "no_graphs", "no_sizes"])
-def test_graph_opt_in_and_runtime_modes(case):
+@pytest.mark.parametrize("case", ["eager", "no_graphs", "no_sizes"])
+def test_graph_respects_runtime_modes(case):
     spec = make_speculator()
     mode = CUDAGraphMode.FULL_DECODE_ONLY
-    if case == "disabled":
-        spec.vllm_config.additional_config.clear()
-    elif case == "eager":
+    if case == "eager":
         spec.speculative_config.enforce_eager = True
     elif case == "no_graphs":
         mode = CUDAGraphMode.NONE
@@ -166,13 +164,6 @@ def test_graph_opt_in_and_runtime_modes(case):
         spec.vllm_config.compilation_config.decode_cudagraph_capture_request_sizes = []
     spec.init_cudagraph_manager(mode)
     assert spec.cudagraph_manager is None
-
-
-def test_graph_option_rejects_string_boolean():
-    spec = make_speculator()
-    spec.vllm_config.additional_config["hy4flash_dfly_dp_graph"] = "false"
-    with pytest.raises(ValueError, match="must be a boolean"):
-        spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
 
 
 def test_single_dp_replica_retains_existing_tp_graph_support(monkeypatch):

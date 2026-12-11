@@ -75,11 +75,6 @@ def test_restored_native_attention_dispatches_to_cann_with_host_lengths(monkeypa
 
 
 def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypatch):
-    from vllm_ascend.ops.catlass.hy_v4_flash import sparse_catlass_decode
-
-    monkeypatch.setattr(
-        sparse_catlass_decode, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_decode_catlass=False)
-    )
     queries, heads, window = 6, 64, 512
     seq_lens = torch.tensor([0, 3, 2000])
     live = torch.tensor([[False] * queries, [True] * queries, [True] * 4 + [False] * 2])

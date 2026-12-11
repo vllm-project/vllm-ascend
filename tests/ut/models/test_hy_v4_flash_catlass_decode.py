@@ -32,7 +32,6 @@ class DeviceView:
 @pytest.mark.parametrize("block_size", [64, 128])
 @pytest.mark.parametrize("selected_dtype", [torch.int32, torch.int64])
 def test_multiple_requests_keep_causal_lengths_and_padding(monkeypatch, block_size, selected_dtype):
-    monkeypatch.setattr(decode, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_decode_catlass=True))
     monkeypatch.setattr(decode, "is_950", lambda: True)
     query = DeviceView(torch.zeros(12, 32, 576, dtype=torch.bfloat16))
     cache = DeviceView(torch.zeros(4 * block_size, 688, dtype=torch.uint8))
@@ -62,14 +61,12 @@ def test_multiple_requests_keep_causal_lengths_and_padding(monkeypatch, block_si
     assert result[6:].eq(0).all()
 
 
-def test_disabled_backend_does_not_inspect_inputs_or_import_catlass(monkeypatch):
-    monkeypatch.setattr(decode, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_decode_catlass=False))
-    assert decode.attend(None, None, None, 128, None, None, None, 0.1) is None
+def test_unsupported_index_layout_does_not_inspect_inputs_or_import_catlass():
+    assert decode.attend(None, None, None, 128, torch.zeros(1, 2048), None, None, 0.1) is None
 
 
 @pytest.mark.parametrize("heads,width", [(64, 2048), (32, 512)])
 def test_swa_and_other_heads_keep_existing_backend(monkeypatch, heads, width):
-    monkeypatch.setattr(decode, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_decode_catlass=True))
     monkeypatch.setattr(decode, "is_950", lambda: True)
     q = DeviceView(torch.zeros(6, heads, 576, dtype=torch.bfloat16))
     selected = DeviceView(torch.zeros(1, 6, width, dtype=torch.int32))
