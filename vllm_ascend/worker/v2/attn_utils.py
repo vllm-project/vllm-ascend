@@ -193,6 +193,7 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
     mamba_specs: dict[str, MambaSpec] = {}
     layer_type = AttentionLayerBase
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
+    use_hisparse = vllm_config.attention_config.hisparse_config is not None
     for layer_name, attn_module in attn_layers.items():
         if getattr(attn_module, "kv_sharing_target_layer_name", None):
             continue
@@ -224,7 +225,7 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             mamba_specs[layer_name] = spec
             continue
 
-        if isinstance(attn_module, MLAAttention) and vllm_config.attention_config.hisparse_config is not None:
+        if isinstance(attn_module, MLAAttention) and use_hisparse and getattr(attn_module, "hisparse_cache", None):
             # Keep Core's row-packed source spec and actual index-group ownership.
             source_layout: dict[str, Any] = {}
             if getattr(attn_module.impl, "enable_sparse_sfa_c8", False):
@@ -247,12 +248,13 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             attention_layer_names.append(layer_name)
             continue
 
-    if mamba_specs:
-        if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
-            # K3.1 recurrent padding is settled by NPUPlatform before the
-            # layers construct their specs. Keep indexer/draft pages native.
-            kv_cache_spec.update(mamba_specs)
+    if mamba_specs and any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
+        # K3.1 recurrent padding is settled by NPUPlatform before the layers
+        # construct their specs. Keep indexer and draft pages native.
+        kv_cache_spec.update(mamba_specs)
+        if not use_hisparse:
             return kv_cache_spec
+    elif mamba_specs:
         # QSA/CSA hybrid models (descriptor-native cache owners) need
         # the descriptor-native cache alignment: every align_kv_cache_with_mamba
         # attention layer (including the QSA main owners) pads its page up
@@ -286,7 +288,7 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
                     mamba_specs[layer_name] = replace(spec, page_size_padded=common_page_size)
             kv_cache_spec.update(mamba_specs)
 
-    if vllm_config.attention_config.hisparse_config is not None:
+    if use_hisparse:
         from vllm.v1.hisparse.binding import resolve_hisparse_specs
 
         from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
@@ -296,9 +298,10 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
             packed_row_bytes = C8_ROW_BYTES
-        return align_hisparse_indexer_specs(
-            resolve_hisparse_specs(vllm_config, kv_cache_spec, attn_layers), packed_row_bytes=packed_row_bytes
-        )
+        drafts = {name: spec for name, spec in kv_cache_spec.items() if getattr(spec, "is_draft", False)}
+        target = {name: spec for name, spec in kv_cache_spec.items() if name not in drafts}
+        resolved = resolve_hisparse_specs(vllm_config, target, attn_layers)
+        return align_hisparse_indexer_specs(resolved, packed_row_bytes=packed_row_bytes) | drafts
     return kv_cache_spec
 
 
@@ -1131,7 +1134,10 @@ def _allocate_kv_cache(
     # also contain MLA and indexer specs, but retain independent allocations.
     # K3.1 PP ranks with only recurrent or draft layers still use paired backing.
     hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
-    is_paired_sfa = getattr(hf_config, "model_type", None) == "kimi_k31"
+    is_paired_sfa = (
+        getattr(hf_config, "model_type", None) == "kimi_k31"
+        and getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is None
+    )
     if use_hybrid_layout or is_paired_sfa:
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 

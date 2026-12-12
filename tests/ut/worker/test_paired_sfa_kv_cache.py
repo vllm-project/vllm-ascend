@@ -7,20 +7,26 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config.attention import HiSparseConfig
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroupRole,
     KVCacheGroupSpec,
     KVCacheLayout,
     KVCacheTensor,
     MambaSpec,
+    SparseCacheRole,
     UniformTypeKVCacheSpecs,
     compute_layout_strides,
 )
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import validate_hisparse_pd_config
+from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
+from vllm_ascend.models.kimi_k3.hisparse_kimi_cache import get_kimi_k31_hisparse_kv_cache_groups
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import paired_sfa_cache_config, paired_sfa_cache_groups
 from vllm_ascend.worker.v2 import attn_utils
 
@@ -95,6 +101,85 @@ def make_paired_cache(config, scale_dtype, with_draft=True, local_layers=None, d
         ]
     local_specs = {name: specs[name] for group in groups for name in group.layer_names}
     return paired_sfa_cache_config(config, groups, num_blocks=NUM_BLOCKS), local_specs
+
+
+@pytest.mark.parametrize("with_draft", [False, True])
+def test_kimi_hisparse_only_offloads_target_mla(vllm_config, with_draft):
+    _, specs = make_paired_cache(vllm_config, torch.float16, with_draft=with_draft)
+    for name, spec in specs.items():
+        if isinstance(spec, AscendSFAIndexerCacheSpec):
+            specs[name] = replace(spec, cache_role=SparseCacheRole.INDEXER)
+        elif isinstance(spec, AscendMLAAttentionSpec) and not spec.is_draft:
+            specs[name] = replace(
+                spec, cache_role=SparseCacheRole.SPARSE, is_index_group_leader=True, topk_buffer_width=2048
+            )
+    vllm_config.attention_config = SimpleNamespace(hisparse_config=HiSparseConfig())
+    vllm_config.speculative_config = None
+    vllm_config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.BLHNC
+    groups = get_kimi_k31_hisparse_kv_cache_groups(vllm_config, specs)
+    validate_hisparse_pd_config(
+        SimpleNamespace(is_kv_consumer=True), SimpleNamespace(hisparse_host_num_blocks=32, kv_cache_groups=groups)
+    )
+    source, indexer = groups[:2]
+    assert source.host_resident and source.role == KVCacheGroupRole.HISPARSE_SOURCE
+    assert not indexer.host_resident and indexer.role == KVCacheGroupRole.HISPARSE_INDEXER
+    assert set(source.layer_names) == {"model.layers.3.attn", "model.layers.7.attn"}
+    assert set(indexer.layer_names) == {
+        "model.layers.3.indexer.k_cache",
+        "model.layers.7.indexer.k_cache",
+    }
+    for name, spec in specs.items():
+        if not isinstance(spec, MambaSpec) and not spec.is_draft:
+            continue
+        (group,) = [group for group in groups if name in group.layer_names]
+        assert group.layer_names == [name]
+        assert group.enable_kv_transfer and not group.host_resident
+        assert group.kv_cache_spec.block_size % spec.block_size == 0
+
+
+def test_kimi_hisparse_binds_kda_state_without_repacking():
+    name = "model.layers.0.linear_attn"
+    spec = MambaSpec(
+        block_size=BLOCK_SIZE,
+        shapes=((3, 32), (8, 8)),
+        dtypes=(torch.bfloat16, torch.float32),
+        page_size_padded=512,
+    )
+    config = KVCacheConfig(NUM_BLOCKS, [], [KVCacheGroupSpec([name], spec)])
+    slab = torch.zeros(NUM_BLOCKS * 1024, dtype=torch.int8)
+    cache = slab.as_strided((NUM_BLOCKS, 1, 1, 512), (1024, 512, 512, 1), storage_offset=64)
+    caches = {name: cache}
+    prepare_hisparse_cache_views(config, caches, {})
+    conv, state = caches[name]
+    assert conv.shape == (NUM_BLOCKS, 3, 32)
+    assert state.shape == (NUM_BLOCKS, 8, 8)
+    assert conv.data_ptr() == slab.data_ptr() + 64
+    assert state.data_ptr() == conv.data_ptr() + 192
+    assert conv.stride(0) * conv.element_size() == state.stride(0) * state.element_size() == 1024
+    state[1, 0, 0] = 1
+    assert slab[1024 + 64 + 192 : 1024 + 64 + 196].view(torch.float32).item() == 1
+
+
+def test_kimi_hisparse_binds_resident_draft_kernel_pages():
+    name = "model.layers.8.attn"
+    spec = AscendMLAAttentionSpec(block_size=256, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, is_draft=True)
+    config = KVCacheConfig(NUM_BLOCKS, [], [KVCacheGroupSpec([name], spec)])
+    slab_stride = spec.page_size_bytes + 256
+    slab = torch.empty(NUM_BLOCKS * slab_stride, dtype=torch.int8)
+    values = slab.view(spec.dtype)
+    raw = values.as_strided(
+        (NUM_BLOCKS, 1, spec.block_size, spec.head_size),
+        (slab_stride // spec.dtype.itemsize, spec.block_size * spec.head_size, spec.head_size, 1),
+    )
+    caches = {name: raw}
+    impl = SimpleNamespace(use_flashmla=False, kv_lora_rank=512, qk_rope_head_dim=64)
+    prepare_hisparse_cache_views(config, caches, {name: SimpleNamespace(impl=impl)})
+    key, rope = caches[name]
+    assert key.shape == (2 * NUM_BLOCKS, 128, 1, 512)
+    assert rope.shape == (2 * NUM_BLOCKS, 128, 1, 64)
+    assert key[1].data_ptr() - key[0].data_ptr() == slab_stride // 2
+    assert rope.data_ptr() - key.data_ptr() == 128 * 512 * spec.dtype.itemsize
+    assert key.untyped_storage().data_ptr() == slab.untyped_storage().data_ptr()
 
 
 @pytest.mark.parametrize("scale_dtype", [torch.float16, torch.float32])

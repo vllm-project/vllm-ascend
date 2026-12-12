@@ -14,6 +14,7 @@ from vllm.v1.kv_cache_interface import (
     HiSparseResidentSpec,
     KVCacheConfig,
     KVCacheSpec,
+    MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
     UniformTypeKVCacheSpecs,
@@ -77,9 +78,69 @@ def prepare_hisparse_cache_views(
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
     _bind_indexer_views(prepared_caches, get_hisparse_indexer_specs(kv_cache_config), forward_context)
+    _bind_mamba_views(prepared_caches, kv_cache_config)
+    _bind_draft_mla_views(prepared_caches, kv_cache_config, forward_context)
     kv_caches.update(prepared_caches)
     for tensor in reserved:
         tensor.size = tensor.logical_size
+
+
+def _bind_mamba_views(kv_caches: dict[str, Any], kv_cache_config: KVCacheConfig) -> None:
+    """Expose matching conv and SSM components to the layer and PD transfer."""
+    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+
+    for group in kv_cache_config.kv_cache_groups:
+        spec = group.kv_cache_spec
+        if not isinstance(spec, MambaSpec):
+            continue
+        for name in group.layer_names:
+            cache = kv_caches.get(name)
+            if not isinstance(cache, torch.Tensor):
+                continue
+            num_blocks = cache.shape[0]
+            block_stride = cache.stride(0) * cache.element_size()
+            span = (num_blocks - 1) * block_stride + spec.page_size_bytes
+            raw = cache.as_strided((span,), (1,))
+            kv_caches[name] = create_cache_component_views(
+                raw, [(num_blocks, *shape) for shape in spec.shapes], spec.dtypes, block_stride
+            )
+
+
+def _bind_draft_mla_views(
+    kv_caches: dict[str, Any], kv_cache_config: KVCacheConfig, forward_context: dict[str, Any]
+) -> None:
+    """Expose resident draft pages in the same format as ordinary Ascend MLA."""
+    from vllm_ascend.attention.flashmla import FLASHMLA_BLOCK_SIZE, flashmla_cache_shape
+    from vllm_ascend.worker.utils import make_page_strided_cache_view
+
+    for group in kv_cache_config.kv_cache_groups:
+        spec = group.kv_cache_spec
+        if group.host_resident or not isinstance(spec, MLAAttentionSpec) or not spec.is_draft:
+            continue
+        for name in group.layer_names:
+            cache = kv_caches.get(name)
+            if not isinstance(cache, torch.Tensor):
+                continue
+            impl = forward_context[name].impl
+            block_size = min(spec.block_size, FLASHMLA_BLOCK_SIZE)
+            pages_per_block, leftover = divmod(spec.block_size, block_size)
+            block_stride = cache.stride(0) * cache.element_size()
+            page_bytes = block_stride // pages_per_block
+            payload_bytes = block_size * spec.num_kv_heads * spec.head_size * spec.dtype.itemsize
+            if leftover or block_stride % (pages_per_block * spec.dtype.itemsize) or page_bytes < payload_bytes:
+                raise ValueError(f"Invalid HiSparse draft page geometry for {name}.")
+            shape = (cache.shape[0] * pages_per_block, block_size, spec.num_kv_heads)
+            nope_dim, rope_dim = impl.kv_lora_rank, impl.qk_rope_head_dim
+            raw = cache.as_strided((0,), (1,))
+            if impl.use_flashmla:
+                fused = flashmla_cache_shape(impl, spec, shape, nope_dim, rope_dim, impl.vllm_config)
+                kv_caches[name] = make_page_strided_cache_view(raw, fused, spec.dtype, page_bytes)
+            else:
+                key_bytes = math.prod(shape[1:]) * nope_dim * spec.dtype.itemsize
+                kv_caches[name] = (
+                    make_page_strided_cache_view(raw, (*shape, nope_dim), spec.dtype, page_bytes),
+                    make_page_strided_cache_view(raw, (*shape, rope_dim), spec.dtype, page_bytes, key_bytes),
+                )
 
 
 def align_hisparse_indexer_specs(

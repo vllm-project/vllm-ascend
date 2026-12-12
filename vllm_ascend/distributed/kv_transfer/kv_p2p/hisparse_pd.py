@@ -13,7 +13,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from vllm.config import ModelConfig, VllmConfig
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
@@ -596,7 +596,7 @@ def _append_page_writes(
 
 
 class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
-    """Publish only the D Host Source owner and each rank's NPU Indexer."""
+    """Publish D Host Source, NPU Indexer, and transferable resident state."""
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
         validate_hisparse_pd_config(self.kv_transfer_config, self.kv_cache_config)
@@ -610,8 +610,19 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> Non
         if kv_cache_config.hisparse_host_num_blocks is None:
             raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
         transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
-        if len(transferable) != 2 or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
+        host = [group for group in transferable if group.host_resident and group.role == "hisparse_source"]
+        indexer = [group for group in transferable if not group.host_resident and group.role == "hisparse_indexer"]
+        if len(host) != 1 or len(indexer) != 1:
             raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
+        for group in transferable:
+            if group is host[0] or group is indexer[0]:
+                continue
+            if not group.host_resident and (
+                isinstance(group.kv_cache_spec, MambaSpec)
+                or (isinstance(group.kv_cache_spec, AttentionSpec) and group.kv_cache_spec.is_draft)
+            ):
+                continue
+            raise ValueError("Mooncake HiSparse PD supports only Mamba or draft state beside the sparse KV groups")
     elif kv_cache_config.hisparse_host_num_blocks is not None:
         raise ValueError("Mooncake memfabric producer must use ordinary Prefill KV")
 
