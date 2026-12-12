@@ -27,7 +27,7 @@ from torch.nn.parameter import Parameter
 from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
-from vllm.forward_context import is_forward_context_available
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -42,6 +42,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     pad_vocab_size,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
@@ -55,6 +56,8 @@ from vllm_ascend.utils import (
     lmhead_tp_enable,
     lmhead_tp_pad_rows,
 )
+
+DP_EMBEDDING_CAPTURE_BUCKET = "ascend_dp_embedding_capture_bucket"
 
 
 class VocabParallelMode(Enum):
@@ -341,7 +344,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             return self._forward_with_token_exchange(input_)
         return self._forward_standard(input_)
 
-    def _forward_with_token_exchange(self, input_):
+    def _forward_with_token_exchange(self, input_, *, use_dp_bucket: bool = False):
         """Exchange token rows before lookup and restore local token rows.
 
         Fine-grained Embedding TP exchanges rows over its DP-axis group; PCP
@@ -375,9 +378,9 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         # prefill and decode.
         capacity = self.embedding_tp_capacity
         assert capacity is not None
-        exchange_tokens = capacity
-        # PCP ranks share one batch's padded length. Fine-grained embedding
-        # TP spans DP ranks with independent batches, so it uses the capacity.
+        exchange_tokens = num_tokens if use_dp_bucket else capacity
+        # Fine-grained embedding TP normally spans independent DP batches.
+        # Only a coordinated uniform decode graph may use its agreed bucket.
         if self.parallel_mode == VocabParallelMode.PCP_X_TP:
             if is_forward_context_available():
                 # Text forward and dummy/profile/capture inputs already include
@@ -452,6 +455,33 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         # rank. Sum the vocabulary-shard contributions without scattering the
         # token dimension; the first decoder layer expects the complete sequence.
         return torch.ops.vllm.all_reduce(output_parallel, reduce_group.unique_name)
+
+
+def _dp_bucket_embedding(input_ids: torch.Tensor, weight: torch.Tensor, layer_name: str) -> torch.Tensor:
+    context = get_forward_context()
+    embedding = context.no_compile_layers[layer_name]
+    use_dp_bucket = (
+        context.additional_kwargs.get(DP_EMBEDDING_CAPTURE_BUCKET) == layer_name
+        and context.dp_metadata is not None
+        # The capture descriptor must agree with the input rows on every DP rank.
+        and bool(torch.all(context.dp_metadata.num_tokens_across_dp_cpu == input_ids.shape[0]))
+    )
+    return embedding._forward_with_token_exchange(input_ids, use_dp_bucket=use_dp_bucket)
+
+
+def _dp_bucket_embedding_fake(input_ids: torch.Tensor, weight: torch.Tensor, layer_name: str) -> torch.Tensor:
+    return weight.new_empty((*input_ids.shape, weight.shape[-1]))
+
+
+# Keep the capture decision outside Dynamo's no-guard compiled model. The
+# opaque op sees the current forward context in both graph capture and eager.
+direct_register_custom_op(
+    op_name="ascend_dp_bucket_embedding",
+    op_func=_dp_bucket_embedding,
+    mutates_args=[],
+    fake_impl=_dp_bucket_embedding_fake,
+    dispatch_key="PrivateUse1",
+)
 
 
 class AscendParallelLMHead(ParallelLMHead):

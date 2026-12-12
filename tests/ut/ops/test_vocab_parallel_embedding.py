@@ -26,10 +26,12 @@ from vllm.forward_context import ForwardContext, override_forward_context
 
 from vllm_ascend.distributed import parallel_state
 from vllm_ascend.ops.vocab_parallel_embedding import (
+    DP_EMBEDDING_CAPTURE_BUCKET,
     AscendLogitsProcessor,
     AscendParallelLMHead,
     AscendVocabParallelEmbedding,
     VocabParallelMode,
+    _dp_bucket_embedding,
     _resolve_vocab_parallel_plan,
 )
 
@@ -373,6 +375,25 @@ def _exchange_embedding(monkeypatch, mode, tp_rank=0, tp_size=1, exchange_rank=0
     layer.weight_loader(layer.weight, weight)
     assert layer.parallel_mode is mode
     return layer, weight
+
+
+@pytest.mark.parametrize(("dp_tokens", "span"), [(None, 8), ([3, 4], 8), ([3, 3], 3)])
+def test_embedding_dp_bucket(monkeypatch, dp_tokens, span):
+    layer, weight = _exchange_embedding(monkeypatch, VocabParallelMode.FINE_GRAINED)
+    ids = torch.tensor([1, 2, 0])
+
+    def all_gather(rows, dim):
+        assert rows.shape == (span,)
+        return rows.repeat(2)
+
+    layer.token_exchange_group.all_gather = all_gather
+    layer.token_exchange_group.reduce_scatter = lambda rows, dim: rows.chunk(2)[0]
+    context = ForwardContext({layer.prefix: layer}, {}, {})
+    if dp_tokens is not None:
+        context.additional_kwargs[DP_EMBEDDING_CAPTURE_BUCKET] = layer.prefix
+        context.dp_metadata = SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor(dp_tokens))
+    with override_forward_context(context):
+        torch.testing.assert_close(_dp_bucket_embedding(ids, layer.weight, layer.prefix), weight[ids])
 
 
 @pytest.mark.parametrize(
