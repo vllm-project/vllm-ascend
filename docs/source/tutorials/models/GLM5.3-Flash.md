@@ -2227,6 +2227,14 @@ For common environment, installation, and general parameter issues, please refer
 
   A: No, GLM-5.3-Flash does not support `enable_thinking`.
 
+- **Q: What should I do if I get an out-of-memory (OOM) error during prefill?**
+
+  A: Start by reserving about 15% of device memory. On an otherwise idle
+  device, try `--gpu-memory-utilization 0.85`. If the error persists, reduce
+  `--max-num-batched-tokens`. Once the workload runs reliably, gradually
+  increase `--gpu-memory-utilization` only if you need more KV cache.
+  Retest with your heaviest workload after each change.
+
 ### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
