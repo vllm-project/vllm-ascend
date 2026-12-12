@@ -194,7 +194,13 @@ class BaseKVPoolScheduler(ABC):
 
         if backend_class is None:
             raise ValueError(f"Unsupported KV pool backend: {self.backend_name}")
-        self.store_scheduler = backend_class.create_scheduler_client(vllm_config.parallel_config)
+        key_codec = backend_class.bind_key_codec(vllm_config) if self.backend_name.lower() == "memcache" else None
+        if key_codec is None:
+            self.store_scheduler = backend_class.create_scheduler_client(vllm_config.parallel_config)
+        else:
+            self.store_scheduler = backend_class.create_scheduler_client(
+                vllm_config.parallel_config, key_codec=key_codec
+            )
 
         model_config = vllm_config.model_config
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
