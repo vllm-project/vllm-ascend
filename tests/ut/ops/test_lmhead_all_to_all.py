@@ -106,14 +106,23 @@ class TestLmheadAllToAll(unittest.TestCase):
         inner_group, outer_group = _make_comm_group(2), _make_comm_group(2)
         outer_group.all_gather.side_effect = lambda rows, dim: torch.cat((rows, rows + 8), dim=dim)
         module = "vllm_ascend.ops.vocab_parallel_embedding"
-        with (
-            mock.patch(f"{module}.get_lmhead_tp_group", return_value=inner_group),
-            mock.patch(f"{module}.dist.all_to_all_single", side_effect=_FakeAllToAllSingle(full, 2)) as all_to_all,
-        ):
-            output = gather_lm_head_outputs(full[:, :1], VocabParallelMode.FINE_GRAINED, outer_group, owner_rows=1)
-        self.assertEqual(all_to_all.call_args.args[1].shape, (2, 2, 1))
-        self.assertEqual(outer_group.all_gather.call_args.args[0].shape[0], 1)
-        torch.testing.assert_close(output, torch.tensor([[0, 1, 8, 9]]))
+        for owner_rows in (0, 1):
+            with (
+                self.subTest(owner_rows=owner_rows),
+                mock.patch(f"{module}.get_lmhead_tp_group", return_value=inner_group),
+                mock.patch(f"{module}.dist.all_to_all_single", side_effect=_FakeAllToAllSingle(full, 2)) as all_to_all,
+            ):
+                outer_group.all_gather.reset_mock()
+                output = gather_lm_head_outputs(
+                    full[:, :1], VocabParallelMode.FINE_GRAINED, outer_group, owner_rows=owner_rows
+                )
+                self.assertEqual(all_to_all.call_args.args[1].shape, (2, 2, 1))
+                if owner_rows == 0:
+                    outer_group.all_gather.assert_not_called()
+                    self.assertEqual(output.shape, (0, 4))
+                else:
+                    self.assertEqual(outer_group.all_gather.call_args.args[0].shape[0], 1)
+                    torch.testing.assert_close(output, torch.tensor([[0, 1, 8, 9]]))
 
     def test_raises_on_uneven_tokens(self):
         # N=3 is not divisible by world_size=2.

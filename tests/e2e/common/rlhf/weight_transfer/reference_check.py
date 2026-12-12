@@ -67,8 +67,8 @@ def _common_serve_args(
     ]
     if compilation_config is not None:
         args += ["--compilation-config", compilation_config]
-    # Colocated IPC transfers need the CaMem pool for level-2 sleep. Draft
-    # HCCL transfers use separate NPUs and do not need sleep mode.
+    # Full-target IPC transfers use the CaMem pool for level-2 sleep. Draft
+    # transactions retain the other model's weights without sleeping.
     if enable_sleep_mode:
         args.append("--enable-sleep-mode")
     return args
@@ -492,7 +492,15 @@ def parameter_addresses(snapshot):
     return {model: {name: value["data_ptr"] for name, value in params.items()} for model, params in snapshot.items()}
 
 
-def draft_serve_args(checkpoint: Path, speculative_case, port: int, *, enforce_eager: bool, live: bool) -> list[str]:
+def draft_serve_args(
+    checkpoint: Path,
+    speculative_case,
+    port: int,
+    *,
+    live: bool,
+    backend: str = "hccl",
+    tensor_parallel_size: int = 1,
+) -> list[str]:
     case = speculative_case.target
     args = [
         "--tokenizer",
@@ -510,7 +518,7 @@ def draft_serve_args(checkpoint: Path, speculative_case, port: int, *, enforce_e
             case,
             port=port,
             gpu_memory_utilization=0.2,
-            tensor_parallel_size=1,
+            tensor_parallel_size=tensor_parallel_size,
             max_model_len=128,
             enable_sleep_mode=False,
             compilation_config=None,
@@ -527,14 +535,9 @@ def draft_serve_args(checkpoint: Path, speculative_case, port: int, *, enforce_e
         ),
         "--worker-extension-cls",
         "tests.e2e.common.rlhf.weight_transfer.reference_check.WeightUpdateTestWorkerExtension",
+        "--compilation-config",
+        '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4, 8]}',
     ]
-    if enforce_eager:
-        args.append("--enforce-eager")
-    else:
-        args += [
-            "--compilation-config",
-            '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4, 8]}',
-        ]
     if live:
-        args += ["--weight-transfer-config", '{"backend": "hccl"}']
+        args += ["--weight-transfer-config", json.dumps({"backend": backend})]
     return args

@@ -572,6 +572,8 @@ def gather_lm_head_outputs(
         output = exchanged.reshape(exchanged.shape[0], output.shape[1] * group.world_size, *output.shape[2:])
         if output_gather_group is not None and output_gather_group.world_size > 1:
             # All TP ranks in this group have the same owner's rows.
+            if owner_rows == 0:
+                return output.new_empty((0, output.shape[1] * output_gather_group.world_size, *output.shape[2:]))
             output = output_gather_group.all_gather(output.contiguous(), dim=1 - output.ndim)
         return output
     # Use the same vocabulary/candidate axis for [rows, vocab] logits and
