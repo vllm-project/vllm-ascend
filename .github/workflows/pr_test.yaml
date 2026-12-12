@@ -556,6 +556,16 @@ jobs:
           echo "Extracted vllm-ascend/covstub"
           find vllm-ascend/covstub -maxdepth 2 -type d | head -20 || true
 
+      - name: Recommend tests for current PR with plug
+        continue-on-error: true
+        uses: lb-actions/precision-test@v1.1.4
+        with:
+          operator-repo-root: ${{ github.workspace }}
+          repo: vllm_ascend
+          github-pr: ${{ github.repository }}#${{ github.event.pull_request.number }}
+          source-dir: ./vllm-ascend/covstub
+          map-file: test_case_map.json
+
       - name: Recommend tests for current PR
         run: |
           set -euo pipefail
