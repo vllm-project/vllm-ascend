@@ -153,6 +153,7 @@ class TestNPUWorkerV2(TestBase):
         worker.vllm_config.model_config.enable_sleep_mode = False
         worker.vllm_config.weight_transfer_config = None
         worker.worker_sentinel = None
+        worker.elastic_ep_executor = MagicMock()
         return worker
 
     def test_init_device_selects_mm_encoder_runner_under_cuda_wrapper(self):
@@ -245,8 +246,8 @@ class TestNPUWorkerV2(TestBase):
         mock_has_ec_transfer.assert_called_once_with()
         mock_get_ec_transfer.assert_not_called()
 
-    @patch("vllm_ascend.worker.worker.ensure_ec_transfer_shutdown")
-    @patch("vllm_ascend.worker.worker.ensure_kv_transfer_shutdown")
+    @patch("vllm.v1.worker.gpu_worker.ensure_ec_transfer_shutdown")
+    @patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_shutdown")
     def test_shutdown_releases_ec_connector(
         self,
         mock_kv_shutdown,

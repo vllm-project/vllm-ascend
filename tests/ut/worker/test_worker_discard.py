@@ -51,8 +51,11 @@ def worker(monkeypatch, calls):
     worker = object.__new__(NPUWorker)
     worker._sleep_mode_backend = calls.backend
     worker._extra_cleanup_pending = False
+    worker._kv_cache_reclaimable = False
+    worker.vllm_config = SimpleNamespace()
     worker.sleep_wakeup_manager = calls.sleep_wakeup_manager
     model_runner = MagicMock(spec=NPUModelRunner)
+    model_runner.extensible_kv_cache = None
     model_runner.model = Mock(named_buffers=Mock(return_value=[]))
     model_runner.restore_c8_mxfp_v_scale_caches.side_effect = calls.model_runner.restore_c8_mxfp_v_scale_caches
     worker.model_runner = model_runner

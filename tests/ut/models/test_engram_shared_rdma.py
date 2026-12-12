@@ -877,6 +877,8 @@ def test_batch_native_packing_keeps_layer_offsets_and_rejects_partial_writes(rdm
 
 @pytest.mark.skipif(not Path("/dev/davinci_manager").exists(), reason="requires the installed NPU worker runtime")
 def test_worker_retires_reader_before_network_shutdown(monkeypatch):
+    from vllm.v1.worker import gpu_worker
+
     from vllm_ascend.worker import worker as worker_module
 
     order = []
@@ -888,40 +890,38 @@ def test_worker_retires_reader_before_network_shutdown(monkeypatch):
     )
     worker.profiler = None
     worker.weight_transfer_engine = None
-    monkeypatch.setattr(worker_module, "ensure_kv_transfer_shutdown", lambda: order.append("kv"))
+    worker.elastic_ep_executor = SimpleNamespace(shutdown=lambda: None)
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_shutdown", lambda: order.append("kv"))
+    monkeypatch.setattr(gpu_worker, "ensure_ec_transfer_shutdown", lambda: None)
     worker.shutdown()
     assert order == ["reader", "kv", "runner"]
 
 
-def test_worker_continues_cleanup_when_reader_close_fails(rdma):
-    worker_file = Path(rdma.__file__).resolve().parents[3] / "worker" / "worker.py"
-    module = ast.parse(worker_file.read_text())
-    worker_class = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "NPUWorker")
-    shutdown = next(node for node in worker_class.body if isinstance(node, ast.FunctionDef) and node.name == "shutdown")
+def test_worker_continues_cleanup_when_reader_close_fails(monkeypatch):
+    from vllm.v1.worker import gpu_worker
+
+    from vllm_ascend.worker import worker as worker_module
+
     events = []
 
     def fail_close():
         events.append("reader")
         raise RuntimeError("reader close failed")
 
-    namespace: dict[str, Any] = {
-        "AscendEplbState": type("AscendEplbState", (), {}),
-        "ensure_kv_transfer_shutdown": lambda: events.append("kv"),
-        "ensure_ec_transfer_shutdown": lambda: events.append("ec"),
-    }
-    exec(compile(ast.Module(body=[shutdown], type_ignores=[]), str(worker_file), "exec"), namespace)
-    worker = SimpleNamespace(
-        _static_kernel_runtime_initialized=False,
-        model_runner=SimpleNamespace(
-            model=SimpleNamespace(close_shared_engram=fail_close, modules=lambda: ()),
-            shutdown=lambda: events.append("runner"),
-        ),
-        profiler=None,
-        weight_transfer_engine=None,
+    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+    worker._static_kernel_runtime_initialized = False
+    worker.model_runner = SimpleNamespace(
+        model=SimpleNamespace(close_shared_engram=fail_close, modules=lambda: ()),
+        shutdown=lambda: events.append("runner"),
     )
+    worker.profiler = None
+    worker.weight_transfer_engine = None
+    worker.elastic_ep_executor = SimpleNamespace(shutdown=lambda: events.append("elastic_ep"))
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_shutdown", lambda: events.append("kv"))
+    monkeypatch.setattr(gpu_worker, "ensure_ec_transfer_shutdown", lambda: events.append("ec"))
     with pytest.raises(RuntimeError, match="reader close failed"):
-        namespace["shutdown"](worker)
-    assert events == ["reader", "kv", "ec", "runner"]
+        worker.shutdown()
+    assert events == ["reader", "kv", "ec", "elastic_ep", "runner"]
 
 
 @pytest.mark.skipif(not Path("/dev/davinci_manager").exists(), reason="requires NPU kernels")

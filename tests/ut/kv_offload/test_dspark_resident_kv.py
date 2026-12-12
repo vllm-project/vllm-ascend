@@ -245,9 +245,14 @@ def test_worker_registers_draft_ownership_before_sfa_or_layerwise_connector_cons
     worker.model_runner = SimpleNamespace(
         speculator=SimpleNamespace(draft_attn_layer_names={"draft.attn"}), initialize_kv_cache=Mock()
     )
-    worker.cache_config = SimpleNamespace()
+    worker.cache_config = SimpleNamespace(enable_extensible_kv_cache=False)
     cache_config = SimpleNamespace(
-        has_mamba_layers=False, needs_kv_cache_zeroing=False, hash_block_size=128, cache_hit_alignment_tokens=128
+        num_blocks=8,
+        kv_cache_layout=None,
+        has_mamba_layers=False,
+        needs_kv_cache_zeroing=False,
+        hash_block_size=128,
+        cache_hit_alignment_tokens=128,
     )
     enabled = method == "dspark" and (
         connector == "SfaRemoteD2HConnector"
@@ -259,7 +264,10 @@ def test_worker_registers_draft_ownership_before_sfa_or_layerwise_connector_cons
         assert config is worker.vllm_config
         assert getattr(cache, "dspark_draft_layer_names", ()) == (("draft.attn",) if enabled else ())
 
-    with patch.object(module, "ensure_kv_transfer_initialized", side_effect=check_registration) as initialize:
+    with (
+        patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_initialized", side_effect=check_registration) as initialize,
+        patch("vllm.v1.worker.gpu_worker.has_kv_transfer_group", return_value=False),
+    ):
         worker.initialize_from_config(cache_config)
     initialize.assert_called_once_with(worker.vllm_config, cache_config)
     worker.model_runner.initialize_kv_cache.assert_called_once()

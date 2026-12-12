@@ -510,3 +510,68 @@ def test_init_device_selects_runner_and_orders_registration(
     assert worker.model_runner is runner
     if xlite:
         assert worker.xlite_runner is runner
+
+
+def test_stage2_lifecycle_methods_delegate_to_gpu_worker(monkeypatch):
+    """Stage 2 wrappers delegate core orchestration to GPUWorker via super()."""
+    from vllm.v1.worker import gpu_worker
+
+    from vllm_ascend.worker import worker as worker_module
+
+    events: list[str] = []
+
+    # 1. shutdown delegates to GPUWorker.shutdown (including elastic_ep & runner)
+    worker = object.__new__(worker_module.NPUWorker)
+    worker._static_kernel_runtime_initialized = False
+    worker.profiler = Mock()
+    worker.weight_transfer_engine = Mock()
+    worker.elastic_ep_executor = Mock()
+    worker.model_runner = SimpleNamespace(model=SimpleNamespace(), shutdown=lambda: events.append("runner_shutdown"))
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_shutdown", lambda: events.append("kv_shutdown"))
+    monkeypatch.setattr(gpu_worker, "ensure_ec_transfer_shutdown", lambda: events.append("ec_shutdown"))
+    worker.shutdown()
+    assert events == ["kv_shutdown", "ec_shutdown", "runner_shutdown"]
+    worker.profiler.shutdown.assert_called_once_with()
+    worker.weight_transfer_engine.shutdown.assert_called_once_with()
+    worker.elastic_ep_executor.shutdown.assert_called_once_with()
+
+    # 2. reload_weights delegates through GPUWorker.reload_weights (with current config)
+    from vllm.config import get_current_vllm_config
+
+    worker._kv_cache_reclaimable = False
+    worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace())
+    seen_config: list[object] = []
+    worker.model_runner = SimpleNamespace(
+        extensible_kv_cache=None,
+        get_model=lambda: SimpleNamespace(modules=lambda: ()),
+        reload_weights=lambda *args: seen_config.append((get_current_vllm_config(), args)),
+    )
+    monkeypatch.setattr(worker, "_refresh_recurrent_gate_biases", lambda: events.append("refresh_gdn"))
+    monkeypatch.setattr(worker, "_refresh_c8_mxfp_v_scale_cpu_copies", lambda: events.append("refresh_c8"))
+    worker.reload_weights(weights_path="/tmp/ckpt", is_checkpoint_format=False)
+    assert seen_config == [(worker.vllm_config, (None, "/tmp/ckpt", False))]
+    assert events[-2:] == ["refresh_gdn", "refresh_c8"]
+
+    # 3. initialize_from_config delegates through GPUWorker.initialize_from_config
+    worker.cache_config = SimpleNamespace(enable_extensible_kv_cache=False, num_gpu_blocks=None)
+    worker.vllm_config = SimpleNamespace(
+        speculative_config=None,
+        kv_transfer_config=None,
+        model_config=SimpleNamespace(enable_sleep_mode=False),
+        cache_config=worker.cache_config,
+    )
+    worker.model_runner = Mock(speculator=None)
+    kv_cfg = SimpleNamespace(
+        num_blocks=42,
+        kv_cache_layout=None,
+        hash_block_size=16,
+        cache_hit_alignment_tokens=16,
+        needs_kv_cache_zeroing=False,
+    )
+    monkeypatch.setattr(worker_module, "plan_layerwise_cache_reuse", lambda *_: None)
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_initialized", Mock())
+    monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: False)
+    worker.initialize_from_config(kv_cfg)
+    assert worker.cache_config.num_gpu_blocks == 42
+    assert worker.cache_config.hash_block_size == 16
+    worker.model_runner.initialize_kv_cache.assert_called_once()
