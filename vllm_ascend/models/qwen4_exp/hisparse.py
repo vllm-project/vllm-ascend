@@ -25,6 +25,7 @@ from vllm_ascend.attention.sfa_hisparse import (
     build_hisparse_prefill_staging_plan,
     finish_hisparse_kv_update,
 )
+from vllm_ascend.utils import vllm_version_is
 
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol
@@ -227,9 +228,15 @@ def run_qsa_hisparse(
         logical = group.logical_topk_indices[decode]
         logical.copy_(_expand_decode_indices(compact[decode]))
         group.set_logical_topk_ready(0)
-        physical = cache.swap_in(
+        if vllm_version_is("0.34.0"):
+            resolve_residency = cache.swap_in
+            host_block_table = cache.source_block_table
+        else:
+            resolve_residency = cache.resolve_residency
+            host_block_table = cache.host_block_table
+        physical = resolve_residency(
             metadata.req_id_per_token[decode],
-            block_table=cache.source_block_table,
+            block_table=host_block_table,
             logical_topk_indices=logical,
             block_size=metadata.block_size,
             num_valid_rows=metadata.query_start_loc[-1:],

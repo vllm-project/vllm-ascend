@@ -905,7 +905,12 @@ class NPUModelRunner310V2(NPUModelRunner):
         if kv_cache_config.needs_kv_cache_zeroing:
             self._init_kv_zero_meta()
             self.kv_block_zeroer.enabled = self._needs_kv_cache_zeroing_310p(kv_cache_config)
-        self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+        if vllm_version_is("0.34.0"):
+            self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+        else:
+            self.kv_connector = get_kv_connector(
+                self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
+            )
         self._install_pc_eager_cudagraph_dispatch()
 
     def _needs_kv_cache_zeroing_310p(self, kv_cache_config: KVCacheConfig) -> bool:

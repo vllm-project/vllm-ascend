@@ -590,7 +590,9 @@ def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft,
         model_config=SimpleNamespace(dtype=torch.bfloat16),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         attention_config=AttentionConfig(),
-        cache_config=SimpleNamespace(cache_dtype="fp8", block_size=128, skip_page_size_padded=padding),
+        cache_config=SimpleNamespace(
+            cache_dtype="fp8", block_size=128, skip_page_size_padded=padding, mamba_page_size_padded=None
+        ),
         speculative_config=None,
     )
     getter_name = "get_kv_cache_spec" if vllm_version_is("0.34.0") else "get_kv_cache_config"

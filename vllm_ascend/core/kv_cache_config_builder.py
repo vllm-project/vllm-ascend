@@ -367,10 +367,10 @@ def _apply_hisparse_ascendstore_admission(vllm_config, groups):
                 )
                 groups[i] = replace(group, kv_cache_spec=resident_spec)
     else:
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
         for i, group in enumerate(groups):
-            if group.manager_cls is HiSparseResidentManager:
+            if group.manager_cls is HiSparseDeviceManager:
                 resident_specs = {
                     name: AscendStoreHiSparseResidentSpec(
                         **{field.name: getattr(spec, field.name) for field in fields(spec) if field.init}

@@ -14,6 +14,7 @@ from vllm_ascend.hisparse.cache_ops import (
     scatter_packed_kv,
 )
 from vllm_ascend.hisparse.host_pool import MappedHostTensor, allocate_mapped_host
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -611,12 +612,16 @@ def test_direct_target_mirror_survives_legal_draft_writes(
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.hisparse import runtime
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle, PagedCacheView
-    from vllm.v1.hisparse.types import SparseKVRowMirror
     from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
     from vllm_ascend.hisparse.connector import HiSparseConnector
     from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
+
+    if vllm_version_is("0.34.0"):
+        from vllm.v1.hisparse.types import SparseKVRowMirror as HiSparseRowMirror
+    else:
+        from vllm.v1.hisparse.types import HiSparseRowMirror
 
     width, block, gpu_blocks, host_blocks = 656, 128, 5, 3
     page = block * width
@@ -632,7 +637,7 @@ def test_direct_target_mirror_survives_legal_draft_writes(
     assert (set(target_ids).isdisjoint(draft_ids)) is not shared_group
     spans = ((126, 2), (2, 1))
     mirrors = tuple(
-        SparseKVRowMirror(
+        HiSparseRowMirror(
             (target_ids[i] * block + offset,)
             if shared_group
             else (target_ids[i] * block + offset, draft_ids[i] * block + offset),
@@ -689,7 +694,7 @@ def test_direct_target_mirror_survives_legal_draft_writes(
                 host_pool=host_pool,
                 device=source.device,
                 max_num_reqs=max_num_reqs,
-                resident_source_index=group,
+                **({"resident_source_index": group} if vllm_version_is("0.34.0") else {"device_group_index": group}),
                 request_state_indices=states,
                 hot_backing=source,
                 hot=view,

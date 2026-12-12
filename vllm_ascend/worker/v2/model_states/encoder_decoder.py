@@ -61,14 +61,21 @@ class AscendEncoderDecoderModelState(EncoderDecoderModelState):
         query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
         is_prefilling = torch.from_numpy(input_batch.is_prefilling_np)
         max_query_len = input_batch.num_scheduled_tokens.max().item()
-        encoder_decoder_metadata = EncoderDecoderAttnMetadata(
-            self._get_encoder_seq_lens(
+        if vllm_version_is("0.34.0"):
+            encoder_seq_lens = self._get_encoder_seq_lens(
                 input_batch.req_ids,
-                attn_groups if vllm_version_is("0.34.0") else kv_cache_config.kv_cache_groups,
+                attn_groups,
                 for_capture,
                 num_reqs,
             )
-        )
+        else:
+            encoder_seq_lens = self._get_encoder_seq_lens(
+                input_batch.idx_mapping_np,
+                kv_cache_config.kv_cache_groups,
+                for_capture,
+                num_reqs,
+            )
+        encoder_decoder_metadata = EncoderDecoderAttnMetadata(encoder_seq_lens)
 
         self.attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,

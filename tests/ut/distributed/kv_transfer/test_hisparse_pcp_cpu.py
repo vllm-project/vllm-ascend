@@ -31,8 +31,8 @@ if vllm_version_is("0.34.0"):
 else:
     from vllm.v1.core.single_type_kv_cache_manager import (
         FullAttentionManager,
+        HiSparseDeviceManager,
         HiSparseHotManager,
-        HiSparseResidentManager,
     )
 
 
@@ -51,7 +51,7 @@ def handle():
     runtime = NS(
         begin_forward=Mock(),
         eager_host_mirror=False,
-        resident_source_index=0,
+        **({"resident_source_index": 0} if vllm_version_is("0.34.0") else {"device_group_index": 0}),
         max_num_reqs=2,
         max_swap_rows=16,
         request_state_indices=torch.tensor([7, 9], dtype=torch.int32),
@@ -155,7 +155,7 @@ def make_connector(padded_tokens=3):
     else:
         groups = [
             NS(manager_cls=FullAttentionManager, layer_names=[]),
-            NS(manager_cls=HiSparseResidentManager, layer_names=["layer0"]),
+            NS(manager_cls=HiSparseDeviceManager, layer_names=["layer0"]),
             NS(manager_cls=HiSparseHotManager, layer_names=["layer0"]),
         ]
     underlying = NS(
@@ -172,6 +172,8 @@ def make_connector(padded_tokens=3):
     active.kv_connector = underlying
     active._disabled = False
     active._pending_load_kwargs = None
+    if not vllm_version_is("0.34.0"):
+        active.kv_checksum_worker = None
     active._start_load_kv = Mock()
     gathered_slots = torch.full((3, padded_tokens * 2), -1)
     manager = NS(
@@ -225,7 +227,8 @@ def test_host_mirror_mapping_shared_across_groups_and_scheduling_steps(monkeypat
         connector.prepare_draft_decode()
         connector.pre_forward(scheduler, local, {"layer0": meta, "draft": draft_meta})
         connector.prepare_host_mirror()
-        assert draft.source_block_table is manager._local_block_tables[0]
+        host_block_table = draft.source_block_table if vllm_version_is("0.34.0") else draft.host_block_table
+        assert host_block_table is manager._local_block_tables[0]
         assert draft.runtime.hot_block_table is manager._local_block_tables[2]
         for member in worker.cache_handles:
             assert member.mirror_slot_mapping.data_ptr() == cache.mirror_slot_mapping.data_ptr()
@@ -581,11 +584,20 @@ def _make_prefill_case(
         storage_offset=offset_rows * row_width,
     )
     cache = handle()
-    cache.all_context_pages_resident = all_resident
+    host_block_table = torch.tensor([[0, 1]], dtype=torch.int32)
+    if vllm_version_is("0.34.0"):
+        cache.all_context_pages_resident = all_resident
+        cache.source_block_table = host_block_table
+    else:
+        cache.all_context_pages_on_device = all_resident
+        cache.host_block_table = host_block_table
     cache.dummy_batch = cache.draft_layer = False
-    cache.source_block_table = torch.tensor([[0, 1]], dtype=torch.int32)
     cache.block_table = torch.tensor([[3, 1], [2, 0]], dtype=torch.int32)
-    cache.swap_in = Mock(return_value=torch.zeros(max(num_decodes, 1), 4, dtype=torch.int32))
+    resolve = Mock(return_value=torch.zeros(max(num_decodes, 1), 4, dtype=torch.int32))
+    if vllm_version_is("0.34.0"):
+        cache.swap_in = resolve
+    else:
+        cache.resolve_residency = resolve
     cache.view = NS(cache=cache_view, block_size=block_size)
     cache.runtime.host_cache = torch.zeros(2, block_size, row_width, dtype=dtype)
     cache.runtime.request_state_indices = torch.tensor([0, 1][: num_decodes + 1], dtype=torch.int32)

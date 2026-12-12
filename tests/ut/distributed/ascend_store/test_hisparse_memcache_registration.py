@@ -529,10 +529,10 @@ def test_register_hisparse_views_requires_sized_host_pool():
     if vllm_version_is("0.34.0"):
         source = KVCacheGroupSpec(["source"], spec, host_resident=True, role=KVCacheGroupRole.HISPARSE_SOURCE)
     else:
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseHostManager
         from vllm.v1.kv_cache_interface import KVCacheGroup
 
-        source = KVCacheGroup.from_layers({"source": HiSparseSourceManager.layer_config(spec)}, host_resident=True)
+        source = KVCacheGroup.from_layers({"source": HiSparseHostManager.layer_config(spec)}, host_resident=True)
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.use_recoverssm = False
     worker.kv_cache_config = KVCacheConfig(1, [], [source])
