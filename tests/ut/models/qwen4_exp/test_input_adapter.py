@@ -360,17 +360,22 @@ def test_persistent_metadata_shape_error_names_operator_kind(monkeypatch):
         adapter._persistent_metadata(("gbsa", "signature"), torch.zeros(3, dtype=torch.int32))
 
 
-def _load_model_state_prepare_inputs(base_cls):
+def _load_model_state_prepare_inputs(base_cls, *, has_triton=False, prepare_ple_inputs=None):
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/model_state.py"
     module = ast.parse(source.read_text())
     state = next(
         node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "AscendQwen4ExpModelState"
     )
     method = next(node for node in state.body if isinstance(node, ast.FunctionDef) and node.name == "prepare_inputs")
-    wrapper = ast.parse("class _TestState(_Base):\n    pass\n").body[0]
+    wrapper = ast.parse("class _TestState(Qwen4ExpModelState):\n    pass\n").body[0]
     assert isinstance(wrapper, ast.ClassDef)
     wrapper.body = [method]
-    namespace = {"_Base": base_cls, "Any": object}
+    namespace = {
+        "Any": object,
+        "HAS_TRITON": has_triton,
+        "Qwen4ExpModelState": base_cls,
+        "prepare_ple_inputs": prepare_ple_inputs,
+    }
     compiled = ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[]))
     exec(compile(compiled, str(source), "exec"), namespace)
     return namespace["_TestState"]
@@ -423,6 +428,52 @@ def test_model_state_falls_back_to_scheduler_positions():
         raw_positions,
         2,
     )
+
+
+@pytest.mark.parametrize("device_type", ["npu", "cpu"])
+def test_model_state_dispatches_fused_ple_preparation(device_type):
+    calls = []
+    model_positions = torch.arange(12).reshape(3, 4)
+    query_offsets = torch.tensor([0, 2])
+    context = torch.tensor([[9, 5]])
+
+    class _Base:
+        def prepare_inputs(self, input_batch, req_states):
+            calls.append("base")
+            return {"positions": model_positions}
+
+    class _Qwen4ExpState(_Base):
+        def prepare_inputs(self, input_batch, req_states):
+            model_inputs = super().prepare_inputs(input_batch, req_states)
+            calls.append("upstream_ple")
+            model_inputs.update(query_start_loc=query_offsets, ngram_context=context)
+            return model_inputs
+
+    def prepare_ple_inputs(batch, requests, context_buffer, offsets_buffer, eos_token_id):
+        assert batch is input_batch
+        assert requests is req_states
+        assert context_buffer is state.ngram_context
+        assert offsets_buffer is state.ple_query_start_loc
+        assert eos_token_id == state.ngram_eos_token_id
+        calls.append("fused_ple")
+        return query_offsets, context
+
+    state = _load_model_state_prepare_inputs(_Qwen4ExpState, has_triton=True, prepare_ple_inputs=prepare_ple_inputs)()
+    state.uses_ngram_embedding = True
+    state.ngram_context = SimpleNamespace(device=SimpleNamespace(type=device_type))
+    state.ple_query_start_loc = object()
+    state.ngram_eos_token_id = 9
+    state.qsa_prepared_input_adapter = _PreparedPositionRecorder()
+    input_batch = SimpleNamespace(positions=torch.arange(4), num_tokens_after_padding=2)
+    req_states = object()
+
+    result = state.prepare_inputs(input_batch, req_states)
+
+    assert calls == ["base", "fused_ple" if device_type == "npu" else "upstream_ple"]
+    assert result["positions"] is model_positions
+    assert result["query_start_loc"] is query_offsets
+    assert result["ngram_context"] is context
+    assert state.qsa_prepared_input_adapter.call == (model_positions, 2)
 
 
 @pytest.mark.parametrize("full_graph", [False, True])

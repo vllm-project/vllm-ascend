@@ -1,0 +1,6 @@
+pr: 25671
+entries:
+  - category: performance
+    text: >-
+      Qwen4-35B-A3B-w4a8 serving reduced time per output token from about 26.8 ms
+      to 25.37 ms on two Ascend 910B devices at concurrency 6 with MTP disabled.

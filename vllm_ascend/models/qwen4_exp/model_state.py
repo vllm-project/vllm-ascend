@@ -23,6 +23,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
+from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -31,6 +32,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
 )
+from vllm_ascend.ops.triton.qwen4_exp.ple_input_preparation import prepare_ple_inputs
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
     AscendMambaHybridModelState,
 )
@@ -39,8 +41,8 @@ from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
 class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     """Qwen4Exp state with Ascend attention metadata construction.
 
-    Method resolution order keeps the upstream PLE n-gram buffers and input
-    preparation from :class:`Qwen4ExpModelState`, while ``prepare_attn``
+    PLE input preparation reuses the persistent buffers from
+    :class:`Qwen4ExpModelState`, while ``prepare_attn``
     resolves to :class:`AscendMambaHybridModelState`, which builds Ascend
     attention metadata and stores it on the state for FULL aclgraph replay
     (``update_full_graph_params`` reads ``model_state.attn_metadata``).
@@ -83,7 +85,20 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                     self._remote_ple_layers.append(layer)
 
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
-        model_inputs = super().prepare_inputs(input_batch, req_states)
+        if HAS_TRITON and self.uses_ngram_embedding and self.ngram_context.device.type == "npu":
+            # Continue the MRO after upstream Qwen4Exp, whose PLE writes are
+            # performed by the fused kernel below.
+            model_inputs = super(Qwen4ExpModelState, self).prepare_inputs(input_batch, req_states)
+            query_start_loc, ngram_context = prepare_ple_inputs(
+                input_batch,
+                req_states,
+                self.ngram_context,
+                self.ple_query_start_loc,
+                self.ngram_eos_token_id,
+            )
+            model_inputs.update(query_start_loc=query_start_loc, ngram_context=ngram_context)
+        else:
+            model_inputs = super().prepare_inputs(input_batch, req_states)
         # Qwen4Exp expands text positions to three MRoPE axes. Prepare the
         # same positions passed to forward to avoid a replay-unsafe QSA gather.
         positions = model_inputs.get("positions", input_batch.positions)
