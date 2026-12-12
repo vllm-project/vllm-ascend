@@ -11,7 +11,7 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 
-from vllm_ascend.attention.utils import uses_pcp_sharded_layout
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, uses_pcp_sharded_layout
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
 from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
 from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
@@ -688,15 +688,280 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
             True,
             id="target-token-scoring",
         ),
+        pytest.param(None, True, id="return-routed-experts"),
     ],
 )
-def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, sampling_params, keeps_rows):
+def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, request, sampling_params, keeps_rows):
     monkeypatch.setattr(AscendModelState, "add_request", lambda *args: None)
     model_state = EngramModelState.__new__(EngramModelState)
     model_state.decoder_replay_state = state
     model_state._replay_start_np = np.zeros(4, dtype=np.int32)
+    if request.node.callspec.id == "return-routed-experts":
+        model_state.vllm_config = SimpleNamespace(aux_output_config=SimpleNamespace(enable_return_routed_experts=True))
     state.keeps_rows[1] = True
-    request = SimpleNamespace(replay_start=7, sampling_params=sampling_params)
-    model_state.add_request(1, request)
+    req_data = SimpleNamespace(replay_start=7, sampling_params=sampling_params)
+    model_state.add_request(1, req_data)
     assert state.keeps_rows[1] == keeps_rows
     assert model_state._replay_start_np[1] == 7
+
+
+def _chunk(
+    q: int,
+    seq: int,
+    prefill: int,
+    *,
+    prefilling: bool = True,
+    prefill_runs_as_decode: bool | None = None,
+    dummy: bool = False,
+    num_tokens_after_padding: int | None = None,
+):
+    padded = q if num_tokens_after_padding is None else num_tokens_after_padding
+    start = seq - q
+    positions = torch.zeros(padded, dtype=torch.int64)
+    positions[:q] = torch.arange(start, seq, dtype=torch.int64)
+    slots = torch.full((1, padded), -1, dtype=torch.int64)
+    slots[0, :q] = torch.arange(q, dtype=torch.int64)
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens_after_padding=padded,
+        query_start_loc=torch.tensor([0, q], dtype=torch.int32),
+        query_start_loc_np=np.array([0, q], dtype=np.int32),
+        is_prefilling_np=np.array([prefilling], dtype=np.bool_),
+        prefill_runs_as_decode_np=(
+            None if prefill_runs_as_decode is None else np.array([prefill_runs_as_decode], dtype=np.bool_)
+        ),
+        idx_mapping_np=np.array([0], dtype=np.int32),
+        seq_lens=torch.tensor([seq], dtype=torch.int32),
+        seq_lens_np=np.array([seq], dtype=np.int32),
+        prefill_len_np=np.array([prefill], dtype=np.int32),
+        positions=positions,
+        max_query_len=q,
+        attn_state=None,
+        is_dummy=dummy,
+    )
+    return replay_mod.DecoderReplayInputs(
+        batch, (torch.zeros((1, 1), dtype=torch.int32),), slots, [], torch.zeros(1, dtype=torch.int32)
+    )
+
+
+@pytest.mark.parametrize(
+    ("q", "seq", "prefill", "expect_skip", "expect_kept", "expect_floor", "expect_compact"),
+    [
+        # L=500, W=128 => tail_start=244 (matches upstream PR #65524)
+        (200, 200, 500, True, 1, 199, True),
+        (100, 300, 500, False, 56, 244, True),
+        # The extra floor is needed at computed=370 and expires at 371.
+        (1, 371, 500, False, 1, 244, False),
+        (100, 471, 500, False, 100, None, False),
+        # 8192 + 128: chunk 1 not skipped, chunk 2 uncompacted & unfloored
+        (8192, 8192, 8320, False, 128, None, True),
+        (128, 8320, 8320, False, 128, None, False),
+        # 8192 + 129: chunk 1 straddles tail_start=8065 -> 127 rows; chunk 2 normal 128
+        (8192, 8192, 8321, False, 127, 8065, True),
+        (129, 8321, 8321, False, 128, None, True),
+        # 8192 + 8192: far non-final chunk skips completely; final chunk normal 128
+        (8192, 8192, 16384, True, 1, 8191, True),
+        (8192, 16384, 16384, False, 128, None, True),
+        # 1-token far chunk: skip_all_local=True, floor-only fallback if DP vetoes
+        (1, 8193, 8704, True, 1, 8192, False),
+    ],
+)
+def test_stateless_tail_replay_plan(state, q, seq, prefill, expect_skip, expect_kept, expect_floor, expect_compact):
+    state.layers.window = 128
+    plan = state._build_replay_plan(_chunk(q, seq, prefill))
+    assert plan.skip_all_local is expect_skip
+    assert plan.kept_lens.tolist() == [expect_kept]
+    assert plan.requires_compaction is expect_compact
+    expected_floor = None if expect_floor is None else [expect_floor]
+    assert (None if plan.decoder_replay_floor is None else plan.decoder_replay_floor.tolist()) == expected_floor
+
+
+@pytest.mark.parametrize(
+    ("case", "expect_skip"),
+    [
+        ("eager", True),
+        ("dspark", True),
+        ("mooncake_pull_producer", True),
+        ("cudagraph_full_decode_only", False),
+        ("pcp", False),
+        ("pp", False),
+        ("non_dspark_spec", False),
+        ("mm_req", False),
+        ("keeps_rows", False),
+        ("kv_push", False),
+        ("kv_uninitialized", False),
+        ("kv_consumer", False),
+        ("kv_unknown_worker", False),
+        ("decode", False),
+        ("for_capture", False),
+    ],
+)
+def test_tail_skip_guards(state, monkeypatch, case, expect_skip):
+    # state.layers.window == 2 => 2 * window == 4; chunk [0, 8) with prefill=12 is far.
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import (
+        MooncakePullConnector,
+        MooncakePushConnector,
+    )
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
+
+    if case == "keeps_rows":
+        state.keeps_rows[0] = True
+    elif case == "mm_req":
+        state.has_mm_req[0] = True
+    elif case == "pp":
+        state.config.parallel_config.pipeline_parallel_size = 2
+    elif case == "pcp":
+        state.config.parallel_config.prefill_context_parallel_size = 2
+    elif case == "cudagraph_full_decode_only":
+        state.config.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    elif case == "dspark":
+        state.config.speculative_config = SimpleNamespace(use_dspark=lambda: True)
+    elif case == "non_dspark_spec":
+        state.config.speculative_config = SimpleNamespace(use_dspark=lambda: False)
+    elif case in ("mooncake_pull_producer", "kv_push", "kv_uninitialized", "kv_consumer", "kv_unknown_worker"):
+        is_consumer = case == "kv_consumer"
+        state.config.kv_transfer_config = SimpleNamespace(is_kv_producer=not is_consumer, is_kv_consumer=is_consumer)
+        monkeypatch.setattr(replay_mod, "has_kv_transfer_group", lambda: case != "kv_uninitialized")
+        if case == "mooncake_pull_producer":
+            conn = MooncakePullConnector.__new__(MooncakePullConnector)
+            conn.connector_worker = MooncakePullConnectorWorker.__new__(MooncakePullConnectorWorker)
+        elif case == "kv_push":
+            conn = MooncakePushConnector.__new__(MooncakePushConnector)
+        else:
+            conn = MooncakePullConnector.__new__(MooncakePullConnector)
+            conn.connector_worker = object()
+        monkeypatch.setattr(replay_mod, "get_kv_transfer_group", lambda: conn)
+
+    state.prepare(
+        _chunk(8, 8, 12, prefilling=(case != "decode")), CUDAGraphMode.NONE, for_capture=(case == "for_capture")
+    )
+    assert state.layers.skip_decoder is expect_skip
+    if not expect_skip and case not in ("keeps_rows", "decode", "for_capture"):
+        # Disabled cases must preserve original window-sized compaction without tail-skip trimming.
+        assert state.num_actual_tokens == 2
+
+
+@pytest.mark.parametrize("peer_skips", [True, False])
+def test_dp_veto_falls_back_to_padded_one_row_plan(state, monkeypatch, peer_skips):
+    state.layers.window = 128
+    state.config.parallel_config.data_parallel_size = 2
+    state.config.parallel_config.tensor_parallel_size = 4
+    state.rows = torch.zeros(256, dtype=torch.int64)
+    monkeypatch.setattr(replay_mod, "shared_expert_dp_enabled", lambda: True)
+    monkeypatch.setattr(replay_mod, "should_skip_allreduce_across_dp_group", lambda _: False)
+    monkeypatch.setattr(replay_mod, "should_skip_dp_coordination", lambda: False)
+    monkeypatch.setattr(replay_mod, "get_dp_group", lambda: SimpleNamespace(rank_in_group=0, cpu_group=object()))
+    monkeypatch.setattr(
+        replay_mod.dist,
+        "all_reduce",
+        lambda t, group=None: t.__setitem__(
+            (slice(None), 1), torch.tensor([int(not peer_skips) | (int(peer_skips) << 1), 4], dtype=torch.int32)
+        ),
+    )
+    state.prepare(_chunk(200, 200, 500), CUDAGraphMode.NONE)
+    assert state.layers.skip_decoder is peer_skips
+    if peer_skips:
+        state._gather.assert_not_called()
+    else:
+        assert state.num_actual_tokens == 1
+        assert state.num_tokens == 4
+        assert state.layers.rows is not None and state.layers.rows.numel() == 4
+        assert state._gather.call_args.kwargs["decoder_replay_floor"].tolist() == [199]
+        assert state.dp_tokens.tolist() == [4, 4]
+
+
+@pytest.mark.parametrize(
+    ("q", "seq", "padded", "runs_as_decode"),
+    [
+        # L=500, W=128 => tail_start=244. [300, 305) has 5 real tokens padded to 8 on TP4.
+        (5, 305, 8, None),
+        # [300, 301) is a 1-token extension scheduled as decode: preserve decode phase + floor 244.
+        (1, 301, 4, True),
+    ],
+)
+def test_floor_only_preserves_tp_padding_phase_and_cut_visibility(state, monkeypatch, q, seq, padded, runs_as_decode):
+    state.layers.window = 128
+    state.layers.first_swa_prefix = "cut.swa"
+    state.config.model_config = SimpleNamespace(max_model_len=1024)
+    state.config.parallel_config.data_parallel_size = 2
+    state.config.parallel_config.tensor_parallel_size = 4
+    monkeypatch.setattr(replay_mod, "should_skip_allreduce_across_dp_group", lambda _: False)
+    monkeypatch.setattr(replay_mod, "should_skip_dp_coordination", lambda: False)
+    monkeypatch.setattr(replay_mod, "get_dp_group", lambda: SimpleNamespace(rank_in_group=0, cpu_group=object()))
+    monkeypatch.setattr(
+        replay_mod.dist,
+        "all_reduce",
+        lambda t, group=None: t.__setitem__((slice(None), 1), torch.tensor([1, 2], dtype=torch.int32)),
+    )
+    monkeypatch.setattr(replay_mod, "get_cos_and_sin_dsa", lambda pos, use_cache=False: (pos, pos))
+
+    seen: dict[str, AscendCommonAttentionMetadata] = {}
+
+    class FakeBuilder:
+        def __init__(self, tag: str):
+            self.tag = tag
+
+        def build(self, _req_idx, common: AscendCommonAttentionMetadata, **_kwargs):
+            seen[self.tag] = common
+            return f"meta:{self.tag}"
+
+        def take_device_metadata_tasks(self):
+            return []
+
+    state.builders = [(0, ["cut.swa", "dec.swa"], FakeBuilder("dec"))]
+    state.first_swa_builder = (0, ["cut.swa", "dec.swa"], FakeBuilder("cut"))
+    monkeypatch.setattr(state, "_build_metadata", replay_mod.DecoderReplayState._build_metadata.__get__(state))
+
+    state.prepare(
+        _chunk(q, seq, 500, prefill_runs_as_decode=runs_as_decode, num_tokens_after_padding=padded),
+        CUDAGraphMode.NONE,
+    )
+
+    assert not state.layers.skip_decoder
+    assert state.layers.rows is None
+    assert state.layers.context_factory is not None
+    state._gather.assert_not_called()
+    assert state.num_actual_tokens == q
+    assert state.num_tokens == padded
+    assert state.dp_tokens is not None and state.dp_tokens.tolist() == [padded, 2]
+    dec, cut = seen["dec"], seen["cut"]
+    assert dec.replay_start is not None and dec.replay_start.tolist() == [244]
+    assert cut.replay_start is not None and cut.replay_start.tolist() == [0]
+    assert dec.is_prefilling is not None and dec.is_prefilling.tolist() == [not bool(runs_as_decode)]
+    assert dec.num_actual_tokens == q
+    assert dec.num_input_tokens == padded
+    assert dec.slot_mapping.tolist() == list(range(q)) + [-1] * (padded - q)
+
+    outer_slots = object()
+    outer_padding = torch.tensor([False] * q + [True] * (padded - q))
+    outer = SimpleNamespace(
+        attn_metadata={"compressor.state": "keep", "dec.swa": "old"},
+        slot_mapping=outer_slots,
+        is_padding=outer_padding,
+        moe_layer_index=3,
+        additional_kwargs={},
+    )
+    set_ctx = Mock()
+
+    @contextmanager
+    def fake_set_forward_context(attn_metadata, config, **kwargs):
+        set_ctx(attn_metadata, config, **kwargs)
+        yield
+
+    monkeypatch.setattr(replay_mod, "get_forward_context", lambda: outer)
+    monkeypatch.setattr(replay_mod, "set_forward_context", fake_set_forward_context)
+    monkeypatch.setattr(replay_mod, "get_mc2_mask", lambda: None)
+
+    with state.layers.context_factory():
+        pass
+
+    assert set_ctx.call_args.args[0] == {
+        "compressor.state": "keep",
+        "cut.swa": "meta:cut",
+        "dec.swa": "meta:dec",
+    }
+    ctx_kwargs = set_ctx.call_args.kwargs
+    assert ctx_kwargs["slot_mapping"] is outer_slots
+    assert ctx_kwargs["is_padding"] is outer_padding
+    assert ctx_kwargs["num_tokens"] == padded
+    assert ctx_kwargs["num_tokens_across_dp"].tolist() == [padded, 2]

@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_pcp_group, get_tp_group, tensor_model_parallel_all_gather
+from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -21,11 +22,11 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile_run
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, apply_prefill_as_decode_mask
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.ops.triton.decoder_replay import gather_replay_batch
-from vllm_ascend.utils import should_skip_allreduce_across_dp_group
+from vllm_ascend.utils import shared_expert_dp_enabled, should_skip_allreduce_across_dp_group
 from vllm_ascend.worker.device_metadata import DeviceMetadataTask
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
@@ -58,6 +59,10 @@ class _DecoderReplayPlan:
     requires_compaction: bool
     # Whether PCP replay is active, not merely whether a PCP context exists.
     uses_pcp_replay: bool
+    # Whether every active request ends at least 2 * window tokens before its prompt end.
+    skip_all_local: bool = False
+    # Per-request SWA floor derived from upstream's stateless prompt-tail boundary.
+    decoder_replay_floor: np.ndarray | None = None
 
 
 class DecoderReplayState:
@@ -68,6 +73,7 @@ class DecoderReplayState:
         local_reqs = num_reqs * (2 if getattr(config.parallel_config, "prefill_context_parallel_size", 1) > 1 else 1)
         capacity = round_up(config.scheduler_config.max_num_batched_tokens, config.parallel_config.tensor_parallel_size)
         self.keeps_rows = np.zeros(num_reqs, dtype=np.bool_)
+        self.has_mm_req = np.zeros(num_reqs, dtype=np.bool_)
         self.rows = torch.zeros(capacity, dtype=torch.int64, device=device)
         self.positions = torch.zeros_like(self.rows)
         self.padding = torch.ones(capacity, dtype=torch.bool, device=device)
@@ -75,10 +81,12 @@ class DecoderReplayState:
         self.dropped_before = CpuGpuBuffer(local_reqs + 1, dtype=torch.int32, device=device, pin_memory=False)
         self.replay_start = torch.zeros(local_reqs, dtype=torch.int32, device=device)
         self._pcp_replay_start = CpuGpuBuffer(local_reqs, dtype=torch.int32, device=device, pin_memory=False)
+        self._decoder_replay_floor = CpuGpuBuffer(local_reqs, dtype=torch.int32, device=device, pin_memory=False)
         self.slots: torch.Tensor | None = None
         self.builders: list[tuple[int, list[str], AscendDSAV41MetadataBuilder]] = []
         self.first_swa_builder: tuple[int, list[str], AscendDSAV41MetadataBuilder] | None = None
         self.metadata: dict[str, AscendDSAV41Metadata] = {}
+        self._has_floor_metadata = False
         self.metadata_ready: torch.npu.Event | None = None
         self.num_tokens = 0
         self.num_actual_tokens = 0
@@ -221,18 +229,33 @@ class DecoderReplayState:
             )
         self._gather(inputs, warmup=True)
 
-    def _gather(self, inputs: DecoderReplayInputs, *, warmup: bool = False) -> None:
+    def _gather(
+        self,
+        inputs: DecoderReplayInputs,
+        *,
+        decoder_replay_floor: np.ndarray | None = None,
+        warmup: bool = False,
+    ) -> None:
         batch = inputs.batch
         assert self.slots is not None
         source_slots = inputs.slot_mappings
         if inputs.pcp_context is not None:
             pcp_group = get_pcp_group()
             source_slots = source_slots.chunk(pcp_group.world_size, dim=1)[pcp_group.rank_in_group]
+        encoder_replay_start = inputs.encoder_replay_start
+        if decoder_replay_floor is not None:
+            num_reqs = batch.num_reqs
+            self._decoder_replay_floor.np[:num_reqs] = decoder_replay_floor
+            self._decoder_replay_floor.copy_to_gpu(num_reqs)
+            encoder_replay_start = torch.maximum(
+                encoder_replay_start[:num_reqs],
+                self._decoder_replay_floor.gpu[:num_reqs],
+            )
         gather_replay_batch(
             batch.query_start_loc[: batch.num_reqs + 1],
             self.dropped_before.gpu[: batch.num_reqs + 1],
             batch.seq_lens,
-            inputs.encoder_replay_start,
+            encoder_replay_start,
             batch.positions,
             source_slots,
             self.rows,
@@ -248,11 +271,13 @@ class DecoderReplayState:
     def prepare(self, inputs: DecoderReplayInputs, mode: CUDAGraphMode, *, for_capture: bool = False) -> None:
         # Default to the original batch so no replay state leaks across steps.
         self.layers.rows = None
+        self.layers.skip_decoder = False
         self.layers.context_factory = None
         self.layers.num_padded_rows = None
         self.replay_pcp_context = None
         self.dp_tokens = None
         self.metadata = {}
+        self._has_floor_metadata = False
 
         # Initialize before early exits: capture and profile may also need warmup.
         if self.slots is None:
@@ -275,22 +300,75 @@ class DecoderReplayState:
         if inputs.batch.is_dummy:
             self.num_actual_tokens = 0
 
-        # No replica needs compaction; keep the original execution context.
-        any_replica_compacts = self._coordinate_replay_across_dp(plan)
+        # Coordinate compaction and full-skip across DP replicas.
+        any_replica_compacts, skip_all_global = self._coordinate_replay_across_dp(plan)
+        if skip_all_global:
+            self.layers.skip_decoder = True
+            return
+        if plan.requires_compaction:
+            # PCP retains its existing order because compaction performs device collectives.
+            if plan.uses_pcp_replay and inputs.metadata_producer_stream is not None:
+                torch.npu.current_stream().wait_stream(inputs.metadata_producer_stream)
+            self._prepare_compact_replay(inputs, plan)
+            return
+        if plan.decoder_replay_floor is not None:
+            self._prepare_floor_replay(inputs, plan)
+            return
         if not any_replica_compacts:
             return
 
         # A peer compacted its batch; only update the cross-DP token counts locally.
         # Keep rows unset to reuse attention metadata, including dummy PCP contexts
         # that need not provide token ownership indices.
-        if not plan.requires_compaction:
-            self.layers.context_factory = self.forward_context
-            return
+        self.layers.context_factory = self.forward_context
 
-        # PCP retains its existing order because compaction performs device collectives.
-        if plan.uses_pcp_replay and inputs.metadata_producer_stream is not None:
-            torch.npu.current_stream().wait_stream(inputs.metadata_producer_stream)
-        self._prepare_compact_replay(inputs, plan)
+    def _kv_connector_allows_tail_skip(self) -> bool:
+        transfer = getattr(self.config, "kv_transfer_config", None)
+        if transfer is None:
+            return True
+        if not getattr(transfer, "is_kv_producer", False) or getattr(transfer, "is_kv_consumer", False):
+            return False
+        if not has_kv_transfer_group():
+            return False
+        connector = get_kv_transfer_group()
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
+
+        return (
+            type(connector) is MooncakePullConnector
+            and type(getattr(connector, "connector_worker", None)) is MooncakePullConnectorWorker
+        )
+
+    def _tail_skip_enabled(self) -> bool:
+        parallel = self.config.parallel_config
+        if getattr(parallel, "prefill_context_parallel_size", 1) != 1:
+            return False
+        if getattr(parallel, "pipeline_parallel_size", 1) != 1:
+            return False
+        compilation = getattr(self.config, "compilation_config", None)
+        if getattr(compilation, "cudagraph_mode", CUDAGraphMode.NONE) != CUDAGraphMode.NONE:
+            return False
+        speculative = getattr(self.config, "speculative_config", None)
+        # make_decoder_replay already verifies DSpark draft layers are SWA with
+        # draft_window <= window, so far chunks outside the prompt tail do not
+        # feed DSpark's decode window.
+        if speculative is not None and not (
+            callable(getattr(speculative, "use_dspark", None)) and speculative.use_dspark()
+        ):
+            return False
+        return self._kv_connector_allows_tail_skip()
+
+    def _pad_compact_num_tokens(self, num_tokens: int) -> int:
+        tp_size = getattr(self.config.parallel_config, "tensor_parallel_size", 1)
+        if tp_size <= 1:
+            return num_tokens
+        try:
+            needs_tp_pad = shared_expert_dp_enabled()
+        except RuntimeError:
+            needs_tp_pad = False
+        if not needs_tp_pad:
+            needs_tp_pad = bool(getattr(self.config.parallel_config, "use_sequence_parallel_moe", False))
+        return round_up(num_tokens, tp_size) if needs_tp_pad else num_tokens
 
     def _build_replay_plan(self, inputs: DecoderReplayInputs) -> _DecoderReplayPlan:
         batch = inputs.batch
@@ -314,14 +392,47 @@ class DecoderReplayState:
         if batch.is_dummy or inputs.pcp_context is not None:
             # Without a PCP replay plan, do not independently trim each rank's local tail.
             trim_requests = np.zeros(num_reqs, dtype=np.bool_)
-        kept_lens = np.where(trim_requests, np.minimum(query_lens, self.layers.window), query_lens)
-        requires_compaction = bool((kept_lens < query_lens).any())
+        window = self.layers.window
+        kept_lens = np.where(trim_requests, np.minimum(query_lens, window), query_lens)
+        skip_all_local = False
+        decoder_replay_floor: np.ndarray | None = None
 
+        prefill_len_np = getattr(batch, "prefill_len_np", None)
+        if (
+            num_reqs > 0
+            and not batch.is_dummy
+            and inputs.pcp_context is None
+            and prefill_len_np is not None
+            and self._tail_skip_enabled()
+        ):
+            # Align with upstream's stateless 2 * window bounded-replay tail:
+            # far chunks (seq_len <= tail_start) keep 1 fallback row and vote for
+            # DP-wide zero-row skip; straddling or floored tail chunks clamp
+            # decoder replay_start while keeping the cut layer unclamped.
+            seq_lens = batch.seq_lens_np[:num_reqs]
+            base_floor = np.where(trim_requests & (query_lens > window), seq_lens - window, 0)
+            tail_eligible = trim_requests & ~self.has_mm_req[request_indices]
+            tail_start = prefill_len_np[:num_reqs] - 2 * window
+            kv_floor = np.where(
+                tail_eligible,
+                np.maximum(np.minimum(np.maximum(base_floor, tail_start), seq_lens - 1), 0),
+                base_floor,
+            )
+            kept_lens = np.where(tail_eligible, np.minimum(seq_lens - kv_floor, query_lens), kept_lens)
+            computed = seq_lens - query_lens
+            floored = tail_eligible & (kv_floor > np.maximum(computed - window + 1, 0))
+            needs_extra_floor = floored & (kv_floor > base_floor)
+            if bool(needs_extra_floor.any()):
+                decoder_replay_floor = np.where(needs_extra_floor, kv_floor, 0).astype(np.int32)
+            skip_all_local = bool((tail_eligible & (seq_lens <= tail_start)).all())
+
+        requires_compaction = bool((kept_lens < query_lens).any())
         if not requires_compaction:
-            # Preserve collective width, including padding on empty PCP ranks and idle DP replicas.
+            # Preserve collective width, including padding on empty PCP ranks,
+            # idle DP replicas, and floor-only uncompacted batches.
             num_tokens = batch.num_tokens_after_padding
         else:
-            num_tokens = int(kept_lens.sum())
+            num_tokens = self._pad_compact_num_tokens(int(kept_lens.sum()))
 
         return _DecoderReplayPlan(
             kept_lens=kept_lens,
@@ -329,23 +440,24 @@ class DecoderReplayState:
             num_tokens=num_tokens,
             requires_compaction=requires_compaction,
             uses_pcp_replay=False,
+            skip_all_local=skip_all_local,
+            decoder_replay_floor=decoder_replay_floor,
         )
 
-    def _coordinate_replay_across_dp(self, plan: _DecoderReplayPlan) -> bool:
+    def _coordinate_replay_across_dp(self, plan: _DecoderReplayPlan) -> tuple[bool, bool]:
         dp_size = self.config.parallel_config.data_parallel_size
         if dp_size == 1:
-            return plan.requires_compaction
+            return plan.requires_compaction, plan.skip_all_local
 
         dp_group = get_dp_group()
         # Each rank writes its own column; reduction shares all replicas' values.
-        # Row 0 records compaction flags; row 1 records padded execution lengths.
+        # Row 0 packs bit flags (bit 0: compaction, bit 1: full-skip); row 1 records padded lengths.
+        flags = int(plan.requires_compaction) | (int(plan.skip_all_local) << 1)
         replica_info = torch.zeros((2, dp_size), dtype=torch.int32)
-        replica_info[:, dp_group.rank_in_group] = torch.tensor(
-            [plan.requires_compaction, plan.num_tokens], dtype=torch.int32
-        )
+        replica_info[:, dp_group.rank_in_group] = torch.tensor([flags, plan.num_tokens], dtype=torch.int32)
         dist.all_reduce(replica_info, group=dp_group.cpu_group)
         self.dp_tokens = replica_info[1]
-        return bool(replica_info[0].any())
+        return bool((replica_info[0] & 1).any()), bool(((replica_info[0] >> 1) & 1).all())
 
     def _prepare_compact_replay(self, inputs: DecoderReplayInputs, plan: _DecoderReplayPlan) -> None:
         batch = inputs.batch
@@ -360,7 +472,10 @@ class DecoderReplayState:
 
         # Prepare row indices, positions, slot mappings, and replay starts.
         # The layer adapter gathers hidden states and executes the decoder later.
-        self._gather(plan.replay_inputs)
+        if plan.decoder_replay_floor is not None:
+            self._gather(plan.replay_inputs, decoder_replay_floor=plan.decoder_replay_floor)
+        else:
+            self._gather(plan.replay_inputs)
         if plan.uses_pcp_replay:
             assert inputs.pcp_context is not None
             global_batch = inputs.pcp_context.global_batch
@@ -384,8 +499,31 @@ class DecoderReplayState:
         self.layers.num_actual_rows = self.num_actual_tokens
         self.layers.context_factory = self.forward_context
 
+    def _prepare_floor_replay(self, inputs: DecoderReplayInputs, plan: _DecoderReplayPlan) -> None:
+        batch = inputs.batch
+        num_reqs = batch.num_reqs
+        assert plan.decoder_replay_floor is not None
+        self._decoder_replay_floor.np[:num_reqs] = plan.decoder_replay_floor
+        self._decoder_replay_floor.copy_to_gpu(num_reqs)
+        self.replay_start[:num_reqs].copy_(
+            torch.maximum(inputs.encoder_replay_start[:num_reqs], self._decoder_replay_floor.gpu[:num_reqs])
+        )
+        offsets = batch.query_start_loc_np[: num_reqs + 1]
+        producer = inputs.metadata_producer_stream
+        if producer is None:
+            self.metadata = self._build_metadata(plan.replay_inputs, offsets, compact=False)
+        else:
+            self._submit_compact_metadata(plan.replay_inputs, offsets, producer, compact=False)
+        self._has_floor_metadata = True
+        self.layers.context_factory = self.forward_context
+
     def _submit_compact_metadata(
-        self, inputs: DecoderReplayInputs, offsets: np.ndarray, producer: torch.npu.Stream
+        self,
+        inputs: DecoderReplayInputs,
+        offsets: np.ndarray,
+        producer: torch.npu.Stream,
+        *,
+        compact: bool = True,
     ) -> None:
         tasks: list[DeviceMetadataTask] = []
         builders = [builder for _, _, builder in self.builders]
@@ -395,7 +533,10 @@ class DecoderReplayState:
             for builder in builders:
                 stack.enter_context(builder.defer_device_metadata())
             try:
-                self.metadata = self._build_metadata(inputs, offsets, tasks=tasks)
+                if compact:
+                    self.metadata = self._build_metadata(inputs, offsets, tasks=tasks)
+                else:
+                    self.metadata = self._build_metadata(inputs, offsets, compact=False, tasks=tasks)
             except BaseException:
                 for builder in builders:
                     builder.take_device_metadata_tasks()
@@ -420,26 +561,43 @@ class DecoderReplayState:
             self.metadata_ready = None
 
     def _build_metadata(
-        self, inputs: DecoderReplayInputs, offsets: np.ndarray, *, tasks: list[DeviceMetadataTask] | None = None
+        self,
+        inputs: DecoderReplayInputs,
+        offsets: np.ndarray,
+        *,
+        compact: bool = True,
+        tasks: list[DeviceMetadataTask] | None = None,
     ) -> dict[str, AscendDSAV41Metadata]:
         batch = inputs.batch
         num_reqs = batch.num_reqs
-        assert self.slots is not None
-        positions = self.positions[: self.num_tokens]
-        slot_mappings = self.slots[:, : self.num_tokens]
-        if self.replay_pcp_context is not None:
-            slot_mappings = get_pcp_group().all_gather(self.slots[:, : self.num_tokens].contiguous(), dim=1)
+        if compact:
+            assert self.slots is not None
+            positions = self.positions[: self.num_tokens]
+            slot_mappings = self.slots[:, : self.num_tokens]
+            if self.replay_pcp_context is not None:
+                slot_mappings = get_pcp_group().all_gather(self.slots[:, : self.num_tokens].contiguous(), dim=1)
+            query_start_loc = self.offsets[: num_reqs + 1]
+        else:
+            positions = batch.positions[: self.num_tokens]
+            slot_mappings = inputs.slot_mappings[:, : self.num_tokens]
+            query_start_loc = batch.query_start_loc[: num_reqs + 1]
         rope = get_cos_and_sin_dsa(positions, use_cache=False)
         batch_shared: dict[str, Any] = {}
         group_shared: dict[int, dict[str, Any]] = {}
         metadata: dict[str, AscendDSAV41Metadata] = {}
         query_start_loc_cpu = torch.from_numpy(offsets)
         seq_lens_cpu = torch.from_numpy(batch.seq_lens_np[:num_reqs])
-        is_prefilling = torch.from_numpy(batch.is_prefilling_np[:num_reqs])
+        prefill_runs_as_decode = getattr(batch, "prefill_runs_as_decode_np", None)
+        is_prefilling = torch.from_numpy(
+            apply_prefill_as_decode_mask(
+                batch.is_prefilling_np[:num_reqs],
+                prefill_runs_as_decode[:num_reqs] if prefill_runs_as_decode is not None else None,
+            )
+        )
         max_query_len = max(int(np.diff(offsets).max(initial=0)), batch.max_query_len or 0)
         for group_id, layer_names, builder in self.builders:
             common = AscendCommonAttentionMetadata(
-                query_start_loc=self.offsets[: num_reqs + 1],
+                query_start_loc=query_start_loc,
                 query_start_loc_cpu=query_start_loc_cpu,
                 seq_lens=batch.seq_lens[:num_reqs],
                 seq_lens_cpu=seq_lens_cpu,
@@ -526,9 +684,17 @@ class DecoderReplayState:
                 padding = padding.chunk(tp.world_size)[tp.rank_in_group]
         mask = get_mc2_mask()
         saved_mask = mask.clone() if mask is not None else None
+        attn_metadata: Any
+        if compact:
+            attn_metadata = self.metadata
+        elif self._has_floor_metadata:
+            outer_metadata = outer.attn_metadata if isinstance(outer.attn_metadata, dict) else {}
+            attn_metadata = {**outer_metadata, **self.metadata}
+        else:
+            attn_metadata = outer.attn_metadata
         try:
             with set_forward_context(
-                self.metadata if compact else outer.attn_metadata,
+                attn_metadata,
                 self.config,
                 num_tokens=self.num_tokens,
                 num_tokens_across_dp=self.dp_tokens,
