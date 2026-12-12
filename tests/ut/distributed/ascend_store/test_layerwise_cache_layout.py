@@ -18,6 +18,7 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
+    get_cache_reuse_policy,
     get_layerwise_offload_config,
     plan_layerwise_cache_reuse,
 )
@@ -29,6 +30,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_layout,
     get_physical_layer_index,
 )
+from vllm_ascend.models.qwen4_exp.cache_reuse import QWEN4_EXP_CACHE_REUSE_POLICY
 
 
 def _native_config(groups, num_blocks=3):
@@ -300,3 +302,14 @@ def test_invalid_native_view_is_rejected(changes, message):
     config.kv_cache_tensors[-1] = replace(config.kv_cache_tensors[-1], **changes)
     with pytest.raises(ValueError, match=message):
         _plan(config, _runtime(3, 1), {FullAttentionSpec: True})
+
+
+@pytest.mark.parametrize("model_type", ["qwen4_moe", "qwen4_moe_text"])
+def test_qwen4_moe_alias_resolves_reuse_policy_and_plans_layout(model_type):
+    names = [f"model.layers.{index}.self_attn" for index in range(4)]
+    config = _native_config([KVCacheGroupSpec(names, _attention_spec())])
+    runtime = _runtime(4, 1, model_type=model_type)
+    assert get_cache_reuse_policy(runtime) is QWEN4_EXP_CACHE_REUSE_POLICY
+    layout = plan_layerwise_cache_reuse(config, runtime)
+    assert layout is not None
+    assert layout.reused_cache_names == set(names[1:])
