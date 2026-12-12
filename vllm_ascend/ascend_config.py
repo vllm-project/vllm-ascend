@@ -1968,8 +1968,10 @@ class ShortRequestFirstConfig:
     def _validate_config(self):
         if self.threshold < 0:
             raise ValueError(f"short_request_first_config.threshold must be a non-negative int; got {self.threshold}")
-        if self.long_max_wait_ms < 0:
-            raise ValueError(f"short_request_first_config.long_max_wait_ms must be >= 0; got {self.long_max_wait_ms}")
+        if not math.isfinite(self.long_max_wait_ms) or self.long_max_wait_ms < 0:
+            raise ValueError(
+                f"short_request_first_config.long_max_wait_ms must be finite and >= 0; got {self.long_max_wait_ms}"
+            )
         return self
 
 

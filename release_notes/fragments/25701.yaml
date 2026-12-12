@@ -1,0 +1,4 @@
+pr: 25701
+entries:
+  - category: bugfix
+    text: Fixed long requests starving indefinitely behind short requests when short_request_first_config.long_max_wait_ms was set to "NaN" or "inf"; such non-finite values are now rejected at startup.

@@ -1140,6 +1140,13 @@ class TestShortRequestFirstConfig(TestBase):
         with self.assertRaises(ValueError):
             ShortRequestFirstConfig(**{"long_max_wait_ms": -1})
 
+    def test_non_finite_long_max_wait_ms_rejected(self):
+        # "NaN"/"inf" strings coerce to float nan/inf; nan < 0 is False, so a
+        # plain range check would silently disable anti-starvation promotion.
+        for value in ("NaN", "inf", "-inf", float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                ShortRequestFirstConfig(**{"long_max_wait_ms": value})
+
     def test_none_config_is_disabled(self):
         cfg = ShortRequestFirstConfig()
         self.assertFalse(cfg.enabled)
