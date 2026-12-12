@@ -22,14 +22,12 @@ def test_dspark_worker_returns_the_specs_used_for_kvpp_budget(monkeypatch, rank,
         specs[name] = SlidingWindowSpec(
             block_size=draft_block_size, num_kv_heads=2, head_size=8, dtype=torch.float16, sliding_window=4
         )
-    instance = SimpleNamespace(
-        vllm_config=config,
-        model_runner=SimpleNamespace(
-            get_kv_cache_spec=lambda: specs, speculator=SimpleNamespace(draft_attn_layer_names=set(drafts))
-        ),
-        _kvpp_cache_allocation_plan=None,
+    instance = worker.NPUWorker.__new__(worker.NPUWorker)
+    instance.vllm_config = config
+    instance.model_runner = SimpleNamespace(
+        get_kv_cache_spec=lambda: specs, speculator=SimpleNamespace(draft_attn_layer_names=set(drafts))
     )
-    instance._record_kvpp_allocation = lambda layouts: worker.NPUWorker._record_kvpp_allocation(instance, layouts)
+    instance._kvpp_cache_allocation_plan = None
     if not vllm_version_is("0.34.0"):
         from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
@@ -39,14 +37,13 @@ def test_dspark_worker_returns_the_specs_used_for_kvpp_budget(monkeypatch, rank,
             name: KVCacheLayerConfig(legacy_manager_config(spec), spec, is_draft=name in drafts)
             for name, spec in specs.items()
         }
-        instance.get_kv_cache_layer_configs = lambda: worker.NPUWorker.get_kv_cache_layer_configs(instance)
     monkeypatch.setattr(worker, "get_tp_group", lambda: SimpleNamespace(rank_in_group=rank))
     monkeypatch.setattr(worker, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True))
     monkeypatch.setattr(worker, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     monkeypatch.setattr(
         worker, "get_ascend_config", lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
     )
-    returned = worker.NPUWorker.get_kv_cache_spec(instance)
+    returned = instance.get_kv_cache_spec()
     for name in drafts:
         assert isinstance(specs[name], SlidingWindowSpec)
         assert specs[name].block_size == draft_block_size

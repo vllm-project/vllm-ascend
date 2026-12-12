@@ -841,6 +841,10 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(zeroer, C8KVBlockZeroer):
             zeroer.entries.clear()
             self.kv_block_zeroer = zeroer.delegate
+        from vllm_ascend.worker.v2.kv_connector import C8VScaleKVConnector
+
+        if isinstance(getattr(self, "kv_connector", None), C8VScaleKVConnector):
+            self.kv_connector = self.kv_connector.release_cache_views()
         self._shared_engram_shutdown_pending = shared_embeddings
         if not getattr(self, "_shared_engram_parent_stopped", False):
             super().shutdown()

@@ -55,6 +55,7 @@ def test_unsupported_hardware_weight_update_does_not_import_gdn(monkeypatch, ope
     )
     worker = NPUWorker.__new__(NPUWorker)
     worker.model_runner = MagicMock()
+    worker.model_runner.extensible_kv_cache = None
     worker.weight_transfer_engine = MagicMock()
     _init_update_state(worker)
     original_import = builtins.__import__
@@ -67,13 +68,10 @@ def test_unsupported_hardware_weight_update_does_not_import_gdn(monkeypatch, ope
     monkeypatch.setattr(builtins, "__import__", reject_gdn_import)
     getattr(worker, operation)()
 
-    if operation == "reload_weights" and vllm_version_is("0.34.0"):
-        worker.model_runner.get_model.assert_called_once_with()
+    if operation == "reload_weights":
+        worker.model_runner.reload_weights.assert_called_once_with(None, None, True)
     else:
         worker.model_runner.get_model.assert_not_called()
-    if operation == "reload_weights":
-        worker.model_runner.reload_weights.assert_called_once_with()
-    else:
         worker.weight_transfer_engine.finish_weight_update.assert_called_once_with()
         _model_refresh_hook(worker).assert_called_once_with()
         assert not worker._weight_update_active
@@ -93,13 +91,22 @@ def _make_worker(model, use_v2=True):
     worker = NPUWorker.__new__(NPUWorker)
     worker.use_v2_model_runner = use_v2
     config = SimpleNamespace(model_config=SimpleNamespace(quantization=None), load_config=None, lora_config=None)
+    worker.vllm_config = config
+    worker._kv_cache_reclaimable = False
 
-    def load(**kwargs):
+    def load(weights_iterator=None, weights_path=None, is_checkpoint_format=True):
         with torch.no_grad():
-            reload_weights(config, model, **kwargs)
+            reload_weights(
+                config,
+                model,
+                weights_iterator=weights_iterator,
+                weights_path=weights_path,
+                is_checkpoint_format=is_checkpoint_format,
+            )
 
     worker.model_runner = SimpleNamespace(
         model=model,
+        extensible_kv_cache=None,
         get_model=lambda: model,
         reload_weights=load,
         reset_lora_state=MagicMock(),
@@ -145,7 +152,7 @@ def test_failed_reload_does_not_refresh_gdn_bias():
     worker = _make_worker(model)
     before = model.linear_attn._recurrent_dt_bias_fp32.clone()
 
-    def failed_reload(**kwargs):
+    def failed_reload(*_args, **_kwargs):
         with torch.no_grad():
             model.linear_attn.dt_bias.fill_(4)
         raise RuntimeError("reload failed")
