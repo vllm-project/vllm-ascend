@@ -17,6 +17,7 @@ from vllm_ascend import ascend_forward_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, AscendSFADCPMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadata, PreprocessType
+from vllm_ascend.models.kimi_k3 import kimi_k3
 from vllm_ascend.models.kimi_k3.kimi_k3 import _make_dsa_gate_projection
 from vllm_ascend.ops import linear_op
 from vllm_ascend.ops.linear import AscendRowParallelLinear, AscendUnquantizedLinearMethod
@@ -610,7 +611,7 @@ def test_nope_pcp_forward_preserves_collective_rows_on_empty_and_uneven_ranks(
     impl._v_up_proj = lambda value: value
     impl.o_proj = None
 
-    def project_output(value, output):
+    def project_output(value, output, **_kwargs):
         trace.append("O-proj")
         output.copy_(value)
 
@@ -653,6 +654,44 @@ def test_nope_pcp_forward_preserves_collective_rows_on_empty_and_uneven_ranks(
     assert impl._execute_sparse_flash_attention_process.call_count == int(actual_tokens > 0)
     assert impl._record_dcp_kv_gather_context.call_count == int(dcp_enabled)
     torch.testing.assert_close(output, torch.full_like(output, float(actual_tokens > 0)))
+
+
+@pytest.mark.parametrize("native", [True, False], ids=["fused", "fallback"])
+def test_sfa_kimi_localtp_preserves_output_and_graph_capacity(monkeypatch, native):
+    group = SimpleNamespace(world_size=2, rank_in_group=0, device_group=object())
+    group.reduce_scatter = MagicMock(return_value=torch.tensor([[7.0], [7.0], [99.0], [99.0]]).expand(4, 3))
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0)
+    )
+    monkeypatch.setattr(linear_op, "get_otp_group", lambda: group)
+    monkeypatch.setattr(linear_op, "oproj_tp_enable", lambda: True)
+    exchange = MagicMock(side_effect=lambda receive, send, group: receive.copy_(send))
+    monkeypatch.setattr(linear_op.dist, "all_to_all_single", exchange)
+    projection = AscendRowParallelLinear(4, 3, bias=False, prefix="model.layers.0.self_attn.o_proj")
+    output = torch.empty(2, 3)
+
+    def project(_layer, _hcom, x, out, **_kwargs):
+        assert out is output
+        torch.testing.assert_close(x.reshape(2, 4, 2)[:, 2:], torch.zeros(2, 2, 2))
+        return out.fill_(7) if native else None
+
+    route = MagicMock(side_effect=project)
+    monkeypatch.setattr(kimi_k3, "_kimi_o_proj", route)
+    op = kimi_k3._KimiOProj(projection, group, "otp", exchange_input=True)
+    projection.custom_op = op
+    quant_method = MagicMock(return_value=torch.zeros(8, 3))
+    monkeypatch.setattr(op.quant_method, "apply", quant_method)
+
+    with torch.inference_mode():
+        result = AscendSFAImpl._project_o_proj_full(
+            SimpleNamespace(o_proj=projection), torch.ones(2, 4), output, capacity=4
+        )
+
+    assert result is output
+    torch.testing.assert_close(output, torch.full_like(output, 7.0))
+    route.assert_called_once()
+    exchange.assert_called_once()
+    assert quant_method.call_count == group.reduce_scatter.call_count == int(not native)
 
 
 @pytest.mark.parametrize("graph_mode", [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL])
