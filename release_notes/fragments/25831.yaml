@@ -1,0 +1,8 @@
+pr: 25831
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a prefix cache issue that could cause incorrect continuations on
+      Ascend 310P with Model Runner V2 when Mamba blocks are larger than the
+      global cache blocks or layers sharing a block table have different
+      state layouts.

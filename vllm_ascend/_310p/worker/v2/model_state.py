@@ -11,15 +11,19 @@ import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    get_conv_copy_spec,
+    get_temporal_copy_spec,
+    is_conv_state_dim_first,
+)
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker import mamba_utils
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridAttnMetadata,
     MambaHybridModelState,
 )
-from vllm.v1.worker.mamba_utils import get_mamba_groups
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend._310p.ops.rotary_embedding import prepare_mrope_cos_sin_slices_from_runner
@@ -220,20 +224,27 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
         self._num_accepted_tokens_cpu[req_index] = 1
         if not self.mamba_prefix_caching:
             return
-        # b2f685834a uses cache_config.block_size as the align page size.
-        block_size = self.cache_config.block_size
+        # Another prefix-cacheable group can lower the global block size.
+        # The running column indexes the Mamba group's block table.
+        block_size = self.cache_config.mamba_block_size
+        assert block_size is not None
         self._mamba_state_idx_cpu[req_index] = (new_req_data.num_computed_tokens - 1) // block_size
 
     def _ensure_mamba_copy_funcs_cpu(self, kv_cache_config: KVCacheConfig) -> None:
-        if self._mamba_copy_funcs_by_group is not None:
+        if self._mamba_copy_funcs_by_layer is not None:
             return
-        mamba_groups = get_mamba_groups(kv_cache_config)
+        mamba_groups = mamba_utils.get_mamba_groups(kv_cache_config)
         copy_funcs_by_type = self.model.get_mamba_state_copy_funcs({spec.mamba_type for spec in mamba_groups})
-        self._mamba_copy_funcs_by_group = {
-            group_id: copy_funcs_by_type[spec.mamba_type]
-            for spec, group_ids in mamba_groups.items()
-            for group_id in group_ids
-        }
+        mamba_utils.validate_mamba_state_copy_funcs(mamba_groups, copy_funcs_by_type)
+        # A shared block table can contain both GDN (conv + temporal) and
+        # short-conv layers. Only the block IDs are common to the group.
+        copy_funcs_by_layer = {}
+        for group_id in self._mamba_group_ids:
+            group = kv_cache_config.kv_cache_groups[group_id]
+            for name in group.layer_names:
+                spec = mamba_utils._get_mamba_spec_for_layer(group, name)
+                copy_funcs_by_layer[name] = copy_funcs_by_type[spec.mamba_type]
+        self._mamba_copy_funcs_by_layer = copy_funcs_by_layer
 
     def _copy_mamba_state_from_cpu_plan(
         self,
@@ -245,7 +256,7 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
         token_bias: int,
     ) -> None:
         """CPU computes slices; NPU only executes required state copies."""
-        assert self._mamba_copy_funcs_by_group is not None
+        assert self._mamba_copy_funcs_by_layer is not None
         forward_context = self.vllm_config.compilation_config.static_forward_context
         for group_id in self._mamba_group_ids:
             block_ids = block_tables_np[group_id][batch_idx]
@@ -255,8 +266,9 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
             for layer_name in group.layer_names:
                 attention = forward_context[layer_name]
                 states: list[torch.Tensor] = attention.kv_cache
-                for state, copy_func in zip(states, self._mamba_copy_funcs_by_group[group_id]):
-                    if "conv" in copy_func.__name__:
+                for state_idx, copy_func in enumerate(self._mamba_copy_funcs_by_layer[layer_name]):
+                    state = states[state_idx]
+                    if copy_func is get_conv_copy_spec:
                         src = state[src_block]
                         dst = state[dst_block]
                         width = src.shape[-1] if is_conv_state_dim_first() else src.shape[0]
@@ -268,6 +280,7 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
                         else:
                             dst[:copy_width].copy_(src[token_bias:].clone())
                     else:
+                        assert copy_func is get_temporal_copy_spec, f"unexpected copy func: {copy_func}"
                         actual_src_block = int(block_ids[src_column + token_bias])
                         state[dst_block].copy_(state[actual_src_block].clone())
 
@@ -296,7 +309,7 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
             pin_memory=is_pin_memory_available(),
         )
         self._accepted_tokens_staging_np = self._accepted_tokens_staging.numpy()
-        self._mamba_copy_funcs_by_group = None
+        self._mamba_copy_funcs_by_layer = None
         if self.mamba_prefix_caching:
             self._mamba_state_idx_cpu = np.zeros(self.max_num_reqs, dtype=np.int32)
             self._current_mamba_block_tables_np: tuple[np.ndarray, ...] | None = None
