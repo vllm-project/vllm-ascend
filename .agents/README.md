@@ -1,24 +1,44 @@
 # vLLM Ascend skills
 
-This directory contains the skills for vLLM Ascend.
+This directory contains the skills for vLLM Ascend. The agent-agnostic marketplace entry is [`.agents/plugins/marketplace.json`](plugins/marketplace.json); Codex and Claude Code plugin manifests live at the repo root under `.codex-plugin/` and `.claude-plugin/`.
 
-Note: Please copy the skills directory `.agents/skills` to `.claude/skills` if you want to use the skills in this repo with Claude code.
+## Install
+
+From any Agent Skills–compatible client:
+
+```bash
+npx skills add vllm-project/vllm-ascend
+```
+
+Manual install: copy or symlink folders from `.agents/skills/<skill-name>` into your agent's skills directory (for Claude Code, `.claude/skills/` or `~/.claude/skills/`; for Codex, `.agents/skills/` or `$HOME/.agents/skills`).
+
+## Skill catalog
+
+| Skill | Purpose |
+| --- | --- |
+| `vllm-ascend-install-serve` | Container install, offline `LLM`, and `vllm serve` smoke tests |
+| `vllm-ascend-additional-config` | Ascend `--additional-config` usage and new-key guidelines |
+| `vllm-ascend-contribute` | Lint, CPU UT, DCO commits, and PR checklist |
+| `vllm-ascend-model-adapter` | Adapt and validate models on Ascend NPU |
+| `vllm-ascend-release` | Release checklist, notes, and announcement workflow |
 
 ## Table of Contents
 
 - [vLLM Ascend skills](#vllm-ascend-skills)
-  - [Table of Contents](#table-of-contents)
-  - [vLLM Ascend Model Adapter Skill](#vllm-ascend-model-adapter-skill)
-    - [What it does](#what-it-does)
-    - [File layout](#file-layout)
-    - [Quick start](#quick-start)
-    - [Key constraints](#key-constraints)
-    - [Two-stage validation](#two-stage-validation)
-  - [vLLM Ascend Release Skill](#vllm-ascend-release-skill)
-    - [What it does](#what-it-does-1)
-    - [File layout](#file-layout-1)
-    - [Getting started](#getting-started)
-    - [Key guidelines](#key-guidelines)
+    - [Install](#install)
+    - [Skill catalog](#skill-catalog)
+    - [Table of Contents](#table-of-contents)
+    - [vLLM Ascend Model Adapter Skill](#vllm-ascend-model-adapter-skill)
+        - [What it does](#what-it-does)
+        - [File layout](#file-layout)
+        - [Quick start](#quick-start)
+        - [Key constraints](#key-constraints)
+        - [Two-stage validation](#two-stage-validation)
+    - [vLLM Ascend Release Skill](#vllm-ascend-release-skill)
+        - [What it does](#what-it-does-1)
+        - [File layout](#file-layout-1)
+        - [Getting started](#getting-started)
+        - [Key guidelines](#key-guidelines)
 
 ## vLLM Ascend Model Adapter Skill
 
