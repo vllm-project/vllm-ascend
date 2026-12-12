@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch_npu  # noqa: F401
+from vllm import envs as envs_vllm
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -64,7 +65,6 @@ from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
 )
-from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXFP8Spec
 from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 
 if TYPE_CHECKING:
@@ -491,7 +491,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         )
 
     @staticmethod
-    def _get_transfer_block_shape(spec: KVCacheSpec, cache: torch.Tensor) -> tuple[int, ...]:
+    def _get_transfer_block_shape(
+        spec: KVCacheSpec, cache: torch.Tensor, is_hnd_layout: bool = False
+    ) -> tuple[int, ...]:
         """Describe single-head NHD as byte-equivalent HND without changing the cache."""
         shape = tuple(cache.shape[1:])
         if (
@@ -501,7 +503,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         ):
             return shape
 
-        if isinstance(spec, QSAMXFP8Spec):
+        if is_hnd_layout:
             return shape
         heads = spec.num_kv_heads
         if len(shape) > 3:
@@ -608,6 +610,14 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         indexer_replication_sizes: list[int] = []
         configured_layer_names: set[str] = set()
 
+        kv_cache_layout = getattr(self.kv_cache_config, "kv_cache_layout", None)
+        if kv_cache_layout is None:
+            if getattr(self.vllm_config.cache_config, "kv_cache_layout", None) is not None:
+                kv_cache_layout = self.vllm_config.cache_config.get_resolved_kv_cache_layout()
+            else:
+                kv_cache_layout = envs_vllm.VLLM_KV_CACHE_LAYOUT
+        is_hnd_layout = getattr(kv_cache_layout, "name", kv_cache_layout) in ("LBHNC", "HND", "BLHNC")
+
         for tensor_config in self.kv_cache_config.kv_cache_tensors:
             for layer_name in get_kv_cache_tensor_layers(tensor_config):
                 if layer_name in configured_layer_names:
@@ -669,7 +679,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     for cache in caches:
                         tensor_num_blocks = cache.shape[0]
                         element_size = cache.element_size()
-                        block_shape = self._get_transfer_block_shape(spec, cache)
+                        block_shape = self._get_transfer_block_shape(spec, cache, is_hnd_layout)
                         base_addrs.append(cache.data_ptr())
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)
