@@ -102,6 +102,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 
+from vllm_ascend.ascend_config import is_draft_config_context
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -129,6 +130,7 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
     AscendMiniMaxM3SparseBackend,
     AscendMiniMaxM3SparseImpl,
     AscendMiniMaxM3SparseMetadata,
+    MainKVCacheFormat,
     _get_minimax_m3_dense_backend,
     _register_m3_sparse_packed_modules,
     _use_fused_qkv_indexer,
@@ -141,6 +143,11 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _quantize_index_int8
 from vllm_ascend.ops.agmm import all_gather_matmul, is_agmm_supported
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
+from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import (
+    COMPACT_A8C4_PHYSICAL_HEAD_SIZE,
+    cached_compact_a8c4_cache_views,
+    compact_cache_scatter,
+)
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, is_rl_weight_update_enabled, vllm_version_is
 from vllm_ascend.worker.v2.pp_transport import (
@@ -159,6 +166,11 @@ _MMRS_MAX_TOKENS = 16384
 # Padded rows per rank before AllGather. A3 TP4 NZ prefill measurements
 # showed 4.16% lower projection latency at 512 rows and 22.16% at 1024.
 _AGMM_MIN_LOCAL_TOKENS = 512
+
+# Validated FP8 fallback policy for the 60-layer MiniMax-M3.1 target model.
+# Global layer IDs keep the policy independent of PP partitions and draft layers.
+_GBSA_FP8_DECODE_NUM_LAYERS = 60
+_GBSA_FP8_DECODE_LAYER_IDS = (0, 1, 2, 3, 56, 57, 58, 59)
 
 
 def _resolve_layer_kv_cache_dtype(
@@ -191,6 +203,36 @@ def _resolve_layer_kv_cache_dtypes(
     else:
         kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(kv_cache_dtype, model_config)
     return kv_cache_dtype, kv_cache_torch_dtype
+
+
+def _resolve_main_kv_cache_format(
+    vllm_config: VllmConfig, prefix: str, head_dim: int, cache_dtype: torch.dtype, block_size: int
+) -> MainKVCacheFormat:
+    """Resolve the main KV format for both prefill and decode of this layer."""
+    parallel = vllm_config.parallel_config
+    if (
+        get_ascend_device_type() == AscendDeviceType.A5
+        and not is_draft_config_context()
+        and head_dim == 128
+        and cache_dtype == torch.float8_e4m3fn
+        and block_size == 128
+        and vllm_config.model_config.dtype == torch.bfloat16
+        and vllm_config.model_config.hf_text_config.num_hidden_layers == _GBSA_FP8_DECODE_NUM_LAYERS
+        and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+        and _supports_compact_a8c4_transfer(vllm_config)
+    ):
+        return "fp8_fallback" if extract_layer_index(prefix) in _GBSA_FP8_DECODE_LAYER_IDS else "a8c4"
+    return "native"
+
+
+def _supports_compact_a8c4_transfer(vllm_config: VllmConfig) -> bool:
+    transfer = vllm_config.kv_transfer_config
+    if transfer is None:
+        return True
+    # V2 registers each physical component with its own byte length and stride.
+    return getattr(transfer, "kv_connector", None) == "MooncakeConnectorV2" and not getattr(
+        transfer, "kv_connector_module_path", None
+    )
 
 
 def _cast_for_cache(tensor: torch.Tensor, cache: torch.Tensor) -> torch.Tensor:
@@ -350,6 +392,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             prefix,
             vllm_config.model_config,
         )
+        self.main_kv_cache_format = _resolve_main_kv_cache_format(
+            vllm_config, prefix, self.head_dim, self.kv_cache_torch_dtype, sparse_cfg["sparse_block_size"]
+        )
         self.attn_backend = AscendMiniMaxM3SparseBackend
         self.impl = AscendMiniMaxM3SparseImpl(
             self.num_heads,
@@ -359,6 +404,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             kv_cache_dtype=self.kv_cache_dtype,
             topk_blocks=sparse_cfg["sparse_topk_blocks"],
             sparse_block_size=sparse_cfg["sparse_block_size"],
+            main_kv_cache_format=self.main_kv_cache_format,
         )
         self.topk_blocks = sparse_cfg["sparse_topk_blocks"]
         self.sparse_block_size = sparse_cfg["sparse_block_size"]
@@ -432,11 +478,14 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         spec_cls = AscendMiniMaxM3Int8CacheSpec if self.kv_cache_torch_dtype == torch.int8 else FullAttentionSpec
+        physical_head_dim = self.head_dim
+        if self.main_kv_cache_format == "a8c4":
+            physical_head_dim = COMPACT_A8C4_PHYSICAL_HEAD_SIZE
         return spec_cls(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=self.num_kv_heads,
-            head_size=self.head_dim,
-            head_size_v=self.head_dim,
+            head_size=physical_head_dim,
+            head_size_v=physical_head_dim,
             dtype=self.kv_cache_torch_dtype,
             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
         )
@@ -462,12 +511,16 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         k_insert = key[:num_tokens].view(-1, self.num_kv_heads, self.head_dim)
         v_insert = value[:num_tokens].view(-1, self.num_kv_heads, self.head_dim)
         slots = main_meta.slot_mapping[:num_tokens]
-        if key_cache.dtype == torch.int8:
-            k_insert, v_insert = self._quantize_kv_int8(k_insert, v_insert, self.kv_cache[2], slots)
+        if self.main_kv_cache_format == "a8c4":
+            views = cached_compact_a8c4_cache_views(self, self.kv_cache)
+            compact_cache_scatter(k_insert, v_insert, self.kv_cache, slots, views=views)
         else:
-            k_insert = _cast_for_cache(k_insert, key_cache)
-            v_insert = _cast_for_cache(v_insert, value_cache)
-        DeviceOperator.reshape_and_cache(k_insert, v_insert, key_cache, value_cache, slots)
+            if key_cache.dtype == torch.int8:
+                k_insert, v_insert = self._quantize_kv_int8(k_insert, v_insert, self.kv_cache[2], slots)
+            else:
+                k_insert = _cast_for_cache(k_insert, key_cache)
+                v_insert = _cast_for_cache(v_insert, value_cache)
+            DeviceOperator.reshape_and_cache(k_insert, v_insert, key_cache, value_cache, slots)
 
         idx_caches = self.indexer.index_cache.kv_cache
         if self.indexer.impl.use_mxfp4:
@@ -604,6 +657,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         main_meta = metadata[self.layer_name]
         index_meta = metadata[self.indexer.index_cache.prefix]
         key_cache, value_cache = self.kv_cache
+        extras = None
+        if self.main_kv_cache_format == "a8c4":
+            (pk, sk), (pv, sv) = cached_compact_a8c4_cache_views(self, self.kv_cache)
+            extras = (pk, pv, sk, sv)
         index_cache = self.indexer.index_cache.kv_cache
         index_key = None
         index_query_out = None
@@ -639,11 +696,17 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             self.num_kv_heads,
             self.num_idx_heads,
             self.q_norm.variance_epsilon,
+            a8c4_cache=extras,
+            compact_a8c4=self.main_kv_cache_format == "a8c4",
+            has_prefill=main_meta.num_prefills > 0,
             index_packed=index_qk,
             # Union prefill and decode both consume FP8 Q. Other prefill
             # backends retain their existing BF16 query contract.
             query_fp8=key_cache.dtype == torch.float8_e4m3fn
-            and (main_meta.num_prefills == 0 or getattr(self.impl, "use_union_attention", False)),
+            and (
+                (main_meta.num_prefills == 0 and self.main_kv_cache_format != "fp8_fallback")
+                or (main_meta.num_prefills > 0 and getattr(self.impl, "use_union_attention", False))
+            ),
             index_key_out=index_key,
             index_query_out=index_query_out,
         )

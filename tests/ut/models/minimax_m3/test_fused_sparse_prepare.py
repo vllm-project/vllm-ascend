@@ -17,6 +17,7 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
 def make_layer():
     norm = SimpleNamespace(variance_epsilon=1e-6, weight=torch.zeros(128))
     return SimpleNamespace(
+        main_kv_cache_format="native",
         use_dspark=False,
         kv_cache_torch_dtype=torch.bfloat16,
         indexer=SimpleNamespace(impl=SimpleNamespace(use_mxfp4=False)),
@@ -192,9 +193,17 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
     with (
         patch.dict("sys.modules", {"vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache": module}),
         patch("vllm_ascend.models.minimax_m3.minimax_m3.get_forward_context", return_value=context),
+        patch(
+            "vllm_ascend.models.minimax_m3.minimax_m3.wait_for_kv_layer_from_connector",
+            side_effect=lambda name: order.append("wait"),
+        ),
+        patch(
+            "vllm_ascend.models.minimax_m3.minimax_m3.maybe_save_kv_layer_to_connector",
+            side_effect=lambda name, cache: order.append("save"),
+        ),
     ):
         MiniMaxM3SparseAttention._run_fused_sparse_attention(layer, torch.empty(4, 1536), torch.arange(4), q)
-    assert order == ["insert", "index", "attention"]
+    assert order == ["wait", "insert", "index", "attention", "save"]
     assert kernel.call_args.args[10] is main_slots
     assert kernel.call_args.args[11] is index_slots
     assert kernel.call_args.args[12] == 3
@@ -241,6 +250,7 @@ def test_fused_query_precision_follows_actual_cache_and_consumer(cache_dtype, nu
         MiniMaxM3SparseAttention._run_fused_sparse_attention(
             layer, torch.empty(4, 1536, dtype=torch.bfloat16), slots, output
         )
+    assert kernel.call_args.kwargs["has_prefill"] == (num_prefills > 0)
     assert kernel.call_args.kwargs["query_fp8"] == query_fp8
     layer.indexer.assert_called_once_with(index_query)
     assert layer.impl.forward.call_args.args[1] is query

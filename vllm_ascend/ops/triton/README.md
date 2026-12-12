@@ -149,6 +149,7 @@ configuration rather than the runner input or sampling interface.
 | [mamba/prepare_commit_plan.py](mamba/prepare_commit_plan.py) | [RecoverSSM commit planning](docs/prepare_commit_plan.md) |
 | [mamba/state_index.py](mamba/state_index.py) | Model state/attention |
 | [mamba/state_ops.py](mamba/state_ops.py) | Model state/attention |
+| [msa/msa_m3_compact_a8c4_cache.py](msa/msa_m3_compact_a8c4_cache.py) | Single-format FP4 main K/V pages; [contract](docs/msa_m3_compact_a8c4_cache.md) |
 | [msa/minimax_qknorm_rope_cache.py](msa/minimax_qknorm_rope_cache.py) | Model sparse attention |
 | [msa/msa_m3_mxfp4_cache.py](msa/msa_m3_mxfp4_cache.py) | MiniMax-M3 packed index-key and E8M0 cache insertion; [contract](docs/msa_m3_mxfp4_cache.md) |
 | [msa/msa_m3_index_postprocess.py](msa/msa_m3_index_postprocess.py) | Model sparse attention |

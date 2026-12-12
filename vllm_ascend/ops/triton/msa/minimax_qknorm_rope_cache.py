@@ -5,12 +5,20 @@
 Packed or separate main/index projections produce Q and index Q. Programs
 process tokens cyclically and reuse FP32 Gemma normalization scales. All
 input rows produce queries; only actual tokens with nonnegative slots
-write K/V or index K directly into their independent paged caches.
+write K/V or index K into their independent paged caches. Long compact
+prefills batch the final FP4 stores across multiple tokens.
 """
 
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import (
+    A8C4_HEAD_DIM,
+    A8C4_TOKENS_PER_PAGE,
+    COMPACT_A8C4_PHYSICAL_HEAD_SIZE,
+    _store_fp4,
+    _store_prefill_fp4_kernel,
+)
 from vllm_ascend.ops.triton.triton_utils import (
     extract_slice,
     get_vectorcore_num,
@@ -63,6 +71,10 @@ def _minimax_qknorm_rope_cache_kernel(
     key_cache,
     value_cache,
     index_cache,
+    packed_k,
+    packed_v,
+    scale_k,
+    scale_v,
     slots,
     index_slots,
     NUM_SLOTS,
@@ -88,6 +100,13 @@ def _minimax_qknorm_rope_cache_kernel(
     I_TOKEN: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     INDEX_BLOCK_SIZE: tl.constexpr,
+    A8C4: tl.constexpr,
+    COMPACT_A8C4: tl.constexpr,
+    PACK_PREFILL: tl.constexpr,
+    PK_BLOCK: tl.constexpr,
+    PV_BLOCK: tl.constexpr,
+    SK_BLOCK: tl.constexpr,
+    SV_BLOCK: tl.constexpr,
     CACHE_FP8: tl.constexpr,
     INDEX_FP8: tl.constexpr,
     QUERY_FP8: tl.constexpr,
@@ -135,13 +154,20 @@ def _minimax_qknorm_rope_cache_kernel(
             v = tl.load(
                 row + (Q_HEADS + KV_HEADS) * HEAD_DIM + tl.arange(0, KV_HEADS)[:, None] * HEAD_DIM + dim[None, :]
             )
-            if CACHE_FP8:
-                k = tl.minimum(tl.maximum(k, -FP8_E4M3_MAX), FP8_E4M3_MAX)
-                v = tl.minimum(tl.maximum(v.to(tl.float32), -FP8_E4M3_MAX), FP8_E4M3_MAX)
-            k_offset = slot // BLOCK_SIZE * K_BLOCK + slot % BLOCK_SIZE * K_TOKEN
-            v_offset = slot // BLOCK_SIZE * V_BLOCK + slot % BLOCK_SIZE * V_TOKEN
-            tl.store(key_cache + k_offset + tl.arange(0, KV_HEADS)[:, None] * K_HEAD + dim[None, :], k)
-            tl.store(value_cache + v_offset + tl.arange(0, KV_HEADS)[:, None] * V_HEAD + dim[None, :], v)
+            if PACK_PREFILL:
+                tl.store(packed_k + token * HEAD_DIM + dim, k.reshape(HEAD_DIM))
+                tl.store(packed_v + token * HEAD_DIM + dim, v.reshape(HEAD_DIM))
+            elif A8C4:
+                _store_fp4(k, packed_k, scale_k, slot, KV_HEADS, PK_BLOCK, SK_BLOCK)
+                _store_fp4(v, packed_v, scale_v, slot, KV_HEADS, PV_BLOCK, SV_BLOCK)
+            if not COMPACT_A8C4:
+                if CACHE_FP8:
+                    k = tl.minimum(tl.maximum(k, -FP8_E4M3_MAX), FP8_E4M3_MAX)
+                    v = tl.minimum(tl.maximum(v.to(tl.float32), -FP8_E4M3_MAX), FP8_E4M3_MAX)
+                k_offset = slot // BLOCK_SIZE * K_BLOCK + slot % BLOCK_SIZE * K_TOKEN
+                v_offset = slot // BLOCK_SIZE * V_BLOCK + slot % BLOCK_SIZE * V_TOKEN
+                tl.store(key_cache + k_offset + tl.arange(0, KV_HEADS)[:, None] * K_HEAD + dim[None, :], k)
+                tl.store(value_cache + v_offset + tl.arange(0, KV_HEADS)[:, None] * V_HEAD + dim[None, :], v)
         row = index_packed + token * INDEX_INPUT_STRIDE + INDEX_OFFSET
         iqk = _norm_rope_with_scale(row, iqk_scale, cs, IQ_HEADS + 1, HEAD_DIM, ROTARY_DIM, EPS)
         if INDEX_FP8:
@@ -183,8 +209,14 @@ def minimax_qknorm_rope_cache(
     index_key_out: torch.Tensor | None = None,
     index_query_out: torch.Tensor | None = None,
     query_dtype: torch.dtype | None = None,
+    a8c4_cache=None,
+    compact_a8c4: bool = False,
+    has_prefill: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return Q/index Q and insert K/V/index K, with no intermediate KV tensors.
+    """Return Q/index Q and insert K/V/index K.
+
+    Long single-head compact prefills stage the new rows for tiled packing.
+    Decode and short batches insert K/V in the normalization kernel.
 
     Caches use [block, token, head, dim] and [block, token, dim] layouts.
     Head dimensions must match (the MiniMax-M3 128-wide main/index heads).
@@ -223,7 +255,12 @@ def minimax_qknorm_rope_cache(
         index_cache = index_key_out.unsqueeze(1)
     assert index_cache is not None
     assert key_cache.ndim == value_cache.ndim == 4 and index_cache.ndim == 3
-    assert key_cache.shape == value_cache.shape and key_cache.shape[2:] == (num_kv_heads, head_dim)
+    if compact_a8c4:
+        assert a8c4_cache is not None and head_dim == A8C4_HEAD_DIM and key_cache.shape[1] == A8C4_TOKENS_PER_PAGE
+        physical_head_dim = COMPACT_A8C4_PHYSICAL_HEAD_SIZE
+    else:
+        physical_head_dim = head_dim
+    assert key_cache.shape == value_cache.shape and key_cache.shape[2:] == (num_kv_heads, physical_head_dim)
     assert index_cache.shape[-1] == head_dim
     assert key_cache.stride(-1) == value_cache.stride(-1) == index_cache.stride(-1) == 1
     assert 0 <= num_actual_tokens <= packed.shape[0]
@@ -265,6 +302,14 @@ def minimax_qknorm_rope_cache(
     init_device_properties_triton()
     # Each program owns tokens congruent to its id modulo this grid.
     num_programs = min(num_tokens, get_vectorcore_num())
+    extras = a8c4_cache if a8c4_cache is not None else (key_cache, value_cache, key_cache, value_cache)
+    # For long single-KV-head batches, stage only the new BF16 rows (4 MiB
+    # at Q=8192). Reuse the same slot mapping and physical C4 layout.
+    pack_prefill = has_prefill and compact_a8c4 and num_kv_heads == 1 and num_actual_tokens >= 2048
+    planes = extras
+    if pack_prefill:
+        pending = torch.empty((2, num_actual_tokens, head_dim), device=packed.device, dtype=packed.dtype)
+        planes = (pending[0], pending[1], extras[2], extras[3])
     _minimax_qknorm_rope_cache_kernel[(num_programs,)](
         packed,
         index_packed,
@@ -279,6 +324,7 @@ def minimax_qknorm_rope_cache(
         key_cache,
         value_cache,
         index_cache,
+        *planes,
         slot_mapping,
         index_slot_mapping,
         num_actual_tokens,
@@ -299,6 +345,10 @@ def minimax_qknorm_rope_cache(
         *index_cache.stride()[:2],
         key_cache.shape[1],
         index_cache.shape[1],
+        a8c4_cache is not None,
+        compact_a8c4,
+        pack_prefill,
+        *(tensor.stride(0) for tensor in extras),
         key_cache.dtype == torch.float8_e4m3fn,
         index_cache.dtype == torch.float8_e4m3fn,
         query_fp8,
@@ -306,4 +356,15 @@ def minimax_qknorm_rope_cache(
         FP8_E4M3_MAX=FP8_E4M3_MAX,
         enable_fp_fusion=False,
     )
+    if pack_prefill:
+        tile = 64
+        _store_prefill_fp4_kernel[(2 * triton.cdiv(num_actual_tokens, tile),)](
+            pending,
+            *extras,
+            slot_mapping,
+            num_actual_tokens,
+            *(tensor.stride(0) for tensor in extras),
+            tile,
+            enable_fp_fusion=False,
+        )
     return query, index_query
