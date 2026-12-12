@@ -180,7 +180,7 @@ RESERVED_VARIABLES = (RUNNER_ENV, "SERVER_PORT", "PORT", "BACKEND", "CONFIG", "P
 # Reject characters that can start a new command, substitute a command or
 # comment out the rest of the line; the templates themselves are trusted, the
 # values are not.
-SHELL_METACHARACTERS = frozenset(";|&$`<>\\\"'\n\r#!")
+SHELL_METACHARACTERS = frozenset(";|&$`<>\\\"'\n\r#!()")
 
 
 def reject_shell_metacharacters(name: str, value: str) -> None:

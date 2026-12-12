@@ -406,7 +406,7 @@ def test_file_descriptor_module_shadow_is_avoided():
 
 def test_parse_variables_rejects_shell_metacharacters():
     """--var values are spliced into sh -c; metacharacters must fail input validation."""
-    for bad in ("A=1;rm -rf /", "A=$(id)", "A=x`id`", "A=1\n2"):
+    for bad in ("A=1;rm -rf /", "A=$(id)", "A=x`id`", "A=1\n2", "A=(value", "A=value)"):
         with pytest.raises(parity.InputError, match="metacharacter"):
             parity.parse_variables([bad])
 
