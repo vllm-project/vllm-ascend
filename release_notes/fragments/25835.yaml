@@ -1,0 +1,5 @@
+pr: 25835
+entries:
+  - category: performance
+    text: DeepSeek V4.1 Flash spends less time in the packed vision aligner for larger image batches on Ascend. No configuration change is required.
+    model: DeepSeek-V4.1-Flash
