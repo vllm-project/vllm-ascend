@@ -286,10 +286,8 @@ def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch):
     builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
     layer, config = _make_qsa(monkeypatch)
     builder.kv_cache_spec = layer.get_kv_cache_spec(config)
-    builder.vllm_config = SimpleNamespace(
-        attention_config=config.attention_config,
-        kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
-    )
+    config.kv_transfer_config = SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
+    builder.vllm_config = config
     monkeypatch.setattr(
         qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder,
         "build",

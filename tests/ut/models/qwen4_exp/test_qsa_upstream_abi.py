@@ -281,9 +281,18 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp) 
     torch.testing.assert_close(forward_args[1], projected_q.view(2, 2, 4))
 
 
-def test_fused_prepare_zeros_gate_without_runtime_metadata(monkeypatch) -> None:
+@pytest.fixture
+def non_dcp_config():
+    return SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
+
+
+def test_fused_prepare_zeros_gate_without_runtime_metadata(monkeypatch, non_dcp_config) -> None:
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
     torch.nn.Module.__init__(layer)
+    layer.vllm_config = non_dcp_config
     monkeypatch.setattr(
         qsa,
         "get_forward_context",
@@ -380,7 +389,7 @@ def test_pcp_indexer_replaces_registered_cache_owners() -> None:
         assert cache.get_attn_backend().get_builder_cls() is qsa.AscendPCPQSAIndexerMetadataBuilder
 
 
-def test_pcp_indexer_global_write_invalidates_the_local_layout(monkeypatch) -> None:
+def test_pcp_indexer_global_write_invalidates_the_local_layout(monkeypatch, non_dcp_config) -> None:
     local_starts = torch.tensor([0, 2], dtype=torch.int32)
     global_starts = torch.tensor([0, 5], dtype=torch.int32)
     table = torch.tensor([[0]], dtype=torch.int32)
@@ -416,6 +425,7 @@ def test_pcp_indexer_global_write_invalidates_the_local_layout(monkeypatch) -> N
     common._num_computed_tokens_cache = torch.tensor([0])
     monkeypatch.setattr(qsa.QSAIndexerMetadataBuilder, "build", lambda *_: SimpleNamespace())
     builder = qsa.AscendPCPQSAIndexerMetadataBuilder.__new__(qsa.AscendPCPQSAIndexerMetadataBuilder)
+    builder.vllm_config = non_dcp_config
     builder.write_builder = Mock()
 
     builder.build(0, common)
@@ -618,7 +628,6 @@ def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, cpu_to
     global_table = torch.tensor([[3], [4], [0], [0]], dtype=torch.int32)
     global_slots = torch.full((1, 4), -1, dtype=torch.long)
     restore = torch.arange(4)
-    main_builder = object.__new__(qsa.AscendQSAMetadataBuilder)
     kv_cache_spec = MLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4
     )
@@ -631,6 +640,9 @@ def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, cpu_to
             parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         ),
         torch.device("cpu"),
+    )
+    main_builder = qsa.AscendQSAMetadataBuilder(
+        kv_cache_spec, ["main"], indexer_builder.vllm_config, torch.device("cpu")
     )
 
     monkeypatch.setattr(
@@ -776,22 +788,25 @@ def test_qsa_kv_store_keeps_page_stride_with_multiple_heads(monkeypatch, is_hnd:
 
 
 @pytest.mark.parametrize(
-    "enable_dbo,ubatch_size,pcp_size,expected_sharing",
+    "enable_dbo,ubatch_size,pcp_size,dcp_size,expected_sharing",
     [
-        pytest.param(False, 0, 1, True, id="ordinary-decode"),
-        pytest.param(False, 2, 1, False, id="explicit-ubatching"),
-        pytest.param(True, 0, 1, False, id="dbo"),
-        pytest.param(False, 0, 2, False, id="pcp"),
+        pytest.param(False, 0, 1, 1, True, id="ordinary-decode"),
+        pytest.param(False, 2, 1, 1, False, id="explicit-ubatching"),
+        pytest.param(True, 0, 1, 1, False, id="dbo"),
+        pytest.param(False, 0, 2, 1, False, id="pcp"),
+        pytest.param(False, 0, 2, 2, False, id="pcp-axis-dcp"),
     ],
 )
-def test_target_topk_sharing_respects_parallel_modes(monkeypatch, enable_dbo, ubatch_size, pcp_size, expected_sharing):
+def test_target_topk_sharing_respects_parallel_modes(
+    monkeypatch, enable_dbo, ubatch_size, pcp_size, dcp_size, expected_sharing
+):
     # Bypass unrelated distributed config validation while retaining the real
     # upstream use_ubatching property used by the target constructor.
     parallel_config = object.__new__(ParallelConfig)
     parallel_config.enable_dbo = enable_dbo
     parallel_config.ubatch_size = ubatch_size
     parallel_config.prefill_context_parallel_size = pcp_size
-    parallel_config.decode_context_parallel_size = pcp_size
+    parallel_config.decode_context_parallel_size = dcp_size
     parallel_config.tensor_parallel_size = 1
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -822,7 +837,7 @@ def test_target_topk_sharing_respects_parallel_modes(monkeypatch, enable_dbo, ub
     first = model.AscendQwen4ExpModel(vllm_config=config)
     buffers = [attention.topk_indices_buffer for attention in first.layers]
     assert config.parallel_config.prefill_context_parallel_size == pcp_size
-    assert config.parallel_config.decode_context_parallel_size == pcp_size
+    assert config.parallel_config.decode_context_parallel_size == dcp_size
     for layer in first.layers:
         if pcp_size > 1:
             layer.indexer.configure_pcp_cache_backends.assert_called_once_with(config)
@@ -918,7 +933,7 @@ def test_main_fused_norm_rope_requires_contiguous_qkv(layout) -> None:
 
 
 @pytest.mark.parametrize("layout", ["PA_BBND", "PA_BNBD"])
-def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch, layout):
+def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch, layout, non_dcp_config):
     monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     starts = torch.tensor([0, 3, 5], dtype=torch.int32)
     seq_lens = torch.tensor([6, 9], dtype=torch.int32)
@@ -935,8 +950,7 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch, lay
         slot_mapping=torch.arange(5),
         is_prefilling=torch.zeros(2, dtype=torch.bool),
     )
-    config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
-    builder = qsa.AscendQSAMetadataBuilder(None, ["main"], config, torch.device("cpu"))
+    builder = qsa.AscendQSAMetadataBuilder(None, ["main"], non_dcp_config, torch.device("cpu"))
     main = builder.build(0, common)
     raw = SimpleNamespace(
         token_to_req=torch.tensor([0, 0, 0, 1, 1]),

@@ -100,7 +100,7 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
     draft_parallel_config.decode_context_parallel_size = draft_dcp_size
     worker.model_runner = SimpleNamespace(
         speculator=SimpleNamespace(
-            vllm_config=worker.vllm_config,
+            vllm_config=deepcopy(worker.vllm_config),
             draft_vllm_config=SimpleNamespace(parallel_config=draft_parallel_config),
         ),
         initialize_kv_cache=Mock(),
@@ -128,6 +128,7 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
 
     worker.set_kv_cache_layout("LBNHC", config.parallel_config.cp_kv_cache_interleave_size)
     assert worker.vllm_config.parallel_config.cp_kv_cache_interleave_size == 384
+    assert worker.model_runner.speculator.vllm_config.parallel_config.cp_kv_cache_interleave_size == 384
     assert draft_parallel_config.cp_kv_cache_interleave_size == (384 if draft_dcp_size > 1 else 1)
     config.cache_config.block_size = 384
     VllmConfig.validate_block_size(config)
@@ -428,23 +429,21 @@ def test_qsa_dcp_support(architecture, layer_type, heads, supported):
     assert model_supports_dcp(model) is supported
 
 
-def _qsa_dcp_config(interleave=None, *, dcp_size=2, pd_role="kv_producer", layerwise=True):
+_PD_PRODUCER = {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer"}
+_LAYERWISE_POOL = {
+    "kv_connector": "AscendStoreConnector",
+    "kv_role": "kv_producer",
+    "kv_connector_extra_config": {"use_layerwise": True},
+}
+
+
+def _qsa_dcp_config(interleave=None, *, dcp_size=2, connectors=(_PD_PRODUCER, _LAYERWISE_POOL)):
     config = _dcp_kv_transfer_config("MultiConnector", block_size=512, dcp_size=dcp_size, interleave=interleave)
-    transfer = config.kv_transfer_config
-    transfer.kv_role = "kv_both"
-    children = transfer.kv_connector_extra_config["connectors"]
-    pd, pool = children
-    if pd_role is None:
-        children.remove(pd)
-    else:
-        pd["kv_role"] = pd_role
-    if layerwise is None:
-        children.remove(pool)
-    else:
-        pool_role = None if pd_role == "" else "kv_producer"
-        pool.update(kv_role=pool_role, kv_connector_extra_config={"use_layerwise": layerwise})
-    if not children:
+    if connectors is None:
         config.kv_transfer_config = None
+    else:
+        config.kv_transfer_config.kv_role = "kv_both"
+        config.kv_transfer_config.kv_connector_extra_config["connectors"] = list(deepcopy(connectors))
     config.parallel_config.prefill_context_parallel_size = dcp_size
     config.model_config = SimpleNamespace(
         architecture="Qwen4ExpForCausalLM",
@@ -467,18 +466,18 @@ def test_qsa_dcp_interleave(dcp_size, interleave, valid):
 
 
 @pytest.mark.parametrize(
-    "pcp,pd_role,layerwise",
+    "pcp,connectors",
     [
-        (1, "kv_producer", True),
-        (2, None, None),
-        (2, "", True),
-        (2, "kv_consumer", True),
-        (2, None, True),
-        (2, "kv_producer", False),
+        (1, (_PD_PRODUCER, _LAYERWISE_POOL)),
+        (2, None),
+        (2, ({**_PD_PRODUCER, "kv_role": "kv_consumer"}, {**_LAYERWISE_POOL, "kv_role": "kv_consumer"})),
+        (2, ({**_PD_PRODUCER, "kv_role": "kv_consumer"}, _LAYERWISE_POOL)),
+        pytest.param(2, ({**_PD_PRODUCER, "kv_connector": "MooncakeConnectorV1"}, _LAYERWISE_POOL), id="mooncake-v1"),
+        (2, (_PD_PRODUCER, {**_LAYERWISE_POOL, "kv_connector_extra_config": {"use_layerwise": False}})),
     ],
 )
-def test_qsa_dcp_requires_pooled_pd_producer_with_pcp(pcp, pd_role, layerwise):
-    config = _qsa_dcp_config(pd_role=pd_role, layerwise=layerwise)
+def test_qsa_dcp_requires_pooled_pd_producer_with_pcp(pcp, connectors):
+    config = _qsa_dcp_config(connectors=connectors)
     config.parallel_config.prefill_context_parallel_size = pcp
     config.model_config.use_mla = True
     with pytest.raises(ValueError, match="pure KV producer with PCP > 1"):

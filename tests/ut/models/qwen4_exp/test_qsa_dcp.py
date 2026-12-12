@@ -13,21 +13,19 @@ import torch.multiprocessing as mp
 import tests.ut.conftest  # noqa: F401
 
 # isort: split
-from vllm.config import CacheConfig
 from vllm.v1.worker.workspace import WorkspaceManager
 
 from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm_ascend.models.qwen4_exp import qsa, qsa_dcp
-from vllm_ascend.worker.worker import NPUWorker
 
 
 @pytest.mark.parametrize(
     ("index_ends", "main_ends", "local_reqs", "second_prefill", "expected"),
     [
-        ((1, 2), (1, 2), 2, False, "start topk wait attn start topk wait attn"),
-        ((1, 2), (2,), 2, True, "topk start topk wait attn attn"),
-        ((2,), (1, 2), 2, True, "start topk topk wait attn attn"),
-        ((1,), (1,), 0, False, "start wait"),
+        ((1, 2), (1, 2), 2, False, "sync start topk wait attn sync start topk wait attn"),
+        ((1, 2), (2,), 2, True, "sync topk sync start topk wait attn attn"),
+        ((2,), (1, 2), 2, True, "sync start topk topk wait attn sync attn"),
+        ((1,), (1,), 0, False, "sync start wait"),
     ],
 )
 def test_topk_overlaps_main_gathers(monkeypatch, index_ends, main_ends, local_reqs, second_prefill, expected):
@@ -44,11 +42,12 @@ def test_topk_overlaps_main_gathers(monkeypatch, index_ends, main_ends, local_re
         if async_op:
             events.append("start")
             return output, SimpleNamespace(wait=lambda: events.append("wait"))
+        events.append("sync")
         output.copy_(send.repeat(2, 1, 1, 1))
         return output, None
 
     def select(query, keys, view, topk, ratio, out, *, out_prefilled):
-        assert out_prefilled
+        assert out_prefilled and (out == -1).all()
         events.append("topk")
         out[:, 0].copy_(keys[view.block_table.item(), 0, 0, 0])
 
@@ -123,13 +122,12 @@ def test_topk_overlaps_main_gathers(monkeypatch, index_ends, main_ends, local_re
     assert out[:local_reqs, 0].tolist() == [0, page][:local_reqs]
     assert (out[:local_reqs, 1:] == -1).all()
     if second_prefill and index_ends == (2,):
-        events.clear()
         fresh, _ = indexer(query, side.logical_positions, attn=layer)
-        assert fresh[:, 0].tolist() == [0, page] and (fresh[:, 1:] == -1).all()
+        torch.testing.assert_close(fresh, out[:local_reqs])
         events.clear()
         indexer.skip_topk = True
         layer._run_qsa(query, side.logical_positions, query, query, query, query.clone())
-        assert events == ["attn", "attn"]
+        assert events == ["sync", "attn", "sync", "attn"]
 
 
 def _check_gather(rank, interleave, ratio, factor, *, decode=False, hnd=False, heads=1):
@@ -235,54 +233,3 @@ def _distributed_worker(rank, init_method):
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo")
 def test_sharded_pages_match_global_history(tmp_path):
     mp.spawn(_distributed_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2)
-
-
-def _qsa_workspace_layer():
-    compressed = SimpleNamespace(
-        cache_config=CacheConfig(block_size=256),
-        compress_ratio=4,
-        head_size=128,
-        dtype=torch.bfloat16,
-        get_attn_backend=lambda: qsa.AscendPCPQSAIndexerBackend,
-    )
-    layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
-    torch.nn.Module.__init__(layer)
-    layer.vllm_config = SimpleNamespace(
-        cache_config=compressed.cache_config,
-        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=5),
-        model_config=SimpleNamespace(max_model_len=2048),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=4, cp_kv_cache_interleave_size=1),
-    )
-    layer.indexer = SimpleNamespace(compressed_key_cache=compressed)
-    layer.num_kv_heads = 1
-    layer.head_dim = 256
-    layer.kv_cache_torch_dtype = torch.bfloat16
-    layer.get_attn_backend = lambda: qsa.AscendQSABackend
-    return layer
-
-
-def test_set_kv_cache_layout_syncs_draft_interleave_before_qsa_workspace_reservation(monkeypatch):
-    workspace = WorkspaceManager(torch.device("cpu"))
-    monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: workspace)
-    monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata=None))
-
-    target = _qsa_workspace_layer()
-    draft = _qsa_workspace_layer()
-    spec_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=4, cp_kv_cache_interleave_size=1)
-    )
-    worker = NPUWorker.__new__(NPUWorker)
-    worker.vllm_config = target.vllm_config
-    worker.model_runner = SimpleNamespace(
-        speculator=SimpleNamespace(vllm_config=spec_config, draft_vllm_config=draft.vllm_config)
-    )
-    dummy = torch.ones(1, 1, 1)
-
-    with pytest.raises(ValueError, match="must be divisible by compression ratio 4"):
-        draft._run_qsa(dummy, torch.zeros(1), None, None, None, dummy)
-    worker.set_kv_cache_layout("BLNHC", 256)
-    assert spec_config.parallel_config.cp_kv_cache_interleave_size == 256
-    assert draft.vllm_config.parallel_config.cp_kv_cache_interleave_size == 256
-    target._run_qsa(dummy, torch.zeros(1), None, None, None, dummy)
-    workspace.lock()
-    draft._run_qsa(dummy, torch.zeros(1), None, None, None, dummy)

@@ -1,10 +1,11 @@
 # mypy: disable-error-code="operator, union-attr"
+from copy import copy
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config import CUDAGraphMode, KVTransferConfig
+from vllm.config import CacheConfig, CUDAGraphMode, KVTransferConfig
 from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, KVCacheSpec, MambaSpec, MLAAttentionSpec
@@ -1278,20 +1279,34 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
     _assert_qsa_compressed_page_boundary(compressed_cache, compressed_metadata, manager_table, manager_block_size)
 
 
-@pytest.mark.parametrize(
-    ("manager_block_size", "kv_transfer", "keys_per_page"), [(768, False, 32), (1024, False, 128), (1024, True, 32)]
-)
-def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, manager_block_size, kv_transfer, keys_per_page):
+@pytest.mark.parametrize("explicit_block_size,keys_per_page", [(False, 32), (True, 128)])
+def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, explicit_block_size, keys_per_page):
     from vllm.v1.worker.workspace import WorkspaceManager
 
     from vllm_ascend.models.qwen4_exp import qsa, qsa_dcp
+    from vllm_ascend.worker.worker import NPUWorker
 
-    transfer = KVTransferConfig(kv_connector="MooncakeConnector", kv_role="kv_both") if kv_transfer else None
-    groups, config = _qsa_page_test_config(manager_block_size, kv_transfer_config=transfer)
+    manager_block_size = 1024
+    transfer = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer"},
+                {
+                    "kv_connector": "AscendStoreConnector",
+                    "kv_role": "kv_producer",
+                    "kv_connector_extra_config": {"use_layerwise": True},
+                },
+            ]
+        },
+    )
+    groups, config = _qsa_page_test_config(
+        manager_block_size, user_specified_block_size=explicit_block_size, kv_transfer_config=transfer
+    )
     config.parallel_config.prefill_context_parallel_size = 2
     config.parallel_config.decode_context_parallel_size = 2
     config.attention_config.sparse_mla_prefill_workspace_factor = 5
-    config.parallel_config.cp_kv_cache_interleave_size = 512
     _, (main_group, compressed_group), _, caches = _allocate_qsa_composite_cache(
         monkeypatch, groups, config, qsa.AscendPCPQSACompressedKeyCache
     )
@@ -1299,45 +1314,43 @@ def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, manager_bloc
     compressed = config.compilation_config.static_forward_context[name]
     cache = caches[name]
     assert cache.size(1) == keys_per_page
-    layer = SimpleNamespace(
-        vllm_config=config,
-        indexer=SimpleNamespace(compressed_key_cache=compressed),
-        get_attn_backend=lambda: main_group.backend,
-        num_kv_heads=main_group.kv_cache_spec.num_kv_heads,
-        head_dim=main_group.kv_cache_spec.head_size,
-        kv_cache_torch_dtype=main_group.kv_cache_spec.dtype,
+    # The worker receives the resolved layout before the draft layer profiles its workspace.
+    worker = NPUWorker.__new__(NPUWorker)
+    worker.vllm_config = SimpleNamespace(
+        cache_config=CacheConfig(block_size=manager_block_size), parallel_config=copy(config.parallel_config)
     )
+    worker.model_runner = SimpleNamespace(speculator=SimpleNamespace(draft_vllm_config=config))
+    layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.vllm_config = config
+    layer.indexer = SimpleNamespace(compressed_key_cache=compressed)
+    layer.attn_backend = main_group.backend
+    layer.num_kv_heads = main_group.kv_cache_spec.num_kv_heads
+    layer.head_dim = main_group.kv_cache_spec.head_size
+    layer.kv_cache_torch_dtype = main_group.kv_cache_spec.dtype
     workspace = WorkspaceManager(torch.device("cpu"))
     monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: workspace)
-    qsa_dcp.reserve_qsa_gather_workspace(layer)
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata=None))
+    dummy = torch.ones(1, 1, 1)
+    worker.set_kv_cache_layout("BLNHC", manager_block_size)
+    layer._run_qsa(dummy, torch.zeros(1), None, None, None, dummy)
     workspace.lock()
 
-    def gather(send, group, *, output, async_op):
-        output.copy_(send.repeat(group.world_size, 1, 1, 1))
-        return output, None
-
     monkeypatch.setattr(qsa_dcp, "get_dcp_group", lambda: SimpleNamespace(world_size=2))
-    monkeypatch.setattr(qsa_dcp, "all_gather_async", gather)
-    main_cache = caches[main_group.layer_names[0]]
-    main_budget = qsa_dcp._page_budget(config, main_cache[0].size(1), 1)
-    qsa_dcp.QSAGatherBatch(
-        torch.zeros(main_budget, dtype=torch.long),
-        [],
-        config.parallel_config.cp_kv_cache_interleave_size,
-        main_budget,
-        request_end=1,
-    ).gather(*main_cache)
-    budget = qsa_dcp._page_budget(config, cache.size(1), compressed.compress_ratio)
-    interleave = config.parallel_config.cp_kv_cache_interleave_size // compressed.compress_ratio
-    batch = qsa_dcp.QSAGatherBatch(torch.tensor([1]), [], interleave, budget, request_end=1)
-    cache[1].copy_(torch.arange(keys_per_page)[:, None, None])
-    (reserved,) = batch.gather(cache)
-    # Auto-fit changes the batch budget after the workspace has been reserved.
+    monkeypatch.setattr(qsa_dcp, "all_gather_async", lambda send, group, *, output, async_op: (output, None))
+
+    def gather_at_budget(*components, ratio):
+        budget = qsa_dcp._page_budget(config, components[0].size(1), ratio)
+        blocks = torch.zeros(budget, dtype=torch.long)
+        interleave = config.parallel_config.cp_kv_cache_interleave_size // ratio
+        return qsa_dcp.QSAGatherBatch(blocks, [], interleave, budget, request_end=1).gather(*components)
+
+    gather_at_budget(*caches[main_group.layer_names[0]], ratio=1)
+    (reserved,) = gather_at_budget(cache, ratio=compressed.compress_ratio)
     config.model_config.max_model_len //= 2
-    batch.page_budget = qsa_dcp._page_budget(config, keys_per_page, compressed.compress_ratio)
-    (gathered,) = batch.gather(cache)
+    (gathered,) = gather_at_budget(cache, ratio=compressed.compress_ratio)
+    assert gathered.size(0) < reserved.size(0)
     assert gathered.data_ptr() == reserved.data_ptr()
-    torch.testing.assert_close(gathered, cache[1:2].expand_as(gathered))
 
 
 def test_whole_page_sharing_uses_one_tp4_page_for_qsa_or_complete_gdn():

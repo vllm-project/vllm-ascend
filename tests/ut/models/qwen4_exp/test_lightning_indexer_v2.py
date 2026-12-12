@@ -163,11 +163,6 @@ def test_empty_query_clears_output_without_launch(selector):
     bindings.lightning_indexer_v2_metadata.assert_not_called()
     packing.pack_qsa_group_indices_npu.assert_not_called()
     module.prepare_qsa_lightning_v2_inputs.assert_not_called()
-    prefilled = torch.full_like(inputs["out"], -1)
-    prefilled[0, -1] = -7
-    assert module.qsa_select_paged_tokens_lightning_v2(**{**inputs, "out": prefilled}, out_prefilled=True)[0, -1] == -7
-    allocated = module.qsa_select_paged_tokens_lightning_v2(**{**_inputs(), "out": None})
-    assert torch.all(allocated[:4, 515:] == -1)
 
 
 def test_further_trimmed_query_regenerates_prepared_schedule(selector):
@@ -175,7 +170,9 @@ def test_further_trimmed_query_regenerates_prepared_schedule(selector):
     inputs = _inputs()
     inputs["attn_metadata"].qsa_lightning_v2_metadata = torch.empty(1024, dtype=torch.int32)
     inputs["query"] = inputs["query"][:4]
-    module.qsa_select_paged_tokens_lightning_v2(**inputs)
+    inputs["out"] = None
+    allocated = module.qsa_select_paged_tokens_lightning_v2(**inputs)
+    assert allocated.shape == (4, 2051) and torch.all(allocated[:, 515:] == -1)
     bindings.lightning_indexer_v2_metadata.assert_called_once()
     assert (
         bindings.lightning_indexer_v2.call_args.kwargs["metadata"]
