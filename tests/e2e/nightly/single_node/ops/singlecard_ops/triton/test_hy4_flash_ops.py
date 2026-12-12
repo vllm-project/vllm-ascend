@@ -42,6 +42,7 @@ def test_hy4_mapped_engram_writes_decode_graph_buffer(tokens, fp8):
     local = (selected.long() - vocab_start).clamp(0, rows - 1)
     expected = weight.float()[local]
     if fp8:
+        assert scales is not None
         expected *= scales[local, None].float()
     expected.masked_fill_(selected.unsqueeze(-1) < 0, 0)
 
@@ -56,6 +57,7 @@ def test_hy4_mapped_engram_writes_decode_graph_buffer(tokens, fp8):
         mapped.tensor.copy_(storage)
         scale_ptrs = None
         if fp8:
+            assert scales is not None
             mapped_scales = HostUvaBuffer(scales.shape, scales.dtype, device, "test_scales", owner)
             stack.callback(mapped_scales.close)
             mapped_scales.tensor.copy_(scales)
@@ -391,6 +393,7 @@ def test_fused_hash_wrapper_preserves_history_padding_and_optional_rope(lengths,
         assert (storage[:, tokens:].cpu() == 999).all()
         assert pointers == (output.data_ptr(), packed.data_ptr())
         if with_rope:
+            assert rope is not None
             positions = torch.full((3, tokens), -999, dtype=torch.int64)
             for request, state in enumerate(mapping.tolist()):
                 start, end = int(starts[request]), int(starts[request + 1])
