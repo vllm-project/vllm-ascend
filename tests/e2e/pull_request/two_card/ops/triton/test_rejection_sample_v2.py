@@ -660,3 +660,50 @@ def test_entropy_verify_reduces_all_vocab_blocks(has_draft_logits):
     assert (sampled[counts == 2, 0] == 0).all()
     # Ensure these draws would expose a reduction that uses only the first block.
     assert np.any(expected != reference(_entropy_thresholds(p[:, :1], 1.0, 1.0)))
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@torch.inference_mode()
+def test_rejection_sample_zero_residual_and_trailing_zero_mass_block():
+    """Zero-residual sharp distributions and FP32 rounding must recover valid tokens."""
+    device = "npu"
+    vocab_size = 129280
+    target_logits = torch.full((4, vocab_size), float("-inf"), dtype=torch.float32, device=device)
+    draft_logits = torch.full((2, 1, vocab_size), float("-inf"), dtype=torch.float32, device=device)
+
+    # Request 0: sharp post-top_p target + unmasked draft (gap=14.0) rounds
+    # fp32 draft_lse to 20.0 so residual mass underflows to 0.0 everywhere.
+    target_logits[0, 54321] = 20.0
+    target_logits[1, 54321] = 20.0
+    draft_logits[0, 0].fill_(-15.0)
+    draft_logits[0, 0, 54321] = 20.0
+    draft_logits[0, 0, 77777] = 6.0
+
+    # Request 1: positive FP32 subnormal residual mass in block 124 with
+    # trailing all-(-inf) blocks 125..126; unmocked Philox u = 1 - 2^-24 rounds
+    # u * total_mass == total_mass so block_prefix > global_threshold is empty.
+    target_logits[2, 7] = 0.0
+    target_logits[2, 124 * 1024 + 42] = -95.0
+    target_logits[3, 7] = 0.0
+    draft_logits[1, 0, 7] = 0.0
+    draft_logits[1, 0, 19] = -18.0
+
+    sampled, num_sampled = rejection_sample(
+        target_logits=target_logits,
+        draft_logits_cache=draft_logits,
+        draft_sampled=torch.tensor([-1, 77777, -1, 19], dtype=torch.int64, device=device),
+        cu_num_logits=torch.tensor([0, 2, 4], dtype=torch.int32, device=device),
+        pos=torch.tensor([10, 11, 8, 9], dtype=torch.int32, device=device),
+        idx_mapping=torch.tensor([0, 1], dtype=torch.int32, device=device),
+        expanded_idx_mapping=torch.tensor([0, 0, 1, 1], dtype=torch.int32, device=device),
+        expanded_local_pos=torch.tensor([0, 1, 0, 1], dtype=torch.int32, device=device),
+        temperature=torch.ones(2, dtype=torch.float32, device=device),
+        seed=torch.tensor([12345, 1171671], dtype=torch.int64, device=device),
+        num_speculative_steps=1,
+        use_entropy_verify=False,
+    )
+    assert num_sampled.cpu().tolist() == [1, 1]
+    assert sampled[:, 0].cpu().tolist() == [54321, 124 * 1024 + 42]

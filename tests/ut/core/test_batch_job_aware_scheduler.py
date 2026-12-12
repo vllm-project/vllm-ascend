@@ -21,7 +21,7 @@ from vllm.v1.request import Request
 
 from tests.ut.base import TestBase
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
-from tests.ut.kv_offload.utils import create_request
+from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request
 from vllm_ascend.ascend_config import BatchJobSchedConfig
 from vllm_ascend.core.batch_job_aware_scheduler import (
     BatchJobAwareAsyncScheduler,

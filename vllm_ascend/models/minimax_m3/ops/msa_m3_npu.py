@@ -11,6 +11,7 @@ import torch
 import torch_npu
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import mxfp4_index_score
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
 
 _MSA_INDEX_BLOCK_SIZE = 128
@@ -85,6 +86,8 @@ def _select_num_idx_from_topk(topk_idx: torch.Tensor) -> torch.Tensor:
 
 
 def _to_fp8_e4m3(tensor: torch.Tensor) -> torch.Tensor:
+    if tensor.dtype == torch.float8_e4m3fn:
+        return tensor
     return tensor.clamp(min=-_FP8_E4M3_MAX, max=_FP8_E4M3_MAX).to(torch.float8_e4m3fn)
 
 
@@ -373,7 +376,7 @@ def _run_generic_block_sparse_attention(
 
 @torch.no_grad()
 def _minimax_m3_index_score(
-    idx_q: torch.Tensor,
+    idx_q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     index_kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
     block_table: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
@@ -395,6 +398,23 @@ def _minimax_m3_index_score(
     A8C8 path: the BF16 query is quantized per token/head on the fly and the
     operator call is switched to ``msa_index_score_v2``.
     """
+    if isinstance(index_kv_cache, tuple) and len(index_kv_cache) == 2 and index_kv_cache[0].dtype == torch.uint8:
+        return mxfp4_index_score(
+            idx_q,
+            index_kv_cache,
+            start_loc,
+            block_table=block_table,
+            atten_mask=causal_mask,
+            actual_seq_qlen=cu_seqlens_q,
+            actual_seq_klen=seq_lens,
+            layout_key="BBND",
+            sparse_mode=3 if causal_mask is not None else 0,
+            init_blocks=0,
+            local_blocks=0,
+        )
+
+    if isinstance(idx_q, tuple):
+        raise ValueError("Packed index queries require an MXFP4 cache")
     key = _as_ascendc_index_kv_cache(index_kv_cache)
     if key.dtype == torch.int8:
         from cann_ops_transformer.ops import msa_index_score_v2
@@ -415,7 +435,6 @@ def _minimax_m3_index_score(
             init_blocks=0,
             local_blocks=0,
         )
-
     from cann_ops_transformer.ops import msa_index_score
 
     if torch.float8_e4m3fn == key.dtype and idx_q.dtype != key.dtype:
@@ -437,7 +456,7 @@ def _minimax_m3_index_score(
 
 @torch.no_grad()
 def _minimax_m3_index_score_topk(
-    idx_q: torch.Tensor,
+    idx_q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     index_kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
     block_table: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
@@ -449,12 +468,39 @@ def _minimax_m3_index_score_topk(
     init_blocks: int = 0,
     local_blocks: int = 0,
     need_counts: bool = True,
+    return_values: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run the CANN MsaIndexScore TopK fusion and return its block indices.
 
+    With ``return_values=True``, each block ID is paired with its FP32 score
+    so Indexer CP can merge candidates across ranks. Otherwise the second
+    output is the per-row valid count if supplied or requested, or ``None``.
+
     Returns ``[num_index_heads, total_q, topk]`` int32 logical block IDs, already
-    ordered by the operator, plus the valid count per row when available.
+    ordered by the operator, plus the valid count or the selected FP32 scores.
     """
+    if isinstance(index_kv_cache, tuple) and len(index_kv_cache) == 2 and index_kv_cache[0].dtype == torch.uint8:
+        output = mxfp4_index_score(
+            idx_q,
+            index_kv_cache,
+            start_loc,
+            block_table=block_table,
+            actual_seq_qlen=cu_seqlens_q,
+            actual_seq_klen=seq_lens,
+            atten_mask=causal_mask,
+            layout_key="BBND",
+            sparse_mode=3 if causal_mask is not None else 0,
+            return_choice=2 if return_values else 1,
+            topk=topk,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+        )
+        if return_values:
+            return output[0], output[1]
+        return _split_fused_index_score_output(output, need_counts=need_counts)
+
+    if isinstance(idx_q, tuple):
+        raise ValueError("Packed index queries require an MXFP4 cache")
     from cann_ops_transformer.ops import msa_index_score
 
     index_kv_cache = _as_ascendc_index_kv_cache(index_kv_cache)
@@ -464,7 +510,7 @@ def _minimax_m3_index_score_topk(
         idx_q,
         index_kv_cache,
         start_loc,
-        return_choice=1,  # 1: only ``sparse_indices``; 0: the plain score
+        return_choice=2 if return_values else 1,
         topk=topk,
         block_table=block_table,
         atten_mask=causal_mask,
@@ -476,6 +522,8 @@ def _minimax_m3_index_score_topk(
         init_blocks=init_blocks,
         local_blocks=local_blocks,
     )
+    if return_values:
+        return output[0], output[1]
     return _split_fused_index_score_output(output, need_counts=need_counts)
 
 
@@ -529,7 +577,7 @@ def _can_use_index_score_topk_fusion(topk: int) -> bool:
 
 @torch.no_grad()
 def minimax_m3_index_prefill(
-    idx_q: torch.Tensor,
+    idx_q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     index_kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
     block_table: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
@@ -543,16 +591,17 @@ def minimax_m3_index_prefill(
     topk: int,
     init_blocks: int,
     local_blocks: int,
-) -> torch.Tensor:
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Compute AscendC prefill scores and finalize their block TopK.
 
     The CANN operator fuses the TopK into its score pass when the installed
     toolchain supports ``return_choice``; otherwise the scores feed the separate
-    TopK and sort helpers.
+    TopK and sort helpers. Preserve device counts when the fused operator
+    returns them; indices-only toolchains keep the single-tensor contract.
     """
     key = index_kv_cache[0] if isinstance(index_kv_cache, tuple) else index_kv_cache
     if key.dtype != torch.int8 and _can_use_index_score_topk_fusion(topk):
-        indices, _ = _minimax_m3_index_score_topk(
+        indices, counts = _minimax_m3_index_score_topk(
             idx_q,
             index_kv_cache,
             block_table,
@@ -565,7 +614,7 @@ def minimax_m3_index_prefill(
             local_blocks=local_blocks,
             need_counts=False,
         )
-        return indices
+        return indices if counts is None else (indices, counts)
     score = _minimax_m3_index_score(
         idx_q,
         index_kv_cache,
@@ -597,7 +646,7 @@ def minimax_m3_index_prefill(
 
 @torch.no_grad()
 def minimax_m3_index_decode(
-    idx_q: torch.Tensor,
+    idx_q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     index_kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
     block_table: torch.Tensor,
     cu_seqlens_q: torch.Tensor,

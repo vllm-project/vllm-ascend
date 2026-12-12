@@ -17,7 +17,6 @@ from vllm_ascend.device import device_config
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.engram import model_state as state_mod
 from vllm_ascend.ops.triton import engram_lookback
-from vllm_ascend.patch.worker import patch_v2_static_kernel as static_kernel_patch
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -65,13 +64,6 @@ def runtime(monkeypatch):
     monkeypatch.setattr(model_mod, "get_forward_context", lambda: context)
     monkeypatch.setattr(
         model_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1)
-    )
-    # Breakable graph segments are patched to consult the Ascend config, which
-    # these tests never initialize. Super kernel stays off so captures end eagerly.
-    monkeypatch.setattr(
-        static_kernel_patch,
-        "get_ascend_config",
-        lambda: SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_super_kernel=False)),
     )
     return calls, context, aux, context_available
 

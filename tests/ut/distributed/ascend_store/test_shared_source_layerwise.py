@@ -522,6 +522,7 @@ class TestSharedSourceLayerwise(unittest.TestCase):
         self.assertEqual({size for _, size in store.objects.values()}, {32})
 
     def test_pp_mirror_transfers_follow_local_execution_hooks(self):
+        pcp_store = MemoryGVAStore()
         for partition, mirrors, pcp_size, pcp_rank in [
             ((20, 20), (), 1, 0),
             ((24, 16), (20,), 1, 0),
@@ -543,6 +544,7 @@ class TestSharedSourceLayerwise(unittest.TestCase):
                     pcp_size=pcp_size,
                     pcp_rank=pcp_rank,
                     mirrors=mirrors,
+                    store=pcp_store if pcp_size > 1 else None,
                 )
                 first, count = partition
                 self.assertEqual(worker.num_layers, count)
@@ -553,6 +555,8 @@ class TestSharedSourceLayerwise(unittest.TestCase):
                 # Assert HBM transfer targets and ordering independently of the backend's
                 # GVA allocation/byte-offset policy.
                 addresses = {name: cache[1].data_ptr() for name, cache in caches.items()}
+                before = store.published.copy()
+                store.copies.clear()
                 meta = metadata(worker)
                 worker.prepare_layerwise_step(meta)
                 worker.start_load_kv(meta)
@@ -568,13 +572,16 @@ class TestSharedSourceLayerwise(unittest.TestCase):
                     worker.wait_for_previous_save()
                     fence.assert_called_once_with(count)
                 worker.get_finished(set(), meta)
-                if pcp_rank != 0:
-                    # For DCP1, only PCP rank 0 publishes the replicated KV.
-                    self.assertFalse(store.published)
-                    self.assertFalse(store.copied_addresses(0))
+                groups = worker.kv_cache_config.kv_cache_groups
+                layers_by_key = {
+                    worker._make_layerwise_full_key(group, b"h".hex()): groups[group].layer_names
+                    for group in worker.cacheable_group_ids
+                }
+                expected_addrs = {addresses[name] for key in store.published - before for name in layers_by_key[key]}
+                self.assertEqual(store.copied_addresses(0), expected_addrs)
+                if pcp_rank + 1 < pcp_size:
                     continue
-                self.assertTrue(store.published)
-                self.assertEqual(store.copied_addresses(0), set(addresses.values()))
+                self.assertCountEqual([key for batch, _ in store.finish_calls for key in batch], layers_by_key)
                 meta = metadata(worker, load=True, save=False)
                 worker.prepare_layerwise_step(meta)
                 worker.start_load_kv(meta)

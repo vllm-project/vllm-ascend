@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+
+from vllm_ascend.ops import agmm
+from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+from vllm_ascend.ops.linear_op import get_parallel_op
+from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+from vllm_ascend.utils import AscendDeviceType
+
+
+@pytest.fixture
+def layer():
+    with (
+        patch.object(agmm, "get_ascend_device_type", return_value=AscendDeviceType.A3),
+        patch.object(agmm.torch_npu, "npu_all_gather_base_mm", create=True),
+    ):
+        yield SimpleNamespace(
+            custom_op=None,
+            bias=None,
+            gather_output=False,
+            tp_size=2,
+            input_size_per_partition=256,
+            quant_method=SimpleNamespace(quant_method=AscendW8A8DynamicLinearMethod()),
+        )
+
+
+@pytest.mark.parametrize("tp", [1, 2, 3, 4, 8, 16, 32])
+def test_supported_tp(layer, tp):
+    layer.tp_size = tp
+    assert agmm.is_agmm_supported(layer) == (tp in (2, 4, 8))
+
+
+def test_disabled_tp_resolves_to_single_rank(layer):
+    layer.custom_op, _, layer.tp_size = get_parallel_op(True, "model.layers.0.self_attn.qkv_proj", layer, "column")
+    assert layer.tp_size == 1
+    assert not agmm.is_agmm_supported(layer)
+
+
+@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A5, AscendDeviceType._310P])
+def test_unsupported_device(layer, device):
+    with patch.object(agmm, "get_ascend_device_type", return_value=device):
+        assert not agmm.is_agmm_supported(layer)
+
+
+def test_projection_requirements(layer):
+    assert agmm.is_agmm_supported(layer)
+    for attr, value in (
+        ("input_size_per_partition", 255),
+        ("input_size_per_partition", 65535),
+        ("custom_op", object()),
+        ("gather_output", True),
+        ("bias", object()),
+        ("requires_unquantized_input", True),
+        ("quant_method", AscendUnquantizedLinearMethod()),
+    ):
+        with patch.object(layer, attr, value, create=True):
+            assert not agmm.is_agmm_supported(layer), attr
+    with patch.object(agmm.torch_npu, "npu_all_gather_base_mm", None):
+        assert not agmm.is_agmm_supported(layer)
+
+
+def test_only_dynamic_int8_projection(layer):
+    class OtherScheme(AscendW8A8DynamicLinearMethod):
+        pass
+
+    layer.quant_method.quant_method.act_quant_type = torch.bfloat16
+    assert not agmm.is_agmm_supported(layer)
+    layer.quant_method.quant_method = OtherScheme()
+    assert not agmm.is_agmm_supported(layer)
+
+
+def test_agmm_with_residual_dispatches_by_layer_name():
+    layers = {"first": Mock(), "second": Mock()}
+    x, residual, positions = torch.ones(2, 8), torch.zeros(2, 8), torch.arange(3)
+    with patch.object(agmm, "get_forward_context") as context:
+        context.return_value.no_compile_layers = layers
+        for name, layer in layers.items():
+            result = agmm.agmm_with_residual(x, residual, positions, name, 4)
+            assert result is layer.agmm_with_residual.return_value
+            layer.agmm_with_residual.assert_called_once_with(x, residual, positions)
+
+
+def test_agmm_fake_returns_unpadded_projection_and_local_residual():
+    x = torch.empty((512, 16), dtype=torch.bfloat16, device="meta")
+    residual = torch.empty_like(x, dtype=torch.float32)
+    positions = torch.empty(2047, dtype=torch.long, device="meta")
+
+    output, updated_residual = torch.ops.vllm.agmm_with_residual(x, residual, positions, "attn", 7)
+
+    assert output.shape == (2047, 7)
+    assert output.dtype == x.dtype
+    assert updated_residual.shape == residual.shape
+    assert updated_residual.dtype == residual.dtype
+
+
+def test_all_gather_matmul():
+    group = Mock(world_size=2, rank_in_group=1)
+    get_comm = group.device_group._get_backend.return_value.get_hccl_comm_name
+    get_comm.side_effect = ["original", "restored"]
+    x = torch.ones(4, 256, dtype=torch.int8)
+    scale = torch.ones(4)
+    output = torch.zeros(8, 8, dtype=torch.bfloat16)
+    with (
+        patch.object(agmm, "get_tp_group", return_value=group),
+        patch.object(agmm.torch_npu, "npu_all_gather_base_mm", return_value=(output, None), create=True) as mm,
+    ):
+        for value, comm in enumerate(("original", "restored"), start=1):
+            weight = torch.full((256, 8), value, dtype=torch.int8)
+            weight_scale = torch.full((8,), float(value))
+            assert agmm.all_gather_matmul(x, weight, scale, weight_scale) is output
+            get_comm.assert_called_with(1)
+            assert mm.call_args.args == (x, weight, comm, 2)
+            kwargs = mm.call_args.kwargs
+            torch.testing.assert_close(kwargs["x1_scale"], scale[:, None])
+            torch.testing.assert_close(kwargs["x2_scale"], weight_scale[None, :])
+            assert kwargs["gather_output"] and kwargs["comm_mode"] == "aiv"
+            assert kwargs["output_dtype"] == torch.bfloat16

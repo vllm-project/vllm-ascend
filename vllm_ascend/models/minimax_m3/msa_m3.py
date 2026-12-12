@@ -23,6 +23,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.parameter import BasevLLMParameter, BlockQuantScaleParameter
+from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -50,6 +51,7 @@ from vllm_ascend.device.hardware_profile import (
 )
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
     _MSA_INDEX_BLOCK_SIZE,
+    _can_use_index_score_topk_fusion,
     _decode_gbsa_metadata_key,
     minimax_m3_sparse_attn,
     minimax_m3_sparse_attn_decode,
@@ -64,7 +66,9 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
 from vllm_ascend.models.minimax_m3.ops.msa_m3_union import (
     UNION_SIZE,
     minimax_m3_sparse_attn_union,
+    prefill_topk_counts_cpu,
     prepare_union_gbsa_metadata,
+    union_counts_match_indices,
 )
 from vllm_ascend.ops.linear import AscendColumnParallelLinear
 from vllm_ascend.ops.linear_op import get_parallel_op
@@ -334,11 +338,16 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         return AscendSFAIndexerCacheSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
-            head_size=self.head_dim,
+            head_size=self.head_dim // 2 if self.kv_cache_dtype == "mxfp4" else self.head_dim,
             dtype=self.dtype,
             cache_dtype_str=self.kv_cache_dtype,
-            scale_dim=int(self.dtype == torch.int8),
-            scale_dtype=torch.float32 if self.dtype == torch.int8 else torch.int8,
+            scale_dim=self.head_dim // 32 if self.kv_cache_dtype == "mxfp4" else int(self.dtype == torch.int8),
+            scale_dtype=torch.float8_e8m0fnu
+            if self.kv_cache_dtype == "mxfp4"
+            else torch.float32
+            if self.dtype == torch.int8
+            else torch.int8,
+            cache_sparse_li_c4=self.kv_cache_dtype == "mxfp4",
         )
 
     def forward(self) -> None: ...
@@ -541,6 +550,15 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
         kv_cache_torch_dtype: torch.dtype = torch.bfloat16,
     ) -> None:
         super().__init__()
+        self.use_mxfp4 = kv_cache_dtype == "mxfp4"
+        if self.use_mxfp4 and get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
+            raise ValueError("MSAIndexScore A4C4 requires Ascend 950 hardware")
+        if self.use_mxfp4:
+            if index_head_dim not in (64, 128):
+                raise ValueError("MSAIndexScore MXFP4 requires index head dimension 64 or 128")
+            if not _CANN_INDEX_SCORE_AVAILABLE:
+                raise ValueError("MSAIndexScore MXFP4 requires the CANN IndexScore metadata path")
+            kv_cache_torch_dtype = torch.uint8
         self.num_kv_heads = num_kv_heads
         self.scale = scale
         self.topk_blocks = topk_blocks
@@ -560,9 +578,10 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
     def forward(
         self,
         index_query: torch.Tensor,
+        packed_query: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[
         torch.Tensor | None,
-        torch.Tensor | None,
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
         torch.Tensor | None,
     ]:
         forward_context = get_forward_context()
@@ -576,9 +595,13 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
         num_decode_tokens = index_md.num_decode_tokens
         iq = index_query[:num_tokens].view(-1, self.num_index_heads, self.index_head_dim)
         kv = self.index_cache.kv_cache
+        if packed_query is not None or (isinstance(kv, (tuple, list)) and kv[0].dtype == torch.uint8):
+            from .ops.msa_m3_mxfp4 import mxfp4_index_forward
+
+            return mxfp4_index_forward(self, index_md, iq, packed_query, kv)
 
         decode_topk: torch.Tensor | None = None
-        prefill_topk: torch.Tensor | None = None
+        prefill_topk: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None
         decode_select_num_idx: torch.Tensor | None = None
         if index_md.num_decodes > 0:
             d = index_md.decode
@@ -720,6 +743,8 @@ class AscendMiniMaxM3Indexer(nn.Module):
         kv_cache_torch_dtype: torch.dtype = torch.bfloat16,
     ) -> None:
         super().__init__()
+        if get_current_vllm_config().attention_config.indexer_kv_dtype == "mxfp4":
+            kv_cache_dtype = "mxfp4"
         self.impl = AscendMiniMaxM3IndexerImpl(
             num_kv_heads=num_kv_heads,
             scale=scale,
@@ -742,12 +767,15 @@ class AscendMiniMaxM3Indexer(nn.Module):
     def forward(
         self,
         index_query: torch.Tensor,
+        packed_query: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[
         torch.Tensor | None,
         torch.Tensor | None,
         torch.Tensor | None,
     ]:
-        return self.impl(index_query)
+        if packed_query is None:
+            return self.impl(index_query)
+        return self.impl(index_query, packed_query)
 
 
 class AscendMiniMaxM3SparseBackend(AttentionBackend):
@@ -826,6 +854,28 @@ class AscendMiniMaxM3SparsePrefillMetadata:
     num_union_groups: int = 0
     cu_seqlens_q_int64: torch.Tensor | None = None
     union_gbsa_metadata: dict[tuple[int, int], torch.Tensor] | None = None
+    union_topk_counts: dict[int, torch.Tensor] | None = None
+    union_topk_counts_cpu: dict[int, torch.Tensor] | None = None
+    union_topk_count_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
+    pin_union_topk_counts: bool = False
+
+    def get_union_topk_counts(self, topk: int, indices: torch.Tensor) -> torch.Tensor | None:
+        """Prepare a batch's fallback counts only for indices-only CANN output."""
+        counts = self.union_topk_counts.get(topk) if self.union_topk_counts is not None else None
+        if counts is None or counts.shape != indices.shape[:-1]:
+            return None
+        assert self.union_topk_counts_cpu is not None and self.union_topk_count_inputs is not None
+        if topk not in self.union_topk_counts_cpu:
+            counts_cpu = prefill_topk_counts_cpu(*self.union_topk_count_inputs, topk)
+            # Retain a distinct host allocation for each batch until its
+            # asynchronous copy completes, including during graph warmup.
+            if self.pin_union_topk_counts:
+                counts_cpu = counts_cpu.pin_memory()
+            self.union_topk_counts_cpu[topk] = counts_cpu
+            # UNIFORM_BATCH leaves Union prefill attention eager. Full-graph prefill
+            # would need to refresh this shared buffer before each batch's replay.
+            counts.copy_(counts_cpu, non_blocking=True)
+        return counts
 
 
 @dataclass
@@ -888,6 +938,17 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         self.union_gbsa_metadata_buffers = {
             config: torch.empty(_GBSA_METADATA_SIZE, dtype=torch.int32, device=device) for config in union_configs
         }
+        # The CANN fused TopK has a layer-independent number of causally visible
+        # blocks per row. Reserve stable fallback buffers; fill them only when
+        # the operator does not supply device counts.
+        # Main and index KV caches share a layer dtype, so Union excludes the INT8
+        # separate-TopK path. If the dtypes diverge, check the producer before skipping the sort.
+        self.union_topk_count_buffers = {
+            topk: torch.empty((1, self.context_len_buffer.numel()), dtype=torch.int32, device=device)
+            for topk in {topk for _, topk in union_configs}
+            if _USE_ASCENDC_INDEX_SCORE_PREFILL and _can_use_index_score_topk_fusion(topk)
+        }
+        self.pin_union_topk_counts = device.type != "cpu" and is_pin_memory_available()
         # Retain buffers for the builder lifetime: captured graphs keep these
         # addresses. Different speculative query lengths must not overwrite one
         # another's prefix. Uniform padding follows the previous decode path.
@@ -1063,6 +1124,14 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 cu_q_int64.copy_(cu_seqlens_q)
                 prefill_metadata.cu_seqlens_q_int64 = cu_q_int64
                 prefill_metadata.union_gbsa_metadata = self.union_gbsa_metadata_buffers
+                prefill_metadata.union_topk_counts = {
+                    topk: buffer[:, :num_prefill_tokens] for topk, buffer in self.union_topk_count_buffers.items()
+                }
+                prefill_metadata.union_topk_counts_cpu = {}
+                # The runner may reuse its CPU lengths before the first sparse
+                # layer requests fallback counts. Snapshot the batch inputs.
+                prefill_metadata.union_topk_count_inputs = (prefill_query_lens_cpu, prefill_kv_lens_cpu.clone())
+                prefill_metadata.pin_union_topk_counts = self.pin_union_topk_counts
                 for (num_heads, topk), buffer in self.union_gbsa_metadata_buffers.items():
                     buffer.copy_(
                         prepare_union_gbsa_metadata(
@@ -1154,7 +1223,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         kv_cache: torch.Tensor,
         topk_idx: tuple[
             torch.Tensor | None,
-            torch.Tensor | None,
+            torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
             torch.Tensor | None,
         ],
         output: torch.Tensor,
@@ -1220,9 +1289,18 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         if main_md.num_prefills > 0:
             p = main_md.prefill
             assert p is not None and prefill_topk is not None
+            prefill_counts = None
+            if isinstance(prefill_topk, tuple):
+                prefill_topk, prefill_counts = prefill_topk
             # Prefill priority: Union -> native GBSA.
             if self.use_union_attention:
                 assert p.union_gbsa_metadata is not None
+                counts = prefill_counts
+                if counts is None:
+                    counts = p.get_union_topk_counts(self.topk_blocks, prefill_topk)
+                elif not union_counts_match_indices(counts, prefill_topk):
+                    # Recount and sort the actual selections when CANN returns incompatible counts.
+                    counts = None
                 minimax_m3_sparse_attn_union(
                     q[num_decode_tokens:],
                     kv_cache,
@@ -1237,6 +1315,8 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     self.scale,
                     out[num_decode_tokens:],
                     p.union_gbsa_metadata[(self.num_heads, self.topk_blocks)],
+                    select_num_idx=counts,
+                    indices_are_sorted=counts is not None,
                 )
             else:
                 minimax_m3_sparse_attn(
