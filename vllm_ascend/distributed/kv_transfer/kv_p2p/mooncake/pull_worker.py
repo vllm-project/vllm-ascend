@@ -793,10 +793,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     layer_remote_dcp_size,
                     tuple(tuple(group) for group in remote_tp_rank_groups),
                     remote_metadata.group_indices[remote_layer_index],
-                    # Request mappings can span PP ranks with different layouts.
+                    # Layers sharing a spec can have different kernel page sizes.
                     (
                         local_dcp_size,
-                        layer_remote_dcp_size,
+                        self.block_size_scales[local_layer_index][0],
                         remote_metadata.layer_block_sizes[remote_layer_index],
                         remote_metadata.block_size_scales[remote_layer_index][0],
                         remote_metadata.cp_kv_cache_interleave_size,
@@ -814,11 +814,11 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                             remote_metadata.layer_block_sizes[remote_layer_index]
                             // remote_metadata.block_size_scales[remote_layer_index][0]
                         )
-                        assert local_kernel_block_size == remote_kernel_block_size, (
-                            "MooncakeConnector does not support different local and remote kernel block size %s | %s.",
-                            local_kernel_block_size,
-                            remote_kernel_block_size,
-                        )
+                        if local_kernel_block_size != remote_kernel_block_size:
+                            raise ValueError(
+                                "MooncakeConnector does not support different local and remote kernel block size: "
+                                f"local={local_kernel_block_size}, remote={remote_kernel_block_size}"
+                            )
                     transfer_block_ids = self._compute_group_block_ids(
                         request_id,
                         remote_tp_rank_groups,

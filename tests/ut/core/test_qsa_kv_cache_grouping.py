@@ -1,7 +1,10 @@
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import torch
+from vllm.config import KVTransferConfig
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
@@ -52,6 +55,38 @@ def test_non_qsa_grouping_delegates_to_upstream_vllm(monkeypatch) -> None:
 
     assert actual is expected
     upstream_grouping.assert_called_once_with(vllm_config, specs)
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="requires the native HiSparse cache planner")
+def test_qsa_hisparse_pd_preserves_original_indexer_pages(monkeypatch) -> None:
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheGroupRole, MLAAttentionSpec
+
+    name = "indexer"
+    original = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4)
+    configs = make_layer_cache_configs({name: original})
+    group = KVCacheGroup.from_layers(configs, role=KVCacheGroupRole.HISPARSE_INDEXER)
+    packed = replace(group, block_size=1152, kv_cache_specs={name: replace(original, block_size=1152)})
+    monkeypatch.setattr(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", Mock(return_value=[packed]))
+    config = _ordinary_config()
+    config.model_config.hf_config.model_type = "qwen4_exp"
+    config.attention_config.hisparse_config = object()
+    builder = kv_cache_config_builder.AscendKVCacheConfigBuilder()
+    assert builder.get_kv_cache_groups(config, configs, resolve_dcp_interleave=False) == [packed]
+
+    consumer = {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+    }
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector", kv_role="kv_consumer", kv_connector_extra_config={"connectors": [consumer]}
+    )
+    assert builder.get_kv_cache_groups(config, configs, resolve_dcp_interleave=False) == [group]
+
+    configs["other"] = replace(configs[name], spec=replace(original, block_size=256))
+    mixed = replace(packed, kv_cache_specs={**packed.kv_cache_specs, "other": packed.kv_cache_specs[name]})
+    with pytest.raises(ValueError, match="Indexer.*128.*256"):
+        kv_cache_config_builder.preserve_qsa_pd_indexer_pages(config, [mixed], configs)
 
 
 def test_non_qsa_config_uses_upstream_vllm_planner(monkeypatch) -> None:

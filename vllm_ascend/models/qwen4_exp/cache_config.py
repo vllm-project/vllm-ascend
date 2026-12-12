@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from itertools import groupby
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import regex as re
 import torch
@@ -38,6 +38,9 @@ from vllm_ascend.core.kv_cache_interface import (
     may_override_num_blocks,
 )
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXFP8Spec
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
 
 QSA_MAIN: Final = "qsa_main"
 QSA_RAW: Final = "qsa_raw"
@@ -922,6 +925,34 @@ def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
         return False
     model_config = vllm_config.model_config
     return model_config is not None and model_config.hf_config.model_type == "qwen4_exp"
+
+
+def preserve_qsa_pd_indexer_pages(
+    vllm_config: VllmConfig, groups: list[KVCacheGroup], layer_configs: dict[str, KVCacheLayerConfig]
+) -> list[KVCacheGroup]:
+    """Keep QSA's original Indexer pages as the Mooncake wire pages."""
+    if not is_qsa_hisparse_enabled(vllm_config):
+        return groups
+
+    from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
+
+    if not uses_memfabric_pd(vllm_config.kv_transfer_config):
+        return groups
+
+    from vllm.v1.kv_cache_interface import KVCacheGroupRole
+
+    groups = list(groups)
+    for index, group in enumerate(groups):
+        if group.role is not KVCacheGroupRole.HISPARSE_INDEXER or not group.layer_names:
+            continue
+        # Packing several Indexer pages into one pool block leaves gaps that
+        # Mooncake cannot express in its transfer metadata.
+        specs = {name: layer_configs[name].spec for name in group.layer_names}
+        block_sizes = {spec.block_size for spec in specs.values()}
+        if len(block_sizes) != 1:
+            raise ValueError(f"QSA HiSparse P/D requires one Indexer block size per group, got {sorted(block_sizes)}")
+        groups[index] = replace(group, block_size=block_sizes.pop(), kv_cache_specs=specs)
+    return groups
 
 
 def get_qwen4_exp_pool_bytes_per_block(
