@@ -75,9 +75,11 @@ private:
     TQue<QuePosition::VECOUT, 1> quantOutQueue;
     TQue<QuePosition::VECOUT, 1> quantScaleOutQueue;
     TBuf<TPosition::VECCALC> reduceWorkspace;
+    TBuf<TPosition::VECCALC> smoothScaleBuf_;
     uint32_t blockIdx = 0;
     int64_t aicCoreNum = 0;
     int64_t aivCoreNum = 0;
+    int64_t cachedSmoothGroupIdx = -1;
     float limited = FLOAT_INF;
 };
 
@@ -220,14 +222,24 @@ __aicore__ inline void GMMA4W4PostProcess::ApplySmoothScale(uint32_t loopIdx, Ve
 
     if (smoothScaleDimNum == NUM_2) {
         // smoothScale形状为 (E, N/2)，只需要当前group的那一行
-        // Swiglu() uses DataCopy on V to copy workspaceLocal into the first half of the current mmLocal_fp32 row.
-        // ApplySmoothScale() reads those activations on S with mmLocal_fp32.GetValue(preOffset + j).
-        GmmsqSetWaitFlag<HardEvent::V_S>();
-        for (uint32_t j = 0; j < halfTokenLen; j++) {
-            float scale = smoothScaleGM.GetValue(groupIdx * halfTokenLen + j);
-            float val = mmLocal_fp32.GetValue(preOffset + j);
-            mmLocal_fp32.SetValue(preOffset + j, val * scale);
+        LocalTensor<float> smoothScaleLocal = smoothScaleBuf_.Get<float>();
+        if (static_cast<int64_t>(groupIdx) != cachedSmoothGroupIdx) {
+            if (cachedSmoothGroupIdx != -1) {
+                // Wait for prior vector Mul reads of smoothScaleLocal before MTE2 overwrites it.
+                GmmsqSetWaitFlag<HardEvent::V_MTE2>();
+            }
+            DataCopyExtParams copyParams{1, static_cast<uint32_t>(halfTokenLen * sizeof(float)), 0, 0, 0};
+            DataCopyPadExtParams<float> padParams{false, 0, 0, 0};
+            DataCopyPad(smoothScaleLocal,
+                        smoothScaleGM[static_cast<uint64_t>(groupIdx) * static_cast<uint64_t>(halfTokenLen)],
+                        copyParams, padParams);
+            // ApplySmoothScale() loads smoothScaleLocal on MTE2 before vector Mul consumes it.
+            GmmsqSetWaitFlag<HardEvent::MTE2_V>();
+            cachedSmoothGroupIdx = static_cast<int64_t>(groupIdx);
         }
+        Mul(mmLocal_fp32[preOffset], mmLocal_fp32[preOffset], smoothScaleLocal, static_cast<int32_t>(halfTokenLen));
+        // Quant() reads the smoothed mmLocal_fp32 row with vector Abs.
+        PipeBarrier<PIPE_V>();
     } else if (smoothScaleDimNum == 1) {
         // smoothScale形状为 (E,)，需要广播到 (N/2)
         float scale = smoothScaleGM.GetValue(groupIdx);
@@ -243,10 +255,6 @@ __aicore__ inline void GMMA4W4PostProcess::Quant(uint32_t loopIdx, VecConfig &ve
 {
     uint64_t preOffset = loopIdx * gmmSwigluQuantV2->tokenLen;
     uint64_t halfTokenLen = gmmSwigluQuantV2->tokenLen / BISECT;
-    if (gmmSwigluQuantV2BaseParams->smoothScaleDimNum == NUM_2) {
-        // ApplySmoothScale() writes mmLocal_fp32 with scalar SetValue before Quant() reads it with vector Abs.
-        GmmsqSetWaitFlag<HardEvent::S_V>();
-    }
     Abs(mmLocal_fp32[preOffset + gmmSwigluQuantV2->tokenLen / BISECT], mmLocal_fp32[preOffset], halfTokenLen);
     PipeBarrier<PIPE_V>();
     // reduceMax
@@ -261,10 +269,10 @@ __aicore__ inline void GMMA4W4PostProcess::Quant(uint32_t loopIdx, VecConfig &ve
     // Quant() reads that value on S with reduceResLocal.GetValue(0) to compute
     // the output scale and the quantization multiplier.
     GmmsqSetWaitFlag<HardEvent::V_S>();
-    float quantScale = reduceResLocal.GetValue(0) / QUANT_SCALE_INT8;
+    const float maxVal = reduceResLocal.GetValue(0);
     LocalTensor<float> quantScaleLocal = quantScaleOutQueue.DeQue<float>();
-    quantScaleLocal.SetValue(loopIdx, quantScale);
-    quantScale = QUANT_SCALE_INT8 / reduceResLocal.GetValue(0);
+    quantScaleLocal.SetValue(loopIdx, maxVal / QUANT_SCALE_INT8);
+    float quantScale = (maxVal > 0.0f) ? (QUANT_SCALE_INT8 / maxVal) : 0.0f;
     // Quant() computes quantScale on S for vector Muls. Its scalar SetValue also writes quantScaleLocal
     // before the V-to-MTE3 handoff that lets customDataCopyOut() copy those scales to quantScaleOutputGM.
     GmmsqSetWaitFlag<HardEvent::S_V>();
@@ -341,6 +349,14 @@ __aicore__ inline void GMMA4W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
     // two 32 byte buffer for reduceMax calculation in Quant.
     pipe->InitBuffer(reduceWorkspace, gmmSwigluQuantV2->tokenLen / SWIGLU_REDUCE_FACTOR * sizeof(float) +
                                           UB_BLOCK_UNIT_SIZE + UB_BLOCK_UNIT_SIZE);
+    if (gmmSwigluQuantV2BaseParams->smoothScaleDimNum == NUM_2) {
+        // CalMaxRowInUbA8W4 reserves 6 * tokenLen linear UB bytes (4 * tokenLen unused without weightAux);
+        // smoothScaleBuf_ uses AlignUp(2 * tokenLen, 32), staying strictly within the tiling UB budget.
+        pipe->InitBuffer(smoothScaleBuf_,
+                         AlignUp<UB_BLOCK_UNIT_SIZE>(static_cast<uint32_t>(
+                             gmmSwigluQuantV2->tokenLen / SWIGLU_REDUCE_FACTOR * sizeof(float))));
+    }
+    cachedSmoothGroupIdx = -1;
 }
 
 __aicore__ inline void GMMA4W4PostProcess::Process(WorkSpaceSplitConfig &workspaceSplitConfig,
