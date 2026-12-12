@@ -256,7 +256,17 @@ class DecoderReplayState:
         # Initialize before early exits: capture and profile may also need warmup.
         if self.slots is None:
             self._initialize(inputs)
-        if for_capture or mode != CUDAGraphMode.NONE or get_mrv2_in_profile_run():
+        # A PIECEWISE graph of the decoder replay layers breaks out to the replay
+        # batch when it is wide enough, and the break runs the layers eagerly at
+        # the compacted width. Such a graph needs the compacted batch prepared
+        # here, exactly as an eager step does; other graph modes keep the whole
+        # batch and must not prepare one.
+        breaks_out = (
+            mode != CUDAGraphMode.NONE
+            and self.layers.trim_threshold is not None
+            and inputs.batch.num_tokens_after_padding >= self.layers.trim_threshold
+        )
+        if for_capture or (mode != CUDAGraphMode.NONE and not breaks_out) or get_mrv2_in_profile_run():
             return
 
         # Compaction requires coordinated execution lengths across DP replicas.

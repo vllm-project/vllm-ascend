@@ -85,6 +85,12 @@ class EngramModelState(AscendModelState):
         # Engram uses the model-specific replay state instead of preparing
         # a second replay batch in AscendModelState.
         self.decoder_replay = None
+        # Engram replaces where the replay batch is prepared, not the trim gate:
+        # `DecoderReplayState.prepare` prepares the batch for a PIECEWISE graph that
+        # breaks out, and the layers still need the threshold that decides it.
+        layers = getattr(self.model, "decoder_replay_layers", None)
+        if layers is not None:
+            self._initialize_replay_trim_threshold(layers)
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
