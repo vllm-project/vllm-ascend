@@ -48,6 +48,8 @@
 #include "attention/indexer_region_score/indexer_region_score_torch_adpt.h"
 #include "moe/causal_conv1d_v310/causal_conv1d_310_torch_adpt.h"
 #include "attention/attn_res_fwd/attn_res_fwd_torch_adpt.h"
+#include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_torch_adpt.h"
+#include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule_v310/recurrent_gated_delta_rule_310_torch_adpt.h"
 #include "attention/hisparse_resolve_residency/hisparse_resolve_residency_torch_adpt.h"
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
@@ -2871,6 +2873,18 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "Tensor? output_norm_weight=None, float output_norm_eps=1e-5, int block_write_idx=-1, "
         "bool return_materialized=False, bool mix=True, bool optimize_prefill=False) -> (Tensor(c), Tensor(b), Tensor(c))");
     ops.impl("attn_res_fwd", torch::kPrivateUse1, &vllm_ascend::attn_res_fwd);
+    ops.def(
+        "causal_conv1d_update_packed_qkv_beta(Tensor received, Tensor(a!) conv_state, Tensor weight, "
+        "Tensor query_start_loc, Tensor conv_state_indices, Tensor num_accepted_tokens, "
+        "int max_query_len) -> (Tensor, Tensor)");
+    ops.impl("causal_conv1d_update_packed_qkv_beta", torch::kPrivateUse1,
+             &vllm_ascend::causal_conv1d_update_packed_qkv_beta);
+    ops.def(
+        "attn_res_fwd_with_expert_add(Tensor prefix_sum, Tensor shared, Tensor routed, Tensor(a!) block_residual, "
+        "Tensor proj_weight, Tensor norm_weight, float norm_eps, int num_valid_blocks, "
+        "Tensor? output_norm_weight=None, float output_norm_eps=1e-5, int block_write_idx=-1, "
+        "bool optimize_prefill=False) -> (Tensor, Tensor)");
+    ops.impl("attn_res_fwd_with_expert_add", torch::kPrivateUse1, &vllm_ascend::attn_res_fwd_with_expert_add);
 
     ops.def(
         "dequant_situ_quant(Tensor x, "

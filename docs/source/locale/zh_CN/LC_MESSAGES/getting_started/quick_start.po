@@ -276,3 +276,12 @@ msgstr ""
 
 msgid "=== \"Atlas 300I Duo / Atlas 200I Pro\""
 msgstr "=== \"Atlas 300I Duo / Atlas 200I Pro\""
+
+msgid ""
+"If the container exits during startup with a GLIBC version error, the host "
+"GLIBC is newer than the one in the image. See [Why does the container fail "
+"to start with a GLIBC version error?](../faqs.md#faq-glibc-version-error) "
+"for the two workarounds."
+msgstr ""
+"如果容器在启动时因 GLIBC 版本错误而退出，说明宿主机的 GLIBC 版本比镜像中的更新。两种解决办法请参见 [为什么容器会因 GLIBC "
+"版本错误而启动失败？](../faqs.md#faq-glibc-version-error)。"
