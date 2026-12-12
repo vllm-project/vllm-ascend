@@ -14,15 +14,23 @@ from vllm_ascend.device_allocator.sleep_mem_optimized import AclGraphSleepWakeup
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 
 
-def validate_hbm_recovery(worker, dead_dp_ranks) -> None:
-    """Reject unsupported recovery before transfers or communicator teardown."""
+def graph_recovery_unsupported_reason(worker, dead_dp_ranks) -> str | None:
+    """Return why MC2/ACL graph recovery cannot run, or None when it can."""
     if dead_dp_ranks:
         # MC2 retains original EP slots for elastic masks. Recreating it with
         # fewer ranks would change expert routing; the old group waits on dead ranks.
-        raise RuntimeError("HBM UCE recovery after scale-down requires engine restart")
+        return "HBM UCE recovery after scale-down requires engine restart"
     runner = worker.model_runner
     if runner.model_state.supports_mm_inputs and runner.model_state.encoder_runner.has_cudagraph():
-        raise RuntimeError("HBM UCE recovery does not support encoder graphs yet")
+        return "HBM UCE recovery does not support encoder graphs yet"
+    return None
+
+
+def validate_hbm_recovery(worker, dead_dp_ranks) -> None:
+    """Reject unsupported recovery before transfers or communicator teardown."""
+    reason = graph_recovery_unsupported_reason(worker, dead_dp_ranks)
+    if reason is not None:
+        raise RuntimeError(reason)
 
 
 @torch.inference_mode()

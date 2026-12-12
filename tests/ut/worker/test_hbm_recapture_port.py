@@ -39,7 +39,13 @@ def recovery():
     events: list[str | tuple[str, int]] = []
     ns = load_definitions(
         "vllm_ascend/worker/sentinel/graph_recovery.py",
-        ["recover_acl_graphs", "_recover_v2_graphs", "validate_hbm_recovery", "_iter_speculator_graph_managers"],
+        [
+            "recover_acl_graphs",
+            "_recover_v2_graphs",
+            "graph_recovery_unsupported_reason",
+            "validate_hbm_recovery",
+            "_iter_speculator_graph_managers",
+        ],
         torch=NS(inference_mode=lambda: lambda fn: fn, npu=NS(synchronize=lambda: events.append("sync"))),
         CUDAGraphMode=MODES,
         logger=Mock(),
@@ -130,6 +136,8 @@ def retry_worker():
         mooncake_recovery=NS(restore_kv_transfer_resources=Mock(side_effect=lambda *_: events.append("transfers"))),
         logger=Mock(),
         use_cann_megamoe=lambda _: False,
+        get_dp_group=lambda: NS(dead_dp_ranks=set()),
+        graph_recovery_unsupported_reason=Mock(return_value=None),
         recover_acl_graphs=Mock(side_effect=lambda *_: events.append("graphs")),
     )
     sentinel = ns["WorkerSentinel"].__new__(ns["WorkerSentinel"])
@@ -169,6 +177,28 @@ def test_recovery_stage_order(retry_worker, mode):
         sentinel._agree_retry_and_release_transfers.assert_not_called()
         sentinel._release_kv_transfer_resources.assert_not_called()
         ns["mooncake_recovery"].restore_kv_transfer_resources.assert_not_called()
+    assert sentinel.fault_info is None
+    assert not sentinel.worker_faulted and not sentinel._requires_restart
+
+
+def test_normal_retry_skips_graph_recovery_when_unsupported(retry_worker):
+    sentinel, ns, events = retry_worker
+
+    def prepare(_):
+        events.append("prepare")
+        return False, False, ([object()], [])
+
+    sentinel._agree_retry_and_release_transfers.side_effect = prepare
+    ns["graph_recovery_unsupported_reason"].return_value = "HBM UCE recovery does not support encoder graphs yet"
+
+    result = sentinel.retry(NS(instruction="retry", request_id="round"))
+
+    assert result == WorkerRecoveryResult(reset_prefix_cache=False, kv_transfer_recovered=True)
+    # Keep the pre-recovery path instead of raising after the device reset and
+    # transfer teardown; the worker must still finish the retry.
+    assert events == ["prepare", "reset", "groups", "transfers"]
+    ns["recover_acl_graphs"].assert_not_called()
+    ns["logger"].warning.assert_called_once()
     assert sentinel.fault_info is None
     assert not sentinel.worker_faulted and not sentinel._requires_restart
 
