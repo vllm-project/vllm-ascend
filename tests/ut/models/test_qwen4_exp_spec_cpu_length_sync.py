@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Key regressions for the initialization-time CPU length policy."""
 
+import sys
+from importlib import import_module
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -175,19 +177,27 @@ def test_failed_snapshot_drain_keeps_policy_disabled(runner):
     assert runner.model_state.can_skip_spec_cpu_length_sync() is False
 
 
-def test_dflash2_requires_device_length_draft_and_supported_target(runner):
-    from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend, AscendFlashAttentionMetadataBuilder
+@pytest.fixture(params=["fa_v1", "flash_attention_v3"])
+def dflash_backend(request):
+    # Use the real backend and builder without requiring the optional FA3 kernels.
+    with patch.dict(sys.modules, {"flash_attn_npu_3": Mock()}):
+        yield import_module(f"vllm_ascend.attention.{request.param}").AscendFlashAttentionBackend
+
+
+def test_dflash2_requires_device_length_draft_and_supported_target(runner, dflash_backend):
     from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
 
+    builder = dflash_backend.get_builder_cls()
+    updates_in_graph = builder.supports_draft_decode_metadata_update
     group = NS(
-        backend=AscendFlashAttentionBackend,
-        get_metadata_builder=lambda _: object.__new__(AscendFlashAttentionMetadataBuilder),
+        backend=dflash_backend,
+        get_metadata_builder=lambda _: object.__new__(builder),
     )
     runner.attn_groups.append([group])
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
     runner.speculator = object.__new__(AscendDFlash2Speculator)
     runner.speculator.attn_groups = [[group]]
-    runner.speculator.supports_decode_metadata_update = True
+    runner.speculator.supports_decode_metadata_update = updates_in_graph
     runner.vllm_config = NS(kv_transfer_config=None)
     runner.model_state.initialize_spec_cpu_length_sync(runner)
     assert runner.model_state.can_skip_spec_cpu_length_sync() is True
@@ -195,14 +205,14 @@ def test_dflash2_requires_device_length_draft_and_supported_target(runner):
     runner.vllm_config.kv_transfer_config = object()
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
     runner.vllm_config.kv_transfer_config = None
-    runner.speculator.supports_decode_metadata_update = False
+    runner.speculator.supports_decode_metadata_update = not updates_in_graph
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
-    runner.speculator.supports_decode_metadata_update = True
+    runner.speculator.supports_decode_metadata_update = updates_in_graph
     runner.speculator.attn_groups = [[group, runner.attn_groups[0][0]]]
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
     runner.speculator.attn_groups = [[group]]
     group.get_metadata_builder = lambda _: object()
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
-    group.get_metadata_builder = lambda _: object.__new__(AscendFlashAttentionMetadataBuilder)
+    group.get_metadata_builder = lambda _: object.__new__(builder)
     runner.attn_groups = [[group]]
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
