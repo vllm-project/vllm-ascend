@@ -1350,9 +1350,15 @@ class TestSchedulerConfig(TestBase):
 
         self.assertFalse(config.enable_balance_scheduling)
         self.assertFalse(config.recompute_scheduler_enable)
+        self.assertFalse(config.decoder_append_prefill_enable)
         self.assertFalse(config.short_request_first_config.enabled)
         self.assertFalse(hasattr(config, "_additional_config"))
         self.assertFalse(hasattr(config, "_balance_env_value"))
+
+    def test_decoder_append_prefill_switch(self):
+        config = SchedulerConfig.from_additional_config({"scheduler_config": {"decoder_append_prefill_enable": True}})
+        self.assertTrue(config.decoder_append_prefill_enable)
+        self.assertFalse(config.recompute_scheduler_enable)
 
     def test_enabled_balance_scheduling_warns_without_disabling(self):
         for additional_config in (
