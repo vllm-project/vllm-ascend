@@ -413,6 +413,22 @@ class RejectionSamplerConfig:
 
 
 @config
+class FixedSwaDecodeConfig:
+    """Fixed KV length for sliding-window layers in captured decode graphs.
+
+    With ``enabled``, every sliding-window layer of ``AscendAttentionBackend``
+    in a FULL / FULL_DECODE_ONLY decode graph is captured with a constant KV
+    length that covers the window. The real lengths reach the kernel as
+    device-side data (a window view of the block table and a mask), so these
+    layers need no host-side task update at graph replay. Sliding-window
+    layers get private contiguous K and V caches. With P/D disaggregation,
+    set the same value on prefill and decode instances.
+    """
+
+    enabled: bool = False
+
+
+@config
 class RlConfig:
     """Unified defaults for reinforcement-learning workloads.
 
@@ -727,6 +743,9 @@ class AscendConfig:
                 "posterior_threshold": 0.95,
                 "posterior_alpha": 0.4
             },
+            "fixed_swa_decode_config": {
+                "enabled": false
+            },
             "rl_config": {
                 "enabled": false,
                 "sleep_mode_extra_cleanup": false,
@@ -882,6 +901,7 @@ class AscendConfig:
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
+    fixed_swa_decode_config: FixedSwaDecodeConfig = dataclasses.field(default_factory=FixedSwaDecodeConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
 
