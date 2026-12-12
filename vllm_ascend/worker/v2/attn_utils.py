@@ -19,7 +19,7 @@
 
 
 import math
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -104,7 +104,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
-from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -729,9 +728,14 @@ def build_attn_state(
     return attn_state
 
 
-def _get_layer_kv_cache_specs(kv_cache_config: KVCacheConfig) -> dict[str, KVCacheSpec]:
+def _get_layer_kv_cache_specs(
+    kv_cache_config: KVCacheConfig,
+    shared_layers: Collection[str] = (),
+) -> dict[str, KVCacheSpec]:
     return {
-        name: spec for group in kv_cache_config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
+        name: spec
+        for group in kv_cache_config.kv_cache_groups
+        for name, spec in get_group_layer_layouts(group, excluded_layers=shared_layers).items()
     }
 
 
@@ -1032,6 +1036,8 @@ def _allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
     shared_layers: dict[str, str],
     device: torch.device,
+    *,
+    model_cache_layout: Any = None,
 ) -> dict[str, torch.Tensor | tuple[torch.Tensor, ...]]:
     """
     Initialize the KV cache buffer with the correct size. The buffer needs to be
@@ -1050,7 +1056,7 @@ def _allocate_kv_cache(
     vllm_config = get_current_vllm_config()
     if KVPPConfig.from_vllm_config(vllm_config).size > 1:
         caches = allocate_kvpp_cache(vllm_config, kv_cache_config, device)
-        specs = _get_layer_kv_cache_specs(kv_cache_config)
+        specs = _get_layer_kv_cache_specs(kv_cache_config, shared_layers)
         # Indexer reshape expects a tuple even without a quantization scale.
         # Single-component main MLA caches still use a raw Tensor.
         return {
@@ -1061,7 +1067,7 @@ def _allocate_kv_cache(
     kv_cache_raw_tensors: dict[str, Any] = {}
     # prefill disaggregation need the addr of cache tensor be aligned with 2M
     alignment = KV_CACHE_BUFFER_ALIGNMENT
-    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
+    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, shared_layers)
     reuse_layout = get_layerwise_reuse_layout(kv_cache_config)
     if reuse_layout is not None:
         if any(not getattr(spec, "supports_layerwise_reuse", True) for spec in layer_kv_cache_spec.values()):
@@ -1103,7 +1109,7 @@ def _allocate_kv_cache(
             ):
                 raise ValueError("Invalid padded shared-slot KV cache descriptor geometry.")
             slot_layers.update(names)
-        if layer_kv_cache_spec.keys() != (slot_layers | shared_layers.keys()):
+        if layer_kv_cache_spec.keys() != slot_layers:
             raise ValueError("Padded shared-slot KV cache descriptors must cover every cache spec.")
 
         for descriptor in kv_cache_config.kv_cache_tensors:
@@ -1126,16 +1132,8 @@ def _allocate_kv_cache(
         "step5_mtp",
     )
 
-    # Qwen4 QSA hybrids (Qwen3.8 Flash Next): use the model-owned planner and
-    # build the layout from the cache groups themselves. Allocate
-    # slot_count shared slabs plus one dense bank per PLE/hidden owner.
-    # Reshape must preserve the physical byte strides used by this planner.
-    qwen4_cache_layout = build_qwen4_kv_cache_layout(
-        kv_cache_config.kv_cache_groups,
-        kv_cache_config.num_blocks,
-    )
-    if qwen4_cache_layout is not None:
-        return qwen4_cache_layout.allocate_backing(lambda size: _allocate_int8_cache_tensor(size, alignment, device))
+    if model_cache_layout is not None:
+        return model_cache_layout.allocate_backing(lambda size: _allocate_int8_cache_tensor(size, alignment, device))
 
     # Hybrid groups share one backing; descriptors carry per-layer offsets.
     hybrid_backing: torch.Tensor | None = None
@@ -1707,10 +1705,20 @@ def allocate_kv_cache_main(
             shared_layers=shared_layers,
         )
 
+    # Use one model-provided layout for both allocation and view binding.
+    model_cache_layout = None
+    model_config = vllm_config.model_config
+    if architectures := getattr(model_config, "architectures", None):
+        model_cls, _ = model_config.registry.resolve_model_cls(architectures, model_config=model_config)
+        if get_layout := getattr(model_cls, "get_worker_kv_cache_layout", None):
+            layer_specs = _get_layer_kv_cache_specs(kv_cache_config, shared_layers)
+            model_cache_layout = get_layout(kv_cache_config, layer_specs)
+
     raw_tensors = _allocate_kv_cache(
         kv_cache_config,
         shared_layers=shared_layers,
         device=device,
+        model_cache_layout=model_cache_layout,
     )
 
     # Different KV groups can share a slot by using separate block pages.
@@ -1732,6 +1740,7 @@ def allocate_kv_cache_main(
         kernel_block_sizes=kernel_block_sizes,
         shared_kv_cache_layers=shared_layers,
         kv_cache_config=kv_cache_config,
+        model_cache_layout=model_cache_layout,
     )
 
 
@@ -1777,20 +1786,15 @@ def _reshape_kv_cache_v2(
     kernel_block_sizes: list[int],
     shared_kv_cache_layers: dict[str, str],
     kv_cache_config: "KVCacheConfig | None" = None,
+    *,
+    model_cache_layout: Any = None,
 ) -> dict[str, Any]:
     if kv_cache_config is None:
         raise ValueError("Reshape KV cache requires KVCacheConfig.")
 
     vllm_config = get_current_vllm_config()
-    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
+    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, shared_kv_cache_layers)
     kv_caches: dict[str, Any] = {}
-    # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
-    # view from the same deterministic layout that _allocate_kv_cache used:
-    # Shared slabs hold QSA/GDN slots and indexer regions; PLE/hidden banks are private.
-    qwen4_cache_layout = build_qwen4_kv_cache_layout(
-        kv_cache_config.kv_cache_groups,
-        kv_cache_config.num_blocks,
-    )
     for group, selected_kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         group_spec = group.kv_cache_spec
         kernel_block_size = selected_kernel_block_size
@@ -1814,7 +1818,7 @@ def _reshape_kv_cache_v2(
                 continue
 
             if (
-                qwen4_cache_layout is None
+                model_cache_layout is None
                 and type(kv_cache_spec) is FullAttentionSpec
                 and kv_cache_spec.dtype == torch.float8_e4m3fn
                 and is_c8_mxfp_kv_quant(vllm_config)
@@ -1841,8 +1845,8 @@ def _reshape_kv_cache_v2(
                 )
                 continue
 
-            if qwen4_cache_layout is not None:
-                views = qwen4_cache_layout.bind_owner_views(
+            if model_cache_layout is not None:
+                views = model_cache_layout.bind_owner_views(
                     layer_name,
                     kv_cache_raw_tensors[layer_name],
                     kernel_block_size,

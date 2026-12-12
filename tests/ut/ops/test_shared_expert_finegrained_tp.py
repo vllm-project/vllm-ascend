@@ -130,6 +130,7 @@ def test_shared_runner_checks_linear_layout(monkeypatch, gather_output, input_is
     config = SimpleNamespace(
         finegrained_tp_config=FinegrainedTPConfig(shared_expert_tensor_parallel_size=2),
         multistream_overlap_shared_expert=False,
+        enable_shared_expert_block_fp8_swiglu_mx=False,
         enable_shared_expert_dp=False,
     )
     moe = SimpleNamespace(

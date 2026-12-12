@@ -169,7 +169,7 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
 
     def project_q(*args):
         events.append("q")
-        return query
+        return (*query, args[-1])
 
     model.wk_weights_proj = Mock(side_effect=project_weights)
     model._forward_q = Mock(side_effect=project_q)

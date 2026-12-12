@@ -1261,6 +1261,8 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         self.mock_vllm_config.parallel_config.prefill_context_parallel_size = 1
         self.mock_vllm_config.parallel_config.decode_context_parallel_size = 1
         self.mock_vllm_config.speculative_config = None
+        static_forward_context = self.mock_vllm_config.compilation_config.static_forward_context
+        static_forward_context.__getitem__.return_value.impl.rope_metadata_source = None
         self.mock_device = torch.device("cpu")
         # Avoid real ModelConfig: it inspects architectures via a subprocess
         # that requires NPU tooling on CPU CI.
@@ -1940,7 +1942,7 @@ class TestAscendMLAImpl(TestBase):
                 self.assertFalse(impl.is_draft_model)
                 self.assertTrue(impl.enable_mlapo)
 
-    def _rebuild_impl(self):
+    def _rebuild_impl(self, *, use_mla_rope=True):
         """Rebuild the impl from ``setUp`` so tests can tweak projection kwargs."""
         return AscendMLAImpl(
             num_heads=self.impl.num_heads,
@@ -1969,7 +1971,7 @@ class TestAscendMLAImpl(TestBase):
             kv_a_layernorm=self.impl.kv_a_layernorm,
             rotary_emb=self.impl.rotary_emb,
             g_proj=None,
-            use_mla_rope=True,
+            use_mla_rope=use_mla_rope,
         )
 
     @patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=True)

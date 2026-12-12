@@ -25,7 +25,7 @@ from vllm_ascend.attention.utils import (
     get_flashmla_ops,
     get_quant_flashmla_ops,
 )
-from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
+from vllm_ascend.ops.rotary_embedding import gather_mla_rope, get_cos_and_sin_mla
 
 from .a3_mla_sink import A3MLAAdapter
 
@@ -493,6 +493,29 @@ class FlashMLACurrent:
 
 
 @dataclass
+class FlashMLADraftWindow:
+    cu: torch.Tensor
+    used_q: torch.Tensor
+    cache_lens: torch.Tensor
+    block_table: torch.Tensor
+
+    def refresh(self, flash: "FlashMLADecode", window_size: int) -> None:
+        token_live = flash.token_live
+        assert token_live is not None
+        # Treat each query as a separate one-token sequence. The right-aligned
+        # band then ends at the same last KV token for every draft query.
+        reqs = torch.searchsorted(flash.cu[1:], self.cu[:-1], right=True).clamp_max(flash.used_q.numel() - 1)
+        lengths = flash.cache_lens.index_select(0, reqs)
+        first_pages = (lengths - window_size).clamp_min(0) // FLASHMLA_BLOCK_SIZE
+        columns = first_pages[:, None] + torch.arange(self.block_table.shape[1], device=self.cu.device)
+        columns = columns.clamp_max(flash.block_table.shape[1] - 1)
+        self.used_q.copy_(token_live)
+        self.cache_lens.copy_(lengths - first_pages * FLASHMLA_BLOCK_SIZE)
+        self.cache_lens.masked_fill_(~token_live, 0)
+        self.block_table.copy_(flash.block_table[reqs[:, None], columns])
+
+
+@dataclass
 class FlashMLADecode:
     adapter: FlashMLAImpl | QuantFlashMLAImpl | A3MLAAdapter
     query: torch.Tensor | None
@@ -509,6 +532,7 @@ class FlashMLADecode:
     cos: torch.Tensor | None
     sin: torch.Tensor | None
     current: FlashMLACurrent | None = None
+    draft_window: FlashMLADraftWindow | None = None
     output_mask: torch.Tensor | None = None
 
 
@@ -534,11 +558,33 @@ class FlashMLAMetadataBuilder:
         # Ordinary decode reads current KV from its owning rank's cache;
         # speculative causal queries need the replicated current chunk.
         self.use_spec_decode = impl.vllm_config.speculative_config is not None
+        spec_config = impl.vllm_config.speculative_config
+        is_dspark = spec_config is not None and getattr(spec_config, "method", None) == "dspark"
+        sliding_window = getattr(impl, "sliding_window", None) if is_dspark else None
+        if sliding_window is not None and self.dcp_size > 1:
+            # Refuse rather than drop the window, which is what reading it only
+            # at dcp_size == 1 used to do: the draft then attends over the whole
+            # cache instead of the band it was trained on, which costs
+            # acceptance without raising anything.
+            #
+            # FlashMLADraftWindow.refresh takes the band as a contiguous run of
+            # block-table columns from (length - window) // block_size. Under
+            # DCP the table and the lengths are the rank's own, and the sequence
+            # is interleaved across ranks by cp_kv_cache_interleave_size, so a
+            # band that is contiguous in global positions is not a contiguous
+            # run of local columns. Masking it would need a different layout.
+            raise NotImplementedError(
+                "A windowed DSpark draft does not support decode context parallelism "
+                f"(effective draft DCP is {self.dcp_size}): the sliding window cannot "
+                "be masked across interleaved DCP shards. Run the draft with "
+                "decode_context_parallel_size=1, or use an unwindowed draft."
+            )
+        self.window_size = sliding_window
         self.cp_interleave = impl.vllm_config.parallel_config.cp_kv_cache_interleave_size if self.dcp_size > 1 else 1
         if adapter is None:
             adapter = getattr(impl, "a3_mla_adapter", None)
         if adapter is None:
-            window = getattr(impl, "sliding_window", None)
+            window = getattr(impl, "sliding_window", None) if not is_dspark and self.use_spec_decode else None
             adapter = FlashMLAImpl.load(
                 FlashMLAConfig(
                     impl.num_heads,
@@ -558,21 +604,26 @@ class FlashMLAMetadataBuilder:
             if self.dcp_size > 1:
                 raise ValueError("FlashMLA BAND requires the full unsharded KV sequence")
         else:
-            # Match DCPImplMixin's query gather. PCP ranks replicate Q heads even
-            # when DSpark exposes a PCP=1 config for its global query batch.
+            # Match DCPImplMixin's query gather, which deduplicates PCP replicas.
             pcp_size = impl.pcp_group.world_size if self.dcp_size > 1 else 1
             query_gather_size = max(1, self.dcp_size // pcp_size)
-            history_adapter = replace(
-                adapter,
-                config=replace(adapter.config, num_heads=impl.num_heads * query_gather_size, mask_mode=0),
+            history_config = replace(
+                adapter.config, num_heads=impl.num_heads * query_gather_size, mask_mode=FLASHMLA_NON_CAUSAL_MASK_MODE
             )
+            history_adapter = replace(adapter, config=history_config)
             self.adapters[False] = history_adapter
             if self.dcp_size > 1:
                 self.adapters[True] = history_adapter
+            if self.window_size is not None:
+                self.adapters[False] = replace(
+                    history_adapter,
+                    config=replace(history_config, mask_mode=FLASHMLA_BAND_MASK_MODE, sliding_window=self.window_size),
+                )
         self.device = device
         self.dtype = impl.dtype
         self.rope_dtype = getattr(getattr(impl.vllm_config, "model_config", None), "dtype", impl.dtype)
         self.use_rope = impl.use_mla_rope
+        self.rope_metadata_source = getattr(impl, "rope_metadata_source", None)
         self.max_num_reqs = max_num_reqs
         self.quant_max_cache_len = impl.vllm_config.model_config.max_model_len if impl.use_quant_flashmla else None
         # Use the parent's stable decode/speculative capacity for every graph
@@ -635,7 +686,20 @@ class FlashMLAMetadataBuilder:
         lengths = torch.zeros(rows, **ints)
         if causal not in self.adapters:
             raise ValueError("FlashMLA sliding-window drafts require causal attention")
-        adapter, schedule = self._allocate_schedule(self.adapters[causal], tokens, columns, lengths, cu, used)
+        draft_window = None
+        if not causal and self.window_size is not None:
+            # Include one partial page at the beginning of the window.
+            pages = (self.window_size + 2 * FLASHMLA_BLOCK_SIZE - 2) // FLASHMLA_BLOCK_SIZE
+            draft_window = FlashMLADraftWindow(
+                cu=torch.arange(tokens + 1, **ints),
+                used_q=torch.zeros(tokens, **ints),
+                cache_lens=torch.zeros(tokens, **ints),
+                block_table=torch.zeros((tokens, min(pages, columns)), **ints),
+            )
+        schedule_inputs = (lengths, cu, used)
+        if draft_window is not None:
+            schedule_inputs = (draft_window.cache_lens, draft_window.cu, draft_window.used_q)
+        adapter, schedule = self._allocate_schedule(self.adapters[causal], tokens, columns, *schedule_inputs)
         rope_shape = (tokens, 1, 1, FLASHMLA_QK_DIM - FLASHMLA_V_DIM)
         split_current = self.dcp_size > 1 and causal and self.use_spec_decode
         a3 = isinstance(adapter, A3MLAAdapter)
@@ -657,6 +721,7 @@ class FlashMLAMetadataBuilder:
             attn_mask=self.attn_mask if adapter.config.mask_mode != FLASHMLA_NON_CAUSAL_MASK_MODE else None,
             cos=torch.empty(rope_shape, dtype=self.rope_dtype, device=self.device) if self.use_rope else None,
             sin=torch.empty(rope_shape, dtype=self.rope_dtype, device=self.device) if self.use_rope else None,
+            draft_window=draft_window,
             output_mask=torch.empty(tokens, dtype=torch.bool, device=self.device) if a3 else None,
         )
         if self.dcp_size > 1 and causal and self.use_spec_decode:
@@ -800,10 +865,17 @@ class FlashMLAMetadataBuilder:
             flash.positions[: positions.numel()].copy_(positions)
             if self.use_rope:
                 assert flash.cos is not None and flash.sin is not None
-                cos, sin = get_cos_and_sin_mla(flash.positions)
+                if self.rope_metadata_source is None:
+                    cos, sin = get_cos_and_sin_mla(flash.positions)
+                else:
+                    cos, sin = gather_mla_rope(self.rope_metadata_source.cos_sin_cache, flash.positions)
                 flash.cos.copy_(cos)
                 flash.sin.copy_(sin)
-            self._refresh_schedule(flash, flash.cache_lens, flash.cu, flash.used_q)
+            if flash.draft_window is not None:
+                assert self.window_size is not None
+                flash.draft_window.refresh(flash, self.window_size)
+            schedule_inputs = flash.draft_window or flash
+            self._refresh_schedule(flash, schedule_inputs.cache_lens, schedule_inputs.cu, schedule_inputs.used_q)
             if flash.output_mask is not None and flash.current is None:
                 assert isinstance(flash.adapter, A3MLAAdapter)
                 flash.output_mask.copy_(flash.adapter.build_output_mask(flash.cache_lens, flash.cu, tokens))

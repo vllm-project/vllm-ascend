@@ -16,7 +16,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
-from vllm_ascend.core.kv_cache_compat import LegacyMLAAttentionSpec
+from vllm_ascend.core.kv_cache_compat import LegacyMLAAttentionSpec, SlidingWindowMLASpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.utils import vllm_version_is
 
@@ -110,6 +110,43 @@ def _make_owner(impl, backend, rope_dim=64):
     layer.kv_lora_rank = 512
     layer.qk_rope_head_dim = rope_dim
     return layer
+
+
+def test_windowed_mla_owner_preserves_window_and_non_causal_flag(monkeypatch):
+    layer = _make_owner(AscendMLAImpl.__new__(AscendMLAImpl), AscendMLABackend)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="mistral_large4")),
+    )
+    window = 2051
+    if vllm_version_is("0.34.0"):
+        source = SlidingWindowMLASpec(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=576,
+            dtype=torch.bfloat16,
+            sliding_window=window,
+            non_causal_multi_token_decode=True,
+        )
+        _mock_parent_cache_spec(monkeypatch, source)
+
+        spec = layer.get_kv_cache_spec(config)
+        assert getattr(spec, "sliding_window", None) == window
+    else:
+        from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+        source_config = SlidingWindowManager.layer_config(
+            MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16),
+            sliding_window=window,
+        )
+        monkeypatch.setattr(MLAAttention, "get_kv_cache_config", lambda *_: source_config)
+        layer.non_causal_multi_token_decode = True
+
+        cache_config = layer.get_kv_cache_config(config)
+        assert cache_config.manager_config == source_config.manager_config
+        spec = cache_config.spec
+
+    assert isinstance(spec, AscendMLAAttentionSpec)
+    assert spec.non_causal_multi_token_decode
 
 
 def _get_owner_spec(monkeypatch, layer):

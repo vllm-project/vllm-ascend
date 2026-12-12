@@ -1600,6 +1600,7 @@ def test_shared_expert_mlp_path_preserves_quant_and_lora_semantics(
     expected_path,
 ):
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
+    shared_experts.enable_block_fp8_swiglu_mx = False
     gate_up_proj = SimpleNamespace()
     down_proj = SimpleNamespace()
     if has_scales:
@@ -1638,6 +1639,7 @@ def test_shared_expert_int_path_guards_dequant_swiglu_quant_width(
     expected_path,
 ):
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
+    shared_experts.enable_block_fp8_swiglu_mx = False
     shared_experts.layer = SimpleNamespace(
         gate_up_proj=SimpleNamespace(output_size_per_partition=width, weight_scale=torch.ones(width)),
         down_proj=SimpleNamespace(weight_scale=torch.ones(1)),
@@ -1801,6 +1803,7 @@ def test_partially_missing_routed_stage_milestones_fail_fast():
 def test_fused_routed_backend_without_stage_events_runs_shared_mlp(monkeypatch):
     """A monolithic routed op, such as FusedMC2, has no stage events."""
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
+    shared_experts.enable_block_fp8_swiglu_mx = False
     shared_experts.layer = SimpleNamespace(
         gate_up_proj=SimpleNamespace(),
         down_proj=SimpleNamespace(),
@@ -2012,6 +2015,7 @@ def test_linear_wrapper_uses_cv_parallel_milestones(monkeypatch):
     down_proj = MagicMock()
     down_proj.quant_method = None
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
+    shared_experts.enable_block_fp8_swiglu_mx = False
     shared_experts.layer = SimpleNamespace(
         gate_up_proj=SimpleNamespace(),
         act_fn=activation,
@@ -2092,6 +2096,7 @@ def test_linear_wrapper_prepares_gate_input_before_router_stage(monkeypatch):
     gate_up_proj = SimpleNamespace(quant_method=SimpleNamespace(quant_method=quant_scheme), mxfp8_tp_padding=(1, 1))
     down_proj = SimpleNamespace(quant_method=SimpleNamespace(quant_method=quant_scheme))
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
+    shared_experts.enable_block_fp8_swiglu_mx = False
     shared_experts.layer = SimpleNamespace(gate_up_proj=gate_up_proj, down_proj=down_proj, act_fn=MagicMock())
     shared_experts.multistream_overlap = True
     shared_experts.quant_type = QuantType.W8A8MXFP
@@ -2803,6 +2808,7 @@ def test_sp_multistream_down_projection_overlaps_combine_and_orders_reduce_scatt
     early_reduce_scatter,
 ):
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
+    shared_experts.enable_block_fp8_swiglu_mx = False
     shared_experts.layer = SimpleNamespace(
         gate_up_proj=SimpleNamespace(),
         down_proj=SimpleNamespace(),
@@ -2906,6 +2912,7 @@ def test_sequence_parallel_sedp_forward_skips_token_comms(monkeypatch):
     """SP+DP (replicated weights) computes directly on the SP shard without
     any token gather/scatter."""
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
+    shared_experts.enable_block_fp8_swiglu_mx = False
     shared_experts.layer = SimpleNamespace(
         gate_up_proj=SimpleNamespace(),
         down_proj=SimpleNamespace(),

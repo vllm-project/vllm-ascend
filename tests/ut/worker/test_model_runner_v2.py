@@ -3167,6 +3167,7 @@ def test_glm_mla_dspark_flashmla_can_skip_cpu_length_sync(architecture, eager, k
 @pytest.mark.parametrize(
     "unsupported",
     [
+        "no_spec_config",
         "no_speculator",
         "method",
         "target_arch",
@@ -3185,7 +3186,9 @@ def test_glm_mla_dspark_flashmla_can_skip_cpu_length_sync(architecture, eager, k
 def test_glm_mla_dspark_requires_cpu_length_sync(unsupported):
     runner, _, _ = _glm_mla_device_length_runner()
     runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
-    if unsupported == "no_speculator":
+    if unsupported == "no_spec_config":
+        runner.speculative_config = None
+    elif unsupported == "no_speculator":
         runner.speculator = None
     elif unsupported == "method":
         runner.speculative_config.method = "eagle3"
