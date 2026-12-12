@@ -972,9 +972,9 @@ class NPUPlatform(Platform):
         # NOTE(Ronald1995): avoid circular import.
         from vllm_ascend.ascend_forward_context import (
             _is_decode_only_node,
-            get_mc2_mask,
             get_mrv2_draft_routing_config,
             get_mrv2_in_profile_run,
+            resolve_mc2_mask,
             select_draft_moe_comm_routes,
             select_moe_comm_method,
             use_cann_megamoe,
@@ -1047,11 +1047,11 @@ class NPUPlatform(Platform):
             num_actual_tokens = num_tokens
             # NOTE: token num which need to pad to when mc2
             padded_num_tokens = math.ceil(max_tokens_across_dp / tp_world_size) * tp_world_size
-            reserved_mc2_mask = get_mc2_mask()
-            if reserved_mc2_mask is not None:
-                mc2_mask = reserved_mc2_mask[:padded_num_tokens]
-                mc2_mask[:num_actual_tokens] = True
-                mc2_mask[num_actual_tokens:] = False
+            mc2_mask = resolve_mc2_mask(
+                padded_num_tokens,
+                num_actual_tokens,
+                cudagraph_runtime_mode,
+            )
         extras = {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,
