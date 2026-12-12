@@ -24,6 +24,8 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_cl
 )
 from vllm.logger import logger
 
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.load_ack import LoadGeneration
+
 if TYPE_CHECKING:
     from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import (
         AscendDeferredStoreBackend,
@@ -33,6 +35,7 @@ if TYPE_CHECKING:
     )
 
 _GetPayloadCallback = Callable[[dict[str, torch.Tensor]], list[Future[None]]]
+MAX_POOL_FULL_TRANSFERS = 4096
 
 
 @dataclass
@@ -43,21 +46,27 @@ class AscendECMooncakeConnectorMetadata(ECMooncakeConnectorMetadata):
     store_get_consume: set[str] = field(default_factory=set)
     store_get_recompute: set[str] = field(default_factory=set)
     store_get_discard: set[str] = field(default_factory=set)
+    load_ack_address: str | None = None
+    load_generations: dict[str, LoadGeneration] = field(default_factory=dict)
 
 
 @dataclass
 class AscendECMooncakeWorkerMetadata(ECMooncakeWorkerMetadata):
-    """Completed asynchronous Store GET outcomes returned to the scheduler."""
+    """Store GET outcomes and rejected receiver reservations."""
 
     store_get_hits: set[str] = field(default_factory=set)
     store_get_misses: set[str] = field(default_factory=set)
     store_get_failures: set[str] = field(default_factory=set)
+    pool_full_transfers: set[tuple[str, str]] = field(default_factory=set)
+    loaded_generations: set[LoadGeneration] = field(default_factory=set)
+    failed_load_generations: set[LoadGeneration] = field(default_factory=set)
+    reclaimed_generations: set[LoadGeneration] = field(default_factory=set)
 
     def aggregate(
         self,
         other: ECMooncakeWorkerMetadata,
     ) -> AscendECMooncakeWorkerMetadata:
-        """Publish an outcome only when every aggregated worker is terminal."""
+        """Intersect Store outcomes and collect rejections from any receiver."""
         assert isinstance(other, AscendECMooncakeWorkerMetadata)
         base = super().aggregate(other)
         completed = (self.store_get_hits | self.store_get_misses | self.store_get_failures) & (
@@ -69,6 +78,10 @@ class AscendECMooncakeWorkerMetadata(ECMooncakeWorkerMetadata):
             store_get_hits=self.store_get_hits & other.store_get_hits & completed,
             store_get_misses=((self.store_get_misses | other.store_get_misses) & completed) - failures,
             store_get_failures=failures,
+            pool_full_transfers=self.pool_full_transfers | other.pool_full_transfers,
+            loaded_generations=self.loaded_generations & other.loaded_generations,
+            failed_load_generations=self.failed_load_generations | other.failed_load_generations,
+            reclaimed_generations=self.reclaimed_generations | other.reclaimed_generations,
         )
 
 
