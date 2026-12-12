@@ -325,6 +325,54 @@ Check the server's `/metrics` endpoint for
 `vllm:ascend_store_load_get_keys_total` to track keys read by AscendStore.
 A request served from the local prefix cache may leave both counters unchanged.
 
+### Global Hot pool
+
+Set `global_hot_pool_rows` in `--attention-config` to enable experimental global
+Hot caching. For example, add
+`"hisparse_config":{"eager_host_mirror":true,"global_hot_pool_rows":32768}`
+to the attention options in the example above. Use the matching vLLM Core
+build that exposes this option. The global pool uses the same execution
+stream as attention during eager execution and ACLGraph capture/replay.
+This mode currently requires PCP=1 and compatible packed KV row layouts
+across layers on each NPU. The configured rows must cover at least one
+query's Top-K. Each NPU has its own pool.
+
+All decode requests and participating layers compete for the same Hot
+capacity. Requests that select the same row from a shared Host page in the
+same layer reuse its cached copy. Rows found in Resident are staged into a
+bounded workspace for attention. Decode launches consume each chunk before
+its Hot slots are reused. The policy uses ordered demand loading from Host
+memory.
+
+### Decode Top-K hit rate
+
+Enable `--kv-cache-metrics` to compare the original and global Hot pools on
+Ascend with PCP=1. The `/metrics` endpoint exposes these per-engine series:
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `vllm:hisparse_decode_topk_request_layer_hit_rate` | `layer`, `request_id` | Cumulative HBM hit ratio for a request at one layer. |
+| `vllm:hisparse_decode_topk_layer_hit_rate` | `layer` | Cumulative HBM hits divided by all counted selections at the layer. |
+| `vllm:hisparse_decode_topk_total` | `layer`, `result` | Selection counts for `hbm_hit` and `dram_miss`. Use counter deltas to compare benchmark windows. |
+
+A valid target-model decode Top-K selection counts as a hit if its KV row is
+already in Resident or Hot before the lookup batch is filled. A selection
+requiring Host DRAM counts as a miss. Duplicate selections each count once
+even when they share a single refill. Prefill, draft layers, and padding are
+excluded. Ratios are in the range 0–1. Stats are collected asynchronously
+on TP rank 0, so replicated TP selections are counted once.
+Per-request series retain request IDs for the lifetime of the metrics process,
+so this option can create many series under sustained load.
+
+To combine engines for one model over a benchmark window, sum the hit and
+total selection counts across engines before dividing. For example:
+
+```promql
+sum by (layer) (increase(vllm:hisparse_decode_topk_total{model_name="MODEL",result="hbm_hit"}[5m]))
+/
+sum by (layer) (increase(vllm:hisparse_decode_topk_total{model_name="MODEL"}[5m]))
+```
+
 ## Configuration Parameters
 
 | Parameter | Description |

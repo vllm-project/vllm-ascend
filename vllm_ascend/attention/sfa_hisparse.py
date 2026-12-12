@@ -221,6 +221,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
 class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
+    use_global_hot = False
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if self.enable_sparse_sfa_turboquant:
@@ -233,6 +235,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
             ):
                 raise ValueError("HiSparse C8 requires native INT8/E4M3FN NoPE512/RoPE64 with FP32 scales")
         parallel = self.vllm_config.parallel_config
+        config = self.vllm_config.attention_config.hisparse_config
+        self.use_global_hot = getattr(config, "global_hot_pool_rows", None) is not None
+        if self.use_global_hot and parallel.prefill_context_parallel_size != 1:
+            raise ValueError("Global HiSparse Hot currently requires PCP=1")
         if parallel.decode_context_parallel_size > 1:
             raise ValueError("Ascend HiSparse does not support DCP")
         builder = kwargs.get("index_group_builder")
@@ -729,6 +735,34 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         return output
 
+    def _global_hot_attention(self, query, query_rope, logical, metadata):
+        runtime = self.hisparse_cache.runtime
+        pool = runtime.global_hot_pool
+        if pool is None:
+            raise RuntimeError("HiSparse global Hot workspace was not initialized")
+        layer_id = runtime.global_hot_layer
+        outputs = []
+        for start in range(0, query.shape[0], pool.query_chunk):
+            rows = slice(start, start + pool.query_chunk)
+            physical = pool.resolve(
+                self.hisparse_cache,
+                layer_id,
+                metadata.req_id_per_token[rows],
+                logical[rows],
+                metadata.seq_lens,
+                num_valid_rows=metadata.query_start_loc[-1:],
+                row_offset=start,
+            )
+            outputs.append(
+                self._attention_physical(
+                    query[rows],
+                    query_rope[rows] if query_rope is not None else None,
+                    pool.cache,
+                    physical,
+                )
+            )
+        return torch.cat(outputs, dim=0)
+
     def _execute_sparse_flash_attention_process(
         self,
         ql_nope,
@@ -753,7 +787,16 @@ class AscendHiSparseImpl(AscendSFAImpl):
         outputs = []
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
-        if num_decode:
+        if num_decode and self.use_global_hot:
+            outputs.append(
+                self._global_hot_attention(
+                    ql_nope[:num_decode],
+                    q_pe[:num_decode] if q_pe is not None else None,
+                    logical[:num_decode],
+                    metadata,
+                )
+            )
+        elif num_decode:
             assert cache.source_block_table is not None
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse

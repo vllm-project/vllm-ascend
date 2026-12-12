@@ -30,7 +30,8 @@ def initialize_worker_dma(worker) -> None:
         if staging is not None and not staging.num_tokens and slots.device.type == "npu":
             if slots.dtype == torch.int32:
                 staging.slots = torch.empty(staging.slots.shape, dtype=slots.dtype, device="cpu", pin_memory=True)
-    worker._ascend_recycled_invalidator = RecycledGroupInvalidator.bind(worker)
+    if getattr(worker, "global_hot_pool", None) is None:
+        worker._ascend_recycled_invalidator = RecycledGroupInvalidator.bind(worker)
 
 
 def _allocate_resolver_workspace(runtime: HiSparseRuntime):
@@ -55,7 +56,7 @@ def _allocate_attention_lengths(runtime: HiSparseRuntime) -> tuple[torch.Tensor,
 
 
 @torch.inference_mode(False)
-def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
+def prepare_hisparse_workspaces(forward_context: dict[str, Any], global_hot_rows: int | None = None) -> None:
     """Create real next-binding storage before Worker memory profiling.
 
     Core fixes group geometry when loading the model. Retain one scratch owner
@@ -64,6 +65,12 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
     """
     from vllm.v1.worker.workspace import current_workspace_manager
 
+    if global_hot_rows is not None:
+        from vllm.v1.hisparse.global_lru import prepare_global_hot_pool
+
+        from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
+
+        prepare_global_hot_pool(forward_context, global_hot_rows, block_size=PA_BLOCK_ALIGNMENT)
     for layer in forward_context.values():
         cache = getattr(layer, "hisparse_cache", None)
         if cache is None:
@@ -84,6 +91,7 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
 
 
 class AscendHiSparseBackend(HiSparseBackend):
+    supports_global_hot_pool = True
     stats_dtype = torch.int64
     # Verified for row and page D2H on the installed A5 runtime. Use this
     # conservative bound so the driver never receives an oversized batch.
