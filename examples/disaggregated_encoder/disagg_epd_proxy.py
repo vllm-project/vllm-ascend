@@ -370,7 +370,8 @@ def extract_mm_items(request_data: dict) -> list[dict]:
                 continue
             if not isinstance(item, dict) or not isinstance(item.get("type", ""), str):
                 raise HTTPException(status_code=400, detail="Invalid message content part")
-            if item.get("type") in MM_TYPES:
+            # vLLM also accepts URL parts such as {"image_url": "https://..."}.
+            if item.get("type") in MM_TYPES or ("type" not in item and not MM_TYPES.isdisjoint(item)):
                 items.append(item)
     return items
 
@@ -545,7 +546,7 @@ async def maybe_prefill(
         logger.info("[%s] Processing through prefill: %s", req_id, p_url)
 
         prefill_response_json = await process_prefill_stage(req_data, p_url, req_id)
-        kv_params = prefill_response_json.get("kv_transfer_params")
+        kv_params = prefill_response_json.get("kv_transfer_params") if isinstance(prefill_response_json, dict) else None
         if not isinstance(kv_params, dict) or not kv_params:
             raise HTTPException(status_code=502, detail={"stage": "prefill", "error": "missing_kv_transfer_params"})
         return {**req_data, "kv_transfer_params": kv_params}

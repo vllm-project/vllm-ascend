@@ -424,11 +424,14 @@ def test_separate_prefill_rejects_multiple_handoffs_before_encode(monkeypatch, s
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_image_followed_by_plain_text_is_forwarded_unchanged(monkeypatch, stream):
+@pytest.mark.parametrize("simple_url", [False, True])
+def test_image_followed_by_plain_text_is_forwarded_unchanged(monkeypatch, stream, simple_url):
     encode, decode = FakeSession([FakeResponse()]), FakeSession([FakeResponse()])
     monkeypatch.setattr(proxy, "encode_session", encode)
     monkeypatch.setattr(proxy, "decode_session", decode)
     payload = {**_image_request(), "stream": stream}
+    if simple_url:
+        payload["messages"][0]["content"][0] = {"image_url": "http://img/0.png"}
     payload["messages"][0]["content"].append("Describe this diagram.")
 
     response = TestClient(proxy.app).post("/v1/chat/completions", json=payload)
@@ -475,7 +478,7 @@ def test_only_prefill_suppresses_first_token_stops(monkeypatch, stream, options)
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("stage", ["prefill", "decode", "combined"])
+@pytest.mark.parametrize("stage", ["prefill", "decode", "combined", "combined_simple_url"])
 @pytest.mark.parametrize(
     ("first_response", "expected_status"),
     [
@@ -506,11 +509,15 @@ def test_cache_consuming_requests_retry_only_before_dispatch(
     monkeypatch.setattr(proxy, "encode_session", FakeSession([FakeResponse()]))
     monkeypatch.setattr(proxy, "prefill_session", prefill)
     monkeypatch.setattr(proxy, "decode_session", decode)
-    if stage != "combined":
+    if stage in ("prefill", "decode"):
         monkeypatch.setattr(proxy.app.state, "p_urls", [PREFILL_URL])
 
-    response = TestClient(proxy.app).post("/v1/chat/completions", json={**_image_request(), "stream": stream})
+    payload = {**_image_request(), "stream": stream}
+    if stage == "combined_simple_url":
+        payload["messages"][0]["content"] = [{"image_url": "http://img/0.png"}, "describe"]
+    response = TestClient(proxy.app).post("/v1/chat/completions", json=payload)
     assert response.status_code == expected_status
+    assert len(proxy.encode_session.calls) == 1
     target = prefill if stage == "prefill" else decode
     assert len(target.calls) == (2 if expected_status == 200 else 1)
     if failure.status >= 300:
@@ -1367,8 +1374,9 @@ def test_partial_encoder_health_matches_routing(monkeypatch):
     assert all(call["kwargs"]["timeout"].total == proxy._HEALTH_TIMEOUT_SECONDS for call in encode.calls)
 
 
-def test_prefill_requires_handoff_and_does_not_mutate_request(monkeypatch):
-    session = FakeSession([FakeResponse(200, b"{}")])
+@pytest.mark.parametrize("body", [b"{}", b"[]", b"null"])
+def test_prefill_requires_handoff_and_does_not_mutate_request(monkeypatch, body):
+    session = FakeSession([FakeResponse(200, body)])
     monkeypatch.setattr(proxy, "prefill_session", session)
     payload = {"min_tokens": 4, "max_completion_tokens": 8, "stream": True, "stream_options": {"include_usage": True}}
     with pytest.raises(proxy.HTTPException) as error:

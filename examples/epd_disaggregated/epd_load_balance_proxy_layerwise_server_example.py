@@ -723,18 +723,15 @@ def calculate_messages_size(ori_req_data, ori_req_body, image_root: Path | None 
             if not isinstance(content_item, dict) or not isinstance(content_item.get("type", ""), str):
                 raise HTTPException(status_code=400, detail="Invalid message content part")
             content_type = content_item.get("type")
-            if not content_type:
-                continue
-
             if content_type == "text":
                 text = content_item.get("text", "")
                 if not isinstance(text, str):
                     raise HTTPException(status_code=400, detail="Invalid text input")
                 stats["text_char_count"] += len(text)
 
-            elif content_type == "image_url":
+            elif content_type == "image_url" or (content_type is None and "image_url" in content_item):
                 image = content_item.get("image_url")
-                img_url = image.get("url") if isinstance(image, dict) else None
+                img_url = image.get("url") if isinstance(image, dict) else image
                 if not isinstance(img_url, str) or not img_url:
                     raise HTTPException(status_code=400, detail="Invalid image input")
                 if img_url.startswith(("http://", "https://")):
@@ -964,7 +961,10 @@ async def _dispatch_prefill(pending: PendingPrefill, params: dict) -> None:
 @app.post("/v1/metaserver")
 async def metaserver(request: Request):
     params = await _read_json_object(request)
-    pending = proxy_state.req_data_dict.get(params.get("request_id"))
+    request_id = params.get("request_id")
+    if not isinstance(request_id, str) or not request_id:
+        raise HTTPException(status_code=400, detail="request_id must be a non-empty string")
+    pending = proxy_state.req_data_dict.get(request_id)
     if pending is None:
         raise HTTPException(status_code=404, detail="No active decode request for this callback")
     # Bind the allocation before the first await so concurrent callbacks share one P request.

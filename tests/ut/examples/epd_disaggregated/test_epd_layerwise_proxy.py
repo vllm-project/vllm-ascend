@@ -31,8 +31,14 @@ def test_remote_image_is_routed_without_local_open(monkeypatch, url):
     assert proxy.calculate_messages_size({"messages": [message]}, b"")["mul_token"] > 0
 
 
-def test_image_followed_by_plain_text_counts_both_modalities():
-    image = {"type": "image_url", "image_url": {"url": "https://example.org/image.jpg"}}
+@pytest.mark.parametrize(
+    "image",
+    [
+        {"type": "image_url", "image_url": {"url": "https://example.org/image.jpg"}},
+        {"image_url": "https://example.org/image.jpg"},
+    ],
+)
+def test_image_followed_by_plain_text_counts_both_modalities(image):
     messages = [{"content": "hello"}, {"content": [image, "Describe this.", {"type": "text", "text": "Now."}]}]
     assert proxy.calculate_messages_size({"messages": messages}, b"") == {
         "text_char_count": len("helloDescribe this.Now."),
@@ -94,6 +100,16 @@ def test_client_disconnect_releases_routing_state(monkeypatch, state, combined):
         assert routing.req_data_dict == {}
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("request_id", [None, "", [], {}])
+def test_invalid_callback_request_id_rejected(state, request_id):
+    routing = state()
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(proxy.metaserver(make_request({"request_id": request_id})))
+    assert error.value.status_code == 400
+    assert not routing.prefill_tasks
+    assert_routing_released(routing)
 
 
 def test_failed_prefill_releases_scores_and_keeps_original_body(monkeypatch, state):
@@ -251,13 +267,14 @@ def test_interrupted_stream_is_not_replayed():
 @pytest.fixture
 def http_routing(monkeypatch):
     @asynccontextmanager
-    async def configure(handler, *, combined=False, prefill_timeout=1):
+    async def configure(handler, *, combined=False, prefill_timeout=1, encoder=False, attempts=1):
         routing = proxy.ProxyState(
             [] if combined else [("prefill", 1)],
             [] if combined else [("decode", 1)],
+            encoder_instances=[("encoder", 1)] if encoder else [],
             pd_instances=[("pd", 1)] if combined else [],
         )
-        peers = routing.prefillers + routing.decoders + routing.pds
+        peers = routing.encoders + routing.prefillers + routing.decoders + routing.pds
         for peer in peers:
             await peer.client.aclose()
             peer.client = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url=peer.url)
@@ -266,7 +283,7 @@ def http_routing(monkeypatch):
             proxy,
             "global_args",
             SimpleNamespace(
-                host="proxy", port=1, max_retries=1, retry_delay=0, prefill_timeout_seconds=prefill_timeout
+                host="proxy", port=1, max_retries=attempts, retry_delay=0, prefill_timeout_seconds=prefill_timeout
             ),
             raising=False,
         )
@@ -323,6 +340,31 @@ def test_invalid_messages_rejected_before_dispatch(http_routing, messages):
             response = await client.post("/v1/chat/completions", json={"messages": messages, "stream": True})
             assert response.status_code == 400
             handler.assert_not_called()
+            assert_routing_released(routing)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_simple_image_pd_response_loss_is_not_replayed(http_routing, stream):
+    async def check():
+        calls = []
+
+        def handler(request):
+            calls.append(request.url.host)
+            if request.url.host == "pd":
+                raise httpx.ReadError("lost PD response", request=request)
+            return httpx.Response(200, json={})
+
+        async with (
+            http_routing(handler, combined=True, encoder=True, attempts=3) as routing,
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client,
+        ):
+            content = [{"image_url": "https://example.org/image.jpg"}, "describe"]
+            payload = {"messages": [{"role": "user", "content": content}], "stream": stream}
+            response = await client.post("/v1/chat/completions", json=payload)
+            assert response.status_code == 502
+            assert calls == ["encoder", "pd"]
             assert_routing_released(routing)
 
     asyncio.run(check())
