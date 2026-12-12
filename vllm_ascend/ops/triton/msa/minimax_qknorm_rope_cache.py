@@ -175,6 +175,8 @@ def minimax_qknorm_rope_cache(
     eps: float,
     index_packed: torch.Tensor | None = None,
     query_fp8: bool = False,
+    *,
+    query_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return Q/index Q and insert K/V/index K, with no intermediate KV tensors.
 
@@ -211,6 +213,9 @@ def minimax_qknorm_rope_cache(
     assert cos_sin_cache.ndim == 2 and cos_sin_cache.stride(1) == 1
     assert packed.dtype == torch.bfloat16
     assert key_cache.dtype == value_cache.dtype and key_cache.dtype in (packed.dtype, torch.float8_e4m3fn)
+    if query_dtype is not None:
+        assert not query_fp8 or query_dtype == torch.float8_e4m3fn
+        query_fp8 = query_dtype == torch.float8_e4m3fn
     assert not query_fp8 or key_cache.dtype == torch.float8_e4m3fn
     assert index_cache.dtype in (packed.dtype, torch.float8_e4m3fn)
     assert all(w.ndim == 1 and w.is_contiguous() for w in (q_weight, k_weight, index_q_weight, index_k_weight))
@@ -220,7 +225,7 @@ def minimax_qknorm_rope_cache(
     query = torch.empty(
         (num_tokens, num_q_heads * head_dim),
         device=packed.device,
-        dtype=torch.float8_e4m3fn if query_fp8 else packed.dtype,
+        dtype=torch.float8_e4m3fn if query_fp8 else (query_dtype or packed.dtype),
     )
     index_query = torch.empty((num_tokens, num_index_heads * head_dim), device=packed.device, dtype=index_cache.dtype)
     if num_tokens == 0:
