@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from tests.e2e.common.multi_node.external_dp.external_dp_config import (
     ExternalDPConfig,
     ExternalDPConfigLoader,
@@ -329,7 +331,8 @@ def _run_benchmarks_with_acceptance_window_ext(
         raise errors[0]
 
 
-def test_external_dp() -> None:
+@pytest.mark.asyncio
+async def test_external_dp() -> None:
     config = ExternalDPConfigLoader.from_yaml()
     _install_special_dependencies(config)
     ranks = RankResolver(config).resolve()
@@ -338,6 +341,21 @@ def test_external_dp() -> None:
     max_wait_seconds = int(os.environ.get("EXTERNAL_DP_MAX_WAIT_SECONDS", "9000"))
     is_master = current_node_index == 0
     profile_spec = ProfileSpec.from_env()
+    if config.pd_apc is not None:
+        from tests.e2e.common.multi_node.external_dp.pd_apc import pair_directory, run_pd_apc
+
+        if profile_spec.enabled:
+            raise ValueError("PD APC paired scenarios do not support the AISBench profiling option")
+        log_prefix = os.environ.get("LOG_PREFIX")
+        if not log_prefix:
+            raise ValueError("PD APC requires the existing shared LOG_PREFIX across both nodes")
+        run_dir = pair_directory(Path(log_prefix) / "pd-apc" / config.test_name, current_node_index, max_wait_seconds)
+        try:
+            await run_pd_apc(config, ranks, current_node_index, run_dir, max_wait_seconds)
+        finally:
+            _archive_rank_logs(run_dir / "logs", current_node_index)
+        return
+
     if is_master and profile_spec.enabled:
         ServeManifest(tuple(profile_instance_for_rank(rank) for rank in ranks)).write(
             profile_root() / "serve_manifest.json"

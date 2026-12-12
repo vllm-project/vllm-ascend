@@ -141,6 +141,21 @@ a3:
         config_file_path: Kimi-K3.1-Pro-W4A8-E256-A3-1P1D.yaml
         config_base_path: tests/SIT/cases/models/configs/Kimi
         size: 2
+      - name: Kimi-K3-W4A8-E256-A3-PD-APC-Functional
+        config_file_path: Kimi-K3-A3-PD-APC-Functional.yaml
+        config_base_path: tests/SIT/cases/models/configs/Kimi
+        size: 2
+        testcase_timeout: 240
+      - name: Kimi-K3.1-Pro-W4A8-E256-A3-1P1D-APC-Functional
+        config_file_path: Kimi-K3.1-Pro-A3-PD-APC-Functional.yaml
+        config_base_path: tests/SIT/cases/models/configs/Kimi
+        size: 2
+        testcase_timeout: 240
+      - name: Kimi-K3.1-Pro-W4A8-E256-A3-1P1D-APC-Performance
+        config_file_path: Kimi-K3.1-Pro-A3-PD-APC-Performance.yaml
+        config_base_path: tests/SIT/cases/models/configs/Kimi
+        size: 2
+        testcase_timeout: 240
       - name: GLM-5.3-Flash-W8A8-A3-ALL-COMBINED
         config_file_path: GLM-5.3-Flash-W8A8-A3-ALL-COMBINED.yaml
         config_base_path: tests/SIT/cases/models/configs/GLM/full_model
@@ -311,6 +326,11 @@ a5:
         os: linux-aarch64-a5-fed-8
         config_file_path: Kimi-K3-W4A8-E256-A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Kimi
+      - name: Kimi-K3-W4A8-E256-A5-APC
+        os: linux-aarch64-a5-fed-8
+        config_file_path: Kimi-K3-W4A8-E256-A5-APC.yaml
+        config_base_path: tests/SIT/cases/models/configs/Kimi
+        testcase_timeout: 240
       - name: qwen3.6-27B-w8a8c8-A5
         os: linux-aarch64-a5-fed-8
         config_file_path: qwen3.6-27B-w8a8c8-A5.yaml

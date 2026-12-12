@@ -15,6 +15,14 @@ import pytest
 import requests
 import vllm
 
+from tests.e2e.common.prefix_cache_probe import (
+    APCProbeClient,
+    assert_same_output,
+    cache_geometry,
+    local_probe_workload,
+    run_local_probe,
+    set_prefix_caching,
+)
 from tests.e2e.common.single_node.kv_pool_runtime import (
     create_single_node_kv_pool_manager,
 )
@@ -759,6 +767,83 @@ async def test_single_node(config: SingleNodeConfig, round_number: int, round_co
         await _run_single_node(config)
 
 
+def _openai_server(config: SingleNodeConfig, server_cmd: list[str], extra_envs: dict[str, str]) -> RemoteOpenAIServer:
+    return RemoteOpenAIServer(
+        model=config.model,
+        vllm_serve_args=server_cmd,
+        server_port=config.server_port,
+        env_dict={**config.envs, **extra_envs},
+        auto_port=False,
+    )
+
+
+async def _run_apc_pair(config: SingleNodeConfig) -> None:
+    from tests.e2e.common.prefix_cache_performance import (
+        run_apc_performance_round,
+        validate_apc_performance_pair,
+    )
+
+    assert "--enable-chunked-prefill" in config.server_cmd and "--no-enable-chunked-prefill" not in config.server_cmd, (
+        "The paired APC case requires chunked prefill on both arms"
+    )
+    max_model_len = extract_flag_value(config.server_cmd, "--max-model-len")
+    chunk_limit = extract_flag_value(config.server_cmd, "--max-num-batched-tokens")
+    assert max_model_len and chunk_limit, "The paired APC case needs explicit model and prefill token limits"
+
+    output_dir = Path("outputs") / "prefix_cache" / config.name
+    performance_options = config.extra_config.get("apc_performance_args")
+    performance_results = {}
+    function_results = {}
+    workload = None
+
+    # Resolve actual block geometry on the ON arm. Run these exact token IDs
+    # against the subsequently launched APC OFF reference.
+    for enabled in (True, False):
+        server_cmd = set_prefix_caching(config.server_cmd, enabled)
+        with _openai_server(config, server_cmd, {}) as server:
+            with requests.Session() as session:
+                geometry = cache_geometry(server, session)
+                assert geometry.enabled == enabled, f"Expected APC enabled={enabled}, found {geometry}"
+                logger.info("Paired APC arm effective cache geometry: %s", geometry)
+                if enabled:
+                    client = APCProbeClient(server, config.model, session)
+                    workload = local_probe_workload(
+                        client, geometry, max_model_len=int(max_model_len), chunk_limit=int(chunk_limit)
+                    )
+
+            if performance_options is not None:
+                arm_options = {**performance_options, "apc_enabled": enabled}
+                if enabled:
+                    prefix_tokens = performance_options["prefix_tokens"]
+                    expected_warm_cache_min = prefix_tokens // geometry.hit_unit * geometry.hit_unit
+                    assert expected_warm_cache_min > 0, (
+                        f"APC performance prefix {prefix_tokens} cannot cover one hit unit: {geometry}"
+                    )
+                    arm_options["expected_warm_cache_min"] = expected_warm_cache_min
+                performance_results[enabled] = await run_apc_performance_round(
+                    arm_options,
+                    model=config.model,
+                    server_url=server.url_root,
+                    tokenize_url=server.url_root,
+                    local_metrics_urls=[server.url_root],
+                    output_dir=output_dir,
+                )
+            assert workload is not None
+            function_results[enabled] = run_local_probe(
+                server, config.model, workload, enabled=enabled, output_dir=output_dir
+            )
+
+    for name, candidate in function_results[True].items():
+        try:
+            assert_same_output(candidate, function_results[False][name])
+        except AssertionError as exc:
+            raise AssertionError(f"{name}: {exc}") from exc
+    if performance_options is not None:
+        validate_apc_performance_pair(
+            performance_results[False], performance_results[True], performance_options, output_dir=output_dir
+        )
+
+
 async def _run_single_node(config: SingleNodeConfig) -> None:
     # TODO: remove this part after the transformers version upgraded
     if config.special_dependencies:
@@ -771,6 +856,10 @@ async def _run_single_node(config: SingleNodeConfig) -> None:
                 f"{k}=={v}",
             ]
             subprocess.call(command)
+    if "prefix_cache_pair" in config.test_content:
+        await _run_apc_pair(config)
+        return
+
     kv_pool_manager = create_single_node_kv_pool_manager(config.kv_pool, config.name)
     if config.service_mode == "epd":
         if ProfileSpec.from_env().enabled:
@@ -820,13 +909,7 @@ async def _run_single_node(config: SingleNodeConfig) -> None:
         config.server_cmd = configure_profiler_command(config.server_cmd, instance, spec)
     with (
         kv_pool_manager,
-        RemoteOpenAIServer(
-            model=config.model,
-            vllm_serve_args=config.server_cmd,
-            server_port=config.server_port,
-            env_dict={**config.envs, **kv_pool_manager.server_envs},
-            auto_port=False,
-        ) as server,
+        _openai_server(config, config.server_cmd, kv_pool_manager.server_envs) as server,
     ):
         errors = []
         try:
