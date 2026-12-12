@@ -84,7 +84,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             "HAS_TILELANG": False,
             "expert_offload": expert_offload,
             "logger": Mock(),
-            "CUDAGraphMode": SimpleNamespace(NONE=0),
+            "CUDAGraphMode": SimpleNamespace(NONE=0, PIECEWISE=1),
             "AttentionBackendEnum": SimpleNamespace(FLASHMLA_MEGA_ATTN_DSV41=object()),
             "C8KVBlockZeroer": type("C8KVBlockZeroer", (), {}),
             "HostMirrorConnector": type("HostMirrorConnector", (), {}),
@@ -113,6 +113,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
     runner.vllm_config = SimpleNamespace(kv_transfer_config=None, model_config=object())
     runner.device = "cpu"
     runner.compilation_config = SimpleNamespace(cudagraph_mode=0)
+    runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)
     runner._start_dump_data = Mock()
     runner._finalize_dump_data = Mock()
     runner.ascend_config = SimpleNamespace(

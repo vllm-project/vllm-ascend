@@ -98,6 +98,9 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+    # The runner sets this on execution-time dummy batches. Graph capture
+    # builds its own dummy tables and leaves this unset.
+    valid_dummy_state_slots: bool | None = None
 
     @classmethod
     def make_dummy(

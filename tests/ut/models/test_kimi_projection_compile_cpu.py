@@ -87,6 +87,7 @@ def test_fullgraph_compile_never_queries_npu_capture(selector, monkeypatch, inpu
             x = PreparedLinearInput(x, scale, x.dtype)
         return selector(layer, x)
 
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
     compiled = torch.compile(forward, backend="eager", fullgraph=True)
     for value in (1.0, 2.0):
         x = torch.full((4, 128), value)

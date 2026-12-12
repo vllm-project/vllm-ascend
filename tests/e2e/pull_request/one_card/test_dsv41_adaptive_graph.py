@@ -10,6 +10,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 from vllm.config import CUDAGraphMode
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41StateMetadataBuilder, DeepseekV41StateBackend
@@ -54,9 +55,13 @@ def test_v41_runner_full_graph_replays_variable_budgets(monkeypatch, max_query_l
                 kv_cache_group_id=0,
                 metadata_builders=[builder],
             )
-        ]
+        ],
+        [],
     ]
-    cache_config: Any = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)])
+    read_spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=width, dtype=torch.bfloat16)
+    cache_config: Any = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec), SimpleNamespace(kv_cache_spec=read_spec)]
+    )
     runner_state: Any = default.AscendModelState.__new__(default.AscendModelState)
     runner_state.model = torch.nn.Module()
     runner_state.vllm_config = config
@@ -80,6 +85,7 @@ def test_v41_runner_full_graph_replays_variable_budgets(monkeypatch, max_query_l
             [121 + capture_lengths[0], 255 + capture_lengths[1], 999, 999], dtype=torch.int32, device=device
         ),
         seq_lens_np=np.array([121 + capture_lengths[0], 255 + capture_lengths[1], 0, 0], dtype=np.int32),
+        num_computed_tokens_np=np.array([121, 255, 0, 0], dtype=np.int32),
         dcp_local_seq_lens=None,
         positions=torch.tensor(
             [*range(121, 121 + capture_lengths[0]), *range(255, 255 + capture_lengths[1])]
@@ -89,8 +95,10 @@ def test_v41_runner_full_graph_replays_variable_budgets(monkeypatch, max_query_l
         ),
         attn_state=None,
     )
-    blocks = [torch.tensor([[2], [5], [0], [0]], dtype=torch.int32, device=device)]
-    slots = torch.full((1, tokens), -1, dtype=torch.int64, device=device)
+    live_ring_blocks = torch.tensor([[2], [5], [0], [0]], dtype=torch.int32, device=device)
+    context_blocks = torch.tensor([[2, 3], [5, 6], [0, 0], [0, 0]], dtype=torch.int32, device=device)
+    blocks = (live_ring_blocks.clone(), context_blocks.clone())
+    slots = torch.full((len(blocks), tokens), -1, dtype=torch.int64, device=device)
     generator = torch.Generator().manual_seed(19)
     initial = torch.randn(8, STATE_RING_ROWS, 2 * width, generator=generator) * 0.1
     state = initial.to(device)
@@ -103,7 +111,7 @@ def test_v41_runner_full_graph_replays_variable_budgets(monkeypatch, max_query_l
         metadata = runner_state.prepare_attn(
             batch,
             CUDAGraphMode.FULL,
-            block_tables=tuple(blocks),
+            block_tables=blocks,
             slot_mappings=slots,
             attn_groups=groups,
             kv_cache_config=cache_config,
@@ -143,6 +151,25 @@ def test_v41_runner_full_graph_replays_variable_budgets(monkeypatch, max_query_l
         field: getattr(captured_metadata, field).data_ptr()
         for field in ("c2_ring_metadata", "c2_complete_mask", "c2_source_positions")
     }
+    # Simulate the tables and positions after upstream set_dummy_context:
+    # the ring IDs alias live pages and ordinary attention has KV to read.
+    # Restage only metadata, then replay the same graph used by real requests.
+    batch.is_dummy = True
+    batch.valid_dummy_state_slots = False
+    with torch.npu.stream(stream):
+        stream.wait_stream(torch.npu.default_stream())
+        dummy_metadata = prepare(for_capture=True)
+        graph.replay()
+    torch.npu.synchronize()
+    assert dummy_metadata.c2_ring_metadata.data_ptr() == addresses["c2_ring_metadata"]
+    assert dummy_metadata.c2_ring_metadata[1].cpu().tolist() == [0] * requests
+    assert dummy_metadata.c2_ring_metadata[4].cpu().tolist() == [0] * requests
+    assert torch.equal(blocks[1], context_blocks)
+    assert torch.equal(state.cpu().view(torch.uint8), initial.view(torch.uint8))
+
+    batch.is_dummy = False
+    batch.valid_dummy_state_slots = None
+    blocks[0].copy_(live_ring_blocks)
     histories = [121, 255]
     for lengths in (
         [max_query_len, 1],

@@ -10,16 +10,15 @@ Each group supplies INT32 or INT64 physical slots, INT64 positions and INT32
 query boundaries. The mapper writes INT32 page/row coordinates of shape
 `[T, 2]` and INT64 flat slots of shape `[T]`. It divides valid physical slots
 by the compression ratio, then uses the page size to compute the page and row.
-At ratio 2, only completed pairs produce slots. Invalid slots, graph padding
-and skipped updates produce `-1`.
+At ratio 2, only completed pairs produce slots. Invalid slots and graph padding
+produce `-1`.
 
 ## Dispatch and descriptor reuse
 
 A batch shares the device, positions and query boundaries, token and request
-counts, page size, compression ratio, skip-update policy, input strides and
-slot dtype. Each group has its own contiguous output buffers. Page size,
-compression ratio and slot dtype specialize the kernel. Counts and the
-skip-update flag are runtime inputs.
+counts, page size, compression ratio, input strides and slot dtype. Each group
+has its own contiguous output buffers. Page size, compression ratio and slot
+dtype specialize the kernel. Counts are runtime inputs.
 
 The flush reuses a device pointer table while the ordered input and output
 addresses match the cached descriptor. On a cache miss, it builds a new table

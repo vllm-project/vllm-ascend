@@ -82,7 +82,7 @@ def recovery():
     )
 
     def replay(n, **kwargs):
-        assert kwargs.get("skip_gdn_state_update") is True, "Replay must preserve live prefix ring pages"
+        assert not kwargs.get("valid_dummy_state_slots", False), "Replay must preserve live prefix ring pages"
         events.append(("replay", n))
         graph.recovery_replayed_graphs.add(next(d for d in descs if d.num_tokens == n))
 
@@ -105,6 +105,7 @@ def test_recapture_rebuilds_original_plan_before_replay(recovery, mode):
     old_graphs = dict(graph.graphs)
     ns["recover_acl_graphs"](worker, "round")
     assert events.index("release_graphs") < events.index("mc2") < events.index("pool") < events.index("capture")
+    runner.capture_model.assert_called_once_with()
     assert graph._capture_descs == {mode: descriptors}
     assert all(obj is not old_graphs.get(key) for key, obj in graph.graphs.items())
     expected = [8, 2] if mode == MODES.FULL else []

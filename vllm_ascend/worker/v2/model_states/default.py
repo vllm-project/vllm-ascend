@@ -41,9 +41,8 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-)
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layout
+from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h import get_prebound_copy_sfa_slots
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import CopySfaRequestStates
@@ -54,7 +53,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     update_sparse_kv_offload_metadata,
 )
 from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group, vllm_version_is
-from vllm_ascend.worker.v2.attn_utils import build_attn_metadata, ring_state_update_skipped
+from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 
@@ -86,6 +85,7 @@ class AscendModelState(DefaultModelState):
     pcp_context: "AscendPCPAttentionContext | None" = None
     kvpp_runtime: "KVPPRuntime | None" = None
     kvpp_is_dummy_run: bool = False
+    is_runtime_idle_dp_run: bool = False
     device_metadata: "TargetDeviceMetadata | None" = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
     # earlier methods before prepare_attn() or skip upstream DefaultModelState.
@@ -380,7 +380,7 @@ class AscendModelState(DefaultModelState):
         kv_cache_config = getattr(self, "kv_cache_config", None)
         if layer_name is None or kv_cache_config is None:
             return {}
-        if self.kvpp_is_dummy_run or ring_state_update_skipped():
+        if input_batch.is_dummy or self.kvpp_is_dummy_run:
             return {}
         group_id = next(
             (
@@ -504,7 +504,7 @@ class AscendModelState(DefaultModelState):
 
     def _check_finegrained_tp_idle_graph_step(self, cudagraph_mode: CUDAGraphMode) -> None:
         if (
-            ring_state_update_skipped()
+            getattr(self, "is_runtime_idle_dp_run", False)
             and cudagraph_mode == CUDAGraphMode.NONE
             and get_ascend_config().finegrained_tp_config.requires_graph(self.vllm_config)
         ):
@@ -670,6 +670,13 @@ class AscendModelState(DefaultModelState):
         max_query_len = input_batch.max_query_len
         if max_query_len is None:
             max_query_len = input_batch.num_scheduled_tokens.max().item()
+        # Synthetic dummy history can repopulate upstream's null block tables.
+        if getattr(input_batch, "valid_dummy_state_slots", None) is False and kv_cache_config is not None:
+            computed = getattr(input_batch, "num_computed_tokens_np", None)
+            if computed is None or np.any(computed[: input_batch.num_reqs] > 0):
+                for group, table in zip(kv_cache_config.kv_cache_groups, block_tables):
+                    if is_circular_kv_cache_spec(get_group_layout(group)):
+                        table.zero_()
         pcp_context = (
             self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
             if self.pcp_manager is not None and self.pcp_manager.is_target_attn_groups(attn_groups)
@@ -712,6 +719,7 @@ class AscendModelState(DefaultModelState):
             for_cudagraph_capture=for_capture,
             # Same wiring as model_runner_v1
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
+            is_runtime_idle_dp=getattr(self, "is_runtime_idle_dp_run", False),
             model_specific_attn_metadata=model_specific_attn_metadata,
             req_ids_tensor=offload_req_ids.gpu[:num_reqs] if offload_req_ids is not None else None,
             token_to_req=offload_token_to_req.gpu[:num_input_tokens] if offload_token_to_req is not None else None,

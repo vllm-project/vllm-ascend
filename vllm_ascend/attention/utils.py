@@ -469,6 +469,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     copy_sfa_draft_index: int | None = None
     copy_sfa_restore_tails: bool = False
     offload_dummy: bool = False
+    is_runtime_idle_dp: bool = False
 
     # vLLM main (#55353) removed the deprecated
     # CommonAttentionMetadata._seq_lens_cpu / _num_computed_tokens_cpu

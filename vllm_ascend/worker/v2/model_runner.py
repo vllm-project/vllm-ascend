@@ -142,7 +142,6 @@ from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
     build_attn_state,
     initialize_kernel_block_table_buffers,
-    skip_ring_state_update,
 )
 
 if not vllm_version_is("0.34.0"):
@@ -162,7 +161,6 @@ from vllm_ascend.worker.v2.utils import (
     C8KVBlockZeroer,
     C8VScaleCacheEntry,
     communicator_switch,
-    prepare_v41_dummy_ring_state,
     prepare_v41_source_rope,
     torch_cuda_wrapper,
 )
@@ -967,6 +965,15 @@ class NPUModelRunner(GPUModelRunner):
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
+            if dummy_run:
+                # Upstream has already reserved draft slots and bounded the query count.
+                # Only PIECEWISE without PCP needs logical tokens before graph padding.
+                previous_tokens = self.input_buffers.dummy_num_tokens
+                self.input_buffers.dummy_num_tokens = (
+                    scheduler_output.total_num_scheduled_tokens
+                    if self.pcp_manager is None and self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+                    else None
+                )
             try:
                 output = super().execute_model(
                     scheduler_output,
@@ -980,6 +987,8 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                if dummy_run:
+                    self.input_buffers.dummy_num_tokens = previous_tokens
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
@@ -1450,19 +1459,8 @@ class NPUModelRunner(GPUModelRunner):
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-        block_tables, slot_mappings = super().prepare_dummy_attn(
-            input_batch,
-            valid_state_slots=valid_state_slots,
-        )
-        prepare_v41_dummy_ring_state(self, input_batch.num_reqs)
-        slot_mappings = self._maybe_extend_slot_mappings(input_batch, slot_mappings)
-        return block_tables, slot_mappings
-
-    def _maybe_extend_slot_mappings(self, input_batch: AscendInputBatch, slot_mappings: torch.Tensor) -> torch.Tensor:
-        if input_batch.num_tokens_after_padding > input_batch.num_tokens:
-            # The parent already filled the entire persistent slot buffer.
-            slot_mappings = self.block_tables.slot_mappings[:, : input_batch.num_tokens_after_padding]
-        return slot_mappings
+        input_batch.valid_dummy_state_slots = valid_state_slots
+        return super().prepare_dummy_attn(input_batch, valid_state_slots=valid_state_slots)
 
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
@@ -1527,25 +1525,15 @@ class NPUModelRunner(GPUModelRunner):
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
     @contextmanager
-    def _preserve_dummy_query_tokens(self, num_tokens: int, uniform_decode: bool):
-        # TODO: Remove this workaround once upstream dummy-batch preparation
-        # preserves logical query lengths separately from graph padding.
-        dummy_query_tokens: int | None = None
-        if (
-            # FULL modes can also pad requests; only change token-only PIECEWISE padding.
-            self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
-            # PCP prepares and partitions its own dummy input layout.
-            and self.pcp_manager is None
-        ):
-            # Match the logical token count in the upstream dummy scheduler.
-            dummy_query_tokens = max(num_tokens, self.decode_query_len) if uniform_decode else num_tokens
-
-        previous_dummy_tokens = self.input_buffers.dummy_num_tokens
-        self.input_buffers.dummy_num_tokens = dummy_query_tokens
+    def _idle_dp_context(self):
+        # Keep recording expert load and propagate idle state through draft proposal.
+        previous_idle = getattr(self.model_state, "is_runtime_idle_dp_run", False)
+        self.model_state.is_runtime_idle_dp_run = True
         try:
-            yield
+            with self.eplb.idle_dummy_recording():
+                yield
         finally:
-            self.input_buffers.dummy_num_tokens = previous_dummy_tokens
+            self.model_state.is_runtime_idle_dp_run = previous_idle
 
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
@@ -1557,17 +1545,12 @@ class NPUModelRunner(GPUModelRunner):
         context_len: int = 0,
         skip_eplb: bool = False,
         is_profile: bool = False,
+        is_idle_dp: bool = False,
         **kwargs,
     ):
         """Balanced dummy routing for adaptive-verification profiling; EPLB
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
-        skip_ring = bool(kwargs.pop("skip_gdn_state_update", False))
-        # An idle DP lockstep forward must keep recording: its experts
-        # execute the tokens the other ranks dispatched, and gate-clearing
-        # the forward would drop exactly that load from the rearrangement.
-        keep_eplb_recording = bool(kwargs.pop("keep_eplb_recording", False))
-        recording_ctx = self.eplb.idle_dummy_recording() if keep_eplb_recording else nullcontext()
         # Adaptive verification profiles eager tail sizes after graph capture.
         # Use balanced dummy routing, as the initial memory profile does, so a
         # synthetic router hotspot cannot exhaust one EP rank during startup.
@@ -1579,13 +1562,7 @@ class NPUModelRunner(GPUModelRunner):
                 "the profile-run marker, which makes XLite bypass its graph path."
             )
         load_balance_ctx = override_mrv2_in_profile_run(True) if profile_adaptive_tail else nullcontext()
-        with (
-            # Preserve scheduled query tokens before PIECEWISE graph padding.
-            self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
-            skip_ring_state_update(skip_ring),
-            load_balance_ctx,
-            recording_ctx,
-        ):
+        with load_balance_ctx, self._idle_dp_context() if is_idle_dp else nullcontext():
             output = super()._dummy_run(
                 num_tokens,
                 *args,

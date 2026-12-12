@@ -29,7 +29,6 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.models.deepseek_v41.decoder_replay_state import DecoderReplayInputs, DecoderReplayState
-from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.default import AscendModelState, ReplayAttnMetadata
 
@@ -260,7 +259,7 @@ class EngramModelState(AscendModelState):
         window = self.lookback_token_ids
         if window is None:
             return model_inputs
-        dummy = input_batch.is_dummy or self.kvpp_is_dummy_run or ring_state_update_skipped()
+        dummy = input_batch.is_dummy or self.kvpp_is_dummy_run
         batch = input_batch
         token_indices = None
         if self.pcp_context is not None and not dummy:

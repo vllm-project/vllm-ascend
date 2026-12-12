@@ -310,6 +310,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 seq_lens_cpu=seq_lens_cpu,
                 attn_state=attn_state,
                 parallel_config=self.attn_vllm_config.parallel_config,
+                is_runtime_idle_dp=getattr(getattr(self, "model_state", None), "is_runtime_idle_dp_run", False),
             ),
         ):
             attn_metadata = super()._build_attn_metadata(

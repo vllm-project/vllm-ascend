@@ -886,10 +886,10 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         # The HiSparse target uses its own builder. Its dense MTP layers use standard GBSA.
         if for_capture or full_pcp_graph or self.vllm_config.attention_config.hisparse_config is not None:
             return metadata
-        from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
-
-        # MRV2 scopes ring-state suppression to execute_dummy_batch on idle DP ranks.
-        metadata.qsa_idle_eager = ring_state_update_skipped() and not full_graph_mode
+        # Runtime idle DP eager steps carry the runner-owned lifecycle marker.
+        metadata.qsa_idle_eager = (
+            bool(getattr(common_attn_metadata, "is_runtime_idle_dp", False)) and not full_graph_mode
+        )
         phases = common_attn_metadata.is_prefilling
         if phases is None or phases.device.type != "cpu":
             raise ValueError("QSA phase dispatch requires scheduler CPU is_prefilling metadata")

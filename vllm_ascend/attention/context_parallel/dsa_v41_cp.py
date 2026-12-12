@@ -493,7 +493,6 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             common_attn_metadata.num_actual_tokens,
             num_actual_reqs,
             full_graph_mode,
-            bool(kwargs.get("skip_ring_state_update", False)),
         )
         cached_signature = shared.setdefault("signature", signature)
         if cached_signature != signature:
@@ -545,11 +544,12 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 offsets = (local_common.query_start_loc, local_common.query_start_loc_cpu)
                 shared["local_graph_offsets"] = offsets
             else:
-                local_common = local_common.replace(query_start_loc=offsets[0], query_start_loc_cpu=offsets[1])
+                local_common = local_common.replace(
+                    query_start_loc=offsets[0],
+                    query_start_loc_cpu=offsets[1],
+                    _token_to_req_indices_cache=None,
+                )
 
-        kwargs["skip_ring_state_update"] = (
-            bool(kwargs.get("skip_ring_state_update", False)) or pcp_context.global_batch.is_dummy
-        )
         kwargs["common_v41_batch_metadata"] = shared
         if needs_global_metadata:
             global_kwargs = dict(kwargs)

@@ -29,11 +29,10 @@ def _expected(
     valid_end: int,
     page_size: int,
     ratio: int,
-    skip: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     valid = (torch.arange(slots.numel()) < valid_end) & (slots >= 0)
     if ratio == 2:
-        valid &= (slots.remainder(2) == 1) & (positions.remainder(2) == 1) & (not skip)
+        valid &= (slots.remainder(2) == 1) & (positions.remainder(2) == 1)
     physical = slots // ratio
     coordinates = torch.stack((physical // page_size, physical.remainder(page_size)), dim=-1)
     return torch.where(valid[:, None], coordinates, -1).to(torch.int32), torch.where(valid, physical, -1)
@@ -67,11 +66,13 @@ def test_packed_cache_slots_batch_matches_single(tokens, actual_tokens, query_en
     for index in range(13):
         page_size = 64 if index in (11, 12) else 128
         ratio = 1 if index < 7 else 2
-        skip = index in (9, 10)
         page_table = 4099 + 917 * torch.arange(1 + (tokens + 119) // page_size).flip(0)
         page_table = _strided(page_table + 13 * index)
         slots = page_table[logical // page_size] * page_size + logical.remainder(page_size)
-        slots[::13] = -1
+        if index in (9, 10):
+            slots.fill_(-1)
+        else:
+            slots[::13] = -1
         slots_npu = slots.npu()
         if strided:
             slots_npu = _strided(slots_npu)
@@ -86,12 +87,11 @@ def test_packed_cache_slots_batch_matches_single(tokens, actual_tokens, query_en
             actual_tokens,
             page_size,
             ratio,
-            skip,
             coordinates[:tokens],
             flat[:tokens],
         )
         job.run()
-        gold_coordinates, gold_flat = _expected(slots, positions, min(actual_tokens, query_end), page_size, ratio, skip)
+        gold_coordinates, gold_flat = _expected(slots, positions, min(actual_tokens, query_end), page_size, ratio)
         assert torch.equal(job.coordinates.cpu(), gold_coordinates)
         assert torch.equal(job.flat_slots.cpu(), gold_flat)
         coordinates.fill_(-77)
@@ -111,7 +111,7 @@ def test_packed_cache_slots_batch_matches_single(tokens, actual_tokens, query_en
         assert not queued
         for (_, job), (coordinates, flat, slots) in zip(entries, expected):
             gold_coordinates, gold_flat = _expected(
-                slots, positions, min(actual_tokens, query_end), job.page_size, job.compress_ratio, job.skip_update
+                slots, positions, min(actual_tokens, query_end), job.page_size, job.compress_ratio
             )
             assert torch.equal(coordinates[:tokens].cpu(), gold_coordinates)
             assert torch.equal(flat[:tokens].cpu(), gold_flat)
@@ -126,7 +126,7 @@ def test_packed_cache_slots_keep_compression_validation():
     ends = torch.tensor([0, 1], dtype=torch.int32, device="npu")
     coordinates = torch.full((1, 2), -77, dtype=torch.int32, device="npu")
     flat = torch.full((1,), -77, dtype=torch.int64, device="npu")
-    job = PackedCacheSlotMapping(values, values, ends, 1, 1, 1, 128, 0, False, coordinates, flat)
+    job = PackedCacheSlotMapping(values, values, ends, 1, 1, 1, 128, 0, coordinates, flat)
     with pytest.raises(ValueError, match="compress_ratio"):
         flush_packed_cache_slot_mappings([(SimpleNamespace(), job)])
     assert torch.all(coordinates.cpu() == -77)
@@ -159,9 +159,9 @@ def test_packed_cache_slots_bucket_by_slot_dtype(monkeypatch):
         coordinates = torch.full((tokens + 3, 2), -77, dtype=torch.int32, device="npu")
         flat = torch.full((tokens + 3,), -79, dtype=torch.int64, device="npu")
         job = PackedCacheSlotMapping(
-            _strided(values.npu()), positions_npu, ends, tokens, 1, 251, 128, 2, False, coordinates, flat
+            _strided(values.npu()), positions_npu, ends, tokens, 1, 251, 128, 2, coordinates, flat
         )
-        expected_coords, expected_flat = _expected(values.to(torch.int64), positions, 249, 128, 2, False)
+        expected_coords, expected_flat = _expected(values.to(torch.int64), positions, 249, 128, 2)
         entries.append((job, expected_coords, expected_flat))
 
     queued = [(SimpleNamespace(), job) for job, _, _ in entries]
@@ -180,10 +180,10 @@ def test_packed_cache_slots_keep_order_when_outputs_alias():
     ends = torch.tensor([0, 8], dtype=torch.int32, device="npu")
     coordinates = torch.full((8, 2), -77, dtype=torch.int32, device="npu")
     flat = torch.full((8,), -77, dtype=torch.int64, device="npu")
-    first = PackedCacheSlotMapping(positions, positions, ends, 8, 1, 8, 128, 1, False, coordinates, flat)
-    second = PackedCacheSlotMapping(positions + 256, positions, ends, 8, 1, 8, 128, 1, False, coordinates, flat)
+    first = PackedCacheSlotMapping(positions, positions, ends, 8, 1, 8, 128, 1, coordinates, flat)
+    second = PackedCacheSlotMapping(positions + 256, positions, ends, 8, 1, 8, 128, 1, coordinates, flat)
     flush_packed_cache_slot_mappings([(SimpleNamespace(), first), (SimpleNamespace(), second)])
-    expected_coords, expected_flat = _expected(second.slots.cpu(), positions.cpu(), 8, 128, 1, False)
+    expected_coords, expected_flat = _expected(second.slots.cpu(), positions.cpu(), 8, 128, 1)
     assert torch.equal(coordinates.cpu(), expected_coords)
     assert torch.equal(flat.cpu(), expected_flat)
 
@@ -198,7 +198,7 @@ def test_packed_cache_slots_keep_order_for_offset_views(monkeypatch, overlap):
     coord_offset = 1 if overlap == "coordinates" else tokens
     flat_offset = 1 if overlap == "flat_slots" else tokens
     first = PackedCacheSlotMapping(
-        positions, positions, ends, tokens, 1, tokens, 128, 1, False, coordinates[:tokens], flat[:tokens]
+        positions, positions, ends, tokens, 1, tokens, 128, 1, coordinates[:tokens], flat[:tokens]
     )
     second = PackedCacheSlotMapping(
         positions + 256,
@@ -209,7 +209,6 @@ def test_packed_cache_slots_keep_order_for_offset_views(monkeypatch, overlap):
         tokens,
         128,
         1,
-        False,
         coordinates[coord_offset : coord_offset + tokens],
         flat[flat_offset : flat_offset + tokens],
     )

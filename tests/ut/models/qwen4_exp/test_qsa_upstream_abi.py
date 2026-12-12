@@ -502,7 +502,6 @@ def test_qsa_decode_maps_only_live_rows(cpu_token_to_req, full_graph, live_reqs)
             slot_mappings=(torch.arange(56),),
             kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
             full_graph_mode=full_graph,
-            skip_ring_state_update=False,
         )
     assert metadata["indexer"].num_actual_tokens == metadata["main"].num_actual_tokens == expected_rows
     assert metadata["indexer"].logical_positions.tolist() == [96, 97, 98, 99] * live_reqs + [-1] * (
@@ -606,7 +605,6 @@ def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, cpu_to
             pcp_context=context,
             full_graph_mode=not capture,
             for_cudagraph_capture=capture,
-            skip_ring_state_update=False,
         )
         main, local = metadata["main"], metadata["indexer"]
         write = local.write_metadata

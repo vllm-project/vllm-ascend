@@ -1258,15 +1258,32 @@ def test_pcp_dummy_refreshes_captured_buffers_after_real_batch(num_reqs, num_tok
 def test_prepare_dummy_attn_without_pcp_uses_upstream(valid_state_slots):
     runner = _make_runner()
     runner.pcp_manager = None
-    # num_reqs feeds the V4.1 ring-state prep that runs after the upstream call.
     dummy = SimpleNamespace(num_reqs=0, num_tokens=0, num_tokens_after_padding=0)
-    with (
-        patch.object(GPUModelRunner, "prepare_dummy_attn", return_value=((), None)) as parent,
-        patch("vllm_ascend.worker.v2.model_runner.prepare_v41_dummy_ring_state") as prepare_ring,
-    ):
+    with patch.object(GPUModelRunner, "prepare_dummy_attn", return_value=((), None)) as parent:
         assert runner.prepare_dummy_attn(dummy, valid_state_slots=valid_state_slots) == ((), None)
+    assert dummy.valid_dummy_state_slots is valid_state_slots
     parent.assert_called_once_with(dummy, valid_state_slots=valid_state_slots)
-    prepare_ring.assert_called_once_with(runner, dummy.num_reqs)
+
+
+def test_prepare_dummy_attn_preserves_pcp_padded_slot_mappings():
+    runner = _make_runner()
+    runner.input_buffers = AscendInputBuffers(4, 8, torch.device("cpu"))
+    runner.block_tables = SimpleNamespace(slot_mappings=torch.full((1, 8), 77, dtype=torch.int64))
+    manager = AscendPCPManager(2, 1, torch.device("cpu"), max_num_reqs=4, max_num_tokens=8)
+    runner.pcp_manager = manager
+    manager._local_block_tables = (torch.full((8, 2), 99, dtype=torch.int32),)
+    manager._gathered_kv_slot_mappings = torch.full((1, 16), 99, dtype=torch.int64)
+    with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+        dummy = AscendInputBatch.make_dummy(2, 6, runner.input_buffers)
+    staged = manager.prepare_inputs_for_capture_or_profile(dummy)
+    # Simulate PCP=2 with 6 actual tokens padded to 8 tokens -> 16-column gathered view.
+    staged.num_tokens_after_padding = 8
+    block_tables, slots = runner.prepare_dummy_attn(staged)
+    assert block_tables[0].data_ptr() == manager._local_block_tables[0].data_ptr()
+    assert slots.data_ptr() == manager._gathered_kv_slot_mappings.data_ptr()
+    assert staged.num_tokens == 6
+    assert slots.shape == (1, 16)
+    assert torch.all(slots == -1)
 
 
 @pytest.mark.parametrize("promised,padded,expected", [(6, 16, 6), (6, 1, 6), (None, 16, 1)])
@@ -1301,6 +1318,109 @@ def test_default_model_state_preserves_varlen_capture_query_bound(monkeypatch, p
     monkeypatch.setattr(default, "get_ascend_config", lambda: SimpleNamespace(xlite_graph_config=None))
     state.prepare_attn(batch, CUDAGraphMode.FULL, (), torch.empty(0), [], None, for_capture=True)
     assert build.call_args.kwargs["max_query_len"] == expected
+
+
+def test_default_model_state_clears_runtime_dummy_ring_with_staged_history(monkeypatch):
+    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+    from vllm_ascend.worker.v2.model_states import default
+
+    state = default.AscendModelState.__new__(default.AscendModelState)
+    state.model = torch.nn.Module()
+    state.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
+    state.model_config = SimpleNamespace(max_model_len=2048)
+    state.kvpp_runtime = None
+    state.decoder_replay = None
+    state.pcp_manager = None
+    state.device_metadata = None
+
+    circ_spec = CircularBufferSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float32)
+    kv_cache_config = SimpleNamespace(
+        num_blocks=32,
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=circ_spec)],
+    )
+    # Simulate set_dummy_context having staged block IDs starting at 0 (the null block).
+    circ_table = torch.tensor([[0, 1], [2, 3], [4, 5], [6, 7]], dtype=torch.int32)
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=4,
+        num_tokens=4,
+        num_tokens_after_padding=4,
+        query_start_loc_np=np.array([0, 2, 4, 4, 4], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 2, 4, 4, 4], dtype=torch.int32),
+        num_scheduled_tokens=np.array([2, 2], dtype=np.int32),
+        max_query_len=2,
+        is_prefilling_np=np.zeros(4, dtype=bool),
+        prefill_runs_as_decode_np=None,
+        seq_lens=torch.tensor([130, 130, 0, 0], dtype=torch.int32),
+        seq_lens_np=np.array([130, 130, 0, 0], dtype=np.int32),
+        dcp_local_seq_lens=None,
+        positions=torch.tensor([128, 129, 128, 129], dtype=torch.int64),
+        attn_state=None,
+        valid_dummy_state_slots=False,
+        num_computed_tokens_np=np.array([128, 128, 0, 0], dtype=np.int32),
+    )
+    build = Mock(return_value={})
+    monkeypatch.setattr(default, "build_attn_metadata", build)
+    monkeypatch.setattr(default, "get_ascend_config", lambda: SimpleNamespace(xlite_graph_config=None))
+    state.prepare_attn(batch, CUDAGraphMode.NONE, (circ_table,), torch.full((1, 4), -1), [], kv_cache_config)
+    assert circ_table.tolist() == [[0, 0]] * 4
+
+
+def test_default_model_state_skips_redundant_ring_clear_without_staged_context(monkeypatch):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+    from vllm_ascend.worker.v2.model_states import default
+
+    state = default.AscendModelState.__new__(default.AscendModelState)
+    state.model = torch.nn.Module()
+    state.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
+    state.model_config = SimpleNamespace(max_model_len=2048)
+    state.kvpp_runtime = None
+    state.decoder_replay = None
+    state.pcp_manager = None
+    state.device_metadata = None
+
+    circ_spec = CircularBufferSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float32)
+    kv_cache_config = SimpleNamespace(
+        num_blocks=32,
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=circ_spec)],
+    )
+    circ_table = torch.zeros((4, 2), dtype=torch.int32)
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=4,
+        num_tokens=4,
+        num_tokens_after_padding=4,
+        query_start_loc_np=np.array([0, 2, 4, 4, 4], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 2, 4, 4, 4], dtype=torch.int32),
+        num_scheduled_tokens=np.array([2, 2], dtype=np.int32),
+        max_query_len=2,
+        is_prefilling_np=np.zeros(4, dtype=bool),
+        prefill_runs_as_decode_np=None,
+        seq_lens=torch.tensor([2, 2, 0, 0], dtype=torch.int32),
+        seq_lens_np=np.array([2, 2, 0, 0], dtype=np.int32),
+        dcp_local_seq_lens=None,
+        positions=torch.tensor([0, 1, 0, 1], dtype=torch.int64),
+        attn_state=None,
+        valid_dummy_state_slots=False,
+        num_computed_tokens_np=np.zeros(4, dtype=np.int32),
+    )
+    ring_storage = circ_table.untyped_storage().data_ptr()
+    ring_clears = []
+
+    class RecordRingClears(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func == torch.ops.aten.zero_.default and args[0].untyped_storage().data_ptr() == ring_storage:
+                ring_clears.append(func)
+            return func(*args, **(kwargs or {}))
+
+    monkeypatch.setattr(default, "build_attn_metadata", Mock(return_value={}))
+    monkeypatch.setattr(default, "get_ascend_config", lambda: SimpleNamespace(xlite_graph_config=None))
+    slot_mappings = torch.full((1, 4), -1)
+    with RecordRingClears():
+        state.prepare_attn(batch, CUDAGraphMode.NONE, (circ_table,), slot_mappings, [], kv_cache_config)
+    assert not ring_clears
 
 
 @pytest.mark.parametrize("enabled", [False, True])

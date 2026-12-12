@@ -16,10 +16,7 @@ from vllm_ascend.compilation.acl_graph import (
     weak_ref_workspaces,
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
-from vllm_ascend.core.kv_cache_compat import get_group_layout
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
-from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
 
 class AscendV2KVBlockZeroer(KVBlockZeroer):
@@ -272,24 +269,3 @@ def prepare_v41_source_rope(runner: "NPUModelRunner") -> None:
                 if isinstance(builder, AscendDSAV41PCPMetadataBuilder):
                     pcp_builders.append(builder)
     AscendDSAV41PCPMetadataBuilder.prepare_shared_buffers(pcp_builders)
-
-
-def prepare_v41_dummy_ring_state(runner: "NPUModelRunner", num_reqs: int) -> None:
-    """Assign live ring pages to dummy requests for V4.1 graph runs."""
-    if ring_state_update_skipped():
-        return
-    for gid, group in enumerate(runner.kv_cache_config.kv_cache_groups):
-        if not is_circular_kv_cache_spec(get_group_layout(group)):
-            continue
-        if num_reqs >= runner.kv_cache_config.num_blocks:
-            raise ValueError("Insufficient ring pages for dummy graph requests")
-        forward_context = runner.compilation_config.static_forward_context
-        block_table = runner.block_tables.input_block_tables[gid]
-        block_table[:num_reqs, 0] = torch.arange(
-            1,
-            num_reqs + 1,
-            dtype=block_table.dtype,
-            device=block_table.device,
-        )
-        for name in group.layer_names:
-            forward_context[name].kv_cache[0][1 : num_reqs + 1].zero_()

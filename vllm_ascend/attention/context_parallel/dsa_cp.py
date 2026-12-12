@@ -230,6 +230,7 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
         return common_attn_metadata.replace(
             query_start_loc=query_start_loc,
             query_start_loc_cpu=query_start_loc_cpu,
+            _token_to_req_indices_cache=None,
         )
 
     @staticmethod
@@ -258,6 +259,7 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
             positions=global_batch.positions,
             attn_state=global_batch.attn_state,
             num_input_tokens=global_batch.num_tokens_after_padding,
+            is_runtime_idle_dp=local_common_attn_metadata.is_runtime_idle_dp,
             is_prefilling=torch.from_numpy(
                 apply_prefill_as_decode_mask(
                     global_batch.is_prefilling_np, getattr(global_batch, "prefill_runs_as_decode_np", None)
@@ -453,6 +455,7 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
             local_common_attn_metadata = local_common_attn_metadata.replace(
                 query_start_loc=padded_local[0],
                 query_start_loc_cpu=padded_local[1],
+                _token_to_req_indices_cache=None,
             )
         local_dsa_metadata = self._build_local_dsa_metadata(
             common_prefix_len,

@@ -7,6 +7,8 @@ import torch_npu
 
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
 from vllm_ascend.device.device_op import A5DeviceAdaptor, DeviceOperator
+from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
+from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
 
 
 @pytest.mark.parametrize("query_len", [1, 8])
@@ -105,3 +107,49 @@ def test_qli_metadata_rebuild_matches_inline_selection(quant_mode, full_graph, q
             stream.synchronize()
             for result, reference in zip(actual, expected):
                 torch.testing.assert_close(result.cpu(), reference.cpu(), rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_c2_ring_metadata_fused_kernel_respects_null_and_live_pages():
+    if not uses_a5_packed_cache():
+        pytest.skip("requires A5 fused C2 ring metadata kernel")
+    torch.npu.set_device(0)
+    device = torch.device("npu:0")
+    rope_dim = 64
+    query_start_loc = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+    seq_lens = torch.tensor([4, 6], dtype=torch.int32, device=device)
+    positions = torch.tensor([3, 5], dtype=torch.int64, device=device)
+    block_table = torch.tensor([[0], [7]], dtype=torch.int32, device=device)
+    source_cos = (
+        torch.arange(16, dtype=torch.float32, device=device).view(16, 1, 1, 1).expand(16, 1, 1, rope_dim).contiguous()
+    )
+    source_sin = -source_cos
+    ring_metadata = torch.full((5, 2), -1, dtype=torch.int32, device=device)
+    complete_mask = torch.ones(2, dtype=torch.bool, device=device)
+    source_positions = torch.full((2,), -1, dtype=torch.int64, device=device)
+    cos_out = torch.empty((2, 1, 1, rope_dim), dtype=torch.float32, device=device)
+    sin_out = torch.empty((2, 1, 1, rope_dim), dtype=torch.float32, device=device)
+
+    build_c2_ring_metadata(
+        query_start_loc,
+        seq_lens,
+        positions,
+        block_table,
+        source_cos,
+        source_sin,
+        2,
+        2,
+        2,
+        2,
+        ring_metadata_output=ring_metadata,
+        complete_mask_output=complete_mask,
+        source_positions_output=source_positions,
+        cos_output=cos_out,
+        sin_output=sin_out,
+    )
+    torch.npu.synchronize()
+
+    assert complete_mask.cpu().tolist() == [False, True]
+    assert source_positions.cpu().tolist() == [0, 4]
+    assert ring_metadata[1].cpu().tolist() == [0, 1]
+    assert ring_metadata[4].cpu().tolist() == [0, 7]
