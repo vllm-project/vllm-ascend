@@ -352,10 +352,10 @@ class LayerBatchBuilder:
             request.transfer.load_last_block_key,
         )
 
-    def _request_block_ids(self, request: ReqMeta) -> list[int]:
+    def _request_block_ids(self, request: ReqMeta) -> list[int] | np.ndarray:
         block_ids = request.get_block_ids_array(self.group_id)
         if block_ids is not None:
-            return block_ids.tolist()
+            return block_ids
         if self.group_id < len(request.block_ids_by_group):
             return request.block_ids_by_group[self.group_id]
         return request.block_ids
@@ -399,11 +399,10 @@ class LayerBatchBuilder:
                     f"{block_range.end_block}) with offset {key_block_offset}"
                 )
 
-            for block_id, key in zip(
-                request_block_ids[block_range.start_block : block_range.end_block],
-                request_keys[key_start:key_end],
-                strict=True,
-            ):
+            range_block_ids = request_block_ids[block_range.start_block : block_range.end_block]
+            if isinstance(range_block_ids, np.ndarray):
+                range_block_ids = range_block_ids.tolist()
+            for block_id, key in zip(range_block_ids, request_keys[key_start:key_end], strict=True):
                 if key is None or (is_save and key in seen_save_keys):
                     continue
                 block_ids.append(block_id)

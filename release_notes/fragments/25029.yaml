@@ -1,0 +1,4 @@
+pr: 25029
+entries:
+  - category: performance
+    text: Reduced CPU work when Mooncake layerwise KV pooling transfers a small range of blocks from a long request.
