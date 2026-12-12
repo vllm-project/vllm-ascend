@@ -173,20 +173,19 @@ class TestMistral4(PytestBase):
             "beta": 0.1,
         }
         assert text_config.rope_parameters["partial_rotary_factor"] == 1.0
-        # vLLM no longer reads these knobs; the attention scale must follow the
-        # default DeepSeek YaRN policy (see the next test).
+        # vLLM no longer reads the knobs used by the original patch; the unscaled
+        # attention is selected through ``attention_factor`` (see the next test).
         assert "apply_yarn_scaling" not in text_config.rope_parameters
         assert "attn_factor" not in text_config.rope_parameters
         assert "apply_yarn_scaling" not in original_rope_parameters
         assert original_rope_parameters["partial_rotary_factor"] == 0.5
 
-    def test_prepared_config_keeps_deepseek_yarn_attention_scaling(self) -> None:
-        """Mistral 4 must resolve to DeepSeek's "deepseek_yarn" RoPE.
+    def test_prepared_config_selects_unscaled_attention(self) -> None:
+        """Mistral 4 must keep its attention logits unscaled.
 
         DeepseekV2Attention rewrites the rope type to "deepseek_llama_scaling"
         when ``attention_factor == 1.0`` and to "deepseek_yarn" otherwise. Only the
-        latter applies the ``mscale_all_dim ** 2`` attention-scale factor that the
-        Transformers reference uses for Mistral 4.
+        latter applies the ``mscale_all_dim ** 2`` attention-scale factor.
         """
         rope_parameters = {
             "rope_type": "yarn",
@@ -200,7 +199,9 @@ class TestMistral4(PytestBase):
 
         prepared = text_config.rope_parameters
         selected_rope_type = "deepseek_llama_scaling" if prepared.get("attention_factor") == 1.0 else "deepseek_yarn"
-        assert selected_rope_type == "deepseek_yarn"
+        assert selected_rope_type == "deepseek_llama_scaling"
+        # The caller's mapping is copied, not mutated in place.
+        assert "attention_factor" not in rope_parameters
 
     @pytest.mark.parametrize(
         ("config_overrides", "error_match"),
@@ -246,7 +247,7 @@ class TestMistral4(PytestBase):
 
         prepare_mistral4_config(SimpleNamespace(model_config=SimpleNamespace(hf_config=config)))
         # This is the rope type DeepseekV2Attention selects for Mistral 4.
-        config.rope_parameters["rope_type"] = "deepseek_yarn"
+        config.rope_parameters["rope_type"] = "deepseek_llama_scaling"
         with set_current_vllm_config(VllmConfig()):
             vllm_rope = get_rope(
                 config.qk_rope_head_dim,

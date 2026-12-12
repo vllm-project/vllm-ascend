@@ -30,6 +30,9 @@ from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV2Model,
 )
 
+# ``attention_factor`` that makes vLLM keep the attention logits unscaled.
+UNSCALED_ATTENTION_LOGITS = 1.0
+
 
 def prepare_mistral4_config(vllm_config: VllmConfig) -> None:
     """Map Mistral 4 config fields onto the shared MLA implementation."""
@@ -51,12 +54,16 @@ def prepare_mistral4_config(vllm_config: VllmConfig) -> None:
     # would incorrectly rotate only 32 dimensions.
     rope_parameters["partial_rotary_factor"] = 1.0
 
-    # No YaRN override is needed. DeepseekV2Attention maps the checkpoint's
-    # "yarn" rope type onto DeepSeek's "deepseek_yarn" RoPE. Its mscale ratio
-    # on cos/sin and its mscale_all_dim**2 factor on the attention scale both
-    # match the Transformers reference for Mistral 4, which applies that factor
-    # since huggingface/transformers#47435 ("Fix yarn mscale_all_dim for
-    # DeepSeek v2 and Mistral 4").
+    # DeepseekV2Attention maps the checkpoint's "yarn" rope type onto DeepSeek's
+    # "deepseek_yarn" RoPE, whose attention scale is multiplied by
+    # ``mscale_all_dim ** 2`` (about 2.2x for this checkpoint). With that scaled
+    # attention Mistral 4 reasons roughly three times longer (measured on Ascend
+    # 910B with reasoning_effort="high": GPQA diamond median 24.6k instead of 7.8k
+    # output tokens). Select vLLM's "deepseek_llama_scaling" RoPE instead, which
+    # keeps the attention logits unscaled: DeepseekV2Attention picks it when
+    # ``attention_factor == 1.0``. Both paths share the same rotary cos/sin for
+    # this checkpoint (mscale == mscale_all_dim).
+    rope_parameters["attention_factor"] = UNSCALED_ATTENTION_LOGITS
 
     if not hasattr(config, "llama_4_scaling"):
         config.llama_4_scaling = {
