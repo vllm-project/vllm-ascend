@@ -207,8 +207,8 @@
 #       Upstream Flash rejects shared tables, while the HY4 Ascend embedding
 #       implements same-node DP sharing of each TP-local host shard.
 #    How:
-#       Verify HY4 CPU/shared configurations with only the sharing flag cleared;
-#       preserve every other validation and all other model architectures.
+#       Verify a copy of HY4 CPU/shared configurations with only sharing cleared;
+#       keep the actual storage request, all other checks and other models intact.
 #    Related PR (if no, explain why):
 #       No, Ascend-specific PCP topology support.
 #    Future Plan:

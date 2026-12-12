@@ -954,6 +954,8 @@ class NPUWorker(GPUWorker):
 
         shares_attention_pool = can_share_full_and_sliding_kv_cache(self.vllm_config, per_layer_specs)
         # Like Step, HY4 overlays its attention groups in the standardized backing.
+        # Its seven groups share six physical layer slots; scaling the budget
+        # as independent groups would unnecessarily reduce it to one seventh.
         hy4_shares_attention_pool = (
             self.model_config.hf_text_config.model_type
             in (
@@ -972,6 +974,8 @@ class NPUWorker(GPUWorker):
             "step5_vl",
             "step5_mtp",
         )
+        # HY4 must still pass the common block-layout and runner capability checks;
+        # sparse or compressed runners keep the existing per-layer budget calculation.
         if (
             has_attention
             and (has_mamba or is_step_model or shares_attention_pool or hy4_shares_attention_pool)

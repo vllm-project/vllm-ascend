@@ -1680,6 +1680,8 @@ def allocate_kv_cache_main(
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
+    # HY4 describes its packed MLA views through the existing backend interfaces.
+    # Reuse the shared allocator to retain group overlays without a private hook.
     if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text", "hy_v4_flash", "hy_v4_flash_vl"):
         return unified_allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
 

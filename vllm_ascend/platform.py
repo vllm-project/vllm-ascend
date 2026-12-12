@@ -2496,6 +2496,8 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
         "HYV4FlashVLForConditionalGeneration",
     ):
         # HY4 validates and allocates its own TP-local Engram tables.
+        # Preserve its resolved config; the DeepSeek-only admission below would
+        # reject HY4 before its model-side layout and sharing checks can run.
         return
     if model_config is not None and model_config.architecture in (
         "Qwen4ExpForCausalLM",

@@ -57,6 +57,7 @@ curated_tests:
     - tests/e2e/pull_request/one_card/test_hisparse_attention.py
     - tests/e2e/pull_request/one_card/test_hisparse_integration.py
     - tests/e2e/pull_request/one_card/test_hisparse_prefill_staging.py
+    # Explicitly select HY4's nightly operator files for the A5 curated suite.
     - tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_ops.py
     - tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_int8_engram.py
 

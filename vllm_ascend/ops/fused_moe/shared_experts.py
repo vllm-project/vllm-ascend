@@ -1256,6 +1256,8 @@ class AscendSharedExperts:
     def _can_fuse_w8a8_mxfp_activation(self, gate_up: torch.Tensor) -> bool:
         # Resolve the shared linears' recipe, not the routed experts' type:
         # mixed checkpoints can use W4A8 routed experts with W8A8 shared linears.
+        # Reuse MLP dispatch so activation fusion agrees with Gate-Up/Down;
+        # its existing LoRA and kernel-eligibility checks still apply.
         if self._select_mlp_path() is not SharedExpertMLPPath.W8A8_MXFP_LINEAR:
             return False
 
@@ -1391,6 +1393,8 @@ class AscendSharedExperts:
         # HY4 checkpoints can use W4A8MXFP/W4A4MXFP routed experts but W8A8MXFP
         # shared linears, so dispatch the shared MLP using its own recipe.
         # Legacy schemes without a declaration retain the routed type.
+        # Keep self.quant_type unchanged for routed/MegaMoe dispatch; only the
+        # shared MLP branches below use this locally resolved quantization type.
         shared_types = []
         for linear in (self.layer.gate_up_proj, self.layer.down_proj):
             method = getattr(linear, "quant_method", None)

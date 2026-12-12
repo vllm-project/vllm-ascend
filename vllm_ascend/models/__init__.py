@@ -2,6 +2,8 @@ from vllm import ModelRegistry
 
 
 def register_model():
+    # Both upstream HY4 architecture names need the Ascend cache/Engram adapter.
+    # String registrations keep model imports lazy in non-worker processes.
     ModelRegistry.register_model(
         "HYV4FlashForCausalLM",
         "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashForCausalLM",
