@@ -7,6 +7,7 @@ from itertools import chain, zip_longest
 
 import torch
 from vllm.config import VllmConfig
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 # Both supported versions expose planning helpers in kv_cache_planning.
 from vllm.v1.kv_cache_interface import (
@@ -48,6 +49,15 @@ FLASHMLA_LONG_BYTES = 288
 def uses_a5_packed_cache() -> bool:
     """Select the V4.1 cache ABI from the detected hardware profile."""
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
+
+
+def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
+    if config.parallel_config.pipeline_parallel_size != 1 or not config.model_config.enforce_eager:
+        raise ValueError("V4.1 producer DCP requires eager MRV2 and PP=1. Otherwise use DCP=1.")
+    if not uses_a5_packed_cache():
+        raise ValueError("V4.1 producer DCP requires the A5 packed cache layout.")
+    if config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
+        raise ValueError("V4.1 producer DCP is incompatible with the FlashMLA backend.")
 
 
 def make_swa_cache_spec(

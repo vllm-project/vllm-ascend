@@ -95,6 +95,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 )
 from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
 from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
+from vllm_ascend.models.producer_dcp import uses_producer_dcp
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID,
@@ -923,6 +924,7 @@ class DeepseekV41SWAAttention(nn.Module):
         *,
         use_yarn=False,
         use_flashmla=False,
+        register_inner_attention=True,
     ):
         super().__init__()
         self.layer_idx = int(prefix.split(".")[-2])
@@ -993,6 +995,7 @@ class DeepseekV41SWAAttention(nn.Module):
             window_size=self.window_size,
             compress_ratio=self.compress_ratio,
             dsa_modules=dsa_modules,
+            register_inner_attention=register_inner_attention,
             cache_config=cache_config,
             quant_config=quant_config,
             # prefix=f'{prefix}.attn',
@@ -1043,6 +1046,8 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
             reduce_results=reduce_results,
             use_yarn=role.has_long_context,
             use_flashmla=use_flashmla,
+            # Producer DCP uses the nested DSA impl for projections; v41_attn executes attention.
+            register_inner_attention=use_flashmla or not uses_producer_dcp(vllm_config),
         )
         block_size = vllm_config.cache_config.block_size
         self.role = role

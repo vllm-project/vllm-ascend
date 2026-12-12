@@ -140,28 +140,66 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
 
 
 @pytest.mark.parametrize(
-    ("backend", "impl_cls", "swa_bytes", "long_bytes"),
+    ("backend", "pcp", "dcp", "role", "impl_cls", "swa_bytes", "long_bytes"),
     [
-        (None, dsa_v41.AscendDSAV41Impl, 544, 320),
-        ("FLASHMLA_MEGA_ATTN_DSV41", dsa_v41_flashmla.AscendDSAV41FlashMLAImpl, 528, 288),
+        (None, 1, 1, "kv_producer", dsa_v41.AscendDSAV41Impl, 544, 320),
+        (None, 1, 2, "kv_producer", dsa_v41.AscendDSAV41Impl, 544, 320),
+        (None, 2, 2, "kv_producer", dsa_v41_cp.AscendDSAV41PCPImpl, 544, 320),
+        (None, 1, 2, "kv_consumer", dsa_v41.AscendDSAV41Impl, 544, 320),
+        (None, 1, 2, "kv_both", dsa_v41.AscendDSAV41Impl, 544, 320),
+        (None, 1, 2, None, dsa_v41.AscendDSAV41Impl, 544, 320),
+        ("FLASHMLA_MEGA_ATTN_DSV41", 1, 1, None, dsa_v41_flashmla.AscendDSAV41FlashMLAImpl, 528, 288),
     ],
 )
-def test_v41_attention_config_selects_backend_and_cache_layout(monkeypatch, backend, impl_cls, swa_bytes, long_bytes):
+def test_v41_attention_config_selects_backend_and_cache_layout(
+    monkeypatch, backend, pcp, dcp, role, impl_cls, swa_bytes, long_bytes
+):
+    from vllm.config import KVTransferConfig
+    from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
+
+    from vllm_ascend.models.layer.attention import layer as dsa_layer
+    from vllm_ascend.ops import dsa
+
     vllm_config = SimpleNamespace(
         attention_config=AttentionConfig(backend=backend),
-        cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
-        model_config=SimpleNamespace(max_model_len=4096),
+        cache_config=SimpleNamespace(block_size=128, cache_dtype="auto", enable_prefix_caching=False),
+        model_config=SimpleNamespace(max_model_len=4096, architecture="DeepseekV41ForCausalLM", dtype=torch.bfloat16),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
+                    {
+                        "kv_connector": "AscendStoreConnector",
+                        "kv_role": role,
+                        "kv_connector_extra_config": {"use_layerwise": True},
+                    },
+                ],
+            },
+        )
+        if role
+        else None,
+        speculative_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
         compilation_config=SimpleNamespace(static_forward_context={}),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=1,
+            tensor_parallel_size=dcp,
             pipeline_parallel_size=1,
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=1,
+            prefill_context_parallel_size=pcp,
+            decode_context_parallel_size=dcp,
+            cp_kv_cache_interleave_size=128,
             use_sequence_parallel_moe=False,
         ),
     )
     config = SimpleNamespace(
+        hidden_size=64,
+        q_lora_rank=32,
+        o_lora_rank=32,
+        o_groups=8,
+        rms_norm_eps=1e-6,
+        compress_rope_theta=10000,
+        rope_parameters={"factor": 1.0, "beta_fast": 32, "beta_slow": 1},
         head_dim=512,
         num_attention_heads=64,
         qk_rope_head_dim=64,
@@ -187,37 +225,54 @@ def test_v41_attention_config_selects_backend_and_cache_layout(monkeypatch, back
     monkeypatch.setattr(model, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(model.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: None)
     monkeypatch.setattr(model, "DeepseekV41Compressor", lambda *_: None)
-    monkeypatch.setattr(dsa_v41_cp, "is_pcp_enabled", lambda: False)
+    monkeypatch.setattr(dsa_v41_cp, "is_pcp_enabled", lambda: pcp > 1)
 
-    def init_without_weights(self, *, vllm_config, config, prefix, use_flashmla, **kwargs):
-        torch.nn.Module.__init__(self)
-        self.swa_cache = self.swa_cache_cls(
-            config.head_dim,
-            128,
-            torch.bfloat16,
-            f"{prefix}.swa_cache",
-            vllm_config.cache_config,
-            use_flashmla=use_flashmla,
-        )
-        projector = SimpleNamespace(
-            support_fp8_attention=True, wo_a=SimpleNamespace(weight_scale=torch.ones(1)), n_local_groups=8
-        )
-        self.dsa_attn = SimpleNamespace(dsa_attn=SimpleNamespace(impl=projector))
-
-    monkeypatch.setattr(model.DeepseekV41SWAAttention, "__init__", init_without_weights)
+    # Use the real target, wrapper, inner attention and cache constructors; stub weight and device allocation.
+    for name in (
+        "ReplicatedLinear",
+        "ColumnParallelLinear",
+        "RowParallelLinear",
+        "RMSNorm",
+        "ComplexExpRotaryEmbedding",
+    ):
+        monkeypatch.setattr(model, name, lambda *a, **kw: torch.nn.Identity())
+    monkeypatch.setattr(model, "get_tensor_model_parallel_world_size", lambda: dcp)
+    monkeypatch.setattr(dsa, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(dsa_layer, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(dsa_layer, "_init_kv_cache_quant", lambda *args: None)
+    projector = SimpleNamespace(
+        support_fp8_attention=True,
+        wo_a=SimpleNamespace(weight_scale=torch.ones(1)),
+        n_local_groups=8,
+        need_to_return_lse_for_decode=False,
+    )
+    monkeypatch.setattr(dsa_layer.AscendDSASWABackend, "get_impl_cls", lambda: lambda **kw: projector)
     # Skip the bundled library load in the CPU test, preserving base implementation setup.
     monkeypatch.setattr(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl, "__init__", dsa_v41.AscendDSAV41Impl.__init__)
-    layer = model.DeepseekV41Attention(vllm_config, config, prefix="model.layers.1.self_attn")
+    prefix = "model.layers.1.self_attn"
+    layer = model.DeepseekV41Attention(vllm_config, config, cache_config=vllm_config.cache_config, prefix=prefix)
+    context = vllm_config.compilation_config.static_forward_context
+    swa = layer.dsa_attn.swa_cache_layer
+    assert context[prefix] is layer.dsa_attn
+    assert context[f"{prefix}.v41_attn"] is layer
+    assert context[f"{prefix}.swa_cache"] is swa
+    assert context[f"{prefix}.long_kv_cache"] is layer.long_kv_cache
+    assert layer.dsa_attn.dsa_attn.impl is projector
+    if pcp > 1 and dcp > 1 and role == "kv_producer":
+        assert f"{prefix}.attn" not in context
+        check_attention_cp_compatibility(vllm_config)
+    else:
+        assert context[f"{prefix}.attn"] is layer.dsa_attn.dsa_attn
     assert type(layer.v41_impl) is impl_cls
-    assert layer.swa_cache.spec.head_size == swa_bytes
+    assert swa.spec.head_size == swa_bytes
     assert layer.long_kv_cache.spec.head_size == long_bytes
     if backend is None:
-        assert layer.swa_cache.get_attn_backend() is dsa_v41.DeepseekV41SWABackend
+        assert swa.get_attn_backend() is dsa_v41.DeepseekV41SWABackend
         assert layer.long_kv_cache.get_attn_backend() is dsa_v41.DeepseekV41AttentionBackend
     else:
         from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLALongBackend, FlashMLASWABackend
 
-        assert layer.swa_cache.get_attn_backend() is FlashMLASWABackend
+        assert swa.get_attn_backend() is FlashMLASWABackend
         assert layer.long_kv_cache.get_attn_backend() is FlashMLALongBackend
 
 

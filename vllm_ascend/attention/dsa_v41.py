@@ -10,7 +10,7 @@ moving cache or scheduler knowledge back into the model.
 
 from collections.abc import Callable, Hashable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -18,6 +18,7 @@ import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
+from vllm.distributed import get_dcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -51,6 +52,8 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
+from vllm_ascend.models.deepseek_v41.dcp_prefill import DCPReadLayout
+from vllm_ascend.models.producer_dcp import uses_producer_dcp
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -208,6 +211,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     storage_block_size: int
     is_compressor_state: bool
     flat_slot_mapping: torch.Tensor | None = None
+    dcp_read_layout: DCPReadLayout | None = field(default=None, kw_only=True)
     cache_kind: str = "unknown"
     # MRV2 producer ownership follows this forward's metadata, including capture.
     device_metadata_executor: Any = None
@@ -733,6 +737,20 @@ class AscendDSAV41Impl:
                 latent.squeeze(1),
             )
 
+    def _read_index_cache(self, attn, read_metadata):
+        context = get_forward_context().no_compile_layers
+        source_layer = context[self.index_k_source_prefix]
+        source_cache = source_layer.kv_cache
+        if self.role.uses_candidate_filter and getattr(attn.indexer, "packed_cache_ops", None) is not None:
+            folded_name = self.index_k_source_prefix + "_folded"
+            folded_cache = context[folded_name].kv_cache
+            source_cache = (*source_cache, folded_cache)
+        if (layout := getattr(read_metadata, "dcp_read_layout", None)) is not None:
+            group = get_dcp_group()
+            source_cache = tuple(layout.gather(plane, group) for plane in source_cache)
+            read_metadata = replace(read_metadata, block_table=layout.block_table)
+        return source_cache, read_metadata
+
     @staticmethod
     def _mqa_decode_batch(swa):
         return (
@@ -760,13 +778,7 @@ class AscendDSAV41Impl:
         if not self.role.is_index_source:
             return shared.topk_indices[:num_tokens]
 
-        context = get_forward_context().no_compile_layers
-        source_layer = context[self.index_k_source_prefix]
-        source_cache = source_layer.kv_cache
-        if self.role.uses_candidate_filter and getattr(attn.indexer, "packed_cache_ops", None) is not None:
-            folded_name = self.index_k_source_prefix + "_folded"
-            folded_cache = context[folded_name].kv_cache
-            source_cache = (*source_cache, folded_cache)
+        source_cache, read_metadata = self._read_index_cache(attn, metadata.indexer.cache)
         assert prepared_indexer is not None
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
@@ -827,7 +839,7 @@ class AscendDSAV41Impl:
             prepared_indexer.weights,
             positions,
             source_cache,
-            metadata.indexer.cache,
+            read_metadata,
             quantized_query=prepared_indexer.quantized_query,
             query_scale=prepared_indexer.query_scale,
             is_candidate_source=self.role.is_candidate_source,
@@ -852,6 +864,10 @@ class AscendDSAV41Impl:
         """Run SparseFlashMla with the same PA metadata for both operator stages."""
         if source_cache is None and self.role.has_long_context:
             source_cache = get_forward_context().no_compile_layers[self.long_kv_source_prefix].kv_cache
+        attention = metadata.attention
+        if attention is not None and (layout := attention.dcp_read_layout) is not None:
+            source_cache = layout.gather(source_cache, get_dcp_group())
+            metadata = replace(metadata, attention=replace(attention, block_table=layout.block_table))
         backend = getattr(attn, "packed_cache_ops", None)
         if backend is not None:
             compressed_lengths = None
@@ -978,6 +994,13 @@ class AscendDSAV41Impl:
             attention_output = self._forward_attention(attn, q, metadata, compressed_indices)
             AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
         else:
+            # Another PCP rank may have queries for pages held by this rank.
+            # Match its index-plane collectives followed by its long-KV collective.
+            if metadata.indexer is not None and metadata.indexer.cache.dcp_read_layout and self.role.is_index_source:
+                self._read_index_cache(attn, metadata.indexer.cache)
+            if metadata.attention is not None and (layout := metadata.attention.dcp_read_layout) is not None:
+                source = forward_context.no_compile_layers[self.long_kv_source_prefix].kv_cache
+                layout.gather(source, get_dcp_group())
             heads = attn.n_local_heads
             attention_output = hidden_states.new_empty((0, heads, attn.head_dim))
         self._project_output(attn, attention_output, hidden_states, projected=output)
@@ -1040,6 +1063,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 self._cache_kind = "index_k" if kv_cache_spec.scale_dim else "long_kv"
         else:
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
+        self.dcp_size = (
+            vllm_config.parallel_config.decode_context_parallel_size if uses_producer_dcp(vllm_config) else 1
+        )
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
         self._uses_a5_packed_cache = self._device_backend is not None
         text_config = vllm_config.model_config.hf_text_config
@@ -1217,6 +1243,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self,
         common,
         num_actual_reqs: int,
+        *,
+        build_dcp_read_layout: bool = True,
     ) -> AscendDSAV41Metadata:
         """Keep the existing metadata interface without preparing unused work"""
         num_reqs = common.num_reqs
@@ -1226,9 +1254,20 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         values = dict(self.common_v41_batch_metadata["batch"])
         values.update(self._request_counts_metadata)
         values["cache_seq_lens"] = values["seq_lens"]
+        block_table = common.block_table_tensor[:num_reqs]
+        read_layout = None
+        if build_dcp_read_layout and self.dcp_size > 1 and self._cache_kind in {"long_kv", "index_k"}:
+            read_layout = DCPReadLayout.build(
+                block_table,
+                values["seq_lens"],
+                values["max_cache_seq_len"],
+                self.kv_cache_spec.block_size,
+                self.dcp_size,
+            )
 
         return AscendDSAV41Metadata(
-            block_table=common.block_table_tensor[:num_reqs],
+            block_table=block_table,
+            dcp_read_layout=read_layout,
             slot_mapping=(self._slot_mapping[:num_tokens] if is_state else self._slot_mapping_2d[:0]),
             flat_slot_mapping=None,
             compress_ratio=get_kv_cache_compression_ratio(self.kv_cache_spec),
@@ -1291,10 +1330,17 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         return self.build_req_metadata(common, num_actual_reqs, **kwargs)
 
     def build_req_metadata(
-        self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
+        self,
+        common,
+        num_actual_reqs: int,
+        *,
+        build_query: bool = True,
+        update_cache: bool = True,
+        build_dcp_read_layout: bool = True,
+        **kwargs,
     ) -> AscendDSAV41Metadata:
         """Preserve the generic non-PCP and legacy CP metadata contract."""
-        req = self._new_req_metadata(common, num_actual_reqs)
+        req = self._new_req_metadata(common, num_actual_reqs, build_dcp_read_layout=build_dcp_read_layout)
         self._prepare_cache_lengths(common, req, **kwargs)
         self._build_cache_slots(common, req, **kwargs)
         self._prepare_rope(common, req, **kwargs)
@@ -1678,9 +1724,16 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
     """
 
     def build_req_metadata(
-        self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
+        self,
+        common,
+        num_actual_reqs: int,
+        *,
+        build_query: bool = True,
+        update_cache: bool = True,
+        build_dcp_read_layout: bool = True,
+        **kwargs,
     ) -> AscendDSAV41Metadata:
-        req = self._new_req_metadata(common, num_actual_reqs)
+        req = self._new_req_metadata(common, num_actual_reqs, build_dcp_read_layout=build_dcp_read_layout)
         self._prepare_cache_lengths(common, req, **kwargs)
         if self._build_query_metadata and build_query:
             self._build_attention_query(common, req, **kwargs)
@@ -1923,9 +1976,16 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
             self._device_metadata_tasks += (DeviceMetadataTask(DeviceMetadataStage.INDEXER, prepare, group),)
 
     def build_req_metadata(
-        self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
+        self,
+        common,
+        num_actual_reqs: int,
+        *,
+        build_query: bool = True,
+        update_cache: bool = True,
+        build_dcp_read_layout: bool = True,
+        **kwargs,
     ) -> AscendDSAV41Metadata:
-        req = self._new_req_metadata(common, num_actual_reqs)
+        req = self._new_req_metadata(common, num_actual_reqs, build_dcp_read_layout=build_dcp_read_layout)
         self._prepare_cache_lengths(common, req, **kwargs)
         if self._build_query_metadata and build_query:
             self._build_indexer_query(common, req, **kwargs)
@@ -2148,6 +2208,11 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
     def __init__(self, vllm_config, prefix, spec):
         super().__init__()
         self.prefix = prefix
+        if uses_producer_dcp(vllm_config):
+            self.supports_dcp = isinstance(spec, AscendMLAAttentionSpec) and not isinstance(
+                spec, AscendSlidingWindowMLASpec
+            )
+            spec = replace(spec, dcp_sharded=self.supports_dcp)
         self.spec = spec
         self.kv_cache: torch.Tensor | tuple[torch.Tensor, ...] = torch.empty(0)
         context = vllm_config.compilation_config.static_forward_context

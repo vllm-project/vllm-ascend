@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 import torch
 import vllm.distributed as vllm_distributed
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.attention import dsa_v41
@@ -186,6 +186,51 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
                 assert int(gathered[predecessor]) == row - 1
             else:
                 assert predecessor == -1
+
+
+@pytest.mark.parametrize(
+    "dcp,segments",
+    [
+        (1, [[(0, 2)], [(2, 4), (4, 6)]]),
+        (2, [[(0, 2), (5, 6)], [(2, 4), (4, 5)]]),
+        (2, [[(0, 3), (8, 9)], [(3, 6), (6, 8)]]),
+    ],
+)
+def test_c2_indices_follow_runtime_tail_ownership(dcp, segments):
+    length = max(end for rank in segments for _, end in rank)
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens=length,
+        num_scheduled_tokens=np.array([length]),
+        query_start_loc_np=np.array([0, length]),
+        is_prefilling_np=np.array([True]),
+    )
+    metadata, sent = [], []
+    for rank, chunks in enumerate(segments):
+        rows = torch.tensor([row for start, end in chunks for row in range(start, end)], dtype=torch.long)
+        plan = dsa_v41_cp.build_v41_pcp_c2_metadata(
+            batch,
+            2,
+            rank,
+            torch.device("cpu"),
+            decode_sharded=True,
+            dcp_world_size=dcp,
+            min_send_rows=0,
+            num_local_reqs=len(chunks),
+            num_ring_rows=0,
+            buffers=None,
+            buffer_capacity=0,
+        )
+        payload = torch.full_like(plan.send_token_indices, -1)
+        payload[plan.send_valid_mask] = rows[plan.send_token_indices[plan.send_valid_mask]]
+        sent.append(payload)
+        metadata.append(plan)
+
+    gathered = torch.cat(sent)
+    for plan, chunks in zip(metadata, segments):
+        assert gathered[plan.ring_source_row_indices].tolist() == list(range(length))
+        predecessors = [int(gathered[i]) if i >= 0 else -1 for i in plan.prev_token_row_indices]
+        assert predecessors == [start - 1 for start, _ in chunks]
 
 
 @pytest.mark.parametrize("world", [2, 4, 8])
@@ -392,7 +437,7 @@ def builders(monkeypatch):
     for module in (dsa_v41, dsa_v41_cp):
         monkeypatch.setattr(module, "get_full_cos_and_sin_dsa_for_layer", lambda name: (full_cos, full_sin))
 
-    def make(world=2, rank=0, *, max_seqs=2, graph_sizes=(12, 24), dcp=1, decode_sharded=False):
+    def make(world=2, rank=0, *, max_seqs=2, graph_sizes=(12, 24), dcp=1, decode_sharded=False, role="kv_producer"):
         config = SimpleNamespace(
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=1,
@@ -401,6 +446,22 @@ def builders(monkeypatch):
                 pcp_shard_decode_requests=decode_sharded,
             ),
             scheduler_config=SimpleNamespace(max_num_seqs=max_seqs, max_num_batched_tokens=64),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MultiConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "connectors": [
+                        {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
+                        {
+                            "kv_connector": "AscendStoreConnector",
+                            "kv_role": role,
+                            "kv_connector_extra_config": {"use_layerwise": True},
+                        },
+                    ],
+                },
+            )
+            if role
+            else None,
             speculative_config=None if decode_sharded else SimpleNamespace(num_speculative_tokens=5),
             compilation_config=SimpleNamespace(
                 cudagraph_capture_sizes=graph_sizes,
@@ -408,13 +469,14 @@ def builders(monkeypatch):
             ),
             cache_config=SimpleNamespace(block_size=8),
             model_config=SimpleNamespace(
+                architecture="DeepseekV41ForCausalLM",
                 hf_text_config=SimpleNamespace(
                     sliding_window=4,
                     num_attention_heads=2,
                     head_dim=2,
                     qk_rope_head_dim=2,
                     index_topk=3,
-                )
+                ),
             ),
         )
         common = dict(block_size=8, num_kv_heads=1, head_size=2, dtype=torch.float32)
@@ -873,9 +935,42 @@ class TestPCPMetadata:
             assert swa_builder._a5_smla_metadata.data_ptr() == address
             assert torch.count_nonzero(swa_builder._global_builder._a5_smla_metadata) == 0
 
-    def test_rejects_unsupported_context(self, builders):
+    @pytest.mark.parametrize("rank", [0, 1])
+    @pytest.mark.parametrize("dcp", [2, 4])
+    def test_dcp_gathers_global_pages_for_local_fragments(self, builders, rank, dcp, monkeypatch):
+        build_layout = Mock(wraps=dsa_v41.DCPReadLayout.build)
+        monkeypatch.setattr(dsa_v41.DCPReadLayout, "build", build_layout)
+        owners = builders(rank=rank, dcp=dcp)
+        batch = _batch(2, rank, "prefill")
+        rows = (0, 0, 1, 1)
+        batch.context = replace(batch.context, local_to_global_req_indices=rows)
+        planes = _build_planes(owners, batch)
+        sharded = [plane for plane in planes.values() if getattr(plane, "dcp_read_layout", None) is not None]
+        assert sharded
+        assert build_layout.call_count == len(sharded)
+        for plane in sharded:
+            layout = plane.dcp_read_layout
+            global_layout = plane.global_metadata.dcp_read_layout
+            assert layout.local_page_ids is global_layout.local_page_ids
+            torch.testing.assert_close(layout.block_table, global_layout.block_table[list(rows)])
+
+    @pytest.mark.parametrize("role", [None, "kv_consumer", "kv_both"])
+    def test_replicated_pcp_still_requires_dcp_one(self, builders, role):
         with pytest.raises(NotImplementedError, match="DCP=1"):
-            builders(dcp=2)
+            builders(dcp=2, role=role)
+
+    def test_dcp_without_pcp_keeps_ordinary_read_metadata(self, builders):
+        common = _batch(2, 0, "decode").local
+        common = common.replace(slot_mapping=common.slot_mapping[: common.num_input_tokens])
+        for owner in builders(world=1, max_seqs=common.num_reqs).values():
+            config = owner.vllm_config
+            config.parallel_config.decode_context_parallel_size = 2
+            builder = dsa_v41.AscendDSAV41MetadataBuilder(
+                owner.kv_cache_spec, owner.layer_names, config, torch.device("cpu")
+            )
+            builder.prepare_source_rope()
+            metadata = builder.build(0, common)
+            assert metadata.dcp_read_layout is None
 
     def test_builds_ordinary_metadata_without_pcp_context(self, builders):
         # A replicated draft decode builds through PCP builders without a
