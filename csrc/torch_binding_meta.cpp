@@ -1669,9 +1669,11 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // chunk_gated_delta_rule_compute_wy
     ops.impl("chunk_gated_delta_rule_compute_wy", &vllm_ascend::meta::chunk_gated_delta_rule_compute_wy_meta);
 #ifdef VLLM_ENABLE_LORA_DIRECT_KERNELS
-    // Bgmv expand
+    // Bgmv shrink & expand
+    ops.impl("bgmv_shrink", &vllm_ascend::meta::bgmv_shrink_meta);
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
-    // Sgmv expand
+    // Sgmv shrink & expand
+    ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
 #endif
 }

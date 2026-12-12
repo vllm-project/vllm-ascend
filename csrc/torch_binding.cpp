@@ -557,40 +557,79 @@ AscendType get_dtype_from_torch(at::ScalarType scalarType)
     }
 }
 
+namespace {
+std::pair<uint32_t, uint32_t> get_cached_lora_core_counts(int device_id)
+{
+    static std::mutex cache_mutex;
+    static std::unordered_map<int, std::pair<uint32_t, uint32_t>> core_cache;
+    {
+        std::lock_guard<std::mutex> guard(cache_mutex);
+        auto it = core_cache.find(device_id);
+        if (it != core_cache.end()) {
+            return it->second;
+        }
+    }
+    int64_t aiv_num = 0;
+    TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS &&
+                    aiv_num > 0,
+                "Failed to query vector core count for device ", device_id);
+    int64_t aic_num = 0;
+    if (aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_AI_CORE_NUM, &aic_num) != ACL_SUCCESS || aic_num < 0) {
+        aic_num = 0;
+    }
+    std::pair<uint32_t, uint32_t> counts{static_cast<uint32_t>(aiv_num), static_cast<uint32_t>(aic_num)};
+    {
+        std::lock_guard<std::mutex> guard(cache_mutex);
+        core_cache[device_id] = counts;
+    }
+    return counts;
+}
+}  // namespace
+
 void bgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Tensor &y, double scale)
 {
     at::ScalarType scalar_type = x.scalar_type();
     TORCH_CHECK(scalar_type == torch::kHalf || scalar_type == torch::kBFloat16, "only support half and bf16");
+    TORCH_CHECK(weight.scalar_type() == scalar_type, "weight dtype must match x dtype");
+    TORCH_CHECK(y.scalar_type() == torch::kFloat, "y must be float32");
+    TORCH_CHECK(indices.scalar_type() == torch::kLong, "indices must be int64");
+    TORCH_CHECK(x.is_contiguous() && weight.is_contiguous() && indices.is_contiguous() && y.is_contiguous(),
+                "x, weight, indices, and y must be contiguous");
     TORCH_CHECK(x.dim() == 2, "x should be [batch_size, hidden_in]");
-    TORCH_CHECK(weight.dim() == 3 || weight.dim() == 4,
+    TORCH_CHECK(weight.dim() == 3 || (weight.dim() == 4 && weight.size(1) == 1),
                 "weight should be [num_loras, hidden_out, hidden_in] or [num_loras, 1, hidden_out, hidden_in]");
     TORCH_CHECK(y.dim() == 2, "y should be [batch_size, hidden_out]");
     TORCH_CHECK(indices.dim() == 1, "indices should be [batch_size]");
     TORCH_CHECK(x.size(0) == y.size(0) && x.size(0) == indices.size(0),
                 "the first dimension of x, y, indices should be same");
     TORCH_CHECK(x.size(1) > y.size(1), "hidden in should be greater than hidden out");
+    TORCH_CHECK(weight.size(-2) == y.size(1) && weight.size(-1) == x.size(1),
+                "weight inner dimensions must match [hidden_out, hidden_in]");
+    uint32_t batch_size = static_cast<uint32_t>(x.size(0));
+    if (batch_size == 0) {
+        return;
+    }
+    TORCH_CHECK(x.device() == weight.device() && x.device() == indices.device() && x.device() == y.device(),
+                "x, weight, indices, and y must be on the same device");
+    const c10_npu::NPUGuard device_guard(x.device());
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
     void* indices_ptr = indices.data_ptr();
-    int indices_size = indices.size(0);
+    uint32_t indices_size = static_cast<uint32_t>(indices.size(0));
     void* y_ptr = y.data_ptr();
-    int batch_size = x.size(0);
-    int input_hidden_token = x.size(1);
-    uint32_t lora_rank = y.size(1);
+    uint32_t input_hidden_token = static_cast<uint32_t>(x.size(1));
+    uint32_t lora_rank = static_cast<uint32_t>(y.size(1));
     float scale_f = static_cast<float>(scale);
+    int device_id = static_cast<int>(c10_npu::current_device());
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     at_npu::native::OpCommand cmd;
     cmd.Name("bgmv_shrink");
-    cmd.SetCustomHandler([scalar_type, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, batch_size, input_hidden_token,
-                          lora_rank, scale_f]() -> int {
+    cmd.SetCustomHandler([scalar_type, device_id, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr,
+                          batch_size, input_hidden_token, lora_rank, scale_f]() -> int {
         auto dtype = get_dtype_from_torch(scalar_type);
-        int device_id = 0;
-        int64_t aiv_num = 0;
-        TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
-        int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
-        TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
-        bgmv_shrink_impl(dtype, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, batch_size, num_tokens_per_core,
-                         input_hidden_token, lora_rank, scale_f);
+        auto [aiv_num, aic_num] = get_cached_lora_core_counts(device_id);
+        bgmv_shrink_impl(dtype, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, batch_size, aiv_num,
+                         aic_num, input_hidden_token, lora_rank, scale_f);
         return 0;
     });
     cmd.Run();
@@ -612,27 +651,33 @@ void bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
     TORCH_CHECK(x.size(1) <= slice_size, "hidden in should be smaller than hidden out");
     TORCH_CHECK(slice_offset >= 0, "slice offset should be no smaller than 0");
     TORCH_CHECK((slice_size + slice_offset) <= y.size(1),
-                "slice_size + slice_offset should be smaller than the second dimension of y")
+                "slice_size + slice_offset should be smaller than the second dimension of y");
 
+    int batch_size = x.size(0);
+    if (batch_size == 0) {
+        return;
+    }
+    TORCH_CHECK(x.device() == weight.device() && x.device() == indices.device() && x.device() == y.device(),
+                "x, weight, indices, and y must be on the same device");
+    const c10_npu::NPUGuard device_guard(x.device());
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
     void* indices_ptr = indices.data_ptr();
     int indices_size = indices.size(0);
     void* y_ptr = y.data_ptr();
-    int batch_size = x.size(0);
     int lora_rank = x.size(1);
     int output_full_dim = y.size(1);
+    int device_id = static_cast<int>(c10_npu::current_device());
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     at_npu::native::OpCommand cmd;
     cmd.Name("bgmv_expand");
-    cmd.SetCustomHandler([scalar_type, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, batch_size, lora_rank,
-                          slice_offset, slice_size, output_full_dim]() -> int {
+    cmd.SetCustomHandler([scalar_type, device_id, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr,
+                          batch_size, lora_rank, slice_offset, slice_size, output_full_dim]() -> int {
         auto dtype = get_dtype_from_torch(scalar_type);
-        int device_id = 0;
-        int64_t aiv_num = 0;
-        TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
-        int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
-        TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
+        auto [aiv_num, aic_num] = get_cached_lora_core_counts(device_id);
+        (void)aic_num;
+        int num_tokens_per_core = (batch_size + static_cast<int>(aiv_num) - 1) / static_cast<int>(aiv_num);
+        TORCH_CHECK(num_tokens_per_core != 0, "num_tokens_per_core should not be 0");
         bgmv_expand_impl(dtype, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, y_ptr, batch_size,
                          num_tokens_per_core, lora_rank, slice_size, slice_offset, output_full_dim);
         return 0;
@@ -645,37 +690,51 @@ void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
 {
     at::ScalarType scalar_type = x.scalar_type();
     TORCH_CHECK(scalar_type == torch::kHalf || scalar_type == torch::kBFloat16, "only support half and bf16");
+    TORCH_CHECK(weight.scalar_type() == scalar_type, "weight dtype must match x dtype");
+    TORCH_CHECK(y.scalar_type() == torch::kFloat, "y must be float32");
+    TORCH_CHECK(lora_indices.scalar_type() == torch::kLong && seq_len.scalar_type() == torch::kLong,
+                "lora_indices and seq_len must be int64");
+    TORCH_CHECK(x.is_contiguous() && weight.is_contiguous() && lora_indices.is_contiguous() &&
+                    seq_len.is_contiguous() && y.is_contiguous(),
+                "x, weight, lora_indices, seq_len, and y must be contiguous");
     TORCH_CHECK(x.dim() == 2, "x should be [batch_size, hidden_in]");
-    TORCH_CHECK(weight.dim() == 3 || weight.dim() == 4,
+    TORCH_CHECK(weight.dim() == 3 || (weight.dim() == 4 && weight.size(1) == 1),
                 "weight should be [num_loras, hidden_out, hidden_in] or [num_loras, 1, hidden_out, hidden_in]");
     TORCH_CHECK(y.dim() == 2, "y should be [batch_size, hidden_out]");
+    TORCH_CHECK(lora_indices.dim() == 1 && seq_len.dim() == 1, "lora_indices and seq_len should be 1D");
+    TORCH_CHECK(x.size(0) == y.size(0), "the first dimension of x and y should be same");
     TORCH_CHECK(x.size(1) > y.size(1), "hidden in should be greater than hidden out");
+    TORCH_CHECK(weight.size(-2) == y.size(1) && weight.size(-1) == x.size(1),
+                "weight inner dimensions must match [hidden_out, hidden_in]");
+    uint32_t batch_size = static_cast<uint32_t>(x.size(0));
+    if (batch_size == 0) {
+        return;
+    }
+    TORCH_CHECK(x.device() == weight.device() && x.device() == lora_indices.device() &&
+                    x.device() == seq_len.device() && x.device() == y.device(),
+                "x, weight, lora_indices, seq_len, and y must be on the same device");
+    const c10_npu::NPUGuard device_guard(x.device());
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
     void* lora_indices_ptr = lora_indices.data_ptr();
     void* seq_len_ptr = seq_len.data_ptr();
-    int lora_indices_size = lora_indices.size(0);
-    int seq_len_size = seq_len.size(0);
+    uint32_t lora_indices_size = static_cast<uint32_t>(lora_indices.size(0));
+    uint32_t seq_len_size = static_cast<uint32_t>(seq_len.size(0));
     void* y_ptr = y.data_ptr();
-    int batch_size = x.size(0);
-    int input_hidden_token = x.size(1);
-    uint32_t lora_rank = y.size(1);
+    uint32_t input_hidden_token = static_cast<uint32_t>(x.size(1));
+    uint32_t lora_rank = static_cast<uint32_t>(y.size(1));
     float scale_f = static_cast<float>(scale);
+    int device_id = static_cast<int>(c10_npu::current_device());
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     at_npu::native::OpCommand cmd;
     cmd.Name("sgmv_shrink");
-    cmd.SetCustomHandler([scalar_type, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size,
+    cmd.SetCustomHandler([scalar_type, device_id, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size,
                           seq_len_ptr, seq_len_size, y_ptr,
                           batch_size, input_hidden_token, lora_rank, scale_f]() -> int {
         auto dtype = get_dtype_from_torch(scalar_type);
-        int device_id = 0;
-        int64_t aiv_num = 0;
-        TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
-        int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
-        TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
-        sgmv_shrink_impl(dtype, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr, seq_len_size,
-                         y_ptr, batch_size,
-                         num_tokens_per_core, input_hidden_token, lora_rank, scale_f);
+        auto [aiv_num, aic_num] = get_cached_lora_core_counts(device_id);
+        sgmv_shrink_impl(dtype, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr,
+                         seq_len_size, y_ptr, batch_size, aiv_num, aic_num, input_hidden_token, lora_rank, scale_f);
         return 0;
     });
     cmd.Run();
@@ -694,8 +753,16 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
     TORCH_CHECK(x.size(1) <= slice_size, "hidden in should be smaller than hidden out");
     TORCH_CHECK(slice_offset >= 0, "slice offset should be no smaller than 0");
     TORCH_CHECK((slice_size + slice_offset) <= y.size(1),
-                "slice_size + slice_offset should be smaller than the second dimension of y")
+                "slice_size + slice_offset should be smaller than the second dimension of y");
 
+    int batch_size = x.size(0);
+    if (batch_size == 0) {
+        return;
+    }
+    TORCH_CHECK(x.device() == weight.device() && x.device() == lora_indices.device() &&
+                    x.device() == seq_len.device() && x.device() == y.device(),
+                "x, weight, lora_indices, seq_len, and y must be on the same device");
+    const c10_npu::NPUGuard device_guard(x.device());
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
     void* lora_indices_ptr = lora_indices.data_ptr();
@@ -703,20 +770,20 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
     int lora_indices_size = lora_indices.size(0);
     int seq_len_size = seq_len.size(0);
     void* y_ptr = y.data_ptr();
-    int batch_size = x.size(0);
     int lora_rank = x.size(1);
     int output_full_dim = y.size(1);
+    int device_id = static_cast<int>(c10_npu::current_device());
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     at_npu::native::OpCommand cmd;
     cmd.Name("sgmv_expand");
-    cmd.SetCustomHandler([scalar_type, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr, seq_len_size, y_ptr,
+    cmd.SetCustomHandler([scalar_type, device_id, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size,
+                          seq_len_ptr, seq_len_size, y_ptr,
                           batch_size, lora_rank, slice_offset, slice_size, output_full_dim]() -> int {
         auto dtype = get_dtype_from_torch(scalar_type);
-        int device_id = 0;
-        int64_t aiv_num = 0;
-        TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
-        int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
-        TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
+        auto [aiv_num, aic_num] = get_cached_lora_core_counts(device_id);
+        (void)aic_num;
+        int num_tokens_per_core = (batch_size + static_cast<int>(aiv_num) - 1) / static_cast<int>(aiv_num);
+        TORCH_CHECK(num_tokens_per_core != 0, "num_tokens_per_core should not be 0");
         sgmv_expand_impl(dtype, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr, seq_len_size, y_ptr, y_ptr,
                          batch_size, num_tokens_per_core, lora_rank, slice_size, slice_offset, output_full_dim);
         return 0;
