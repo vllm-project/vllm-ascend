@@ -20,11 +20,20 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch._dynamo.backends.common import aot_autograd
 from vllm.config.vllm import set_current_vllm_config
 from vllm.forward_context import ForwardContext, override_forward_context
 
 from vllm_ascend.distributed import parallel_state
+from vllm_ascend.ops.triton.vocab_parallel_embedding import (
+    _ascend_fused_vocab_parallel_embedding,
+    _ascend_fused_vocab_parallel_embedding_fake,
+    _get_triton_device_properties,
+    _is_npu_tensor_pair,
+    _query_triton_device_properties,
+    _select_block_h,
+)
 from vllm_ascend.ops.vocab_parallel_embedding import (
     AscendLogitsProcessor,
     AscendParallelLMHead,
@@ -924,3 +933,372 @@ def test_tied_embedding_uses_lmhead_exchange(monkeypatch):
         processor = AscendLogitsProcessor(vocab_size=8)
         logits = processor._get_logits(torch.ones(1, 2), layer)
     assert logits.shape == (1, 8)
+
+
+def test_fused_vpe_fake_and_empty_inputs():
+    weight = torch.empty((16, 32), dtype=torch.bfloat16)
+    empty_in = torch.empty((0,), dtype=torch.int64)
+    out = _ascend_fused_vocab_parallel_embedding(empty_in, weight, 0, 16, 0, 16, 16)
+    assert out.shape == (0, 32)
+    assert out.dtype == torch.bfloat16
+
+    empty_h_weight = torch.empty((16, 0), dtype=torch.bfloat16)
+    out_h0 = _ascend_fused_vocab_parallel_embedding(torch.tensor([0, 1]), empty_h_weight, 0, 16, 0, 16, 16)
+    assert out_h0.shape == (2, 0)
+
+    empty_shard_weight = torch.empty((0, 32), dtype=torch.bfloat16)
+    out_v0 = _ascend_fused_vocab_parallel_embedding(torch.tensor([0, 1]), empty_shard_weight, 0, 0, 0, 0, 0)
+    assert out_v0.shape == (2, 32)
+    assert torch.equal(out_v0, torch.zeros((2, 32), dtype=torch.bfloat16))
+
+    fake_out = _ascend_fused_vocab_parallel_embedding_fake(
+        torch.empty((2, 3), dtype=torch.int32), weight, 0, 16, 0, 16, 16
+    )
+    assert fake_out.shape == (2, 3, 32)
+    assert fake_out.dtype == torch.bfloat16
+
+
+def test_fused_vpe_falls_back_to_pytorch_before_allocating_output(monkeypatch):
+    module = "vllm_ascend.ops.triton.vocab_parallel_embedding"
+    monkeypatch.setattr(f"{module}.HAS_TRITON", True)
+    monkeypatch.setattr(f"{module}._is_npu_tensor_pair", lambda _i, _w: True)
+    monkeypatch.setattr(f"{module}._get_triton_device_properties", lambda: (40, 192 * 1024))
+    format_calls = 0
+
+    def spy_internal_format(_w):
+        nonlocal format_calls
+        format_calls += 1
+        return True
+
+    monkeypatch.setattr(f"{module}.is_internal_npu_format", spy_internal_format)
+
+    orig_new_empty = torch.Tensor.new_empty
+    new_empty_calls = 0
+
+    def spy_new_empty(self, *args, **kwargs):
+        nonlocal new_empty_calls
+        new_empty_calls += 1
+        return orig_new_empty(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "new_empty", spy_new_empty)
+
+    weight = torch.arange(12, dtype=torch.float32).view(4, 3)
+    input_ids = torch.tensor([-1, 10, 11, 20, 21, 99], dtype=torch.int64)
+    out = _ascend_fused_vocab_parallel_embedding(
+        input_ids,
+        weight,
+        org_vocab_start_index=10,
+        org_vocab_end_index=12,
+        num_org_vocab_padding=0,
+        added_vocab_start_index=20,
+        added_vocab_end_index=22,
+    )
+    assert format_calls == 1
+    assert new_empty_calls == 0
+    expected = torch.stack(
+        [
+            torch.zeros(3),
+            weight[0],
+            weight[1],
+            weight[2],
+            weight[3],
+            torch.zeros(3),
+        ]
+    )
+    assert torch.equal(out, expected)
+
+
+def test_vpe_device_properties_init_and_failure_fallback(monkeypatch):
+    module = "vllm_ascend.ops.triton.vocab_parallel_embedding"
+    _query_triton_device_properties.cache_clear()
+    calls = {"init": 0, "vec": 0, "ub": 0}
+
+    def fake_get_vec():
+        calls["vec"] += 1
+        if calls["vec"] == 1:
+            raise AssertionError("not initialized")
+        return 40
+
+    def fake_get_ub():
+        calls["ub"] += 1
+        return 192 * 1024
+
+    def fake_init():
+        calls["init"] += 1
+
+    monkeypatch.setattr(f"{module}.get_vectorcore_num", fake_get_vec)
+    monkeypatch.setattr(f"{module}.get_ub_size_bytes", fake_get_ub)
+    monkeypatch.setattr(f"{module}.init_device_properties_triton", fake_init)
+    try:
+        assert _get_triton_device_properties() == (40, 192 * 1024)
+        assert _get_triton_device_properties() == (40, 192 * 1024)
+        assert calls == {"init": 1, "vec": 2, "ub": 1}
+    finally:
+        _query_triton_device_properties.cache_clear()
+
+    # Failed device query must return None (not a hardcoded core count) and fall back cleanly.
+    fail_calls = 0
+
+    def fail_get_vec():
+        nonlocal fail_calls
+        fail_calls += 1
+        raise RuntimeError("device query failed")
+
+    orig_new_empty = torch.Tensor.new_empty
+    new_empty_calls = 0
+
+    def spy_new_empty(self, *args, **kwargs):
+        nonlocal new_empty_calls
+        new_empty_calls += 1
+        return orig_new_empty(self, *args, **kwargs)
+
+    monkeypatch.setattr(f"{module}.get_vectorcore_num", fail_get_vec)
+    monkeypatch.setattr(f"{module}.HAS_TRITON", True)
+    monkeypatch.setattr(f"{module}._is_npu_tensor_pair", lambda _i, _w: True)
+    monkeypatch.setattr(f"{module}.is_internal_npu_format", lambda _w: False)
+    monkeypatch.setattr(torch.Tensor, "new_empty", spy_new_empty)
+    try:
+        assert _get_triton_device_properties() is None
+        weight = torch.arange(6, dtype=torch.float32).view(2, 3)
+        out = _ascend_fused_vocab_parallel_embedding(
+            torch.tensor([0, 1, 5], dtype=torch.int64),
+            weight,
+            org_vocab_start_index=0,
+            org_vocab_end_index=2,
+            num_org_vocab_padding=0,
+            added_vocab_start_index=2,
+            added_vocab_end_index=2,
+        )
+        assert fail_calls == 2
+        assert new_empty_calls == 0
+        assert torch.equal(out, torch.stack([weight[0], weight[1], torch.zeros(3)]))
+    finally:
+        _query_triton_device_properties.cache_clear()
+
+
+def test_fused_vpe_non_npu_and_device_mismatch_fallback(monkeypatch):
+    """Non-NPU and cross-device tensors fall back before NPU format/device queries and allocation."""
+    cpu_t = SimpleNamespace(device=SimpleNamespace(type="cpu"))
+    npu0_a = SimpleNamespace(device=SimpleNamespace(type="npu", index=0))
+    npu0_b = SimpleNamespace(device=SimpleNamespace(type="npu", index=0))
+    npu1 = SimpleNamespace(device=SimpleNamespace(type="npu", index=1))
+    assert not _is_npu_tensor_pair(cpu_t, cpu_t)
+    assert not _is_npu_tensor_pair(cpu_t, npu0_a)
+    assert not _is_npu_tensor_pair(npu0_a, npu1)
+    assert _is_npu_tensor_pair(npu0_a, npu0_b)
+
+    module = "vllm_ascend.ops.triton.vocab_parallel_embedding"
+    monkeypatch.setattr(f"{module}.HAS_TRITON", True)
+    format_calls = 0
+    prop_calls = 0
+
+    def spy_format(_w):
+        nonlocal format_calls
+        format_calls += 1
+        return False
+
+    def spy_props():
+        nonlocal prop_calls
+        prop_calls += 1
+        return (40, 192 * 1024)
+
+    orig_new_empty = torch.Tensor.new_empty
+    new_empty_calls = 0
+
+    def spy_new_empty(self, *args, **kwargs):
+        nonlocal new_empty_calls
+        new_empty_calls += 1
+        return orig_new_empty(self, *args, **kwargs)
+
+    monkeypatch.setattr(f"{module}.is_internal_npu_format", spy_format)
+    monkeypatch.setattr(f"{module}._get_triton_device_properties", spy_props)
+    monkeypatch.setattr(torch.Tensor, "new_empty", spy_new_empty)
+
+    weight = torch.arange(6, dtype=torch.float32).view(2, 3)
+    input_ids = torch.tensor([-1, 0, 1, 4], dtype=torch.int64)
+    out = _ascend_fused_vocab_parallel_embedding(
+        input_ids,
+        weight,
+        org_vocab_start_index=0,
+        org_vocab_end_index=2,
+        num_org_vocab_padding=0,
+        added_vocab_start_index=2,
+        added_vocab_end_index=2,
+    )
+    assert format_calls == 0
+    assert prop_calls == 0
+    assert new_empty_calls == 0
+    assert torch.equal(out, torch.stack([torch.zeros(3), weight[0], weight[1], torch.zeros(3)]))
+
+
+@pytest.mark.parametrize(
+    ("hidden_size", "ub_size_bytes", "expected_block_h"),
+    [
+        (64, 192 * 1024, 128),
+        (128, 192 * 1024, 128),
+        (256, 192 * 1024, 256),
+        (300, 192 * 1024, 512),
+        (512, 192 * 1024, 512),
+        (768, 192 * 1024, 1024),
+        (1024, 192 * 1024, 1024),
+        (1536, 192 * 1024, 2048),
+        (2560, 192 * 1024, 4096),
+        (4096, 192 * 1024, 4096),
+        (7168, 192 * 1024, 8192),
+        (12288, 192 * 1024, 8192),
+        (7168, 128 * 1024, 4096),
+    ],
+)
+def test_select_block_h_policy(hidden_size, ub_size_bytes, expected_block_h):
+    assert _select_block_h(hidden_size, ub_size_bytes) == expected_block_h
+
+
+def test_standard_forward_compile_fullgraph_with_tp_reduction(monkeypatch):
+    """Verify AscendVocabParallelEmbedding.forward compiles fullgraph with TP all_reduce."""
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+    vpe_mod = "vllm_ascend.ops.vocab_parallel_embedding"
+    group_name = "ut_standard_vpe_tp2"
+
+    tp0 = SimpleNamespace(rank_in_group=0, world_size=2, unique_name=group_name)
+    tp1 = SimpleNamespace(rank_in_group=1, world_size=2, unique_name=group_name)
+    monkeypatch.setattr(f"{vpe_mod}.enable_pcp_embedding_lmhead_weight_sharding", lambda: False)
+    monkeypatch.setattr(f"{vpe_mod}.embedding_tp_enable", lambda: False)
+    monkeypatch.setattr(f"{vpe_mod}.lmhead_tp_enable", lambda: False)
+
+    full_weight = torch.arange(32, dtype=torch.float32).reshape(16, 2) + 1.0
+    monkeypatch.setattr(f"{vpe_mod}.get_tp_group", lambda: tp0)
+    layer0 = AscendVocabParallelEmbedding(16, 2, params_dtype=torch.float32, padding_size=4, prefix="model.embed")
+    layer0.weight_loader(layer0.weight, full_weight)
+
+    monkeypatch.setattr(f"{vpe_mod}.get_tp_group", lambda: tp1)
+    layer1 = AscendVocabParallelEmbedding(16, 2, params_dtype=torch.float32, padding_size=4, prefix="model.embed")
+    layer1.weight_loader(layer1.weight, full_weight)
+    layer1.output_reduce_group = SimpleNamespace(rank_in_group=1, world_size=1, unique_name="noop")
+
+    peer_output: torch.Tensor | None = None
+    all_reduce_calls = 0
+
+    def fake_all_reduce(tensor: torch.Tensor, name: str) -> torch.Tensor:
+        nonlocal all_reduce_calls
+        assert name == group_name
+        all_reduce_calls += 1
+        assert peer_output is not None
+        return tensor + peer_output
+
+    monkeypatch.setattr(torch.ops.vllm, "all_reduce", fake_all_reduce)
+
+    graphs = []
+
+    def _compiler(gm, _inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    torch._dynamo.reset()
+    compiled = torch.compile(layer0.forward, backend=aot_autograd(fw_compiler=_compiler), fullgraph=True, dynamic=True)
+    try:
+        for raw_ids in ([0, 15], [3, 7, 8, 12], [1, 9, 14]):
+            ids = torch.tensor(raw_ids, dtype=torch.int64)
+            peer_output = layer1.forward(ids)
+            out = compiled(ids)
+            assert torch.equal(out, F.embedding(ids, full_weight))
+        assert all_reduce_calls == 3
+        assert graphs
+        for gm in graphs:
+            targets = [str(node.target) for node in gm.graph.nodes]
+            assert any("aten.embedding" in t for t in targets), targets
+            assert any("aten.add" in t for t in targets), targets
+            assert not any("ascend_fused_vocab_parallel_embedding" in t for t in targets), targets
+    finally:
+        torch._dynamo.reset()
+
+
+def test_tp2_asymmetric_base_added_vocab_boundary_single_rank_added(monkeypatch):
+    """Verify base/added boundary when only rank 0 owns added tokens and rank 1 has none."""
+    vpe_mod = "vllm_ascend.ops.vocab_parallel_embedding"
+    org_vocab_size = 1010
+    num_embeddings = 1026
+    padding_size = 64
+    embedding_dim = 16
+    poison_value = 77.0
+
+    tp0 = SimpleNamespace(rank_in_group=0, world_size=2, unique_name="ut_asym_tp2")
+    tp1 = SimpleNamespace(rank_in_group=1, world_size=2, unique_name="ut_asym_tp2")
+    monkeypatch.setattr(f"{vpe_mod}.enable_pcp_embedding_lmhead_weight_sharding", lambda: False)
+    monkeypatch.setattr(f"{vpe_mod}.embedding_tp_enable", lambda: False)
+    monkeypatch.setattr(f"{vpe_mod}.lmhead_tp_enable", lambda: False)
+
+    gen = torch.Generator().manual_seed(2026)
+    full_weight = torch.randn((num_embeddings, embedding_dim), generator=gen, dtype=torch.float32)
+
+    def _make_rank(tp_group: SimpleNamespace) -> AscendVocabParallelEmbedding:
+        monkeypatch.setattr(f"{vpe_mod}.get_tp_group", lambda tp_group=tp_group: tp_group)
+        layer = AscendVocabParallelEmbedding(
+            num_embeddings=num_embeddings,
+            embedding_dim=embedding_dim,
+            params_dtype=torch.float32,
+            org_num_embeddings=org_vocab_size,
+            padding_size=padding_size,
+            prefix="model.embed_tokens",
+        )
+        layer.weight_loader(layer.weight, full_weight[:org_vocab_size])
+        si = layer.shard_indices
+        org_count = si.org_vocab_end_index - si.org_vocab_start_index
+        added_count = si.added_vocab_end_index - si.added_vocab_start_index
+        layer.weight.data[org_count:].fill_(poison_value)
+        local_added_offset = org_count + si.num_org_vocab_padding
+        if added_count > 0:
+            layer.weight.data[local_added_offset : local_added_offset + added_count].copy_(
+                full_weight[si.added_vocab_start_index : si.added_vocab_end_index]
+            )
+        if si.num_org_vocab_padding > 0:
+            org_pad = layer.weight.data[org_count:local_added_offset]
+            assert torch.equal(org_pad, torch.full_like(org_pad, poison_value))
+        added_pad_start = local_added_offset + added_count
+        if added_pad_start < layer.weight.shape[0]:
+            added_pad = layer.weight.data[added_pad_start:]
+            assert torch.equal(added_pad, torch.full_like(added_pad, poison_value))
+        return layer
+
+    layer0 = _make_rank(tp0)
+    layer1 = _make_rank(tp1)
+
+    # Rank 0 owns all added tokens [1010, 1026); rank 1 has no added vocabulary [1026, 1026).
+    assert (layer0.shard_indices.added_vocab_start_index, layer0.shard_indices.added_vocab_end_index) == (1010, 1026)
+    assert (layer1.shard_indices.added_vocab_start_index, layer1.shard_indices.added_vocab_end_index) == (1026, 1026)
+    assert layer1.shard_indices.num_org_vocab_padding == 14
+
+    boundary_ids = torch.tensor(
+        [-1, 0, 511, 512, 1008, 1009, 1010, 1011, 1024, 1025, 1026, 1088],
+        dtype=torch.int64,
+    )
+    local0 = _ascend_fused_vocab_parallel_embedding(
+        boundary_ids,
+        layer0.weight,
+        layer0.shard_indices.org_vocab_start_index,
+        layer0.shard_indices.org_vocab_end_index,
+        layer0.shard_indices.num_org_vocab_padding,
+        layer0.shard_indices.added_vocab_start_index,
+        layer0.shard_indices.added_vocab_end_index,
+    )
+    local1 = _ascend_fused_vocab_parallel_embedding(
+        boundary_ids,
+        layer1.weight,
+        layer1.shard_indices.org_vocab_start_index,
+        layer1.shard_indices.org_vocab_end_index,
+        layer1.shard_indices.num_org_vocab_padding,
+        layer1.shard_indices.added_vocab_start_index,
+        layer1.shard_indices.added_vocab_end_index,
+    )
+
+    # Rank 1 (no added vocab) must emit exact zeros for all added-vocab tokens and OOB IDs.
+    added_mask = (boundary_ids >= org_vocab_size) & (boundary_ids < num_embeddings)
+    assert torch.equal(local1[added_mask], torch.zeros_like(local1[added_mask]))
+    oob_mask = (boundary_ids < 0) | (boundary_ids >= num_embeddings)
+    assert torch.equal(local0[oob_mask], torch.zeros_like(local0[oob_mask]))
+    assert torch.equal(local1[oob_mask], torch.zeros_like(local1[oob_mask]))
+
+    # Simulated all-reduce sum across ranks must match full-table lookup on both sides of 1009/1010.
+    in_bounds = (boundary_ids >= 0) & (boundary_ids < num_embeddings)
+    safe_ids = torch.where(in_bounds, boundary_ids, torch.zeros_like(boundary_ids))
+    expected = F.embedding(safe_ids, full_weight).masked_fill((~in_bounds).unsqueeze(-1), 0)
+    assert torch.equal(local0 + local1, expected)
