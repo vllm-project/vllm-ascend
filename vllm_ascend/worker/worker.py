@@ -957,12 +957,7 @@ class NPUWorker(GPUWorker):
         # Its seven groups share six physical layer slots; scaling the budget
         # as independent groups would unnecessarily reduce it to one seventh.
         hy4_shares_attention_pool = (
-            self.model_config.hf_text_config.model_type
-            in (
-                "hy_v4_flash",
-                "hy_v4_flash_vl",
-            )
-            and layout.is_layer_compact
+            self.model_config.hf_text_config.model_type in ("hy_v4_flash", "hy_v4_flash_vl") and layout.is_layer_compact
         )
         # TODO: The Step-3.5/3.7 models will be sunset in the future. Once they
         # are, remove this is_step_model exemption: this line and the
