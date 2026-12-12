@@ -250,6 +250,17 @@ class AscendEPLBController(EPLBController):
         if not state.uses_custom_load_stats or supports_allgather:
             state.prepare_forward(model_config, num_unpadded_tokens, ubatch_slices)
             if not supports_allgather and self.mode != "static" and self.expert_placement_path is None:
+                # Default policy keeps the upstream sampling schedule without phase
+                # filtering; sync the gate only when out of step and mark fresh load.
+                if state.should_record_tensor is not None and (not self.suppressed or self._idle_dummy_recording):
+                    is_sampling = bool(
+                        state._should_record_current_step(log_stats=self.parallel_config.eplb_config.log_balancedness)
+                    )
+                    if getattr(state, "_should_record_value", None) is not is_sampling:
+                        state.should_record_tensor.fill_(is_sampling)
+                        state._should_record_value = is_sampling
+                    if not self.suppressed and is_sampling and num_unpadded_tokens > 0:
+                        state._has_fresh_recorded_load = True
                 return
         if supports_allgather:
             state._uses_phase_filter = self.mode != "static" and self.load_collection_phase != "all"
