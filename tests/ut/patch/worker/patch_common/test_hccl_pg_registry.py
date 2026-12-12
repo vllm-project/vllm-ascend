@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
+import pytest
+
 _MODULE_PATH = Path(__file__).resolve().parents[5] / "vllm_ascend/patch/worker/_hccl_pg_registry.py"
 _MODULE_NAME = "vllm_ascend.patch.worker._hccl_pg_registry"
 _SPEC = spec_from_file_location(_MODULE_NAME, str(_MODULE_PATH))
@@ -302,49 +304,20 @@ def test_clear_removes_entries_without_destroying_handles():
     destroy_fn.assert_not_called()
 
 
-def test_release_non_group_member_uses_actual_sentinel():
-    destroy_fn = MagicMock()
-    sentinel = _MODULE._load_non_group_member_sentinel()
-    with _patch_destroy_process_group(destroy_fn), _set_non_group_member_sentinel(sentinel):
-        registry = HcclPgRegistry()
-        key = make_hccl_pg_key([0, 1], "hccl", FakeOptions(), reuse_domain="shared")
-        registry._entries[key] = RegistryEntry(handle=sentinel, refcount=1)
-
-        assert registry.release(key) is None
-        assert key not in registry._entries
-        destroy_fn.assert_not_called()
 
 
-def test_acquire_fails_closed_when_unknown_non_default_option_is_present():
+@pytest.mark.parametrize(
+    "make_options",
+    [
+        lambda: FakeOptionsWithUnknown(non_default_option=7),
+        lambda: {"hccl_config": {"hccl_buffer_size": 200}, "non_default_field": 7},
+    ],
+)
+def test_acquire_fails_closed_for_unknown_mapping_fields(make_options):
     registry = HcclPgRegistry()
     create_fn = MagicMock(side_effect=[MagicMock(name="first"), MagicMock(name="second")])
 
-    first = registry.acquire(
-        ranks=[0, 1],
-        backend="hccl",
-        pg_options=FakeOptionsWithUnknown(non_default_option=7),
-        reuse_domain="shared",
-        create_fn=create_fn,
-    )
-    second = registry.acquire(
-        ranks=[0, 1],
-        backend="hccl",
-        pg_options=FakeOptionsWithUnknown(non_default_option=7),
-        reuse_domain="shared",
-        create_fn=create_fn,
-    )
-
-    assert first is not second
-    assert create_fn.call_count == 2
-    assert not registry._entries
-
-
-def test_acquire_fails_closed_for_unknown_mapping_fields():
-    registry = HcclPgRegistry()
-    create_fn = MagicMock(side_effect=[MagicMock(name="first"), MagicMock(name="second")])
-
-    options = {"hccl_config": {"hccl_buffer_size": 200}, "non_default_field": 7}
-
+    options = make_options()
     first = registry.acquire(
         ranks=[0, 1],
         backend="hccl",

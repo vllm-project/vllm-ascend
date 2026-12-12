@@ -82,17 +82,6 @@ class TestHCLLLibrary(TestBase):
         with self.assertRaises(OSError):
             HCCLLibrary(fake_path)
 
-    def test_hccl_get_error_string(self):
-        lib = MagicMock(sepc=HCCLLibrary)
-        mock_fn = MagicMock()
-        mock_fn.return_value = "HCCL internal error"
-        lib.hcclGetErrorString = mock_fn
-
-        result = hcclResult_t(1)
-        msg = lib.hcclGetErrorString(result)
-        self.assertEqual(msg, "HCCL internal error")
-        mock_fn.assert_called_once()
-
     def test_hccl_check(self):
         lib = HCCLLibrary.__new__(HCCLLibrary)
         mock_fn = MagicMock()
@@ -105,66 +94,62 @@ class TestHCLLLibrary(TestBase):
         self.assertEqual(str(cm.exception), "HCCL error: fake error")
 
     @patch.object(HCCLLibrary, "HCCL_CHECK")
-    def test_hccl_get_uniqueId(self, mock_HCCL_CHECK):
-        lib = HCCLLibrary.__new__(HCCLLibrary)
-        lib._funcs = {"HcclGetRootInfo": MagicMock(return_value=0)}
-        unique_id = lib.hcclGetUniqueId()
-        self.assertIsInstance(unique_id, hcclUniqueId)
-        lib._funcs["HcclGetRootInfo"].assert_called_once()
-        mock_HCCL_CHECK.assert_called_once_with(0)
+    def test_lib_entry_points_forward_args_and_check_status(self, mock_hccl_check):
+        """Each wrapper calls its native symbol with the given args and HCCL_CHECKs the status.
 
-    @patch.object(HCCLLibrary, "HCCL_CHECK")
-    def test_hccl_comm_initRank(self, mock_hccl_check):
-        lib = HCCLLibrary.__new__(HCCLLibrary)
-        lib._funcs = {"HcclCommInitRootInfo": MagicMock(return_value=0)}
-
-        world_size = 4
-        unique_id = hcclUniqueId()
-        rank = 1
-
-        comm = lib.hcclCommInitRank(world_size, unique_id, rank)
-        self.assertIsInstance(comm, hcclComm_t)
-        lib._funcs["HcclCommInitRootInfo"].assert_called_once()
-        mock_hccl_check.assert_called_once_with(0)
-
-    @patch.object(HCCLLibrary, "HCCL_CHECK")
-    def test_hccl_all_reduce(self, mock_hccl_check):
-        lib = HCCLLibrary.__new__(HCCLLibrary)
-        lib._funcs = {"HcclAllReduce": MagicMock(return_value=0)}
-        sendbuff = buffer_type()
-        recvbuff = buffer_type()
-        count = 10
-        datatype = hcclDataType_t(1)
-        op = hcclRedOp_t(0)
+        Forwarded-argument fidelity is the contract here: these ctypes shims
+        exist to translate Python calls into the raw HCCL ABI.
+        """
         comm = hcclComm_t()
         stream = aclrtStream_t()
+        # (wrapper method, native symbol, args, forwarded-args assertion, result assertion)
+        cases = [
+            (
+                "hcclGetUniqueId",
+                "HcclGetRootInfo",
+                (),
+                lambda native: native.assert_called_once_with(),
+                lambda result: self.assertIsInstance(result, hcclUniqueId),
+            ),
+            (
+                "hcclCommInitRank",
+                "HcclCommInitRootInfo",
+                (4, hcclUniqueId(), 1),
+                lambda native: native.assert_called_once(),
+                lambda result: self.assertIsInstance(result, hcclComm_t),
+            ),
+            (
+                "hcclAllReduce",
+                "HcclAllReduce",
+                (buffer_type(), buffer_type(), 10, hcclDataType_t(1), hcclRedOp_t(0), comm, stream),
+                None,
+                lambda result: self.assertEqual(result, 0),
+            ),
+            (
+                "hcclBroadcast",
+                "HcclBroadcast",
+                (buffer_type(), 10, 1, 0, comm, stream),
+                None,
+                lambda result: self.assertEqual(result, 0),
+            ),
+            (
+                "hcclCommDestroy",
+                "HcclCommDestroy",
+                (comm,),
+                lambda native: native.assert_called_once_with(comm),
+                lambda result: self.assertEqual(result, 0),
+            ),
+        ]
+        for method, symbol, args, check_args, check_result in cases:
+            with self.subTest(symbol=symbol):
+                lib = HCCLLibrary.__new__(HCCLLibrary)
+                native = lib._funcs[symbol] = MagicMock(return_value=0)
 
-        lib.hcclAllReduce(sendbuff, recvbuff, count, datatype, op, comm, stream)
+                result = getattr(lib, method)(*args)
 
-        lib._funcs["HcclAllReduce"].assert_called_once_with(sendbuff, recvbuff, count, datatype, op, comm, stream)
-        mock_hccl_check.assert_called_once_with(0)
-
-    @patch.object(HCCLLibrary, "HCCL_CHECK")
-    def test_hccl_broad_cast(self, mock_hccl_check):
-        lib = HCCLLibrary.__new__(HCCLLibrary)
-        lib._funcs = {"HcclBroadcast": MagicMock(return_value=0)}
-        buff = buffer_type()
-        count = 10
-        datatype = 1
-        root = 0
-        comm = hcclComm_t()
-        stream = aclrtStream_t()
-
-        lib.hcclBroadcast(buff, count, datatype, root, comm, stream)
-
-        lib._funcs["HcclBroadcast"].assert_called_once_with(buff, count, datatype, root, comm, stream)
-        mock_hccl_check.assert_called_once_with(0)
-
-    @patch.object(HCCLLibrary, "HCCL_CHECK")
-    def test_hcclCommDestroy_success(self, mock_hccl_check):
-        lib = HCCLLibrary.__new__(HCCLLibrary)
-        lib._funcs = {"HcclCommDestroy": MagicMock(return_value=0)}
-        comm = hcclComm_t()
-        lib.hcclCommDestroy(comm)
-        lib._funcs["HcclCommDestroy"].assert_called_once_with(comm)
-        mock_hccl_check.assert_called_once_with(0)
+                if check_args is None:
+                    native.assert_called_once_with(*args)
+                else:
+                    check_args(native)
+                check_result(result)
+                mock_hccl_check.assert_called_with(0)

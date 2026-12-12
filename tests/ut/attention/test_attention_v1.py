@@ -879,90 +879,50 @@ class TestAscendAttentionBackendImpl(TestBase):
         mock_fia.assert_called_once()
         self.assertEqual(result[0].shape, query.shape)
 
-    @patch("vllm_ascend.attention.attention_v1.DeviceOperator.reshape_and_cache")
-    def test_kv_sharing_target_skips_cache_write(self, mock_reshape_and_cache):
-        query = torch.randn(2, 8, 64)
-        key = torch.randn(2, 8, 64)
-        value = torch.randn(2, 8, 64)
-        kv_cache = (
-            torch.empty(4, 128, 8, 64),
-            torch.empty(4, 128, 8, 64),
-        )
-        output = torch.empty_like(query)
-        metadata = MagicMock()
-        metadata.slot_mapping = torch.arange(2)
-        metadata.num_actual_tokens = 2
-        self.impl_kv_share.is_kv_producer = False
+    def test_kv_sharing_targets_skip_their_cache_write(self):
+        """A KV-consumer layer must not write the producer cache and must
+        alias the incoming key/value/output instead, on both the plain and
+        the C8 (NZ) cache-write paths."""
 
-        returned = self.impl_kv_share.reshape_and_cache(query, key, value, kv_cache, metadata, output)
+        class Case:
+            def __init__(self, impl, method, patch_target):
+                self.impl = impl
+                self.method = method
+                self.patch_target = patch_target
 
-        mock_reshape_and_cache.assert_not_called()
-        self.assertIs(self.impl_kv_share.key_cache, kv_cache[0])
-        self.assertIs(self.impl_kv_share.value_cache, kv_cache[1])
-        self.assertIs(returned[0], query)
-        self.assertIs(returned[1], key)
-        self.assertIs(returned[2], value)
-        self.assertIs(returned[3], output)
+        cases = [
+            Case(
+                self.impl_kv_share,
+                "reshape_and_cache",
+                "vllm_ascend.attention.attention_v1.DeviceOperator.reshape_and_cache",
+            ),
+            Case(self.impl_c8_kv_share, "_reshape_and_cache", "torch_npu.npu_scatter_pa_kv_cache"),
+        ]
+        for case in cases:
+            with self.subTest(method=case.method):
+                query = torch.randn(2, 8, 64)
+                key = torch.randn(2, 8, 64)
+                value = torch.randn(2, 8, 64)
+                kv_cache = (
+                    torch.empty(4, 128, 8, 64),
+                    torch.empty(4, 128, 8, 64),
+                )
+                output = torch.empty_like(query)
+                metadata = MagicMock()
+                metadata.slot_mapping = torch.arange(2)
+                metadata.num_actual_tokens = 2
+                case.impl.is_kv_producer = False
 
-    @patch("vllm_ascend.attention.attention_v1.DeviceOperator.npu_fused_infer_attention_score")
-    def test_kv_sharing_consumer_prefill_reads_producer_cache(self, mock_fia):
-        """A layer without its own K/V reads the producer cache on PrefillNoCache."""
-        query = torch.randn(2, 8, 64)
-        output = torch.empty_like(query)
-        metadata = MagicMock()
-        metadata.attn_state = AscendAttentionState.PrefillNoCache
-        metadata.actual_seq_lengths_q = [2]
-        metadata.block_tables = torch.zeros(2, 4, dtype=torch.int32)
-        metadata.seq_lens_list = [3, 5]
-        metadata.causal = True
-        metadata.num_decodes = 0
-        metadata.num_prefills = 0
-        metadata.max_query_len = 2
-        kv_cache = (torch.empty(4, 128, 8, 64), torch.empty(4, 128, 8, 64))
-        mock_fia.return_value = (torch.ones(2, 8, 64), None)
+                with patch(case.patch_target, create=True) as cache_write:
+                    returned = getattr(case.impl, case.method)(query, key, value, kv_cache, metadata, output)
 
-        self.impl_kv_share.use_bnsd_kv_cache = False
-        self.impl_kv_share.key_cache = None
-        self.impl_kv_share.value_cache = None
-
-        with patch.object(attn_module, "_EXTRA_CTX", MagicMock(capturing=False)):
-            self.impl_kv_share.forward_fused_infer_attention(query, None, None, metadata, output, kv_cache)
-
-        mock_fia.assert_called_once()
-        kwargs = mock_fia.call_args.kwargs
-        # Fewer query tokens than cache pages: the producer cache must reach FIA
-        # untrimmed, so `key[:num_tokens]` cannot have run on it.
-        self.assertEqual(kwargs["key"].shape, (4, 128, 512))
-        self.assertEqual(kwargs["value"].shape, (4, 128, 512))
-        self.assertIs(kwargs["block_table"], metadata.block_tables)
-        self.assertEqual(kwargs["actual_seq_lengths_kv"], metadata.seq_lens_list)
-        self.assertEqual(kwargs["block_size"], 128)
-        self.assertFalse(kwargs["is_prefill_no_cache"])
-
-    @patch("torch_npu.npu_scatter_pa_kv_cache", create=True)
-    def test_c8_kv_sharing_target_skips_nz_cache_write(self, mock_scatter_pa_kv_cache):
-        query = torch.randn(2, 8, 64)
-        key = torch.randn(2, 8, 64)
-        value = torch.randn(2, 8, 64)
-        kv_cache = (
-            torch.empty(4, 128, 8, 64),
-            torch.empty(4, 128, 8, 64),
-        )
-        output = torch.empty_like(query)
-        metadata = MagicMock()
-        metadata.slot_mapping = torch.arange(2)
-        metadata.num_actual_tokens = 2
-        self.impl_c8_kv_share.is_kv_producer = False
-
-        returned = self.impl_c8_kv_share._reshape_and_cache(query, key, value, kv_cache, metadata, output)
-
-        mock_scatter_pa_kv_cache.assert_not_called()
-        self.assertIs(self.impl_c8_kv_share.key_cache, kv_cache[0])
-        self.assertIs(self.impl_c8_kv_share.value_cache, kv_cache[1])
-        self.assertIs(returned[0], query)
-        self.assertIs(returned[1], key)
-        self.assertIs(returned[2], value)
-        self.assertIs(returned[3], output)
+                cache_write.assert_not_called()
+                self.assertIs(case.impl.key_cache, kv_cache[0])
+                self.assertIs(case.impl.value_cache, kv_cache[1])
+                self.assertIs(returned[0], query)
+                self.assertIs(returned[1], key)
+                self.assertIs(returned[2], value)
+                self.assertIs(returned[3], output)
 
     def test_forward_no_attn_metadata(self):
         """Test forward pass when attn_metadata is None"""

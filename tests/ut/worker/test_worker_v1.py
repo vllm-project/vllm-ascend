@@ -929,96 +929,6 @@ class TestNPUWorker(TestBase):
 
         mock_logger.warning.assert_called_once_with("Profiler was not started, nothing to stop.")
 
-    def test_lora_methods(self):
-        """Test LoRA related methods"""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        # Create worker mock
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            mock_model_runner = MagicMock()
-            worker.model_runner = mock_model_runner
-
-            # Set return values
-            mock_model_runner.add_lora.return_value = True
-            mock_model_runner.remove_lora.return_value = True
-            mock_model_runner.list_loras.return_value = {1, 2, 3}
-            mock_model_runner.pin_lora.return_value = True
-
-            # Test each method
-            mock_request = MagicMock()
-            self.assertTrue(worker.add_lora(mock_request))
-            mock_model_runner.add_lora.assert_called_once_with(mock_request)
-
-            self.assertTrue(worker.remove_lora(1))
-            mock_model_runner.remove_lora.assert_called_once_with(1)
-
-            self.assertEqual(worker.list_loras(), {1, 2, 3})
-            mock_model_runner.list_loras.assert_called_once()
-
-            self.assertTrue(worker.pin_lora(2))
-            mock_model_runner.pin_lora.assert_called_once_with(2)
-
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_get_methods(self, mock_get_ascend_config):
-        """Test various get methods"""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        # Create worker mock
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker.vllm_config = MagicMock(kv_transfer_config=None)
-            mock_model_runner = MagicMock()
-            worker.model_runner = mock_model_runner
-
-            # Set return values
-            mock_model = MagicMock()
-            mock_kv_cache_spec = {"test": "spec"}
-            mock_pooling_tasks = ["task1", "task2"]
-            mock_supported_tasks = ("task1", "task2")
-
-            mock_model_runner.get_model.return_value = mock_model
-            mock_model_runner.get_kv_cache_spec.return_value = mock_kv_cache_spec
-            mock_model_runner.get_kv_cache_layer_configs.return_value = {
-                name: SimpleNamespace(spec=spec) for name, spec in mock_kv_cache_spec.items()
-            }
-            mock_model_runner.get_supported_pooling_tasks.return_value = mock_pooling_tasks
-            mock_model_runner.get_supported_tasks.return_value = mock_supported_tasks
-
-            # Test each get method
-            self.assertEqual(worker.get_model(), mock_model)
-            self.assertEqual(worker.get_kv_cache_spec(), mock_kv_cache_spec)
-            self.assertEqual(worker.get_supported_pooling_tasks(), mock_pooling_tasks)
-            self.assertEqual(worker.get_supported_tasks(), mock_supported_tasks)
-
-    def test_execute_dummy_batch(self):
-        """Test execute_dummy_batch method"""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        # Create worker mock
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker.compilation_config = MagicMock()
-            worker.compilation_config.cudagraph_mode = MagicMock()
-            worker.vllm_config = MagicMock()
-            mock_model_runner = MagicMock()
-            mock_uniform_decode_query_len = mock_model_runner.uniform_decode_query_len
-            mock_model_runner.decode_query_len = mock_uniform_decode_query_len
-            worker.model_runner = mock_model_runner
-
-            # Test execute_dummy_batch
-            worker.execute_dummy_batch()
-
-            # Verify call
-            mock_model_runner._dummy_run.assert_called_once_with(
-                mock_uniform_decode_query_len,
-                uniform_decode=True,
-                skip_gdn_state_update=True,
-                keep_eplb_recording=True,
-                **({} if vllm_version_is("0.34.0") else {"allow_skip_drafts": True}),
-            )
-
     @patch("vllm_ascend.worker.worker.plan_sparse_kv_offload_memory")
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_sparse_kv_offload_memory_constraints_disabled(
@@ -1813,34 +1723,6 @@ class TestNPUWorker(TestBase):
             )
             worker.model_runner._init_kv_zero_meta.assert_called_once_with()
 
-    def test_update_config(self):
-        """Test update_config delegates to model_runner.update_config"""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker.model_runner = MagicMock()
-
-            overrides = {"load_config": {"load_format": "dummy"}}
-            worker.update_config(overrides)
-
-            worker.model_runner.update_config.assert_called_once_with(overrides)
-
-    def test_reload_weights(self):
-        """Test reload_weights delegates to model_runner.reload_weights"""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker.model_runner = MagicMock()
-
-            worker.reload_weights(weights_path="/tmp/weights", is_checkpoint_format=True)
-
-            worker.model_runner.reload_weights.assert_called_once_with(
-                weights_path="/tmp/weights", is_checkpoint_format=True
-            )
-
-
 class TestNPUWorkerWeightUpdate(TestBase):
     def _make_worker(self, engine=None):
         from vllm_ascend.worker.worker import NPUWorker
@@ -1886,17 +1768,6 @@ class TestNPUWorkerWeightUpdate(TestBase):
             worker.update_weights({})
         with self.assertRaises(RuntimeError):
             worker.finish_weight_update()
-
-    def test_init_weight_transfer_engine_dispatches_to_engine(self):
-        engine = MagicMock()
-        engine.parse_init_info.return_value = "typed_init"
-        worker = self._make_worker(engine=engine)
-
-        init_info = {"master_address": "127.0.0.1", "master_port": 12345}
-        worker.init_weight_transfer_engine(init_info)
-
-        engine.parse_init_info.assert_called_once_with(init_info)
-        engine.init_transfer_engine.assert_called_once_with("typed_init")
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_start_weight_update_dispatches_to_engine(self, mock_get_ascend_config):

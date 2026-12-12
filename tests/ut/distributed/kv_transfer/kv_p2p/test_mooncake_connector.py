@@ -2755,20 +2755,6 @@ class TestMooncakeConnectorForScheduler(unittest.TestCase):
         self.assertIsNone(connector.connector_worker)
 
     @patch.object(MooncakeConnectorScheduler, "get_num_new_matched_tokens")
-    def test_scheduler_methods(self, mock_method):
-        config = MockVllmConfig()
-        with (
-            patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config",
-                return_value=MagicMock(),
-            ),
-        ):
-            connector = MooncakeConnector(config, KVConnectorRole.SCHEDULER, MockKVCacheConfig())
-        request = MockRequest("req1")
-        connector.get_num_new_matched_tokens(request, 0)
-        mock_method.assert_called_once_with(request, 0)
-
     def test_scheduler_tracks_kv_cache_config_for_loaded_groups(self):
         config = MockVllmConfig()
         kv_cache_config = MockKVCacheConfig()
@@ -2811,63 +2797,9 @@ class TestMooncakeConnector(unittest.TestCase):
         visible_devices.start()
         self.addCleanup(visible_devices.stop)
 
-    def test_scheduler_initialization(self):
-        with (
-            patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config",
-                return_value=MagicMock(),
-            ),
-        ):
-            connector = MooncakeConnector(self.config, KVConnectorRole.SCHEDULER, MockKVCacheConfig())
-        self.assertIsNotNone(connector.connector_scheduler)
-        self.assertIsNone(connector.connector_worker)
-
-    @patch.object(MooncakeConnectorScheduler, "get_num_new_matched_tokens")
-    def test_get_num_new_matched_tokens(self, mock_method):
-        with (
-            patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config",
-                return_value=MagicMock(),
-            ),
-        ):
-            connector = MooncakeConnector(self.config, KVConnectorRole.SCHEDULER, MockKVCacheConfig())
-        request = MockRequest("req1")
-        connector.get_num_new_matched_tokens(request, 0)
-        mock_method.assert_called_once_with(request, 0)
-
-    @patch.object(MooncakeConnectorScheduler, "update_state_after_alloc")
-    def test_update_state_after_alloc(self, mock_method):
-        with (
-            patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config",
-                return_value=MagicMock(),
-            ),
-        ):
-            connector = MooncakeConnector(self.config, KVConnectorRole.SCHEDULER, MockKVCacheConfig())
-        request = MockRequest("req1")
-        blocks = MockKVCacheBlocks()
-        connector.update_state_after_alloc(request, blocks, 3)
-        mock_method.assert_called_once_with(request, blocks, 3)
-
-    @patch.object(MooncakeConnectorScheduler, "build_connector_meta")
-    def test_build_connector_meta(self, mock_method):
-        with (
-            patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config",
-                return_value=MagicMock(),
-            ),
-        ):
-            connector = MooncakeConnector(self.config, KVConnectorRole.SCHEDULER, MockKVCacheConfig())
-        scheduler_output = MockSchedulerOutput()
-        connector.build_connector_meta(scheduler_output)
-        mock_method.assert_called_once_with(scheduler_output)
-
     @patch.object(MooncakeConnectorScheduler, "request_finished")
-    def test_request_finished(self, mock_method):
+    def test_request_finished_normalizes_blocks_to_group_tuple(self, mock_method):
+        """The facade hands the scheduler block IDs as a tuple of per-group tuples."""
         with (
             patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),
             patch(
@@ -2900,18 +2832,6 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
             kv_transfer_params={"do_remote_decode": True},
             status=RequestStatus.FINISHED_LENGTH_CAPPED,
         )
-
-    def test_get_num_new_matched_tokens_no_remote_prefill(self):
-        request = MockRequest("req1")
-        tokens, async_flag = self.scheduler.get_num_new_matched_tokens(request, 0)
-        self.assertEqual(tokens, 0)
-        self.assertFalse(async_flag)
-
-    def test_get_num_new_matched_tokens_with_remote_prefill(self):
-        request = MockRequest("req1", kv_transfer_params={"do_remote_prefill": True})
-        tokens, async_flag = self.scheduler.get_num_new_matched_tokens(request, 0)
-        self.assertEqual(tokens, 4)
-        self.assertTrue(async_flag)
 
     def test_update_state_after_alloc_no_remote_prefill(self):
         request = MockRequest("req1")

@@ -3473,7 +3473,6 @@ def test_internal_router_reuses_fused_fp32_input(monkeypatch, has_shared_experts
     assert routed_kwargs["input_ids"] is input_ids
     torch.testing.assert_close(routed_kwargs["router_logits"], hidden_states.float() @ weight.T)
     if has_shared_experts:
-        assert runner.ascend_shared_experts is not None
         runner.ascend_shared_experts.prepare_input_before_routed.assert_called_once_with(hidden_states)
         runner.ascend_shared_experts.forward.assert_called_once()
 
@@ -3753,7 +3752,6 @@ def test_deepgemm_runner_leaves_step_execution_to_the_backend(monkeypatch, with_
     if shared is not None:
         assert dict(runner.named_parameters())["_shared_experts.gate_up_proj.weight"] is shared.gate_up_proj.weight
         assert runner.routed_experts._deepgemm_mega_moe_shared_experts() is runner.ascend_shared_experts
-        assert runner.ascend_shared_experts is not None
         assert runner.routed_experts.return_with_event
     assert runner.moe_config.deepgemm_mega_moe
     assert runner.routed_scaling_factor == 1.5

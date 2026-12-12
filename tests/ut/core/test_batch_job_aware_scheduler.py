@@ -43,23 +43,18 @@ from vllm_ascend.core.batch_job_aware_scheduler import (
 class TestCdiv(TestBase):
     """Ceiling division helper tests."""
 
-    def test_exact_division(self):
-        self.assertEqual(_cdiv(10, 5), 2)
-
-    def test_rounds_up(self):
-        self.assertEqual(_cdiv(11, 5), 3)
-
-    def test_single_block(self):
-        self.assertEqual(_cdiv(1, 16), 1)
-
-    def test_zero_numerator(self):
-        self.assertEqual(_cdiv(0, 16), 0)
-
-    def test_numerator_equals_denominator(self):
-        self.assertEqual(_cdiv(16, 16), 1)
-
-    def test_large_values(self):
-        self.assertEqual(_cdiv(1000000, 16), 62500)
+    def test_cdiv(self):
+        cases = [
+            ("exact_division", 10, 5, 2),
+            ("rounds_up", 11, 5, 3),
+            ("single_block", 1, 16, 1),
+            ("zero_numerator", 0, 16, 0),
+            ("numerator_equals_denominator", 16, 16, 1),
+            ("large_values", 1000000, 16, 62500),
+        ]
+        for name, numerator, denominator, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(_cdiv(numerator, denominator), expected)
 
 
 # ===================================================================
@@ -75,13 +70,6 @@ class TestJobStat(TestBase):
         self.assertEqual(stat.sample_count, 0)
         self.assertEqual(stat.ewma_average, 0.0)
 
-    def test_after_observations(self):
-        stat = _JobStat()
-        stat.sample_count = 3
-        stat.ewma_average = 116.5
-        self.assertEqual(stat.sample_count, 3)
-        self.assertEqual(stat.ewma_average, 116.5)
-
 
 # ===================================================================
 # JobNameParser
@@ -95,17 +83,18 @@ class TestJobNameParser(TestBase):
         super().setUp()
         self.parser = JobNameParser()
 
-    def test_parse_with_job_name(self):
-        result = self.parser.parse("req1#job_name[my_job]#")
-        self.assertEqual(result, "my_job")
-
-    def test_parse_without_job_name_returns_default(self):
-        result = self.parser.parse("req_no_job")
-        self.assertEqual(result, "__default__")
-
-    def test_parse_with_empty_job_name(self):
-        result = self.parser.parse("req1#job_name[]#")
-        self.assertEqual(result, "__default__")
+    def test_parse_extracts_job_name_with_default_fallback(self):
+        cases = [
+            ("with_job_name", "req1#job_name[my_job]#", "my_job"),
+            ("without_job_name_returns_default", "req_no_job", "__default__"),
+            ("with_empty_job_name", "req1#job_name[]#", "__default__"),
+            ("multiple_jobs", "r1#job_name[alpha]#", "alpha"),
+        ]
+        for name, request_id, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(self.parser.parse(request_id), expected)
+        # A second request keeps its own job name.
+        self.assertEqual(self.parser.parse("r2#job_name[beta]#"), "beta")
 
     def test_parse_caches_result(self):
         first = self.parser.parse("req1#job_name[job1]#")
@@ -113,26 +102,17 @@ class TestJobNameParser(TestBase):
         self.assertEqual(first, second)
         self.assertIn("req1#job_name[job1]#", self.parser._cache)
 
-    def test_remove_clears_cache(self):
+    def test_remove_and_clear_manage_cache(self):
         self.parser.parse("req1#job_name[job1]#")
         self.parser.remove("req1#job_name[job1]#")
         self.assertNotIn("req1#job_name[job1]#", self.parser._cache)
 
-    def test_remove_non_existent_does_not_raise(self):
-        # Should not raise KeyError or other exceptions
+        # Removing a request that was never parsed must not raise.
         self.parser.remove("non_existent_req")
 
-    def test_clear_empties_cache(self):
-        self.parser.parse("req1#job_name[job1]#")
         self.parser.parse("req2#job_name[job2]#")
         self.parser.clear()
         self.assertEqual(len(self.parser._cache), 0)
-
-    def test_multiple_jobs_cached_correctly(self):
-        j1 = self.parser.parse("r1#job_name[alpha]#")
-        j2 = self.parser.parse("r2#job_name[beta]#")
-        self.assertEqual(j1, "alpha")
-        self.assertEqual(j2, "beta")
 
 
 # ===================================================================
@@ -159,27 +139,20 @@ class TestJobDecodeEstimator(TestBase):
         # After first observation, EWMA is set to the observed value
         self.assertEqual(self.estimator._job_stats["job1"].ewma_average, 100.0)
 
-    def test_cold_start_predict_uses_ewma(self):
-        """With samples < _COLD_START_MIN_SAMPLES, pure EWMA is used."""
-        estimator = JobDecodeEstimator(BatchJobSchedConfig())
-        # n=1: EWMA = 100
-        estimator.observe("job1", 100)
-        # n=2: EWMA = 0.1 * 150 + 0.9 * 100 = 105
-        estimator.observe("job1", 150)
-        result = estimator.predict("job1")
-        self.assertEqual(result, 105)
-
-    def test_stable_phase_predict_uses_ewma(self):
-        """When samples >= _COLD_START_MIN_SAMPLES, pure EWMA is used."""
-        estimator = JobDecodeEstimator(BatchJobSchedConfig())
-        # n=1: EWMA = 100
-        estimator.observe("job1", 100)
-        # n=2: EWMA = 0.1 * 150 + 0.9 * 100 = 105
-        estimator.observe("job1", 150)
-        # n=3: EWMA = 0.1 * 120 + 0.9 * 105 = 106.5
-        estimator.observe("job1", 120)
-        result = estimator.predict("job1")
-        self.assertEqual(result, 106)
+    def test_predict_uses_pure_ewma_in_cold_start_and_stable_phase(self):
+        """EWMA is used both below and above _COLD_START_MIN_SAMPLES."""
+        cases = [
+            # n=2: EWMA = 0.1 * 150 + 0.9 * 100 = 105
+            ("cold_start", [100, 150], 105),
+            # n=3: EWMA = 0.1 * 120 + 0.9 * 105 = 106.5 -> 106
+            ("stable_phase", [100, 150, 120], 106),
+        ]
+        for name, samples, expected in cases:
+            with self.subTest(case=name):
+                estimator = JobDecodeEstimator(BatchJobSchedConfig())
+                for sample in samples:
+                    estimator.observe("job1", sample)
+                self.assertEqual(estimator.predict("job1"), expected)
 
     def test_ewma_convergence(self):
         """EWMA with α=0.1 converges to the steady value after many observations."""
@@ -275,41 +248,46 @@ class TestRequestBucket(TestBase):
         super().setUp()
         self.bucket = RequestBucket()
 
-    def test_put_increases_length(self):
+    def test_put_and_remove_basics(self):
+        self.assertTrue(self.bucket.is_empty())
+        self.assertFalse(self.bucket)
+
         req = _MockRequest("req1", 100)
         self.bucket.put(req)
         self.assertEqual(len(self.bucket), 1)
+        self.assertTrue(self.bucket)
 
-    def test_put_none_is_noop(self):
-        self.bucket.put(None)
-        self.assertTrue(self.bucket.is_empty())
-
-    def test_put_requests_with_same_length_grouped(self):
-        r1 = _MockRequest("req1", 100)
-        r2 = _MockRequest("req2", 100)
-        self.bucket.put(r1)
-        self.bucket.put(r2)
+        # Same-length requests share a bucket entry but both stay in the bucket.
+        self.bucket.put(_MockRequest("req2", 100))
         self.assertEqual(len(self.bucket), 2)
 
-    def test_is_empty_on_creation(self):
-        self.assertTrue(self.bucket.is_empty())
+        self.assertTrue(self.bucket.remove(req))
+        self.assertFalse(self.bucket.remove(None))
+        self.assertFalse(self.bucket.remove(req))
+        other = _MockRequest("req2", 200)
+        self.assertFalse(self.bucket.remove(other))
 
-    def test_is_empty_after_put_and_remove(self):
-        req = _MockRequest("req1", 100)
-        self.bucket.put(req)
-        self.bucket.remove(req)
+        # Removing the last request cleans up the empty bucket entry.
+        req2 = _MockRequest("req2", 100)
+        self.bucket.put(req2)
+        self.assertTrue(self.bucket.remove(req2))
+        self.assertEqual(len(self.bucket._bucket), 0)
+        self.assertEqual(len(self.bucket._sorted_lengths), 0)
         self.assertTrue(self.bucket.is_empty())
+        self.assertFalse(self.bucket)
 
-    def test_peek_best_fit_returns_none_when_empty(self):
+    def test_peek_best_fit(self):
+        # Empty bucket and a bucket whose sorted index was drained return None.
         self.assertIsNone(self.bucket.peek_best_fit_request(100))
+        self.bucket._bucket[100] = deque()
+        self.bucket._sorted_lengths = []
+        self.assertIsNone(self.bucket.peek_best_fit_request(50))
 
-    def test_peek_best_fit_exact_match(self):
         req = _MockRequest("req1", 100)
         self.bucket.put(req)
         # search_prefill_length=200: bisect_right on [100] returns idx=1,
-        # idx-1=0 yields best_length=100
-        result = self.bucket.peek_best_fit_request(200)
-        self.assertIs(result, req)
+        # idx-1=0 yields best_length=100 (exact match)
+        self.assertIs(self.bucket.peek_best_fit_request(200), req)
 
     def test_peek_best_fit_returns_nearest_lower(self):
         r1 = _MockRequest("req1", 50)
@@ -318,42 +296,10 @@ class TestRequestBucket(TestBase):
         self.bucket.put(r2)
         # search=150: bisect_right on [50,200] returns idx=1,
         # idx-1=0 yields best_length=50
-        result = self.bucket.peek_best_fit_request(150)
-        self.assertIs(result, r1)
-
-    def test_peek_best_fit_when_search_less_than_all(self):
-        r1 = _MockRequest("req1", 100)
-        r2 = _MockRequest("req2", 200)
-        self.bucket.put(r1)
-        self.bucket.put(r2)
+        self.assertIs(self.bucket.peek_best_fit_request(150), r1)
         # search=50: bisect_right on [50,100,200] -> idx=0 (no lower),
         # idx=0 < len -> returns first bucket entry
-        result = self.bucket.peek_best_fit_request(50)
-        self.assertIs(result, r1)
-
-    def test_remove_existing_request_returns_true(self):
-        req = _MockRequest("req1", 100)
-        self.bucket.put(req)
-        self.assertTrue(self.bucket.remove(req))
-
-    def test_remove_none_returns_false(self):
-        self.assertFalse(self.bucket.remove(None))
-
-    def test_remove_non_existent_request_returns_false(self):
-        req = _MockRequest("req1", 100)
-        self.assertFalse(self.bucket.remove(req))
-
-    def test_remove_request_wrong_length_returns_false(self):
-        self.bucket.put(_MockRequest("req1", 100))
-        other = _MockRequest("req2", 200)
-        self.assertFalse(self.bucket.remove(other))
-
-    def test_remove_cleans_up_empty_bucket_entry(self):
-        req = _MockRequest("req1", 100)
-        self.bucket.put(req)
-        self.bucket.remove(req)
-        self.assertEqual(len(self.bucket._bucket), 0)
-        self.assertEqual(len(self.bucket._sorted_lengths), 0)
+        self.assertIs(self.bucket.peek_best_fit_request(50), r1)
 
     def test_iteration_yields_all_requests(self):
         reqs = [_MockRequest(f"req{i}", i * 100) for i in range(3)]
@@ -363,19 +309,6 @@ class TestRequestBucket(TestBase):
         self.assertEqual(len(iterated), 3)
         for r in reqs:
             self.assertIn(r, iterated)
-
-    def test_bool_empty_is_false(self):
-        self.assertFalse(self.bucket)
-
-    def test_bool_non_empty_is_true(self):
-        self.bucket.put(_MockRequest("req1", 100))
-        self.assertTrue(self.bucket)
-
-    def test_peek_best_fit_no_sorted_lengths_returns_none(self):
-        # Direct manipulation to test edge case
-        self.bucket._bucket[100] = deque()
-        self.bucket._sorted_lengths = []
-        self.assertIsNone(self.bucket.peek_best_fit_request(50))
 
 
 # ===================================================================
@@ -559,7 +492,7 @@ class TestBatchJobAwareRequestQueue(TestBase):
         self.queue.add_request(req)
         self.assertEqual(len(self.queue), 1)
 
-    def test_add_request_none_is_noop(self):
+        # None requests and requests of unknown jobs are no-ops on removal.
         self.queue.add_request(None)
         self.assertEqual(len(self.queue), 0)
 
@@ -607,13 +540,9 @@ class TestBatchJobAwareRequestQueue(TestBase):
         self.queue.remove_request(req)
         self.assertEqual(len(self.queue), 0)
 
-    def test_remove_request_none_is_noop(self):
+        # None and not-yet-added requests are removal no-ops.
         self.queue.remove_request(None)  # should not raise
-
-    def test_remove_request_unknown_job_is_noop(self):
-        req = self._make_request("r1")
-        # Not added yet
-        self.queue.remove_request(req)
+        self.queue.remove_request(self._make_request("r1"))
         self.assertEqual(len(self.queue), 0)
 
     def test_remove_request_cleans_up_empty_job_bucket(self):
@@ -645,18 +574,6 @@ class TestBatchJobAwareRequestQueue(TestBase):
         self.queue.remove_request(r1)
 
         self.assertIs(self.queue.peek_request(), r2)
-        self.assertIs(self.queue.pop_request(), r2)
-        self.assertEqual(len(self.queue), 0)
-
-    def test_pop_after_removing_peeked_request_returns_next_request(self):
-        r1 = self._make_request("r1#job_name[job1]#")
-        r2 = self._make_request("r2#job_name[job1]#")
-        self.queue.add_request(r1)
-        self.queue.add_request(r2)
-
-        self.assertIs(self.queue.peek_request(), r1)
-        self.queue.remove_request(r1)
-
         self.assertIs(self.queue.pop_request(), r2)
         self.assertEqual(len(self.queue), 0)
 
@@ -694,12 +611,6 @@ class TestBatchJobAwareRequestQueue(TestBase):
         mock_queue.__iter__.return_value = iter(reqs)
         self.queue.prepend_requests(mock_queue)
         self.assertEqual(len(self.queue), 3)
-
-    def test_peek_request_returns_admittable(self):
-        req = self._make_request("r1#job_name[job1]#", num_prompt_tokens=50)
-        self.queue.add_request(req)
-        result = self.queue.peek_request()
-        self.assertIsNotNone(result)
 
     def test_peek_request_raises_on_empty(self):
         with self.assertRaises(IndexError):
@@ -743,47 +654,29 @@ class TestBatchJobAwareRequestQueue(TestBase):
         self.assertIn("long_job", long_names)
         self.assertIn("short_job", short_names)
 
-    def test_sort_jobs_prioritizes_long_when_many_tokens(self):
-        """When admission_budget > low_available_tokens_threshold, long jobs first."""
-        # admission_budget=5000 > threshold=4096 → prioritize_long=True
-        long_jobs = [("job_a", 100), ("job_b", 50)]
-        short_jobs = [("job_c", 10)]
-        ordered = self.queue._sort_jobs(5000, long_jobs, short_jobs)
-        # Both categories sorted descending; long jobs concatenated first
-        self.assertEqual(ordered, [("job_a", 100), ("job_b", 50), ("job_c", 10)])
-
-    def test_sort_jobs_prioritizes_short_when_few_tokens(self):
-        """When admission_budget <= low_available_tokens_threshold, short jobs first."""
-        # admission_budget=3000 <= threshold=4096 → prioritize_long=False
-        long_jobs = [("job_a", 100)]
-        short_jobs = [("job_b", 10)]
-        ordered = self.queue._sort_jobs(3000, long_jobs, short_jobs)
-        # Both categories sorted descending; short jobs concatenated first
-        self.assertEqual(ordered, [("job_b", 10), ("job_a", 100)])
-
-    def test_sort_jobs_only_long_high_budget_descending(self):
-        """With only long jobs and high budget, sort by decode length descending."""
-        long_jobs = [("job_b", 50), ("job_a", 100)]
-        ordered = self.queue._sort_jobs(5000, long_jobs, [])
-        self.assertEqual(ordered, [("job_a", 100), ("job_b", 50)])
-
-    def test_sort_jobs_only_long_low_budget_ascending(self):
-        """With only long jobs and low budget, sort by decode length ascending."""
-        long_jobs = [("job_a", 100), ("job_b", 50)]
-        ordered = self.queue._sort_jobs(3000, long_jobs, [])
-        self.assertEqual(ordered, [("job_b", 50), ("job_a", 100)])
-
-    def test_sort_jobs_only_short_high_budget_descending(self):
-        """With only short jobs and high budget, sort by decode length descending."""
-        short_jobs = [("job_b", 5), ("job_a", 10)]
-        ordered = self.queue._sort_jobs(5000, [], short_jobs)
-        self.assertEqual(ordered, [("job_a", 10), ("job_b", 5)])
-
-    def test_sort_jobs_only_short_low_budget_ascending(self):
-        """With only short jobs and low budget, sort by decode length ascending."""
-        short_jobs = [("job_a", 10), ("job_b", 5)]
-        ordered = self.queue._sort_jobs(3000, [], short_jobs)
-        self.assertEqual(ordered, [("job_b", 5), ("job_a", 10)])
+    def test_sort_jobs_orders_by_budget_and_decode_length(self):
+        """High admission budgets prioritize long jobs; low budgets prioritize
+        short jobs. Within each category jobs sort by decode length."""
+        # admission_budget=5000 > threshold=4096 -> prioritize_long=True;
+        # 3000 <= threshold -> prioritize_long=False
+        cases = [
+            (
+                "long_first_mixed",
+                5000,
+                [("job_a", 100), ("job_b", 50)],
+                [("job_c", 10)],
+                [("job_a", 100), ("job_b", 50), ("job_c", 10)],
+            ),
+            ("short_first_mixed", 3000, [("job_a", 100)], [("job_b", 10)], [("job_b", 10), ("job_a", 100)]),
+            ("only_long_high_budget", 5000, [("job_b", 50), ("job_a", 100)], [], [("job_a", 100), ("job_b", 50)]),
+            ("only_long_low_budget", 3000, [("job_a", 100), ("job_b", 50)], [], [("job_b", 50), ("job_a", 100)]),
+            ("only_short_high_budget", 5000, [], [("job_b", 5), ("job_a", 10)], [("job_a", 10), ("job_b", 5)]),
+            ("only_short_low_budget", 3000, [], [("job_a", 10), ("job_b", 5)], [("job_b", 5), ("job_a", 10)]),
+        ]
+        for name, budget, long_jobs, short_jobs, expected in cases:
+            with self.subTest(case=name):
+                ordered = self.queue._sort_jobs(budget, list(long_jobs), list(short_jobs))
+                self.assertEqual(ordered, expected)
 
     def test_admission_budget_zero_when_no_free_blocks(self):
         type(self.mock_scheduler).kv_cache_manager = PropertyMock(
@@ -803,7 +696,6 @@ class TestBatchJobAwareRequestQueue(TestBase):
         # Empty queue should be falsy
         self.assertFalse(self.queue)
 
-    def test_queue_bool_with_admittable_request(self):
         req = self._make_request("r1#job_name[job1]#", num_prompt_tokens=50)
         self.queue.add_request(req)
         self.assertTrue(self.queue)
