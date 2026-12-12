@@ -163,6 +163,11 @@ def test_empty_query_clears_output_without_launch(selector):
     bindings.lightning_indexer_v2_metadata.assert_not_called()
     packing.pack_qsa_group_indices_npu.assert_not_called()
     module.prepare_qsa_lightning_v2_inputs.assert_not_called()
+    prefilled = torch.full_like(inputs["out"], -1)
+    prefilled[0, -1] = -7
+    assert module.qsa_select_paged_tokens_lightning_v2(**{**inputs, "out": prefilled}, out_prefilled=True)[0, -1] == -7
+    allocated = module.qsa_select_paged_tokens_lightning_v2(**{**_inputs(), "out": None})
+    assert torch.all(allocated[:4, 515:] == -1)
 
 
 def test_further_trimmed_query_regenerates_prepared_schedule(selector):

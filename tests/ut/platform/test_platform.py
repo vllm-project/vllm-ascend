@@ -428,8 +428,8 @@ def test_qsa_dcp_support(architecture, layer_type, heads, supported):
     assert model_supports_dcp(model) is supported
 
 
-def _qsa_dcp_config(interleave=None, *, pd_role="kv_producer", layerwise=True):
-    config = _dcp_kv_transfer_config("MultiConnector", block_size=512, dcp_size=2, interleave=interleave)
+def _qsa_dcp_config(interleave=None, *, dcp_size=2, pd_role="kv_producer", layerwise=True):
+    config = _dcp_kv_transfer_config("MultiConnector", block_size=512, dcp_size=dcp_size, interleave=interleave)
     transfer = config.kv_transfer_config
     transfer.kv_role = "kv_both"
     children = transfer.kv_connector_extra_config["connectors"]
@@ -441,10 +441,11 @@ def _qsa_dcp_config(interleave=None, *, pd_role="kv_producer", layerwise=True):
     if layerwise is None:
         children.remove(pool)
     else:
-        pool.update(kv_role="kv_producer", kv_connector_extra_config={"use_layerwise": layerwise})
+        pool_role = None if pd_role == "" else "kv_producer"
+        pool.update(kv_role=pool_role, kv_connector_extra_config={"use_layerwise": layerwise})
     if not children:
         config.kv_transfer_config = None
-    config.parallel_config.prefill_context_parallel_size = 2
+    config.parallel_config.prefill_context_parallel_size = dcp_size
     config.model_config = SimpleNamespace(
         architecture="Qwen4ExpForCausalLM",
         hf_text_config=SimpleNamespace(layer_types=["indexed_attention"], indexer_n_heads=8, indexer_compress_ratio=4),
@@ -452,10 +453,12 @@ def _qsa_dcp_config(interleave=None, *, pd_role="kv_producer", layerwise=True):
     return config
 
 
-@pytest.mark.parametrize("interleave", [512, 1, 2])
-def test_qsa_dcp_interleave(interleave):
-    config = _qsa_dcp_config(interleave)
-    if interleave in (1, 2):
+@pytest.mark.parametrize(
+    ("dcp_size", "interleave", "valid"), [(1, 1, True), (2, 512, True), (2, 1, False), (2, 2, False)]
+)
+def test_qsa_dcp_interleave(dcp_size, interleave, valid):
+    config = _qsa_dcp_config(interleave, dcp_size=dcp_size)
+    if not valid:
         with pytest.raises(ValueError, match="divisible by compression ratio"):
             _validate_initial_dcp_kv_interleave(config)
     else:
@@ -467,11 +470,11 @@ def test_qsa_dcp_interleave(interleave):
     "pcp,pd_role,layerwise",
     [
         (1, "kv_producer", True),
+        (2, None, None),
+        (2, "", True),
         (2, "kv_consumer", True),
         (2, None, True),
-        (2, "kv_producer", None),
         (2, "kv_producer", False),
-        (2, None, None),
     ],
 )
 def test_qsa_dcp_requires_pooled_pd_producer_with_pcp(pcp, pd_role, layerwise):

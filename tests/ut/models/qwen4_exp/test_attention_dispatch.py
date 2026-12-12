@@ -181,6 +181,7 @@ def test_metadata_builder_keeps_decode_capture_on_gbsa(builder, monkeypatch):
 
     monkeypatch.setattr(qsa, "build_qsa_request_plan", unexpected_plan)
     assert builder.get_cudagraph_support(builder.vllm_config, None) == AttentionCGSupport.UNIFORM_BATCH
+    assert builder.supports_draft_decode_metadata_update
     common = _common([4], pad_size=4)
     assert builder.build(0, common).qsa_request_plan is None
     # Capture dummy inputs can look like prefills; the decode capture contract
@@ -207,14 +208,7 @@ def test_metadata_builder_rejects_unknown_phase_instead_of_guessing(builder):
 
 @pytest.mark.parametrize(
     "pad_size,starts",
-    [
-        (-1, [0, 1, 2]),
-        (5, [0, 3, 5]),
-        (-1, [0, 5, 5]),
-        (-1, [1, 3, 5]),
-        (-1, [0, 3, 4]),
-        (-1, [0, 5]),
-    ],
+    [(-1, [0, 1, 2]), (5, [0, 3, 5]), (-1, [0, 5, 5]), (-1, [1, 3, 5]), (-1, [0, 3, 4]), (-1, [0, 5])],
 )
 def test_request_page_table_requires_packed_queries(builder, pad_size, starts):
     common = _common([1, 1] if starts == [0, 1, 2] else [3, 2], pad_size=pad_size)
@@ -224,13 +218,7 @@ def test_request_page_table_requires_packed_queries(builder, pad_size, starts):
 
 
 @pytest.mark.parametrize(
-    "starts,valid",
-    [
-        ([0, 6, 6], True),
-        ([0, 3, 5], False),
-        ([1, 3, 6], False),
-        ([0, 7, 6], False),
-    ],
+    "starts,valid", [([0, 6, 6], True), ([0, 3, 5], False), ([1, 3, 6], False), ([0, 7, 6], False)]
 )
 def test_full_graph_query_offsets_require_padded_request_span(builder, starts, valid):
     common = _common([3, 3])

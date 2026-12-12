@@ -837,9 +837,10 @@ _qsa_full_graph_replay = ContextVar("qsa_full_graph_replay", default=False)
 
 
 def _qsa_cp_layout(
-    vllm_config: VllmConfig, common: CommonAttentionMetadata
+    vllm_config: VllmConfig | None, common: CommonAttentionMetadata
 ) -> tuple[bool, "AscendPCPAttentionContext | None", bool]:
-    use_dcp = vllm_config.parallel_config.decode_context_parallel_size > 1
+    parallel = getattr(vllm_config, "parallel_config", None)
+    use_dcp = parallel is not None and parallel.decode_context_parallel_size > 1
     context = getattr(common, "pcp_context", None)
     if use_dcp and context is not None and not has_requests_to_run_as_prefill(context.global_batch):
         # New decode rows are already replicated across the PCP axis.
@@ -864,6 +865,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
     # FULL_DECODE_ONLY captures the standard GBSA path.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+    vllm_config: VllmConfig | None = None
 
     def uses_c8_cache(self) -> bool:
         return isinstance(self.kv_cache_spec, QSAMXFP8Spec)
@@ -871,19 +873,21 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     def uses_prefill_union(self) -> bool:
         if not self.uses_c8_cache():
             return False
-        transfer = self.vllm_config.kv_transfer_config
+        transfer = getattr(self.vllm_config, "kv_transfer_config", None)
         return transfer is not None and transfer.is_kv_producer and not transfer.is_kv_consumer
 
     @classmethod
     def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
         # Collective sizes depend on the live global histories.
-        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+        parallel = getattr(vllm_config, "parallel_config", None)
+        if parallel is not None and parallel.decode_context_parallel_size > 1:
             return AttentionCGSupport.NEVER
         return super().get_cudagraph_support(vllm_config, kv_cache_spec)
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+        parallel = getattr(vllm_config, "parallel_config", None)
+        if parallel is not None and parallel.decode_context_parallel_size > 1:
             self.supports_draft_decode_metadata_update = False
 
     def prepare_step_metadata(
@@ -1180,6 +1184,8 @@ qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
 
 
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
+    vllm_config: VllmConfig | None = None
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         local_config = copy(vllm_config)
         local_config.scheduler_config = copy(vllm_config.scheduler_config)
@@ -1188,7 +1194,6 @@ class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
         self.write_builder = QSAIndexerMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        parallel = self.vllm_config.parallel_config
         use_dcp, context, full_pcp_graph = _qsa_cp_layout(self.vllm_config, common_attn_metadata)
         if full_pcp_graph:
             query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
@@ -1223,6 +1228,8 @@ class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
             metadata.pcp_context = context
             write = metadata.write_metadata = self.write_builder.build(common_prefix_len, write_common, fast_build)
         if use_dcp and not self.is_circular_buffer:
+            assert self.vllm_config is not None
+            parallel = self.vllm_config.parallel_config
             rows = write.num_actual_tokens
             get_compressed_slot_mapping(
                 rows,
@@ -1300,6 +1307,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
     supports_dcp = True
     hisparse_cache: "HiSparseCacheHandle | None" = None
+    vllm_config: VllmConfig | None = None
 
     def __init__(
         self,
@@ -1537,7 +1545,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if isinstance(metadata, list):
             metadata = metadata[0]
         if not isinstance(metadata, dict):
-            if self.vllm_config.parallel_config.decode_context_parallel_size > 1:
+            if self.vllm_config is not None and self.vllm_config.parallel_config.decode_context_parallel_size > 1:
                 reserve_qsa_gather_workspace(self)
             output.zero_()
             if gate is not None:

@@ -49,7 +49,7 @@ def test_int8_recipe_is_recognized_but_rejected_before_allocation():
         qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix=prefix, quant_config=quant)
 
 
-def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1, dcp_size=1):
+def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1, dcp_size=1, compress_ratio=4):
     prefix = "model.mtp.layers.48.self_attn" if draft else "model.layers.0.self_attn"
     quant = SimpleNamespace(
         quant_description={
@@ -69,6 +69,7 @@ def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1, dcp_siz
     def init_indexer(self, **kwargs):
         torch.nn.Module.__init__(self)
         self.index_head_dim = 128
+        self.compress_ratio = compress_ratio
         self.raw_key_cache = SimpleNamespace()
         self.compressed_key_cache = SimpleNamespace(dtype=torch.bfloat16, head_size=128)
 
@@ -85,13 +86,19 @@ def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1, dcp_siz
     monkeypatch.setattr(qsa.upstream_indexer.QSAIndexer, "__init__", init_indexer)
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "__init__", init_attention)
     monkeypatch.setattr(qsa, "validate_qsa_format_hardware_support", lambda *args: None)
+    if dcp_size > 1:
+        monkeypatch.setattr(qsa.AscendQSAIndexer, "configure_pcp_cache_backends", lambda self, cfg: None)
     layer = qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix=prefix, quant_config=quant)
     return layer, config
 
 
-def test_dcp_rejects_mxfp8_scale_caches(monkeypatch):
+def test_dcp_rejects_mxfp8_and_mismatched_compression_ratio(monkeypatch):
     with pytest.raises(NotImplementedError, match="separate MXFP8 K/V scale caches"):
         _make_qsa(monkeypatch, dcp_size=4)
+    with pytest.raises(ValueError, match="compression ratio 4"):
+        _make_qsa(monkeypatch, cache_dtype="auto", dcp_size=4, compress_ratio=8)
+    layer, _ = _make_qsa(monkeypatch, cache_dtype="auto", dcp_size=4)
+    assert layer.qsa_kv_format is QSAKVCacheFormat.BF16
 
 
 def test_bf16_qsa_cache_planning(monkeypatch):
@@ -279,8 +286,10 @@ def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch):
     builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
     layer, config = _make_qsa(monkeypatch)
     builder.kv_cache_spec = layer.get_kv_cache_spec(config)
-    config.kv_transfer_config = SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
-    builder.vllm_config = config
+    builder.vllm_config = SimpleNamespace(
+        attention_config=config.attention_config,
+        kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
+    )
     monkeypatch.setattr(
         qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder,
         "build",
