@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""MTP must load a local embedding when the target's PP stage has none."""
+"""GLM5Next MTP shares target embeddings unless the checkpoint is MTP-specific."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -44,22 +44,23 @@ def _mtp_weight():
 
 
 @pytest.mark.parametrize("prefix", ["model.", "model.language_model."])
-def test_loads_checkpoint_embedding_on_last_pp_stage(mtp, prefix):
+def test_pp_skips_global_embedding_and_shares_target_embedding(mtp, prefix):
     embedding = torch.arange(32, dtype=torch.float32).reshape(8, 4)
     loaded = mtp.load_weights([(prefix + "embed_tokens.weight", embedding), _mtp_weight()])
-    assert "model.embed_tokens.weight" in loaded
-    assert mtp.has_own_embed_tokens
-    torch.testing.assert_close(mtp.model.embed_tokens.weight, embedding)
-    local_embedding = mtp.model.embed_tokens
-    target = SimpleNamespace(embed_tokens=PPMissingLayer())
+    assert "model.embed_tokens.weight" not in loaded
+    assert mtp.has_own_embed_tokens is False
+    assert mtp.model.embed_tokens is None
+    assert "model.embed_tokens.weight" not in dict(mtp.named_parameters())
+    target = SimpleNamespace(embed_tokens=nn.Embedding.from_pretrained(embedding))
     with _draft_pp_context(2):
         eagle_utils.maybe_share_target_embed(mtp, mtp.model, target)
-    assert mtp.model.embed_tokens is local_embedding
+    assert mtp.model.embed_tokens is target.embed_tokens
 
 
 def test_no_pp_reuses_equal_target_embedding(mtp):
     embedding = torch.arange(32, dtype=torch.float32).reshape(8, 4)
-    mtp.load_weights([("model.embed_tokens.weight", embedding), _mtp_weight()])
+    loaded = mtp.load_weights([("model.embed_tokens.weight", embedding), _mtp_weight()])
+    assert loaded == set(dict(mtp.named_parameters()))
     target = SimpleNamespace(embed_tokens=nn.Embedding.from_pretrained(embedding))
     with _draft_pp_context(1):
         eagle_utils.maybe_share_target_embed(mtp, mtp.model, target)

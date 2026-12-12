@@ -16,6 +16,7 @@ import torch
 from torch import nn
 from vllm.config.compilation import CompilationMode
 from vllm.distributed import parallel_state
+from vllm.model_executor.models.registry import _ModelInfo
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.pp_utils import PPHandler
@@ -23,6 +24,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
 from vllm_ascend.models.glm5next import model as glm5next_model
 from vllm_ascend.models.glm5next.model import Glm5NextModel
+from vllm_ascend.models.glm5next.mtp import Glm5NextMTP
 
 HIDDEN_SIZE = 8
 N_STREAMS = 4
@@ -80,13 +82,14 @@ class _DeferredStateLayer(nn.Module):
         pytest.param(2, None, False, id="last-stage-skips-without-draft"),
         pytest.param(2, "DFlashDraftModel", True, id="last-stage-shares-with-dflash"),
         pytest.param(2, "DFlash2DraftModel", True, id="last-stage-shares-with-dflash2"),
+        pytest.param(2, "Glm5NextMTP", True, id="last-stage-shares-with-glm5next-mtp"),
     ],
 )
 def test_spec_decode_pp_embedding_is_loaded_by_target(monkeypatch, pp_rank, draft_arch, has_embedding):
     group = SimpleNamespace(is_first_rank=pp_rank == 0, is_last_rank=pp_rank == 2, world_size=3)
     monkeypatch.setattr(glm5next_model, "get_pp_group", lambda: group)
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
-    # v0.33.0 imports this helper directly; newer vLLM uses in_single_pp_stage.
+    # Older vLLM pins import this helper directly; main uses in_single_pp_stage.
     if hasattr(eagle_utils, "get_pp_group"):
         monkeypatch.setattr(eagle_utils, "get_pp_group", lambda: group)
     monkeypatch.setattr(glm5next_model, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -111,11 +114,18 @@ def test_spec_decode_pp_embedding_is_loaded_by_target(monkeypatch, pp_rank, draf
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
         compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
         speculative_config=(
-            # v0.33.0 checks the method; the main pin checks these capabilities.
+            # vLLM checks draft_model_config.may_use_target_embed (and uses_target_hidden_states).
             SimpleNamespace(
-                method="dflash",
+                method="mtp" if draft_arch == "Glm5NextMTP" else "dflash",
                 uses_target_hidden_states=True,
-                draft_model_config=SimpleNamespace(architectures=[draft_arch], may_use_target_embed=True),
+                draft_model_config=SimpleNamespace(
+                    architectures=[draft_arch],
+                    may_use_target_embed=(
+                        _ModelInfo.from_model_cls(Glm5NextMTP).may_use_target_embed
+                        if draft_arch == "Glm5NextMTP"
+                        else True
+                    ),
+                ),
             )
             if draft_arch is not None
             else None
@@ -135,7 +145,8 @@ def test_spec_decode_pp_embedding_is_loaded_by_target(monkeypatch, pp_rank, draf
         # sharing check must reuse the embedding loaded by the target.
         draft_inner = nn.Module()
         draft_inner.embed_tokens = nn.Embedding(4, HIDDEN_SIZE)
-        eagle_utils.maybe_share_target_embed(SimpleNamespace(has_own_embed_tokens=False), draft_inner, target)
+        draft_has_own = Glm5NextMTP.has_own_embed_tokens if draft_arch == "Glm5NextMTP" else False
+        eagle_utils.maybe_share_target_embed(SimpleNamespace(has_own_embed_tokens=draft_has_own), draft_inner, target)
         assert draft_inner.embed_tokens is target.embed_tokens
 
 
