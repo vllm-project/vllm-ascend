@@ -656,6 +656,13 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
         return loaded_params
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        if name in ("embed.weight", "head.weight") and not self.rotation_path:
+            return False
+        if name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
+            return False
+        return self._remap_dspark_name(name) is None
+
     def _remap_dspark_name(self, name: str) -> str | None:
         if name.startswith("context_wkv_proj."):
             return f"model.{name}"
