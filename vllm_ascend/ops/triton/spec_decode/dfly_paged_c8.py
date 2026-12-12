@@ -8,7 +8,6 @@ import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
 # Bound the page table workspace in UB independently of QSFA's index alignment.
 _BLOCK_TABLE_TILE = 128
@@ -19,9 +18,6 @@ _QUANT_PER_TILE = 2
 _SPARSE_INDICES_ONLY = 0
 _MLA_ABSORB = 2
 _COMBINED_SCALE = 1
-_LATENT_DIM = 512
-_ROPE_DIM = 64
-_SCALES_PER_ROW = _LATENT_DIM // SFA_QSFA_TILE_SIZE
 
 
 # Keep the existing 256-column vector loop for target Top-K/table preparation.
@@ -104,34 +100,22 @@ def try_prepare_draft_c8_metadata(
     Snapshot [target_rows, K] and current page table [requests, P] may be
     strided. Active flags, source row IDs and anchors describe request slots.
     Only the first batch output rows are written, including graph padding;
-    all other inputs remain read-only. Return False without writing when
-    Triton or the input contract is unavailable, preserving the caller's
+    all other inputs remain read-only. Owned buffers follow the speculator's
+    allocation contract. Return False without writing when Triton, target
+    device compatibility or buffer capacity is unavailable, preserving the
     existing tensor fallback. Production dispatch selects this on NPU.
     """
     if not HAS_TRITON:
         return False
+    # The speculator owns typed contiguous output/control buffers. Only target
+    # metadata is external; retain its device gate and dynamic capacity checks.
+    capacity = min(indices.shape[0], table.shape[0], active.numel(), sources.numel(), anchors.numel())
     if (
-        indices.ndim != 3
-        or indices.dtype not in (torch.int32, torch.int64)
-        or not indices.is_contiguous()
-        or snapshot.ndim != 2
-        or snapshot.dtype not in (torch.int32, torch.int64)
-        or current.ndim != 2
-        or current.dtype not in (torch.int32, torch.int64)
-        or table.ndim != 2
-        or table.dtype != torch.int32
-        or not table.is_contiguous()
-        or not table.shape[1]
-        or not 0 < num_reqs <= batch <= min(indices.shape[0], table.shape[0])
-        or not indices.shape[1]
-        or window < 0
+        not 0 < num_reqs <= batch <= capacity
         or current.shape[0] < num_reqs
         or current.shape[1] < table.shape[1]
-        or active.dtype != torch.bool
-        or sources.dtype not in (torch.int32, torch.int64)
-        or anchors.dtype not in (torch.int32, torch.int64)
-        or any(t.device != indices.device for t in (snapshot, current, table, active, sources, anchors))
-        or any(t.ndim != 1 or t.numel() < batch or not t.is_contiguous() for t in (active, sources, anchors))
+        or current.device != indices.device
+        or snapshot.device != indices.device
         or indices.shape[-1] != snapshot.shape[1] + window + indices.shape[1]
     ):
         return False
@@ -341,25 +325,11 @@ def prepare_paged_c8_metadata(
     queries. Positions have dense query columns. Inputs are read-only;
     returned metadata owns fresh storage.
     """
-    if (
-        selected.ndim != 3
-        or any(t.dtype not in (torch.int32, torch.int64) for t in (selected, positions, block_table))
-        or any(t.device != selected.device for t in (positions, block_table))
-    ):
-        raise ValueError("Paged C8 metadata requires integer candidate positions and page tables on one device")
     batch, queries, candidates = selected.shape
-    if (
-        batch <= 0
-        or not 0 < queries <= block_size
-        or candidates <= queries
-        or index_alignment <= 0
-        or scratch_first_page < 0
-    ):
+    if batch <= 0 or not 0 < queries <= block_size or candidates <= queries or index_alignment <= 0:
         raise ValueError("Paged C8 metadata requires history candidates and draft queries that fit in one page")
-    if positions.shape != (batch, queries) or block_table.ndim != 2 or block_table.shape[0] != batch:
-        raise ValueError("Paged C8 positions and block tables must match the selected request batch")
-    if positions.stride(-1) != 1:
-        raise ValueError("Paged C8 query positions must be contiguous within each request")
+    # Positions/tables are views of speculator-owned buffers; their dtype,
+    # device and dense query columns follow the allocation contract.
     num_queries = batch * queries
     device = selected.device
     table_width = block_table.shape[1]
@@ -426,32 +396,10 @@ def merge_paged_c8_partitions(
     Statistics/sinks are FP32 and partition_live is bool; all inputs must be
     contiguous on one device and remain read-only.
     """
-    if context.ndim not in (3, 4) or (context.ndim == 4 and context.shape[1] != 1):
-        raise ValueError("Paged C8 merge requires QSFA context with a singleton query axis if present")
     partition_rows, heads, value_dim = context.shape[0], context.shape[-2], context.shape[-1]
-    stats_size = partition_rows * heads
-    if (
-        not partition_rows
-        or partition_rows % 2
-        or not heads
-        or not value_dim
-        or (value_dim & (value_dim - 1))
-        or maximum.numel() != stats_size
-        or sums.numel() != stats_size
-        or partition_live.numel() != partition_rows
-        or sinks.numel() != heads
-        or context.dtype not in (torch.float16, torch.bfloat16, torch.float32)
-        or maximum.dtype != torch.float32
-        or sums.dtype != torch.float32
-        or sinks.dtype != torch.float32
-        or partition_live.dtype != torch.bool
-        or any(t.device != context.device for t in (maximum, sums, partition_live, sinks))
-        or not all(tensor.is_contiguous() for tensor in (context, maximum, sums, partition_live, sinks))
-    ):
-        raise ValueError(
-            "Paged C8 merge requires matching contiguous QSFA partitions, FP32 statistics/sinks "
-            "and a bool partition mask on one device"
-        )
+    # The QSFA ABI supplies contiguous FP32 statistics on the context device.
+    if not partition_rows or partition_rows % 2 or not heads or not value_dim or (value_dim & (value_dim - 1)):
+        raise ValueError("Paged C8 merge requires complete partition pairs and a power-of-two value dimension")
     num_queries = partition_rows // 2
     out = context.new_empty((num_queries, heads, value_dim))
     _merge_attention_partitions_kernel[(triton.cdiv(num_queries * heads, _MERGE_ROWS_PER_PROGRAM),)](
@@ -492,28 +440,8 @@ def draft_paged_c8_attention(
     pages and every other input stay read-only. Query is [B*Q, H, 576], the
     cache has byte rows [capacity, 656], and the return is [B*Q, H, 512].
     """
-    if (
-        cache.ndim != 2
-        or cache.dtype != torch.uint8
-        or cache.shape[1] != C8_ROW_BYTES
-        or not cache.is_contiguous()
-        or payload.dtype not in (torch.int8, torch.float8_e4m3fn)
-        or not payload.is_contiguous()
-        or not scales.is_contiguous()
-        or scales.dtype != torch.float32
-        or rope.dtype != torch.bfloat16
-        or query.ndim != 3
-        or query.shape[-1] != _LATENT_DIM + _ROPE_DIM
-        or selected.ndim != 3
-        or query.shape[0] != selected.shape[0] * selected.shape[1]
-        or payload.numel() != query.shape[0] * _LATENT_DIM
-        or rope.shape != (query.shape[0], _ROPE_DIM)
-        or scales.numel() != query.shape[0] * _SCALES_PER_ROW
-        or any(t.device != query.device for t in (cache, payload, rope, scales, positions, selected, block_table, sink))
-    ):
-        raise ValueError(
-            "Paged C8 attention requires matching MLA queries, packed rows and quantizer outputs on one device"
-        )
+    # Geometry/dtypes come from the DFly constructor, quantizer and compact
+    # mirror allocator. Retain the dynamic scratch bound before any writes.
     batch = selected.shape[0]
     end_row = (scratch_first_page + batch) * block_size
     if scratch_first_page < 0 or end_row > cache.shape[0]:

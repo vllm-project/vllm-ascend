@@ -56,39 +56,57 @@ def test_matrix_wrappers_reject_mismatched_rows_before_launch(operator):
     assert hidden.eq(0).all() and other.eq(0).all()
 
 
-def test_paged_reader_rejects_unaligned_field_before_launch():
-    with pytest.raises(ValueError, match="aligned byte fields"):
-        draft_ops.gather_paged_field(
-            torch.zeros(64, C8_ROW_BYTES, dtype=torch.uint8), torch.tensor([0]), torch.tensor([0]), 64, 1, 5
-        )
-
-
 def test_compaction_rejects_a_different_candidate_width():
     with pytest.raises(ValueError, match="matching byte C8 rows"):
         draft_ops.compact_draft_c8_rows(torch.zeros(2, 7, C8_ROW_BYTES, dtype=torch.uint8), torch.zeros(2, 6).long())
 
 
-def test_partition_metadata_rejects_floating_point_positions():
-    with pytest.raises(ValueError, match="integer candidate positions"):
-        paged_ops.prepare_paged_c8_metadata(
-            torch.zeros(1, 6, 14, dtype=torch.int32),
-            torch.zeros(1, 6),
+@pytest.mark.parametrize("external", ["snapshot", "current"])
+def test_metadata_keeps_external_device_gate_without_writing(monkeypatch, external):
+    monkeypatch.setattr(paged_ops, "HAS_TRITON", True)
+    inputs = {"snapshot": torch.zeros(1, 4, dtype=torch.int64), "current": torch.zeros(1, 2, dtype=torch.int32)}
+    inputs[external] = inputs[external].to("meta")
+    indices = torch.full((2, 6, 10), -77, dtype=torch.int64)
+    table = torch.full((2, 2), -77, dtype=torch.int32)
+    assert not paged_ops.try_prepare_draft_c8_metadata(
+        inputs["snapshot"],
+        inputs["current"],
+        table,
+        indices,
+        torch.tensor([True, False]),
+        torch.zeros(2, dtype=torch.int64),
+        torch.zeros(2, dtype=torch.int64),
+        1,
+        2,
+        0,
+    )
+    assert table.eq(-77).all() and indices.eq(-77).all()
+
+
+@pytest.mark.parametrize("scratch_page", [-1, 1])
+def test_scratch_bounds_are_checked_before_the_writer(scratch_page):
+    cache = torch.full((64, C8_ROW_BYTES), 77, dtype=torch.uint8)
+
+    def write(*args):
+        raise AssertionError("scratch writer must not execute outside its allocation")
+
+    with pytest.raises(ValueError, match="scratch pages exceed"):
+        paged_ops.draft_paged_c8_attention(
+            torch.empty(6, 32, 576, dtype=torch.bfloat16),
+            cache,
             torch.zeros(1, 2, dtype=torch.int32),
             64,
-            3,
-            index_alignment=128,
+            scratch_page,
+            torch.empty(6, 1, 512, dtype=torch.float8_e4m3fn),
+            torch.empty(6, 64, dtype=torch.bfloat16),
+            torch.empty(6, 1, 4),
+            torch.zeros(1, 6, dtype=torch.int64),
+            torch.zeros(1, 6, 14, dtype=torch.int32),
+            torch.zeros(32),
+            0.1,
+            write_cache=write,
         )
-
-
-def test_merge_rejects_non_fp32_statistics_before_launch():
-    with pytest.raises(ValueError, match="matching contiguous QSFA"):
-        paged_ops.merge_paged_c8_partitions(
-            torch.zeros(4, 2, 16),
-            torch.zeros(4, 2, dtype=torch.float16),
-            torch.ones(4, 2),
-            torch.ones(4, dtype=torch.bool),
-            torch.zeros(2),
-        )
+    assert cache.eq(77).all()
 
 
 def make_planner(monkeypatch):
