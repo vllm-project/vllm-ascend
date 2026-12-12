@@ -87,6 +87,13 @@ def _update_indexer(indexer, hidden, positions, raw, compressed, starts, logical
     return query, group_cache
 
 
+def _select_top_groups(scores: torch.Tensor, count: int) -> torch.Tensor:
+    """Choose lower logical group IDs at the score cutoff."""
+    # Columns are already in logical group order. Stable sorting keeps that
+    # order for equal scores even when ACLGraph adds masked columns.
+    return scores.argsort(dim=-1, descending=True, stable=True)[..., :count].contiguous()
+
+
 def _selected_tokens(q, cache, table, query_pos, ratio, budget):
     visible = (query_pos + 1) // ratio
     group_count = int(visible[-1].item())
@@ -102,7 +109,7 @@ def _selected_tokens(q, cache, table, query_pos, ratio, budget):
     scores = scores.reshape(q.shape[0], q.shape[1], group_count).relu_().sum(dim=1)
     scores.masked_fill_(groups[None, :] >= visible[:, None], float("-inf"))
     count = budget // ratio
-    _, best = scores.topk(count, dim=1, sorted=False)
+    best = _select_top_groups(scores, count)
     complete = best[..., None] * ratio + torch.arange(ratio, device=q.device)
     complete = complete.flatten(1)
     tail = visible[:, None] * ratio + torch.arange(ratio - 1, device=q.device)
@@ -204,7 +211,7 @@ def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
     visible = (pos + 1) // ratio
     scores.masked_fill_(cols >= visible, float("-inf"))
     topk = budget // ratio
-    best = scores.topk(topk, sorted=False).indices
+    best = _select_top_groups(scores, topk)
     best = torch.where(visible <= topk, cols[:topk], best)
     offsets = torch.arange(ratio, device=pos.device)
     complete = (best[:, None] * ratio + offsets).flatten()

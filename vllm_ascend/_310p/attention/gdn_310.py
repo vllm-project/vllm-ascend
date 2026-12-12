@@ -20,6 +20,7 @@
 import torch
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -55,6 +56,8 @@ def _zero_padded_tokens(
 
 
 def _310p_get_state_dtype(self) -> tuple[torch.dtype, torch.dtype]:
+    if is_conv_state_dim_first():
+        raise NotImplementedError("310P GDN causal convolution requires VLLM_SSM_CONV_STATE_LAYOUT=SD.")
     conv_state_dtype, _ = _original_get_state_dtype(self)
     return conv_state_dtype, torch.float16
 
@@ -138,6 +141,15 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
         num_actual_tokens = attn_metadata.num_actual_tokens
         num_decodes = attn_metadata.num_decodes
         num_decode_tokens = attn_metadata.num_decode_tokens
+        num_prefills = attn_metadata.num_prefills
+        mixed_decode = getattr(attn_metadata, "mixed_decode_metadata_310", None)
+        if mixed_decode is not None:
+            num_decodes = num_decode_tokens = mixed_decode.num_decodes
+            num_prefills = mixed_decode.num_prefills
+            non_spec_token_indx = mixed_decode.token_indices
+            non_spec_query_start_loc = mixed_decode.query_start_loc
+            non_spec_state_indices_tensor = non_spec_state_indices_tensor.index_select(0, mixed_decode.state_rows)
+            has_initial_state = has_initial_state.index_select(0, mixed_decode.state_rows)
 
         if not enable_sp():
             mixed_qkv = mixed_qkv[:num_actual_tokens]
@@ -147,7 +159,7 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
         # 1. Convolution sequence transformation
         conv_weights = self.conv1d.weight.view(self.conv1d.weight.size(0), self.conv1d.weight.size(2)).transpose(0, 1)
         if spec_sequence_masks is not None:
-            if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
+            if num_prefills == 0 and num_decodes == 0:
                 mixed_qkv_spec = mixed_qkv
                 mixed_qkv_non_spec = None
             else:
@@ -162,7 +174,7 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
         if spec_sequence_masks is not None:
             spec_causal_conv1d_meta = attn_metadata.spec_decode_metadata.spec_causal_conv1d
             spec_query_start_loc_device = spec_causal_conv1d_meta.query_start_loc
-            uniform_spec_only = attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0
+            uniform_spec_only = num_prefills == 0 and num_decodes == 0
             # The final entry remains the runtime token count even when
             # graph metadata includes padded requests.
             spec_valid_tokens = spec_query_start_loc_device[-1]
@@ -212,7 +224,7 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
             )
 
         prefill_conv = None
-        if attn_metadata.num_prefills > 0:
+        if num_prefills > 0:
             assert mixed_qkv_non_spec is not None
             assert non_spec_query_start_loc is not None
             assert non_spec_state_indices_tensor is not None
@@ -240,9 +252,9 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
         query_prefill, key_prefill, value_prefill = self.rearrange_mixed_qkv(prefill_conv)
 
         g, beta = fused_gdn_gating_pytorch(self.A_log, a, b, self.dt_bias)
-        if attn_metadata.num_prefills > 0 or spec_sequence_masks is not None:
+        if num_prefills > 0 or spec_sequence_masks is not None:
             if spec_sequence_masks is not None:
-                if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
+                if num_prefills == 0 and num_decodes == 0:
                     g_spec = g
                     beta_spec = beta
                     g_non_spec = None
@@ -297,7 +309,7 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                 ssm_state_indices=non_spec_state_indices_tensor[:num_decodes],
                 use_qk_l2norm_in_kernel=True,
             )
-        if attn_metadata.num_prefills > 0:
+        if num_prefills > 0:
             assert g_non_spec is not None and beta_non_spec is not None
             initial_state = ssm_state[prefill_state_indices].contiguous()
             initial_state.masked_fill_(~prefill_has_initial_state.view(-1, 1, 1, 1), 0)

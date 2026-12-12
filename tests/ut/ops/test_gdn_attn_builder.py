@@ -2270,6 +2270,32 @@ def test_mixed_spec_prefill_chunk_metadata_preserves_single_token_count(
     )
 
 
+@pytest.mark.parametrize("prefill_first", [False, True])
+def test_310p_mixed_verify_decode_prefill_layout(prefill_first):
+    device = torch.device("cpu")
+    seq_lens = [64, 31, 7]
+    query_lens = [2, 1, 7]
+    if prefill_first:
+        seq_lens[1:] = reversed(seq_lens[1:])
+        query_lens[1:] = reversed(query_lens[1:])
+    common = create_common_attn_metadata(BatchSpec(seq_lens, query_lens), 16, device)
+    builder = _make_builder(
+        device=device, num_heads=32, num_speculative_tokens=1, builder_cls=GDNAttentionMetadataBuilder310
+    )
+    metadata = builder.build(
+        0,
+        common,
+        num_accepted_tokens=torch.tensor([1, 1, 1], dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.tensor([1, -1, -1], dtype=torch.int32),
+        num_actual_reqs=3,
+    )
+    layout = metadata.mixed_decode_metadata_310
+    assert (layout.num_decodes, layout.num_prefills) == (1, 1)
+    assert layout.query_start_loc.tolist() == [0, 1, 8]
+    assert layout.state_rows.tolist() == ([1, 0] if prefill_first else [0, 1])
+    assert layout.token_indices.tolist() == ([9, *range(2, 9)] if prefill_first else list(range(2, 10)))
+
+
 @pytest.mark.parametrize(
     ("seq_len", "expected_decodes", "expected_prefills"),
     [
