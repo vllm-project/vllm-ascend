@@ -4,9 +4,98 @@
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from vllm_ascend.models.qwen4_exp import qsa
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_step_lengths_optional_kernel_preserves_persistent_buffers(monkeypatch, fused):
+    import sys
+    from types import ModuleType
+
+    ops = ModuleType("vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton")
+    monkeypatch.setitem(sys.modules, ops.__name__, ops)
+
+    calls = []
+
+    def prepare(lengths, starts, compressed, residual, cumulative, requests, rows, ratio):
+        calls.append("fused")
+        compressed[:requests].copy_(lengths // ratio)
+        residual[:requests].copy_(lengths % ratio)
+        cumulative[: requests + 1].copy_(starts.clamp(max=rows))
+
+    if fused:
+        monkeypatch.setattr(ops, "prepare_qsa_lengths", prepare, raising=False)
+    else:
+        monkeypatch.delattr(ops, "prepare_qsa_lengths", raising=False)
+    layer = SimpleNamespace(
+        indexer=SimpleNamespace(
+            compressed_key_cache=SimpleNamespace(prefix="compressed"),
+            index_n_heads=2,
+            index_head_dim=128,
+            compress_ratio=4,
+        )
+    )
+    builder = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context={"main": layer}),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=4),
+        )
+    )
+    compressed = SimpleNamespace(
+        seq_lens=torch.tensor([0, 5, 11], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 3, 8], dtype=torch.int32),
+    )
+    metadata = {"main": SimpleNamespace(), "compressed": compressed}
+    method = qsa.AscendQSAMetadataBuilder.prepare_step_metadata
+    method(builder, metadata, ["main"], 5, set())
+    pointer = compressed.qsa_compressed_lengths.data_ptr()
+    torch.testing.assert_close(compressed.qsa_compressed_lengths[:3], torch.tensor([0, 1, 2], dtype=torch.int32))
+    torch.testing.assert_close(compressed.qsa_residual_lengths[:3], torch.tensor([0, 1, 3], dtype=torch.int32))
+    torch.testing.assert_close(compressed.qsa_cu_seqlens_q[:4], torch.tensor([0, 1, 3, 5], dtype=torch.int32))
+    method(builder, metadata, ["main"], 5, set())
+    assert compressed.qsa_compressed_lengths.data_ptr() == pointer
+    assert calls == (["fused", "fused"] if fused else [])
+
+
+def test_qsa_dispatch_only_clears_graph_padding(monkeypatch):
+    seen = []
+
+    def gbsa(*args, **kwargs):
+        output = args[8]
+        seen.append(output.clone())
+        output.fill_(7)
+        return output
+
+    monkeypatch.setattr(qsa, "qsa_gbsa_attention", gbsa)
+    impl = object.__new__(qsa.AscendQSAImpl)
+    layer = SimpleNamespace(
+        topk_indices_buffer=torch.zeros(4, 8, dtype=torch.int32),
+        indexer=SimpleNamespace(token_topk=4, compress_ratio=1),
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=2,
+        qsa_request_plan=None,
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+    )
+    output = torch.full((4, 1, 2), 3.0)
+
+    result = impl._dispatch_qsa(
+        layer,
+        torch.zeros(4, 1, 2),
+        (torch.zeros(1), torch.zeros(1)),
+        metadata,
+        output,
+        torch.zeros(4, dtype=torch.int32),
+        torch.arange(4),
+        torch.tensor([2], dtype=torch.int32),
+    )
+
+    torch.testing.assert_close(seen[0], torch.full_like(seen[0], 3.0))
+    torch.testing.assert_close(result[:2], torch.full_like(result[:2], 7.0))
+    torch.testing.assert_close(result[2:], torch.zeros_like(result[2:]))
 
 
 def test_qsa_restores_before_updates_and_opens_prefetch_after_updates(monkeypatch):
@@ -34,6 +123,7 @@ def test_qsa_restores_before_updates_and_opens_prefetch_after_updates(monkeypatc
     class Indexer:
         raw_key_cache = SimpleNamespace(prefix="raw")
         output_width = 4
+        skip_topk = False
 
         def __call__(self, *args, **kwargs):
             order.append("indexer_update")
@@ -41,6 +131,7 @@ def test_qsa_restores_before_updates_and_opens_prefetch_after_updates(monkeypatc
             return selected, None
 
     owner = SimpleNamespace(
+        _can_fuse_main_kv_store=lambda *args: False,
         layer_name="main",
         hisparse_cache=None,
         kv_cache=(torch.zeros(1), torch.zeros(1)),
@@ -58,3 +149,318 @@ def test_qsa_restores_before_updates_and_opens_prefetch_after_updates(monkeypatc
     assert saved[0][0] == "main"
     assert isinstance(saved[0][1], list)
     assert all(actual is expected for actual, expected in zip(saved[0][1], owner.kv_cache, strict=True))
+
+
+def test_unsupported_compression_ratio_preserves_normalize_and_store_order(monkeypatch):
+    layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(layer)
+    layer.compress_ratio = 8
+    layer._fused_norm_rope_eligible = lambda *args: len(args) == 2
+    raw_cache = torch.zeros(1, 8, 1, 128, dtype=torch.bfloat16)
+    compressed_cache = torch.zeros(1, 4, 1, 128, dtype=torch.bfloat16)
+    layer.raw_key_cache = SimpleNamespace(key_cache=raw_cache, rope_position_cache=None)
+    layer.compressed_key_cache = SimpleNamespace(kv_cache=compressed_cache)
+    layer.k_layernorm = SimpleNamespace(weight=torch.zeros(128, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.rotary_emb = SimpleNamespace(_match_cos_sin_cache_dtype=lambda _: torch.zeros(129, 64, dtype=torch.bfloat16))
+    metadata = SimpleNamespace(
+        num_actual_tokens=4,
+        logical_positions=torch.arange(4),
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+        token_to_req=torch.zeros(4, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4]),
+        slot_mapping=torch.tensor([-1, -1, -1, 0]),
+    )
+    seen = []
+
+    def compress(*args, **kwargs):
+        assert args[8] == 8
+        assert not kwargs
+        seen.append("compress")
+        return torch.zeros(1, 1, 128), torch.zeros(1, 1, 3)
+
+    monkeypatch.setattr(qsa, "_compress_qsa_groups", compress)
+    monkeypatch.setattr(
+        qsa,
+        "_store_qsa_cache_rows",
+        lambda cache, *args: seen.append("compressed-store" if cache is compressed_cache else "raw-store"),
+    )
+
+    def normalize(pooled, positions):
+        seen.append("normalize")
+        return pooled
+
+    layer.normalize_compressed_keys = normalize
+    layer._update_and_compress(torch.zeros(4, 1, 128, dtype=torch.bfloat16), torch.arange(4), metadata, metadata)
+    assert seen == ["compress", "normalize", "compressed-store", "raw-store"]
+
+
+def test_qsa_empty_batch_clears_all_output():
+    impl = object.__new__(qsa.AscendQSAImpl)
+    output = torch.full((4, 1, 2), float("nan"))
+    metadata = SimpleNamespace(num_actual_tokens=0, qsa_request_plan=None)
+    result = impl._dispatch_qsa(None, None, None, metadata, output, None, None, None)
+    torch.testing.assert_close(result, torch.zeros_like(result), rtol=0, atol=0)
+
+
+def test_qsa_unknown_plan_retains_zero_for_unwritten_rows(monkeypatch):
+    def dispatch(*args):
+        output = args[8]
+        output[0].fill_(7)
+        return output
+
+    monkeypatch.setattr(qsa, "dispatch_qsa_attention", dispatch)
+    impl = object.__new__(qsa.AscendQSAImpl)
+    output = torch.full((4, 1, 2), float("nan"))
+    layer = SimpleNamespace(
+        topk_indices_buffer=torch.zeros(4, 8, dtype=torch.int32),
+        indexer=SimpleNamespace(token_topk=4, compress_ratio=1),
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=2, qsa_request_plan=SimpleNamespace(), block_table=torch.zeros(1, 1, dtype=torch.int32)
+    )
+    result = impl._dispatch_qsa(
+        layer,
+        torch.zeros_like(output),
+        (torch.zeros(1), torch.zeros(1)),
+        metadata,
+        output,
+        torch.zeros(4, dtype=torch.int32),
+        torch.arange(4),
+        torch.tensor([2], dtype=torch.int32),
+    )
+    torch.testing.assert_close(result[0], torch.full_like(result[0], 7), rtol=0, atol=0)
+    torch.testing.assert_close(result[1:], torch.zeros_like(result[1:]), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("heads", [1, 2, 4])
+def test_main_store_flattens_dense_local_heads_without_copy(monkeypatch, heads):
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    payload = torch.zeros(5, 2, heads, 8, dtype=torch.bfloat16)
+    key, value = payload[:, 0], payload[:, 1]
+    cache = torch.zeros(2, 8, 1, heads * 8, dtype=torch.bfloat16)
+    eligible = qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store
+    assert eligible(key, value, cache, 5, False)
+    assert key.flatten(1).untyped_storage().data_ptr() == key.untyped_storage().data_ptr()
+    assert not eligible(key, value, cache, 5, True)
+    if heads > 1:
+        assert not eligible(key, value, cache[..., :8], 5, False)
+
+
+def test_main_store_rejects_non_dense_head_storage(monkeypatch):
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    key = torch.zeros(5, 2, 16, dtype=torch.bfloat16)[..., ::2]
+    cache = torch.zeros(2, 8, 1, 16, dtype=torch.bfloat16)
+    assert not qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store(key, key, cache, 5, False)
+
+
+@pytest.mark.parametrize("position_dims", [1, 2])
+def test_canonical_text_positions_keep_compressed_cache_fused(monkeypatch, position_dims):
+    layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(layer)
+    layer.compress_ratio = 4
+    layer._fused_norm_rope_eligible = lambda *args: True
+    raw = torch.zeros(2, 8, 1, 128, dtype=torch.bfloat16)
+    rope = torch.zeros(2, 8, 1, 3, dtype=torch.int64)
+    layer.raw_key_cache = SimpleNamespace(key_cache=raw, rope_position_cache=rope)
+    compressed = torch.zeros(2, 8, 1, 128, dtype=torch.bfloat16)
+    layer.compressed_key_cache = SimpleNamespace(kv_cache=compressed)
+    layer.k_layernorm = SimpleNamespace(weight=torch.zeros(128, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.rotary_emb = SimpleNamespace(_match_cos_sin_cache_dtype=lambda _: torch.zeros(32, 64))
+    metadata = SimpleNamespace(
+        num_actual_tokens=4,
+        logical_positions=torch.arange(4),
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+        token_to_req=torch.zeros(4, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4]),
+        slot_mapping=torch.tensor([-1, -1, -1, 0]),
+    )
+    calls = []
+
+    def fused(*args, **kwargs):
+        assert args[12] is compressed
+        calls.append("compress")
+        return True
+
+    monkeypatch.setattr(qsa, "try_qsa_compress_groups_norm_rope_store", fused)
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    monkeypatch.setattr(qsa, "qsa_store_key_position_rows_fused", lambda *args: calls.extend(("store", "store")))
+    monkeypatch.setattr(qsa, "_store_qsa_cache_rows", lambda *args: calls.append("store"))
+    layer.normalize_compressed_keys = lambda *args: pytest.fail("Supported text compression decomposed")
+    positions = torch.arange(4)
+    if position_dims == 2:
+        positions = positions.repeat(3, 1)
+    layer._update_and_compress(torch.zeros(4, 1, 128, dtype=torch.bfloat16), positions, metadata, metadata)
+    assert calls == ["compress", "store", "store"]
+
+
+@pytest.mark.parametrize("heads", [1, 2, 4])
+def test_joint_store_view_preserves_descriptor_storage_and_strides(monkeypatch, heads):
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    # Multiple owners share each descriptor block; keep the noncompact block
+    # stride and nonzero value-cache offset when flattening the head dimension.
+    storage = torch.zeros(3, 2, 128, heads, 16, dtype=torch.bfloat16)
+    key_cache, value_cache = storage[:, 0], storage[:, 1]
+    key_view = qsa._qsa_cache_store_view(key_cache)
+    value_view = qsa._qsa_cache_store_view(value_cache)
+    for original, view in [(key_cache, key_view), (value_cache, value_view)]:
+        assert view.shape == (3, 128, 1, heads * 16)
+        assert view.untyped_storage().data_ptr() == original.untyped_storage().data_ptr()
+        assert view.storage_offset() == original.storage_offset()
+        assert view.stride(0) == original.stride(0)
+        assert view.stride(1) == original.stride(1)
+    rows = torch.zeros(4, heads, 16, dtype=torch.bfloat16)
+    assert qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store(rows, rows, key_view, 4, False)
+
+
+def test_joint_store_view_leaves_non_dense_heads_on_fallback():
+    cache = torch.zeros(3, 2, 128, 16).transpose(1, 2)
+    assert cache.shape == (3, 128, 2, 16)
+    assert qsa._qsa_cache_store_view(cache) is cache
+
+
+@pytest.mark.parametrize("heads", [1, 2, 4])
+def test_joint_store_view_leaves_hnd_on_fallback(monkeypatch, heads):
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    storage = torch.zeros(3, 2, heads, 128, 16, dtype=torch.bfloat16)
+    key_cache, value_cache = storage[:, 0], storage[:, 1]
+    assert qsa._qsa_cache_store_view(key_cache) is key_cache
+    assert qsa._qsa_cache_store_view(value_cache) is value_cache
+    rows = torch.zeros(4, heads, 16, dtype=torch.bfloat16)
+    assert not qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store(rows, rows, key_cache, 4, False)
+
+
+def test_idle_pcp_rank_writes_gathered_global_kv(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    monkeypatch.setattr(qsa, "_allow_qsa_source_row_map", lambda _: False)
+    slots = torch.tensor([3, 7])
+    context = SimpleNamespace(local_num_tokens=0, hidden_restore_idx=torch.arange(2))
+    main = SimpleNamespace(num_actual_tokens=0, slot_mapping=slots)
+    raw = SimpleNamespace(
+        num_actual_tokens=0,
+        pcp_context=context,
+        token_to_req=torch.empty(0, dtype=torch.int32),
+        logical_positions=torch.empty(0, dtype=torch.int64),
+        seq_lens=torch.tensor([2]),
+    )
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"main": main, "raw": raw}))
+    gathered = torch.arange(8, dtype=torch.float32).view(2, 2, 1, 2) + 1
+    monkeypatch.setattr(qsa, "get_pcp_group", lambda: object())
+    monkeypatch.setattr(qsa, "all_gather_async", lambda *_a, **_kw: (gathered, None))
+    monkeypatch.setattr(qsa, "wait_for_kv_layer_from_connector", lambda _: None)
+    monkeypatch.setattr(qsa, "maybe_save_kv_layer_to_connector", lambda *_: None)
+    caches = (torch.zeros(1, 128, 1, 2), torch.zeros(1, 128, 1, 2))
+
+    def store(cache, mapping, rows):
+        cache[0, mapping] = rows
+
+    monkeypatch.setattr(qsa, "qsa_store_cache_rows_fused", store)
+    indexer = Mock(return_value=(torch.empty(0, 4, dtype=torch.int32), None))
+    indexer.raw_key_cache = SimpleNamespace(prefix="raw")
+    indexer.output_width, indexer.skip_topk = 4, False
+    owner = SimpleNamespace(
+        layer_name="main",
+        hisparse_cache=None,
+        indexer=indexer,
+        kv_cache=caches,
+        topk_indices_buffer=torch.empty(0, 4, dtype=torch.int32),
+        _can_fuse_main_kv_store=qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store,
+        impl=qsa.AscendQSAImpl(1, 2, 1, 1, "auto"),
+    )
+    empty = torch.empty(0, 1, 2)
+    qsa.AscendQwen4ExpQSAAttention._run_qsa(owner, empty, torch.empty(0), empty, empty, empty, empty)
+    for i, cache in enumerate(caches):
+        torch.testing.assert_close(cache[0, slots], gathered[:, i])
+        assert torch.count_nonzero(cache) == 4
+    assert indexer.call_args.kwargs["main_key"] is None
+
+
+@pytest.mark.parametrize("position_dims", [1, 2])
+def test_standalone_compression_retains_existing_fused_store(monkeypatch, position_dims):
+    from unittest.mock import Mock
+
+    layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(layer)
+    layer.compress_ratio, layer.index_head_dim = 4, 128
+    raw = torch.zeros(1, 8, 1, 128, dtype=torch.bfloat16)
+    rope = torch.zeros(1, 8, 1, 3, dtype=torch.int64)
+    compressed = torch.zeros(1, 128, 1, 128, dtype=torch.bfloat16)
+    layer.raw_key_cache = SimpleNamespace(key_cache=raw, rope_position_cache=rope)
+    layer.compressed_key_cache = SimpleNamespace(kv_cache=compressed)
+    layer.k_layernorm = SimpleNamespace(weight=torch.ones(128, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.rotary_emb = SimpleNamespace(
+        rotary_dim=64,
+        is_neox_style=True,
+        mrope_interleaved=True,
+        mrope_section=[11, 11, 10],
+        _match_cos_sin_cache_dtype=lambda _: torch.zeros(32, 64, dtype=torch.bfloat16),
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=4,
+        logical_positions=torch.arange(4),
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+        token_to_req=torch.zeros(4, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4]),
+        slot_mapping=torch.tensor([-1, -1, -1, 0]),
+    )
+    events = []
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: False)
+    monkeypatch.setattr(
+        qsa,
+        "try_qsa_compress_groups_norm_rope_store",
+        lambda *_a, **_kw: pytest.fail("Optional cache kernel launched without the hardware capability"),
+    )
+    fused = Mock(side_effect=lambda *_a, **_kw: events.append("fused"))
+    monkeypatch.setattr(qsa, "qsa_compress_groups_with_ratio_fused", fused)
+    monkeypatch.setattr(qsa, "_store_qsa_cache_rows", lambda *_a: events.append("ring"))
+    layer.normalize_compressed_keys = Mock(side_effect=AssertionError("unnecessary decomposition"))
+    positions = torch.arange(4)
+    if position_dims == 2:
+        positions = positions.repeat(3, 1)
+    layer._update_and_compress(torch.zeros(4, 1, 128, dtype=torch.bfloat16), positions, metadata, metadata)
+    assert events == ["fused", "ring", "ring"]
+    assert fused.call_args.kwargs["compressed_cache"] is compressed
+    layer.normalize_compressed_keys.assert_not_called()
+
+
+@pytest.mark.parametrize("selection_width", [259, 131])
+def test_step_metadata_prepares_new_union_contract_with_shared_lengths(selection_width):
+    from unittest.mock import Mock
+
+    from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan
+
+    layer = SimpleNamespace(
+        indexer=SimpleNamespace(
+            compressed_key_cache=SimpleNamespace(prefix="compressed"),
+            index_n_heads=2,
+            index_head_dim=128,
+            compress_ratio=4,
+            token_topk=1024,
+        ),
+        topk_indices_buffer=torch.empty(2, selection_width, dtype=torch.int32),
+    )
+    builder = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context={"main": layer}),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=4),
+        ),
+        _prepare_request_layout=Mock(),
+    )
+    plan = build_qsa_request_plan(torch.tensor([0, 2]), 2, torch.tensor([True]))
+    main = SimpleNamespace(qsa_request_plan=plan, block_table=torch.zeros(1, 2, dtype=torch.int32))
+    compressed = SimpleNamespace(
+        seq_lens=torch.tensor([9], dtype=torch.int32), query_start_loc=torch.tensor([0, 2], dtype=torch.int32)
+    )
+    prepared_ids: set[int] = set()
+    qsa.AscendQSAMetadataBuilder.prepare_step_metadata(
+        builder, {"main": main, "compressed": compressed}, ["main"], 2, prepared_ids
+    )
+    prepared = main.qsa_request_plan.prepared_union_batches[0]
+    torch.testing.assert_close(prepared.sparse_counts, torch.full((1, 2), selection_width - 3, dtype=torch.int32))
+    torch.testing.assert_close(prepared.cu_q, torch.tensor([0, 2], dtype=torch.int64))
+    assert prepared.fixed_q_length == 2 and prepared.fixed_kv_length == 9
+    torch.testing.assert_close(compressed.qsa_compressed_lengths[:1], torch.tensor([2], dtype=torch.int32))
+    torch.testing.assert_close(compressed.qsa_residual_lengths[:1], torch.tensor([1], dtype=torch.int32))
+    assert id(main) in prepared_ids
+    builder._prepare_request_layout.assert_called_once()
