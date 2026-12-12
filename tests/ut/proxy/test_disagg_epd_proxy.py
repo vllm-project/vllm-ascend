@@ -999,6 +999,9 @@ class _FakeRequest:
     async def json(self):
         return self._payload
 
+    async def receive(self):
+        await asyncio.Event().wait()
+
 
 class _UnstartedStream:
     """Async iterator that records whether it was ever iterated or closed."""
@@ -1105,6 +1108,126 @@ def test_tracked_streaming_response_releases_on_cancellation():
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(response(_asgi_scope(), receive, send))
     assert stats.inflight == 0
+
+
+@pytest.mark.parametrize("body", [b"", b"{", b"\xff", b"null", b"[]", b'"text"', b"1"])
+def test_invalid_chat_body_returns_400_before_dispatch(monkeypatch, body):
+    monkeypatch.setattr(proxy.app.state, "p_urls", [PREFILL_URL])
+    session = FakeSession([])
+    for name in ("encode_session", "prefill_session", "decode_session"):
+        monkeypatch.setattr(proxy, name, session)
+    response = TestClient(proxy.app).post(
+        "/v1/chat/completions", content=body, headers={"content-type": "application/json"}
+    )
+    assert response.status_code == 400
+    assert not session.calls
+    assert proxy.app.state.stats.inflight == 0
+
+
+@pytest.mark.parametrize("separate_prefill,waiting_stage", [(False, "encode"), (True, "encode"), (True, "prefill")])
+def test_non_stream_disconnect_stops_before_next_stage(monkeypatch, separate_prefill, waiting_stage):
+    async def check():
+        started = asyncio.Event()
+        body_read = False
+        sent = []
+
+        class WaitingResponse(FakeResponse):
+            async def read(self):
+                started.set()
+                await asyncio.Event().wait()
+
+        async def receive():
+            nonlocal body_read
+            if not body_read:
+                body_read = True
+                return {"type": "http.request", "body": json.dumps(_image_request()).encode(), "more_body": False}
+            await started.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+
+        waiting = WaitingResponse()
+        encode = FakeSession([waiting if waiting_stage == "encode" else FakeResponse()])
+        prefill = FakeSession([waiting] if waiting_stage == "prefill" else [])
+        decode = FakeSession([])
+        monkeypatch.setattr(proxy.app.state, "p_urls", [PREFILL_URL] if separate_prefill else [])
+        monkeypatch.setattr(proxy, "encode_session", encode)
+        monkeypatch.setattr(proxy, "prefill_session", prefill)
+        monkeypatch.setattr(proxy, "decode_session", decode)
+        await asyncio.wait_for(proxy.app(_asgi_scope("2.3"), receive, send), timeout=2)
+        assert [m["status"] for m in sent if m["type"] == "http.response.start"] == [499]
+        assert waiting.released
+        assert len(encode.calls) == 1
+        assert len(prefill.calls) == (1 if waiting_stage == "prefill" else 0)
+        assert not decode.calls
+        stats = proxy.app.state.stats
+        assert stats.inflight == 0
+        assert stats.stage_requests[(waiting_stage, "cancelled")] == 1
+        assert not stats.retries
+
+    asyncio.run(check())
+
+
+def test_non_stream_disconnect_wins_race_with_encoder_response(monkeypatch):
+    async def check():
+        started, ready = asyncio.Event(), asyncio.Event()
+
+        class EncoderResponse(FakeResponse):
+            async def read(self):
+                started.set()
+                await ready.wait()
+                return b"{}"
+
+        class DisconnectingRequest(_FakeRequest):
+            async def receive(self):
+                await started.wait()
+                ready.set()
+                return {"type": "http.disconnect"}
+
+        downstream = FakeSession([])
+        monkeypatch.setattr(proxy.app.state, "p_urls", [PREFILL_URL])
+        monkeypatch.setattr(proxy, "encode_session", FakeSession([EncoderResponse()]))
+        monkeypatch.setattr(proxy, "prefill_session", downstream)
+        monkeypatch.setattr(proxy, "decode_session", downstream)
+        with pytest.raises(proxy.HTTPException) as error:
+            await asyncio.wait_for(proxy.chat_completions(DisconnectingRequest(_image_request())), timeout=2)
+        assert error.value.status_code == 499
+        assert not downstream.calls
+        assert proxy.app.state.stats.inflight == 0
+
+    asyncio.run(check())
+
+
+def test_non_stream_shutdown_cancels_forwarding_and_disconnect_listener(monkeypatch):
+    async def check():
+        listening, stopped = asyncio.Event(), asyncio.Event()
+        waiting = asyncio.Event()
+
+        class ConnectedRequest(_FakeRequest):
+            async def receive(self):
+                listening.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+
+        class EncoderResponse(FakeResponse):
+            async def read(self):
+                waiting.set()
+                await asyncio.Event().wait()
+
+        response = EncoderResponse()
+        monkeypatch.setattr(proxy, "encode_session", FakeSession([response]))
+        task = asyncio.create_task(proxy.chat_completions(ConnectedRequest(_image_request())))
+        await asyncio.wait_for(asyncio.gather(listening.wait(), waiting.wait()), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert response.released and stopped.is_set()
+        assert proxy.app.state.stats.inflight == 0
+
+    asyncio.run(check())
 
 
 def test_chat_handler_non_stream_releases_inflight(monkeypatch):

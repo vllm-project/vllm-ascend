@@ -328,6 +328,9 @@ async def _post_stage(
         ) as resp:
             status = resp.status
             body = await resp.read()
+    except asyncio.CancelledError:
+        stats.record_stage(stage, "cancelled", time.perf_counter() - started)
+        raise
     except HTTPException:
         stats.record_stage(stage, "error", time.perf_counter() - started)
         raise
@@ -896,13 +899,47 @@ class _TrackedStreamingResponse(StreamingResponse):
 ###############################################################################
 
 
+async def _forward_non_stream_while_connected(
+    request: Request, req_data: dict, req_id: str, p_url: str | None, d_url: str
+) -> dict:
+    # The complete body has already been read. A non-streaming response
+    # otherwise never observes a disconnect while E, P or D is pending.
+    forwarding = asyncio.create_task(forward_non_stream(req_data, req_id, p_url, d_url))
+
+    async def wait_for_disconnect() -> None:
+        while True:
+            message = await request.receive()
+            if message["type"] == "http.disconnect":
+                # Stop before an E/P response ready on this same loop turn
+                # can advance the request to the next stage.
+                forwarding.cancel()
+                return
+
+    disconnected = asyncio.create_task(wait_for_disconnect())
+    try:
+        return await forwarding
+    except asyncio.CancelledError:
+        if not disconnected.done():
+            raise
+        disconnected.result()
+        raise HTTPException(status_code=499, detail="Client disconnected") from None
+    finally:
+        disconnected.cancel()
+        await asyncio.gather(disconnected, return_exceptions=True)
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     stats = _get_stats()
     stats.inflight += 1
     streaming_handed_off = False
     try:
-        req_data = await request.json()
+        try:
+            req_data = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
+        if not isinstance(req_data, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
         req_id = request.headers.get("x-request-id", str(uuid.uuid4()))
 
         p_url = random.choice(app.state.p_urls) if app.state.p_urls else None
@@ -923,7 +960,7 @@ async def chat_completions(request: Request):
             # The tracked response releases the gauge at the ASGI boundary.
             streaming_handed_off = True
             return response
-        result = await forward_non_stream(req_data, req_id, p_url, d_url)
+        result = await _forward_non_stream_while_connected(request, req_data, req_id, p_url, d_url)
         return JSONResponse(content=result)
 
     except HTTPException:

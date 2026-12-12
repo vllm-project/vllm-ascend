@@ -275,6 +275,23 @@ def assert_routing_released(routing):
         assert peer.active_tokens == peer.active_kv_cache == 0
 
 
+@pytest.mark.parametrize("api", ["chat/completions", "completions", "metaserver"])
+@pytest.mark.parametrize("body", [b"", b"{", b"\xff", b"null", b"[]", b'"text"', b"1"])
+def test_invalid_body_returns_400_before_dispatch(http_routing, api, body):
+    async def check():
+        handler = Mock(side_effect=AssertionError("unexpected dispatch"))
+        async with (
+            http_routing(handler) as routing,
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client,
+        ):
+            response = await client.post(f"/v1/{api}", content=body, headers={"content-type": "application/json"})
+            assert response.status_code == 400
+            handler.assert_not_called()
+            assert_routing_released(routing)
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize("stage", ["encode", "decode"])
 def test_unresponsive_upstream_times_out_without_replay(monkeypatch, stage):
     async def check():

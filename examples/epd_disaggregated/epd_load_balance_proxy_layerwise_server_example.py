@@ -777,8 +777,18 @@ def _validate_single_handoff(api: str, payload: dict) -> None:
             raise HTTPException(status_code=400, detail="Separate P and D require a single prompt")
 
 
+async def _read_json_object(request: Request) -> dict:
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+    return payload
+
+
 async def _handle_completions(api: str, request: Request):
-    req_data = await request.json()
+    req_data = await _read_json_object(request)
     if not proxy_state.pds:
         _validate_single_handoff(api, req_data)
     req_body = await request.body()
@@ -930,7 +940,7 @@ async def _dispatch_prefill(pending: PendingPrefill, params: dict) -> None:
 
 @app.post("/v1/metaserver")
 async def metaserver(request: Request):
-    params = await request.json()
+    params = await _read_json_object(request)
     pending = proxy_state.req_data_dict.get(params.get("request_id"))
     if pending is None:
         raise HTTPException(status_code=404, detail="No active decode request for this callback")
