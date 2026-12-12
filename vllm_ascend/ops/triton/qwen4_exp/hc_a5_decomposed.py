@@ -97,7 +97,7 @@ def _grouped_gemma_rmsnorm_ubgamma_kernel(
     w = tl.load(w_ptr + col_offs).to(tl.float32)
 
     for row in range(row_start, M, row_step):
-        r64 = row.to(tl.int64)
+        r64 = tl.cast(row, tl.int64)
         x = tl.load(x_ptr + r64 * stride_x + col_offs).to(tl.float32)
         rrms = tl.rsqrt(tl.sum(x * x, axis=0) / H + EPS)
         y = x * rrms
@@ -136,7 +136,7 @@ def _hc_combine_final_norm_ubgamma_kernel(
     w = tl.load(w_ptr + col_offs).to(tl.float32)
 
     for row in range(row_start, M, row_step):
-        r64 = row.to(tl.int64)
+        r64 = tl.cast(row, tl.int64)
         res = tl.load(res_ptr + r64 * stride_res + col_offs).to(tl.float32)
         blk = tl.load(blk_ptr + r64 * stride_blk + offs).to(tl.float32)
         if HAS_INJ:
@@ -174,7 +174,7 @@ def _hc_silu_and_inj_1d_kernel(
     h_offs = tl.arange(0, HC)
     inv_hc = 1.0 / HC
     for row in range(pid, M, n_progs):
-        r64 = row.to(tl.int64)
+        r64 = tl.cast(row, tl.int64)
         x = tl.load(in_ptr + r64 * stride_in + r_offs).to(tl.float32) * inv_hc
         y = x * tl.sigmoid(x)
         tl.store(low_out_ptr + r64 * stride_low + r_offs, y.to(low_out_ptr.dtype.element_ty))
