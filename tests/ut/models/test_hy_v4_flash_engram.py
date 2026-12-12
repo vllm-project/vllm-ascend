@@ -496,6 +496,62 @@ def test_int8_storage_loads_group_scales_and_matches_cpu_lookup(monkeypatch):
     torch.testing.assert_close(embedding.prefetch_rows(hashes), expected.view(3, 1, 4), rtol=0, atol=0)
 
 
+def test_dummy_graph_inputs_clear_replayed_rows_without_reallocating():
+    state = runtime.FlashModelState.__new__(runtime.FlashModelState)
+    state.model = NS(token_lookback_depth=2)
+    state.device = torch.device("cpu")
+    state._decode_optimizations, state._graph_decode = False, True
+    state._graph_hashes = torch.full((2, 8, 4), 17, dtype=torch.int32)
+    state._graph_rows = (torch.full((8, 4, 3), 17.0), torch.full((8, 2, 3), 17.0))
+    pointers = [x.data_ptr() for x in (state._graph_hashes, *state._graph_rows)]
+    batch = NS(is_dummy=True, num_reqs=2, num_reqs_after_padding=2, num_tokens_after_padding=8)
+    for count in (8, 3):
+        state._graph_hashes.fill_(17)
+        for row in state._graph_rows:
+            row.fill_(17)
+        batch.num_tokens_after_padding = count
+        result = state.prepare_engram_inputs(batch, None)
+        hashes, rows = result["prepared_engram"]
+        assert hashes.shape == (2, count, 4) and torch.all(hashes == -1)
+        assert all(row.shape[0] == count and not row.any() for row in rows)
+        assert [x.data_ptr() for x in (hashes, *rows)] == pointers
+        assert torch.all(state._graph_hashes[:, count:] == 17)
+        assert all(torch.all(row[count:] == 17) for row in state._graph_rows)
+    state._graph_decode = False
+    result = state.prepare_engram_inputs(batch, None)
+    assert result["lookback_token_ids"].tolist() == [[-1, -1], [-1, -1]]
+    state.model.token_lookback_depth = 0
+    assert state.prepare_engram_inputs(batch, None) == {}
+
+
+@pytest.mark.parametrize(
+    "dummy,tokens,mapping,starts,expected",
+    [
+        (False, 3, [1, 0], [0, 1, 3], True),
+        (False, 12, [1, 0], [0, 6, 12], True),
+        (True, 3, [1, 0], [0, 1, 3], False),
+        (False, 0, [1, 0], [0, 0, 0], False),
+        (False, 3, [1, 0, 0], [0, 1, 3], False),
+        (False, 3, [[1, 0]], [0, 1, 3], False),
+        (False, 8, [1, 0], [0, 1, 8], False),
+        (False, 3, [1, 0], [0, 3, 2], False),
+    ],
+)
+def test_rope_hash_fusion_requires_matching_live_request_layout(dummy, tokens, mapping, starts, expected):
+    state = runtime.FlashModelState.__new__(runtime.FlashModelState)
+    state._decode_optimizations, state._graph_decode = True, True
+    state._graph_hashes = torch.empty(2, 16, 4, dtype=torch.int32)
+    state.model, state.rope_state = NS(token_lookback_depth=2), object()
+    batch = NS(
+        is_dummy=dummy,
+        num_reqs=2,
+        num_tokens_after_padding=tokens,
+        idx_mapping=torch.tensor(mapping),
+        query_start_loc_np=np.array(starts),
+    )
+    assert state._can_fuse_rope_hash(batch) == expected
+
+
 @pytest.mark.parametrize("buffer_cls", [engram.ReadOnlyHostUvaBuffer, engram.ReadOnlySharedUvaBuffer])
 def test_readonly_registration_is_private_to_hy4_instance(buffer_cls):
     register = Mock(return_value=17)

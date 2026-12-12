@@ -895,6 +895,28 @@ def test_packed_cache_uses_upstream_views_and_preserves_overlays(monkeypatch, dt
         assert view.data_ptr() == storage.data_ptr() + 16 + offset
     views["c"][1].fill_(2)
     assert torch.all(views["a"][1] == 2) and not torch.any(views["b"])
+    runtime_groups = [
+        SimpleNamespace(
+            kv_cache_spec=full,
+            backend=attention_backend.FlashAttentionBackend,
+            layer_names=["a", "b"],
+            kv_cache_group_id=0,
+            kernel_block_size=4,
+        ),
+        SimpleNamespace(
+            kv_cache_spec=sliding,
+            backend=attention_backend.FlashAttentionBackend,
+            layer_names=["c"],
+            kv_cache_group_id=1,
+            kernel_block_size=4,
+        ),
+    ]
+    reshaped = attn_utils._reshape_kv_cache_v2(runtime_groups, views, "auto", [4, 4], {}, config)
+    for name in specs:
+        assert reshaped[name].data_ptr() == views[name].data_ptr()
+        assert reshaped[name].shape == views[name].shape and reshaped[name].dtype == dtype
+    reshaped["a"][0].fill_(7)
+    assert torch.all(reshaped["c"][0] == 7) and not torch.any(reshaped["b"])
 
     for layers, message in [(["a"], "duplicate"), (["unknown"], "Unexpected"), (["c", "c"], "duplicate")]:
         descriptors[1].layers = layers

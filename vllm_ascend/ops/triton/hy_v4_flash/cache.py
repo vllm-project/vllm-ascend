@@ -562,12 +562,25 @@ def _compact_c8_positions_and_mask(
 ):
     row = tl.program_id(0)
     col = tl.arange(0, block)
-    value = tl.load(positions + row * input_stride + col, col < candidates, -1)
-    valid = (col < candidates) & (value >= 0)
-    destination = tl.cumsum(valid.to(tl.int32), 0) - 1
-    count = tl.sum(valid.to(tl.int32), 0)
-    tl.store(output + row * candidates + col, -1, (col < candidates) & (col >= count))
-    tl.store(output + row * candidates + destination, value, valid)
+    if block > 2048:
+        # A full 8192-element scan exceeds the A5 UB limit. Keep the same
+        # stable packing and launch count with bounded per-program scans.
+        count = 0
+        for tile in range(tl.cdiv(candidates, 2048)):
+            lane = tile * 2048 + tl.arange(0, 2048)
+            value = tl.load(positions + row * input_stride + lane, lane < candidates, -1)
+            valid = (lane < candidates) & (value >= 0)
+            destination = count + tl.cumsum(valid.to(tl.int32), 0) - 1
+            tl.store(output + row * candidates + destination, value, valid)
+            count += tl.sum(valid.to(tl.int32), 0)
+        tl.store(output + row * candidates + col, -1, (col < candidates) & (col >= count))
+    else:
+        value = tl.load(positions + row * input_stride + col, col < candidates, -1)
+        valid = (col < candidates) & (value >= 0)
+        destination = tl.cumsum(valid.to(tl.int32), 0) - 1
+        count = tl.sum(valid.to(tl.int32), 0)
+        tl.store(output + row * candidates + col, -1, (col < candidates) & (col >= count))
+        tl.store(output + row * candidates + destination, value, valid)
     tl.store(mask + row * candidates + col, col >= count, col < candidates)
 
 
