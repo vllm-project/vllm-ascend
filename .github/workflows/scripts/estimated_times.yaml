@@ -208,6 +208,7 @@ estimated_times:
   # Two independent PD server starts, including graph capture.
   tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py: 900
   tests/e2e/pull_request/one_card/test_attention_v1_precision.py: 200
+  tests/e2e/pull_request/one_card/test_shared_prefix_decode.py: 30
   tests/e2e/pull_request/one_card/test_mla_precision.py: 130
   tests/e2e/pull_request/one_card/test_sfa_v1_precision.py: 80
   tests/e2e/pull_request/one_card/test_eplb_map_to_physical_npu.py: 50
