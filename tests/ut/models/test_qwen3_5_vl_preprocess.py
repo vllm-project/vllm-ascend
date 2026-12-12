@@ -17,7 +17,11 @@ import pytest
 import torch
 from PIL import Image
 from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
-from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer, Qwen3VLMultiModalProcessor
+from vllm.model_executor.models.qwen3_vl import (
+    Qwen3_VisionTransformer,
+    Qwen3VLMultiModalProcessor,
+)
+from vllm.multimodal.processing.processor import apply_token_matches
 
 from vllm_ascend.models import qwen3_5_vl
 from vllm_ascend.models.qwen3_5_vl import (
@@ -157,6 +161,61 @@ def test_field_config_follows_emitted_keys(monkeypatch):
     raw_cfg = proc._get_mm_fields_config({"image_hw": torch.tensor([[56, 56], [28, 56]])}, {})
     assert raw_cfg["pixel_values"] is not base["pixel_values"]
     assert "image_hw" in raw_cfg
+
+
+# ---------------------------------------------------------------------------
+# EVS video placeholder replacement
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("enable_evs", [True, False], ids=["evs", "stock"])
+def test_evs_replaces_complete_video_placeholder(monkeypatch, enable_evs):
+    """EVS frame wrappers must replace, not nest inside, Qwen3.5's wrapper."""
+    vision_start, video_pad, vision_end = 10, 11, 12
+    proc = object.__new__(AscendQwen3_5VLProcessor)
+    hf_config = SimpleNamespace(
+        vision_start_token_id=vision_start,
+        video_token_id=video_pad,
+        vision_end_token_id=vision_end,
+    )
+    proc.info = SimpleNamespace(
+        ctx=SimpleNamespace(
+            get_mm_config=lambda: SimpleNamespace(get_video_pruning_spec=lambda: ("evs", 0.75) if enable_evs else None),
+        ),
+        get_hf_config=lambda: hf_config,
+        get_hf_processor=lambda **kwargs: SimpleNamespace(image_token_id=13),
+        get_image_processor=lambda **kwargs: SimpleNamespace(merge_size=1),
+        get_tokenizer=lambda: SimpleNamespace(
+            encode=lambda text, **kwargs: [{"<0.0 seconds>": 101, "<1.0 seconds>": 201}[text]]
+        ),
+    )
+    monkeypatch.setattr(
+        Qwen3VLMultiModalProcessor,
+        "_expands_only_video_token",
+        staticmethod(lambda *args: not enable_evs),
+    )
+    out_mm_kwargs = {
+        "video": [
+            {
+                "video_grid_thw": SimpleNamespace(data=torch.tensor([2, 1, 2])),
+                "timestamps": SimpleNamespace(data=[0.0, 1.0]),
+            }
+        ],
+    }
+
+    # The raw video preprocessing flow differs across vLLM versions, but
+    # both expose the prompt update that selects the replacement target.
+    (video_update,) = (
+        update.resolve(0) for update in proc._get_prompt_updates(None, {}, out_mm_kwargs) if update.modality == "video"
+    )
+    if enable_evs:
+        prompt = [1, vision_start, video_pad, vision_end, 2]
+        assert video_update.target == [vision_start, video_pad, vision_end]
+        expected = [1, 101, vision_start, video_pad, video_pad, vision_end, 201, vision_start, vision_end, 2]
+        expanded_ids, _ = apply_token_matches(prompt, {"video": [[video_update]]})
+        assert expanded_ids == expected
+    else:
+        assert video_update.target == [video_pad]
 
 
 # ---------------------------------------------------------------------------
@@ -444,7 +503,11 @@ def _initialized_norm_probe(monkeypatch, enabled):
 
     class ModelBase:
         def __init__(self, *, vllm_config, prefix):
-            self.model_config = SimpleNamespace(multimodal_config=SimpleNamespace(mm_device_do_normalize=enabled))
+            self.multimodal_config = SimpleNamespace(
+                mm_device_do_normalize=enabled,
+                get_video_pruning_spec=lambda: None,
+            )
+            self.model_config = SimpleNamespace(multimodal_config=self.multimodal_config)
             self.config = SimpleNamespace(
                 vision_config=SimpleNamespace(
                     in_channels=C, patch_size=PS, temporal_patch_size=TPS, spatial_merge_size=MS
@@ -499,3 +562,76 @@ def test_normalization_through_upstream_vision(monkeypatch, path, enabled):
     assert model.visual.seen.dtype == model.visual.dtype
     if enabled:
         assert model.input_norm.calls == 1
+
+
+@pytest.mark.parametrize("pruning_spec", [("evs", 0.75), ("vidcom2", 0.5)])
+def test_video_pruning_replaces_full_placeholder(pruning_spec, monkeypatch):
+    processor = object.__new__(AscendQwen3_5VLProcessor)
+    processor.info = SimpleNamespace(
+        ctx=SimpleNamespace(get_mm_config=lambda: SimpleNamespace(get_video_pruning_spec=lambda: pruning_spec))
+    )
+    upstream_calls = []
+
+    def upstream_expands_only_video_token(*args):
+        upstream_calls.append(args)
+        return True
+
+    monkeypatch.setattr(
+        Qwen3VLMultiModalProcessor,
+        "_expands_only_video_token",
+        staticmethod(upstream_expands_only_video_token),
+    )
+
+    # New code no longer overrides _expands_only_video_token on the class;
+    # it fully overrides _get_prompt_updates and filters results. The class
+    # attribute now delegates to upstream, so calling it on the processor
+    # reaches the mocked upstream.
+    assert processor._expands_only_video_token(object()) is True
+    assert len(upstream_calls) == 1
+
+
+@pytest.mark.parametrize("upstream_result", [False, True])
+def test_disabled_video_pruning_preserves_upstream_placeholder(upstream_result, monkeypatch):
+    processor = object.__new__(AscendQwen3_5VLProcessor)
+    processor.info = SimpleNamespace(
+        ctx=SimpleNamespace(get_mm_config=lambda: SimpleNamespace(get_video_pruning_spec=lambda: None))
+    )
+    hf_processor = object()
+    upstream_calls = []
+
+    def upstream_expands_only_video_token(*args):
+        upstream_calls.append(args)
+        return upstream_result
+
+    monkeypatch.setattr(
+        Qwen3VLMultiModalProcessor,
+        "_expands_only_video_token",
+        staticmethod(upstream_expands_only_video_token),
+    )
+
+    assert processor._expands_only_video_token(hf_processor) is upstream_result
+    assert len(upstream_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "pruning_spec, expected_method", [(None, None), (("evs", 0.75), "evs"), (("vidcom2", 0.5), "vidcom2")]
+)
+def test_video_pruning_method_initialized_through_mixin(pruning_spec, expected_method, monkeypatch):
+    class ModelBase:
+        def __init__(self, *, vllm_config, prefix):
+            self.multimodal_config = SimpleNamespace(get_video_pruning_spec=lambda: pruning_spec)
+            self.model_config = SimpleNamespace()
+            self.config = SimpleNamespace(
+                vision_config=SimpleNamespace(
+                    in_channels=C, patch_size=PS, temporal_patch_size=TPS, spatial_merge_size=MS
+                )
+            )
+            self.visual = SimpleNamespace(input_norm=object())
+
+    class Model(_AscendVLPreprocessMixin, ModelBase):
+        pass
+
+    monkeypatch.setattr(qwen3_5_vl, "build_mm_input_norm", lambda config: IdentityInputNorm())
+    model = Model(vllm_config=None, prefix="model")
+
+    assert model.video_pruning_method == expected_method

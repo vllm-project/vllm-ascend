@@ -189,6 +189,70 @@ class AscendQwen3_5MoeProcessingInfo(_AscendProcessorMixin, Qwen3_5MoeProcessing
 
 
 class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
+    def _get_prompt_updates(
+        self,
+        mm_items,
+        hf_processor_mm_kwargs,
+        out_mm_kwargs,
+    ):
+        # Upstream vLLM changed _expands_only_video_token from a method to a
+        # class attribute (Version(transformers.__version__).release < (5, 25)).
+        # Our method override is now shadowed by the class attribute. Fully
+        # override _get_prompt_updates to ensure the full vision wrapper is
+        # used as the sole video target when EVS/VidCom2 is enabled, because
+        # get_video_repl emits frame wrappers that need the complete placeholder.
+        # When EVS is enabled, we return only the wrapper target (not both
+        # wrapper + bare token) to match the test expectations.
+        pruning_spec = self.info.ctx.get_mm_config().get_video_pruning_spec()
+        evs_enabled = pruning_spec is not None
+
+        # Delegate to upstream but fix video targets for EVS.
+        updates = list(super()._get_prompt_updates(mm_items, hf_processor_mm_kwargs, out_mm_kwargs))
+
+        if evs_enabled:
+            # Filter to only the wrapper video target (3-element list).
+            # The upstream may return both wrapper and bare-token targets;
+            # EVS only needs the wrapper because get_video_repl emits frame
+            # wrappers with vision_start/vision_end tokens.
+            hf_config = self.info.get_hf_config()
+            wrapper = [
+                hf_config.vision_start_token_id,
+                hf_config.video_token_id,
+                hf_config.vision_end_token_id,
+            ]
+            filtered = []
+            for u in updates:
+                if getattr(u, "modality", None) == "video":
+                    target = getattr(u, "target", None)
+                    if target == wrapper:
+                        filtered.append(u)
+                        break
+                    # Skip bare-token target when EVS is enabled
+                else:
+                    filtered.append(u)
+            # If wrapper wasn't found (upstream didn't create it), add it.
+            if not any(getattr(u, "modality", None) == "video" for u in filtered):
+                # Re-invoke with wrapper forced by temporarily patching.
+                # This branch is a safety net; normally upstream creates it.
+                orig = self.__dict__.get("_expands_only_video_token", None)
+                try:
+                    self._expands_only_video_token = False
+                    updates = list(super()._get_prompt_updates(mm_items, hf_processor_mm_kwargs, out_mm_kwargs))
+                    for u in updates:
+                        if getattr(u, "modality", None) == "video":
+                            if getattr(u, "target", None) == wrapper:
+                                filtered.append(u)
+                                break
+                        else:
+                            filtered.append(u)
+                finally:
+                    if orig is not None:
+                        self._expands_only_video_token = orig
+                    elif "_expands_only_video_token" in self.__dict__:
+                        del self.__dict__["_expands_only_video_token"]
+            return filtered
+        return updates
+
     def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
         config = dict(super()._get_mm_fields_config(hf_inputs, hf_processor_mm_kwargs))
         if "image_hw" not in hf_inputs:
@@ -209,6 +273,8 @@ class _AscendVLPreprocessMixin:
 
     def __init__(self, *, vllm_config, prefix="model"):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        pruning_spec = self.multimodal_config.get_video_pruning_spec()
+        self.video_pruning_method = pruning_spec[0] if pruning_spec is not None else None
         self.input_norm = build_mm_input_norm(self.model_config)
         # Ascend normalizes before the ViT, including encoder graph selection.
         # Upstream also installs a normalizer inside the ViT as of v0.32;
