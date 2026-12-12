@@ -211,6 +211,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "swiglu_group_quant"
         "gmm_swiglu_oai_mx_quant"
         "grouped_matmul_situ_quant"
+        "grouped_matmul_swiglu_quant_v2"
         "indexer_compress_epilog_v2"
         "attn_res_fwd"
         "attn_res_fwd_with_expert_add"
