@@ -82,12 +82,17 @@ on:
         required: false
         type: boolean
         default: false
-        description: "If true, build an isolated (/presmoke) pair instead of the standard nightly one. Both layers are derived from this single flag: they are published to the '-presmoke' repositories with the standard tags unchanged, never pushed to atlas_inference and never synced to quay.io. Default false keeps the standard repositories and tags."
+        description: "If true, build an isolated (/presmoke) pair instead of the standard nightly one. Both layers are derived from this single flag: they are published to the '-presmoke' repositories with the standard tags unchanged, not pushed to atlas_inference and not synced to quay.io, except that publish=true adds the unique tag to atlas_inference (a later sync-tools mirror run may copy it to swr.cn-north-4). Default false keeps the standard repositories and tags."
       source_ref:
         required: false
         type: string
         default: ''
         description: "Optional git ref the whole source tree is built from (e.g. refs/pull/<n>/head). /presmoke passes the triggering PR so both layers are built from the code and Dockerfiles under review ('pre-merge'), while vllm_ascend_branch still decides the branch and the published tag. Default '' builds vllm_ascend_branch."
+      publish:
+        required: false
+        type: boolean
+        default: false
+        description: "When true (isolated build only), add a patch tag for the built image in atlas_inference using the unique -cann...-r<run> tag. Stable tags, sync and build-info are unchanged."
     secrets:
       SWR_USERNAME:
         required: false
@@ -133,6 +138,7 @@ jobs:
       should_push: ${{ inputs.should_push }}
       soc: ${{ inputs.soc }}
       isolated_build: ${{ inputs.isolated_build }}
+      publish: ${{ inputs.publish }}
       source_ref: ${{ inputs.source_ref }}
     secrets:
       SWR_USERNAME: ${{ secrets.SWR_USERNAME }}

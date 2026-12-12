@@ -109,6 +109,7 @@ jobs:
               ;;
           esac
           echo "publish_role_ok=$PUBLISH_ROLE_OK" >> "$GITHUB_OUTPUT"
+          echo "role_name=$ROLE_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Post unauthorized comment
         if: steps.auth.outputs.is_authorized == 'false'
@@ -194,6 +195,16 @@ jobs:
                 fi
               fi
             fi
+          fi
+          # Maintainers/admins can run /nightly and /presmoke during the
+          # maintenance window; the window protects shared CI capacity from
+          # routine triggers, not incident handling. /weekly keeps the gate.
+          ROLE_NAME='${{ steps.auth.outputs.role_name }}'
+          COMMAND_NAME="${COMMAND%-command}"
+          if { [ "$ROLE_NAME" = "maintain" ] || [ "$ROLE_NAME" = "admin" ]; } &&
+            { [ "$COMMAND_NAME" = "nightly" ] || [ "$COMMAND_NAME" = "presmoke" ]; }; then
+            echo "Maintainer/admin ($ROLE_NAME) bypasses the maintenance window for /$COMMAND_NAME."
+            BLOCKED="false"
           fi
           {
             echo "blocked=$BLOCKED"
