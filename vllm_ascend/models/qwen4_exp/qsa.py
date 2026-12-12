@@ -23,8 +23,11 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
 import torch
 from vllm.config import VllmConfig
+from vllm.config.vllm import get_current_vllm_config_or_none
 from vllm.distributed import (
     get_pcp_group,
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
@@ -39,7 +42,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_c8_mxfp import fill_mxfp_v_scale_cache
@@ -57,21 +60,34 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_store_cache_rows,
     store_qsa_mxfp8_kv,
 )
+from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows
+from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
 from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader, normalize_mxfp_v_scale
 
-from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
+from .attention_dispatch import QSARequestPlan, build_qsa_request_plan, dispatch_qsa_attention
 from .c8_formats import (
+    INT8_C8_SCALE_BYTES,
     QSAIndexerFormat,
+    QSAInt8C8Spec,
     QSAKVCacheFormat,
     QSAMXFP8Spec,
+    QSAStaticInt8VParameters,
     layer_kv_format,
     resolve_qsa_indexer_format,
     resolve_qsa_kv_cache_format,
+    uses_qsa_int8_c8_target_layers,
     validate_qsa_format_hardware_support,
 )
 from .cache_config import is_qsa_hisparse_enabled
-from .gbsa import GBSA_PAGE_SIZE, MXFP8_HEAD_DIM, qsa_gbsa_attention, resolve_qsa_kv_layout
+from .gbsa import (
+    C8_PROBABILITY_QUANT_SCALE,
+    GBSA_PAGE_SIZE,
+    MXFP8_HEAD_DIM,
+    qsa_gbsa_attention,
+    qsa_int8_c8_attention,
+    resolve_qsa_kv_layout,
+)
 from .lightning_indexer import (
     QSAIndexerMetadataProtocol,
     indexer_cache_views,
@@ -115,7 +131,31 @@ except ImportError:  # pragma: no cover - CPU-only import environments
 UpstreamQSABackend = upstream_qsa.Qwen4ExpQSABackend  # type: ignore[attr-defined]
 
 QSA_INDEXER_KERNEL_BLOCK_SIZE = 512
+# Single-request TND grouped-query tiling bounds for A2/A3 CANN INT8 GBSA (`quant_mode=7`).
+# Below 512 query tokens per-row GBSA dispatch avoids grouped-tiling overhead; above
+# 10,240 KV tokens the prefill-only producer runs Union BF16 pages (or per-row fallback).
+_INT8_C8_GROUPED_PREFILL_MIN_TOKENS = 512
+_INT8_C8_GROUPED_PREFILL_MAX_KV_LEN = 10240
 QSAKVCache: TypeAlias = tuple[torch.Tensor, ...]
+
+
+def int8_c8_prefill_kv_length(
+    request_plan: QSARequestPlan | None,
+    tokens: int,
+    lengths_cpu: torch.Tensor | None,
+) -> int | None:
+    """Return grouped KV upper bound for A2/A3 single-request INT8 prefill chunks, or None."""
+    if (
+        request_plan is None
+        or request_plan.decode_spans
+        or len(request_plan.requests) != 1
+        or not (_INT8_C8_GROUPED_PREFILL_MIN_TOKENS <= tokens <= _INT8_C8_GROUPED_PREFILL_MAX_KV_LEN)
+        or lengths_cpu is None
+        or lengths_cpu.numel() < 1
+    ):
+        return None
+    kv_len = int(lengths_cpu[0])
+    return kv_len if tokens <= kv_len <= _INT8_C8_GROUPED_PREFILL_MAX_KV_LEN else None
 
 
 def _gather_pcp_cache_rows(
@@ -215,6 +255,16 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         if indexer_format is QSAIndexerFormat.FP8_E4M3:
             self.compressed_key_cache.dtype = torch.uint8
             self.compressed_key_cache.head_size = self.index_head_dim + get_dtype_size(torch.float32)
+        elif indexer_format is QSAIndexerFormat.INT8_DYNAMIC:
+            if self.index_head_dim != 128 or not 0 < self.index_n_heads <= 64:
+                raise ValueError("QSA INT8 indexer requires head_dim=128 and 1..64 query heads")
+            self.compressed_key_cache.dtype = torch.int8
+            self.compressed_key_cache.head_size = self.index_head_dim + INT8_C8_SCALE_BYTES
+            self.indexer_dtype = torch.bfloat16
+            # Upstream's fused pre-indexer writes BF16 compressed keys directly and
+            # does not emit packed INT8 codes + FP16 scales into [P, 32, 1, 132] pages.
+            # TODO(qwen4_exp): re-enable once the fused pre-indexer kernel supports INT8 C8 pages.
+            self.use_fused_pre_indexer = False
 
     def configure_pcp_cache_backends(self, vllm_config: VllmConfig) -> None:
         # Only the cache owners need new backends. Keep upstream's indexer
@@ -428,6 +478,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             )
         compressed_cache = self.compressed_key_cache.kv_cache
         fp8_quantized = isinstance(compressed_cache, tuple) or compressed_cache.dtype == torch.uint8
+        int8_quantized = not fp8_quantized and compressed_cache.dtype == torch.int8
         if not fp8_quantized and self._fused_norm_rope_eligible(token_k, positions, compressed_cache):
             rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(token_k)  # noqa: SLF001
             qsa_compress_groups_with_ratio(
@@ -470,6 +521,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 key_rows, scale_rows = quantize_indexer_rows(normalized)
                 _store_qsa_cache_rows(keys, compressed_metadata.slot_mapping, key_rows)
                 _store_qsa_cache_rows(scales.unsqueeze(-1), compressed_metadata.slot_mapping, scale_rows)
+            elif int8_quantized:
+                store_qsa_c8_rows(compressed_cache, compressed_metadata.slot_mapping, normalized)
             else:
                 _store_qsa_cache_rows(compressed_cache, compressed_metadata.slot_mapping, normalized)
         # Keep ring writes after the fused launch: other rows can still read
@@ -594,6 +647,11 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             key_scale = key_scale.view(torch.uint8).flatten(-2)
             store_qsa_mxfp8_kv(key, value, key_scale, key_cache, value_cache, kv_cache[2], slot_mapping)
             return
+        if kv_format is QSAKVCacheFormat.INT8_C8:
+            if len(kv_cache) != 3:
+                raise ValueError("QSA INT8 C8 cache requires K, V and K scales")
+            store_qsa_c8_kv_rows(key_cache, value_cache, kv_cache[2], slot_mapping, key, value, layer.fa_v.scale)
+            return
         is_hnd = resolve_qsa_kv_layout(key_cache)[1] == "PA_BNBD"
         _store_qsa_cache_rows(key_cache, slot_mapping, key, is_hnd=is_hnd)
         _store_qsa_cache_rows(value_cache, slot_mapping, value, is_hnd=is_hnd)
@@ -653,18 +711,20 @@ class AscendQSAImpl(AttentionImplBase[Any]):
 
         if request_plan is not None:
             table = attn_metadata.block_table
-            if kv_format is QSAKVCacheFormat.MXFP8_C8:
+            if kv_format in (QSAKVCacheFormat.MXFP8_C8, QSAKVCacheFormat.INT8_C8):
                 if current_kv is None:
                     raise ValueError("C8 Union prefill requires current K/V")
                 layout = _prepare_step_union_layout(
                     attn_metadata, kv_cache[0].shape[0], compact_indices, logical_positions, seq_lens, token_to_req
                 )
                 table, request_plan = layout.block_table, layout.request_plan
+                v_scale = layer.fa_v.scale if kv_format is QSAKVCacheFormat.INT8_C8 else None
                 key_cache, value_cache = materialize_prepared_pages(
                     kv_cache,
                     current_kv,
                     layout.pages,
                     layout.current_destinations,
+                    v_scale=v_scale,
                     restore_indices=layout.restore_indices,
                 )
                 logger.info_once("QSA Union prefill uses step-local BF16 pages from the C8 cache.")
@@ -681,6 +741,26 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 request_plan,
             )
 
+        if kv_format is QSAKVCacheFormat.INT8_C8:
+            if len(kv_cache) != 3:
+                raise ValueError("QSA INT8 C8 cache requires K, V and K scales")
+            return qsa_int8_c8_attention(
+                query[:num_tokens],
+                key_cache,
+                value_cache,
+                compact_indices,
+                attn_metadata.block_table,
+                token_to_req[:num_tokens],
+                logical_positions[:num_tokens],
+                seq_lens,
+                output[:num_tokens],
+                layer.fa_v.scale,
+                layer.c8_p_scale,
+                key_scales=kv_cache[2],
+                prefill_kv_length=getattr(attn_metadata, "c8_prefill_kv_length", None),
+                layer=layer,
+                attn_metadata=attn_metadata,
+            )
         scales: dict[str, torch.Tensor] = {}
         query = query[:num_tokens]
         if kv_format is QSAKVCacheFormat.MXFP8_C8:
@@ -778,7 +858,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
 
     def uses_c8_cache(self) -> bool:
-        return isinstance(self.kv_cache_spec, QSAMXFP8Spec)
+        return isinstance(self.kv_cache_spec, (QSAMXFP8Spec, QSAInt8C8Spec))
 
     def uses_prefill_union(self) -> bool:
         if not self.uses_c8_cache():
@@ -894,7 +974,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         if phases is None or phases.device.type != "cpu":
             raise ValueError("QSA phase dispatch requires scheduler CPU is_prefilling metadata")
         is_c8 = self.uses_c8_cache()
-        if any(phases.tolist()) and (not is_c8 or self.uses_prefill_union()):
+        has_prefill = any(phases.tolist())
+        if has_prefill and (not is_c8 or self.uses_prefill_union()):
             metadata.qsa_request_plan = build_qsa_request_plan(
                 common_attn_metadata.query_start_loc_cpu,
                 common_attn_metadata.num_actual_tokens,
@@ -938,22 +1019,39 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     metadata.qsa_single_seq_len_bound = total_bound
                 if fits_dense_page_budget(n, metadata.num_actual_tokens, total_bound):
                     metadata.qsa_dense_page_layouts = {}
-        # A packed query segment is the causal suffix of its request. Graph
-        # padding, PCP sharding, and single-token draft loops must not freeze a
-        # temporary int64 `query_start_loc` tensor.
-        elif not full_graph_mode and pcp_context is None and getattr(common_attn_metadata, "graph_pad_size", -1) < 0:
-            n = common_attn_metadata.num_reqs
-            starts = common_attn_metadata.query_start_loc_cpu[: n + 1].tolist()
+        else:
+            if has_prefill and isinstance(self.kv_cache_spec, QSAInt8C8Spec) and metadata.block_table.shape[0] == 1:
+                single_plan = build_qsa_request_plan(
+                    common_attn_metadata.query_start_loc_cpu,
+                    common_attn_metadata.num_actual_tokens,
+                    phases,
+                )
+                metadata.c8_prefill_kv_length = int8_c8_prefill_kv_length(
+                    single_plan,
+                    common_attn_metadata.num_actual_tokens,
+                    getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None),
+                )
+            # A packed query segment is the causal suffix of its request. Graph
+            # padding, PCP sharding, and single-token draft loops must not freeze a
+            # temporary int64 `query_start_loc` tensor.
             if (
-                # With nonempty segments, extra tokens imply at least one multi-query request.
-                0 < n < metadata.num_actual_tokens
-                and n == metadata.block_table.shape[0]
-                and len(starts) == n + 1
-                and starts[0] == 0
-                and starts[-1] == metadata.num_actual_tokens
-                and all(end > start for start, end in zip(starts, starts[1:]))
+                getattr(metadata, "c8_prefill_kv_length", None) is None
+                and not full_graph_mode
+                and pcp_context is None
+                and getattr(common_attn_metadata, "graph_pad_size", -1) < 0
             ):
-                metadata.qsa_request_cu_q = common_attn_metadata.query_start_loc[: n + 1].to(torch.int64)
+                n = common_attn_metadata.num_reqs
+                starts = common_attn_metadata.query_start_loc_cpu[: n + 1].tolist()
+                if (
+                    # With nonempty segments, extra tokens imply at least one multi-query request.
+                    0 < n < metadata.num_actual_tokens
+                    and n == metadata.block_table.shape[0]
+                    and len(starts) == n + 1
+                    and starts[0] == 0
+                    and starts[-1] == metadata.num_actual_tokens
+                    and all(end > start for start, end in zip(starts, starts[1:]))
+                ):
+                    metadata.qsa_request_cu_q = common_attn_metadata.query_start_loc[: n + 1].to(torch.int64)
         return metadata
 
     def build_for_cudagraph_capture(self, common_attn_metadata: CommonAttentionMetadata):
@@ -993,7 +1091,23 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
             raise ValueError("QSA page-major K/V slots require symmetric head sizes")
         if isinstance(spec, QSAMXFP8Spec):
             return spec
-        slot_bytes = spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
+        if (
+            spec.block_size == 1
+            and not isinstance(spec, QSAInt8C8Spec)
+            and spec.head_size % INT8_C8_SCALE_BYTES == 0
+            and (vllm_config := get_current_vllm_config_or_none()) is not None
+            and getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", "auto") == "auto"
+            and uses_qsa_int8_c8_target_layers(getattr(vllm_config, "quant_config", None))
+        ):
+            return QSAInt8C8Spec(
+                block_size=1,
+                num_kv_heads=spec.num_kv_heads,
+                head_size=spec.head_size,
+                head_size_v=spec.head_size_v,
+                dtype=torch.int8,
+            )
+        storage_head_size = spec.storage_head_size if isinstance(spec, QSAInt8C8Spec) else spec.head_size
+        slot_bytes = spec.num_kv_heads * storage_head_size * get_dtype_size(spec.dtype)
         if spec.num_head_slots == 2 and spec.state_content_bytes == slot_bytes:
             return spec
         return replace(
@@ -1050,6 +1164,18 @@ class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
         return super().get_attn_backend()
 
 
+def _customize_qsa_indexer_spec(cls: type[AttentionBackend], spec: AttentionSpec) -> AttentionSpec:
+    """Delegate 1-token hybrid block-size probing to AscendQSABackend without altering MLA indexer specs."""
+    if (
+        isinstance(spec, AttentionSpec)
+        and not isinstance(spec, MLAAttentionSpec)
+        and spec.block_size == 1
+        and spec.head_size_v == spec.head_size
+    ):
+        return AscendQSABackend.customize_spec(spec)
+    return spec
+
+
 upstream_indexer.apply_qsa_rope = apply_qsa_rope
 upstream_indexer.QSACompressedKeyCache = AscendQSACompressedKeyCache
 upstream_qsa.QSAIndexer = AscendQSAIndexer
@@ -1057,6 +1183,7 @@ upstream_qsa.Qwen4ExpQSAImpl = AscendQSAImpl  # type: ignore[attr-defined]
 upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 
 QSAIndexerBackend.uses_descriptor_cache_view = True
+QSAIndexerBackend.customize_spec = classmethod(_customize_qsa_indexer_spec)  # type: ignore[method-assign, assignment]
 qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
 
 
@@ -1160,15 +1287,30 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         **kwargs: Any,
     ) -> None:
         effective_cache_dtype = upstream_qsa.qsa_kv_cache_dtype(vllm_config.cache_config, prefix)
-        kv_format = resolve_qsa_kv_cache_format(quant_config, prefix, effective_cache_dtype=effective_cache_dtype)
-        indexer_format = resolve_qsa_indexer_format(quant_config, prefix, main_format=kv_format)
+        kv_format = resolve_qsa_kv_cache_format(
+            quant_config,
+            prefix,
+            effective_cache_dtype=effective_cache_dtype,
+            cache_config=vllm_config.cache_config,
+        )
+        indexer_format = resolve_qsa_indexer_format(
+            quant_config,
+            prefix,
+            main_format=kv_format,
+            cache_config=vllm_config.cache_config,
+        )
         validate_qsa_format_hardware_support(kv_format, indexer_format)
 
         use_mxfp8 = kv_format is QSAKVCacheFormat.MXFP8_C8
+        use_int8_c8 = kv_format is QSAKVCacheFormat.INT8_C8
         use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         hisparse = is_qsa_hisparse_enabled(vllm_config)
         if hisparse and use_pcp:
             raise NotImplementedError("QSA HiSparse requires PCP=1")
+        if hisparse and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
+            raise NotImplementedError("QSA HiSparse requires BF16 KV and does not support INT8 C8")
+        if use_pcp and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
+            raise NotImplementedError("Qwen4Exp QSA INT8 C8 requires prefill context parallel size 1")
 
         construction_config = copy(vllm_config) if use_mxfp8 or use_pcp else vllm_config
         if use_pcp:
@@ -1221,6 +1363,25 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             )
             scale.weight_loader = _quant_weight_loader
             self.attn.register_parameter("v_cache_scale", scale)
+        elif use_int8_c8:
+            if self.head_dim % INT8_C8_SCALE_BYTES or self.kv_cache_dtype != "auto":
+                raise ValueError("Native QSA INT8 C8 requires aligned heads and --kv-cache-dtype auto")
+            self.kv_cache_torch_dtype = torch.int8
+            self.fa_v = QSAStaticInt8VParameters(
+                self.total_num_kv_heads,
+                self.head_dim,
+                get_tensor_model_parallel_world_size(),
+                get_tensor_model_parallel_rank(),
+            )
+            self.register_buffer(
+                "c8_p_scale",
+                torch.full((1,), C8_PROBABILITY_QUANT_SCALE, dtype=torch.float32),
+                persistent=False,
+            )
+            # Upstream's fused QSA prepare writes unquantized K/V cache rows directly
+            # and cannot emit dynamic INT8 K + FP32 K scales + static INT8 V.
+            # TODO(qwen4_exp): re-enable once the fused QSA prepare path supports INT8 C8 stores.
+            self.use_fused_qsa_prepare = False
 
         if use_pcp:
             self.indexer.configure_pcp_cache_backends(vllm_config)
@@ -1234,6 +1395,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         kv_format = layer_kv_format(self)
         if kv_format is QSAKVCacheFormat.MXFP8_C8:
             self._refresh_mxfp_v_scale(kv_resident=False)
+        elif kv_format is QSAKVCacheFormat.INT8_C8:
+            self.fa_v.process_weights_after_loading()
 
     def _refresh_mxfp_v_scale(self, kv_resident: bool) -> None:
         scale = self.attn.v_cache_scale
@@ -1267,6 +1430,16 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 dtype=torch.float8_e4m3fn,
                 num_head_slots=2,
                 state_content_bytes=self.num_kv_heads * (self.head_dim + self.head_dim // 32),
+            )
+        if kv_format is QSAKVCacheFormat.INT8_C8:
+            return QSAInt8C8Spec(
+                block_size=vllm_config.cache_config.block_size,
+                num_kv_heads=self.num_kv_heads,
+                head_size=self.head_dim,
+                head_size_v=self.head_dim,
+                dtype=torch.int8,
+                num_head_slots=2,
+                state_content_bytes=self.num_kv_heads * (self.head_dim + INT8_C8_SCALE_BYTES),
             )
         get_spec = getattr(super(), "get_kv_cache_spec", None)
         if get_spec is not None:
