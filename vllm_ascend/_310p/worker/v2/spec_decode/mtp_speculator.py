@@ -285,6 +285,13 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             # are never embedded.
             self.input_buffers.input_ids[num_reqs:num_tokens_padded].zero_()
 
+    def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        self._all_runtime_drafts_disabled = (
+            self.speculative_config.uses_dynamic_speculative_decoding()
+            and self.vllm_config.get_decode_cudagraph_query_lens(self.num_speculative_steps + 1).keys() == {1}
+        )
+        super().init_cudagraph_manager(cudagraph_mode)
+
     @torch.inference_mode()
     def propose(
         self,
@@ -306,6 +313,16 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
         is_profile: Any = None,
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
+        if (
+            getattr(self, "_all_runtime_drafts_disabled", False)
+            and num_speculative_tokens == 0
+            and not dummy_run
+            and not is_profile
+        ):
+            # This fixed schedule never re-enables drafting, so there is no
+            # later draft step that can consume this request's drafter KV.
+            logger.info_once("Skipping 310P draft forward for an all-zero runtime schedule.")
+            return self.draft_tokens[: input_batch.num_reqs].fill_(-1)
         # Dummy runs bypass postprocess_sampled and receive zero rejections.
         if dummy_run:
             self._last_num_rejected_cpu = torch.zeros_like(num_rejected, device="cpu")
@@ -492,7 +509,6 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             seq_ub = seq_lens_cpu_upper_bound.clone()
             seq_ub[:num_reqs] = seq_ub[:num_reqs] - rejected[:num_reqs].to(seq_ub.dtype)
 
-        assert num_speculative_steps is not None
         use_full = batch_desc.cg_mode == CUDAGraphMode.FULL
         draft_cg_mode = CUDAGraphMode.FULL if use_full else CUDAGraphMode.NONE
         num_reqs_padded = batch_desc.num_reqs or num_reqs
