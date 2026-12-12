@@ -1,15 +1,60 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.ops.triton.hy_v4_flash import dfly as draft_ops
+from vllm_ascend.ops.triton.spec_decode.dfly_paged_c8 import try_prepare_draft_c8_metadata
 from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("TRITON_INTERPRET") != "1" or not HAS_TRITON, reason="requires an installed CPU Triton interpreter"
 )
+
+
+@pytest.mark.parametrize("strided", [False, True])
+def test_norm_and_gate_wrappers_preserve_bf16_rounding_and_inputs(strided):
+    generator = torch.Generator().manual_seed(1024)
+    hidden = torch.randn(3, 16, generator=generator).bfloat16()
+    residual = torch.randn(3, 16, generator=generator).bfloat16()
+    if strided:
+        hidden, residual = hidden[:, ::2], residual[:, ::2]
+    weight = torch.randn(hidden.shape[1], generator=generator).bfloat16()
+    gate = torch.randn(hidden.shape[1], generator=generator).bfloat16()
+    norm = SimpleNamespace(weight=weight, variance_epsilon=1e-6)
+    original = [t.clone() for t in (hidden, residual, weight, gate)]
+
+    def reference(x):
+        value = x.float()
+        return (value * torch.rsqrt(value.square().mean(-1, keepdim=True) + 1e-6) * weight.float()).bfloat16()
+
+    dual = draft_ops.dual_rms_concat(hidden, residual, norm, norm)
+    torch.testing.assert_close(dual, torch.cat((reference(hidden), reference(residual)), -1), atol=2**-6, rtol=2**-6)
+    updated = (hidden.float() + residual.float()).bfloat16()
+    normalized, actual_updated = draft_ops.rounded_add_rms_norm(hidden, residual, norm)
+    torch.testing.assert_close(actual_updated, updated, atol=0, rtol=0)
+    torch.testing.assert_close(normalized, reference(updated), atol=2**-6, rtol=2**-6)
+    product = (gate.float() * residual.float()).bfloat16()
+    expected = (hidden.float() + product.float()).bfloat16()
+    torch.testing.assert_close(draft_ops.gated_residual(hidden, residual, gate), expected, atol=0, rtol=0)
+    for actual, before in zip((hidden, residual, weight, gate), original):
+        torch.testing.assert_close(actual, before, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("shared_table", [False, True])
+def test_paged_field_wrapper_copies_exact_bytes(shared_table):
+    cache = torch.arange(8 * 4 * 24).remainder(256).to(torch.uint8).view(8 * 4, 24)
+    table = torch.tensor([[6, 2], [7, 1]], dtype=torch.int32)
+    positions = torch.tensor([[0, 5, 7], [3, 4, 6]])
+    if shared_table:
+        table = table[0]
+    slots = draft_ops.cache_slots(table, 4, positions)
+    expected = cache[slots, 4:20]
+    actual = draft_ops.gather_paged_field(cache, table, positions, 4, 4, 20)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("batch,padded", [(1, 3), (3, 3), (9, 16), (33, 64)])
@@ -26,26 +71,8 @@ def test_fused_c8_metadata_overwrites_padding_and_matches_reference(batch, padde
     shape = (padded, width, topk + window + width)
     actual = torch.full(shape, -77, dtype=torch.int64)
     table = torch.full((padded, columns), -77, dtype=torch.int32)
-    dfly_speculator._prepare_c8_metadata_kernel[(padded, width)](
-        actual,
-        table,
-        snapshot,
-        current,
-        active,
-        sources,
-        anchors,
-        batch,
-        width,
-        topk,
-        window,
-        snapshot.stride(0),
-        snapshot.stride(1),
-        current.stride(0),
-        current.stride(1),
-        table.stride(0),
-        columns,
-        shape[-1],
-        dfly_speculator.PREPARE_BLOCK,
+    assert try_prepare_draft_c8_metadata(
+        snapshot, current, table, actual, active, sources, anchors, batch, padded, window
     )
     expected = dfly_speculator.build_reuse_indices(snapshot[sources], anchors, width, window, active)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

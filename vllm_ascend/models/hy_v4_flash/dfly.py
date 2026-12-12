@@ -28,7 +28,6 @@ from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.ops.triton.hy_v4_flash.dfly import (
     ATTENTION_BATCH_CHUNK,
     FP8,
-    _head_bmm,
     cache_slots,
     dequantize_c8_rows,
     draft_add_rms_norm,
@@ -37,6 +36,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.dfly import (
     dual_rms_concat,
     gated_residual,
     gather_paged_field,
+    head_bmm,
     mla_attention_probs,
 )
 from vllm_ascend.ops.triton.spec_decode.dfly_paged_c8 import draft_paged_c8_attention
@@ -215,7 +215,7 @@ class DFlyAttention(nn.Module):
             kv_selected = dequantize_c8_rows(kv_selected)
         probabilities = mla_attention_probs(query, kv_selected, selected, self.learnable_sink_param, self.scale)
         context = torch.bmm(probabilities, kv_selected[..., : self.latent_dim].float()).to(query.dtype)
-        out.copy_(_head_bmm(context, wv).reshape_as(out))
+        out.copy_(head_bmm(context, wv).reshape_as(out))
 
     def _pack_kv(self, latent, rope):
         if not self.use_fp8_cache:
@@ -247,7 +247,7 @@ class DFlyAttention(nn.Module):
             wk, wv = self._kv_b_weights()
             wk = wk.contiguous()
             wv = wv.transpose(1, 2).contiguous()
-        q_latent = _head_bmm(q_nope, wk)
+        q_latent = head_bmm(q_nope, wk)
         return torch.cat((q_latent, q_pe), dim=-1), wv
 
     @staticmethod
@@ -319,7 +319,7 @@ class DFlyAttention(nn.Module):
                     self.scale,
                     write_cache=paged_source.write_dfly_c8_cache,
                 )
-                out[tokens].copy_(_head_bmm(context, wv).reshape_as(out[tokens]))
+                out[tokens].copy_(head_bmm(context, wv).reshape_as(out[tokens]))
             return out
         query_kv = self._pack_kv(kv_c, k_pe).reshape(batch, width, -1)
         flat_query_kv = query_kv.flatten(0, 1)
@@ -344,7 +344,7 @@ class DFlyAttention(nn.Module):
                 context = draft_c8_attention(
                     query[tokens], rows, selected, self.learnable_sink_param, self.scale, block_size=block_size
                 )
-                out[tokens].copy_(_head_bmm(context, wv).reshape_as(out[tokens]))
+                out[tokens].copy_(head_bmm(context, wv).reshape_as(out[tokens]))
                 continue
             start = query_positions[first:last, :1, None]
             is_query = selected >= start
@@ -376,7 +376,7 @@ class DFlyAttention(nn.Module):
                 self.learnable_sink_param,
                 self.scale,
             )
-            out[tokens].copy_(_head_bmm(context, wv).reshape_as(out[tokens]))
+            out[tokens].copy_(head_bmm(context, wv).reshape_as(out[tokens]))
         return out
 
 
