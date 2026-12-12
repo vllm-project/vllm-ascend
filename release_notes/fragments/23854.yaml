@@ -1,0 +1,7 @@
+pr: 23854
+entries:
+  - category: performance
+    text: >-
+      On Ascend 950, HiSparse automatically overlaps decode attention with KV
+      prefetch for the next layer in eligible index-sharing groups, including
+      target-model verification with multi-token prediction.
