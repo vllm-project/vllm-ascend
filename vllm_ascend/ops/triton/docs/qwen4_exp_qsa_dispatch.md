@@ -9,7 +9,8 @@
 | Direct attention, including decode-only graph replay | Standard GBSA with BF16 or [A5 MXFP8](qsa.md) inputs |
 
 - **Packing**: the indexer selects 2048 tokens in groups of four. A compact row therefore contains 512 complete-group IDs followed by three residual-token slots. `pack_qsa_group_indices_npu` writes the complete groups and reconstructs up to three visible residual tokens. `-1` denotes an invalid lane.
-- **Standard GBSA preparation** uses `prepare_qsa_gbsa_inputs` to compact valid complete-group IDs in selection order and replicate them per KV head. GBSA metadata generation and attention execution use `residual_block_mode=1` to include the residual tail implicitly.
+- **Standard GBSA preparation**: `prepare_qsa_gbsa_inputs` compacts valid complete-group IDs, replicates them per KV head, and gathers the request block-table row. By default, padded group tiles of at least 32 lanes sort the valid prefix in ascending order; smaller tiles and `sort_complete_groups=False` preserve selection order. Sparse indices and counts describe complete groups only. GBSA uses `residual_block_mode=1` to include the residual tail implicitly.
+- **Strided sorting input**: when sorting is enabled and compact-index columns are non-contiguous, `_copy_qsa_compact_rows_kernel` first copies the logical rows into a temporary contiguous device buffer. This avoids incorrect sort lowering for strided loads. Contiguous inputs and sorting-disabled calls retain the original single preparation launch. Inputs, dtype and device are unchanged; no persistent workspace or PyTorch computation fallback is introduced.
 - **MTP selection reuse**: when `skip_topk=True`, the compact buffer supplies the complete-group IDs and residual-token positions saved at draft step 0. Standard GBSA preparation derives the effective visible length from these saved tail slots. The caller reuses the same compact buffer while query positions and sequence lengths advance.
 - **Shared Union preparation.** After the worker builds the cache metadata, `AscendQSAMetadataBuilder.prepare_step_metadata()` prepares the query boundaries, KV lengths, block tables, and candidate scan counts once per Union batch. QSA layers reuse these values for the current step.
 - **Multi-request batching.** Prefill requests with contiguous query rows can share one GBSA call. Groups contain up to eight query rows and stay within a single request.
@@ -23,10 +24,10 @@ default per-query outputs. The optional packed layout reuses request metadata.
 
 | Tensor | Direction | Shape | Dtype/layout |
 | --- | --- | --- | --- |
-| compact group indices | input | `[query_rows, groups + 3]` | int32, strided 2-D |
-| query positions | input | `[query_rows]` | int64 |
+| compact group indices | input | `[query_rows, groups + 3]` | int32/int64, strided 2-D; values fit INT32 |
+| query positions | input | `[query_rows]` | int32/int64; values fit INT32 |
 | sequence lengths | input | `[requests]` | int32/int64; packing honors the element stride |
-| token-to-request map | input | `[query_rows]` | int32 |
+| token-to-request map | input | `[query_rows]` | int32/int64 |
 | block table | input | `[requests, pages]` | int32, arbitrary positive row/column stride |
 | `query_start_loc` | optional input | `[requests + 1]` | int64 cumulative offsets for packed queries |
 | `saved_row_lengths` | optional attribute | scalar | bool, defaults to False |
@@ -44,24 +45,50 @@ write effective lengths to a separate vector of the same dtype as the input.
 This requires one query per request in request order. The caller must treat
 aliased outputs as read-only.
 
-The Qwen3.8 LightningIndexer ABI fixes `token_topk=2048`, `compress_ratio=4`, and therefore `groups=512`. Each page holds 128 tokens. Request IDs must index valid table rows.
+The Qwen3.8 LightningIndexer ABI fixes `token_topk=2048`, `compress_ratio=4`, and therefore `groups=512`. Each page holds 128 tokens.
+Group IDs, tail positions, query positions and sequence lengths must fit INT32 even when their input tensors use INT64. Request IDs must address an existing request; negative indexing follows Torch semantics.
 
 The first `groups` entries in each compact row are group IDs; the final three entries are token positions, with `-1` marking unused tail slots. Let `current_visible = min(max(position + 1, 0), request_length)`. Tail slots are valid when their token positions are nonnegative and below `request_length`. If any are valid, preparation sets the effective visible length to `max(valid_tail_token + 1)`; otherwise it uses `floor(current_visible / 4) * 4`. Complete-group IDs must be nonnegative and less than `floor(effective_visible / 4)` to count as valid.
 
-Only the first `sparse_count[head, row]` output indices may be consumed. Entries after that prefix are unspecified. Full-group IDs can be noncontiguous. The effective visible length defines the boundary used for group validity and implicit residual selection; sparse counts give the number of selected complete groups.
+Only the first `sparse_count[head, row]` output indices may be consumed. The sorting path fills the remaining entries with `-1`; the selection-order path leaves the invalid suffix unspecified. Full-group IDs can be noncontiguous. The effective visible length defines the boundary used for group validity and implicit residual selection; sparse counts give the number of selected complete groups.
 
 ## Constraints
 
-- `GROUPS`, `GROUP_BLOCK`, `KV_HEADS`, `TABLE_BLOCK`, and QSA packing widths affect vector/tile shape and are `tl.constexpr`. Their serving variant sets are model-static or bounded powers of two. The explicit output width equals `GROUPS`.
+Cache-store helpers (`qsa_store_cache_rows`, key/position and packed stores, combined K/V stores, and fused K/V packing) require their flattened slot map to have element stride one. A non-unit flat view such as `slots[::2]` raises `ValueError` before any store; it is not silently copied. Negative and out-of-capacity slot values retain their masked, no-write behavior.
+
+- `GROUPS`, `GROUP_BLOCK`, `KV_HEADS`, `TABLE_BLOCK`, `SORT_COMPLETE_GROUPS`, `REQUEST_LAYOUT`, and QSA packing widths are `tl.constexpr`. Their variant sets depend on model dimensions, layout/mode flags and bounded powers of two. The explicit output width equals `GROUPS`.
 - Residual-token positions and effective visible lengths are runtime data.
 - KV length, visible length, row count, tensor strides, and request IDs are runtime values. Backend type/alignment specialization still applies; packing sequence-length stride 1 versus a strided view can select distinct bounded variants.
 - `TABLE_BLOCK` is the bounded power-of-two capacity of the configured block table.
+- The optional strided-input copy specializes on its logical `WIDTH=groups+3`, power-of-two `BLOCK`, and integer dtype. It is not launched for the normal column-contiguous decode layout. Tensor contents do not select a different launch path.
 - `REQUEST_LAYOUT` and `SAVED_ROW_LENGTHS` specialize the output writes. See the [JIT analysis in PR #24381](https://github.com/vllm-project/vllm-ascend/pull/24381).
 - Triton-Ascend 3.6.0.post2 only requires power-of-two `tl.arange` ranges in SIMT mode. The A3 HACC lowering used here accepts and emits the fixed 515-lane QSA packing range; a real-NPU compile/run test and TTIR are retained with validation evidence.
 
 PCP full-graph execution uses standard GBSA with its padded metadata.
 
 ## Test cases
+
+### Production reachability and evidence scope
+
+At the reviewed main snapshot, `models/qwen4_exp/gbsa.py` calls standard GBSA preparation, and `models/qwen4_exp/lightning_indexer.py` calls packing without the optional K/V-store arguments. `models/qwen4_exp/qsa.py` calls `qsa_compress_groups_with_ratio` in both fused norm/RoPE/store and pooling-only modes; these calls use the default unmapped rows. These existing callers launch the row-program kernel, not the separate tiled `qsa_compress_norm_mrope_store` entry. The tiled entry, projection-quantization packet helper, standalone request-length preparation, optional compression source-row map, key/position cache-store helpers and combined pack/store interfaces have no production caller in this standalone change.
+
+Operator tests for those optional interfaces establish their local contracts only. They do not establish model integration, model latency/throughput, dataset accuracy, or whole-model startup/serving specialization counts. Those claims require matched model runs and a caller audit; successful graph replay alone is insufficient.
+
+### Bounded A3 sort comparison
+
+An A3 operator-subchain experiment used BF16 Q/K/V, 4 query heads, 2 KV heads, head dimension 128, a 131072-token context and 512 shuffled selected groups. It included preparation, metadata, downstream GBSA and output copy, with identical inputs for sorting on/off. Both modes passed an independent dense FP32 reference in all three cases (100% mixed-tolerance pass rate; BF16 `atol=rtol=2^-6`, maximum absolute error below 0.001).
+
+| Decode rows | Sorting off | Sorting on | On/off latency change |
+| --- | --- | --- | --- |
+| 1 | 93.303 us | 97.224 us | +4.20% |
+| 4 | 147.219 us | 122.799 us | -16.59% |
+| 16 | 228.189 us | 182.414 us | -20.06% |
+
+These are NPUGraph-replay device-event medians: 10 calls per graph, 10 replays per sample, 12 alternating A/B rounds after warmup; per-case sample CV was below 0.7%. The single-row regression is retained rather than presented as a universal improvement. Eager dispatch measurements were approximately 0.45 ms in both modes and noisier; they do not establish a comparable improvement. Neither measurement is full-layer or model latency.
+
+Using a new private Triton cache and instrumenting the compiler entry, default sorted preparation for contiguous INT32 indices, 512 groups, 2 KV heads and table width 1024 produced two startup compilations across row counts 1/4/16. Twenty subsequent passes over those three shapes with changed index contents produced zero additional compilations. This bounded operator workload does not establish whole-model serving coverage or the variant count for other dtypes, layouts or model configurations.
+
+The experiment reused A3 native binaries with CANN 9.3.0.P253, Triton Ascend 3.6.0.post2, Torch 2.13.0 and torch-npu 2.13.0.post1. Matched model performance/dataset accuracy and new A5 evidence remain outstanding.
 
 Run CPU semantic coverage with:
 
@@ -75,7 +102,7 @@ Run the native kernel and integration tests on A3 or A5 with:
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py
 ```
 
-The file includes independent PyTorch expectations for packing and GBSA preparation, covering residual boundaries, invalid holes, ragged requests, and a non-contiguous block table. The packing-width and ragged-table tests are explicitly marked `Requires Ascend A3` and skip on A5; the remaining applicable tests exercise the production path on either device. Integer indices, counts, and effective visible lengths require exact equality.
+The file includes independent PyTorch expectations for packing and GBSA preparation, covering residual boundaries, invalid holes, ragged requests, and a non-contiguous block table. Sorting regressions cover shuffled selections at widths 31/128/511/512, both ordering modes, strided columns, and exact INT32/INT64 group IDs above `2^24`; these tests apply to A3 and A5. Packing-width and ragged-table tests marked `Requires Ascend A3` skip on A5. Integer indices, counts, and effective visible lengths require exact equality. Local A3 evidence does not establish A5 execution coverage.
 
 Run the saved-tail MTP regression separately with:
 
@@ -102,4 +129,4 @@ results.
 
 ## Origin and differences
 
-These kernels are Ascend-specific adapters for the upstream Qwen4Exp QSA metadata contract. They perform packing, compaction, and block-table gathering on the device while preserving selected-group order and residual-token semantics.
+These kernels are Ascend-specific adapters for the upstream Qwen4Exp QSA metadata contract. They preserve the selected group set and residual-token semantics; the default sorter changes group order for locality, while the explicit sorting-disabled path preserves selection order.

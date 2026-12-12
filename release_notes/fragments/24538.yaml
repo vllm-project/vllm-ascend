@@ -1,0 +1,8 @@
+pr: 24538
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp decode orders selected sparse-attention groups for localized KV-cache reads while preserving selected tokens and MTP residual visibility.
+  - category: bugfix
+    text: >-
+      Rejects unsupported strided Qwen4Exp cache slot mappings before any write, preventing corruption of other cache slots.
