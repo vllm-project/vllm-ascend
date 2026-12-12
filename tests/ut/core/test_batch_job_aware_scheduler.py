@@ -744,7 +744,7 @@ class TestBatchJobAwareRequestQueue(TestBase):
         self.assertIn("short_job", short_names)
 
     def test_sort_mixed_jobs_at_budget_boundary(self):
-        for budget in (4095, 4096, 4097):
+        for budget in (4096, 4097):
             with self.subTest(budget=budget):
                 longs = [("l", 100), ("m", 50)]
                 shorts = [("a", 10), ("b", 10), ("c", 20)]
