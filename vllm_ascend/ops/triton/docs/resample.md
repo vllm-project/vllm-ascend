@@ -25,8 +25,8 @@
      - Random residual rows accumulate per-block probability mass into `local_mass`; random bonus rows store `local_max`, `local_argmax`, and local `sum(exp(logit - block_max))`.
   2. `_categorical_finalize_kernel` launches one program per request:
      - Greedy rows early-return without reading `local_mass`, `draft_sampled`, or invoking RNG: greedy bonus reduces `local_max` (sanitizing `NaN` to `-inf` and clamping `greedy_selected_block` via `tl.minimum(greedy_selected_block, num_blocks - 1)` to keep `local_argmax` loads in bounds), loads `local_argmax`, writes `sampled[r, step]`, and advances `num_sampled[r]`.
-     - Random rows draw one uniform scalar `u ~ Uniform[0, 1)`, select the first block crossing `u * total_mass`, rebuild token masses for only that 1024-token block, write the selected token into `sampled[r, step]`, and advance `num_sampled[r]`.
-- **Supported modes**: Atlas A2, Atlas A3, and 950PR&950DT (A5) Products in eager execution and ACLGraph/NPUGraph capture and replay (zero host-device synchronizations). Ascend 310P uses its separate non-Triton rejection sampler path (`vllm_ascend/_310p/worker/v2/rejection_sampler.py`). **Hardware validation status**: validated locally on Ascend 910B4-1 (Atlas A2); Atlas A3 and A5 validation runs in CI.
+     - Random rows draw one uniform scalar `u ~ Uniform[0, 1)`, select the first block crossing `u * total_mass` (falling back to the last positive-mass block under FP32 rounding), rebuild token masses for only that 1024-token block, fall back to a cold global target-`argmax` scan over `target_logits` if total or selected-block mass underflows to zero, write the selected token into `sampled[r, step]`, and advance `num_sampled[r]`.
+- **Supported modes**: Atlas A2, Atlas A3, and 950PR&950DT (A5) Products in eager execution and ACLGraph/NPUGraph capture and replay (zero host-device synchronizations). Ascend 310P uses its separate non-Triton rejection sampler path (`vllm_ascend/_310p/worker/v2/rejection_sampler.py`). **Hardware validation status**: validated locally on Ascend 910B4-1 (Atlas A2); Atlas A3 validation runs in PR and nightly CI, and Atlas A5 validation runs in nightly CI (`singlecard-ops-a5`).
 
 ## Parameters
 
@@ -80,7 +80,7 @@ def resample(
 
 - Inference-only operator with no backward path; modifies only `sampled` and `num_sampled` in place.
 - `target_logits` and `draft_logits` must be contiguous along the vocabulary dimension (`stride(-1) == 1`); earlier dimensions may use arbitrary strides.
-- When `has_draft_logits=True`, `draft_logits` cannot be `None`: on `vllm 0.34.0`, the effective vocabulary width is clamped to `min(target_logits.shape[1], draft_logits.size(-1))`; on vLLM main, `draft_logits.size(-1) <= target_logits.shape[1]` is asserted and target-only vocabulary columns beyond `draft_logits.size(-1)` are treated as having zero draft probability mass.
+- When `has_draft_logits=True`, `draft_logits` cannot be `None`: on `vllm 0.35.0`, the effective vocabulary width is clamped to `min(target_logits.shape[1], draft_logits.size(-1))`; on vLLM main, `draft_logits.size(-1) <= target_logits.shape[1]` is asserted and target-only vocabulary columns beyond `draft_logits.size(-1)` are treated as having zero draft probability mass.
 - When `use_block_verification=True`, `cumulative_log_p` must not be `None`.
 - `num_reqs == 0` returns immediately as a no-op; `vocab_size == 0` raises `ValueError`.
 - Callers guarantee `0 <= num_sampled[r] < cu_num_logits[r + 1] - cu_num_logits[r]` and `0 <= expanded_idx_mapping[row] < max_num_reqs`. For non-bonus rows, `draft_sampled[row + 1]` is either a valid token ID in `[0, vocab_size)` or a negative placeholder (`-1`, which falls back to target softmax on random rows and is ignored on greedy rows).
