@@ -53,8 +53,7 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         pytest.skip("HCCL weight transfer e2e test requires at least 2 NPUs.")
 
     torch.npu.set_device(TRAINER_DEVICE_INDEX)
-    device = torch.device("npu", TRAINER_DEVICE_INDEX)
-    source = make_weight_source(case, device)
+    source = make_weight_source(case, torch.device("npu", TRAINER_DEVICE_INDEX))
     env_dict = {
         "VLLM_SERVER_DEV_MODE": "1",
         "VLLM_RELOAD_MODE": reload_mode,
@@ -63,15 +62,14 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
     }
 
     seed_a = source.seed
-    sources = {seed_a: source}
     seeds = (seed_a,) * UPDATE_ROUNDS
     references = {}
     if reload_mode == "direct":
         seed_b = seed_a + 1
         seeds = (seed_a, seed_b, seed_a)
-        sources[seed_b] = make_weight_source(case, device, seed=seed_b)
+        source.seed = seed_b
         references[seed_b] = reference_signature(
-            sources[seed_b],
+            source,
             case,
             payload_seed=seed_b,
             port=get_open_port(),
@@ -80,6 +78,7 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
             gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
             env_dict=env_dict,
         )
+        source.seed = seed_a
 
     with weight_transfer_servers(
         source,
@@ -91,21 +90,19 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         env_dict=env_dict,
     ) as (server, reference, dummy_signature):
         references[seed_a] = reference
+        assert dummy_signature != reference, f"{case.id}: dummy and cold A produced identical signatures"
+        if reload_mode == "direct":
+            assert reference != references[seed_b], f"{case.id}: cold A and B produced identical signatures"
         client = server.get_client()
+
         engine = create_hccl_trainer(
             HTTPVLLMWeightSyncClient(base_url=server.url_root, timeout=UPDATE_TIMEOUT), source, packed
         )
         try:
-            if dummy_signature is not None:
-                assert dummy_signature != reference, f"{case.id}: dummy and cold A produced identical signatures"
-            if reload_mode == "direct":
-                assert reference != references[seed_b], f"{case.id}: cold A and B produced identical signatures"
             for update_round, seed in enumerate(seeds, start=1):
-                engine.source = sources[seed]
+                source.seed = seed
                 print(f"[trainer] {case.id}: {reload_mode} update round={update_round} seed={seed}", flush=True)
                 post_control(server, "pause")
-                # Match the draft runner: do not resume partially updated weights
-                # if a transfer fails.
                 engine.send_weights()
                 post_control(server, "resume")
                 signature = generation_signature(
