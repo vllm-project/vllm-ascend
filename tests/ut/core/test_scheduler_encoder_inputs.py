@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import socket
 from collections import OrderedDict
+from contextlib import ExitStack, closing
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -30,7 +32,10 @@ from vllm_ascend.core.recompute_scheduler import (
 )
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import scheduler as mooncake_scheduler
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import AscendECMooncakeWorkerMetadata
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.claim_protocol import decode_claims, encode_reply
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.claim_scheduler import LocalClaimClient
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.connector import AscendECMooncakeConnector
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.load_ack import LoadAckMailbox, LoadAckTransferTable
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import AscendECMooncakeScheduler
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
 from vllm_ascend.utils import vllm_version_is
@@ -491,6 +496,43 @@ def test_preempted_request_reinstalls_cpu_encoder_input(scheduler_cls):
 
 def _loads(scheduler_output) -> list[str]:
     return [spec.mm_hash for spec in scheduler_output.ec_connector_metadata.loads]
+
+
+@pytest.mark.parametrize("confirmed", [0, 1, 2])
+def test_ec_claim_keeps_ordered_load_and_only_admits_fully_confirmed_requests(confirmed):
+    scheduler = _make_scheduler(DyntraLBScheduler)
+    connector, consumer = _mooncake_consumer()
+    scheduler.ec_connector = connector
+    table = LoadAckTransferTable(1 << 20, 300, 2)
+    consumer._transfers = consumer._load_ack_transfers = table
+    request = _image_request([("first", 8), ("second", 8)])
+    _offer_from_encoder(consumer, request)
+    scheduler.add_request(request)
+
+    with ExitStack() as stack:
+        mailbox = stack.enter_context(closing(LoadAckMailbox()))
+        client = stack.enter_context(closing(LocalClaimClient(mailbox.address, 2, table)))
+        consumer._load_ack_mailbox = mailbox
+        consumer._claim_client = client
+        client._budget = 1.0
+        peers = [stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)) for _ in range(2)]
+        for rank, peer in enumerate(peers):
+            peer.settimeout(1)
+            peer.bind(f"{client.address}.{rank}")
+        peers[0].sendto(encode_reply(1, [1, 2]), client.address)
+        peers[0].sendto(encode_reply(1, [1, 2]), client.address)  # Duplicate rank.
+        peers[1].sendto(encode_reply(0, [1, 2]), client.address)  # Stale ticket.
+        peers[1].sendto(encode_reply(1, [1, 2][:confirmed]), client.address)
+        output = scheduler.schedule()
+        for peer in peers:
+            assert [spec.generation.number for spec in decode_claims(peer.recv(4096))] == [1, 2]
+        assert (request.request_id in output.num_scheduled_tokens) == (confirmed == 2)
+        assert sorted(_loads(output)) == ["first", "second"]
+        metadata = output.ec_connector_metadata
+        assert metadata.claim_address == client.address
+        assert metadata.load_ack_address == mailbox.address
+        assert {tid: g.number for tid, g in metadata.load_generations.items()} == {"xfer-first": 1, "xfer-second": 2}
+        assert not metadata.claim_discards
 
 
 @pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)

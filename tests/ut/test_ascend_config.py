@@ -1391,9 +1391,17 @@ class TestSchedulerConfig(TestBase):
 
         self.assertFalse(config.enable_balance_scheduling)
         self.assertFalse(config.recompute_scheduler_enable)
+        self.assertFalse(config.enable_ec_mooncake_early_claim)
         self.assertFalse(config.short_request_first_config.enabled)
         self.assertFalse(hasattr(config, "_additional_config"))
         self.assertFalse(hasattr(config, "_balance_env_value"))
+
+    def test_mooncake_early_claim(self):
+        field = "enable_ec_mooncake_early_claim"
+        config = SchedulerConfig.from_additional_config({"scheduler_config": {field: True}})
+        self.assertTrue(config.enable_ec_mooncake_early_claim)
+        with self.assertRaises(ValueError):
+            SchedulerConfig.from_additional_config({"scheduler_config": {field: "invalid"}})
 
     def test_enabled_balance_scheduling_warns_without_disabling(self):
         for additional_config in (

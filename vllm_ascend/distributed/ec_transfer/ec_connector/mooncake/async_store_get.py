@@ -48,6 +48,8 @@ class AscendECMooncakeConnectorMetadata(ECMooncakeConnectorMetadata):
     store_get_discard: set[str] = field(default_factory=set)
     load_ack_address: str | None = None
     load_generations: dict[str, LoadGeneration] = field(default_factory=dict)
+    claim_address: str | None = None
+    claim_discards: list[LoadGeneration] = field(default_factory=list)
 
 
 @dataclass

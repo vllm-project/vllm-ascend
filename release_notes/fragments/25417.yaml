@@ -1,0 +1,9 @@
+pr: 25417
+entries:
+  - category: performance
+    text: >-
+      Added experimental early claims for Mooncake encoder cache transfers on
+      dedicated prefill nodes. Enable both enable_ec_mooncake_early_load_ack
+      and enable_ec_mooncake_early_claim in scheduler_config to let prefill
+      start in the same step when all local receiving ranks confirm. Both
+      options are disabled by default.

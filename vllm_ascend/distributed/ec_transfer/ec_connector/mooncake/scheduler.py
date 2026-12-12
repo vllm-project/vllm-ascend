@@ -32,6 +32,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get i
     AscendECMooncakeConnectorMetadata,
     AscendECMooncakeWorkerMetadata,
 )
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.claim_scheduler import LocalClaimClient
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.load_ack import LoadAckMailbox, LoadAckTransferTable
 
 
@@ -47,6 +48,8 @@ class _StoreGetState(Enum):
 
 class AscendECMooncakeScheduler(ECMooncakeScheduler):
     """Coordinate direct cache loads and asynchronous Store GETs."""
+
+    _claim_client: LocalClaimClient | None = None
 
     def __init__(self, vllm_config: Any) -> None:
         """Initialize asynchronous GET admission budgets and request waiters."""
@@ -77,6 +80,19 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
             ascend_scheduler_config = init_ascend_config(vllm_config).scheduler_config
             if parallel_config.pipeline_parallel_size > 1 and ascend_scheduler_config.enable_ec_mooncake_early_load_ack:
                 self._initialize_load_acks(vllm_config)
+                if (
+                    ascend_scheduler_config.enable_ec_mooncake_early_claim
+                    and self._load_ack_mailbox is not None
+                    and self._load_ack_transfers is not None
+                ):
+                    try:
+                        self._claim_client = LocalClaimClient(
+                            self._load_ack_mailbox.address,
+                            parallel_config.tensor_parallel_size,
+                            self._load_ack_transfers,
+                        )
+                    except OSError as error:
+                        logger.warning("Mooncake EC local claims unavailable, using regular loads: %s", error)
             if (
                 scheduler_config.enable_chunked_prefill
                 and parallel_config.prefill_context_parallel_size == 1
@@ -129,6 +145,17 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         upstream_ready = super().ensure_cache_available(request, num_computed_tokens)
         if request.request_id in self._pool_full_requests:
             return False
+        if not upstream_ready and self._claim_client is not None and num_computed_tokens == 0:
+            transfers = {
+                transfer_id: feature.identifier
+                for index, feature in enumerate(request.mm_features)
+                if (transfer_id := self._request_transfer_id(request, index)) is not None
+            }
+            if self._claim_client.try_claim(request.request_id, transfers):
+                # Recheck the entire request, including missing and later images.
+                upstream_ready = super().ensure_cache_available(request, num_computed_tokens)
+                if request.request_id in self._pool_full_requests:
+                    return False
         if not self._store_get_enabled or not self._is_producer:
             return upstream_ready or self._can_prefill_ready_prefix(request, num_computed_tokens)
 
@@ -228,11 +255,13 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
             store_get_recompute=self._store_get_to_recompute,
             store_get_discard=self._store_get_to_discard,
         )
-        if self._load_ack_mailbox is not None and self._load_ack_transfers is not None and base.loads:
+        if self._claim_client is not None:
+            self._claim_client.finish_step(metadata)
+        if self._load_ack_mailbox is not None and self._load_ack_transfers is not None and metadata.loads:
             metadata.load_ack_address = self._load_ack_mailbox.address
-            metadata.load_generations = {
-                spec.transfer_id: self._load_ack_transfers.register_load(spec) for spec in base.loads
-            }
+            for spec in metadata.loads:
+                if spec.transfer_id not in metadata.load_generations:
+                    metadata.load_generations[spec.transfer_id] = self._load_ack_transfers.register_load(spec)
         self._store_get_to_dispatch = {}
         self._store_get_to_consume = set()
         self._store_get_to_recompute = set()
@@ -311,6 +340,8 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         )
 
     def close(self) -> None:
+        if self._claim_client is not None:
+            self._claim_client.close()
         if self._load_ack_mailbox is not None:
             self._load_ack_mailbox.close()
         super().close()
