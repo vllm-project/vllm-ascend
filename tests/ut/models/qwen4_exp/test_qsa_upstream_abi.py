@@ -26,8 +26,10 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 @pytest.fixture(autouse=True)
 def mock_attention_stream_for_cpu_contracts(monkeypatch):
-    # Model-constructor ABI tests do not exercise device execution.
+    # ABI contracts run eagerly, independently of other tests' device mocks.
     monkeypatch.setattr(qsa, "attention_calculation_stream", Mock(), raising=False)
+    monkeypatch.setattr(qsa, "is_forward_context_available", lambda: False)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
 
 
 def test_replicated_qsa_draft_passes_pcp_compatibility(monkeypatch) -> None:

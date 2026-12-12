@@ -316,6 +316,7 @@ def test_prepacked_main_checkpoint_matches_separate_shards(monkeypatch, loader_n
         layer.output_sizes, layer.num_kv_head_replicas = sizes, replicas
         layer.tp_size, layer.tp_rank = tp_size, rank
         layer.shard_ids, layer.loaded_shard_ids = (0, 1, 2, 3), {}
+        layer.padding_size = 0
         layer.weight_block_size = (2, 1)
         kwargs = dict(weight_loader=getattr(layer, loader_name))
         if kind == "tensor_scale":

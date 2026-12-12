@@ -73,9 +73,8 @@ from vllm_ascend.ops.triton.linearnorm import split_qkv_rmsnorm_mrope as _qsa_sp
 from vllm_ascend.ops.triton.qwen4_exp import gate as _qsa_gate  # noqa: F401
 
 try:
-    from vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache import (  # type: ignore[import-not-found,import-untyped]
-        try_qsa_compress_groups_norm_rope_store,
-    )
+    _qsa_compressed_cache = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache")
+    try_qsa_compress_groups_norm_rope_store = _qsa_compressed_cache.try_qsa_compress_groups_norm_rope_store
 except ModuleNotFoundError as exc:
     if exc.name != "vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache":
         raise

@@ -9,7 +9,9 @@ from typing import cast
 import torch
 
 
-def test_compiled_qsa_gate_uses_physical_rows_not_profiling_metadata():
+def test_compiled_qsa_gate_uses_physical_rows_not_profiling_metadata(monkeypatch):
+    # The NPU platform mock must not make Dynamo initialize a device stream.
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/qsa.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
     owner = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendQwen4ExpQSAAttention")
