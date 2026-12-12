@@ -1174,7 +1174,14 @@ jobs:
             ${{ needs.check-revert-waiver.result == 'success' &&
                 needs.check-revert-waiver.outputs.verified_label_event || '' }}
           BASE_CHECKOUT_OUTCOME: ${{ steps.base-checkout.outcome }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The live-label check below passes its verdict through this file so
+          # python's stdout stays free for ::warning:: annotations.
+          NIGHTLY_LABEL_FILE: ${{ runner.temp }}/nightly-failure-label.txt
+          # Set to "true" when the label read failed and the gate failed open,
+          # so the result artifact can carry the bypass to the comment bot.
+          NIGHTLY_LABEL_BYPASS_FILE: ${{ runner.temp }}/nightly-failure-label-bypass.txt
         run: |
           set -euo pipefail
 
@@ -1195,11 +1202,117 @@ jobs:
             echo "::error::${1}"
           }
 
+          # The nightly-failure label is applied/removed AFTER this job first
+          # ran (by the nightly-result bot), and this job is often re-run in
+          # place (refresh_ci_gate.py, /ignore-owner, the nightly-result bot)
+          # with the original event payload. The payload's label snapshot is
+          # therefore stale, so the live labels are queried instead. The read
+          # runs BEFORE the skip_ci waiver exit below - a verified revert
+          # waiver must not bypass a failed /nightly - and everything between
+          # it and the verdict is local string comparison (the API-bound
+          # CODEOWNERS checks are earlier steps of this job; the waiver
+          # branch's revert_waiver.py --confirm is the one API call in
+          # between, and its residual window is reconciled like any other),
+          # so the stale-red window stays the moments between this API call
+          # and the job's completion. That residual window is reconciled by
+          # the comment bot once the run finishes (it re-runs this job when
+          # the nightly block is the only failure left and the label is
+          # gone). Fail open on API errors: a transient outage must not
+          # block every PR, and the next gate run re-reads the label. The
+          # verdict travels through NIGHTLY_LABEL_FILE so python's stdout
+          # stays free for ::warning:: annotations - a bypassed label check
+          # must at least be visible.
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          pr = os.environ["PR_NUMBER"]
+          out = os.environ["NIGHTLY_LABEL_FILE"]
+
+          request = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/issues/{pr}/labels?per_page=100",
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+              },
+          )
+          verdict = "false"
+          bypassed = False
+          for attempt in (1, 2):
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      names = {label["name"] for label in json.load(response)}
+                  verdict = "true" if "nightly-failure" in names else "false"
+                  break
+              except urllib.error.HTTPError as error:
+                  # GitHub reports throttling as 403 or 429. A primary limit
+                  # carries x-ratelimit-remaining: 0 and most secondary
+                  # limits carry Retry-After, but neither header is
+                  # guaranteed on a secondary-limit 403, so every 403/429 is
+                  # retried once: a genuine scope or permission error is
+                  # permanent and fails open after that single extra attempt.
+                  # 5xx are transient. Failing open on a throttle would let a
+                  # set label pass the gate.
+                  if (500 <= error.code < 600 or error.code in (403, 429)) and attempt == 1:
+                      delay = 2
+                      if error.code in (403, 429):
+                          retry_after = (error.headers.get("Retry-After") or "").strip()
+                          # Honor Retry-After when present; a headerless
+                          # 403/429 may be a secondary rate limit, which
+                          # GitHub asks to retry only after at least a
+                          # minute - a 2s poke would burn the one retry.
+                          delay = min(int(retry_after), 60) if retry_after.isdigit() else 60
+                      time.sleep(delay)
+                      continue
+                  print(f"::warning::reading PR labels failed with HTTP {error.code}; assuming no nightly-failure label.")
+                  bypassed = True
+                  break
+              except Exception as error:  # noqa: BLE001 - fail open, keep the gate running
+                  # Timeouts and connection resets are also transient.
+                  if attempt == 1:
+                      time.sleep(2)
+                      continue
+                  print(f"::warning::could not read PR labels ({error}); assuming no nightly-failure label.")
+                  bypassed = True
+                  break
+          with open(out, "w") as handle:
+              handle.write(verdict)
+          # Record the bypass so the comment bot can warn on the PR: the gate
+          # failed open, and only the run log would show it otherwise.
+          with open(os.environ["NIGHTLY_LABEL_BYPASS_FILE"], "w") as handle:
+              handle.write("true" if bypassed else "")
+          PY
+          HAS_NIGHTLY_FAILURE_LABEL="$(cat "${NIGHTLY_LABEL_FILE}")"
+
+          # A triggered /nightly run is a pre-merge validation: once one has
+          # been requested on this PR, a failed (or cancelled / timed out)
+          # non-presmoke run blocks merge until a later one passes. The
+          # nightly-result bot owns the label lifecycle and re-runs this job;
+          # this check only enforces the label that is present right now.
+          # Unconditional: it must fail the gate even when lint or UT already
+          # failed, so the reader sees the nightly block too - and it runs
+          # before the waiver exit, so a skip_ci revert cannot bypass it.
+          if [ "${HAS_NIGHTLY_FAILURE_LABEL}" = "true" ]; then
+            add "The 'nightly-failure' label is set: a /nightly run triggered on this PR failed (or was cancelled / timed out / failed to start). Fix the failure, then retry with '/nightly <test names>' or '/nightly all' ('/nightly all --a3-560t' for A3-560T; a bare '/nightly' never dispatches). If you pushed a new commit, also comment '/run' (or ask a maintainer to add a CI label): pushing alone does not start E2E, so no ci-gate check exists for the new head. The label is removed automatically, and this gate re-evaluated, once the latest non-presmoke nightly runs succeed; /nightly --presmoke runs neither set nor clear it."
+          fi
+
           if [ -n "$REVERT_VERIFIED_LABEL_EVENT" ]; then
             # A manual re-run uses the original event. Confirm that the
             # waiver still applies before marking this commit as passing.
             if [ "$BASE_CHECKOUT_OUTCOME" = success ] &&
                python3 .github/workflows/scripts/revert_waiver.py --confirm; then
+              # The nightly-failure check above ran before this exit: the
+              # label records a failed /nightly run on this PR, which the
+              # skip_ci waiver does not erase.
+              if [ "${HAS_NIGHTLY_FAILURE_LABEL}" = "true" ]; then
+                printf '%s\n' "${REASONS[@]}" > "$FAILURE_FILE"
+                echo "=== CI Gate: FAILED (${#REASONS[@]} problem(s)) ==="
+                exit 1
+              fi
               echo "::notice::Skipping repository CI for a revert PR with skip_ci."
               exit 0
             fi
@@ -1233,6 +1346,7 @@ jobs:
           echo "has_tests: ${HAS_TESTS}"
           echo "has_tests_a5: ${HAS_TESTS_A5}"
           echo "labels: main2main=${HAS_MAIN2MAIN_LABEL} ready-precise=${HAS_READY_LABEL} ready-a5=${HAS_READY_A5_LABEL}"
+          echo "nightly-failure label: ${HAS_NIGHTLY_FAILURE_LABEL}"
           if [ "${SELECT_TESTS_RESULT}" = "success" ] && [ -n "${MATCHED_MODULES// /}" ]; then
             echo "matched_modules: ${MATCHED_MODULES}"
           fi
@@ -1392,11 +1506,21 @@ jobs:
                   reason = f.read().strip()
           except OSError:
               reason = ""
+          # The live-label check may have failed open; carry that fact to the
+          # comment bot so the bypass is visible on the PR, not only in the log.
+          bypass_file = os.path.join(
+              os.environ["RUNNER_TEMP"], "nightly-failure-label-bypass.txt")
+          try:
+              with open(bypass_file) as f:
+                  label_check_failed = f.read().strip() == "true"
+          except OSError:
+              label_check_failed = False
           result = {
               "conclusion": os.environ["CHECK_OUTCOME"],
               "reason": reason,
               "pr": int(os.environ["PR_NUMBER"]),
               "head_sha": os.environ["HEAD_SHA"],
+              "nightly_label_check_failed": label_check_failed,
           }
           with open(os.path.join(result_dir, "ci-gate-result.json"), "w") as f:
               json.dump(result, f)
