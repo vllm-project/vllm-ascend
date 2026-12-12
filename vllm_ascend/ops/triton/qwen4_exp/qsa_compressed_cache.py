@@ -244,10 +244,9 @@ def try_qsa_compress_groups_norm_rope_store(
             or packed_payload.stride(1) != 1
         ):
             return False
-        raw_keys = packed_payload.view(torch.bfloat16).reshape(packed_payload.shape[0], 1, -1)
+        raw_keys = packed_payload.view(torch.bfloat16).unsqueeze(1)
         raw_positions = packed_payload
         position_offset = _PACKED_KEY_WORDS
-
     elif raw_keys.shape[1:] != (1, _HEAD_DIM) or raw_keys.dtype != torch.bfloat16 or raw_keys.stride(-1) != 1:
         return False
 

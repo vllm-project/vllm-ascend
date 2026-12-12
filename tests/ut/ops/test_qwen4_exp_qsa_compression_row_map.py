@@ -165,7 +165,6 @@ def test_position_rows_are_remapped_only_for_raw_rope_positions() -> None:
     for source, name in (
         (_QSA_SOURCE, "qsa_compress_groups_with_ratio"),
         (_QSA_SOURCE, "_validate_qsa_compression_inputs"),
-        (_SEGMENT_SOURCE, "try_qsa_compress_groups_norm_rope_store"),
     ):
         _, function_source = _function(source, name)
         assert (
@@ -174,15 +173,65 @@ def test_position_rows_are_remapped_only_for_raw_rope_positions() -> None:
         )
 
 
-def test_packed_int32_positions_are_accepted_with_int64_rope_cache() -> None:
-    _, function_source = _function(
-        _SEGMENT_SOURCE,
-        "try_qsa_compress_groups_norm_rope_store",
-    )
-    assert "packed_payload is None and raw_positions.dtype != torch.int64" in function_source
-    assert "raw_positions.stride(1) if packed_payload is not None else raw_positions.stride(2)" in function_source
-
-
 @_requires_projection_row_map
 def test_packed_pcp_rows_bypass_the_legacy_position_rank_guard() -> None:
     assert "packed_rows is not None or rope_position_cache is None or positions.ndim in (1, 2)" in _MODEL_QSA_SOURCE
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_segmented_source_rows_and_short_vectors(packed):
+    """Exercise the real dispatch checks without launching a device kernel."""
+    from types import SimpleNamespace
+    from typing import Any, cast
+    from unittest.mock import MagicMock
+
+    import torch
+
+    class HostTensor(torch.Tensor):
+        device = cast(torch.device, SimpleNamespace(type="npu"))
+
+    def tensor(*shape, dtype=torch.bfloat16):
+        return torch.empty(shape, dtype=dtype).as_subclass(HostTensor)
+
+    wrapper = "try_qsa_compress_groups_norm_rope_store"
+    tree = ast.parse(_SEGMENT_SOURCE)
+    tree.body = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign) or (isinstance(node, ast.FunctionDef) and node.name == wrapper)
+    ]
+    kernel = MagicMock()
+    namespace: dict[str, Any] = {
+        "torch": torch,
+        "HAS_TRITON": True,
+        "_compress_qsa_groups_norm_mrope_store_segments_kernel": kernel,
+    }
+    exec(compile(tree, "<segmented-wrapper>", "exec"), namespace)
+    launch = namespace[wrapper]
+    rows, sources = 3, 2
+    kwargs = dict(
+        raw_keys=tensor(sources, 1, 128),
+        raw_positions=tensor(sources, 1, 3, dtype=torch.int64),
+        compressor_state_cache=tensor(1, 4, 1, 128),
+        compressor_state_block_table=tensor(1, 1, dtype=torch.int32),
+        token_to_req=tensor(rows, dtype=torch.int32),
+        query_start_loc=tensor(2, dtype=torch.int32),
+        logical_positions=tensor(rows, dtype=torch.int64),
+        compressed_slots=tensor(rows, dtype=torch.int64),
+        compress_ratio=4,
+        rope_cache=tensor(1, 4, 1, 3, dtype=torch.int64),
+        norm_weight=tensor(128),
+        rotary_cache=tensor(16, 64),
+        compressed_cache=tensor(1, 4, 1, 128),
+        norm_eps=1e-6,
+        source_row_map=tensor(rows, dtype=torch.int64),
+        packed_payload=tensor(sources, 67, dtype=torch.int32) if packed else None,
+    )
+    for key in ("logical_positions", "compressed_slots"):
+        assert not launch(**{**kwargs, key: kwargs[key][:-1]})
+    assert not launch(**{**kwargs, "rope_cache": None})
+    assert not launch(**{**kwargs, "source_row_map": None})
+    kernel.__getitem__.assert_not_called()
+    assert launch(**kwargs)
+    kernel.__getitem__.assert_called_once_with((rows,))
+    assert kernel.__getitem__.return_value.call_args.kwargs["RAW_POSITION_OFFSET"] == (64 if packed else 0)
