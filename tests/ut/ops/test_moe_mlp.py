@@ -633,12 +633,14 @@ class TestUnifiedApplyActivation(unittest.TestCase):
         mock_act.assert_called_once_with("x")
 
     def test_silu_clamped_when_limit_set(self):
-        x = torch.randn(4, 8)
-        with patch(f"{MOE_MLP}.torch_npu.npu_swiglu", return_value="out", create=True) as mock_act:
-            _unified_apply_activation(_mlp_compute_input(swiglu_limit=2.0), x.clone(), self._quant_method())
-        gate, up = mock_act.call_args.args[0].chunk(2, dim=-1)
-        self.assertLessEqual(gate.max().item(), 2.0)
-        self.assertLessEqual(up.abs().max().item(), 2.0)
+        with (
+            patch(f"{MOE_MLP}.DeviceOperator.clipped_swiglu", return_value="out") as mock_act,
+            patch(f"{MOE_MLP}.torch_npu.npu_swiglu", create=True) as mock_swiglu,
+        ):
+            out = _unified_apply_activation(_mlp_compute_input(swiglu_limit=2.0), "x", self._quant_method())
+        self.assertEqual(out, "out")
+        mock_act.assert_called_once_with("x", swiglu_limit=2.0, swiglu_alpha=1.0, swiglu_beta=0.0)
+        mock_swiglu.assert_not_called()
 
     def test_swigluoai_uses_oai_forward(self):
         with patch(f"{MOE_MLP}.AscendSwigluOAIAndMul.swiglu_oai_forward", return_value="out") as mock_act:
