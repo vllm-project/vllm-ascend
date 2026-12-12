@@ -21,6 +21,7 @@ hardware_opt_in_features:
   - spec_decoding
 variants:
   w4a8_ascend:
+    hub: modelscope
     model_id: Eco-Tech/Kimi-K2.6-w4a8
     precision: int4
     label: W4A8 (Ascend)
@@ -30,8 +31,6 @@ variants:
     supported_hardware:
     - ascend_950dt
     - ascend_910c
-    extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
     extra_args:
     - --quantization
     - ascend
@@ -184,6 +183,7 @@ variants:
         install:
           pip: false
   ascend_w4a8:
+    hub: modelscope
     model_id: Eco-Tech/Kimi-K2.6-W4A8
     precision: int4
     label: W4A8 (ASCEND)
@@ -223,7 +223,6 @@ variants:
     - --additional-config
     - '{"scheduler_config":{"enable_balance_scheduling":true},"enable_mlapo":true,"enable_flashcomm1":true}'
     extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
       HCCL_OP_EXPANSION_MODE: AIV
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_BUFFSIZE: '600'

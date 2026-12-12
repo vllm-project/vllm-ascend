@@ -13,7 +13,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
+from typing import Any, cast
 
+import numpy as np
 import pytest
 import torch
 from torch import nn
@@ -195,6 +197,10 @@ class BaseDecoder(nn.Module):
         return self.mlp(hidden_states), residual
 
 
+class KDAAttention(nn.Module):
+    pass
+
+
 class Collectives:
     """Blocking TP collectives with distinct rank data, also for empty shards."""
 
@@ -232,6 +238,7 @@ def runtime(monkeypatch):
     context.pp = SimpleNamespace(is_first_rank=True, is_last_rank=True)
     # BaseModel above models the release's cumulative aux protocol.
     # Native main's centralized relay is covered separately with its real mixin/PPHandler.
+    AscendDeviceType = Enum("AscendDeviceType", ("A2", "A3", "A5"))
 
     namespace = {
         "torch": torch,
@@ -240,7 +247,11 @@ def runtime(monkeypatch):
         "BaseModel": BaseModel,
         "BaseDecoder": BaseDecoder,
         "BaseMLP": BaseMLP,
+        "AscendKimiK3DeltaAttention": KDAAttention,
+        "AscendDeviceType": AscendDeviceType,
         "bisect_left": bisect_left,
+        "cast": cast,
+        "get_ascend_device_type": lambda: AscendDeviceType.A2,
         "model_parallel_is_initialized": lambda: True,
         "IntermediateTensors": IntermediateTensors,
         "Enum": Enum,
@@ -336,6 +347,7 @@ def make_model(namespace, context, start, end, block_size, sp, materialized):
     model.config = SimpleNamespace(attn_res_block_size=block_size, hidden_size=3)
     model.start_layer, model.end_layer = start, end
     model.use_sequence_parallel = sp
+    model._can_defer_shared_add = False
     model.dspark_aux_capture_materialized = materialized
     model.aux_hidden_state_layers = (0, 1, 2, 3, 4, 5)
     model.layers = nn.ModuleList()
@@ -364,6 +376,43 @@ def make_model(namespace, context, start, end, block_size, sp, materialized):
     model.output_attn_res_proj = SimpleNamespace(weight=torch.ones(1, 3) * 0.1)
     model.output_attn_res_norm = SimpleNamespace(weight=torch.ones(3), variance_epsilon=1e-5)
     return model
+
+
+@pytest.mark.parametrize("num_tokens,num_pad_rows", [(32, 0), (40, 8)])
+def test_kda_pads_projection_before_reduce_scatter(runtime, num_tokens, num_pad_rows):
+    namespace, context = runtime
+    context.tp = 16
+    shard_size = (num_tokens + num_pad_rows) // context.tp
+    projection = torch.arange(num_tokens * 3, dtype=torch.float32).view(num_tokens, 3)
+    expected = torch.nn.functional.pad(projection, (0, 0, 0, num_pad_rows))
+    calls = []
+
+    class Attention(KDAAttention):
+        def forward(self, *, hidden_states, positions):
+            assert hidden_states.shape[0] == positions.shape[0] == num_tokens
+            return projection
+
+    def pad_rows(tensor, padding):
+        calls.append("pad")
+        assert padding == num_pad_rows
+        return torch.nn.functional.pad(tensor, (0, 0, 0, padding))
+
+    def reduce_scatter(tensor):
+        calls.append("reduce_scatter")
+        torch.testing.assert_close(tensor, expected, rtol=0, atol=0)
+        return tensor[:shard_size]
+
+    namespace["pad_rows"] = pad_rows
+    namespace["sp_all_gather"] = lambda tensor: tensor.repeat(context.tp, 1)
+    namespace["sp_reduce_scatter"] = reduce_scatter
+    layer = make_model(namespace, context, 0, 1, 2, True, False).layers[0]
+    layer.self_attn = Attention()
+    layer.mlp = nn.Identity()
+    hidden_states = torch.ones(shard_size, 3)
+    block_residual = torch.zeros(shard_size, 1, 3)
+    layer.forward_attn_residual(torch.arange(num_tokens), hidden_states, block_residual, None)
+
+    assert calls == (["pad", "reduce_scatter"] if num_pad_rows else ["reduce_scatter"])
 
 
 @pytest.fixture
@@ -737,10 +786,11 @@ def test_host_positions_after_rejection_or_chunk(
             events.append("copy")
             self.num_computed_tokens_cpu.copy_(self.req_states.num_computed_tokens.gpu)
 
-    namespace = {
+    namespace: dict[str, Any] = {
         "BaseStateRunner": BaseStateRunner,
         "MambaHybridModelState": type("MambaHybridModelState", (), {}),
         "contextmanager": contextmanager,
+        "np": np,
     }
     load_definitions("vllm_ascend/utils.py", {"is_deepseek_v41"}, namespace)
     load_definitions(
@@ -754,6 +804,7 @@ def test_host_positions_after_rejection_or_chunk(
                 "postprocess_sampled",
                 "postprocess_num_computed_tokens",
                 "_update_seq_lens_cpu",
+                "_sync_num_computed_tokens",
             }
         },
     )
@@ -777,7 +828,8 @@ def test_host_positions_after_rejection_or_chunk(
     )
     runner.num_computed_tokens_cpu = torch.tensor([35])
     runner.num_computed_tokens_event = SimpleNamespace(synchronize=lambda: events.append("wait"))
-    runner.input_buffers = SimpleNamespace(seq_lens_cpu=torch.zeros(1, dtype=torch.int64))
+    seq_lens_cpu = torch.zeros(1, dtype=torch.int64)
+    runner.input_buffers = SimpleNamespace(seq_lens_cpu=seq_lens_cpu, seq_lens_np=seq_lens_cpu.numpy())
     if prefill_chunk:
         runner.postprocess_num_computed_tokens(SimpleNamespace())
         expected_position = 27
@@ -785,7 +837,12 @@ def test_host_positions_after_rejection_or_chunk(
         runner.postprocess_sampled(None, None, None, None)
         expected_position = 11
     scheduler = SimpleNamespace(num_scheduled_tokens={"r": 4}, scheduled_cached_reqs=SimpleNamespace(req_ids=["r"]))
-    runner._update_seq_lens_cpu(scheduler, ["r"])
+    batch_req_state = SimpleNamespace(
+        req_ids=["r"],
+        idx_mapping_np=np.array([runner.req_states.req_id_to_index["r"]], dtype=np.intp),
+        num_scheduled_tokens=np.array([scheduler.num_scheduled_tokens["r"]], dtype=np.int32),
+    )
+    runner._update_seq_lens_cpu(scheduler, batch_req_state)
     needs_sync = owns_speculator or runner.sync_spec_pp_cpu_counts
     copies_count = runner.sync_spec_pp_cpu_counts if prefill_chunk else needs_sync
     if prefill_chunk:

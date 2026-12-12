@@ -8,9 +8,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.compilation import breakable_cudagraph
 from vllm.config.compilation import CUDAGraphMode
 
-from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend import ascend_forward_context as afc
+from vllm_ascend.compilation import breakable_aclgraph
+from vllm_ascend.device.hardware_profile import MoECommPolicy
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
     AutoRegressiveAclGraphManager,
     CudaGraphManager,
@@ -29,19 +33,85 @@ def _parent_init(
     **kwargs,
 ):
     """Mock the parent graph manager initialization."""
-    self._capture_descs = [object()]
+    self._capture_descs = {}
     self.cudagraph_mode = cudagraph_mode
 
 
 def _graph_config(pcp_size: int = 1) -> SimpleNamespace:
-    return SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size))
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
+        speculative_config=SimpleNamespace(draft_model_config=SimpleNamespace()),
+    )
 
 
 def _query_shape(query_len):
     return {"decode_query_lens": {query_len: 8}}
 
 
-def test_init_draft_prefill_graph():
+def _native_parent_init(self, config, device, mode, decode_query_lens, *, decode_request_sizes, **kwargs):
+    query_len, max_num_reqs = next(iter(decode_query_lens.items()))
+    """Build native dispatch tables without allocating device graphs."""
+    manager = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            prefill_cudagraph_capture_token_sizes=[4, 8, 12, 16],
+            decode_cudagraph_capture_request_sizes=[1, 2, 3, 4],
+            max_decode_cudagraph_capture_tokens=None,
+            max_cudagraph_capture_size=4096,
+        ),
+        cudagraph_mode=mode,
+        max_num_reqs=max_num_reqs,
+        decode_query_len=query_len,
+        decode_max_reqs={query_len: max_num_reqs},
+        decode_request_sizes=decode_request_sizes,
+        varlen_decode=False,
+        lora_capture_cases=[0],
+        vllm_config=SimpleNamespace(
+            uniform_decode_query_len=4,
+            model_config=SimpleNamespace(max_model_len=max_num_reqs),
+            cache_config=SimpleNamespace(use_kda_recoverssm=False),
+        ),
+        _capture_descs={},
+        _decode_descs={},
+        _candidates={},
+        _graphs_captured=True,
+        _maybe_ubatch_twin=lambda _: None,
+        _resolve_effective_loras=lambda count: count,
+    )
+    CudaGraphManager._init_candidates(manager)
+    self.__dict__.update(vars(manager))
+
+
+def test_breakable_optimizes_each_graph_segment_once():
+    class Graph(MagicMock):
+        def replay(self):
+            raise AssertionError("Optimization must not replay the graph")
+
+    graphs = [Graph(), Graph(), Graph()]
+    with (
+        patch.object(torch.cuda, "CUDAGraph", side_effect=graphs),
+        breakable_cudagraph.BreakableCUDAGraphCapture() as capture,
+    ):
+        capture.add_eager(lambda: None)
+        capture.add_eager(lambda: None)
+
+    entry = SimpleNamespace(capture=capture)
+    config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_super_kernel=True))
+    ctx = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
+    wrapper = object.__new__(breakable_aclgraph.BreakableACLGraphWrapper)
+    with (
+        patch.object(breakable_aclgraph, "get_ascend_config", return_value=config),
+        patch.object(breakable_aclgraph, "get_forward_context", return_value=ctx),
+        patch.object(breakable_cudagraph.BreakableCUDAGraphWrapper, "_capture"),
+    ):
+        wrapper._capture(entry, (), {})
+
+    assert entry.capture is capture
+    for graph in graphs:
+        graph.super_kernel_optimize.assert_called_once_with()
+
+
+@pytest.mark.parametrize("query_len", [2, 1])
+def test_init_draft_prefill_graph(query_len):
     """Verify initialization for the draft prefill graph."""
     with (
         patch.object(SpeculatorCudaGraphManager, "__init__", _parent_init),
@@ -56,7 +126,11 @@ def test_init_draft_prefill_graph():
         patch("vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.set_draft_graph_params") as set_decode,
     ):
         manager = AutoRegressiveAclGraphManager(
-            _graph_config(), torch.device("cpu"), CUDAGraphMode.FULL, **_query_shape(2)
+            _graph_config(),
+            torch.device("cpu"),
+            CUDAGraphMode.FULL,
+            is_draft_model_prefill=True,
+            **_query_shape(query_len),
         )
     assert manager.capture_sizes == [4, 8]
     assert manager.is_draft_model_prefill is True
@@ -66,14 +140,15 @@ def test_init_draft_prefill_graph():
 
 
 @pytest.mark.parametrize(
-    ("decode_query_len", "mode", "expected"),
+    ("decode_query_len", "is_prefill", "mode", "expected"),
     [
-        (2, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.PIECEWISE),
-        (2, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE),
-        (1, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_DECODE_ONLY),
+        (2, True, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.PIECEWISE),
+        (2, True, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE),
+        (1, True, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE),
+        (1, False, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_DECODE_ONLY),
     ],
 )
-def test_sharded_pcp_draft_prefill_avoids_full_graphs(decode_query_len, mode, expected):
+def test_sharded_pcp_draft_prefill_avoids_full_graphs(decode_query_len, is_prefill, mode, expected):
     """Sharded draft prefill stages inputs and all-gathers outside the forward."""
     with (
         patch.object(SpeculatorCudaGraphManager, "__init__", _parent_init),
@@ -84,7 +159,11 @@ def test_sharded_pcp_draft_prefill_avoids_full_graphs(decode_query_len, mode, ex
         ),
     ):
         manager = AutoRegressiveAclGraphManager(
-            _graph_config(pcp_size=2), torch.device("cpu"), mode, **_query_shape(decode_query_len)
+            _graph_config(pcp_size=2),
+            torch.device("cpu"),
+            mode,
+            is_draft_model_prefill=is_prefill,
+            **_query_shape(decode_query_len),
         )
     assert manager.cudagraph_mode == expected
 
@@ -103,106 +182,74 @@ def test_init_draft_decode_graph():
         ) as set_prefill,
         patch("vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.set_draft_graph_params") as set_decode,
     ):
-        manager = AutoRegressiveAclGraphManager(object(), torch.device("cpu"), CUDAGraphMode.FULL, **_query_shape(1))
+        manager = AutoRegressiveAclGraphManager(
+            object(), torch.device("cpu"), CUDAGraphMode.FULL, is_draft_model_prefill=False, **_query_shape(1)
+        )
     assert manager.is_draft_model_prefill is False
     set_decode.assert_called_once_with([4, 8])
     set_prefill.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "draft_moe,method,query_len,mode,limit,expected_max_requests",
+    ("is_prefill", "query_len", "request_sizes", "draft_quant_type", "full_tokens"),
     [
-        (True, MoECommType.MC2, 1, CUDAGraphMode.FULL_DECODE_ONLY, 16, 16),
-        (True, MoECommType.MC2, 1, CUDAGraphMode.FULL_DECODE_ONLY, 8, 8),
-        (True, MoECommType.FUSED_MC2, 1, CUDAGraphMode.FULL_DECODE_ONLY, 512, 512),
-        (True, MoECommType.ALLGATHER, 1, CUDAGraphMode.FULL_DECODE_ONLY, 512, 512),
-        (False, MoECommType.MC2, 1, CUDAGraphMode.FULL_DECODE_ONLY, 16, 512),
-        (True, MoECommType.MC2, 4, CUDAGraphMode.FULL_DECODE_ONLY, 16, 512),
-        (True, MoECommType.MC2, 1, CUDAGraphMode.NONE, 16, 512),
-        (True, MoECommType.ALLTOALL, 1, CUDAGraphMode.FULL_DECODE_ONLY, 512, 0),
+        (False, 1, [511, 512, 513], QuantType.NONE, {511, 512}),
+        (False, 1, [511, 512, 513], QuantType.W8A8MXFP, {511, 512, 513}),
+        (True, 4, [128, 256], QuantType.NONE, {512}),
+        (True, 4, [128, 256], QuantType.W8A8MXFP, {512, 1024}),
+        (True, 4, [128, 256], {"mxfp8": QuantType.W8A8MXFP, "bf16": QuantType.NONE}, {512}),
     ],
 )
-def test_draft_decode_capture_respects_moe_comm_policy(
-    draft_moe, method, query_len, mode, limit, expected_max_requests
+def test_a5_draft_full_graph_uses_descriptor_tokens(
+    monkeypatch, is_prefill, query_len, request_sizes, draft_quant_type, full_tokens
 ):
-    sizes = [1, 4, 8, 16, 32, 512]
-    original_sizes = sizes.copy()
-    parent_kwargs: dict[str, Any] = {}
-
-    def parent_init(self, *args, **kwargs):
-        parent_kwargs.update(kwargs)
-        _parent_init(self, *args, **kwargs)
-
-    with (
-        patch.object(SpeculatorCudaGraphManager, "__init__", parent_init),
-        patch.object(SpeculatorCudaGraphManager, "needs_capture", return_value=False),
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.collect_sorted_captured_token_sizes",
-            return_value=[],
-        ),
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.is_drafter_moe_model",
-            return_value=draft_moe,
-        ),
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.select_moe_comm_method",
-            side_effect=lambda size, _: method if size <= limit else MoECommType.ALLTOALL,
-        ),
-    ):
-        AutoRegressiveAclGraphManager(
-            _graph_config(),
-            torch.device("cpu"),
-            mode,
-            decode_query_lens={query_len: 512},
-            decode_request_sizes=sizes,
-        )
-    compatible_sizes = parent_kwargs["decode_request_sizes"]
-    assert max(compatible_sizes, default=0) == expected_max_requests
-    assert sizes == original_sizes
-
-    # Exercise native descriptor creation and dispatch, including the eager
-    # boundary, without allocating a device graph or changing the config grid.
-    compilation = SimpleNamespace(
-        prefill_cudagraph_capture_token_sizes=[4, 8, 12, 16],
-        decode_cudagraph_capture_request_sizes=[1, 2, 3, 4],
-        max_decode_cudagraph_capture_tokens=None,
-        max_cudagraph_capture_size=4096,
-    )
-    native: Any = SimpleNamespace(
-        compilation_config=compilation,
-        cudagraph_mode=mode,
-        max_num_reqs=512,
-        decode_query_len=query_len,
-        decode_max_reqs={query_len: 512},
-        decode_request_sizes=compatible_sizes,
-        varlen_decode=False,
-        lora_capture_cases=[0],
-        vllm_config=SimpleNamespace(
-            uniform_decode_query_len=4,
-            model_config=SimpleNamespace(max_model_len=512),
-            cache_config=SimpleNamespace(use_kda_recoverssm=False),
-        ),
-        _capture_descs={},
-        _decode_descs={},
-        _candidates={},
-        _graphs_captured=True,
-        _maybe_ubatch_twin=lambda _: None,
-        _resolve_effective_loras=lambda count: count,
-    )
-    CudaGraphManager._init_candidates(native)
-    captured = [desc for descs in native._capture_descs.values() for desc in descs]
-    if mode == CUDAGraphMode.NONE:
-        assert not captured
+    config = _graph_config()
+    config.parallel_config.enable_expert_parallel = True
+    config.parallel_config.tensor_parallel_size = 1
+    config.parallel_config.world_size_across_dp = 8
+    config.parallel_config.pipeline_parallel_size = 1
+    config.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(num_experts_per_tok=10))
+    draft_config = config.speculative_config.draft_model_config
+    if isinstance(draft_quant_type, dict):
+        draft_config.draft_moe_quant_types = draft_quant_type
     else:
-        assert max((desc.num_reqs for desc in captured), default=0) == expected_max_requests
-    if draft_moe and query_len == 1 and method == MoECommType.MC2 and mode != CUDAGraphMode.NONE:
-        at_limit = CudaGraphManager.dispatch(native, limit, limit, uniform_token_count=1, num_active_loras=0)
-        above_limit = CudaGraphManager.dispatch(native, limit + 1, limit + 1, uniform_token_count=1, num_active_loras=0)
-        assert at_limit.cg_mode == CUDAGraphMode.FULL
-        assert above_limit.cg_mode == CUDAGraphMode.NONE
-        assert above_limit.num_reqs == limit + 1
-        assert above_limit.num_tokens == limit + 1
-    assert compilation.decode_cudagraph_capture_request_sizes == [1, 2, 3, 4]
+        draft_config.draft_moe_quant_type = draft_quant_type
+    draft_config.hf_text_config = SimpleNamespace(num_experts_per_tok=4)
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
+    monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=8))
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1))
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    monkeypatch.setattr(afc, "_mc2_tokens_capacity", 1024)
+    monkeypatch.setattr(
+        afc,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(supports=lambda _: True, moe_comm_policy=MoECommPolicy.CAPACITY_AND_WORLD_SIZE),
+    )
+    with (
+        patch.object(SpeculatorCudaGraphManager, "__init__", _native_parent_init),
+        patch("vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.is_drafter_moe_model", return_value=True),
+        patch("vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.set_draft_graph_prefill_params"),
+        patch("vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.set_draft_graph_params"),
+    ):
+        draft_config_for_routing = SimpleNamespace(**vars(config))
+        draft_config_for_routing.model_config = draft_config
+        with afc.mrv2_draft_routing_context(draft_config_for_routing):
+            manager = AutoRegressiveAclGraphManager(
+                config,
+                torch.device("cpu"),
+                CUDAGraphMode.FULL_DECODE_ONLY,
+                decode_query_lens={query_len: max(request_sizes)},
+                is_draft_model_prefill=is_prefill,
+                decode_request_sizes=request_sizes,
+            )
+
+    assert set(manager.capture_sizes) == full_tokens
+    for reqs in request_sizes:
+        tokens = reqs * query_len
+        desc = manager.dispatch(reqs, tokens, uniform_token_count=query_len, num_active_loras=0)
+        assert desc.cg_mode == (CUDAGraphMode.FULL if tokens in full_tokens else CUDAGraphMode.NONE)
+        assert (desc.num_reqs, desc.num_tokens) == (reqs, tokens)
 
 
 def test_run_fullgraph_uses_updatable_graph():
@@ -269,19 +316,32 @@ def test_run_fullgraph_uses_legacy_graph():
 
 
 @pytest.mark.parametrize("warmup", [False, True])
-def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup):
+@pytest.mark.parametrize("verification_width", [3, 0])
+def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup, verification_width):
     """Draft prefill capture stages PCP metadata before invoking its forward."""
-    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    query_len = verification_width + 1
+    num_tokens = 2 * query_len
+    config = _graph_config()
+    config.parallel_config.data_parallel_size = 1
+    with patch.object(SpeculatorCudaGraphManager, "__init__", _parent_init):
+        manager = AutoRegressiveAclGraphManager(
+            config, torch.device("cpu"), CUDAGraphMode.FULL, is_draft_model_prefill=True, **_query_shape(query_len)
+        )
     manager.speculator = object()
-    manager.is_draft_model_prefill = True
     manager.max_num_reqs = 4
-    manager.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1))
+    manager.vllm_config = config
     forward_fn = MagicMock()
     model_state, input_buffers, block_tables, kv_cache_config = (object() for _ in range(4))
     attn_groups: Any = object()
     pcp_manager = MagicMock()
-    metadata, slots = object(), object()
-    desc = SimpleNamespace(num_tokens=8, num_reqs=2, cg_mode=CUDAGraphMode.FULL, max_query_len=4, uniform_token_count=4)
+    metadata, slots = {"draft": object()}, object()
+    desc = SimpleNamespace(
+        num_tokens=num_tokens,
+        num_reqs=2,
+        cg_mode=CUDAGraphMode.FULL,
+        max_query_len=query_len,
+        uniform_token_count=query_len,
+    )
 
     def capture_side_effect(manager_arg, create_forward_fn, progress_bar_desc=None):
         assert manager_arg is manager
@@ -310,17 +370,17 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup):
         )
     prepare_inputs.assert_called_once_with(
         2,
-        8,
+        num_tokens,
         model_state,
         input_buffers,
         block_tables,
         attn_groups,
         kv_cache_config,
         full_cudagraph=True,
-        max_query_len=4,
+        max_query_len=query_len,
         pcp_manager=pcp_manager,
     )
-    forward_fn.assert_called_once_with(2, 8, metadata, slots, None, CUDAGraphMode.FULL)
+    forward_fn.assert_called_once_with(2, num_tokens, metadata, slots, None, CUDAGraphMode.FULL)
 
 
 def test_capture_draft_decode_prepares_inputs_and_runs_forward():

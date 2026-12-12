@@ -38,6 +38,11 @@ MOE_GATING_EXPERT_GROUP_ALIGNMENT = 32
 MOE_GATING_MAX_ALIGNED_EXPERTS = 2048
 
 
+def deepseek_v4_image_token_mask(input_ids: torch.Tensor, image_sentinel_lo: int) -> torch.Tensor:
+    image_hi = image_sentinel_lo + DEEPSEEK_V4_IMAGE_SENTINEL_COUNT
+    return (input_ids >= image_sentinel_lo) & (input_ids < image_hi)
+
+
 def select_deepseek_v4_vision_experts(
     router_logits: torch.Tensor,
     input_ids: torch.Tensor,
@@ -57,8 +62,7 @@ def select_deepseek_v4_vision_experts(
     checkpoint's ``bias_vl`` with the sqrt-softplus router scores.
     """
     scores = torch.nn.functional.softplus(router_logits).sqrt()
-    image_hi = image_sentinel_lo + DEEPSEEK_V4_IMAGE_SENTINEL_COUNT
-    image_mask = (input_ids >= image_sentinel_lo) & (input_ids < image_hi)
+    image_mask = deepseek_v4_image_token_mask(input_ids, image_sentinel_lo)
     row_bias = torch.where(
         image_mask.unsqueeze(-1),
         bias_vl.to(scores.dtype).unsqueeze(0),
@@ -227,6 +231,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         indices_type: torch.dtype | None,
         *,
         input_ids: torch.Tensor | None = None,
+        input_ids_are_local: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         fused_supported = self.is_fused_supported(router_logits)
         # TODO: Revisit this one-time cache if router_logits.shape[-1] changes
@@ -249,7 +254,8 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             if self.tid2eid is not None or self.bias_vl is not None:
                 if input_ids is None:
                     raise ValueError("DeepSeek V4 vision/hash MoE routing requires input_ids.")
-                input_ids = self._prepare_routing_input_ids(input_ids, router_logits.shape[0])
+                if not input_ids_are_local:
+                    input_ids = self._prepare_routing_input_ids(input_ids, router_logits.shape[0])
                 tid2eid_ones = self.tid2eid.to(torch.int32) if self.tid2eid is not None else None
             else:
                 input_ids = None

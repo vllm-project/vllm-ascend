@@ -43,6 +43,8 @@ Download the weights to a directory that is accessible from the deployment envir
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Use the vLLM-Ascend Docker image that corresponds to your hardware. Replace the model-weight mount with the path used in your environment.
 
 === "Atlas A2 inference products"
@@ -245,3 +247,7 @@ For common environment, installation, and general parameter issues, see the [Pub
 **Cause:** An automatically detected large context length can create a full causal attention mask whose memory consumption grows quadratically with `max_model_len`.
 
 **Solution:** If an out-of-memory error occurs, set `--max-model-len` explicitly to a conservative value (for example `4096`) and increase it only after verifying available NPU memory. Also confirm that `--block-size 128` is used as required by the model.
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

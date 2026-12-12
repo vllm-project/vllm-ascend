@@ -102,7 +102,6 @@ function(op_add_subdirectory OP_LIST OP_DIR_LIST)
         )
         if(BUILD_OPEN_PROJECT AND (NOT BUILD_OPS_RTY_KERNEL))
             file(GLOB CANNDEV_OPS_HOST_CMAKE_FILES
-                "${CMAKE_CURRENT_SOURCE_DIR}/mla_preprocess/CMakeLists.txt"
                 "${CMAKE_CURRENT_SOURCE_DIR}/posembedding/**/op_host/CMakeLists.txt"
                 "${CMAKE_CURRENT_SOURCE_DIR}/moe/**/op_host/CMakeLists.txt"
                 "${CMAKE_CURRENT_SOURCE_DIR}/ffn/**/op_host/CMakeLists.txt"
@@ -675,6 +674,14 @@ function(add_bin_compile_target)
             # changes invalidate cached kernels.
             if (EXISTS ${VLLM_ASCEND_CANN_COMPAT_HEADER})
                 list(APPEND _CACHE_SHARED_COMPILER_INPUTS ${VLLM_ASCEND_CANN_COMPAT_HEADER})
+            endif()
+            # The 310P GDN launchers include this header from moe/common, outside
+            # the staged operator source trees.
+            if (op_file STREQUAL "chunk_fwd_o_vllm" OR
+                op_file STREQUAL "chunk_gated_delta_rule_compute_wy" OR
+                op_file STREQUAL "chunk_gated_delta_rule_fwd_h_vllm")
+                list(APPEND _CACHE_SHARED_COMPILER_INPUTS
+                     "${OPS_TRANSFORMER_DIR}/moe/common/kernel_utils/arch20/compat_310p.h")
             endif()
 
             set(

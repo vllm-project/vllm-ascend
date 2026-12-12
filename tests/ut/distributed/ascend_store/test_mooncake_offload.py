@@ -4,17 +4,19 @@
 
 import threading
 import unittest
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import numpy as np
+import pytest
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore, cpu_cache
-from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
+from tests.ut.distributed.ascend_store.test_pool_worker import make_worker, start_patch
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVTransferThread
@@ -22,6 +24,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LayerwiseReuseLayout,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import block_key_offload
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key_offload import (
     BlockKeySnapshot,
     _load_entries,
@@ -36,7 +39,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 
 
 class TestMooncakeOffload(unittest.TestCase):
-    def make_ring(self, buffers=1, hybrid=False, block_size=16, num_blocks=9, native_mtp=False):
+    def make_ring(self, buffers=1, hybrid=False, block_size=16, num_blocks=9, native_mtp=False, *, store=None, **ranks):
         names = [f"model.layers.{layer}.kv" for layer in range(4)]
         spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype="uint8")
         if native_mtp:
@@ -72,9 +75,10 @@ class TestMooncakeOffload(unittest.TestCase):
             use_layerwise=True,
             cache_block_size=block_size,
             extra_config={"backend": "mooncake", "use_layerwise": True},
+            **ranks,
         )
         worker.vllm_config.speculative_config = None
-        worker.m_store = MemoryRangeStore()
+        worker.m_store = MemoryRangeStore() if store is None else store
         arrays = [np.zeros((num_blocks, block_size * 2), dtype=np.uint8) for _ in range(buffers)]
         if native_mtp:
             arrays.append(np.zeros((num_blocks, block_size * 2), dtype=np.uint8))
@@ -126,10 +130,20 @@ class TestMooncakeOffload(unittest.TestCase):
         self.addCleanup(finish)
         return worker, arrays, errors
 
+    def make_replica_rings(self, pcp_size, tp_size=1, **options):
+        store = MemoryRangeStore()
+        for group in ("get_tp_group", "get_pcp_group"):
+            start_patch(self, f"vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.{group}")
+        workers = [
+            self.make_ring(store=store, pcp_size=pcp_size, pcp_rank=pcp, tp_size=tp_size, tp_rank=tp, **options)
+            for pcp, tp in product(range(pcp_size), range(tp_size))
+        ]
+        return store, workers
+
     @staticmethod
-    def make_metadata():
+    def make_metadata(snapshot_batch_id=None):
         metadata = AscendConnectorMetadata(set())
-        metadata.snapshot_batch_id = uuid4().hex
+        metadata.snapshot_batch_id = snapshot_batch_id or uuid4().hex
         return metadata
 
     @staticmethod
@@ -155,8 +169,8 @@ class TestMooncakeOffload(unittest.TestCase):
         )
         return request
 
-    def run_step(self, worker, arrays, request, previous=0):
-        metadata = self.make_metadata()
+    def run_step(self, worker, arrays, request, previous=0, *, snapshot_batch_id=None):
+        metadata = self.make_metadata(snapshot_batch_id)
         metadata.add_request(request)
         worker.prepare_layerwise_step(metadata)
         for layer in range(worker.num_layers):
@@ -170,13 +184,16 @@ class TestMooncakeOffload(unittest.TestCase):
         self.assertFalse(worker.m_store.open_reads)
 
     def test_real_shared_buffer_roundtrip_across_partial_and_aligned_chunks(self):
-        for buffers in (1, 2):
-            with self.subTest(buffers=buffers):
-                worker, arrays, errors = self.make_ring(buffers)
-                self.run_step(worker, arrays, self.request(20))
-                self.run_step(worker, arrays, self.request(32, previous=20), 20)
-                self.run_step(worker, arrays, self.request(48, previous=32, last=True), 32)
-                self.assertFalse(errors)
+        for buffers, pcp_size in ((1, 1), (2, 1), (1, 2)):
+            with self.subTest(buffers=buffers, pcp_size=pcp_size):
+                store, workers = self.make_replica_rings(pcp_size, buffers=buffers)
+                for previous, end in ((0, 20), (20, 32), (32, 48)):
+                    for worker, arrays, errors in workers:
+                        request = self.request(end, previous=previous, last=end == 48)
+                        self.run_step(worker, arrays, request, previous, snapshot_batch_id=str(end))
+                        self.assertFalse(errors)
+                    if previous == 0:
+                        self.assertEqual(len(store.complete), 2)  # The next step restores the full block and tail.
 
     def test_shared_metadata_is_built_once_per_group(self):
         worker, arrays, _ = self.make_ring()
@@ -198,7 +215,7 @@ class TestMooncakeOffload(unittest.TestCase):
             previous = end - 16
             request = self.request(end, previous=previous, last=end == 48)
             request.block_ids_by_group = [[1, 2, 3, 4], [5, 6, 7, 8]]
-            request.block_ids_by_group_np = [np.asarray(ids) for ids in request.block_ids_by_group]
+            request.transfer.block_ids_by_group_np = [np.asarray(ids) for ids in request.block_ids_by_group]
             request.num_prompt_tokens = 48
             meta = self.make_metadata()
             meta.add_request(request)
@@ -217,16 +234,26 @@ class TestMooncakeOffload(unittest.TestCase):
         self.assertFalse(errors)
 
     def test_batch_put_start_is_not_per_layer_or_request(self):
-        worker, _, _ = self.make_ring()
-        first, second = self.request(20), self.request(20)
-        second.req_id = "second"
-        metadata = self.make_metadata()
-        metadata.add_request(first)
-        metadata.add_request(second)
-        with patch.object(worker.m_store, "batch_put_start", wraps=worker.m_store.batch_put_start) as start:
-            worker.prepare_layerwise_step(metadata)
-        self.assertEqual(start.call_count, 1)
-        self.assertEqual(len(start.call_args.args[0]), 3)  # common prefix + two private tails
+        for pcp_size in (1, 2):
+            with self.subTest(pcp_size=pcp_size):
+                store, workers = self.make_replica_rings(pcp_size, tp_size=2, hybrid=True)
+                expected: set[str] = set()
+                for worker, _, _ in workers:
+                    metadata = self.make_metadata("batch")
+                    first, second = self.request(36), self.request(36)
+                    second.req_id, second.save_start_token = "second", 16
+                    for req in (first, second):
+                        req.block_ids_by_group = [[1, 2, 3, 4], [5, 6, 7, 8]]
+                        metadata.add_request(req)
+                    with patch.object(store, "batch_put_start", wraps=store.batch_put_start) as start:
+                        worker.prepare_layerwise_step(metadata)
+                    self.assertLessEqual(start.call_count, 1)
+                    for group in (0, 1):
+                        expected.update(worker._make_layerwise_full_key(group, h.hex()) for h in first.block_hashes)
+                        expected.update(worker._block_key_snapshots[r.req_id][group][2].key for r in (first, second))
+                self.assertEqual(len(expected), 4 + 4 * len(workers))
+                self.assertEqual(set(store.objects), expected)
+                self.assertFalse(store.complete)
 
     def test_missing_required_prefix_aborts_before_computation(self):
         worker, _, _ = self.make_ring()
@@ -302,7 +329,7 @@ class TestMooncakeOffload(unittest.TestCase):
         external.can_save = False
         external.load_spec.layerwise_previous_step = False
         external.block_ids_by_group = [[5, 6, 7, 8]]
-        external.block_ids_by_group_np = [np.asarray(external.block_ids_by_group[0])]
+        external.transfer.block_ids_by_group_np = [np.asarray(external.block_ids_by_group[0])]
         metadata = self.make_metadata()
         metadata.add_request(running)
         metadata.add_request(external)
@@ -336,7 +363,7 @@ class TestMooncakeOffload(unittest.TestCase):
             )
             request.num_prompt_tokens = 16395
             request.block_ids_by_group = [list(range(1, count + 1)), list(range(count + 1, 2 * count + 1))]
-            request.block_ids_by_group_np = [np.asarray(ids) for ids in request.block_ids_by_group]
+            request.transfer.block_ids_by_group_np = [np.asarray(ids) for ids in request.block_ids_by_group]
             metadata = self.make_metadata()
             metadata.add_request(request)
             worker.prepare_layerwise_step(metadata)
@@ -367,7 +394,7 @@ class TestMooncakeOffload(unittest.TestCase):
             request = self.request(end, previous=previous)
             request.num_prompt_tokens = 64
             request.block_ids_by_group = [[1, 2, 3, 4], [5, 6, 7, 8]]
-            request.block_ids_by_group_np = [np.asarray(ids) for ids in request.block_ids_by_group]
+            request.transfer.block_ids_by_group_np = [np.asarray(ids) for ids in request.block_ids_by_group]
             metadata = self.make_metadata()
             metadata.add_request(request)
             worker.prepare_layerwise_step(metadata)
@@ -525,3 +552,133 @@ class TestMooncakeOffload(unittest.TestCase):
         self.assertTrue(next_step.load_spec.layerwise_previous_step)
         self.assertEqual(next_step.target_token_len, 16396)
         self.assertEqual(next_step.load_spec.kvpool_cached_tokens, 16395)
+
+
+def test_missing_required_compressed_page_fails_closed():
+    worker = SimpleNamespace(
+        group_uses_align_state=[False],
+        grouped_block_size=[128],
+        use_eagle=False,
+        _group_reuses_buffer=lambda group: True,
+        _reused_layers_by_group={0: {0}},
+        _block_key_snapshots={},
+        _layerwise_load_snapshot_start=lambda *args: None,
+    )
+    request = SimpleNamespace(
+        load_spec=SimpleNamespace(
+            can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=128, kvpool_store_skip_tokens=None
+        ),
+        req_id="request",
+        layerwise_request_id="incarnation",
+        block_ids_by_group=[[0]],
+    )
+    with pytest.raises(ValueError, match="null block"):
+        _load_entries(worker, request, 0, [b"hash"], None)
+
+
+def test_offload_save_tasks_follow_opened_keys_instead_of_public_mask():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
+
+    worker = object.__new__(pool_worker.LayerwiseKVPoolWorker)
+    worker._is_layerwise_save_owner = lambda group: True
+    worker.grouped_block_size = [128]
+    worker.num_layers = 1
+    worker.layer_save_tasks = [[]]
+    worker.use_block_key_layerwise = worker.layerwise_offload = True
+    request = SimpleNamespace(
+        can_save=True,
+        partial_block_index=5,
+        transfer=SimpleNamespace(
+            save_key_block_offset=3,
+            save_block_keys=["offload_v1:incarnation:768:3", None],
+            save_last_block_key="offload_v1:incarnation:768:5",
+            store_masks=[[False] * 6],
+        ),
+    )
+    worker._process_save_for_layer_batch([request], 0)
+    [task] = worker.layer_save_tasks[0]
+    [block_range] = task.block_ranges
+    assert (block_range.start_block, block_range.end_block, block_range.partial_block_index) == (3, 5, 5)
+
+
+@pytest.mark.parametrize(
+    ("offload", "target", "is_last_chunk"),
+    [(True, 1024, False), (True, 1030, True), (False, 1024, True)],
+)
+def test_layerwise_prefill_keeps_checkpoint_for_partial_tail(monkeypatch, offload, target, is_last_chunk):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_scheduler
+
+    monkeypatch.setattr(
+        pool_scheduler,
+        "ReqMeta",
+        SimpleNamespace(from_request_tracker=lambda *args, **kwargs: SimpleNamespace(**kwargs)),
+    )
+    scheduler = SimpleNamespace(
+        layerwise_offload=offload,
+        shared_pool_enabled=False,
+        _get_last_chunk_tokens_num=lambda tokens: len(tokens) // 128 * 128,
+        cache_transfer_granularity=128,
+        _discard_partial_chunks=True,
+        enable_partial_hash_hits=False,
+        original_block_size=128,
+        kv_cache_group_families=(),
+        hash_block_size=128,
+        num_hash_lookahead_tokens=0,
+    )
+    tracker = SimpleNamespace(prefill_end_tokens=1030, token_len=target)
+    request = SimpleNamespace(block_hashes=[], all_token_ids=[0] * 1030)
+    meta = pool_scheduler.BaseKVPoolScheduler._build_req_meta(scheduler, tracker, request, None, [0] * 1030, False)
+    assert meta.is_last_chunk is is_last_chunk
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "size", "hash_lag"),
+    [
+        (4096, 128, 0),
+        (4097, 4096, 0),
+        (8193, 128, 2),
+        (122798, 128, 0),
+    ],
+)
+def test_transfer_suffix_snapshots_match_next_step_keys(endpoint, size, hash_lag):
+    total = (endpoint + size - 1) // size
+    hashes = [str(i).encode() for i in range(max(0, endpoint // size - hash_lag))]
+    worker = SimpleNamespace(
+        grouped_block_size=[size],
+        group_uses_align_state=[False],
+        cache_transfer_granularity=4096,
+        _reused_layers_by_group={0: {0}},
+        _is_layerwise_save_owner=lambda group: True,
+        _layerwise_save_mask=lambda *_: None,
+        _make_layerwise_full_key=lambda group, key: key,
+    )
+    request = SimpleNamespace(
+        target_token_len=endpoint,
+        save_start_token=0,
+        can_save=True,
+        block_ids_by_group=[list(range(1, total + 1))],
+        transfer=SimpleNamespace(store_masks=None),
+        req_id="request",
+        layerwise_request_id="incarnation",
+        load_spec=SimpleNamespace(
+            can_load=True,
+            layerwise_previous_step=True,
+            kvpool_cached_tokens=endpoint,
+            kvpool_store_skip_tokens=None,
+            layerwise_snapshot_end_token=endpoint,
+        ),
+    )
+    snapshots: dict[int, block_key_offload.BlockKeySnapshot] = {}
+    saved = block_key_offload._save_entries(
+        worker, request, SimpleNamespace(transfer=SimpleNamespace()), 0, hashes, snapshots, "incarnation"
+    )
+    worker._block_key_snapshots = {request.req_id: {0: snapshots}}
+    expected = [(key, total - 1 if slot is None else slot) for key, slot in saved]
+    # Hashes arriving on the next scheduler step must not change which
+    # namespace the preceding save used.
+    for restore_hashes in (hashes, hashes + [b"new"] * 8):
+        loaded = _load_entries(worker, request, 0, restore_hashes, None)
+        assert loaded == expected
+    if endpoint == 122798 and size == 128 and not hash_lag:
+        assert sum("offload_v1:" in key and slot is not None for key, slot in saved) == 31
+        assert sum("offload_v1:" in key for key, _ in saved) == 32

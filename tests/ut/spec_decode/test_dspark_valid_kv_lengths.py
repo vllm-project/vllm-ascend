@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """FIA's valid-length list must not include unwritten DSpark lookahead slots."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -36,21 +36,20 @@ def _spec(lengths, *, architecture="MLA", use_dcp=False):
 def test_exact_valid_lengths_ignore_target_upper_bound(length, padded, use_dcp):
     # The observed target upper bound + width overstated the draft by 1 or 8.
     spec = _spec([length, 99999, 99999, 99999], use_dcp=use_dcp)
-    actual, prefilling = spec._prepare_draft_dcp_metadata_inputs(1, padded, 8)
+    actual = spec._prepare_draft_dcp_metadata_inputs(1, padded)
     assert actual is not None
     assert actual.device.type == "cpu"
     assert actual.dtype == torch.int32
     assert actual.tolist() == [length] + [0] * (padded - 1)
-    assert not prefilling.any()
     assert spec.input_buffers.seq_lens.tolist() == [length, 99999, 99999, 99999]
 
 
 @pytest.mark.parametrize("use_dcp", [False, True])
 def test_exact_lengths_refresh_after_rejection(use_dcp):
     spec = _spec([22666, 19051, 99999, 99999], use_dcp=use_dcp)
-    first, _ = spec._prepare_draft_dcp_metadata_inputs(2, 4, 8)
+    first = spec._prepare_draft_dcp_metadata_inputs(2, 4)
     spec.input_buffers.seq_lens[:2].copy_(torch.tensor([22667, 19059]))
-    second, _ = spec._prepare_draft_dcp_metadata_inputs(2, 4, 8)
+    second = spec._prepare_draft_dcp_metadata_inputs(2, 4)
     assert first is not None and second is not None
     assert first.tolist() == [22666, 19051, 0, 0]
     assert second.tolist() == [22667, 19059, 0, 0]
@@ -58,30 +57,28 @@ def test_exact_lengths_refresh_after_rejection(use_dcp):
 
 @pytest.mark.parametrize("use_dcp", [False, True])
 def test_padded_idle_has_zero_valid_lengths(use_dcp):
-    actual, prefilling = _spec([99999] * 4, use_dcp=use_dcp)._prepare_draft_dcp_metadata_inputs(0, 4, 8)
+    actual = _spec([99999] * 4, use_dcp=use_dcp)._prepare_draft_dcp_metadata_inputs(0, 4)
     assert actual is not None
     assert actual.tolist() == [0] * 4
-    assert not prefilling.any()
 
 
 @pytest.mark.parametrize("architecture", ["GQA", "SFA", None])
 def test_non_mla_unchanged(architecture):
-    actual, prefilling = _spec([73], architecture=architecture)._prepare_draft_dcp_metadata_inputs(1, 2, 8)
+    actual = _spec([73], architecture=architecture)._prepare_draft_dcp_metadata_inputs(1, 2)
     assert actual is None
-    assert not prefilling.any()
 
 
 @pytest.mark.parametrize("architecture", ["MLA", "GQA"])
 def test_dcp_does_not_add_query_width_to_stale_target_lengths(architecture):
     spec = _spec([73, 99999], architecture=architecture, use_dcp=True)
-    actual, _ = spec._prepare_draft_dcp_metadata_inputs(1, 2, 8)
+    actual = spec._prepare_draft_dcp_metadata_inputs(1, 2)
     assert actual.tolist() == [73, 0]
     assert spec.target_input_buffers.seq_lens_cpu.tolist() == [99999]
 
 
-@pytest.mark.parametrize("entrypoint", ["regular", "ACL_update"])
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
 @pytest.mark.parametrize("use_dcp", [False, True])
-def test_regular_and_graph_metadata_get_same_exact_cpu_view(monkeypatch, entrypoint, use_dcp):
+def test_regular_and_graph_metadata_get_same_exact_cpu_view(monkeypatch, mode, use_dcp):
     spec = _spec([22666, 99999, 99999, 99999], use_dcp=use_dcp)
     spec.num_query_per_req = 8
     spec.arange_np = np.arange(5, dtype=np.int32)
@@ -97,34 +94,26 @@ def test_regular_and_graph_metadata_get_same_exact_cpu_view(monkeypatch, entrypo
     )
     metadata = {"draft.0": SimpleNamespace(decode=decode)}
     monkeypatch.setattr(DSparkSpeculator, "_build_attn_metadata", MagicMock(return_value=metadata))
-    monkeypatch.setattr(speculator_module, "build_attn_metadata_wrapper", nullcontext)
-    supplied = []
+    factory = MagicMock(return_value=nullcontext())
+    monkeypatch.setattr(speculator_module, "build_attn_metadata_factory", factory)
     prepare = MagicMock(wraps=spec._prepare_draft_dcp_metadata_inputs)
     monkeypatch.setattr(spec, "_prepare_draft_dcp_metadata_inputs", prepare)
-
-    @contextmanager
-    def factory(*args, **kwargs):
-        supplied.append(kwargs["seq_lens_cpu"])
-        yield
-
-    monkeypatch.setattr(speculator_module, "build_attn_metadata_factory", factory)
     # The upstream parent still adds width to this optimistic value. The
     # Ascend factory must supply the independent, exact draft-length view.
     upper_bound = torch.tensor([22666], dtype=torch.int32)
-    if entrypoint == "ACL_update":
-        result = spec.build_draft_attn_metadatas(4, upper_bound)[0]
-    else:
-        result = spec._build_uniform_attn_metadata(
-            num_reqs=1,
-            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=32, num_reqs=4),
-            num_query_per_req=8,
-            seq_lens_cpu_upper_bound=upper_bound,
-            step=8,
-            causal=False,
-        )
+    result = spec._build_uniform_attn_metadata(
+        num_reqs=1,
+        batch_desc=BatchExecutionDescriptor(cg_mode=mode, num_tokens=32, num_reqs=4),
+        num_query_per_req=8,
+        seq_lens_cpu_upper_bound=upper_bound,
+        step=8,
+        causal=False,
+    )
+    if mode == CUDAGraphMode.FULL:
+        assert spec.draft_graph_replay_metadata is metadata
     assert result is metadata
-    assert any(value is not None and value.tolist() == [22666, 0, 0, 0] for value in supplied)
-    assert all(value is None or value.tolist() == [22666, 0, 0, 0] for value in supplied)
-    prepare.assert_called_once_with(1, 4, 8)
+    factory.assert_called_once()
+    assert factory.call_args.kwargs["seq_lens_cpu"].tolist() == [22666, 0, 0, 0]
+    prepare.assert_called_once_with(1, 4)
     assert upper_bound.tolist() == [22666]
-    assert decode.actual_seq_lengths_q == [8, 16, 24, 32]
+    assert decode.actual_seq_lengths_q == ([8, 16, 24, 32] if mode == CUDAGraphMode.FULL else [8])

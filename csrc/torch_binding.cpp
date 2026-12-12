@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-#include <dlfcn.h>
 #include <torch/extension.h>
 #include <torch/library.h>
 #include <torch/version.h>
@@ -33,13 +32,10 @@
 #include "aclnn_torch_adapter/op_api_common.h"
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
-#include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
-#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
-#include "mla_preprocess/mla_preprocess_torch_adpt.h"
-#endif
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
+#include "gmm/gmm_swiglu_oai_mx_quant/gmm_swiglu_oai_mx_quant_torch_adpt.h"
 #include "attention/sparse_flash_attention_vllm/sparse_flash_attention_vllm_torch_adpt.h"
 #include "attention/sparse_flash_mla_vllm/sparse_flash_mla_vllm_torch_adpt.h"
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
@@ -52,11 +48,11 @@
 #include "attention/indexer_region_score/indexer_region_score_torch_adpt.h"
 #include "moe/causal_conv1d_v310/causal_conv1d_310_torch_adpt.h"
 #include "attention/attn_res_fwd/attn_res_fwd_torch_adpt.h"
+#include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_torch_adpt.h"
+#include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule_v310/recurrent_gated_delta_rule_310_torch_adpt.h"
-#include "attention/k2q_csr/k2q_csr_torch_adpt.h"
 #include "attention/hisparse_resolve_residency/hisparse_resolve_residency_torch_adpt.h"
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
-#include "moe/situ_mx_quant/situ_mx_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant/grouped_matmul_situ_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant_msd/grouped_matmul_situ_quant_msd_torch_adpt.h"
 #include <c10/core/Device.h>
@@ -486,7 +482,8 @@ void unregister_pinned_host_mmap(const torch::Tensor& host_tensor)
 
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 // Direct kernel wrappers depend on vllm_ascend_kernels, which is skipped on
-// 310P and A5 builds.
+// 310P and A5 builds. The LoRA wrappers below are guarded separately because
+// their kernels are built on 310P as well.
 void swap_blocks_impl(torch::Tensor& src, torch::Tensor& dst,
                  const torch::Tensor& block_mapping, aclrtStream stream)
 {
@@ -544,6 +541,11 @@ void swap_blocks(torch::Tensor &x, torch::Tensor &y, const torch::Tensor &z)
     return;
 }
 
+#endif
+
+// LoRA kernels are also built on 310P, where the remaining direct kernels are
+// not available.
+#if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) || defined(VLLM_ENABLE_LORA_DIRECT_KERNELS)
 AscendType get_dtype_from_torch(at::ScalarType scalarType)
 {
     if (scalarType == at::ScalarType::Float) {
@@ -2184,6 +2186,34 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> chunk_gated_delta_rule_fwd_h_vllm
         final_state_out = at::empty({1}, k.options());
     }
 
+#ifdef ASCEND_PLATFORM_310P
+    // 310P NZ h contract: h slot 0 carries the zN(K,V) f16 image of
+    // initial_state (zeros otherwise); the kernel seeds its L1-resident state
+    // bank from it with one flat burst and never reads initial_state itself.
+    if (initial_state_.defined() && K % 16 == 0 && V % 16 == 0) {
+        auto nz = initial_state_.to(k.scalar_type())
+                      .reshape({-1, HV, K / 16, 16, V / 16, 16})
+                      .permute({0, 1, 4, 2, 3, 5})
+                      .reshape({-1, HV, K, V});
+        if (cu_seqlens.has_value()) {
+            auto cs = cu_seqlens.value();
+            int64_t off = 0;
+            int64_t bi = 0;
+            for (int64_t i = 0; i + 1 < (int64_t)cs.size(); ++i) {
+                int64_t len = cs[i + 1] - cs[i];
+                if (len <= 0) {
+                    continue;
+                }
+                h_out.select(0, 0).select(1, off).copy_(nz.select(0, bi));
+                bi++;
+                off += (len + chunk_size_ - 1) / chunk_size_;
+            }
+        } else {
+            h_out.select(2, 0).copy_(nz);
+        }
+    }
+
+#endif
     bool save_new_value_ = save_new_value.value_or(true);
     bool use_exp2_ = use_exp2.value_or(false);
     bool transpose_state_layout_ = transpose_state_layout.value_or(false);
@@ -2231,90 +2261,57 @@ at::Tensor chunk_fwd_o_vllm(
     return o;
 }
 
-at::Tensor npu_sparse_attention_score_prefill(
-    const at::Tensor &query, const at::Tensor &key, const at::Tensor &value,
-    const at::Tensor &block_table,
-    const at::Tensor &k2q_row_ptr,
-    const at::Tensor &k2q_q_indices,
-    const at::Tensor &k2q_slot_indices,
-    int64_t num_key_value_heads, double scale_value, int64_t block_size,
-    int64_t top_k, int64_t inner_precise,
-    const c10::optional<at::Tensor> &actual_seq_lengths,
-    const c10::optional<at::Tensor> &actual_seq_lengths_kv)
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> chunk_gated_delta_rule_compute_wy(
+    const at::Tensor & q,
+    const at::Tensor & k,
+    const at::Tensor & v,
+    const at::Tensor & g,
+    const at::Tensor & beta,
+    c10::optional<int64_t> chunk_size)
 {
-    for (size_t i = 0; i < query.sizes().size(); i++) {
-        TORCH_CHECK(query.size(i) > 0, "All values within query's shape should be greater "
-                                       "than 0, but shape[", i, "] is ", query.size(i));
-    }
+    TORCH_CHECK(q.dim() == 4, "q must be [B, T, Hk, K], got ", q.sizes());
+    TORCH_CHECK(k.sizes() == q.sizes(), "k must have the same shape as q, got k=", k.sizes(), " q=", q.sizes());
+    TORCH_CHECK(v.dim() == 4, "v must be [B, T, Hv, V], got ", v.sizes());
+    TORCH_CHECK(g.dim() == 3, "g must be [B, T, Hv], got ", g.sizes());
+    TORCH_CHECK(beta.sizes() == g.sizes(), "beta must have the same shape as g, got beta=", beta.sizes(), " g=", g.sizes());
+    TORCH_CHECK(q.scalar_type() == at::kHalf && k.scalar_type() == at::kHalf &&
+                v.scalar_type() == at::kHalf && beta.scalar_type() == at::kHalf,
+                "q/k/v/beta must be float16 for 310P WY compute.");
+    TORCH_CHECK(g.scalar_type() == at::kFloat, "g must be float32 for 310P WY compute.");
 
-    at::ScalarType out_dtype = query.scalar_type();
-    if (query.scalar_type() == at::kFloat8_e4m3fn) {
-        out_dtype = at::kBFloat16;
-    }
-    at::Tensor output = at::empty(query.sizes(), query.options().dtype(out_dtype));
-    // MinimaxSparseAttentionSplitKv always exposes softmaxLse as its second
-    // ACLNN output. Prefill does not consume it, so keep the flag disabled and
-    // pass the empty FP32 placeholder required by the operator interface.
-    at::Tensor softmax_lse = at::empty({0}, query.options().dtype(at::kFloat));
-    bool softmax_lse_flag = false;
-    std::string input_layout = "TND";
-    char *input_layout_ptr = const_cast<char *>(input_layout.c_str());
+    int64_t chunk_size_ = chunk_size.value_or(64);
+    TORCH_CHECK(chunk_size_ == 64, "chunk_gated_delta_rule_compute_wy only supports chunk_size=64.");
+
+    const int64_t B = q.size(0);
+    const int64_t T = q.size(1);
+    const int64_t Hk = q.size(2);
+    const int64_t K = q.size(3);
+    const int64_t Hv = v.size(2);
+    const int64_t V = v.size(3);
+    TORCH_CHECK(v.size(0) == B && v.size(1) == T, "v must share B/T with q.");
+    TORCH_CHECK(g.size(0) == B && g.size(1) == T && g.size(2) == Hv, "g must match [B, T, Hv].");
+    TORCH_CHECK(Hk > 0 && Hv > 0, "Hk and Hv must be positive, got Hk=", Hk, " Hv=", Hv);
+    TORCH_CHECK(Hv % Hk == 0, "Hv must be divisible by Hk, got Hv=", Hv, " Hk=", Hk);
+    TORCH_CHECK(T % chunk_size_ == 0, "T must be padded to a multiple of chunk_size.");
+
+    TORCH_CHECK(K == 64 || K == 128, "K must be 64 or 128, got ", K);
+    TORCH_CHECK(V == 64 || V == 128, "V must be 64 or 128, got ", V);
+    TORCH_CHECK(B <= 32, "Batch size B must be <= 32, got ", B);
+    TORCH_CHECK(Hv <= 64, "Hv must be <= 64, got ", Hv);
+
+    at::Tensor q_kernel = at::empty({B, Hk, T, K}, q.options());
+    at::Tensor k_kernel = at::empty({B, Hk, T, K}, k.options());
+    at::Tensor w_kernel = at::empty({B, Hv, T, K}, k.options());
+    at::Tensor u_kernel = at::empty({B, Hv, T, V}, v.options());
+    at::Tensor g_kernel = at::empty({B, Hv, T}, g.options().dtype(at::kFloat));
 
     EXEC_NPU_CMD(
-        aclnnMinimaxSparseAttentionSplitKv,
-        query,
-        key,
-        value,
-        block_table,
-        k2q_row_ptr,
-        k2q_q_indices,
-        k2q_slot_indices,
-        actual_seq_lengths,
-        actual_seq_lengths_kv,
-        num_key_value_heads,
-        scale_value,
-        block_size,
-        top_k,
-        inner_precise,
-        softmax_lse_flag,
-        input_layout_ptr,
-        output,
-        softmax_lse
+        aclnnChunkGatedDeltaRuleComputeWy,
+        q, k, v, g, beta, chunk_size_,
+        q_kernel, k_kernel, w_kernel, u_kernel, g_kernel
     );
 
-    return output;
-}
-
-bool is_minimax_sparse_attention_split_kv_available()
-{
-    static const bool is_available = []() {
-        auto run = GetOpApiFuncAddr("aclnnMinimaxSparseAttentionSplitKv");
-        auto workspace = GetOpApiFuncAddr("aclnnMinimaxSparseAttentionSplitKvGetWorkspaceSize");
-        if (run == nullptr || workspace == nullptr) {
-            return false;
-        }
-        Dl_info run_info{}, workspace_info{};
-        if (dladdr(run, &run_info) == 0 || dladdr(workspace, &workspace_info) == 0 ||
-            run_info.dli_fbase != workspace_info.dli_fbase) {
-            return false;
-        }
-        // The metadata-enabled experimental ABI adds metadataOptional to
-        // GetWorkspaceSize without renaming it. This binding uses the earlier
-        // signature. Reject that known incompatible ABI before invoking it.
-        // Inspect the selected provider, not a lower-priority vendor library.
-        if (workspace_info.dli_fname == nullptr) {
-            return false;
-        }
-        auto handle = dlopen(workspace_info.dli_fname, RTLD_LAZY | RTLD_LOCAL);
-        if (handle == nullptr) {
-            return false;
-        }
-        const bool has_metadata =
-            dlsym(handle, "aclnnMinimaxSparseAttentionSplitKvMetadataGetWorkspaceSize") != nullptr;
-        dlclose(handle);
-        return !has_metadata;
-    }();
-    return is_available;
+    return std::make_tuple(q_kernel, k_kernel, w_kernel, u_kernel, g_kernel);
 }
 
 #ifdef VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD
@@ -2899,6 +2896,30 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("chunk_fwd_o_vllm", torch::kPrivateUse1, &vllm_ascend::chunk_fwd_o_vllm);
 
 
+    ops.def(
+        "chunk_gated_delta_rule_compute_wy(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, int? chunk_size=None) -> (Tensor q_kernel, Tensor k_kernel, Tensor w_kernel, Tensor u_kernel, Tensor g_kernel)"
+    );
+    ops.impl("chunk_gated_delta_rule_compute_wy", torch::kPrivateUse1, &vllm_ascend::chunk_gated_delta_rule_compute_wy);
+
+#ifdef VLLM_ENABLE_LORA_DIRECT_KERNELS
+    // LoRA custom ops: the AscendC LoRA kernels are built on 310P as well.
+    // LoRA kernels update y in place. A void return lets AOTAutograd functionalize the write.
+    ops.def("bgmv_shrink(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y, float scale) -> ()");
+    ops.impl("bgmv_shrink", torch::kPrivateUse1, &vllm_ascend::bgmv_shrink);
+
+    ops.def(
+        "bgmv_expand(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y,"
+        "            int slice_offset, int slice_size) -> ()");
+    ops.impl("bgmv_expand", torch::kPrivateUse1, &vllm_ascend::bgmv_expand);
+
+    ops.def("sgmv_shrink(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y, float scale) -> ()");
+    ops.impl("sgmv_shrink", torch::kPrivateUse1, &vllm_ascend::sgmv_shrink);
+
+    ops.def(
+        "sgmv_expand(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y,"
+        "            int slice_offset, int slice_size) -> ()");
+    ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
+#endif
 }
 #else
 // Pybind on other platform
@@ -2938,6 +2959,18 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "Tensor? output_norm_weight=None, float output_norm_eps=1e-5, int block_write_idx=-1, "
         "bool return_materialized=False, bool mix=True, bool optimize_prefill=False) -> (Tensor(c), Tensor(b), Tensor(c))");
     ops.impl("attn_res_fwd", torch::kPrivateUse1, &vllm_ascend::attn_res_fwd);
+    ops.def(
+        "causal_conv1d_update_packed_qkv_beta(Tensor received, Tensor(a!) conv_state, Tensor weight, "
+        "Tensor query_start_loc, Tensor conv_state_indices, Tensor num_accepted_tokens, "
+        "int max_query_len) -> (Tensor, Tensor)");
+    ops.impl("causal_conv1d_update_packed_qkv_beta", torch::kPrivateUse1,
+             &vllm_ascend::causal_conv1d_update_packed_qkv_beta);
+    ops.def(
+        "attn_res_fwd_with_expert_add(Tensor prefix_sum, Tensor shared, Tensor routed, Tensor(a!) block_residual, "
+        "Tensor proj_weight, Tensor norm_weight, float norm_eps, int num_valid_blocks, "
+        "Tensor? output_norm_weight=None, float output_norm_eps=1e-5, int block_write_idx=-1, "
+        "bool optimize_prefill=False) -> (Tensor, Tensor)");
+    ops.impl("attn_res_fwd_with_expert_add", torch::kPrivateUse1, &vllm_ascend::attn_res_fwd_with_expert_add);
 
     ops.def(
         "dequant_situ_quant(Tensor x, "
@@ -2954,12 +2987,10 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("dequant_situ_quant", torch::kPrivateUse1, &vllm_ascend::dequant_situ_quant);
 
     ops.def(
-        "situ_mx_quant(Tensor x, "
-        "              float beta=1.0, "
-        "              float linear_beta=0.0, "
-        "              bool activate_left=False, "
-        "              int dst_type=36) -> (Tensor y, Tensor mxscale)");
-    ops.impl("situ_mx_quant", torch::kPrivateUse1, &vllm_ascend::situ_mx_quant);
+        "gmm_swiglu_oai_mx_quant(Tensor x, Tensor[] weight, Tensor[] weight_scale, Tensor x_scale, "
+        "Tensor group_list, int? group_list_type=None, float? clamp_limit=None, float? glu_alpha=None, "
+        "float? glu_bias=None, float? dst_type_max=None) -> (Tensor output, Tensor output_scale)");
+    ops.impl("gmm_swiglu_oai_mx_quant", torch::kPrivateUse1, &vllm_ascend::gmm_swiglu_oai_mx_quant);
 
     ops.def(
         "grouped_matmul_situ_quant(Tensor x, Tensor weight, Tensor weight_scale, Tensor? weight_assist_matrix, "
@@ -3036,19 +3067,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "sgmv_expand(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y,"
         "            int slice_offset, int slice_size) -> ()");
     ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
-
-    // Callers consume the output buffers directly. Register only the writes for AOTAutograd.
-    ops.def(
-        "mla_preprocess(Tensor hiddenState, Tensor wdqkv,"
-        "               Tensor? descale0, Tensor gamma1, Tensor? beta1, Tensor wuq, Tensor? descale1,"
-        "               Tensor gamma2, Tensor? cos, Tensor? sin, Tensor wuk, Tensor kv_cache,"
-        "               Tensor kv_cache_rope, Tensor slotmapping, Tensor? quant_scale0,"
-        "               Tensor? quant_offset0, Tensor? bias0, Tensor? quant_scale1, Tensor? quant_offset1,"
-        "               Tensor? bias1, Tensor? ctkv_scale, Tensor? q_nope_scale, str? cache_mode,"
-        "               str? quant_mode, bool? enable_inner_out, Tensor(a!) q_out0, Tensor(b!) kv_cache_out0,"
-        "               Tensor(c!) q_out1, Tensor(d!) kv_cache_out1, Tensor(e!) inner_out) -> ()"
-    );
-    ops.impl("mla_preprocess", torch::kPrivateUse1, &vllm_ascend::mla_preprocess);
 
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);
@@ -3167,29 +3185,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_fused_quant_lightning_indexer_manage", torch::kPrivateUse1,
              &vllm_ascend::npu_fused_quant_lightning_indexer_manage);
-
-    // k2q_csr: q2k -> k2q CSR (Meta/Hist/RowPrefix/TilePrefix/Scatter)
-    ops.def(
-        "npu_k2q_csr(Tensor q2k, Tensor cu_seqlens, Tensor cu_block_lens, "
-        "int order_method=0, int total_rows=-1, int max_kv=-1, int use_simt=0, "
-        "int q_global_offset=0) "
-        "-> (Tensor row_ptr, Tensor q_ind, Tensor slot)"
-    );
-    ops.impl("npu_k2q_csr", torch::kPrivateUse1, &vllm_ascend::npu_k2q_csr);
-
-    ops.def(
-        "npu_sparse_attention_score_prefill(Tensor query, Tensor key, Tensor value,"
-        "                           Tensor block_table,Tensor k2q_row_ptr,Tensor k2q_q_indices,Tensor k2q_slot_indices,"
-        "                           int num_key_value_heads, float scale_value,"
-        "                           int block_size, int top_k, int inner_precise, *,"
-        "                           Tensor? actual_seq_lengths=None, Tensor? actual_seq_lengths_kv=None"
-        "                           ) -> Tensor "
-    );
-    ops.impl("npu_sparse_attention_score_prefill", torch::kPrivateUse1, &vllm_ascend::npu_sparse_attention_score_prefill);
-
-    ops.def("is_minimax_sparse_attention_split_kv_available() -> bool");
-    ops.impl("is_minimax_sparse_attention_split_kv_available", c10::DispatchKey::CompositeExplicitAutograd,
-             &vllm_ascend::is_minimax_sparse_attention_split_kv_available);
 
     ops.def(
         "npu_sparse_flash_attention(Tensor query, Tensor key, Tensor value,"
@@ -3340,15 +3335,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         " -> (Tensor y, Tensor y_fp32)"
     );
     ops.impl("npu_rms_norm_cast", torch::kPrivateUse1, &vllm_ascend::npu_rms_norm_cast);
-
-    ops.def(
-        "qsa_union_inputs(Tensor compact_indices, Tensor visible_lengths, "
-        "Tensor group_row_map) -> (Tensor union_idx, Tensor union_count, "
-        "Tensor exact_mask)"
-    );
-    ops.impl("qsa_union_inputs", torch::kPrivateUse1,
-             &vllm_ascend::npu_qsa_union_inputs);
-
 
     ops.def(
         "transpose_kv_cache_by_block(Tensor[] kCache, Tensor[] vCache, Tensor blockIDs, int blockSize, int headNum, int headDim, int splitNum, int layerNum) -> ()"

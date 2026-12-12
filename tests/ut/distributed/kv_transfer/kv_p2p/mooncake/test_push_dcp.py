@@ -8,8 +8,13 @@ from unittest.mock import Mock
 import msgspec
 import pytest
 
-from tests.ut.kv_offload.mooncake_v2 import test_push_sending
-from tests.ut.kv_offload.mooncake_v2.test_push_sending import drive, multi_cache_remote, remote_metadata, target_params
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake import test_push_sending
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_push_sending import (
+    drive,
+    multi_cache_remote,
+    remote_metadata,
+    target_params,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
 
@@ -99,6 +104,7 @@ def test_chunked_write_matches_token_oracle(
         worker.start_load_kv(metadata(previous, end, prefix=prefix, tp=tp, remote_blocks=tuple(range(10, 18))))
         worker.save_kv_layer(worker.transfer_metadata.layer_names[0])
         worker.wait_for_save()
+        test_push_sending.wait_for_completions(worker)
         ready = end // 4 * 4 if end < 29 else 32
         # Independent token-by-token oracle, including final block padding.
         for rank, target in enumerate(targets):
@@ -115,7 +121,8 @@ def test_chunked_write_matches_token_oracle(
         if end < 29:
             worker._send_done.assert_not_called()
         previous = end
-    assert worker._send_done.call_count == tp
+    # DONE workers record calls concurrently. Mock.call_count can lose increments.
+    assert len(worker._send_done.call_args_list) == tp
     assert all(call.args[1] is None for call in worker._send_done.call_args_list)
     assert len(copies) == len(set(copies)), "A later chunk must not resend a completed block"
 
@@ -124,8 +131,9 @@ def test_empty_final_stripe_completes_without_write(worker, monkeypatch):
     configure(worker, monkeypatch, dcp=4, tp=4)
     worker.start_load_kv(metadata(0, 3, prompt=3, tp=4))
     worker.wait_for_save()
+    test_push_sending.wait_for_completions(worker)
     assert worker.engine.batch_transfer_sync_write.call_count == 1
-    assert worker._send_done.call_count == 4
+    assert len(worker._send_done.call_args_list) == 4
     assert all(call.args[1] is None for call in worker._send_done.call_args_list)
 
 
@@ -137,7 +145,9 @@ def test_one_producer_replica_per_destination(worker, monkeypatch, p_tp, d_tp, d
         owners = []
         for p_rank in range(p_tp):
             worker.tp_rank = p_rank
-            if worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, d_rank)) is not None:
+            # This fixture switches between otherwise distinct producer workers.
+            worker._transfer_partition_cache.clear()
+            if worker._get_transfer_partitions(remote, (0, 0, d_rank)).get("model.layers.0.attn") is not None:
                 owners.append(p_rank)
         assert owners == [d_rank % p_tp]
 
@@ -147,8 +157,9 @@ def test_invalid_interleave_fails_request(worker, monkeypatch, interleave):
     configure(worker, monkeypatch, interleave=interleave)
     worker.start_load_kv(metadata(0, 8, prompt=8))
     worker.wait_for_save()
+    test_push_sending.wait_for_completions(worker)
     worker.engine.batch_transfer_sync_write.assert_not_called()
-    assert worker._send_done.call_count == 2
+    assert len(worker._send_done.call_args_list) == 2
     assert all("interleave" in call.args[1] for call in worker._send_done.call_args_list)
 
 
@@ -156,6 +167,7 @@ def test_short_destination_table_fails_without_writing(worker, monkeypatch):
     configure(worker, monkeypatch)
     worker.start_load_kv(metadata(0, 29, remote_blocks=()))
     worker.wait_for_save()
+    test_push_sending.wait_for_completions(worker)
     worker.engine.batch_transfer_sync_write.assert_not_called()
     assert all("block tables" in call.args[1] for call in worker._send_done.call_args_list)
 
@@ -168,8 +180,9 @@ def test_mamba_dcp_rejects_noninteger_tp_ratio_before_write(worker, monkeypatch,
     worker.kv_cache_specs = [Mock(spec=push_worker.MambaSpec, dcp_sharded=False, tp_replicated=False)]
     worker.start_load_kv(metadata(0, 8, prompt=8, tp=d_tp))
     worker.wait_for_save()
+    test_push_sending.wait_for_completions(worker)
     worker.engine.batch_transfer_sync_write.assert_not_called()
-    assert worker._send_done.call_count == d_tp
+    assert len(worker._send_done.call_args_list) == d_tp
     assert all("integer ratio" in call.args[1] for call in worker._send_done.call_args_list)
 
 
@@ -218,12 +231,17 @@ def test_dcp_flags_follow_layer_names_across_peers(worker):
     worker.layer_name_to_spec_index[unsharded] = 1
     remote = replace(multi_cache_remote(worker), dcp_size=4)
     pp = remote.metadata_by_pp_rank[0]
+    indices = pp.layer_name_to_index
+    assert indices[sharded] == 0
+    assert pp.layer_name_to_index is indices
     # Remote layer order and layout need not match the local spec order.
     remote.metadata_by_pp_rank[0] = replace(
         pp, layer_names=[unsharded, pp.layer_names[1], sharded], dcp_sharded=[True, True, False]
     )
     assert worker._get_layer_dcp_sizes(sharded, remote, (0, 0, 0)) == (2, 1)
     assert worker._get_layer_dcp_sizes(unsharded, remote, (0, 0, 0)) == (1, 4)
+    assert remote.metadata_by_pp_rank[0].layer_name_to_index[sharded] == 2
+    assert pp.layer_name_to_index is indices
 
 
 @pytest.mark.parametrize("p_sharded,d_sharded", [(False, False), (False, True), (True, False), (True, True)])
@@ -240,12 +258,13 @@ def test_full_attention_with_dcp_requires_unsharded_layout(worker, monkeypatch, 
     pp.block_shapes[:] = [[(2, 4, 1)]]
     if p_sharded or d_sharded:
         with pytest.raises(ValueError, match="Push DCP does not support"):
-            worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, 0))
+            worker._get_transfer_partitions(remote, (0, 0, 0))
     else:
         for p_rank in range(4):
             worker.tp_rank = p_rank
+            worker._transfer_partition_cache.clear()
             for d_rank in range(4):
-                assert worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, d_rank)) == (
+                assert worker._get_transfer_partitions(remote, (0, 0, d_rank)).get("model.layers.0.attn") == (
                     (0, 0, 2) if p_rank == d_rank else None
                 )
 
@@ -292,7 +311,8 @@ def test_dcp_draft_waits_for_its_own_hook(worker, monkeypatch, p_dcp):
     worker._send_done.assert_not_called()
     worker.save_kv_layer(draft)
     worker.wait_for_save()
-    assert worker._send_done.call_count == 2
+    test_push_sending.wait_for_completions(worker)
+    assert len(worker._send_done.call_args_list) == 2
     assert all(call.args[1] is None for call in worker._send_done.call_args_list)
 
 

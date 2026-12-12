@@ -275,7 +275,7 @@ def test_lifecycle_hooks_reset_and_prepare_roles_without_a_pool_reference(has_ma
     model = torch.nn.Module()
     if has_manager:
         model._expert_offload_manager = manager
-    runner = SimpleNamespace(model=model)
+    runner = SimpleNamespace(model=model, model_state=SimpleNamespace(kvpp_is_dummy_run=False))
     batch = SimpleNamespace(
         num_reqs=2,
         num_tokens=12,
@@ -344,7 +344,7 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
         {
             "expert_offload": expert_offload,
             "has_kv_transfer_group": lambda: False,
-            "should_skip_allreduce_across_dp_group": lambda _: False,
+            "should_skip_allreduce_across_dp_group": lambda _, *, includes_draft_vote: False,
             "nullcontext": nullcontext,
             "HostMirrorConnector": type("HostMirrorConnector", (), {}),
             # This isolated runner owns no delayed-D2H buffers.

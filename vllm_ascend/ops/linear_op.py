@@ -42,7 +42,11 @@ import torch
 import torch.distributed as dist
 import torch_npu
 from torch.nn.parameter import Parameter
-from vllm.distributed import split_tensor_along_last_dim
+from vllm.distributed import (
+    split_tensor_along_last_dim,
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
@@ -54,12 +58,39 @@ from vllm_ascend.distributed.parallel_state import (
     get_otp_group,
     get_shared_expert_tp_group,
 )
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import (
     mlp_tp_enable,
     oproj_tp_enable,
     shared_expert_dp_enabled,
     shared_expert_tp_enable,
 )
+
+PrequantizedInput = tuple[torch.Tensor, torch.Tensor] | PreparedLinearInput
+
+
+def apply_prequantized_row(layer, activation: PrequantizedInput):
+    """Consume rank-local activations. Scale layouts are owned by the quantization scheme."""
+    if not layer.input_is_parallel and layer.tp_size > 1:
+        raise ValueError("Prequantized row-parallel input must be sharded before quantization")
+    bias = layer.bias if layer.tp_rank == 0 and not layer.skip_bias_add else None
+    output = layer.quant_method.apply(layer, activation, bias=bias)
+    if layer.reduce_results and layer.tp_size > 1:
+        output = tensor_model_parallel_all_reduce(output)
+    if layer.return_bias:
+        return output, layer.bias if layer.skip_bias_add else None
+    return output
+
+
+def apply_prequantized_column(layer, activation: PrequantizedInput):
+    """Pass packed activations directly to the quantizer with standard column-parallel output semantics."""
+    bias = None if layer.skip_bias_add else layer.bias
+    output = layer.quant_method.apply(layer, activation, bias=bias)
+    if layer.gather_output and layer.tp_size > 1:
+        output = tensor_model_parallel_all_gather(output)
+    if layer.return_bias:
+        return output, layer.bias if layer.skip_bias_add else None
+    return output
 
 
 class CustomLinearOp:
@@ -465,6 +496,8 @@ def get_parallel_op(disable_tp, prefix, layer, direct):
         # must not force replication here.
         if shared_expert_dp_enabled():
             return None, 0, 1
+        # Shared weights never use dense MLP TP.
+        return None, get_tp_group().rank_in_group, get_tp_group().world_size
     elif disable_tp:
         return None, 0, 1
     custom_op: (
