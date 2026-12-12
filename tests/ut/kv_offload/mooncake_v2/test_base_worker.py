@@ -2,6 +2,7 @@
 
 import ctypes
 import json
+import math
 import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -15,6 +16,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
@@ -446,6 +448,97 @@ def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
     assert metadata.layer_block_sizes == [16 * replication_size]
     assert metadata.block_size_scales == [[replication_size]]
     assert metadata.layer_block_sizes[0] // metadata.block_size_scales[0][0] == spec.block_size
+
+
+@pytest.mark.parametrize(
+    ("dtype", "head_size", "scale_dtype", "scale_shape_tail", "li_c8", "li_c4"),
+    [
+        pytest.param(torch.int8, 16, torch.float16, (1,), True, False, id="li-c8-int8"),
+        pytest.param(torch.float8_e4m3fn, 16, torch.float32, (1,), True, False, id="li-c8-fp8"),
+        pytest.param(torch.uint8, 8, torch.float8_e8m0fnu, (2, 2), False, True, id="li-c4-mxfp4"),
+    ],
+)
+def test_register_kv_caches_publishes_per_component_sfa_indexer_descriptors(
+    monkeypatch,
+    dtype: torch.dtype,
+    head_size: int,
+    scale_dtype: torch.dtype,
+    scale_shape_tail: tuple[int, ...],
+    li_c8: bool,
+    li_c4: bool,
+) -> None:
+    block_size, num_blocks = 4, 2
+    scale_dim = math.prod(scale_shape_tail)
+    spec = AscendSFAIndexerCacheSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=head_size,
+        dtype=dtype,
+        scale_dim=scale_dim,
+        scale_dtype=scale_dtype,
+        cache_sparse_li_c8=li_c8,
+        cache_sparse_li_c4=li_c4,
+        sfa_dcp_replicated_indexer_size=1,
+    )
+    k_bytes = block_size * head_size * dtype.itemsize
+    scale_bytes = block_size * scale_dim * scale_dtype.itemsize
+    page_stride_bytes = k_bytes + scale_bytes + 64
+    raw_cache = torch.empty(num_blocks * page_stride_bytes, dtype=torch.uint8)
+    k_cache = torch.as_strided(
+        raw_cache.view(dtype),
+        size=(num_blocks, block_size, 1, head_size),
+        stride=(page_stride_bytes // dtype.itemsize, head_size, head_size, 1),
+        storage_offset=0,
+    )
+    scale_elem_size = scale_dtype.itemsize
+    scale_cache = torch.as_strided(
+        raw_cache.view(scale_dtype),
+        size=(num_blocks, block_size, 1, *scale_shape_tail),
+        stride=(
+            page_stride_bytes // scale_elem_size,
+            scale_dim,
+            scale_dim,
+            *([2, 1] if len(scale_shape_tail) == 2 else [1]),
+        ),
+        storage_offset=k_bytes // scale_elem_size,
+    )
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            make_kv_cache_tensor(
+                size=raw_cache.nbytes,
+                layers=["layer.0.indexer"],
+                layer_stride=raw_cache.nbytes,
+                block_stride=page_stride_bytes,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0.indexer"], kv_cache_spec=spec)],
+    )
+    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
+    worker.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
+    worker.kv_cache_config = config
+    worker.engine_id = "engine-d"
+    worker.te_rpc_port = 9000
+    worker.block_size = block_size
+    worker.side_channel_host = "10.0.0.1"
+    worker.handshake_port = 5000
+    monkeypatch.setattr(base_worker, "global_te", MagicMock())
+    monkeypatch.setattr(base_worker, "validate_register_region_count", MagicMock())
+
+    worker.register_kv_caches({"layer.0.indexer": [k_cache, scale_cache]})
+
+    metadata = worker.xfer_handshake_metadata
+    assert metadata is not None
+    assert metadata.kv_caches_base_addr == [[k_cache.data_ptr(), scale_cache.data_ptr()]]
+    assert metadata.block_strides == [[page_stride_bytes, page_stride_bytes]]
+    assert metadata.block_lens == [[k_bytes, scale_bytes]]
+    assert metadata.block_shapes == [[(block_size, 1, head_size), (block_size, 1, *scale_shape_tail)]]
+    assert metadata.block_size_scales == [[1, 1]]
 
 
 @pytest.fixture(params=[False, True], ids=["single-tensor", "kv-pair"])
