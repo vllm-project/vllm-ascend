@@ -53,13 +53,14 @@ def _state(model, kvpp_is_dummy_run=False):
     return state
 
 
-def _batch(num_tokens=8, num_reqs=2):
+def _batch(num_tokens=8, num_reqs=2, is_dummy=False):
     return SimpleNamespace(
         input_ids=torch.arange(num_tokens, dtype=torch.int32),
         positions=torch.arange(num_tokens, dtype=torch.int64),
         num_tokens_after_padding=num_tokens,
         num_reqs=num_reqs,
         query_start_loc=torch.tensor([0, 4, 8][: num_reqs + 1], dtype=torch.int32),
+        is_dummy=is_dummy,
     )
 
 

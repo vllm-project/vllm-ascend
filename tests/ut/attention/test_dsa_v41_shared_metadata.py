@@ -77,7 +77,6 @@ class TestRoleMetadata:
                     common_v41_metadata=group_caches.setdefault(group, {}),
                     common_v41_batch_metadata=batch_cache,
                     full_graph_mode=batch.graph,
-                    skip_ring_state_update=batch.context.global_batch.is_dummy,
                     rope_views=rope,
                 )
                 for task in owner.take_device_metadata_tasks():
@@ -452,7 +451,7 @@ class TestSharedPCPMetadata:
         if "signature" not in cache:
             raise AssertionError("Batch signature was not recorded")
         try:
-            builder.build(0, batch.local, skip_ring_state_update=True, **kwargs)
+            builder.build(0, batch.local, full_graph_mode=True, **kwargs)
         except ValueError as exc:
             if "matching batch signatures" not in str(exc):
                 raise
@@ -467,3 +466,58 @@ class TestSharedPCPMetadata:
         for scenario in ("prefill", "decode", "dummy", "empty"):
             _build_planes(owners, _batch(2, 0, scenario))
         forbidden.assert_not_called()
+
+    @pytest.mark.parametrize("device_mapping", [False, True])
+    def test_c2_completion_uses_device_boundaries(self, builders, monkeypatch, device_mapping):
+        from vllm.v1.attention.ops import metadata as upstream_metadata_ops
+
+        from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+
+        template = builders(world=1, max_seqs=4)["compressor_state"]
+        builder = dsa_v41.AscendDSAV41StateMetadataBuilder(
+            template.kv_cache_spec, template.layer_names, template.vllm_config, torch.device("cpu")
+        )
+        builder._supports_device_ops = device_mapping
+        builder._uses_a5_packed_cache = False
+        builder._device_metadata_enabled = False
+        if device_mapping:
+            rope = torch.zeros(16, 1, 1, 2)
+            builder._c2_full_source_rope = (rope, rope)
+            builder._c2_source_cos = torch.empty_like(rope)
+            builder._c2_source_sin = torch.empty_like(rope)
+
+        common = AscendCommonAttentionMetadata(
+            query_start_loc=torch.tensor([0, 1, 4], dtype=torch.int32),
+            query_start_loc_cpu=torch.tensor([0, 2, 4], dtype=torch.int32),
+            seq_lens=torch.tensor([4, 6], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([5, 5], dtype=torch.int32),
+            seq_lens_cpu_upper_bound=torch.tensor([16, 16], dtype=torch.int32),
+            num_reqs=2,
+            num_actual_tokens=4,
+            num_input_tokens=6,
+            max_query_len=3,
+            max_seq_len=16,
+            block_table_tensor=torch.tensor([[3, 0], [0, 0]], dtype=torch.int32),
+            slot_mapping=torch.full((6,), -1, dtype=torch.int64),
+            positions=torch.tensor([3, 5, 6, 7, 9, 11], dtype=torch.int64),
+            is_prefilling=torch.tensor([False, False]),
+            attn_state="decode",
+        )
+
+        def map_tokens(query_starts, buffer, num_mapped, num_output):
+            assert query_starts is common.query_start_loc
+            assert buffer is builder._c2_token_to_req_indices
+            assert buffer.dtype == torch.int32
+            buffer[:num_mapped].copy_(
+                torch.searchsorted(query_starts[1:], torch.arange(num_mapped, dtype=torch.int32), right=True)
+            )
+            return buffer[:num_output]
+
+        upstream_mapping = Mock(side_effect=map_tokens)
+        monkeypatch.setattr(upstream_metadata_ops, "compute_token_to_req_indices", upstream_mapping)
+        meta = builder.build(0, common, num_actual_reqs=2)
+        assert upstream_mapping.call_count == int(device_mapping)
+        # The stale host boundaries would assign token 1 to the positive page.
+        # Odd tokens on the null page and in the padded tail never complete.
+        assert meta.c2_complete_mask.tolist() == [True, False, False, False, False, False]
+        assert meta.c2_ring_metadata[1].tolist() == [1, 0]

@@ -21,7 +21,6 @@
 import math
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
-from contextvars import ContextVar
 from copy import copy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -136,24 +135,6 @@ if not vllm_version_is("0.34.0"):
     from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
 
 QSAMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
-
-
-# MRV2's upstream _dummy_run drops runner-specific kwargs such as``skip_gdn_state_update``
-_SKIP_RING_STATE_UPDATE: ContextVar[bool] = ContextVar("_SKIP_RING_STATE_UPDATE", default=False)
-
-
-@contextmanager
-def skip_ring_state_update(enabled: bool):
-    """Scope dummy runs that must not touch V4.1 compressor ring state."""
-    token = _SKIP_RING_STATE_UPDATE.set(enabled)
-    try:
-        yield
-    finally:
-        _SKIP_RING_STATE_UPDATE.reset(token)
-
-
-def ring_state_update_skipped() -> bool:
-    return _SKIP_RING_STATE_UPDATE.get()
 
 
 def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], minimum_page_size: int = 0) -> None:
@@ -409,7 +390,7 @@ def build_attn_metadata(
     for_cudagraph_capture: bool = False,
     causal: bool | Mapping[int, bool] = True,
     full_graph_mode: bool = False,
-    skip_ring_state_update: bool | None = None,
+    is_runtime_idle_dp: bool = False,
     req_ids_tensor: torch.Tensor | None = None,
     token_to_req: torch.Tensor | None = None,
     offload_dummy: bool = False,
@@ -423,8 +404,6 @@ def build_attn_metadata(
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
-    if skip_ring_state_update is None:
-        skip_ring_state_update = ring_state_update_skipped()
     if seq_lens_np is None:
         if seq_lens_cpu_upper_bound is not None:
             # FIA needs a CPU-side seq_lens upper bound for each request when
@@ -557,6 +536,7 @@ def build_attn_metadata(
             req_ids_tensor=req_ids_tensor,
             token_to_req=token_to_req,
             offload_dummy=offload_dummy,
+            is_runtime_idle_dp=is_runtime_idle_dp,
             req_topk_buffer_slots=req_topk_buffer_slots,
             req_topk_buffer_active=req_topk_buffer_active,
             req_topk_buffer_stable_prefixes=req_topk_buffer_stable_prefixes,
@@ -637,7 +617,6 @@ def build_attn_metadata(
                 )
                 attn_metadata_extra_kwargs.update(
                     num_actual_reqs=num_actual_reqs,
-                    skip_ring_state_update=skip_ring_state_update,
                     common_v41_metadata=common_v41_metadata,
                     common_v41_batch_metadata=common_v41_batch_metadata,
                     flashmla_swa_groups=flashmla_swa_groups
@@ -2171,6 +2150,7 @@ def build_attn_metadata_factory(
     attn_state=None,
     parallel_config=None,
     offload_kwargs=None,
+    is_runtime_idle_dp: bool = False,
 ):
     """Wrap build_attn_metadata with Ascend draft-model context.
 
@@ -2188,6 +2168,8 @@ def build_attn_metadata_factory(
             kwargs["is_prefilling"] = is_prefilling
         kwargs["attn_state"] = attn_state
         kwargs["parallel_config"] = parallel_config
+        if is_runtime_idle_dp:
+            kwargs["is_runtime_idle_dp"] = True
         if seq_lens_cpu is not None:
             kwargs["seq_lens_np"] = seq_lens_cpu.numpy()
         if offload_kwargs is not None:

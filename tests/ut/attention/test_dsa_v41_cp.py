@@ -501,7 +501,10 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         [start + length for start, length in zip(computed, lengths)] + [0] * (global_reqs - num_reqs), dtype=torch.int32
     )
     padded_positions = torch.cat([positions, torch.zeros(global_padded - num_tokens, dtype=torch.int64)])
-    tables = torch.tensor([[2 + 2 * req, 3 + 2 * req] for req in range(global_reqs)], dtype=torch.int32)
+    if scenario == "dummy":
+        tables = torch.zeros((global_reqs, 2), dtype=torch.int32)
+    else:
+        tables = torch.tensor([[2 + 2 * req, 3 + 2 * req] for req in range(global_reqs)], dtype=torch.int32)
     slots = torch.cat(
         [
             16 * (req + 1) + torch.arange(start, start + length)
@@ -540,7 +543,7 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         gathered_slots[peer, : len(ids)] = slots[ids]
     context = AscendPCPAttentionContext(
         global_batch=global_batch,
-        global_block_tables=(tables, tables + 16),
+        global_block_tables=(tables, tables if scenario == "dummy" else tables + 16),
         global_slot_mappings=torch.stack([global_slots, torch.where(global_slots >= 0, global_slots + 128, -1)]),
         hidden_restore_idx=restore,
     )

@@ -21,7 +21,6 @@ _SLOT_BLOCK_SIZE = 256
         "num_tokens",
         "num_actual_reqs",
         "num_actual_tokens",
-        "skip_update",
     ]
 )
 def _build_packed_cache_slot_mapping_kernel(
@@ -33,7 +32,6 @@ def _build_packed_cache_slot_mapping_kernel(
     num_tokens,
     num_actual_reqs,
     num_actual_tokens,
-    skip_update,
     slot_stride,
     position_stride,
     query_start_stride,
@@ -58,7 +56,7 @@ def _build_packed_cache_slot_mapping_kernel(
             mask=mask,
             other=0,
         ).to(tl.int64)
-        valid &= ((positions % 2) == 1) & (skip_update == 0)
+        valid &= (positions % 2) == 1
         physical = slots // 2
     else:
         physical = slots
@@ -82,7 +80,6 @@ def build_packed_cache_slot_mapping(
     page_size: int,
     compress_ratio: int,
     *,
-    skip_update: bool = False,
     coordinates_output: torch.Tensor,
     flat_output: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -105,7 +102,6 @@ def build_packed_cache_slot_mapping(
             num_tokens,
             num_actual_reqs,
             num_actual_tokens,
-            int(skip_update),
             slots.stride(0),
             positions.stride(0),
             query_start_loc.stride(0),
@@ -116,7 +112,7 @@ def build_packed_cache_slot_mapping(
     return coordinates_output, flat_output
 
 
-@triton.jit(do_not_specialize=["num_tokens", "num_actual_reqs", "num_actual_tokens", "skip_update"])
+@triton.jit(do_not_specialize=["num_tokens", "num_actual_reqs", "num_actual_tokens"])
 def _build_packed_cache_slot_mapping_batch_kernel(
     pointers_ptr,
     positions_ptr,
@@ -124,7 +120,6 @@ def _build_packed_cache_slot_mapping_batch_kernel(
     num_tokens,
     num_actual_reqs,
     num_actual_tokens,
-    skip_update,
     slot_stride,
     position_stride,
     query_start_stride,
@@ -151,7 +146,6 @@ def _build_packed_cache_slot_mapping_batch_kernel(
         num_tokens,
         num_actual_reqs,
         num_actual_tokens,
-        skip_update,
         slot_stride,
         position_stride,
         query_start_stride,
@@ -171,7 +165,6 @@ class PackedCacheSlotMapping:
     num_actual_tokens: int
     page_size: int
     compress_ratio: int
-    skip_update: bool
     coordinates: torch.Tensor
     flat_slots: torch.Tensor
 
@@ -185,7 +178,6 @@ class PackedCacheSlotMapping:
             self.num_actual_tokens,
             self.page_size,
             self.compress_ratio,
-            skip_update=self.skip_update,
             coordinates_output=self.coordinates,
             flat_output=self.flat_slots,
         )
@@ -210,7 +202,6 @@ class PackedCacheSlotMapping:
             self.num_actual_tokens,
             self.page_size,
             self.compress_ratio,
-            self.skip_update,
             self.slots.stride(0),
             self.positions.stride(0),
             self.query_start_loc.stride(0),
@@ -279,7 +270,6 @@ def flush_packed_cache_slot_mappings(entries: list[PackedSlotGroup]) -> None:
             first.num_tokens,
             first.num_actual_reqs,
             first.num_actual_tokens,
-            int(first.skip_update),
             first.slots.stride(0),
             first.positions.stride(0),
             first.query_start_loc.stride(0),

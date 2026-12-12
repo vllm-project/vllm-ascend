@@ -662,6 +662,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             model_specific_attn_metadata=model_specific_metadata,
             pcp_context=pcp_context,
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
+            is_runtime_idle_dp=getattr(self, "is_runtime_idle_dp_run", False),
             for_cudagraph_capture=for_capture,
             common_metadata_callback=(
                 lambda group_id, common: self._decoder_replay_common_metadata.__setitem__(group_id, common)

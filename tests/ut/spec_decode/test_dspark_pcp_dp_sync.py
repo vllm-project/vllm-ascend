@@ -190,3 +190,120 @@ def test_dspark_syncs_finished_proposals_once_across_runner_versions(monkeypatch
             original_logits[batch.idx_mapping] = shared_logits
         # Noncontiguous request slots must be written back; unrelated slots stay intact.
         torch.testing.assert_close(logits_buffer, original_logits)
+
+
+def test_dspark_idle_dp_propagates_to_eager_draft_metadata_and_skips_flashmla(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    import vllm_ascend.attention.dsa_v41_flashmla as dsa_v41_flashmla
+    import vllm_ascend.worker.v2.attn_utils as attn_utils
+
+    spec = object.__new__(module.AscendDSparkSpeculator)
+    spec.pcp_manager = None
+    spec.use_dcp = False
+    spec.use_flashmla = True
+    spec.use_a3_mla_sink = False
+    spec.attn_architecture = "MLA"
+    spec.draft_logits = None
+    spec.input_buffers = SimpleNamespace(positions=torch.arange(8, dtype=torch.int64))
+    spec.max_num_tokens = 8
+    spec.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace())
+    monkeypatch.setattr(module.AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
+
+    captured_kwargs: list[dict] = []
+
+    def fake_raw_build(*args, **kwargs):
+        captured_kwargs.append(dict(kwargs))
+        return {"draft_layer": SimpleNamespace(is_runtime_idle_dp=bool(kwargs.get("is_runtime_idle_dp", False)))}
+
+    monkeypatch.setattr(attn_utils._BUILD_ATTN_METADATA_MODULE, "build_attn_metadata", fake_raw_build)
+    monkeypatch.setattr(module, "build_attn_metadata_wrapper", nullcontext)
+    monkeypatch.setattr(
+        DSparkSpeculator,
+        "_build_attn_metadata",
+        lambda self, *args, **kwargs: attn_utils._BUILD_ATTN_METADATA_MODULE.build_attn_metadata(),
+    )
+
+    draft_meta_holder: list[dict] = []
+
+    def fake_parent_propose(self, *args, **kwargs):
+        # Simulate eager drafting on an idle DP rank while a busy peer needs drafts.
+        batch_desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.NONE, num_tokens=2, num_reqs=1)
+        meta = self._build_attn_metadata(
+            num_reqs=1,
+            batch_desc=batch_desc,
+            query_start_loc_np=np.array([0, 2], dtype=np.int32),
+            seq_lens_cpu_upper_bound=torch.tensor([2], dtype=torch.int32),
+            step=2,
+        )
+        draft_meta_holder.append(meta)
+        return torch.zeros(1, 2, dtype=torch.int64)
+
+    monkeypatch.setattr(DSparkSpeculator, "propose", fake_parent_propose)
+
+    batch = SimpleNamespace(num_reqs=1, is_prefilling_np=np.zeros(1, dtype=np.bool_))
+    # The runner scopes the idle flag on the model state during propose().
+    spec.model_state = SimpleNamespace(is_runtime_idle_dp_run=True)
+    busy_peer_sync = DPSyncState(
+        num_tokens_across_dp=torch.tensor([0, 8]),
+        uniform_token_count=None,
+        eager=True,
+        num_reqs=1,
+        max_query_len=None,
+    )
+
+    spec.propose(
+        batch,
+        {},
+        {},
+        torch.empty(0),
+        None,
+        *[torch.empty(0) for _ in range(6)],
+        dp_sync_state=busy_peer_sync,
+        dummy_run=True,
+    )
+
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0].get("is_runtime_idle_dp") is True
+
+    # Verify FlashMLA forward skips decode attention on the idle draft metadata while keeping collectives/prep.
+    draft_swa = draft_meta_holder[0]["draft_layer"]
+    draft_swa.num_actual_tokens = 2
+    draft_swa.num_prefills = 0
+    draft_swa.causal = False
+    draft_swa.ori_sparse_indices = torch.zeros(2, 1, dtype=torch.int32)
+
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    impl._get_layer_metadata = Mock(return_value=SimpleNamespace(swa=draft_swa, positions=torch.arange(2)))
+    impl.role = SimpleNamespace(has_long_context=False)
+    impl._prepare_inputs_and_caches = Mock(return_value=(torch.ones((2, 1, 8)), None))
+    impl._select_sparse_indices = Mock()
+    impl._decode = Mock()
+    impl._prefill = Mock()
+
+    context = SimpleNamespace(attn_metadata={"draft_layer": draft_swa}, cudagraph_runtime_mode=CUDAGraphMode.NONE)
+    monkeypatch.setattr(dsa_v41_flashmla, "get_forward_context", lambda: context)
+    wait_kv = Mock()
+    save_kv = Mock()
+    monkeypatch.setattr(dsa_v41_flashmla, "wait_for_kv_layer_from_connector", wait_kv)
+    monkeypatch.setattr(dsa_v41_flashmla, "maybe_save_kv_layer_to_connector", save_kv)
+
+    projector = SimpleNamespace(wo_a=SimpleNamespace(_flashmla_fused_wo=False))
+    attn = SimpleNamespace(
+        v41_layer_name="draft_layer",
+        is_native_flashmla_draft=True,
+        dsa_attn=SimpleNamespace(
+            dsa_attn=SimpleNamespace(impl=projector), swa_cache_layer=SimpleNamespace(kv_cache=None)
+        ),
+    )
+    hidden = torch.ones((2, 8))
+    out = impl.forward(attn, None, hidden)
+    assert torch.count_nonzero(out) == 0
+    impl._prepare_inputs_and_caches.assert_called_once()
+    wait_kv.assert_called_once()
+    save_kv.assert_called_once()
+    impl._decode.assert_not_called()
+    impl._select_sparse_indices.assert_not_called()

@@ -227,10 +227,13 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
             out=query_start_loc_cpu[padded_offsets],
         )
 
-        return common_attn_metadata.replace(
-            query_start_loc=query_start_loc,
-            query_start_loc_cpu=query_start_loc_cpu,
-        )
+        replace_kwargs: dict[str, Any] = {
+            "query_start_loc": query_start_loc,
+            "query_start_loc_cpu": query_start_loc_cpu,
+        }
+        if hasattr(common_attn_metadata, "_token_to_req_indices_cache"):
+            replace_kwargs["_token_to_req_indices_cache"] = None
+        return common_attn_metadata.replace(**replace_kwargs)
 
     @staticmethod
     def _build_global_common_attn_metadata(
@@ -258,6 +261,7 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
             positions=global_batch.positions,
             attn_state=global_batch.attn_state,
             num_input_tokens=global_batch.num_tokens_after_padding,
+            is_runtime_idle_dp=local_common_attn_metadata.is_runtime_idle_dp,
             is_prefilling=torch.from_numpy(
                 apply_prefill_as_decode_mask(
                     global_batch.is_prefilling_np, getattr(global_batch, "prefill_runs_as_decode_np", None)

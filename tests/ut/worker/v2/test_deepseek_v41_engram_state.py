@@ -47,7 +47,6 @@ def state(monkeypatch, request):
     monkeypatch.setattr(AscendModelState, "__init__", init)
     monkeypatch.setattr(DefaultModelState, "prepare_inputs", lambda *args: {})
     monkeypatch.setattr(DefaultModelState, "prepare_dummy_inputs", lambda *args: {})
-    monkeypatch.setattr(deepseek_v41, "ring_state_update_skipped", lambda: False)
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=getattr(request, "param", 1))
     )

@@ -301,10 +301,14 @@ def test_flashmla_forward_uses_wo_layout_for_the_worker(monkeypatch, fused, num_
     project_fp8 = Mock(return_value=rows.flatten(1))
     monkeypatch.setattr(dsa_v41_flashmla, "project_wo_from_fp8", project_fp8)
     swa = SimpleNamespace(
-        num_actual_tokens=1, num_actual_reqs=1, num_prefills=num_prefills, num_decodes=1 - num_prefills
+        num_actual_tokens=1,
+        num_actual_reqs=1,
+        num_prefills=num_prefills,
+        num_decodes=1 - num_prefills,
+        is_runtime_idle_dp=False,
     )
     impl._get_layer_metadata = Mock(return_value=SimpleNamespace(swa=swa, positions=torch.arange(1)))
-    impl.kv_ops = SimpleNamespace(idle_dp_step=lambda: False)
+    impl.kv_ops = SimpleNamespace()
     impl.role = SimpleNamespace(has_long_context=False)
     impl._prepare_inputs_and_caches = Mock(return_value=(rows, None))
     impl._select_sparse_indices = Mock(return_value=None)

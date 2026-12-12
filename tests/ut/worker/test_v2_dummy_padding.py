@@ -334,7 +334,7 @@ def test_dummy_slot_mapping_uses_padded_persistent_buffer(buffers, runner):
     assert actual_slots.data_ptr() == slots.data_ptr()
     assert torch.all(actual_slots == -1)
     runner.block_tables.get_dummy_block_tables.assert_called_once_with(1 if vllm_version_is("0.34.0") else 2)
-    runner.block_tables.get_dummy_slot_mappings.assert_called_once_with(2 if vllm_version_is("0.34.0") else 16)
+    runner.block_tables.get_dummy_slot_mappings.assert_called_with(16)
 
 
 @pytest.mark.parametrize("state_type", [AscendModelState, AscendMambaHybridModelState])

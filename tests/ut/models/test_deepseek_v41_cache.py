@@ -630,7 +630,8 @@ def test_c2_builder_keeps_fixed_rows_for_mixed_parity_and_padding(config, runtim
     assert replay.c2_ring_metadata.data_ptr() == pointer
     assert replay.c2_complete_mask.tolist() == [True, False, False]
     assert replay.c2_ring_metadata[4].tolist() == [7, 3, 0]
-    idle = builder.build(0, common, num_actual_reqs=2, skip_ring_state_update=True)
+    common.block_table_tensor = torch.zeros_like(common.block_table_tensor)
+    idle = builder.build(0, common, num_actual_reqs=2)
     assert idle.c2_ring_metadata[1].tolist() == [0, 0, 0]
     assert idle.c2_ring_metadata[4].tolist() == [0, 0, 0]
     assert not idle.c2_complete_mask.any()
@@ -747,7 +748,8 @@ def test_c2_builder_prepares_shared_store_mask(
     replay = builders[0].build(0, common, full_graph_mode=full_graph_mode)
     assert replay.slot_mapping.data_ptr() == pointer
     assert replay.slot_mapping.tolist() == [[0, 5], [-1, -1], [-1, -1], [-1, -1], [-1, -1]]
-    idle = builders[0].build(0, common, skip_ring_state_update=True)
+    common.slot_mapping = torch.full_like(common.slot_mapping, -1)
+    idle = builders[0].build(0, common)
     assert idle.slot_mapping.data_ptr() == pointer
     assert idle.slot_mapping.tolist() == [[-1, -1]] * 5
 
@@ -1097,14 +1099,18 @@ def test_batch_metadata_reuses_work_and_keeps_group_slots_separate(runtime, monk
         )
         query_start_loc = torch.tensor([0, query_len, 2 * query_len, 2 * query_len + 1], dtype=torch.int32)
         for gid, group_builders in enumerate(builders):
-            block_ids = torch.tensor([gid + 1 + block_offset, gid + 2 + block_offset, 0], dtype=torch.int32)
-            flat_slots = torch.cat(
-                (
-                    block_ids[0] * 128 + positions[:query_len],
-                    block_ids[1] * 128 + positions[query_len : 2 * query_len],
-                    torch.tensor([-1]),
+            if idle:
+                block_ids = torch.zeros(3, dtype=torch.int32)
+                flat_slots = torch.full((len(positions),), -1, dtype=torch.int64)
+            else:
+                block_ids = torch.tensor([gid + 1 + block_offset, gid + 2 + block_offset, 0], dtype=torch.int32)
+                flat_slots = torch.cat(
+                    (
+                        block_ids[0] * 128 + positions[:query_len],
+                        block_ids[1] * 128 + positions[query_len : 2 * query_len],
+                        torch.tensor([-1]),
+                    )
                 )
-            )
             common = SimpleNamespace(
                 query_start_loc=query_start_loc,
                 query_start_loc_cpu=query_start_loc,
@@ -1128,7 +1134,6 @@ def test_batch_metadata_reuses_work_and_keeps_group_slots_separate(runtime, monk
                     0,
                     common,
                     num_actual_reqs=2,
-                    skip_ring_state_update=idle,
                     full_graph_mode=query_len == 1,
                     common_v41_metadata=group_shared,
                     common_v41_batch_metadata=batch_shared,
@@ -1138,8 +1143,11 @@ def test_batch_metadata_reuses_work_and_keeps_group_slots_separate(runtime, monk
             results.append(group_results)
             # Building later groups must never modify an earlier group's slots.
             if gid >= 2:
-                expected = torch.stack((flat_slots.clamp_min(0) // 128, flat_slots.clamp_min(0) % 128), dim=1).int()
-                expected[-1] = -1
+                if idle:
+                    expected = torch.full((len(positions), 2), -1, dtype=torch.int32)
+                else:
+                    expected = torch.stack((flat_slots.clamp_min(0) // 128, flat_slots.clamp_min(0) % 128), dim=1).int()
+                    expected[-1] = -1
                 torch.testing.assert_close(group_results[0].slot_mapping, expected)
         for task in sorted(tasks, key=lambda task: task.stage):
             task.run()
