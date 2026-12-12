@@ -111,9 +111,9 @@ the captured ACL graphs and HCCL communicators.
 
 - **At capture**, the opt-in allocates graph pages in the CaMem graph pool.
   Capture errors propagate to the caller.
-- **During sleep**, CaMem releases the graph pool’s NPU mappings. Live
-  allocations are backed up on the host. Level 2 can discard inactive
-  scratch allocations without copying them.
+- **During sleep**, CaMem releases the NPU mappings of the graph pool.
+  At both sleep levels, it backs up live graph allocations on the host and
+  discards inactive scratch allocations without copying them.
 - **On wake**, CaMem restores allocations at their original virtual addresses.
   For a staged level-2 wake, restore weights, reload them in place, then wake
   KV. The next decode replays the original graphs. Restore exceptions propagate
