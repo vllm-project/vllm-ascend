@@ -4,6 +4,7 @@
 import ctypes
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from datetime import timedelta
 from functools import cached_property
 from queue import Queue
 from threading import Condition
@@ -16,21 +17,30 @@ import torch
 from vllm.distributed.utils import StatelessProcessGroup
 from vllm.distributed.weight_transfer.base import ParamMeta, Shard, WeightSource
 from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory, WeightTransferTrainerFactory
-from vllm.distributed.weight_transfer.m2n_common import M2NAgreementRejected, M2NLayout, M2NMesh, M2NParamMeta
-from vllm.distributed.weight_transfer.m2n_layout import M2NDestination
+from vllm.distributed.weight_transfer import m2n_common
+from vllm.distributed.weight_transfer.m2n_common import M2NLayout, M2NMesh, M2NParamMeta
 
 from vllm_ascend.distributed.device_communicators.pyhccl import HcclSendRecvType, PyHcclCommunicator
 from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import HCCLLibrary, hcclDataTypeEnum
-from vllm_ascend.distributed.weight_transfer import hccl_m2n_engine, register_engine
-from vllm_ascend.distributed.weight_transfer.hccl_m2n_engine import (
-    HCCLM2NTrainerInitInfo,
-    HCCLM2NTrainerWeightTransferEngine,
-    HCCLM2NWeightTransferEngine,
-    M2NWeightTransferUpdateInfo,
-    _TransferSession,
-    _validate_hccl_transfer_plan,
-)
 from vllm_ascend.distributed.weight_transfer.hccl_m2n_transport import plan_rank_transfers, transfer_parameter
+
+
+HAS_M2N_ROUTES = hasattr(m2n_common, "build_m2n_transfer_routes")
+requires_m2n_routes = pytest.mark.skipif(not HAS_M2N_ROUTES, reason="requires vLLM M2N transfer routes")
+
+if HAS_M2N_ROUTES:
+    from vllm.distributed.weight_transfer.m2n_common import M2NAgreementRejected
+    from vllm.distributed.weight_transfer.m2n_layout import M2NDestination
+
+    from vllm_ascend.distributed.weight_transfer import hccl_m2n_engine, register_engine
+    from vllm_ascend.distributed.weight_transfer.hccl_m2n_engine import (
+        HCCLM2NTrainerInitInfo,
+        HCCLM2NTrainerWeightTransferEngine,
+        HCCLM2NWeightTransferEngine,
+        M2NWeightTransferUpdateInfo,
+        _TransferSession,
+        _validate_hccl_transfer_plan,
+    )
 
 
 class _MemoryP2P:
@@ -105,6 +115,7 @@ class _MemoryStore:
     """Small thread-safe store for the upstream metadata protocol."""
 
     def __init__(self):
+        self.timeout = timedelta(seconds=5)
         self.condition = Condition()
         self.data = {}
 
@@ -112,6 +123,10 @@ class _MemoryStore:
         with self.condition:
             self.data[key] = value
             self.condition.notify_all()
+
+    def check(self, keys):
+        with self.condition:
+            return all(key in self.data for key in keys)
 
     def get(self, key):
         with self.condition:
@@ -279,6 +294,7 @@ def _run_concurrent(*callables):
         return [future.result(timeout=10) for future in futures]
 
 
+@requires_m2n_routes
 def test_session_rejects_runtime_error_before_hccl(monkeypatch):
     group = StatelessProcessGroup(rank=0, world_size=1, store=_MemoryStore())
     native_group = Mock()
@@ -303,6 +319,7 @@ class _LocalSource(WeightSource):
         raise AssertionError("HCCL M2N must send local shards")
 
 
+@requires_m2n_routes
 def test_two_update_rounds_reconstruct_latest_weight(monkeypatch):
     from vllm.model_executor.model_loader import reload
 
@@ -337,6 +354,7 @@ def test_two_update_rounds_reconstruct_latest_weight(monkeypatch):
             client=client, source=_LocalSource(shard), is_sender=rank == 0, rank=rank
         )
         trainer._prepare_source_plan(trainer.source, 2)
+        trainer._routes = hccl_m2n_engine._hccl_routes(trainer._wire_params, dst_mesh, 3)
         trainer._num_trainer_ranks = 2
         trainer._dst_mesh = dst_mesh
         trainer._source_digest = "digest"
@@ -355,12 +373,14 @@ def test_two_update_rounds_reconstruct_latest_weight(monkeypatch):
     assert finish.call_args_list == [call(worker.model, worker.model_config, worker.device)] * 2
 
 
+@requires_m2n_routes
 def test_failed_trainer_session_cannot_send_again():
     client = Mock()
     client.start_weight_update.side_effect = RuntimeError("update failed")
     trainer = HCCLM2NTrainerWeightTransferEngine(client=client, source=Mock(), is_sender=True)
     trainer._handle = _TransferSession(Mock(), [])
     trainer.group = trainer._handle.group
+    trainer._routes = hccl_m2n_engine._hccl_routes([], M2NMesh((1, 1), 1), 2)
     with pytest.raises(RuntimeError, match="update failed"):
         trainer.send_weights()
     with pytest.raises(RuntimeError, match="session is not ready"):
@@ -368,6 +388,7 @@ def test_failed_trainer_session_cannot_send_again():
     client.start_weight_update.assert_called_once()
 
 
+@requires_m2n_routes
 def test_registered_worker_and_trainer_dispatch(monkeypatch):
     monkeypatch.setattr(WeightTransferEngineFactory, "_registry", {})
     monkeypatch.setattr(WeightTransferTrainerFactory, "_registry", {})
@@ -378,6 +399,7 @@ def test_registered_worker_and_trainer_dispatch(monkeypatch):
     )
 
 
+@requires_m2n_routes
 def test_validate_hccl_transfer_plan_allows_more_than_16_source_shards():
     src_layout = M2NLayout(M2NMesh((1, 32), 0), (-1, 0))
     dst_mesh = M2NMesh((1, 1), 32)
@@ -385,6 +407,7 @@ def test_validate_hccl_transfer_plan_allows_more_than_16_source_shards():
     _validate_hccl_transfer_plan([meta], dst_mesh, [None])
 
 
+@requires_m2n_routes
 def test_shutdown_resets_failed_state_for_reinit():
     group = Mock()
     trainer = HCCLM2NTrainerWeightTransferEngine(client=Mock(), source=Mock(), is_sender=True)
@@ -399,15 +422,16 @@ def test_shutdown_resets_failed_state_for_reinit():
     worker_group = Mock()
     worker = _make_worker_engine(session=_TransferSession(worker_group, []))
     worker._failed = True
-    worker._received = True
+    worker._next_parameter_index = 1
     worker.shutdown()
     assert worker._failed is False
-    assert worker._received is False
+    assert worker._next_parameter_index == 0
     assert worker._handle is None
     assert worker._index == {}
     worker_group.close.assert_called_once()
 
 
+@requires_m2n_routes
 def test_receive_weights_supports_chunked_subset_updates(monkeypatch):
     _patch_fake_npu(monkeypatch)
     src = M2NLayout(M2NMesh((1, 1), 0), None)
@@ -422,7 +446,8 @@ def test_receive_weights_supports_chunked_subset_updates(monkeypatch):
     send_pieces = [plan_rank_transfers((2, 2), src, dst, 0, param_index=i) for i in range(2)]
     recv_pieces = [plan_rank_transfers((2, 2), src, dst, 1, param_index=i) for i in range(2)]
 
-    # Send only the second parameter first.
+    w0 = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    transfer_parameter(cast(Any, sender), cast(Any, _FakeStream()), w0, send_pieces[0], send=True)
     transfer_parameter(cast(Any, sender), cast(Any, _FakeStream()), w1, send_pieces[1], send=True)
 
     worker = _make_worker_engine(
@@ -433,12 +458,17 @@ def test_receive_weights_supports_chunked_subset_updates(monkeypatch):
     loaded: dict[str, torch.Tensor] = {}
     worker.model.load_weights.side_effect = lambda weights: loaded.update(weights)
 
+    with pytest.raises(ValueError, match="contiguous manifest order"):
+        worker.receive_weights(M2NWeightTransferUpdateInfo(names=["w1", "w0"]))
+    assert worker._next_parameter_index == 0
+    worker.receive_weights(M2NWeightTransferUpdateInfo(names=["w0"]))
     worker.receive_weights(M2NWeightTransferUpdateInfo(names=["w1"]))
     torch.testing.assert_close(loaded["w1"], w1)
-    assert "w0" not in loaded
-    assert worker._received is True
+    torch.testing.assert_close(loaded["w0"], w0)
+    assert worker._next_parameter_index == 2
 
 
+@requires_m2n_routes
 def test_shared_load_plan_direct_staged_fallback_and_mark_loaded(monkeypatch):
     _patch_fake_npu(monkeypatch)
 
@@ -548,6 +578,7 @@ def test_shared_load_plan_direct_staged_fallback_and_mark_loaded(monkeypatch):
     assert worker._metadata_group is None
 
 
+@requires_m2n_routes
 def test_shared_load_plan_layerwise_falls_back_to_loader(monkeypatch):
     plan_loads_mock = Mock()
     monkeypatch.setattr(hccl_m2n_engine, "plan_loads", plan_loads_mock)
@@ -579,6 +610,7 @@ def test_shared_load_plan_layerwise_falls_back_to_loader(monkeypatch):
     assert w_session.plan_agreed is True
 
 
+@requires_m2n_routes
 def test_agreement_rejected_shuts_down_cleanly_for_reinit(monkeypatch):
     _patch_fake_npu(monkeypatch)
     group = Mock()
@@ -599,6 +631,7 @@ def test_agreement_rejected_shuts_down_cleanly_for_reinit(monkeypatch):
     assert worker._handle is None and worker._failed is False
 
 
+@requires_m2n_routes
 def test_transfer_session_drains_keepalive_before_empty_sync_and_on_error(monkeypatch):
     _patch_fake_npu(monkeypatch)
     p0 = plan_rank_transfers((2, 2), M2NLayout(M2NMesh((1, 1), 0), None), M2NLayout(M2NMesh((1, 1), 1), None), rank=1)
@@ -624,9 +657,9 @@ def test_transfer_session_drains_keepalive_before_empty_sync_and_on_error(monkey
         with pytest.raises(RuntimeError, match="sync failed"):
             list(
                 _TransferSession(cast(Any, _MemoryP2P(1, queues)), [p0]).transfer(
-                    cast(Any, failing), iter([torch.zeros((2, 2))]), send=False, needs_host_sync=[False]
+                    cast(Any, failing), iter([torch.zeros((2, 2)).T]), send=False, needs_host_sync=[True]
                 )
             )
-        assert len(_TransferSession._unsynchronized_tensors) > before
+        assert len(_TransferSession._unsynchronized_tensors) == before + 2
     finally:
         del _TransferSession._unsynchronized_tensors[before:]

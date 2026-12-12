@@ -12,44 +12,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
-from vllm.distributed.weight_transfer.m2n_common import (
-    DESTINATION_SHARD_AXIS,
-    REPLICATE,
-    REPLICATED,
-    M2NAgreementRejected,
-    M2NLayout,
-    M2NMesh,
-    M2NParamMeta,
-    M2NWireParam,
-    Placements,
-    agree_destination_placements,
-    check_complete_plan_agreement,
-    check_runtime_ready_agreement,
-    check_source_plan_agreement,
-    check_transferable,
-    expected_local_shape,
-    resolve_layout,
-    source_plan_digest,
-    validate_layout,
-)
-from vllm.distributed.weight_transfer.m2n_common import (
-    SUPPORTED_DTYPES as UPSTREAM_SUPPORTED_DTYPES,
-)
-from vllm.distributed.weight_transfer.m2n_engine import (
-    M2NWeightTransferEngine,
-    M2NWeightTransferInitInfo,
-    M2NWeightTransferUpdateInfo,
-)
-from vllm.distributed.weight_transfer.m2n_layout import M2NDestination, accepted_placements, plan_destination
-from vllm.distributed.weight_transfer.m2n_trainer import M2NTrainerInitInfo, M2NTrainerWeightTransferEngine
-from vllm.distributed.weight_transfer.nccl_common import (
-    NCCLWeightTransferInitInfo,
-    stateless_init_metadata_group,
-    worker_init_metadata_group,
-)
-from vllm.model_executor.model_loader.reload import plan_loads
-from vllm.model_executor.model_loader.reload.direct import direct_reload_active, mark_loaded
-
 from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
 from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import HCCLLibrary, hcclDataTypeEnum
 from vllm_ascend.distributed.weight_transfer.hccl_m2n_transport import (
@@ -57,6 +19,52 @@ from vllm_ascend.distributed.weight_transfer.hccl_m2n_transport import (
     plan_rank_transfers,
     transfer_parameter,
 )
+
+try:
+    from vllm.distributed.weight_transfer.m2n_common import (
+        DESTINATION_SHARD_AXIS,
+        REPLICATE,
+        REPLICATED,
+        M2NAgreementRejected,
+        M2NLayout,
+        M2NMesh,
+        M2NParamMeta,
+        M2NTransferRoute,
+        M2NWireParam,
+        Placements,
+        agree_destination_placements,
+        build_m2n_transfer_routes,
+        check_complete_plan_agreement,
+        check_runtime_ready_agreement,
+        check_source_plan_agreement,
+        check_transferable,
+        expected_local_shape,
+        resolve_layout,
+        source_plan_digest,
+        validate_layout,
+    )
+    from vllm.distributed.weight_transfer.m2n_common import (
+        SUPPORTED_DTYPES as UPSTREAM_SUPPORTED_DTYPES,
+    )
+    from vllm.distributed.weight_transfer.m2n_engine import (
+        M2NWeightTransferEngine,
+        M2NWeightTransferInitInfo,
+        M2NWeightTransferUpdateInfo,
+    )
+    from vllm.distributed.weight_transfer.m2n_layout import M2NDestination, accepted_placements, plan_destination
+    from vllm.distributed.weight_transfer.m2n_trainer import M2NTrainerInitInfo, M2NTrainerWeightTransferEngine
+    from vllm.distributed.weight_transfer.nccl_common import (
+        NCCLWeightTransferInitInfo,
+        stateless_init_metadata_group,
+        worker_init_metadata_group,
+    )
+    from vllm.model_executor.model_loader.reload import plan_loads
+    from vllm.model_executor.model_loader.reload.direct import direct_reload_active, mark_loaded
+except ImportError as exc:
+    raise ImportError(
+        "hccl_m2n requires vLLM with M2N transfer routes and destination agreement "
+        "(e.g. vLLM commit 9d86a6a3)."
+    ) from exc
 
 if TYPE_CHECKING:
     from vllm.distributed.utils import StatelessProcessGroup
@@ -81,8 +89,23 @@ SUPPORTED_DTYPES: frozenset[torch.dtype] = frozenset(
 ACL_FORMAT_ND = 2
 
 
+def _hccl_routes(
+    params: Sequence[M2NWireParam], dst_mesh: M2NMesh, world_size: int
+) -> tuple[M2NTransferRoute, ...]:
+    routes = build_m2n_transfer_routes(
+        params,
+        num_trainer_ranks=dst_mesh.start_rank,
+        world_size=world_size,
+        dst_mesh_dims=dst_mesh.dims,
+    )
+    # PyHcclCommunicator uses the full metadata group in global rank order.
+    if len(routes) != 1 or routes[0].members != tuple(range(world_size)):
+        raise ValueError("hccl_m2n requires a single route owned by all trainers in rank order")
+    return routes
+
+
 def _validate_hccl_options(info: HCCLM2NTrainerInitInfo | HCCLM2NWeightTransferInitInfo) -> None:
-    if info.nccl_unique_id_b64 is not None or info.max_cta is not None:
+    if info.nccl_unique_ids_b64 is not None or info.max_cta is not None:
         raise ValueError("hccl_m2n uses TCP rendezvous and does not accept NCCL runtime options")
 
 
@@ -284,24 +307,12 @@ class _TransferSession:
         try:
             for index, (tensor, pieces) in enumerate(zip(tensors, selected_pieces, strict=True)):
                 sync_now = not send and (needs_host_sync is None or needs_host_sync[index])
+                before = len(keepalive)
+                transfer_parameter(self.group, stream, tensor, pieces, send=send, sync=False, keepalive=keepalive)
                 if sync_now:
-                    if pieces:
-                        transfer_parameter(self.group, stream, tensor, pieces, send=send, sync=True)
-                        keepalive.clear()
-                    else:
-                        self._drain_keepalive(stream, keepalive)
+                    self._drain_keepalive(stream, keepalive)
                     keepalive_bytes = 0
                 else:
-                    before = len(keepalive)
-                    transfer_parameter(
-                        self.group,
-                        stream,
-                        tensor,
-                        pieces,
-                        send=send,
-                        sync=False,
-                        keepalive=keepalive,
-                    )
                     keepalive_bytes += sum(t.numel() * t.element_size() for t in keepalive[before:])
                 yield tensor
                 if keepalive_bytes >= max_keepalive_bytes:
@@ -338,12 +349,16 @@ class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
     group: PyHcclCommunicator | None = None
 
     def _initialize(self, init_info: HCCLM2NTrainerInitInfo, source: WeightSource) -> None:
+        self._trainer_rank = init_info.rank
         self._num_trainer_ranks = init_info.num_trainer_ranks
+        dst_mesh = M2NMesh(init_info.destination_mesh_dims, self._num_trainer_ranks)
+        routes: tuple[M2NTransferRoute, ...] = ()
         source_error = None
         try:
             if not source.implements_iter_local():
                 raise TypeError("hccl_m2n requires a WeightSource with iter_local()")
             self._prepare_source_plan(source, self._num_trainer_ranks)
+            routes = _hccl_routes(self._wire_params, dst_mesh, init_info.world_size)
         except Exception as exc:
             source_error = _format_error(exc)
             self._wire_params = []
@@ -370,12 +385,10 @@ class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
             digest = check_source_plan_agreement(
                 metadata_group, self._wire_params, expected_digest=self._source_digest, local_error=source_error
             )
-            dst_mesh = M2NMesh(init_info.destination_mesh_dims, self._num_trainer_ranks)
             self._dst_mesh = dst_mesh
             self._source_digest = digest
             session = _open_session(metadata_group, None, resolve_current_device=True)
-            if worker_init is not None:
-                worker_init.result()
+            self._sync_trainer_init_outcome(metadata_group, worker_init)
         except BaseException:
             if session is not None:
                 with suppress(Exception):
@@ -390,6 +403,7 @@ class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
 
         assert session is not None
         self._metadata_group = metadata_group
+        self._routes = routes
         self.group = session.group
         self._handle = session
 
@@ -434,9 +448,16 @@ class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
             self._failed = True
             raise
 
-    def shutdown(self) -> None:
+    def _abort_data_plane(self) -> None:
+        # The upstream abort path expects a CUDA handle with destroy().
         session, self._handle = self._handle, None
+        self._routes = ()
         self.group = None
+        if session is not None:
+            session.close()
+
+    def shutdown(self) -> None:
+        self._abort_data_plane()
         self._metadata_group = None
         self._dst_placements = []
         self._dst_mesh = None
@@ -444,8 +465,6 @@ class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
         self._wire_params = []
         self._source_digest = ""
         self._failed = False
-        if session is not None:
-            session.close()
 
 
 class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
@@ -453,7 +472,6 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
 
     init_info_cls = HCCLM2NWeightTransferInitInfo
     _failed: bool = False
-    _received: bool = False
     _handle: _TransferSession | None = None
     _allow_direct: bool = False
 
@@ -469,6 +487,8 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
 
     def _validate_dst_mesh(self, init_info: HCCLM2NWeightTransferInitInfo, dst_mesh: M2NMesh) -> None:
         config = self.parallel_config
+        # Match upstream _worker_group_rank: every PP stage joins HCCL,
+        # even when it only consumes its own weights via the fallback loader.
         expected_workers = config.data_parallel_size * config.world_size
         if dst_mesh.size != expected_workers:
             raise ValueError(
@@ -482,23 +502,26 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
             NCCLWeightTransferInitInfo(
                 master_address=init_info.master_address,
                 master_port=init_info.master_port,
-                rank_offset=init_info.rank_offset,
+                rank_offset=init_info.worker_rank_offset or init_info.rank_offset,
                 world_size=init_info.world_size,
             ),
             self.parallel_config,
         )
+        dst_mesh = M2NMesh(tuple(init_info.dst_mesh_dims), init_info.rank_offset)
         wire_params: tuple[M2NWireParam, ...] = ()
+        routes: tuple[M2NTransferRoute, ...] = ()
         source_error = None
         try:
             wire_params = init_info.parse_wire_params()
-            self._prepare_source_plan(wire_params, init_info.rank_offset)
+            self._prepare_source_plan(wire_params)
+            routes = _hccl_routes(wire_params, dst_mesh, init_info.world_size)
         except Exception as exc:
             source_error = _format_error(exc)
         digest = check_source_plan_agreement(
             metadata_group, wire_params, expected_digest=init_info.source_digest, local_error=source_error
         )
 
-        dst_mesh = M2NMesh(tuple(init_info.dst_mesh_dims), init_info.rank_offset)
+        self._routes = routes
         self._dst_mesh = dst_mesh
         self._source_digest = digest
         init_error = None
@@ -590,7 +613,6 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
 
     def start_weight_update(self) -> None:
         self._require_session()
-        self._received = False
         self._guard_npu_call(super().start_weight_update)
 
     def update_weights(self, update_info: dict[str, Any]) -> None:
@@ -603,6 +625,9 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
         preflight_error: str | None = None
         try:
             requested_indices = [index for _, index in super()._requested_indices(update_info)]
+            start = self._next_parameter_index
+            if requested_indices != list(range(start, start + len(requested_indices))):
+                raise ValueError("hccl_m2n requires contiguous manifest order")
         except Exception as exc:
             if session.plan_agreed:
                 raise
@@ -670,12 +695,10 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
                     pass
         if transferred != len(requested_indices):
             raise RuntimeError("The model loader did not consume the complete hccl_m2n update")
-        self._received = True
+        self._next_parameter_index += transferred
 
     def finish_weight_update(self) -> None:
         self._require_session()
-        if not self._received:
-            raise RuntimeError("hccl_m2n update has not been received")
         self._guard_npu_call(super().finish_weight_update)
 
     def _require_session(self) -> _TransferSession:
@@ -692,7 +715,8 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
         self._index = {}
         self._allow_direct = False
         self._source_digest = ""
-        self._received = False
+        self._next_parameter_index = 0
+        self._routes = ()
         self._failed = False
         if session is not None:
             session.close()
