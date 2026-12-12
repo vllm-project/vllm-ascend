@@ -94,6 +94,8 @@ def transfer_parameter(
     The caller retains ``keepalive`` until a successful stream drain, including
     when a synchronous transfer raises.
     """
+    if not sync and keepalive is None:
+        raise ValueError("asynchronous HCCL transfer requires keepalive")
     if not pieces:
         return
 
