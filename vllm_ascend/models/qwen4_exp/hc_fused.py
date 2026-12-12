@@ -14,8 +14,15 @@ from vllm.logger import logger
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.utils import refill_derived, set_weight_attrs
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
+from vllm_ascend.ops.triton.qwen4_exp.hc_a5_decomposed import (
+    a5_decomposed_hc_combine_and_mix,
+    a5_decomposed_hc_mix,
+    can_use_a5_decomposed_textgr,
+    supports_a5_decomposed_textgr,
+)
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -49,6 +56,7 @@ class AscendTextGatedResidual(GatedResidual):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
+        self._cann_textgr_available = False
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
@@ -68,7 +76,8 @@ class AscendTextGatedResidual(GatedResidual):
             return
 
         # Keep the upstream implementation available when the optional CANN
-        # extension is absent.  The operator is registered by the import below.
+        # extension is absent, while still allowing the pure-Triton decomposed
+        # path to initialize its derived FP32 norm affine independently.
         try:
             from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import (
                 text_gated_residual_op_builder,  # noqa: F401
@@ -76,16 +85,31 @@ class AscendTextGatedResidual(GatedResidual):
 
             registered_op = torch.ops.cann_ops_transformer.text_gated_residual
             del registered_op
+            self._cann_textgr_available = True
         except (ImportError, AttributeError, OSError, RuntimeError) as exc:
-            self._textgr_enabled = False
-            logger.warning_once(
-                "CANN TextGatedResidual is unavailable; falling back to the upstream HC implementation: %s",
-                exc,
-            )
-            return
+            self._cann_textgr_available = False
+            if not (HAS_TRITON and supports_a5_decomposed_textgr()):
+                self._textgr_enabled = False
+                logger.warning_once(
+                    "CANN TextGatedResidual is unavailable; falling back to the upstream HC implementation: %s",
+                    exc,
+                )
+                return
 
         gamma = self.hc_norm.weight.detach().to(dtype=torch.float32, copy=True).contiguous()
         refill_derived(self, "_textgr_gamma", gamma)
+
+    def _can_use_a5_decomposed(self, hidden_states: torch.Tensor) -> bool:
+        return bool(
+            HAS_TRITON
+            and self._textgr_gamma is not None
+            and can_use_a5_decomposed_textgr(
+                hidden_states,
+                self.hc_count,
+                self.hidden_size,
+                self.config.hc_lowrank,
+            )
+        )
 
     def mix(self, hidden_states: torch.Tensor):
         if not getattr(self, "_textgr_enabled", True):
@@ -96,6 +120,19 @@ class AscendTextGatedResidual(GatedResidual):
         if self._textgr_gamma is None:
             raise RuntimeError("Prepare HC weights after checkpoint loading, before requests")
         down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
+        if self._can_use_a5_decomposed(hidden_states):
+            return a5_decomposed_hc_mix(
+                hidden_states,
+                down.weight.detach(),
+                self.input_mix_weight_up.weight.detach(),
+                self._textgr_gamma,
+                self.config.hc_lowrank,
+                self.hc_count,
+                self.config.rms_norm_eps,
+                self.use_combine,
+            )
+        if not getattr(self, "_cann_textgr_available", True):
+            return super().mix(hidden_states)
         if self.use_combine:
             merged = down.weight.detach()
             w_down = merged[: self.config.hc_lowrank]
@@ -119,6 +156,22 @@ class AscendTextGatedResidual(GatedResidual):
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
+            return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
+        if self._can_use_a5_decomposed(hidden_states):
+            down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
+            return a5_decomposed_hc_combine_and_mix(
+                hidden_states,
+                prev_block_output,
+                prev_injection,
+                down.weight.detach(),
+                self.input_mix_weight_up.weight.detach(),
+                self._textgr_gamma,
+                self.config.hc_lowrank,
+                self.hc_count,
+                self.config.rms_norm_eps,
+                self.use_combine,
+            )
+        if not getattr(self, "_cann_textgr_available", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
         hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
         return self.mix(hidden_states)
