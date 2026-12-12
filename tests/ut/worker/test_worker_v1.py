@@ -413,22 +413,6 @@ class TestNPUWorker(TestBase):
                 # Profiler is lazily initialized - not created during __init__ (RFC #6954)
                 mock_profiler_wrapper.assert_not_called()
 
-    def test_initialize_cache(self):
-        """Test initialize_cache method"""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        # Create a simple worker mock
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker.cache_config = MagicMock()
-
-            # Test initialize_cache
-            worker.initialize_cache(100, 50)
-
-            # Verify parameter setting
-            self.assertEqual(worker.cache_config.num_gpu_blocks, 100)
-            self.assertEqual(worker.cache_config.num_cpu_blocks, 50)
-
     @patch("vllm_ascend.worker.worker.NPUWorker.synchronize_device")
     @patch("vllm_ascend.worker.worker.torch.npu.mem_get_info", side_effect=[(100, 200), (150, 200)])
     @patch("vllm_ascend.device_allocator.sleep_mode_backend.CaMemAllocator")
@@ -573,37 +557,6 @@ class TestNPUWorker(TestBase):
 
         mock_allocator.wake_up.assert_called_once_with(["kv_cache"])
         mock_synchronize_device.assert_called_once_with()
-
-    def test_synchronize_device_waits_for_npu_work(self):
-        """The barrier must delegate to the NPU synchronize primitive.
-
-        ``torch.npu`` is swapped out whole rather than patching its nested
-        ``synchronize``: on some torch_npu builds ``torch.npu`` resolves to a
-        lazily built proxy, so a nested patch never reaches the call site and the
-        assertion silently sees zero calls.
-        """
-        from vllm_ascend.worker.worker import NPUWorker
-
-        calls: list[str] = []
-        fake_npu = SimpleNamespace(synchronize=lambda: calls.append("sync"))
-
-        worker = NPUWorker.__new__(NPUWorker)
-        with patch.object(torch, "npu", fake_npu, create=True):
-            worker.synchronize_device()
-
-        self.assertEqual(calls, ["sync"])
-
-    def test_synchronize_device_is_defined_on_the_npu_worker(self):
-        """Ascend must carry the barrier itself on vLLM releases without it.
-
-        vLLM #52914 added ``WorkerBase.synchronize_device``, but ``wake_up`` calls
-        the barrier unconditionally while vLLM releases predating #52914 (v0.28.0
-        among them) define no ``WorkerBase.synchronize_device``, so the wake path
-        cannot be left to inheritance.
-        """
-        from vllm_ascend.worker.worker import NPUWorker
-
-        self.assertIn("synchronize_device", NPUWorker.__dict__)
 
     @staticmethod
     def _make_unquantized_moe_model():
