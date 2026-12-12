@@ -24,6 +24,7 @@ from typing import Any
 
 from vllm.config import SchedulerConfig, VllmConfig
 from vllm.logger import logger
+from vllm.outputs import RequestError
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
@@ -47,7 +48,7 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     print_scheduler_summary,
 )
 from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
-from vllm_ascend.utils import get_ascend_config, scheduler_collects_stats, vllm_version_is
+from vllm_ascend.utils import get_ascend_config, is_moe_model, scheduler_collects_stats, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.sched.output import IterationDetails
@@ -96,6 +97,13 @@ class RecomputeScheduler(Scheduler):
     """
 
     prefill_capacity_bound: bool
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # Filled by schedule() for waiting requests that reached this
+        # consumer-only instance without KV transfer parameters; drained
+        # as request errors in update_from_output().
+        self._unprefilled_error_reqs: dict[str, RequestError] = {}
 
     def _apply_load_balance_modifications(self) -> None:
         """Hook for DyntraLB to apply cross-rank scheduling decisions."""
@@ -588,6 +596,41 @@ class RecomputeScheduler(Scheduler):
                     continue
 
                 if not self._can_admit_waiting_request(request):
+                    skip_request(request_queue)
+                    continue
+
+                # PD-disagg deadlock guard: on a consumer-only node with a MoE
+                # model, EP, and the recompute-scheduler DP-coordination skip,
+                # a locally-prefilled request can issue a different MoE
+                # collective than decode-only ranks on the same EP group,
+                # hanging HCCL (unless prefill stays in MC2 via
+                # enable_prefill_mc2). Reject for the router to resend via P.
+                if (
+                    self.vllm_config.kv_transfer_config is not None
+                    and self.vllm_config.kv_transfer_config.kv_role == "kv_consumer"
+                    and self.vllm_config.parallel_config.enable_expert_parallel
+                    and self.vllm_config.parallel_config.data_parallel_size > 1
+                    and request.status == RequestStatus.WAITING
+                    and not request.kv_transfer_params
+                    and is_moe_model(self.vllm_config)
+                    and get_ascend_config().scheduler_config.recompute_scheduler_enable
+                    and not get_ascend_config().enable_prefill_mc2
+                ):
+                    self._unprefilled_error_reqs[request_id] = RequestError(
+                        code="validation_error",
+                        message=(
+                            "Request reached a decode-only (kv_consumer) instance "
+                            "without kv_transfer_params, so it cannot run here. Route "
+                            "the request through a prefill instance and retry."
+                        ),
+                    )
+                    logger.warning(
+                        "[D_NO_KV_TRANSFER_PARAMS] dp=%s request_id=%s prompt_len=%d: "
+                        "rejecting a request that has no KV transfer parameters.",
+                        self.vllm_config.parallel_config.data_parallel_rank,
+                        request_id,
+                        request.num_prompt_tokens,
+                    )
                     skip_request(request_queue)
                     continue
 
@@ -1188,6 +1231,26 @@ class RecomputeScheduler(Scheduler):
                 EngineCoreOutputs(),
             )
             client_outputs.outputs[0:0] = recomputed_outputs
+        request_errors = getattr(self, "_unprefilled_error_reqs", None)
+        if request_errors:
+            self._unprefilled_error_reqs = {}
+            error_reqs = self.finish_requests(
+                set(request_errors), RequestStatus.FINISHED_ERROR
+            )
+            for request in error_reqs:
+                client_outputs = outputs.setdefault(
+                    request.client_index, EngineCoreOutputs()
+                )
+                client_outputs.outputs.append(
+                    EngineCoreOutput(
+                        request_id=request.request_id,
+                        new_token_ids=[],
+                        finish_reason=request.get_finished_reason(),
+                        events=request.take_events(),
+                        trace_headers=request.trace_headers,
+                        error=request_errors.get(request.request_id),
+                    )
+                )
         return outputs
 
 
