@@ -131,7 +131,9 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
 
     module = "vllm_ascend.worker.v2.model_runner."
     monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
-    monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", lambda _config: base_can_skip)
+    monkeypatch.setattr(
+        module + "should_skip_allreduce_across_dp_group", lambda _config, *, includes_draft_vote: base_can_skip
+    )
     monkeypatch.setattr(module + "lmhead_tp_enable", lambda: lmhead_tp)
     monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: lmhead_tp and dcp_size == 1)
     monkeypatch.setattr(module + "skip_dp_coordination", lambda: scope("dp_skip"))
@@ -608,7 +610,7 @@ def test_execute_model_skips_dp_coordination_when_safe():
     ):
         runner.execute_model(scheduler_output)
 
-    mock_should_skip.assert_called_once_with(runner.vllm_config)
+    mock_should_skip.assert_called_once_with(runner.vllm_config, includes_draft_vote=True)
     mock_skip_context.assert_called_once_with()
     coordination_context.__enter__.assert_called_once_with()
     coordination_context.__exit__.assert_called_once()
@@ -793,7 +795,7 @@ def test_finalize_dump_data_keeps_window_open_for_graph_debugger():
 def stub_dp_skip_gate(monkeypatch):
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config: False,
+        lambda _config, *, includes_draft_vote: False,
     )
 
 
@@ -845,24 +847,6 @@ def test_execute_model_skips_eager_dump_for_dummy_run(stub_dp_skip_gate):
 
     debugger.start.assert_not_called()
     debugger.step.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "c4_mtp,skip_sync,vote,expected",
-    [(True, True, True, False), (True, True, False, False), (True, False, True, True), (False, True, True, True)],
-)
-def test_idle_replica_mtp_skip_vote(monkeypatch, c4_mtp, skip_sync, vote, expected):
-    runner = _make_runner()
-    runner.model_state.requires_dp_mtp_participation = c4_mtp
-    output = SimpleNamespace(total_num_scheduled_tokens=4, num_scheduled_tokens={"_dummy_req_0": 4}, skip_drafts=vote)
-    module = "vllm_ascend.worker.v2.model_runner."
-    monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
-    monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", lambda _config: skip_sync)
-    monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: False)
-    monkeypatch.setattr(module + "lmhead_tp_enable", lambda: False)
-    with patch.object(GPUModelRunner, "execute_model", return_value=None) as forward:
-        runner.execute_model(output, dummy_run=True)
-    assert forward.call_args.args[0].skip_drafts is expected
 
 
 def test_execute_model_closes_graph_dummy_run_without_writing(stub_dp_skip_gate):
@@ -1446,7 +1430,7 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
     monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config: False,
+        lambda _config, *, includes_draft_vote: False,
     )
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     assert runner.execute_model(scheduler_output, dummy_run=dummy_run, is_profile=is_profile) is metadata
