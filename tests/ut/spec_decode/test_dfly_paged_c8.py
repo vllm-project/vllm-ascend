@@ -213,15 +213,15 @@ def make_planner(monkeypatch):
     monkeypatch.setattr(dfly_speculator.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
     monkeypatch.setattr(dfly_speculator, "get_group_layer_layouts", lambda _: {"target.0": kv_spec})
     monkeypatch.setattr(dfly_speculator, "_get_kv_cache_pool_bytes_per_block", lambda *_: 64_000)
-    return planner, source, groups, layout, kv_spec
+    return planner, source, Mock(return_value=groups), layout, kv_spec
 
 
 @pytest.mark.parametrize("override", [None, 17])
 def test_mirror_and_scratch_share_the_physical_budget(monkeypatch, override):
-    planner, source, groups, _, _ = make_planner(monkeypatch)
+    planner, source, get_groups, _, _ = make_planner(monkeypatch)
     available, block_bytes = 10_000_000, 64_000
     planner.vllm_config.cache_config.num_gpu_blocks_override = override
-    budget = planner.reserve_kv_cache_memory(available, groups)
+    budget = planner.reserve_kv_cache_memory(available, get_groups)
     page_bytes = 64 * C8_ROW_BYTES
     assert source.dfly_c8_scratch_pages == 8
     blocks = override if override is not None else budget // block_bytes
@@ -232,16 +232,16 @@ def test_mirror_and_scratch_share_the_physical_budget(monkeypatch, override):
         assert budget == available  # Core honors the explicit block override.
     # A second profile with less memory must discard the previous scratch plan.
     small_budget = 17 * block_bytes
-    assert planner.reserve_kv_cache_memory(small_budget, groups) == small_budget
+    assert planner.reserve_kv_cache_memory(small_budget, get_groups) == small_budget
     assert source.dfly_c8_scratch_pages == 0
 
 
 @pytest.mark.parametrize(
     "unsupported",
-    ["pd", "hisparse", "bf16", "device", "triton", "layout", "packed", "kvpp", "provider", "cost", "capacity"],
+    ["pd", "hisparse", "bf16", "device", "triton", "empty", "layout", "packed", "kvpp", "provider", "cost", "capacity"],
 )
 def test_ineligible_cache_keeps_existing_budget_and_path(monkeypatch, unsupported):
-    planner, source, groups, layout, kv_spec = make_planner(monkeypatch)
+    planner, source, get_groups, layout, kv_spec = make_planner(monkeypatch)
     config = planner.vllm_config
     if unsupported == "pd":
         config.kv_transfer_config = object()
@@ -253,6 +253,8 @@ def test_ineligible_cache_keeps_existing_budget_and_path(monkeypatch, unsupporte
         monkeypatch.setattr(dfly_speculator, "is_950", lambda: False)
     elif unsupported == "triton":
         monkeypatch.setattr(dfly_speculator, "HAS_TRITON", False)
+    elif unsupported == "empty":
+        get_groups.return_value = []
     elif unsupported == "layout":
         layout.is_block_compact = False
     elif unsupported == "packed":
@@ -266,8 +268,10 @@ def test_ineligible_cache_keeps_existing_budget_and_path(monkeypatch, unsupporte
     elif unsupported == "capacity":
         planner.query_capacity = 0
     source.dfly_c8_scratch_pages = 8
-    assert planner.reserve_kv_cache_memory(10_000_000, groups) == 10_000_000
+    assert planner.reserve_kv_cache_memory(10_000_000, get_groups) == 10_000_000
     assert source.dfly_c8_scratch_pages == 0
+    if unsupported in {"pd", "hisparse", "bf16", "device", "triton"}:
+        get_groups.assert_not_called()
 
 
 @pytest.mark.skipif(

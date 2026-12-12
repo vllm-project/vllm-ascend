@@ -156,16 +156,16 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
         )
         return draft
 
-    def reserve_kv_cache_memory(self, available_memory, kv_cache_groups):
-        """Share the KV memory budget with the compact pages used by draft QSFA."""
+    def reserve_kv_cache_memory(self, available_memory, get_groups):
+        """Reserve compact pages, collecting cache groups only when eligible."""
         sources = set(self.kv_layers)
-        budget, scratch_pages = self._plan_paged_c8_cache(available_memory, kv_cache_groups, sources)
+        budget, scratch_pages = self._plan_paged_c8_cache(available_memory, get_groups, sources)
         for source in sources:
             if hasattr(source, "dfly_c8_scratch_pages"):
                 source.dfly_c8_scratch_pages = scratch_pages
         return budget
 
-    def _plan_paged_c8_cache(self, available_memory, kv_cache_groups, sources):
+    def _plan_paged_c8_cache(self, available_memory, get_groups, sources):
         cache_config = self.vllm_config.cache_config
         # Imported KV bypasses the target write that maintains the compact pages.
         # Layerwise reuse also requires KV transfer, so it cannot reserve these pages.
@@ -185,6 +185,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
             logger.info_once("HY4 DFly paged C8 unavailable. %s. Falling back to gathered KV.", reason)
             return available_memory, 0
 
+        kv_cache_groups = get_groups()
         layout = cache_config.get_resolved_kv_cache_layout()
         specs = {name: spec for group in kv_cache_groups for name, spec in get_group_layer_layouts(group).items()}
         if (
