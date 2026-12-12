@@ -86,6 +86,7 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     descriptor.geometry[25] = tilingData.coopEnabled;
     descriptor.geometry[26] = tilingData.coopGroupStrideBytes;
     descriptor.geometry[27] = tilingData.usedCoreNum;
+    descriptor.geometry[28] = tilingData.ubBytes;
     AscendC::TPipe pipe;
     Resolver resolver(descriptor, pipe);
     if (TILING_KEY_IS(1)) {

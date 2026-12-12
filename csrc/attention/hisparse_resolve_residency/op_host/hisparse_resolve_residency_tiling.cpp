@@ -75,7 +75,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     OP_CHECK_IF(rows <= 0 || rows > INT32_MAX,
                 OP_LOGE(context->GetNodeName(), "HiSparse TopK row count must fit int32."),
                 return ge::GRAPH_FAILED);
-    OP_CHECK_IF(topk <= 0 || topk > hot || hot > 32768,
+    OP_CHECK_IF(topk <= 0 || topk > hot || hot > static_cast<int64_t>(kResolverMaxHotSlots),
                 OP_LOGE(context->GetNodeName(),
                         "HiSparse TopK must be non-empty and fit the hot cache."),
                 return ge::GRAPH_FAILED);
@@ -194,9 +194,11 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                 OP_LOGE(context->GetNodeName(), "failed to query tiling or workspace."),
                 return ge::GRAPH_FAILED);
 
-    const uint64_t hashSize = arch22 ? resolver_arch22_hash_capacity(hot, *unionRows, ubBudget)
-                                     : resolver_hash_capacity(hot, *unionRows, ubBudget);
-    const uint32_t ubBytes = static_cast<uint32_t>(arch22 ? resolver_arch22_scratch_bytes(hot, hashSize)
+    uint64_t hashSize = arch22 ? resolver_arch22_hash_capacity(hot, *unionRows, ubBudget)
+                               : resolver_hash_capacity(hot, *unionRows, ubBudget);
+    // On arch22, pass the dynamic platform UB budget to the kernel via ubBytes so
+    // the kernel slices its unified workBuffer without hardcoding chip UB size.
+    const uint32_t ubBytes = static_cast<uint32_t>(arch22 ? ubBudget
                                                           : resolver_scratch_bytes(hot, hashSize));
     if (!arch22) {
         // Only the SIMT kernel declares dynamic local memory; the arch22
@@ -248,53 +250,109 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const int64_t resCols = resident ? resident->GetOriginShape().GetDim(1) : 0;
     const int64_t p1ColsAligned = (srcCols + 7) & ~7LL;
     const int64_t resNullBlk = *attrs->GetInt(kResidentNullBlockAttr);
-    const uint64_t valsBytes = resolver_arch22_values_bytes(static_cast<uint64_t>(hot), hashSize);
-    const uint64_t legacyOrdW = resolver_arch22_order_words(static_cast<uint64_t>(hot));
-    constexpr uint64_t kCoopMinOrderWords = 9ULL * 1024ULL;  // 9216 int32s: covers Step 1A/1B/2/3/4
-    const uint64_t coopOrdW = std::max<uint64_t>(legacyOrdW, kCoopMinOrderWords);
-    const uint64_t coopUsedB = resolver_arch22_align(hashSize * sizeof(int32_t)) + valsBytes +
-                               coopOrdW * sizeof(int32_t) + 2ULL * kResolverArch22Tile * sizeof(int32_t) +
-                               kResolverDescriptorBytes;
-    const uint64_t safeBudget = 196608ULL - kResolverArch22ReserveBytes;
-    const uint64_t coopExW = coopUsedB < safeBudget ? (((safeBudget - coopUsedB) & ~255ULL) / sizeof(int32_t)) : 0ULL;
-    const uint64_t minCoopExW = std::max<uint64_t>(
-        4224ULL, std::min<uint64_t>(static_cast<uint64_t>(hot), hashSize) / 2ULL);
     const bool compactMode = (*attentionCapacity != 0);
-    const bool coopEligible = arch22 && aivNum >= 2 &&
-                              rows <= 2 * static_cast<int64_t>(kResolverArch22Tile) &&
-                              topk >= 512 && (topk % 512 == 0) &&
-                              hot >= 512 && (hot % 512 == 0) && hot <= 32766 &&
-                              *hostRows <= (1LL << 24) &&
-                              hashSize >= 8192 && hashSize <= 32768 &&
-                              source != nullptr && resident != nullptr &&
-                              srcCols > 0 && srcCols == resCols &&
-                              srcCols <= static_cast<int64_t>(INT32_MAX) / 128 &&
-                              p1ColsAligned <= static_cast<int64_t>(hashSize) &&
-                              p1ColsAligned <= static_cast<int64_t>(valsBytes / 4) &&
-                              *sourceBlockSize == 128 && *residentBlockSize == 128 &&
-                              *hotBlockSize == 128 && resNullBlk >= 0 && resNullBlk < 16777216 &&
-                              hasPhysical && hasResolved && hasErrors && hasAttention && hasSwapHost && !hasMissMask &&
-                              *attentionStride >= topk &&
-                              *attentionBlockStride >= 128 && *attentionBlockStride <= (1LL << 24) &&
-                              (!compactMode || (*attentionCapacity > 0 && *attentionCapacity <= (1LL << 30))) &&
-                              coopExW >= minCoopExW;
+    constexpr int64_t kCoopChunk = static_cast<int64_t>(kResolverArch22VecChunk);
+    constexpr int64_t kCoopBlock = static_cast<int64_t>(kResolverArch22FastBlockSize);
+    constexpr int64_t kFp32Limit = static_cast<int64_t>(kResolverFp32ExactLimit);
+    const bool coopBaseEligible = arch22 && aivNum >= kResolverArch22MinCoopCores &&
+                                  topk >= kCoopChunk && (topk % kCoopChunk == 0) &&
+                                  hot >= kCoopChunk && (hot % kCoopChunk == 0) &&
+                                  hot <= static_cast<int64_t>(kResolverArch22CoopMaxHotSlots) &&
+                                  *hostRows <= kFp32Limit &&
+                                  source != nullptr && resident != nullptr &&
+                                  srcCols > 0 && srcCols == resCols &&
+                                  srcCols <= static_cast<int64_t>(INT32_MAX) / kCoopBlock &&
+                                  *sourceBlockSize == kCoopBlock && *residentBlockSize == kCoopBlock &&
+                                  *hotBlockSize == kCoopBlock && resNullBlk >= 0 && resNullBlk < kFp32Limit &&
+                                  hasPhysical && hasResolved && hasErrors && hasAttention && hasSwapHost && !hasMissMask &&
+                                  *attentionStride >= topk &&
+                                  *attentionBlockStride >= kCoopBlock && *attentionBlockStride <= kFp32Limit &&
+                                  (!compactMode || (*attentionCapacity > 0 && *attentionCapacity <= (1LL << 30)));
+    auto coopWinCap = [&](uint64_t candidateHash) -> uint64_t {
+        const uint64_t valsCols = resolver_arch22_values_bytes(static_cast<uint64_t>(hot), candidateHash) / 4ULL;
+        return std::min<uint64_t>(candidateHash, valsCols) & ~7ULL;
+    };
+    auto coopHashEligible = [&](uint64_t candidateHash) -> bool {
+        if (candidateHash < kResolverArch22CoopMinHashSize || candidateHash > kResolverArch22MaxHashSize) {
+            return false;
+        }
+        if (coopWinCap(candidateHash) == 0ULL) {
+            return false;
+        }
+        const uint64_t coopExW = resolver_arch22_coop_extra_words(
+            static_cast<uint64_t>(hot), static_cast<uint64_t>(*unionRows), candidateHash, ubBudget);
+        const uint64_t minCoopExW = resolver_arch22_coop_min_extra_words(
+            static_cast<uint64_t>(*unionRows), candidateHash);
+        return coopExW >= minCoopExW;
+    };
+    // Negotiate hashSize for cooperative mode when legacy sizing either grew too large
+    // (squeezing cooperative extraWords, e.g. maxUnionRows >= 16384) or stayed below
+    // kResolverArch22CoopMinHashSize. TranslateTiles512Vec dynamically windows page tables
+    // wider than coopWinCap(hashSize), so 2M/3M+ contexts remain on TilingKey=1.
+    bool coopEligible = coopBaseEligible && coopHashEligible(hashSize);
+    if (coopBaseEligible && !coopEligible) {
+        const uint64_t lo = std::max<uint64_t>(
+            static_cast<uint64_t>(*unionRows) + 1ULL, kResolverArch22CoopMinHashSize);
+        if (lo > hashSize) {
+            uint64_t pow2Lo = 1ULL;
+            while (pow2Lo < lo && pow2Lo < kResolverArch22MaxHashSize) pow2Lo <<= 1;
+            uint64_t candidate = 0;
+            if (pow2Lo >= lo && coopHashEligible(pow2Lo) &&
+                resolver_arch22_scratch_bytes(static_cast<uint64_t>(hot), pow2Lo) <= ubBudget) {
+                candidate = pow2Lo;
+            } else if (coopHashEligible(lo) &&
+                       resolver_arch22_scratch_bytes(static_cast<uint64_t>(hot), lo) <= ubBudget) {
+                candidate = lo;
+            }
+            if (candidate != 0) {
+                hashSize = candidate;
+                tiling.set_hashSize(hashSize);
+                coopEligible = true;
+            }
+        } else {
+            uint64_t loSearch = lo;
+            uint64_t hi = std::min<uint64_t>(hashSize, kResolverArch22MaxHashSize);
+            if (loSearch <= hi && coopHashEligible(loSearch)) {
+                while (loSearch < hi) {
+                    const uint64_t mid = (loSearch + hi + 1ULL) / 2ULL;
+                    if (coopHashEligible(mid)) {
+                        loSearch = mid;
+                    } else {
+                        hi = mid - 1ULL;
+                    }
+                }
+                hashSize = loSearch;
+                tiling.set_hashSize(hashSize);
+                coopEligible = true;
+            }
+        }
+    }
+    // Prefer a single-window page table when a power-of-2 hashSize fits both UB budgets
+    // (e.g. MTP0 small hot with 1M cols=8192 upgrades 8192 -> 16384 to avoid 2-window DMA).
+    if (coopEligible && static_cast<uint64_t>(p1ColsAligned) > coopWinCap(hashSize)) {
+        uint64_t singleWinHash = hashSize;
+        while (singleWinHash < kResolverArch22MaxHashSize &&
+               static_cast<uint64_t>(p1ColsAligned) > coopWinCap(singleWinHash)) {
+            singleWinHash <<= 1;
+        }
+        if (singleWinHash > hashSize &&
+            static_cast<uint64_t>(p1ColsAligned) <= coopWinCap(singleWinHash) &&
+            coopHashEligible(singleWinHash) &&
+            resolver_arch22_scratch_bytes(static_cast<uint64_t>(hot), singleWinHash) <= ubBudget) {
+            hashSize = singleWinHash;
+            tiling.set_hashSize(hashSize);
+        }
+    }
     uint32_t coopEnabled = 0;
     uint64_t coopGroupStrideBytes = 0;
     if (coopEligible) {
-        auto align64 = [](uint64_t x) -> uint64_t { return (x + 63ULL) & ~63ULL; };
-        constexpr uint64_t kSysWorkspaceBytes = 16ULL * 1024ULL * 1024ULL;
-        const uint64_t wsKeysBytes = align64(hashSize * sizeof(int32_t));
-        const uint64_t wsValuesBytes = align64(hashSize * sizeof(int16_t));
-        const uint64_t wsOrderedBytes = align64(hashSize * sizeof(int16_t));
-        const uint64_t wsBitmapBytes = align64(((static_cast<uint64_t>(hot) + 255ULL) / 256ULL) * 32ULL);
-        const uint64_t wsP2HitsBytes = align64(static_cast<uint64_t>(hot) * sizeof(int32_t));
-        const uint64_t wsP3EvictBytes = align64(static_cast<uint64_t>(hot) * sizeof(int16_t));
-        const uint64_t wsP3HitsBytes = align64(static_cast<uint64_t>(hot) * sizeof(int16_t));
-        const uint64_t wsMetaBytes = align64(256ULL + std::max<uint64_t>(static_cast<uint64_t>(aivNum), 64ULL) * 64ULL);
-        coopGroupStrideBytes = wsKeysBytes + wsValuesBytes + wsOrderedBytes + wsBitmapBytes +
-                               wsP2HitsBytes + wsP3EvictBytes + wsP3HitsBytes + wsMetaBytes;
-        const uint64_t maxCoopGroups = std::min<uint64_t>(static_cast<uint64_t>(rows),
-                                                          static_cast<uint64_t>(aivNum / 2));
+        const uint64_t sysWorkspaceBytes = static_cast<uint64_t>(ascendcPlatform.GetLibApiWorkSpaceSize());
+        const ResolverArch22CoopWsLayout wsLayout = resolver_arch22_coop_ws_layout(
+            static_cast<uint64_t>(hot), hashSize, static_cast<uint64_t>(aivNum));
+        coopGroupStrideBytes = wsLayout.stride_bytes;
+        const uint64_t maxCoopGroups = std::min<uint64_t>(
+            static_cast<uint64_t>(rows),
+            static_cast<uint64_t>(aivNum) / kResolverArch22MinCoopCores);
         coopEnabled = 1;
         tiling.set_coopEnabled(coopEnabled);
         tiling.set_usedCoreNum(aivNum);
@@ -306,7 +364,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
         OP_CHECK_IF(context->SetScheduleMode(1U) != ge::GRAPH_SUCCESS,
                     OP_LOGE(context->GetNodeName(), "SetScheduleMode(1) failed."),
                     return ge::GRAPH_FAILED);
-        workspace[0] = static_cast<size_t>(kSysWorkspaceBytes + maxCoopGroups * coopGroupStrideBytes);
+        workspace[0] = static_cast<size_t>(sysWorkspaceBytes + maxCoopGroups * coopGroupStrideBytes);
         return ge::GRAPH_SUCCESS;
     }
 

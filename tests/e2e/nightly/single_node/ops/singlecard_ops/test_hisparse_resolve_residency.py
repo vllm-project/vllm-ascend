@@ -1139,7 +1139,8 @@ def test_hisparse_resolve_residency_union_overflow_preserves_state(capture, comp
 @pytest.mark.parametrize("compact,duplicate_tags", [(False, False), (True, False), (False, True)])
 def test_hisparse_resolve_residency_coop_max_union_rows_overflow_preserves_state(compact, duplicate_tags):
     """TilingKey=1 cooperative and single-group paths enforce maxUnionRows < hot without mutating state."""
-    block, topk, hot, max_union_rows, cols = 128, 512, 2048, 1024, 32
+    # Keep hot >= 8192 so adaptive hash sizing selects hashSize >= 8192 (TilingKey=1 cooperative & ProcessSingleGroupVec).
+    block, topk, hot, max_union_rows, cols = 128, 512, 8192, 1024, 32
     rows = 3
     source = torch.arange(1, cols + 1, dtype=torch.int32, device="npu")[None, :]
     resident = torch.zeros((1, cols), dtype=torch.int32, device="npu")
