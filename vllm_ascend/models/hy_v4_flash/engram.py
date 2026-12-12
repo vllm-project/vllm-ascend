@@ -6,7 +6,7 @@ import math
 import os
 from multiprocessing import shared_memory
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
 import numpy as np
@@ -14,6 +14,7 @@ import torch
 import torch.distributed as dist
 import torch_npu
 from torch import nn
+from vllm.config import CUDAGraphMode
 from vllm.distributed import (
     get_dp_group,
     get_tensor_model_parallel_rank,
@@ -28,11 +29,21 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.hy_v4_flash.common.engram import FlashNgramHashState as UpstreamFlashNgramHashState
 from vllm.models.hy_v4_flash.common.engram import head_range
 from vllm.triton_utils import HAS_TRITON, triton
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 
+from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
 from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
+from vllm_ascend.ops.triton.hy_v4_flash import engram_kernels
+from vllm_ascend.ops.triton.hy_v4_flash.prepare import _fused_engram_hash_kernel
+from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+from .attention_backend import flash_metadata_batch
+
+if TYPE_CHECKING:
+    from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 
 def get_flash_attention_metadata(layer_name=None):
@@ -1280,33 +1291,484 @@ class FlashEngram(nn.Module):
         return fused_residual(hidden, value, unified_gamma, inverse, gate, scales, hashes)
 
 
-class FlashModelState(AscendModelState):
-    def __init__(self, vllm_config, model, encoder_cache, device):
-        super().__init__(vllm_config, model, encoder_cache, device)
-        self.lookback = torch.full(
-            (self.max_num_reqs, model.token_lookback_depth), -1, dtype=torch.int32, device=device
+MAX_FUSED_QUERY_LEN = 6
+NUM_LAYERS = 4
+pack_engram_row_hashes = engram_kernels.pack_engram_row_hashes
+scatter_engram_rows = engram_kernels.scatter_engram_rows
+try_gather_decode_engram_rows = engram_kernels.try_gather_decode_engram_rows
+graph_logger = logger
+
+
+def fused_engram_hashes(
+    input_ids,
+    query_start_loc,
+    idx_mapping,
+    num_computed_tokens,
+    all_token_ids,
+    token_map,
+    multipliers,
+    primes,
+    offsets,
+    pad_id,
+    pad_token_id,
+    visual_ids,
+    output,
+    *,
+    num_reqs=None,
+    max_query_len=MAX_FUSED_QUERY_LEN,
+    rope_state=None,
+    prefill_lens=None,
+    packed_output=None,
+):
+    """Write integer-exact hashes including -1 padding in one kernel launch.
+
+    All tensor inputs are NPU tensors. max_query_len is a host-side upper bound,
+    not a device reduction; caller must ensure it covers the batch's query size.
+    Output may be a noncontiguous slice of a larger capacity allocation.
+    """
+    nreq = idx_mapping.numel() if num_reqs is None else num_reqs
+    layers, ntok, total_heads = output.shape
+    depth = multipliers.shape[1] - 1
+    if depth < 1 or primes.shape != (layers, depth, total_heads // depth):
+        raise ValueError("Invalid Engram prime/head shape")
+    if total_heads % depth or output.dtype != torch.int32:
+        raise ValueError("Expected flattened int32 Engram heads")
+    if query_start_loc.numel() < nreq + 1 or idx_mapping.numel() < nreq:
+        raise ValueError("Insufficient request metadata")
+    if max_query_len < 1 or token_map.numel() < 1:
+        raise ValueError("Empty token map or invalid query bound")
+    if not all(
+        t.is_contiguous()
+        for t in (input_ids, query_start_loc, idx_mapping, num_computed_tokens, token_map, multipliers, primes, offsets)
+    ):
+        raise ValueError("Engram metadata must be contiguous")
+    if all_token_ids.stride(1) != 1:
+        raise ValueError("Token histories need contiguous rows")
+    if packed_output is not None and (
+        packed_output.shape != output.shape
+        or packed_output.dtype != output.dtype
+        or packed_output.device != output.device
+        or not packed_output.is_contiguous()
+    ):
+        raise ValueError("Packed hash destination must match shape/dtype/device and be contiguous")
+    if layers == 0 or ntok == 0:
+        return output
+    linear = None
+    if rope_state is not None:
+        if prefill_lens is None or not prefill_lens.is_contiguous():
+            raise ValueError("RoPE fusion needs contiguous device prefill lengths")
+        positions = rope_state.positions
+        prefill = rope_state.prefill_positions.gpu
+        delta = rope_state.prefill_delta.gpu
+        linear = getattr(rope_state, "prefill_linear", None)
+        if positions.stride(1) != 1 or not prefill.is_contiguous() or not delta.is_contiguous():
+            raise ValueError("Unsupported RoPE buffer strides")
+        dims, pos_stride, prefill_stride = rope_state.num_dims, positions.stride(0), rope_state.max_model_len
+    else:
+        positions = prefill = delta = prefill_lens = input_ids
+        dims, pos_stride, prefill_stride = 0, 0, 0
+    _fused_engram_hash_kernel[(layers, nreq + 1)](
+        input_ids,
+        query_start_loc,
+        idx_mapping,
+        num_computed_tokens,
+        all_token_ids,
+        token_map,
+        multipliers,
+        primes,
+        offsets,
+        output,
+        positions,
+        prefill,
+        delta,
+        linear.gpu if linear is not None else None,
+        prefill_lens,
+        output if packed_output is None else packed_output,
+        all_token_ids.stride(0),
+        *output.stride(),
+        nreq,
+        ntok,
+        token_map.numel(),
+        depth,
+        total_heads // depth,
+        total_heads,
+        max_query_len,
+        pad_id,
+        pad_token_id,
+        tuple(visual_ids),
+        triton.next_power_of_2(max_query_len * total_heads),
+        triton.next_power_of_2(ntok * total_heads),
+        rope_state is not None,
+        triton.next_power_of_2(max_query_len),
+        dims,
+        pos_stride,
+        prefill_stride,
+        packed_output is not None,
+    )
+    return output
+
+
+def _supports_fused_query_lengths(input_batch):
+    starts = input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
+    return all(0 <= int(end) - int(start) <= MAX_FUSED_QUERY_LEN for start, end in zip(starts, starts[1:]))
+
+
+class FlashAclGraphManager(ModelAclGraphManager):
+    graphs: dict[Any, Any]
+
+    def capture(self, model, model_state, *args, **kwargs):
+        super().capture(model, model_state, *args, **kwargs)
+        self._short_graphs = {}
+        if not uses_decode_fusions(self.vllm_config):
+            return
+        layers = [
+            module
+            for module in model.modules()
+            if getattr(module, "indexer", None) is not None and hasattr(module, "_short_indexpool_capture")
+        ]
+        if not layers:
+            return
+        self._short_limits = {layer.layer_name: (layer.indexer.budget + 1) * layer.indexer.ratio for layer in layers}
+        long_graphs = self.graphs
+        self.graphs = {}
+        try:
+            for layer in layers:
+                layer._short_indexpool_capture = True
+            super().capture(model, model_state, *args, **kwargs)
+            self._short_graphs = self.graphs
+        finally:
+            self.graphs = long_graphs
+            for layer in layers:
+                layer._short_indexpool_capture = False
+
+    def _init_candidates(self):
+        super()._init_candidates()
+        decode_graphs = [
+            desc for desc in self._capture_descs.get(CUDAGraphMode.FULL, ()) if desc.uniform_token_count is not None
+        ]
+        self._capture_descs.clear()
+        self._candidates.clear()
+        if decode_graphs:
+            self._capture_descs[CUDAGraphMode.FULL] = decode_graphs
+
+    def dispatch(self, num_reqs, num_tokens, uniform_token_count, num_active_loras, max_query_len=None, num_ubatches=1):
+        if uniform_token_count is not None:
+            desc = super().dispatch(
+                num_reqs, num_tokens, uniform_token_count, num_active_loras, max_query_len, num_ubatches
+            )
+            if desc in self.graphs:
+                return desc
+        return BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE,
+            num_tokens=num_tokens,
+            num_reqs=num_reqs,
+            num_active_loras=num_active_loras,
+            num_ubatches=num_ubatches,
         )
 
-    def prepare_engram_inputs(self, input_batch, req_states):
-        if self.lookback.shape[1] == 0:
-            return {}
-        if input_batch.is_dummy:
-            self.lookback.fill_(-1)
+    def run_fullgraph(self, desc):
+        short_graph = getattr(self, "_short_graphs", {}).get(desc)
+        state = self.model_runner.model_state
+        if short_graph is not None and self._can_replay_short_graph(state.attn_metadata):
+            original = self.graphs[desc]
+            self.graphs[desc] = short_graph
+            try:
+                output = super().run_fullgraph(desc)
+            finally:
+                self.graphs[desc] = original
         else:
-            history = req_states.all_token_ids.gpu
-            depth = self.lookback.shape[1]
-            _gather_lookback_kernel[(self.lookback.shape[0],)](
-                self.lookback,
+            output = super().run_fullgraph(desc)
+        graph_logger.info_once(
+            "FULL ACLGraph replay is active for HYV4 Flash target (%d requests, %d query tokens).",
+            desc.num_reqs,
+            desc.num_tokens,
+        )
+        return output
+
+    def _updatable_graph_replay(self, desc, attn_metadata):
+        graph = self.graphs[desc]
+        if isinstance(graph, UpdatableGraph) and not graph.tasks and not graph.provider_sizes:
+            return ModelCudaGraphManager.run_fullgraph(self, desc)
+        return super()._updatable_graph_replay(desc, attn_metadata)
+
+    def _can_replay_short_graph(self, metadata):
+        if not isinstance(metadata, dict):
+            return False
+        # KV groups can supply different sequence lengths. Check every captured
+        # sparse layer and reuse the maximum across layers sharing a group.
+        maxima = {}
+        for name, limit in self._short_limits.items():
+            batch = metadata.get(name)
+            if batch is None or not batch.seq_lens:
+                return False
+            key = id(batch)
+            if key not in maxima:
+                maxima[key] = max(batch.seq_lens)
+            if maxima[key] > limit:
+                return False
+        return True
+
+
+def has_decode_engram_mapping(embedding):
+    """Retain BF16 routing and accept the target adapter's mapped INT8 tables."""
+    if embedding.has_decode_bf16_mapping:
+        return True
+    if not getattr(embedding, "int8", False) or not getattr(embedding, "map_decode_bf16", False):
+        return False
+    buffers = embedding._host_buffers
+    return all(getattr(buffers.get(leaf), "ptrs", None) is not None for leaf in ("weight", "scale"))
+
+
+class FlashModelState(AscendModelState):
+    """Own fixed graph inputs through the public ModelState preparation hooks."""
+
+    _graph_hashes: Any
+    aclgraph_manager_cls = FlashAclGraphManager
+
+    def __init__(self, vllm_config, model, encoder_cache, device):
+        super().__init__(vllm_config, model, encoder_cache, device)
+        self._flash_model = getattr(model, "language_model", model).model
+        self._decode_optimizations = uses_decode_fusions(vllm_config) and device.type == "npu"
+        self._graph_decode = False
+        self._graph_hashes = None
+        if model.token_lookback_depth and vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs():
+            state = self._flash_model.engram_hash
+            capacity = min(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                vllm_config.scheduler_config.max_num_seqs * vllm_config.uniform_decode_query_len,
+            )
+            self._graph_hashes = torch.full(
+                (len(state.layout.layer_ids), capacity, state.offsets.shape[1]),
+                -1,
+                dtype=torch.int32,
+                device=device,
+            )
+            self._engram_embeddings = tuple(
+                self._flash_model.layers[layer - 1].engram_layer.multi_head_embedding
+                for layer in state.layout.layer_ids
+            )
+            self._graph_rows = tuple(
+                torch.zeros(
+                    (capacity, embedding.head_end - embedding.head_start, embedding.dim),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                for embedding in self._engram_embeddings
+            )
+
+    def can_skip_spec_cpu_length_sync(self) -> bool:
+        """Use the common runner's global device-length policy for DFly."""
+        return self._decode_optimizations and self._flash_model.uses_dfly
+
+    def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
+        self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL
+        if (
+            self._decode_optimizations
+            and self._graph_decode
+            and not getattr(input_batch, "has_prefill", True)
+            and not kwargs.get("for_capture", False)
+        ):
+            with flash_metadata_batch():
+                return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+        return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+
+    def prepare_engram_dummy_inputs(self, num_reqs, num_tokens):
+        if self._graph_hashes is None:
+            return {}
+        return {
+            "prepared_engram": (
+                self._graph_hashes[:, :num_tokens],
+                tuple(rows[:num_tokens] for rows in self._graph_rows),
+            )
+        }
+
+    def _can_fuse_rope_hash(self, input_batch):
+        return (
+            self._decode_optimizations
+            and self._graph_decode
+            and not input_batch.is_dummy
+            and self._graph_hashes is not None
+            and self.model.token_lookback_depth > 0
+            and input_batch.num_tokens_after_padding > 0
+            and self.rope_state is not None
+            # Original RopeState launches once for every mapping entry, while
+            # hash uses num_reqs. Fall back if those scopes differ (padding).
+            and input_batch.idx_mapping.ndim == 1
+            and input_batch.idx_mapping.shape[0] == input_batch.num_reqs
+            and _supports_fused_query_lengths(input_batch)
+        )
+
+    def prepare_inputs(self, input_batch, req_states):
+        if not self._can_fuse_rope_hash(input_batch):
+            return super().prepare_inputs(input_batch, req_states)
+        # Parent prepare_inputs performs only RoPE preparation followed by the
+        # Engram hook. Compute both here before either result is consumed.
+        model_inputs = self.prepare_engram_inputs(input_batch, req_states, rope_state=self.rope_state)
+        model_inputs["positions"] = self.rope_state.get_positions(input_batch.num_tokens_after_padding)
+        return model_inputs
+
+    def prepare_engram_inputs(self, input_batch: "AscendInputBatch", req_states, *, rope_state=None):
+        depth = self.model.token_lookback_depth
+        if depth == 0:
+            return {}
+        # Decide once for the whole batch. Only the CPU path needs a compact
+        # second copy of the hashes for its device-to-host transfer.
+        use_uva = (
+            self._graph_decode
+            and not input_batch.is_dummy
+            and self._decode_optimizations
+            and all(has_decode_engram_mapping(embedding) for embedding in self._engram_embeddings)
+        )
+        if (
+            self._graph_decode
+            and not input_batch.is_dummy
+            and self._decode_optimizations
+            and (rope_state is not None or _supports_fused_query_lengths(input_batch))
+        ):
+            inputs = self.prepare_engram_dummy_inputs(
+                input_batch.num_reqs_after_padding, input_batch.num_tokens_after_padding
+            )
+            hashes, rows = inputs["prepared_engram"]
+            packed_hashes = None
+            if (
+                not use_uva
+                and rows
+                and all(
+                    output.shape == rows[0].shape
+                    and embedding.embedding.weight.device.type == "cpu"
+                    and embedding.embedding.weight.dtype == torch.bfloat16
+                    and not embedding.fp8
+                    for embedding, output in zip(self._engram_embeddings, rows, strict=True)
+                )
+            ):
+                # Keep graph-visible hash addresses/strides unchanged. The flat
+                # staging allocation is reused, but its compact layer stride
+                # follows this batch's NTOK, so .cpu() needs no Slice packing.
+                storage = getattr(self, "_engram_packed_hash_storage", None)
+                if storage is None:
+                    storage = self._engram_packed_hash_storage = torch.empty(
+                        self._graph_hashes.numel(), dtype=hashes.dtype, device=hashes.device
+                    )
+                packed_hashes = storage[: hashes.numel()].view(hashes.shape)
+            state = self._flash_model.engram_hash
+            if state.layout.lookup_table is None:
+                raise ValueError("Missing checkpoint Engram token map")
+            fused_engram_hashes(
+                input_batch.input_ids,
+                input_batch.query_start_loc,
                 input_batch.idx_mapping,
                 req_states.num_computed_tokens.gpu,
+                req_states.all_token_ids.gpu,
+                state.token_map,
+                state.multipliers,
+                state.primes,
+                state.offsets,
+                state.pad_id,
+                state.layout.pad_token_id,
+                state.visual_token_ids,
+                hashes,
+                num_reqs=input_batch.num_reqs,
+                rope_state=rope_state,
+                prefill_lens=req_states.prefill_len.gpu,
+                packed_output=packed_hashes,
+            )
+            self._prepare_engram_rows(hashes, rows, use_uva=use_uva, packed_hashes=packed_hashes)
+            return inputs
+        history = torch.empty((input_batch.num_reqs, depth), dtype=torch.int32, device=self.device)
+        if input_batch.is_dummy:
+            history.fill_(-1)
+        elif input_batch.num_reqs:
+            all_token_ids = req_states.all_token_ids.gpu
+            _gather_lookback_kernel[(input_batch.num_reqs,)](
                 history,
-                history.stride(0),
+                input_batch.idx_mapping,
+                req_states.num_computed_tokens.gpu,
+                all_token_ids,
+                all_token_ids.stride(0),
                 input_batch.num_reqs,
                 DEPTH=depth,
                 BLOCK_DEPTH=triton.next_power_of_2(depth),
             )
-        return {"lookback_token_ids": self.lookback}
+        if self._graph_decode:
+            num_tokens = input_batch.num_tokens_after_padding
+            inputs = self.prepare_engram_dummy_inputs(input_batch.num_reqs_after_padding, num_tokens)
+            hashes, rows = inputs["prepared_engram"]
+            if input_batch.is_dummy:
+                hashes.fill_(-1)
+                for output in rows:
+                    output.zero_()
+            else:
+                self._flash_model.engram_hash.prepare_batch_hashes(
+                    input_batch.input_ids,
+                    history,
+                    input_batch.query_start_loc_np[: input_batch.num_reqs + 1],
+                    hashes,
+                    # Views of the executor's fixed _graph_hashes allocation;
+                    # dynamic model-forward outputs must not enter this cache.
+                    use_graph=True,
+                )
+                self._prepare_engram_rows(hashes, rows, use_uva=use_uva)
+            return inputs
+        return {"lookback_token_ids": history}
 
-    def prepare_engram_dummy_inputs(self, num_reqs, num_tokens):
-        self.lookback.fill_(-1)
-        return {"lookback_token_ids": self.lookback} if self.lookback.shape[1] else {}
+    def _prepare_engram_rows(self, hashes, rows, *, use_uva, packed_hashes=None):
+        embeddings = self._engram_embeddings
+        if use_uva and rows:
+            if (
+                len(embeddings) == NUM_LAYERS
+                and all(
+                    not getattr(e, "int8", False)
+                    and e.tp_size == 1
+                    and e.head_start == e.vocab_start == 0
+                    and e.head_end == hashes.shape[2]
+                    for e in embeddings
+                )
+                and try_gather_decode_engram_rows(
+                    hashes,
+                    tuple(e._host_weight_ptrs for e in embeddings),
+                    tuple(e.vocab_end for e in embeddings),
+                    rows,
+                )
+            ):
+                logger.info_once("HYV4 Decode uses fused four-layer read-only BF16 Engram UVA lookup")
+                return
+            for embedding, layer_hashes, output in zip(embeddings, hashes, rows, strict=True):
+                embedding.prefetch_rows(layer_hashes, out=output)
+            logger.info_once("HYV4 Decode uses mapped NPU Engram lookup")
+            return
+        if rows and all(
+            output.shape == rows[0].shape
+            and embedding.embedding.weight.device.type == "cpu"
+            and embedding.embedding.weight.dtype == torch.bfloat16
+            and not embedding.fp8
+            for embedding, output in zip(embeddings, rows, strict=True)
+        ):
+            # Each layer keeps its existing shard and clamp rules. Transfer the
+            # hashes and native BF16 rows together to avoid per-layer barriers.
+            if packed_hashes is not None:
+                if (
+                    packed_hashes.shape != hashes.shape
+                    or packed_hashes.dtype != hashes.dtype
+                    or packed_hashes.device != hashes.device
+                    or not packed_hashes.is_contiguous()
+                ):
+                    raise ValueError("Invalid packed Engram hash staging view")
+                host_hashes = packed_hashes.cpu()
+            else:
+                host_hashes = hashes.cpu()
+            host_rows = [
+                embedding.gather_rows(layer_hashes)[0]
+                for embedding, layer_hashes in zip(embeddings, host_hashes, strict=True)
+            ]
+            device_rows = torch.stack(host_rows).to(hashes.device)
+            fused_rows = False
+            if self._decode_optimizations:
+                fused_rows = scatter_engram_rows(device_rows, rows)
+            if not fused_rows:
+                for output, layer_rows in zip(rows, device_rows, strict=True):
+                    output.copy_(layer_rows)
+            logger.info_once("HYV4 Decode batches CPU-offloaded BF16 Engram lookups")
+            return
+
+        for embedding, layer_hashes, output in zip(embeddings, hashes, rows, strict=True):
+            output.copy_(embedding(layer_hashes))

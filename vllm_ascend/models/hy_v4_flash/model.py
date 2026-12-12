@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Minimal eager HY4 Flash text execution with upstream model/loading logic."""
+"""HY4 Flash text execution with upstream model/loading logic."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 
 import torch
 from torch import nn
+from vllm.config import CUDAGraphMode
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.models.hy_v4.common.mm_preprocess import HYV4VLDummyInputsBuilder, HYV4VLMultiModalProcessor
 from vllm.models.hy_v4.common.vl_model import HYV4VLForConditionalGeneration
 from vllm.models.hy_v4.nvidia.hc import HYV4HCLayer
-from vllm.models.hy_v4.nvidia.model import HYV4DecoderLayer, HYV4ForCausalLM
+from vllm.models.hy_v4.nvidia.model import HYV4DecoderLayer, HYV4ForCausalLM, HYV4Model
 from vllm.models.hy_v4.weight_utils import remap_block_fp8_scale
 from vllm.models.hy_v4_flash.amd.moe import HYV4FlashFeedForward, HYV4FlashMoE
 from vllm.models.hy_v4_flash.common.engram import loads_dummy_weights
@@ -27,16 +29,20 @@ from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockFusedM
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
 
 from .attention import AscendHYV4FlashAttention
+from .attention_backend import FlashAttentionBackend
 from .engram import FlashEngram, FlashModelState, FlashNgramHashState
 
 
 def validate_runtime(config):
     model = config.model_config
     parallel = config.parallel_config
-    if not model.enforce_eager:
-        raise ValueError("The minimal HY4 Flash implementation requires --enforce-eager")
-    if config.kv_transfer_config is not None:
-        raise ValueError("This HY4 Flash implementation supports colocated serving only")
+    if config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
+        raise ValueError("HY4 Flash supports eager or FULL_DECODE_ONLY ACLGraph execution")
+    transfer = config.kv_transfer_config
+    if transfer is not None and (
+        transfer.kv_connector != "MooncakeConnectorV2" or transfer.get_from_extra_config("use_layerwise", False)
+    ):
+        raise ValueError("HY4 Flash PD requires MooncakeConnectorV2 in pull mode")
     if config.speculative_config is not None and getattr(config.speculative_config, "method", None) != "dfly":
         raise ValueError("HY4 Flash speculative decoding requires DFly")
     if get_ascend_config().enable_fused_mc2:
@@ -60,8 +66,10 @@ def validate_runtime(config):
             or description.get("group_size", 32) != 32
         ):
             raise ValueError("HY4 Flash ModelSlim requires W4A8_MXFP or W4A4_MXFP4 with group size 32")
-    if config.cache_config.cache_dtype not in ("auto", "bfloat16"):
-        raise ValueError("HY4 Flash minimal serving uses BF16 KV cache")
+    if not FlashAttentionBackend.supports_kv_cache_dtype(config.cache_config.cache_dtype):
+        raise ValueError("HY4 Flash requires BF16 or FP8 KV cache")
+    if not model.enforce_eager and config.cache_config.cache_dtype != "fp8":
+        raise ValueError("HY4 Flash target ACLGraph requires FP8 KV cache")
     storage = config.engram_config
     if storage.disk_offload or storage.embedding_across_dp:
         raise ValueError("HY4 Flash Engram does not support disk offload or DP head sharding")
@@ -132,6 +140,12 @@ class AscendFlashDecoderLayer(HYV4DecoderLayer):
 class AscendFlashModel(HYV4FlashModel):
     decoder_layer_cls = AscendFlashDecoderLayer
 
+    def __init__(self, *, vllm_config, prefix=""):
+        # The native attention layer owns registration and packed-cache geometry.
+        HYV4Model.__init__(self, vllm_config=vllm_config, prefix=prefix)
+        self.init_engram(vllm_config, prefix)
+        self.engram_hash_indices = {layer_id - 1: index for index, layer_id in enumerate(self.local_engram_layer_ids)}
+
     def init_engram(self, vllm_config, prefix):
         self.uses_dfly = vllm_config.speculative_config is not None
         self.loaded_parts = {}
@@ -145,8 +159,40 @@ class AscendFlashModel(HYV4FlashModel):
                     vllm_config, self.engram_hash.layout, layer_id, f"{prefix}.layers.{layer_id - 1}.engram_layer"
                 )
                 layer = self.layers[layer_id - 1]
-                layer.engram_layer.metadata_layer_name = layer.self_attn.mla_attn.layer_name
+                layer.engram_layer.metadata_layer_name = layer.self_attn.layer_name
         self.token_lookback_depth = self.config.engram_max_ngram_size - 1 if self.local_engram_layer_ids else 0
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        lookback_token_ids=None,
+        prepared_engram=None,
+    ):
+        hidden = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
+        hashes = rows = None
+        if prepared_engram is not None:
+            hashes, rows = prepared_engram
+        elif self.engram_hash is not None:
+            if input_ids is None:
+                raise ValueError("Flash Engram requires original input token IDs")
+            hashes = input_ids.new_empty(
+                (len(self.local_engram_layer_ids), input_ids.numel(), self.engram_hash.offsets.shape[1]),
+                dtype=torch.int32,
+            )
+            layer_name = self.layers[self.start_layer].self_attn.layer_name
+            self.engram_hash.prepare_hashes_with_output(input_ids, lookback_token_ids, layer_name, hashes)
+        for index in range(self.start_layer, self.end_layer):
+            layer = self.layers[index]
+            if index in self.engram_hash_indices:
+                assert hashes is not None
+                slot = self.engram_hash_indices[index]
+                hidden = layer.hc_attn_layer.prepare_input(hidden)
+                hidden = layer.engram_layer(hidden, hashes[slot], embedding_rows=None if rows is None else rows[slot])
+            hidden, _ = layer(positions, hidden, None)
+        return self.norm(self.hc_head(hidden))
 
     def embed_input_ids(self, input_ids):
         # Async verification can put -1 in discarded speculative query slots.
@@ -156,11 +202,37 @@ class AscendFlashModel(HYV4FlashModel):
 class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
     model_cls = AscendFlashModel
     supports_pp = False
+    hf_to_vllm_mapper = replace(
+        HYV4FlashForCausalLM.hf_to_vllm_mapper,
+        orig_to_new_stacked={
+            name: target
+            for name, target in HYV4FlashForCausalLM.hf_to_vllm_mapper.orig_to_new_stacked.items()
+            if name not in (".self_attn.q_a_proj.", ".self_attn.kv_a_proj_with_mqa.")
+        },
+    )
 
     def __init__(self, *, vllm_config, prefix=""):
         validate_runtime(vllm_config)
         HYV4ForCausalLM.__init__(self, vllm_config=vllm_config, prefix=prefix)
         self.init_weight_loading(vllm_config)
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        lookback_token_ids=None,
+        prepared_engram=None,
+    ):
+        return self.model(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            lookback_token_ids,
+            prepared_engram,
+        )
 
     @staticmethod
     def get_model_state_cls():
@@ -201,3 +273,22 @@ class AscendHYV4FlashVLForConditionalGeneration(UpstreamFlashVL):
     @staticmethod
     def get_model_state_cls():
         return FlashModelState
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        lookback_token_ids=None,
+        prepared_engram=None,
+        **kwargs,
+    ):
+        return self.language_model(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds=inputs_embeds,
+            lookback_token_ids=lookback_token_ids,
+            prepared_engram=prepared_engram,
+        )

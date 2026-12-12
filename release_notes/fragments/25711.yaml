@@ -4,9 +4,10 @@ entries:
     text: >-
       Add experimental HY4 Flash text execution on Ascend with block-FP8 or
       ModelSlim W4A8/W4A4 weights, BF16 KV cache and Model Runner V2. Use eager
-      execution, disable image and video inputs, and select --quantization ascend
-      for ModelSlim weights. The DFly runtime is supplied separately;
-      PD disaggregation is not included in this minimal implementation.
+      execution for prefill and FULL_DECODE_ONLY target ACLGraphs with FP8 KV for
+      decode. MooncakeConnectorV2 pull-mode PD serving is supported; disable
+      image/video inputs and select --quantization ascend for ModelSlim weights.
+      The optional DFly runtime is supplied separately.
     model: hy4-flash
     hardware: [950DT]
   - category: feature

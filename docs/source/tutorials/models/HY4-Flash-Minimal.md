@@ -1,76 +1,101 @@
-# HY4 Flash 最小执行适配
+# HY4 Flash 执行适配
 
-这份适配默认提供普通自回归文本执行入口，作为分步适配的基础。目标是 Ascend 950DT、Model Runner V2、128×128 block-FP8 或 ModelSlim W4A8/W4A4 权重及 BF16 KV Cache。DFly 运行时、PD 分离、ACLGraph 和性能优化另行引入。
+HY4 Flash 使用 Ascend 950、Model Runner V2 和公共 vLLM 模型/权重加载接口执行纯文本请求。支持 BF16、128×128 block-FP8、ModelSlim W4A8/W4A4 权重，BF16 或 FP8 KV Cache，以及 MooncakeConnectorV2 pull 模式 PD 分离。Decode target 图使用 `FULL_DECODE_ONLY` 和 FP8 KV。
 
-当前为实验性的短文本执行版本。功能冒烟不能替代完整模型精度和性能测试。
+## 功能和边界
 
-## 实现范围
+- 模型骨架、iHC、MoE 和 checkpoint 完整性检查复用上游。W4 继续使用既有 HY4 量化子类保留 SiLU 前的 gate/up 截断，不修改公共量化算法。
+- 注意力与 IndexPool 复用 #25730 的 CANN/Triton 分页实现；稀疏层和滑窗层共享物理页几何，FP8 页保留 IndexPool、位置、旋转字段和量化 scale。
+- 公共 allocator 分配底层存储，HY4 backend 提供分组、视图和图元数据。Mooncake 仍使用公共完整请求 pull 流程；消费者重算最后一个 prompt token。
+- ModelState 在标准输入准备阶段维护稳定的 hash、查表输出和设备元数据。图管理器分别保存短/长上下文图，超出图条件的请求按公共调度规则执行 eager。
+- Engram 支持 BF16、FP8、INT8 group scale、TP 分片和同机 DP 共享。BF16 和 INT8 表使用只读 UVA；INT8 的 FP32 group scale 也映射，在 NPU 反量化。映射不齐时保留 CPU tensor 查表。BF16 四层查表和 INT8 每层查表保持不同入口。
+- 本 PR 不包含 CATLASS、共享专家前置重叠、FlashComm、PP 或视觉输入增强。DFly 运行时由独立 PR #25715 提供。
 
-- 复用上游模型骨架、iHC、MoE、权重映射及加载完整性检查。
-- FP8、MXFP8 Linear 和 MXFP4 专家执行复用现有 Ascend 量化实现，没有修改公共量化文件。HY4 本地专家子类选择公共显式激活路径，保留 SiLU 前的 gate/up 截断。共享专家按其实际 Linear 格式选路，避免 W8A8 共享专家误用 W4A8 路由专家的融合路径。
-- 复用公共 CacheOnlyAttentionLayer、完整历史页管理和 KV 分配器，没有新增缓存格式。
-- IndexPool 复用上游张量数学；其 FP8 评分舍入属于模型算法，不是新增权重量化特性。
-- Engram 从 #24524 的 `a006d90a` 复用 BF16/FP8/INT8 分组表加载、TP 分片、同机 DP 共享表、CPU 查表、只读 BF16 UVA、FP8 UVA、哈希和门控算子。公共 attention metadata 经 HY4 本地接口转换，不修改公共 worker 或 DS 模型。
-- 公共 Engram 校验仅增加 HY4 架构分支，同机 DP 共享使用 HY4 自身加载逻辑；其他模型继续执行原校验。
-- eager 执行中的稳定表映射可直接复用 UVA 查表。INT8 表和 FP32 group scale 均使用只读映射，在 NPU 按组反量化为 FP32；只有两者映射齐全才进入此分支，否则保留 CPU 查表及反量化。共享表仍需 `--engram-config` 显式指定 `dp_shared_memory=true` 和同机 DP > 1。
-- VL 权重架构仅接通纯文本入口，图片和视频输入需要关闭。
-- 给独立 DFly 运行时暴露公共 cache-only KV 视图和逐 token Top-K 快照；不新增 KV 分配器或改变普通 attention 的数学计算。
+模型目录保留模型、注意力、Engram 三个实现模块，新增 backend/metadata 与轻量 cache 配置模块。底层 kernel 留在 `ops/triton/hy_v4_flash`，公共 KV/worker 仅增加必要扩展接线。
 
-注意力按请求使用小查询块计算，IndexPool 从已缓存的 token key 重建分组。该基线保留完整历史，未实现滑窗回收或增量选页，长输入的速度和临时内存仍需真机检查。
+## 环境
 
-## 环境与启动
+配套上游 vLLM 为 `9d86a6a39254f81fc16a0d45b6c1c4c6162f9d27`。使用 CANN 9.3 与当前 Ascend 950 运行环境，保留配套 torch_npu、Triton 和 CANN 算子版本。不需要修改 setup.py 或新增环境变量。
 
-使用包含当前 Ascend main 和其 `.github/vllm-main-verified.commit` 对应 vLLM 的源码环境。当前适配基于 vLLM `9d86a6a3`；不需要修改 setup.py 或增加算子构建依赖。
+| 角色 | 权重目录示例 | TP / DP | 执行方式 |
+| --- | --- | --- | --- |
+| P | `/models/hy4flash_w4a4c8_prefill_ceilx_engram_rtg16_out` | 1 / 4 | eager |
+| D | `/models/hy4flash_w4a8c8_ceilx_engram_rtg16_out` | 1 / 4 | FULL_DECODE_ONLY，FP8 KV |
 
-以下为短输入启动模板，权重路径替换为实际目录；FP8 权重尚待真机验证：
+权重目录中的 `c8` 不替代启动参数。两端均显式使用 `--quantization ascend`、`--dtype bfloat16` 和 `--kv-cache-dtype fp8`。注意力/共享专家可混用 MXFP8，吸收的 `kv_b_proj` 必须为 FLOAT。离线旋转不在运行时重复执行。
+
+## 启动
+
+先完成短输入功能检查，再扩展上下文和并发。P/D 两侧通过部署环境的 `launch_online_dp.py` 拉起四个独立 API rank，并配置外部负载均衡。每个模板收到设备、端口、DP 大小/rank/address/RPC port、TP 和 PCP 八个参数。
+
+每个 rank 在启动前导出本物理设备对应的 `ASCEND_LOCAL_COMM_RES`，并设置：
 
 ```bash
 export VLLM_USE_V2_MODEL_RUNNER=1
-vllm serve /models/Hy4-flash-FP8 \
-  --served-model-name hy4-flash --port 8000 \
-  --tensor-parallel-size 4 --enable-expert-parallel \
-  --dtype bfloat16 --kv-cache-dtype bfloat16 \
-  --enforce-eager --max-model-len 4096 \
-  --max-num-seqs 8 --max-num-batched-tokens 512 \
-  --gpu-memory-utilization 0.75 \
-  --engram-config '{"cpu_offload":true}' \
-  --additional-config '{"enable_fused_mc2":0,"multistream_overlap_shared_expert":false}' \
-  --limit-mm-per-prompt '{"image":0,"video":0}'
+export VLLM_HOST_IP=127.0.0.1
+export HCCL_BUFFSIZE=1024
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 ```
 
-先用 AISBench 完成启动和短文本生成检查，再验证跨页、分块 Prefill、多请求 Decode 和长输入。所有测试保留 AISBench 原生日志和结果文件。
+两侧公共参数为：
 
-W4 权重沿用同一模板，替换模型目录并添加 `--quantization ascend`。支持的 ModelSlim 描述为 `W4A8_MXFP` 或 `W4A4_MXFP4`，group size 为 32；两者均复用公共 MXFP4 专家计算，可在普通自回归服务中执行。注意力和共享专家可以混用 `W8A8_MXFP8`，用于吸收 MLA 投影的 `kv_b_proj` 必须保留 `FLOAT`。服务器上已核对的两套 BF16 Engram 权重为：
+```bash
+--tensor-parallel-size 1 --data-parallel-size 4 --data-parallel-size-local 1 \
+--data-parallel-external-lb --data-parallel-rank "$DP_RANK" \
+--data-parallel-address 127.0.0.1 --data-parallel-rpc-port "$DP_RPC_PORT" \
+--served-model-name hy4-flash --quantization ascend --dtype bfloat16 \
+--kv-cache-dtype fp8 --enable-prefix-caching --enable-hybrid-kv-cache-manager \
+--max-model-len 262144 --max-num-seqs 128 --max-num-batched-tokens 16384 \
+--gpu-memory-utilization 0.85 --enable-expert-parallel --seed 1024 \
+--engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+--additional-config '{"enable_fused_mc2":0,"multistream_overlap_shared_expert":false}' \
+--limit-mm-per-prompt '{"image":0,"video":0}'
+```
 
-| 权重 | 目录示例 |
-| --- | --- |
-| W4A8 | `/models/hy4flash_w4a8c8_ceilx_engram_rtg16_out` |
-| W4A4 | `/models/hy4flash_w4a4c8_prefill_ceilx_engram_rtg16_out` |
+P 增加：
 
-这里的 `c8` 是既有目录名，本次执行仍使用 BF16 KV Cache。权重已离线处理的旋转不在运行时重复执行。Engram 表格式按实际 checkpoint 决定，不由 W4A8/W4A4 的专家量化配置推断。
+```bash
+--enforce-eager \
+--compilation-config '{"mode":0,"cudagraph_mode":"NONE"}' \
+--kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":30000,"engine_id":"hy4-p","kv_connector_extra_config":{"prefill":{"tp_size":1,"dp_size":4},"decode":{"tp_size":1,"dp_size":4}}}'
+```
+
+D 增加：
+
+```bash
+--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32],"max_decode_cudagraph_capture_tokens":512}' \
+--kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":30100,"engine_id":"hy4-d","kv_connector_extra_config":{"prefill":{"tp_size":1,"dp_size":4},"decode":{"tp_size":1,"dp_size":4}}}'
+```
+
+多机部署需替换监听/DP/传输地址、通信资源与端口。关闭 layerwise 传输。ACLGraph 不能只依据启动成功验收，必须在真实生成后确认 `FULL ACLGraph replay is active for HYV4 Flash target`。
+
+## 可选 DFly
+
+安装 [PR #25715](https://github.com/vllm-project/vllm-ascend/pull/25715) 的配套运行时后，可为 D 增加：
+
+```bash
+--speculative-config '{"method":"dfly","num_speculative_tokens":5}'
+```
+
+该运行时消费 target 的公共 cache 视图和 Top-K 快照；其配置、权重加载、草拟与采样仍由独立实现负责。
 
 ## 验证状态
 
+本次迁移的状态与旧提交分开记录，不继承 #25730 完整组合的性能或精度成绩。
+
 | 项目 | 状态 |
 | --- | --- |
-| CPU 数学与请求边界回归 | 已通过，实际命令及结果记录在 PR |
-| W4A8 真实权重加载及短文本生成 | 950DT TP4+EP4，AISBench 两条请求成功：正常中文回复，乘法回复 156 |
-| W4A4 真实权重加载及短文本生成 | 950DT TP4+EP4，AISBench 两条请求成功：正常中文回复，乘法回复 156 |
-| INT8 G16 Engram 权重加载及短文本生成 | 950DT TP4+EP4，AISBench 两条请求成功；日志确认 G16 只读 UVA 查表 |
-| FP8 权重端到端执行 | 待验证 |
-| BF16 UVA / INT8 UVA、分组反量化及回退 | 真机 32 项通过；INT8 UVA 与 CPU 参考逐元素一致 |
-| 全模型精度与吞吐 | 待验证，不沿用完整功能 PR 的结果 |
-| 128K 输入和 C32 | 待验证 |
-| 图片、视频、PD、ACLGraph | 本次范围外 |
+| 模型、paged KV、metadata、短/长图选择 CPU 回归 | 迁移后 221 项通过 |
+| 公共 cache/allocator/Mamba/图接口回归 | 373 项通过，runner 图相关另 45 项通过 |
+| C8 gather 与 BF16/INT8 UVA 算子 | Ascend 950DT 36 项通过，包含真实 NPU/CPU 对齐 |
+| 真实 P→KV→D、target 图回放与生成 | `.21` 后四卡 P DP2 + D DP2，AISBench 三轮共 12/12 成功 |
+| 完整精度与性能 | 未验证 |
+| PP、视觉、多机 | 未在本次范围内 |
 
-## 与独立 DFly 运行时组合
+历史 `38962bde` 的 W4A8/W4A4/INT8 G16 短生成和 32 项 Engram 算子测试、以及先前独立 DFly 组合的草拟计数保留在 PR 记录中；它们不替代当前迁移的验证。所有新验证均使用 AISBench 并保留原生日志、预测和结果文件。
 
-安装 [DFly PR #25715](https://github.com/vllm-project/vllm-ascend/pull/25715) 后，可在上述 ModelSlim 启动模板增加：
+本次真机使用 P W4A4 RTG16、D W4A8 BF16 RTG16，FP8 KV，EP2，P eager、D target FULL_DECODE_ONLY。物理 4/5 卡为 P、6/7 卡为 D；前四卡已有 M4 服务保持运行。功能容量为 16384 上下文、8 个最大序列、4096 个最大批 token；客户端并发 4、最多 64 输出 token、temperature 0、no_think。
 
-```bash
---speculative-config '{"method":"dfly","num_speculative_tokens":5,"enforce_eager":true}'
-```
+短输入 30–33 token、分页输入 4640–4643 token 及同输入热缓存各发 4 条，三轮均零失败、零截断。两端均有实际请求，两个 D rank 都记录远端 KV 接收和 `FULL ACLGraph replay is active for HYV4 Flash target`；Decode 四层 BF16 只读 UVA 同时生效。两道算术题分别返回 `156` 和 `15`，中文回复正常。原生配置、完整日志和 predictions 均归档下载并逐文件校验。
 
-两端代码组合仍使用 colocated TP4+EP4、BF16 KV 和 eager。模型侧将公共缓存几何及本次目标推理的完整 Top-K 行提供给 draft，并在读取 embedding 前处理异步验证中已废弃的负 token 槽位。DFly 的配置、权重加载、提议和采样由独立运行时处理；这里不复制它的实现。
-
-该组合的真机冒烟及草拟、采信计数记录在两个 PR 中。长上下文、多请求、完整数据集精度、PD 和 ACLGraph 不由短回复验证覆盖。
+这些是功能检查，不构成数据集精度或性能对照。八卡 DP4/DP4、128K/C32、真实 FP8 checkpoint 和 INT8 G16 checkpoint 与 target 图的组合仍待验证。
