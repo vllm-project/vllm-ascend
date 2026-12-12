@@ -452,6 +452,10 @@ class BaseKVPoolWorker(ABC):
         backend_kwargs["lazy_init"] = (
             self.use_compress or packed_c8_path or "Qwen4ExpForConditionalGeneration" in architectures
         )
+        # Finish Mooncake setup before decode workers start receiving KV transfers.
+        if self.backend.lower() == "mooncake" and self.kv_role == "kv_consumer":
+            backend_kwargs["lazy_init"] = False
+            logger.info("Initializing Mooncake eagerly on the KV consumer.")
         # The connector's extra_config (with MultiConnector the child's own
         # config, not the top-level one) carries the QoS the backends inject.
         backend_kwargs["extra_config"] = extra_config
