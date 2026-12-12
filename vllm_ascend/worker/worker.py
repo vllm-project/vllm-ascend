@@ -34,7 +34,6 @@ import torch
 import torch_npu
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
-from vllm import envs
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.config.profiler import validate_profile_prefix
 from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
@@ -309,9 +308,6 @@ class NPUWorker(GPUWorker):
     def checkpoint_restore(self, kv_engine_id: str | None = None) -> None:
         raise NotImplementedError("GPUWorker.checkpoint_restore is not validated on Ascend.")
 
-    def _scoped_allocator_max_split(self, max_split_size_mb: int):
-        raise NotImplementedError("GPUWorker._scoped_allocator_max_split is not validated on Ascend.")
-
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         raise NotImplementedError("GPUWorker._compile_or_warm_up_model is not validated on Ascend.")
 
@@ -321,15 +317,8 @@ class NPUWorker(GPUWorker):
     def _get_cudagraph_capture_context(self) -> AbstractContextManager[None]:
         raise NotImplementedError("GPUWorker._get_cudagraph_capture_context is not validated on Ascend.")
 
-    def get_compilation_match_table(self) -> dict[str, int]:
-        raise NotImplementedError("GPUWorker.get_compilation_match_table is not validated on Ascend.")
-
     def annotate_profile(self, scheduler_output):
         raise NotImplementedError("GPUWorker.annotate_profile is not validated on Ascend.")
-
-    @property
-    def randomize_dummy_inputs(self) -> bool:
-        raise NotImplementedError("GPUWorker.randomize_dummy_inputs is not validated on Ascend.")
 
     def save_sharded_state(
         self,
@@ -559,10 +548,6 @@ class NPUWorker(GPUWorker):
 
         release_static_kernels()
         self._static_kernel_runtime_initialized = False
-
-    def initialize_cache(self, num_gpu_blocks: int, num_cpu_blocks: int) -> None:
-        self.cache_config.num_gpu_blocks = num_gpu_blocks
-        self.cache_config.num_cpu_blocks = num_cpu_blocks
 
     def _get_gpu_memory_utilization(self) -> float:
         utilization = self.cache_config.gpu_memory_utilization
@@ -813,7 +798,7 @@ class NPUWorker(GPUWorker):
 
             prepare_hisparse_workspaces(self.vllm_config.compilation_config.static_forward_context)
 
-        randomize_inputs = envs.VLLM_RANDOMIZE_DP_DUMMY_INPUTS and self.parallel_config.data_parallel_size > 1
+        randomize_inputs = self.randomize_dummy_inputs
 
         # Fast path: user has explicitly specified KV cache size via
         # --kv-cache-memory. Still run profile_run() to compile the model,
@@ -1432,19 +1417,6 @@ class NPUWorker(GPUWorker):
         )
         self._kvpp_cache_allocation_plan = create_kvpp_cache_allocation_plan(self.vllm_config, kv_cache_spec, kvpp_rank)
 
-    def update_max_model_len(self, max_model_len: int) -> None:
-        """Update max_model_len after auto-fit to NPU memory.
-
-        This is called when max_model_len=-1 is used and the engine
-        automatically determines the maximum context length that fits
-        in GPU memory. Workers need to update their cached max_model_len
-        to match the engine's decision.
-        """
-        self.model_config.max_model_len = max_model_len
-        if self.model_runner is not None:
-            self.model_runner.update_max_model_len(max_model_len)
-        logger.debug("Updated max_model_len to %s", max_model_len)
-
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         """Return the sleep-mode pool for ``tag``, or a no-op context."""
         if self.vllm_config.model_config.enable_sleep_mode:
@@ -1558,9 +1530,6 @@ class NPUWorker(GPUWorker):
                 return
             profiler.stop()
 
-    def synchronize_device(self) -> None:
-        torch.npu.synchronize()
-
     def get_encoder_cudagraph_stats(self) -> dict[str, Any] | None:
         """Return serializable encoder graph state for diagnostics.
 
@@ -1643,12 +1612,6 @@ class NPUWorker(GPUWorker):
             )
         init_ascend_model_parallel(self.parallel_config, self.vllm_config.engram_config)
         ensure_ec_transfer_initialized(self.vllm_config)
-
-    def get_supported_pooling_tasks(self):
-        return self.model_runner.get_supported_pooling_tasks()
-
-    def update_config(self, overrides: dict[str, Any]) -> None:
-        self.model_runner.update_config(overrides)
 
     def _refresh_recurrent_gate_biases(self) -> None:
         # TODO: Once recurrentGDN supports BF16 self.dt_bias and GDN uses it directly,
