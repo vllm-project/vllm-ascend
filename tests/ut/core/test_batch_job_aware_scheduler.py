@@ -743,23 +743,22 @@ class TestBatchJobAwareRequestQueue(TestBase):
         self.assertIn("long_job", long_names)
         self.assertIn("short_job", short_names)
 
-    def test_sort_jobs_prioritizes_long_when_many_tokens(self):
-        """When admission_budget > low_available_tokens_threshold, long jobs first."""
-        # admission_budget=5000 > threshold=4096 → prioritize_long=True
-        long_jobs = [("job_a", 100), ("job_b", 50)]
-        short_jobs = [("job_c", 10)]
-        ordered = self.queue._sort_jobs(5000, long_jobs, short_jobs)
-        # Both categories sorted descending; long jobs concatenated first
-        self.assertEqual(ordered, [("job_a", 100), ("job_b", 50), ("job_c", 10)])
+    def test_sort_mixed_jobs_at_budget_boundary(self):
+        for budget in (4096, 4097):
+            with self.subTest(budget=budget):
+                longs = [("l", 100), ("m", 50)]
+                shorts = [("a", 10), ("b", 10), ("c", 20)]
+                ordered = self.queue._sort_jobs(budget, longs[::-1], [shorts[2], *shorts[:2]])
+                self.assertEqual(ordered, longs + shorts if budget > 4096 else shorts + longs)
 
-    def test_sort_jobs_prioritizes_short_when_few_tokens(self):
-        """When admission_budget <= low_available_tokens_threshold, short jobs first."""
-        # admission_budget=3000 <= threshold=4096 → prioritize_long=False
-        long_jobs = [("job_a", 100)]
-        short_jobs = [("job_b", 10)]
-        ordered = self.queue._sort_jobs(3000, long_jobs, short_jobs)
-        # Both categories sorted descending; short jobs concatenated first
-        self.assertEqual(ordered, [("job_b", 10), ("job_a", 100)])
+    def test_mixed_admission_prefers_fitting_jobs_after_cold_start(self):
+        for name, decode, prompt in (("b", 20, 50), ("a", 10, 100), ("l", 900, 200)):
+            self.job_decode_estimator.observe(name, decode)
+            self.queue.add_request(self._make_request(f"r#job_name[{name}]#", prompt))
+        self.queue._cold_start_reqs.clear()
+        for budget, expected in ((4097, "l"), (4096, "a"), (100, "a"), (99, "b"), (1, "a")):
+            with self.subTest(budget=budget), patch.object(self.queue, "_admission_budget", return_value=budget):
+                self.assertEqual(self.queue._find_admittable().request_id, f"r#job_name[{expected}]#")
 
     def test_sort_jobs_only_long_high_budget_descending(self):
         """With only long jobs and high budget, sort by decode length descending."""
