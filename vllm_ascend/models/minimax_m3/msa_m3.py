@@ -863,6 +863,7 @@ class AscendMiniMaxM3SparsePrefillMetadata:
     union_gbsa_metadata: dict[tuple[int, int], torch.Tensor] | None = None
     compact_union_gbsa_metadata: dict[tuple[int, int], torch.Tensor] | None = None
     compact_block_table: torch.Tensor | None = None
+    compact_splits: list[tuple[slice, AscendMiniMaxM3SparsePrefillMetadata]] | None = None
     union_topk_counts: dict[int, torch.Tensor] | None = None
     union_topk_counts_cpu: dict[int, torch.Tensor] | None = None
     union_topk_count_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -1090,6 +1091,52 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             metadata.gbsa_metadata_cache[key] = buffer
         metadata.gbsa_metadata_prepared = bool(self.decode_gbsa_configs)
 
+    def _split_compact_prefill(
+        self,
+        prefill: AscendMiniMaxM3SparsePrefillMetadata,
+        query_lens_cpu: torch.Tensor,
+        kv_lens_cpu: torch.Tensor,
+    ) -> list[tuple[slice, AscendMiniMaxM3SparsePrefillMetadata]]:
+        """Keep the BF16 K/V workspace bounded even for many long prefixes."""
+        per_batch = _MAX_COMPACT_UNION_PAGES // prefill.max_kv_blocks
+        splits = []
+        token_start = 0
+        for start in range(0, len(query_lens_cpu), per_batch):
+            stop = min(start + per_batch, len(query_lens_cpu))
+            lens = query_lens_cpu[start:stop]
+            token_end = token_start + int(lens.sum().item())
+            max_seq = int(kv_lens_cpu[start:stop].max().item())
+            width = (max_seq + self.block_size - 1) // self.block_size
+            cu = prefill.cu_seqlens_q[start : stop + 1] - token_start
+            cu64 = cu.to(torch.int64)
+            seq = prefill.seq_lens[start:stop]
+            groups = int(((lens + UNION_SIZE - 1) // UNION_SIZE).sum().item())
+            max_q = int(lens.max().item())
+            part = AscendMiniMaxM3SparsePrefillMetadata(
+                cu_seqlens_q=cu,
+                cu_seqlens_q_int64=cu64,
+                seq_lens=seq,
+                context_lens=prefill.context_lens[start:stop],
+                block_table=prefill.block_table[start:stop],
+                max_query_len=max_q,
+                max_seq_len=max_seq,
+                max_kv_blocks=width,
+                num_union_groups=groups,
+                compact_block_table=torch.arange((stop - start) * width, device=seq.device, dtype=torch.int32).view(
+                    stop - start, width
+                ),
+                compact_union_gbsa_metadata={
+                    (heads, topk): prepare_union_gbsa_metadata(
+                        cu64, seq, groups, width, max_q, max_seq, heads, topk, torch.bfloat16
+                    )
+                    for heads, topk, compact in self.union_gbsa_metadata_buffers
+                    if compact
+                },
+            )
+            splits.append((slice(token_start, token_end), part))
+            token_start = token_end
+        return splits
+
     def build(
         self,
         common_prefix_len: int,
@@ -1167,6 +1214,12 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                     prefill_metadata.compact_block_table = torch.arange(
                         pages, device=block_table.device, dtype=torch.int32
                     ).view(active_prefills, max_kv_blocks)
+                elif self.has_compact_union and 0 < max_kv_blocks <= _MAX_COMPACT_UNION_PAGES:
+                    # Split only at request boundaries. Keep one IndexScore call for the
+                    # entire batch and share the smaller GBSA schedules across layers.
+                    prefill_metadata.compact_splits = self._split_compact_prefill(
+                        prefill_metadata, prefill_query_lens_cpu, prefill_kv_lens_cpu
+                    )
                 for (num_heads, topk, compact), buffer in self.union_gbsa_metadata_buffers.items():
                     schedules = (
                         prefill_metadata.compact_union_gbsa_metadata
@@ -1348,46 +1401,55 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
             prefill_counts = None
             if isinstance(prefill_topk, tuple):
                 prefill_topk, prefill_counts = prefill_topk
-            if self.use_union_attention and (fp4_scales is None or p.compact_block_table is not None):
-                schedules = p.union_gbsa_metadata
-                prefill_q = q[num_decode_tokens:]
-                table = p.block_table
-                if fp4_scales is not None:
-                    from .ops.msa_m3_npu import _to_fp8_e4m3
-                    from .ops.msa_m3_triton import unpack_compact_prefill
-
-                    # Mode 8 has no Union mask. Match the original FP8 Q and BF16
-                    # dequantization, then use the native unquantized Union kernel.
-                    prefill_q = _to_fp8_e4m3(prefill_q).bfloat16()
-                    prefill_cache = unpack_compact_prefill(
-                        prefill_cache, fp4_scales, table, p.seq_lens, p.max_kv_blocks
-                    )
-                    table = p.compact_block_table
-                    schedules = p.compact_union_gbsa_metadata
-                assert schedules is not None
+            if self.use_union_attention and (
+                fp4_scales is None or p.compact_block_table is not None or p.compact_splits is not None
+            ):
                 counts = prefill_counts
                 if counts is None:
                     counts = p.get_union_topk_counts(self.topk_blocks, prefill_topk)
                 elif not union_counts_match_indices(counts, prefill_topk):
                     # Recount and sort the actual selections when CANN returns incompatible counts.
                     counts = None
-                minimax_m3_sparse_attn_union(
-                    prefill_q,
-                    prefill_cache,
-                    prefill_topk,
-                    table,
-                    p.cu_seqlens_q_int64,
-                    p.seq_lens,
-                    p.num_union_groups,
-                    p.max_kv_blocks,
-                    p.max_query_len,
-                    p.max_seq_len,
-                    self.scale,
-                    out[num_decode_tokens:],
-                    schedules[(self.num_heads, self.topk_blocks)],
-                    select_num_idx=counts,
-                    indices_are_sorted=counts is not None,
-                )
+                prefill_q = q[num_decode_tokens:]
+                splits = None
+                if fp4_scales is not None:
+                    from .ops.msa_m3_npu import _to_fp8_e4m3
+                    from .ops.msa_m3_triton import unpack_compact_prefill
+
+                    # Mode 8 has no Union mask. Preserve the FP8 Q rounding.
+                    prefill_q = _to_fp8_e4m3(prefill_q).bfloat16()
+                    splits = p.compact_splits
+                for tokens, part in splits or [(slice(None), p)]:
+                    schedules = part.union_gbsa_metadata
+                    table = part.block_table
+                    cache = prefill_cache
+                    if fp4_scales is not None:
+                        cache = unpack_compact_prefill(
+                            prefill_cache, fp4_scales, table, part.seq_lens, part.max_kv_blocks
+                        )
+                        assert part.compact_block_table is not None
+                        table = part.compact_block_table
+                        schedules = part.compact_union_gbsa_metadata
+                    assert schedules is not None
+                    part_counts = counts[:, tokens] if splits and counts is not None else counts
+                    minimax_m3_sparse_attn_union(
+                        prefill_q[tokens],
+                        cache,
+                        prefill_topk[:, tokens] if splits else prefill_topk,
+                        table,
+                        part.cu_seqlens_q_int64,
+                        part.seq_lens,
+                        part.num_union_groups,
+                        part.max_kv_blocks,
+                        part.max_query_len,
+                        part.max_seq_len,
+                        self.scale,
+                        out[num_decode_tokens:][tokens],
+                        schedules[(self.num_heads, self.topk_blocks)],
+                        select_num_idx=part_counts,
+                        indices_are_sorted=part_counts is not None,
+                    )
+                    del cache  # Release this chunk before allocating the next BF16 workspace.
             else:
                 minimax_m3_sparse_attn(
                     q[num_decode_tokens:],

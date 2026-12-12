@@ -46,8 +46,11 @@
   UnionSparseGen and BF16 GBSA (mode 0) with the exact per-query mask.
   One page pair costs 64 KiB. The temporary K/V allocation is capped at
   4096 pages (256 MiB per rank), counting padding to the longest request.
-  Larger batches and unsupported Union configurations keep the streaming
-  kernel, which processes selected FP4 pages in 32-token tiles.
+  Larger batches share one IndexScore call and split at request boundaries.
+  Each group reuses its own Union schedule across layers and releases its
+  workspace before the next group. If a single request exceeds the page
+  limit or Union is unsupported, the streaming kernel processes selected
+  FP4 pages in 32-token tiles.
 - The supported serving profile uses TP4/DP2, `FULL_DECODE_ONLY`, chunked
   prefill, cached prefixes and mixed prefill/decode. Mooncake V2 can pull KV on the decode side
   or push each layer from prefill with `use_layerwise=true`. The push runs after both
@@ -71,9 +74,10 @@
   at most one program per vector core and strides over the active tokens.
   The token count is a runtime loop bound. Normal model dummy execution
   and graph capture compile the serving variants.
-  The Union unpack kernel has a fixed 4096-element tile and four programs
-  per page per plane. Page count comes from the launch grid. It reads
-  physical page strides and skips padding using each request's KV length.
+  Union unpacking uses one launch for both planes and one program per
+  128 × 128 page per plane. Each program reads contiguous packed bytes and
+  group scales using physical page strides, interleaves the two nibbles,
+  and masks the final page using the request's KV length.
 
 ## Integration checks
 

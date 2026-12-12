@@ -65,25 +65,55 @@ def _unpack_e2m1(packed, dimension, scale):
 
 @triton.jit
 def _unpack_compact_prefill_kernel(
-    packed, scales, table, lengths, out, width, table_stride, packed_stride, scale_stride, TILE: tl.constexpr
+    key,
+    value,
+    key_scales,
+    value_scales,
+    table,
+    lengths,
+    out,
+    width,
+    pages,
+    table_stride,
+    k_stride,
+    v_stride,
+    ks_stride,
+    vs_stride,
 ):
-    dest = tl.program_id(0)
+    # One program per K or V page. The physical planes can be interleaved.
+    plane_page = tl.program_id(0)
+    dest = plane_page % pages
     batch = dest // width
     block = dest % width
     remaining = tl.load(lengths + batch) - block * 128
     if remaining <= 0:
         return
     page = tl.load(table + batch * table_stride + block).to(tl.int64)
-    # Never dereference a negative padding slot in the source table.
     remaining = tl.where(page >= 0, remaining, 0)
     page = tl.maximum(page, 0)
-    # D128 compact pages have contiguous bytes and eight BF16 scales per token.
-    # Use the actual page strides for interleaved physical K and V planes.
-    offsets = tl.program_id(1) * TILE + tl.arange(0, TILE)
-    data = tl.load(packed + page * packed_stride + offsets // 2)
-    scale = tl.load(scales + page * scale_stride + offsets // 16)
-    values = _unpack_e2m1(data, offsets, scale)
-    tl.store(out + dest * (128 * 128) + offsets, tl.where(offsets // 128 < remaining, values, 0.0))
+    byte_offsets = tl.arange(0, 8192)
+    scale_offsets = tl.arange(0, 1024)
+    if plane_page < pages:
+        packed = tl.load(key + page * k_stride + byte_offsets)
+        scale = tl.load(key_scales + page * ks_stride + scale_offsets)
+    else:
+        packed = tl.load(value + page * v_stride + byte_offsets)
+        scale = tl.load(value_scales + page * vs_stride + scale_offsets)
+
+    # E2M1 and FP16 both have a sign and an implicit leading bit for normals.
+    # Place the two exponent bits and the mantissa in FP16 bits 11:9.
+    # The bias difference (15 - 1) is restored exactly in FP32, including
+    # E2M1 subnormals, before applying the original group-16 BF16 scale.
+    x = packed.to(tl.int16)
+    low = ((x & 7) << 9) | ((x & 8) << 12)
+    high = ((x & 112) << 5) | ((x & 128) << 8)
+    bits = tl.reshape(tl.join(low.to(tl.uint16), high.to(tl.uint16)), (1024, 16))
+    raw = bits.to(tl.float16, bitcast=True).to(tl.float32) * 16384.0
+    result = tl.reshape(raw * scale[:, None].to(tl.float32), (16384,)).to(tl.bfloat16)
+    offsets = tl.arange(0, 16384)
+    if remaining < 128:
+        result = tl.where(offsets // 128 < remaining, result, 0.0).to(tl.bfloat16)
+    tl.store(out + plane_page * 16384 + offsets, result)
 
 
 def unpack_compact_prefill(
@@ -96,10 +126,20 @@ def unpack_compact_prefill(
     """Gather one layer's compact pages into the bounded BF16 Union workspace."""
     pages = seq_lens.shape[0] * width
     out = torch.empty((2, pages, 128, 1, 128), device=block_table.device, dtype=torch.bfloat16)
-    tile = 4096
-    for data, scale, dst in zip(cache, scales, out.unbind()):
-        _unpack_compact_prefill_kernel[(pages, 128 * 128 // tile)](
-            data, scale, block_table, seq_lens, dst, width, block_table.stride(0), data.stride(0), scale.stride(0), tile
+    if pages:
+        _unpack_compact_prefill_kernel[(2 * pages,)](
+            *cache,
+            *scales,
+            block_table,
+            seq_lens,
+            out,
+            width,
+            pages,
+            block_table.stride(0),
+            cache[0].stride(0),
+            cache[1].stride(0),
+            scales[0].stride(0),
+            scales[1].stride(0),
         )
     return out[0], out[1]
 

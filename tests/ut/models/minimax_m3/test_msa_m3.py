@@ -731,7 +731,7 @@ def test_a3_int8_prefill_keeps_native_dispatch(monkeypatch, mock_union_ops):
         extension.load.assert_not_called()
 
 
-@pytest.mark.parametrize("page_limit", [5, 6])
+@pytest.mark.parametrize("page_limit", [2, 5, 6])
 def test_compact_union_prefill_workspace_boundary(monkeypatch, mock_union_ops, page_limit):
     monkeypatch.setattr(
         msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
@@ -759,13 +759,24 @@ def test_compact_union_prefill_workspace_boundary(monkeypatch, mock_union_ops, p
     impl.forward(
         SimpleNamespace(layer_name="attn"), query, cache, (None, (indices, counts), None), torch.empty_like(query)
     )
-    if page_limit < 6:
+    if page_limit < 3:
         unpack.assert_not_called()
         union.assert_not_called()
         streaming.assert_called_once()
         assert streaming.call_args.kwargs["dequant_scale"] is not None
         return
     streaming.assert_not_called()
+    if page_limit < 6:
+        # The joint workspace is too large but each request fits independently.
+        assert unpack.call_count == union.call_count == 2
+        for i, (length, pages) in enumerate(((9, 2), (17, 3))):
+            args, kwargs = union.call_args_list[i]
+            assert args[0].shape[0] == args[2].shape[1] == args[11].shape[0] == length
+            torch.testing.assert_close(args[3], torch.arange(pages, dtype=torch.int32).view(1, pages))
+            torch.testing.assert_close(args[4], torch.tensor([0, length], dtype=torch.int64))
+            assert args[7] == pages and args[8] == length
+            assert kwargs["select_num_idx"].shape == (1, length)
+        return
     unpack.assert_called_once()
     assert unpack.call_args.args[2] is md.prefill.block_table
     union.assert_called_once()
