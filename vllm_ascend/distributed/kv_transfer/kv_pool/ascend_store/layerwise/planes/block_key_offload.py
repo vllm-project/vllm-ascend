@@ -126,7 +126,12 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     if partial is not None:
         snapshot = snapshots[partial] = _make_snapshot(worker, group, partial, tokens, snapshot_scope)
         entries.append((snapshot.key, None))
-    return entries if worker._is_layerwise_save_owner(group) else []
+    if not worker._is_layerwise_save_owner(group):
+        return []
+    save_mask = worker._layerwise_save_mask((key for key, _ in entries), group)
+    if save_mask is not None:
+        return [entry for entry, owned in zip(entries, save_mask, strict=True) if owned]
+    return entries
 
 
 def _open_puts(worker, slots):

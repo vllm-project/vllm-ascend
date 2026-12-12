@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Sequence
+import zlib
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 
@@ -80,6 +81,8 @@ if TYPE_CHECKING:
 
 
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
+    pcp_size: int = 1
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -722,6 +725,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if not is_kv_save_role(self.kv_role, self.save_decode_cache):
             return False
 
+        # With PCP, the block mask selects a writer among the KV replicas.
+        if self.pcp_size > 1 and self.dcp_size == 1:
+            return True
+
         # KVPP owners persist disjoint layer shards; every owner saves.
         if getattr(self, "use_kvpp", False):
             return True
@@ -730,11 +737,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if group_id in self.sharded_mamba_group_ids:
             return True
 
-        # Deduplicate PCP replicas only when DCP does not shard their KV.
-        if self.dcp_size == 1 and self.pcp_rank != 0:
-            return False
-
         return self._is_layerwise_save_leader() or self.group_uses_align_state[group_id]
+
+    def _layerwise_save_mask(self, keys: Iterable[str], group_id: int = 0) -> list[bool] | None:
+        if self.pcp_size == 1 or self.dcp_size > 1 or self.use_kvpp or group_id in self.sharded_mamba_group_ids:
+            return None
+        tp_replicas = 1 if self.group_uses_align_state[group_id] else self.put_step
+        writer_count = self.pcp_size * tp_replicas
+        writer_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
+        # A shared key must stay on the same writer while other ranks advance to the next step.
+        return [zlib.crc32(key.encode("utf-8")) % writer_count == writer_rank for key in keys]
 
     def _groups_for_layerwise_transfer(self, local_layer: int) -> list[tuple[int, int]]:
         if self.use_block_key_layerwise:
@@ -989,7 +1001,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         group_id: int = 0,
         layer_idx_in_group: int = 0,
     ) -> None:
-        # MLA replicas share a writer; recurrent state is saved by every TP rank.
         if not self._is_layerwise_save_owner(group_id):
             return
         block_size = get_group_block_size(self.grouped_block_size, group_id)

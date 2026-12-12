@@ -1,0 +1,8 @@
+pr: 25806
+entries:
+  - category: performance
+    text: >-
+      With PCP enabled and DCP disabled, layerwise AscendStore KV pooling now
+      shares writes across PCP ranks and TP replicas of the same KV head.
+      This reduces the write volume on PCP rank 0 for Mooncake and Memcache.
+      No configuration changes are required.
