@@ -181,7 +181,15 @@ class Backend(ABC):
     def batch_get_key_info(self, keys: list[str]):
         raise NotImplementedError(f"{type(self).__name__} does not support batch_get_key_info")
 
-    def batch_alloc(self, keys: list[str], sizes: list[int], lease_ttl_ms: int = 0) -> list[int]:
+    def batch_alloc(
+        self,
+        keys: list[str],
+        sizes: list[int],
+        lease_ttl_ms: int = 0,
+        session_ids: list[str] | None = None,
+    ) -> list[int]:
+        # session_ids (per-key session affinity) is a MemCache-only placement
+        # hint; backends without placement control ignore it.
         raise NotImplementedError(f"{type(self).__name__} does not support batch_alloc")
 
     def batch_add_lease(self, keys: list[str], lease_ttl_ms: int = 0) -> list[int]:
@@ -235,6 +243,7 @@ class Backend(ABC):
         keys: list[str],
         addrs: list[list[int]],
         sizes: list[list[int]],
+        session_ids: list[str] | None = None,
         *,
         memory_location: MemoryLocation | None = None,
     ) -> bool | list[bool] | None:
@@ -242,6 +251,9 @@ class Backend(ABC):
 
         A per-key boolean list preserves partial-success information. ``None``
         remains valid for legacy backends that report failures by raising.
+        ``session_ids`` optionally carries one session id per key so backends
+        can co-locate the KV cache of the same request; backends without
+        placement control ignore it.
         ``memory_location`` identifies the local source buffers for this batch.
         ``None`` uses the original backend path and its result conventions.
         """

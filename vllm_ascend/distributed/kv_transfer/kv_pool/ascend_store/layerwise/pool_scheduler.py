@@ -315,7 +315,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         token_len: int,
         num_computed_tokens: int,
     ) -> int:
-        self._get_or_create_request_tracker(request.request_id)
+        self._get_or_create_request_tracker(request.request_id, getattr(request, "session_id", None))
         if self.layerwise_offload and (
             self.num_mamba_speculative_blocks_by_group or len(self.cacheable_group_ids) != len(self.original_block_size)
         ):
