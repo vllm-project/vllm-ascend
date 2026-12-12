@@ -240,6 +240,20 @@ variable in the selected script. Use the same checkpoint path on all nodes.
       --additional-config '{"enable_flashcomm1": true, "enable_cpu_binding": true, "multistream_overlap_shared_expert": true}'
     ```
 
+    !!! warning "Known limitation: graph capture with KV pooling on v0.34.0rc1 builds"
+
+        On v0.34.0rc1 builds, engine initialization can fail with
+        `NameError: name 'PythonMod' is not defined` raised from torch_npu
+        `npugraph_ex`, followed by `EngineCore failed to start`. This is a
+        known limitation of the graph-capture plus KV-pooling combination;
+        the repository's own GLM-5.3 Flash end-to-end test runs without
+        graph capture for the same reason. If you add KV pooling to this
+        single-node layout, disable graph capture explicitly with
+        `--compilation-config '{"cudagraph_mode": "NONE"}'`, which is
+        equivalent to `--enforce-eager` here. The limitation is in the
+        torch_npu `npugraph_ex` graph backend, not in the model or in this
+        deployment recipe.
+
     **Key Parameter Descriptions — 950DT products**
 
     - DP1/TP8 runs one engine across eight devices; `--enable-expert-parallel`
