@@ -122,6 +122,7 @@ def test_ascend_encoder_decoder_state_builds_ascend_attention_metadata(
 
     input_batch = SimpleNamespace(
         req_ids=["request-1", "request-2"],
+        idx_mapping_np=np.array([0, 1], dtype=np.int32),
         num_reqs=2,
         num_reqs_after_padding=4,
         num_tokens=5,
@@ -154,7 +155,7 @@ def test_ascend_encoder_decoder_state_builds_ascend_attention_metadata(
     assert result is expected_metadata
     assert state.attn_metadata is expected_metadata
     state._get_encoder_seq_lens.assert_called_once_with(
-        input_batch.req_ids,
+        input_batch.req_ids if vllm_version_is("0.34.0") else input_batch.idx_mapping_np,
         attn_groups if vllm_version_is("0.34.0") else kv_cache_config.kv_cache_groups,
         False,
         expected_num_reqs,

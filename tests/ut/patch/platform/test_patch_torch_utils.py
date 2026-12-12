@@ -4,13 +4,21 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import vllm.platforms as vllm_platforms
 from vllm.utils import torch_utils as upstream_torch_utils
 
 from vllm_ascend.patch.platform import patch_torch_utils
+from vllm_ascend.utils import vllm_version_is
 
 
 def test_upstream_uva_helper_is_patched_for_npu() -> None:
     assert upstream_torch_utils.get_accelerator_view_from_cpu_tensor is patch_torch_utils.get_npu_view_from_cpu_tensor
+    if not vllm_version_is("0.34.0"):
+        # Main dispatches UVA views through the platform object, not torch_utils.
+        assert (
+            vllm_platforms.current_platform.get_accelerator_view_from_cpu_tensor
+            is patch_torch_utils.get_npu_view_from_cpu_tensor
+        )
 
 
 def test_npu_uva_helper_requires_pinned_memory() -> None:

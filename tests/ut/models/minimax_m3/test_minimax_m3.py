@@ -54,7 +54,7 @@ def test_c8_key_scales_follow_physical_page_stride():
         ),
         patch.object(torch.ops._C_ascend, "npu_scatter_nd_update_sk", side_effect=scatter, create=True),
     ):
-        MiniMaxM3SparseAttention._quantize_kv_int8(layer, key, key, cache, slots)
+        MiniMaxM3SparseAttention._quantize_kv_int8(layer, key, key, cache, slots)  # type: ignore[arg-type]
 
     expected = torch.zeros_like(raw)
     expected[[0, 0, 1, 1, 2, 2], [8, 12, 9, 13, 11, 15]] = scales[[0, 1, 4, 5, 6, 7]]
@@ -188,6 +188,12 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
             patch(f"{module}.VocabParallelEmbedding", return_value=nn.Embedding(4, 2)),
             patch(f"{module}.GemmaRMSNorm", return_value=nn.Identity()),
             patch.object(MiniMaxM3Model, "get_expert_mapping", return_value=[]),
+            # Main resolves the draft class to decide target-embed reuse; the
+            # fake draft config has no registry entry, so stub the class lookup.
+            patch(
+                "vllm.model_executor.model_loader.utils.get_model_cls",
+                lambda _mc: type("_Draft", (), {"has_own_embed_tokens": False}),
+            ),
         ):
             model = MiniMaxM3Model(vllm_config=config)
             weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
@@ -220,7 +226,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                 model.start_layer, model.end_layer = start, end
                 model.layers = nn.ModuleList([TargetLayer() for _ in range(6)])
                 model._enable_eagle3_aux_hidden_states = True
-                model.embed_input_ids = lambda ids: torch.ones(2, 3)
+                model.embed_input_ids = lambda ids: torch.ones(2, 3)  # type: ignore[method-assign,assignment]
                 model.norm = lambda hidden, residual: (hidden + residual, None)
                 with (
                     patch(f"{module}.get_pp_group", return_value=group),
@@ -693,7 +699,7 @@ class TestAGMMIntegration(unittest.TestCase):
                 (torch.ops.npu, "npu_add_rms_norm_dynamic_quant", None),
             ):
                 with self.subTest(attr=attr), patch.object(obj, attr, value):
-                    MiniMaxM3Model._init_m3_agmm(model, config)
+                    MiniMaxM3Model._init_m3_agmm(model, config)  # type: ignore[arg-type]
                     supported_proj.assert_not_called()
                     self.assertFalse(hasattr(attn, "agmm_modules"))
 
@@ -712,14 +718,24 @@ class TestAGMMIntegration(unittest.TestCase):
             patch.object(m3, "sp_all_gather") as gather,
         ):
             attn = SimpleNamespace(agmm_modules=(norm, proj))
-            y, residual = MiniMaxM3SparseAttention.agmm_with_residual(attn, x, x, positions)
+            y, residual = MiniMaxM3SparseAttention.agmm_with_residual(
+                attn,  # type: ignore[arg-type]
+                x,
+                x,
+                positions,  # type: ignore[arg-type]
+            )
             producer.assert_called_once_with(x, x, norm, proj)
             mm.assert_called_once_with(data, proj.weight, scale, proj.weight_scale_fp32)
             torch.testing.assert_close(y, qkv[:1023])
             self.assertIs(residual, x)
             mm.side_effect = RuntimeError("collective failed")
             with self.assertRaisesRegex(RuntimeError, "collective failed"):
-                MiniMaxM3SparseAttention.agmm_with_residual(attn, x, x, positions)
+                MiniMaxM3SparseAttention.agmm_with_residual(
+                    attn,  # type: ignore[arg-type]
+                    x,
+                    x,
+                    positions,  # type: ignore[arg-type]
+                )
             norm.assert_not_called()
             gather.assert_not_called()
             proj.assert_not_called()
@@ -741,7 +757,12 @@ class TestAGMMIntegration(unittest.TestCase):
             ):
                 shard = x.half() if reason == "input" else x
                 attn = SimpleNamespace(agmm_modules=(norm, proj))
-                y, r = MiniMaxM3SparseAttention.agmm_with_residual(attn, shard, residual, torch.arange(tokens))
+                y, r = MiniMaxM3SparseAttention.agmm_with_residual(
+                    attn,  # type: ignore[arg-type]
+                    shard,
+                    residual,
+                    torch.arange(tokens),  # type: ignore[arg-type]
+                )
                 self.assertEqual(producer.call_count, int(reason == "producer"))
                 self.assertEqual(unpack.call_count, producer.call_count)
                 norm.assert_called_once_with(shard, residual)
@@ -783,7 +804,7 @@ class TestAGMMIntegration(unittest.TestCase):
         )
 
         def forward(x, residual, positions):
-            return MiniMaxM3DecoderLayer.forward(decoder, positions, x, residual, True)
+            return MiniMaxM3DecoderLayer.forward(decoder, positions, x, residual, True)  # type: ignore[arg-type]
 
         def quantize(x, residual, norm, proj):
             return QuantizedActivation(
@@ -917,8 +938,8 @@ class TestAGMMIntegration(unittest.TestCase):
         attn.q_size, attn.kv_size, attn.index_q_size, attn.idx_head_dim = 4, 2, 2, 2
         attn.layer_name, attn.indexer_proj = "attn", None
         attn.qkv_proj = Mock(side_effect=AssertionError("QKV already projected"))
-        attn.indexer = SimpleNamespace(index_cache=SimpleNamespace(dtype=torch.bfloat16))
-        attn._qk_norm = attn._index_qk_norm = lambda q, k: (q, k)
+        attn.indexer = SimpleNamespace(index_cache=SimpleNamespace(dtype=torch.bfloat16))  # type: ignore[assignment]
+        attn._qk_norm = attn._index_qk_norm = lambda q, k: (q, k)  # type: ignore[method-assign,assignment]
         attn.rotary_emb = lambda positions, q, k: (q, k)
         attn.o_proj = lambda x: (x, None)
         with (

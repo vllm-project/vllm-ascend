@@ -71,6 +71,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector imp
     string_to_int64_hash,
     zmq_ctx,
 )
+from vllm_ascend.utils import vllm_version_is  # noqa: E402
 
 # Restore the mocked modules so other test files still work correctly.
 # For keys that our real import loaded, overwrite with the saved mock.
@@ -206,7 +207,8 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
         req_meta.chunk_finish = True
         callback = MagicMock()
         self.thread.reuse_completion_callback = callback
-        self.thread._transfer_kv_cache = MagicMock(side_effect=RuntimeError("write failed"))
+        transfer_mock = MagicMock(side_effect=RuntimeError("write failed"))
+        self.thread._transfer_kv_cache = transfer_mock  # type: ignore[method-assign]
         task = SendTask(
             send_request={"req": req_meta},
             layer_idx=2,
@@ -217,7 +219,9 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
         self.thread._handle_request(task)
 
         callback.assert_called_once_with(2, "write failed")
-        self.thread.callback_func.assert_called_once_with("req", req_meta, 0, trans_flag=False)
+        self.thread.callback_func.assert_called_once_with(  # type: ignore[attr-defined]
+            "req", req_meta, 0, trans_flag=False
+        )
         self.assertEqual(self.thread.send_queue.unfinished_tasks, 0)
 
     @patch(
@@ -440,7 +444,7 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
         )
 
         def copy_bytes(_session, src, dst, lengths):
-            send_task.wait_event.synchronize.assert_called_once_with()
+            send_task.wait_event.synchronize.assert_called_once_with()  # type: ignore[union-attr]
             for src_addr, dst_addr, length in zip(src, dst, lengths):
                 ctypes.memmove(dst_addr, src_addr, length)
             return 0
@@ -450,7 +454,7 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
             with self.subTest(head_ratio=head_ratio):
                 self.thread.pd_head_ratio = head_ratio
                 self.engine.batch_transfer_sync_write.reset_mock()
-                send_task.wait_event.reset_mock()
+                send_task.wait_event.reset_mock()  # type: ignore[union-attr]
                 for tensors in destinations.values():
                     for tensor in tensors:
                         tensor.view(torch.uint8).zero_()
@@ -572,7 +576,7 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
         self.thread.send_queue.put(send_task)
         self.thread._handle_request(send_task)
 
-        self.thread.callback_func.assert_called_once()
+        self.thread.callback_func.assert_called_once()  # type: ignore[attr-defined]
 
     def test_final_layer_metadata_error_sends_failed_completion(self):
         req_meta = self.req_meta_base
@@ -587,7 +591,9 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
 
         self.thread._handle_request(send_task)
 
-        self.thread.callback_func.assert_called_once_with("req", req_meta, 0, trans_flag=False)
+        self.thread.callback_func.assert_called_once_with(  # type: ignore[attr-defined]
+            "req", req_meta, 0, trans_flag=False
+        )
 
 
 class TestKVCacheRecvingLayerThread(unittest.TestCase):
@@ -648,8 +654,8 @@ class TestKVCacheRecvingLayerThread(unittest.TestCase):
         )
 
         with th.lock:
-            th.task_tracker["reqX"] = set()
-            th.request_map = MagicMock()
+            th.task_tracker["reqX"] = set()  # type: ignore[assignment]
+            th.request_map = MagicMock()  # type: ignore[attr-defined]
 
         th.update_failed_task("reqX")
         with th.lock:
@@ -668,7 +674,7 @@ class TestKVCacheRecvingLayerThread(unittest.TestCase):
         )
 
         with th.lock:
-            th.task_tracker["reqX"] = set()
+            th.task_tracker["reqX"] = set()  # type: ignore[assignment]
 
         th.update_done_task("reqX", 2, "path1")
         with th.lock:
@@ -731,7 +737,7 @@ class TestKVCacheRecvingLayerThread(unittest.TestCase):
         )
 
         with th.lock:
-            th.task_tracker["reqA"] = set()
+            th.task_tracker["reqA"] = set()  # type: ignore[assignment]
 
         with self.assertRaises(SystemExit):
             th.run()
@@ -795,7 +801,7 @@ class TestKVCacheRecvingLayerThread(unittest.TestCase):
             ready_event=self.ready_event,
         )
         with th.lock:
-            th.task_tracker["reqB"] = set()
+            th.task_tracker["reqB"] = set()  # type: ignore[assignment]
         with self.assertRaises(SystemExit):
             th.run()
         finished = th.get_and_clear_done_requests()
@@ -960,7 +966,7 @@ class TestMooncakeLayerwiseConnectorSchedulerMatchedTokens(unittest.TestCase):
             kv_transfer_params={"do_remote_prefill": True, "metaserver": "http://meta"},
         )
         blocks = _MockBlocks(unhashed=[], block_ids_tuple=([4, 5],))
-        self.scheduler.executor.submit = MagicMock()
+        self.scheduler.executor.submit = MagicMock()  # type: ignore[method-assign]
 
         self.scheduler.update_state_after_alloc(request, blocks, num_external_tokens=16)
 
@@ -1299,7 +1305,7 @@ class TestMooncakeLayerwiseConnector(unittest.TestCase):
 
 def test_layerwise_reuse_state_tracks_shared_physical_slots():
     worker = MooncakeLayerwiseConnectorWorker.__new__(MooncakeLayerwiseConnectorWorker)
-    worker.index_to_name = {1: ["layer1"], 4: ["layer4"]}
+    worker.index_to_name = {1: ["layer1"], 4: ["layer4"]}  # type: ignore[assignment]
     worker.layer_metadata = {
         "layer1": _make_layer_metadata(kv_caches_base_addr=[1000, 2000]),
         "layer4": _make_layer_metadata(kv_caches_base_addr=[1000, 2000]),
@@ -1320,7 +1326,7 @@ def test_layerwise_reuse_state_tracks_shared_physical_slots():
 
 def test_layerwise_reuse_wait_propagates_mooncake_error():
     worker = MooncakeLayerwiseConnectorWorker.__new__(MooncakeLayerwiseConnectorWorker)
-    worker.index_to_name = {1: ["layer1"], 4: ["layer4"]}
+    worker.index_to_name = {1: ["layer1"], 4: ["layer4"]}  # type: ignore[assignment]
     worker.layer_metadata = {
         "layer1": _make_layer_metadata(kv_caches_base_addr=[1000, 2000]),
         "layer4": _make_layer_metadata(kv_caches_base_addr=[1000, 2000]),
@@ -1347,7 +1353,7 @@ def _make_worker_for_cache_write_event_test():
     )
     worker.current_layer = 0
     worker.total_layers = 1
-    worker.index_to_name = {0: ["layer0"]}
+    worker.index_to_name = {0: ["layer0"]}  # type: ignore[assignment]
     worker.layer_metadata = {"layer0": _make_layer_metadata(tensor_group_idx=[0])}
     worker._cache_write_events = [None]
     worker.pd_head_ratio = 1
@@ -1356,8 +1362,10 @@ def _make_worker_for_cache_write_event_test():
     worker.sparse_sfa_c8_layers = set()
     worker.kv_cache_specs = [MagicMock()]
     worker.kv_send_layer_thread = MagicMock()
-    worker.update_decoder_info = MagicMock(side_effect=lambda _req_id, req_meta: req_meta)
-    worker._mark_layer_reuse_pending = MagicMock()
+    worker.update_decoder_info = MagicMock(  # type: ignore[method-assign]
+        side_effect=lambda _req_id, req_meta: req_meta
+    )
+    worker._mark_layer_reuse_pending = MagicMock()  # type: ignore[method-assign]
 
     connector_metadata = MooncakeLayerwiseConnectorMetadata()
     req_meta = MagicMock()
@@ -1438,12 +1446,12 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
         self.connector = MooncakeLayerwiseConnector.__new__(MooncakeLayerwiseConnector)
         self.connector._kv_transfer_config = self.worker.vllm_config.kv_transfer_config
         self.connector._is_kv_producer = True
-        self.connector._connector_metadata = None
+        self.connector._connector_metadata = None  # type: ignore[assignment]
         self.connector.connector_worker = self.worker
         # Completion polling is unrelated to step initialization and requires
         # background transfer threads. Keep the real bind/load/save hooks.
         self.connector.get_transfer_results = MagicMock()
-        self.connector.get_block_ids_with_load_errors = MagicMock(return_value=set())
+        self.connector.get_block_ids_with_load_errors = MagicMock(return_value=set())  # type: ignore[method-assign]
         self.connector.get_kv_connector_stats = MagicMock(return_value=None)
         self.connector.get_kv_connector_kv_cache_events = MagicMock(return_value=None)
         self.connector.build_connector_worker_meta = MagicMock(return_value=None)
@@ -1451,7 +1459,7 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
     def _run_producer_steps(self, has_sync_kv_loads):
         # register_kv_caches is the only constructor hook that needs a real
         # kv_cache_config; bind/load/save stay real throughout the test.
-        self.connector.register_kv_caches = MagicMock()
+        self.connector.register_kv_caches = MagicMock()  # type: ignore[method-assign]
         with (
             patch(
                 "vllm.v1.worker.gpu.kv_connector.get_kv_transfer_group",
@@ -1461,10 +1469,18 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
             patch("vllm.v1.worker.gpu.kv_connector.get_forward_context", return_value=SimpleNamespace()),
             patch("torch.npu.Event", side_effect=lambda: MagicMock()),
         ):
-            runner = ActiveKVConnector(self.worker.vllm_config, {})
+            if vllm_version_is("0.34.0"):
+                runner = ActiveKVConnector(self.worker.vllm_config, {})
+            else:
+                self.worker.vllm_config.kv_transfer_config = SimpleNamespace(
+                    is_kv_producer=True, is_kv_consumer=False, enable_kv_checksum=False
+                )
+                runner = ActiveKVConnector(self.worker.vllm_config, MagicMock(), {}, MagicMock())
             for step in range(2):
                 metadata = MooncakeLayerwiseConnectorMetadata()
-                metadata.requests["req"] = SimpleNamespace(local_block_ids=[[3]], remote_block_ids=[[5]])
+                metadata.requests["req"] = SimpleNamespace(  # type: ignore[assignment]
+                    local_block_ids=[[3]], remote_block_ids=[[5]]
+                )
                 scheduler_output = SimpleNamespace(
                     kv_connector_metadata=metadata,
                     has_sync_kv_loads=has_sync_kv_loads,
@@ -1538,8 +1554,8 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
         self.worker.kv_recv_layer_thread = MagicMock()
         metadata = MooncakeLayerwiseConnectorMetadata()
         metadata.requests = {
-            "req": SimpleNamespace(do_virtual=False),
-            "virtual": SimpleNamespace(do_virtual=True),
+            "req": SimpleNamespace(do_virtual=False),  # type: ignore[dict-item]
+            "virtual": SimpleNamespace(do_virtual=True),  # type: ignore[dict-item]
         }
         self.connector.bind_connector_metadata(metadata)
         self.assertEqual(self.worker.request_map, {})
@@ -1907,7 +1923,7 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
         }
         worker = MooncakeLayerwiseConnectorWorker(self.vllm_config, kv_cache_config, self.engine_id)
         worker.enable_kv_quant = True
-        worker.create_kv_buffer = MagicMock()
+        worker.create_kv_buffer = MagicMock()  # type: ignore[method-assign]
 
         worker.register_kv_caches(kv_caches)
 

@@ -76,7 +76,8 @@ class FakeDecodeMetadata:
 def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=True):
     config = SimpleNamespace(
         attention_config=AttentionConfig(),
-        model_config=SimpleNamespace(max_model_len=128),
+        # vLLM main's with_draft_dtype reads vllm_config.model_config.dtype.
+        model_config=SimpleNamespace(max_model_len=128, dtype=torch.bfloat16),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=8 if use_dcp else 1,
             cp_kv_cache_interleave_size=4,
@@ -88,6 +89,8 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
     manager.vllm_config = config
     cls = {"dspark": AscendDSparkSpeculator, "dflash": AscendDFlashSpeculator, "mtp": AscendMTPSpeculator}[kind]
     spec = object.__new__(cls)
+    # vLLM main reads speculator.dtype in attn_vllm_config.
+    spec.dtype = torch.bfloat16
     spec.replicated_pcp = False
     spec.pcp_manager = None
     spec.enable_adaptive_verification = False

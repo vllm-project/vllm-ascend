@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import torch
 
+from vllm_ascend.utils import vllm_version_is
+
 
 def _host_disjoint(caches, draft_layers):
     if any(cache.ndim != 2 or not cache.is_contiguous() or cache.numel() == 0 for cache in caches):
@@ -41,7 +43,11 @@ def _source_layout_valid(worker):
     total = backing.numel() * backing.element_size()
     stride = None
     ranges = []
-    for handle, cache in zip(worker.cache_handles, worker.resident_caches, strict=True):
+    if vllm_version_is("0.34.0"):
+        device_caches = worker.resident_caches
+    else:
+        device_caches = worker.device_caches
+    for handle, cache in zip(worker.cache_handles, device_caches, strict=True):
         if cache.ndim != 3:
             return False
         hot = handle.runtime.hot.cache
@@ -50,7 +56,10 @@ def _source_layout_valid(worker):
         page = worker.kernel_block_size * row
         step = cache.stride(0) * item
         offset = cache.data_ptr() - base
-        group = handle.runtime.resident_source_index
+        if vllm_version_is("0.34.0"):
+            group = handle.runtime.resident_source_index
+        else:
+            group = handle.runtime.device_group_index
         if (
             cache.shape[1] != worker.kernel_block_size
             or cache.stride(1) * item != row
@@ -87,7 +96,10 @@ class _DirectMirrorSources:
     """Retain one canonical worker binding and recognize its complete Target plan."""
 
     def __init__(self, worker, targets):
-        self._sources = worker.resident_caches
+        if vllm_version_is("0.34.0"):
+            self._sources = worker.resident_caches
+        else:
+            self._sources = worker.device_caches
         self._destinations = worker.host_caches
         self._targets = targets
 
@@ -113,8 +125,12 @@ class _DirectMirrorSources:
         return cls(worker, targets)
 
     def can_defer(self, worker):
+        if vllm_version_is("0.34.0"):
+            sources_match = worker.resident_caches is self._sources
+        else:
+            sources_match = worker.device_caches is self._sources
         return (
-            worker.resident_caches is self._sources
+            sources_match
             and worker.host_caches is self._destinations
             and not worker._dma_submitted
             and not worker._per_layer_mirrored

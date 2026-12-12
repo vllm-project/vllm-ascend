@@ -23,6 +23,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker import (
     SFAPDRD2HProducerWorker,
 )
 from vllm_ascend.distributed.kv_transfer.utils.memfabric_transfer_engine import BACKEND_MEMFABRIC
+from vllm_ascend.utils import vllm_version_is
 
 # The deferred-finalize hook only exists on the newer connector API; the
 # release lane finalizes inside post_forward().
@@ -101,7 +102,8 @@ def test_producer_prepares_before_forward_and_preserves_target_state_for_mtp(
     worker.indexer_group_idx = 1
     worker.stage_layer_names = [f"model.layers.{i}.self_attn" for i in range(3)]
     worker.layer_metadata = {
-        name: SimpleNamespace(tensor_group_idx=[0, 1], has_indexer=True) for name in worker.stage_layer_names
+        name: SimpleNamespace(tensor_group_idx=[0, 1], has_indexer=True)  # type: ignore[misc]
+        for name in worker.stage_layer_names
     }
     sender = MagicMock()
     sender.send_queue = queue.Queue()
@@ -124,7 +126,10 @@ def test_producer_prepares_before_forward_and_preserves_target_state_for_mtp(
         patch("vllm.v1.worker.gpu.kv_connector.is_forward_context_available", return_value=True),
         patch("vllm.v1.worker.gpu.kv_connector.get_forward_context", return_value=SimpleNamespace(attn_metadata={})),
     ):
-        runner = ActiveKVConnector(_runner_config(), {})
+        if vllm_version_is("0.34.0"):
+            runner = ActiveKVConnector(_runner_config(), {})
+        else:
+            runner = ActiveKVConnector(_runner_config(), SimpleNamespace(), {}, MagicMock())
         for step in range(2):
             metadata = SfaPDProducerMetadata()
             req_id = f"request-{step}"
@@ -203,7 +208,10 @@ def test_consumer_destinations_still_follow_ordered_load_hook(has_sync_loads, mu
         patch("vllm.v1.worker.gpu.kv_connector.is_forward_context_available", return_value=True),
         patch("vllm.v1.worker.gpu.kv_connector.get_forward_context", return_value=SimpleNamespace(attn_metadata={})),
     ):
-        runner = ActiveKVConnector(_runner_config(), {})
+        if vllm_version_is("0.34.0"):
+            runner = ActiveKVConnector(_runner_config(), {})
+        else:
+            runner = ActiveKVConnector(_runner_config(), SimpleNamespace(), {}, MagicMock())
         runner.pre_forward(output)
         assert start_load.call_count == int(has_sync_loads)
         assert child.get_copy_sfa_slot_bindings() == ({req_id: 3} if has_sync_loads else {})

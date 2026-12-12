@@ -72,6 +72,10 @@ def test_fullgraph_compile_never_queries_npu_capture(selector, monkeypatch, inpu
     def forbidden_capture_query():
         raise AssertionError("The NPU capture query must not enter the compiled graph")
 
+    # torch_npu registers the NPU accelerator even though this CPU lane has no
+    # NPU device; keep Dynamo from probing its trace-time stream state.
+    if hasattr(torch, "accelerator"):
+        monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
     monkeypatch.setattr(
         torch,
         "npu",

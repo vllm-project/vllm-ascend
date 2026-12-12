@@ -63,7 +63,7 @@ class AscendEncoderDecoderModelState(EncoderDecoderModelState):
         max_query_len = input_batch.num_scheduled_tokens.max().item()
         encoder_decoder_metadata = EncoderDecoderAttnMetadata(
             self._get_encoder_seq_lens(
-                input_batch.req_ids,
+                input_batch.req_ids if vllm_version_is("0.34.0") else input_batch.idx_mapping_np,
                 attn_groups if vllm_version_is("0.34.0") else kv_cache_config.kv_cache_groups,
                 for_capture,
                 num_reqs,

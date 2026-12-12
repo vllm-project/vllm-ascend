@@ -12,23 +12,30 @@ from typing import Any, NamedTuple
 from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core import kv_cache_planning
-from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX, HISPARSE_RESIDENT_SUFFIX, get_hisparse_kv_cache_groups
+from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX, get_hisparse_kv_cache_groups
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import vllm_version_is
 
-_HISPARSE_PAGE_SUFFIXES = (HISPARSE_RESIDENT_SUFFIX, HISPARSE_HOT_SUFFIX)
-
 if vllm_version_is("0.34.0"):
+    from vllm.v1.hisparse.layout import (  # type: ignore[import-not-found]
+        HISPARSE_RESIDENT_SUFFIX,  # type: ignore[attr-defined]  # type: ignore[import-not-found]
+    )
     from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec, KVCacheGroupSpec
 
     HISPARSE_PAGE_TYPES: tuple[type[KVCacheSpec], ...] = (HiSparseResidentSpec, HiSparseHotSpec)
 else:
+    # Upstream main renamed the resident tier to the device tier.
+    from vllm.v1.hisparse.layout import (  # type: ignore[import-not-found]
+        HISPARSE_DEVICE_SUFFIX as HISPARSE_RESIDENT_SUFFIX,
+    )
     from vllm.v1.kv_cache_interface import HiSparsePageSpec, KVCacheGroup, KVCacheLayerConfig
 
     HISPARSE_PAGE_TYPES = (HiSparsePageSpec,)
+
+_HISPARSE_PAGE_SUFFIXES = (HISPARSE_RESIDENT_SUFFIX, HISPARSE_HOT_SUFFIX)
 
 
 class HiSparseLayout:
