@@ -14,7 +14,11 @@ from vllm.v1 import kv_cache_interface as kvi
 
 from vllm_ascend.utils import vllm_version_is
 
-if not TYPE_CHECKING and vllm_version_is("0.34.0"):
+if (
+    not TYPE_CHECKING
+    and vllm_version_is("0.34.0")
+    and hasattr(kvi, "ChunkedLocalAttentionSpec")
+):
     from vllm.v1.kv_cache_interface import ChunkedLocalAttentionSpec as ChunkedLocalAttentionSpec
     from vllm.v1.kv_cache_interface import (
         CircularBufferSpec as CircularBufferSpec,
