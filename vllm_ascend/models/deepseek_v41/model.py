@@ -22,7 +22,6 @@ import vllm.envs as envs
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_engram_dp_size,
@@ -1415,7 +1414,6 @@ class DeepseekV41DecoderLayer(nn.Module):
         return hidden_states, ffn_mixes.pre
 
 
-@support_torch_compile(dynamic_arg_dims={"input_ids": 0, "positions": 0, "intermediate_tensors": 0, "inputs_embeds": 0})
 class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
     """V4.1 backbone with delayed HC collapse and shared attention state."""
 

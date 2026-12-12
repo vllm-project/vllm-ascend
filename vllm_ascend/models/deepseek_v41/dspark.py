@@ -10,7 +10,6 @@ import torch
 import torch.nn as nn
 import vllm.envs as envs
 from transformers import PretrainedConfig
-from vllm.compilation.decorators import support_torch_compile
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -422,7 +421,6 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         )
 
 
-@support_torch_compile
 class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts, SupportsEagle3):
     draft_id_to_target_id = None
 
