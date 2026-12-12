@@ -10,6 +10,7 @@
 
 estimated_times:
   tests/e2e/pull_request/one_card/ops/test_hy4_native_c8_cache.py: 15
+  tests/e2e/pull_request/one_card/ops/test_hy4_native_operators.py: 90
   tests/e2e/pull_request/one_card/test_tilelang_integration.py: 180
   tests/e2e/pull_request/one_card/test_dsv41_adaptive_graph.py: 60
   tests/e2e/pull_request/one_card/test_sparse_kv_offload_lifecycle.py: 600

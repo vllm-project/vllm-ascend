@@ -57,17 +57,65 @@ table. Accuracy and performance must be established for the new composition.
 ## Test cases
 
 CPU reference/layout suites live under `tests/ut/models/test_hy_v4_flash_*.py`.
-NPU page-reading cases use page sizes 64/128, six queries and 2048 candidates,
-including duplicate/reordered pages and invalid selections. Test execution is
-pending at draft creation:
+The independent host-wrapper suite under
+`tests/ut/ops/triton/hy_v4_flash/` also runs without the target-model prerequisite.
+It covers rejected/preallocated outputs, empty input, cache-writer dispatch
+thresholds, buffer ownership, strided RoPE copies, C8 page eligibility and
+IndexPool batch sizes beyond one metadata program. CPU launch mocks establish
+host contracts only; they do not establish compiled-kernel numerical accuracy.
+
+The canonical NPU references are in
+`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_native_operators.py`.
+The PR entry point imports those same cases, avoiding divergent copies, and is
+registered on the A5 runner with an estimated duration. The existing C8 gather
+suite separately covers page sizes 64/128, six queries and 2048 candidates.
+
+| Family | Real shapes and boundary cases | Independent reference |
+| --- | --- | --- |
+| C8 write | 1/48/96/256/512/1024 rows, 1000-byte target rows, 512 FP8 latent values, 64 BF16 rotary values, four FP32 scales | CPU byte concatenation, optional BF16 RMSNorm output, one/three position axes, repeated writes and untouched slots |
+| C8 QK / compact read | 6x4x2048, 48x8x512 and 96x16x33 query/head/candidate shapes; permuted physical pages, duplicate IDs, internal holes, fully masked requests | CPU FP8 conversion and scale broadcast, logical-to-physical address calculation, dense FP32 QK and stable compaction |
+| Paged IndexPool metadata | B1/B8/B16/B32/B129, six verification rows, non-unit position strides, group boundaries 2043/2044/2048 and position 133119 | CPU causal group filtering/sorting, four-token expansion, dense-prefix and tail handling |
+| iHC | 1/48/96/192 tokens, four channels, hidden size 3072 | CPU FP32 gate arithmetic, sigmoid and weighted channel reduction, explicit BF16 rounding and residual output |
+| First iHC | 1/48/96 tokens, invalid/padded vocabulary IDs and strided hidden rows | CPU gate-table lookup, ordered FP32 accumulation and residual construction |
+| RoPE packing | 1/48/96 tokens, 4/32/128 query heads and 64 rotary channels | Exact CPU concatenation/copy, with input immutability and the singleton no-copy decision |
+| Vocab / local MoE mask | 1/48/96/513 rows; original/added shard boundaries, padding and signed expert IDs | Exact CPU shard arithmetic and local-expert masking, including output dtype conversion |
+
+Movement, packed bytes, masks, indices and scales are compared exactly.
+Floating arithmetic uses the shared quality bar: at least 99% of elements meet
+the combined tolerance, and all elements meet the maximum-error limit. BF16
+uses rtol/atol `2**-6`, max error 1; FP32 uses rtol `2**-10`, atol `2**-16`, max
+error 0.01. No production wrapper or kernel is replaced during NPU comparisons.
+
+Run CPU contracts and both hardware entry points from the repository root:
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_native_c8_cache.py
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/ops/triton/hy_v4_flash/
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_native_operators.py
+pytest -sv tests/e2e/pull_request/one_card/ops/test_hy4_native_operators.py
+pytest -sv tests/e2e/pull_request/one_card/ops/test_hy4_native_c8_cache.py
 ```
 
 Whole-model qualification uses real P W4A4 / D W4A8, official AISBench stable
 performance and complete AIME/GPQA; operator tests alone cannot supply model
 scores or a throughput improvement claim.
+
+### Specialization and mutation review
+
+This testing follow-up adds no kernel, override, warmup registration or runtime
+configuration. Existing wrappers keep their grid choices and compile options.
+Writer variants retain token-count tiles, indexer/norm presence and row/position
+geometry. QK retains head/candidate tiles and the query/candidate geometry;
+IndexPool retains query count, visibility strides and group geometry. RoPE/iHC
+retain widths, channels and strides. Runtime scalars already marked
+`do_not_specialize` stay unchanged. The tests exercise both writer implementations
+and multi-program IndexPool grids without changing that specialization domain.
+
+Writers mutate only selected cache rows; normalized keys use separate output
+storage. Readers, compactors, iHC, RoPE and masking wrappers allocate outputs or
+reuse explicitly supplied outputs. Repeated-write and preallocated-output cases
+check these effects across invocations. Cold compilation, cache restoration and
+steady model performance still require separate measurements; numerical E2E
+timings must not be reported as an ITL improvement.
 
 ## Example
 

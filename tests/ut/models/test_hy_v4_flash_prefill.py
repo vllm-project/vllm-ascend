@@ -69,6 +69,7 @@ def test_fallback_cache_write_preserves_reserved_row_for_padding(full_graph):
     cache = torch.tensor([[10.0, 11.0], [12.0, 13.0], [14.0, 15.0]])
     layer = SimpleNamespace(
         fuse_c8_write=False,
+        dfly_c8_cache=None,
         cache_width=2,
         indexer=None,
         _pack_kv=lambda kv, rope: torch.cat((kv, rope), dim=-1),

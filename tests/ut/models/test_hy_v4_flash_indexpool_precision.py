@@ -177,7 +177,7 @@ def test_batched_short_indexpool_keeps_all_visible_history(visible):
 def test_indexpool_checkpoint_shards_and_engram_pack_share_one_loading_session(monkeypatch, wrapped):
     from unittest.mock import Mock
 
-    from vllm.config import LoadConfig, VllmConfig, set_current_vllm_config
+    from vllm.config import DeviceConfig, LoadConfig, VllmConfig, set_current_vllm_config
     from vllm.distributed import parallel_state
     from vllm.model_executor.layers import linear
     from vllm_ascend.models.hy_v4_flash.engram import FlashEngram
@@ -201,7 +201,7 @@ def test_indexpool_checkpoint_shards_and_engram_pack_share_one_loading_session(m
     monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0))
     monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: 0)
-    with set_current_vllm_config(VllmConfig()):
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cpu"))):
         indexer = compressed_indexer.FlashIndexPool(config, None, {}, "model.layers.0.indexer")
     projection = indexer.key_projection
     assert projection.skip_weight_nz_conversion and projection.weight.dtype == torch.float32
