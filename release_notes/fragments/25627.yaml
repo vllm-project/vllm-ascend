@@ -1,0 +1,10 @@
+pr: 25627
+entries:
+  - category: config
+    text: >-
+      Added experimental, default-off scheduler_config options
+      enable_ec_mooncake_wait_progress and enable_ec_mooncake_wait_preload
+      for dedicated Mooncake prefill nodes using pipeline parallelism.
+      They allow EC notification processing and serial worker cache-load
+      submission while waiting for ordered model results; early load
+      acknowledgement must also be enabled. Existing configurations are unchanged.

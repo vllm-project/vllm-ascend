@@ -43,6 +43,11 @@ def _patch_dp_engine_core_proc(vllm_config, dp_rank: int):
 def _run_engine_core_patch_func(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
     vllm_config = kwargs.get("vllm_config")
     init_ascend_config(vllm_config)
+    scheduler_config = init_ascend_config(vllm_config).scheduler_config
+    if scheduler_config.enable_ec_mooncake_wait_progress or scheduler_config.enable_ec_mooncake_wait_preload:
+        from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.progress import install_ec_progress_wait
+
+        install_ec_progress_wait()
 
     if getattr(getattr(vllm_config, "parallel_config", None), "enable_fault_tolerance", False):
         from vllm_ascend.patch.platform.patch_engine_core_sentinel import AscendEngineCoreSentinel
