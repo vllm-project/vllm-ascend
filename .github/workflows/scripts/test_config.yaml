@@ -43,7 +43,6 @@ curated_tests:
     - tests/e2e/pull_request/two_card/test_kvpp.py
   # A5 (Ascend 950) curated test suite
   a5:
-    - tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dfly_paged_c8.py
     - tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py
     - tests/e2e/pull_request/one_card/test_tilelang_integration.py
     - tests/e2e/pull_request/one_card/test_expert_offload_a5.py
@@ -122,9 +121,6 @@ accuracy_tests:
 # for files whose name contains ``_310p``.
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
-  # Paged C8 draft attention uses the Ascend 950 QSFA implementation.
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dfly_paged_c8\.py$:
-    default: a5-4
   # Step5's IndexerRegionScore implementation requires Ascend 950.
   # TP2 uses two devices on the smallest available A5 runner.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_step5_ipc\.py$:
