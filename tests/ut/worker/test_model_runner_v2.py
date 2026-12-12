@@ -164,6 +164,7 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
         assert runner.execute_model(scheduler_output, dummy_run=dummy, is_profile=profile) == "output"
     assert active == set()
     runner.model_state.finish_execution.assert_called_once_with(failed=fail)
+    assert runner._draft_swa_null_cleanup_pending
 
     expected = ["forward", ("finish", fail)]
     if not (fail or dummy or profile):
@@ -187,6 +188,35 @@ def test_skip_scopes_tuple_matrix(monkeypatch, dummy, profile, fail):
 @pytest.mark.parametrize("lmhead_tp", [False, True])
 def test_skip_scopes_boolean_sweeps(monkeypatch, lmhead_tp, dcp_size, base_can_skip):
     _run_metadata_and_dp_skip_scopes(monkeypatch, False, False, True, lmhead_tp, dcp_size, base_can_skip)
+
+
+def test_draft_null_cleanup_runs_once_before_first_real_forward(monkeypatch):
+    runner = _make_runner()
+    module = "vllm_ascend.worker.v2.model_runner."
+    monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", lambda _config, **_kwargs: False)
+    monkeypatch.setattr(module + "lmhead_tp_enable", lambda: False)
+    monkeypatch.setattr(runner, "_maybe_send_draft_kv", Mock())
+    cleanup = Mock(wraps=runner._clear_draft_swa_null_pages)
+    monkeypatch.setattr(runner, "_clear_draft_swa_null_pages", cleanup)
+
+    def forward(_self, output, *, dummy_run, is_profile, **kwargs):
+        if output.total_num_scheduled_tokens and not dummy_run and not is_profile:
+            cleanup.assert_called_once_with()
+            assert not runner._draft_swa_null_cleanup_pending
+
+    monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
+    empty = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+    batch = SimpleNamespace(total_num_scheduled_tokens=1, num_scheduled_tokens={"req": 1})
+    runner.execute_model(empty)
+    runner.execute_model(batch, dummy_run=True)
+    runner.execute_model(batch, is_profile=True)
+    cleanup.assert_not_called()
+
+    runner.execute_model(batch)
+    runner.execute_model(batch, dummy_run=True)
+    runner.execute_model(batch)
+    cleanup.assert_called_once_with()
 
 
 @pytest.mark.parametrize("legacy_worker", [False, True])

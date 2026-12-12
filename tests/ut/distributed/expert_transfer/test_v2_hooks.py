@@ -103,6 +103,8 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
         },
     )
     runner = runner_class()
+    # This isolated runner has no draft KV cache.
+    runner._draft_swa_null_cleanup_pending = False
     runner.pcp_manager = None
     runner.model = torch.nn.Module()
     runner.is_pooling_model = False
