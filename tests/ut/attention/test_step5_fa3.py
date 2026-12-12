@@ -129,3 +129,43 @@ def test_step5_pcp_uses_fa3(selection):
     r.config.parallel_config.prefill_context_parallel_size = 2
     r.selector.use_pcp = True
     assert "flash_attention_v3" in r.select()
+
+
+def test_step5_fa3_uses_draft_graph_capture_sizes_for_tiling_replay(fa3, monkeypatch):
+    from vllm_ascend.compilation import acl_graph
+
+    monkeypatch.setattr(acl_graph, "_graph_params", None)
+    monkeypatch.setattr(acl_graph, "_draft_graph_params", None)
+    acl_graph.set_graph_params([10, 24])
+    acl_graph.set_draft_graph_params([16])
+    for name in ("get_graph_params", "get_draft_graph_params", "get_draft_graph_prefill_params"):
+        monkeypatch.setattr(fa3, name, getattr(acl_graph, name))
+    monkeypatch.setattr(fa3, "_EXTRA_CTX", NS(is_draft_model=True, is_draft_model_prefill=False))
+
+    builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.use_pcp = False
+    builder.capture_sizes, builder.capture_query_len = {10, 24}, 8
+    builder.max_num_reqs, builder.block_size = 16, 128
+    spec = (16, 1, 128, torch.bfloat16, 0.1, 0.0, None)
+    builder.scheduler_specs, builder.scheduler_buffers = {spec}, {}
+    common = NS(
+        num_reqs=2,
+        num_actual_tokens=16,
+        num_input_tokens=16,
+        max_query_len=8,
+        query_start_loc=torch.tensor([0, 8, 16], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 8, 16], dtype=torch.int32),
+        seq_lens=torch.tensor([137, 73], dtype=torch.int32),
+        block_table_tensor=torch.zeros((2, 1), dtype=torch.int32),
+        slot_mapping=torch.arange(16),
+        causal=True,
+    )
+    fa3.get_scheduler_metadata.side_effect = lambda **kwargs: kwargs["cache_seqlens"].clone()
+
+    first = builder.build(0, common)
+    common.seq_lens.copy_(torch.tensor([145, 81], dtype=torch.int32))
+    second = builder.build(0, common)
+
+    assert first.scheduler_metadata[spec] is second.scheduler_metadata[spec]
+    torch.testing.assert_close(first.scheduler_metadata[spec], torch.tensor([145, 81], dtype=torch.int32))
+    assert len(builder.scheduler_buffers) == 1
