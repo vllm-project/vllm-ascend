@@ -71,6 +71,9 @@ def gather_resident_qsa(
     ratio: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Expand groups and write FIA-ready KV by reading only resident pages."""
+    # The kernel takes page and row strides, but uses direct offsets within each row.
+    if any(t.stride(-1) != 1 for t in (packed, compact, block_table, request_state_indices, query_request_indices)):
+        raise ValueError("QSA resident gather requires unit inner stride for KV, selections, page table and IDs")
     queries = compact.size(0)
     num_heads = packed.size(-1) // (2 * head_dim)
     groups = compact.size(1) - (ratio - 1)

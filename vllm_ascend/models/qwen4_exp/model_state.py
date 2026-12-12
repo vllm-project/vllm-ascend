@@ -127,10 +127,11 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
         if is_qsa_hisparse_enabled(self.vllm_config):
-            from .hisparse import bind_qsa_hisparse_kv_caches
+            from .hisparse import bind_qsa_hisparse_kv_caches, configure_qsa_resident_decode_graph
 
             layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
             bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
+            self.decode_graph_requires_resident_kv = configure_qsa_resident_decode_graph(self.vllm_config)
         super().initialize_kv_cache(kv_cache_config, block_tables)
 
     def prepare_attn(

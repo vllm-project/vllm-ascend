@@ -161,12 +161,9 @@ def configure_qsa_resident_decode_graph(config: VllmConfig) -> bool:
     )
     enabled = False
     for layer in config.compilation_config.static_forward_context.values():
-        if (
-            isinstance(layer, AscendQwen4ExpQSAAttention)
-            and (cache := getattr(layer, "hisparse_cache", None)) is not None
-        ):
-            cache.runtime._ascend_resident_decode_graph = supported
-            enabled |= supported
+        if isinstance(layer, AscendQwen4ExpQSAAttention) and layer.hisparse_cache is not None:
+            layer.hisparse_cache.runtime._ascend_resident_decode_graph = supported
+            enabled = supported
     return enabled
 
 
@@ -291,12 +288,11 @@ def run_qsa_hisparse(
     group_topk = layer.indexer.token_topk // GBSA_COMPRESS_RATIO
     compact = selected[:num_tokens, : group_topk + GBSA_RESIDUAL_TOKENS]
     num_decode_tokens = metadata.num_decode_tokens
-    if (
-        getattr(cache.runtime, "_ascend_resident_decode_graph", False)
-        and num_decode_tokens > 0
-        and num_decode_tokens == num_tokens
-        and (metadata.hisparse_for_capture or cache.all_context_pages_resident)
-    ):
+    decode_only = 0 < num_decode_tokens == num_tokens
+    capture_decode = decode_only and metadata.hisparse_for_capture
+    resident_decode = decode_only and not capture_decode and cache.all_context_pages_resident
+    # Only the resident graph can bypass swap_in during capture.
+    if (capture_decode or resident_decode) and getattr(cache.runtime, "_ascend_resident_decode_graph", False):
         keys, values, invalid = gather_resident_qsa(
             resident,
             compact,
@@ -316,9 +312,6 @@ def run_qsa_hisparse(
             expand_qsa_decode_indices(compact[decode], logical, GBSA_COMPRESS_RATIO)
         else:
             logical.copy_(_expand_decode_indices(compact[decode]))
-        resident_decode = (
-            num_decode_tokens == num_tokens and not metadata.hisparse_for_capture and cache.all_context_pages_resident
-        )
         if resident_decode:
             # The resident table uses persistent request state and the resident page size.
             block_table = cast(torch.Tensor, cache.block_table)

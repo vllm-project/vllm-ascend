@@ -11,7 +11,7 @@
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| Packed resident cache | Input | Resident pages with K and V adjacent for each head | BF16 | [blocks, page_rows, kv_heads * 2 * head_dim] |
+| Packed resident cache | Input | Resident pages with K and V adjacent for each head | BF16 | `[blocks, page_rows, kv_heads * 2 * head_dim]` |
 | Compact selection | Input | QSA groups followed by the causal tail token IDs | INT32 | [queries, groups + ratio - 1] |
 | Resident block table | Input | Maps state IDs and logical pages to resident physical blocks | INT32 | [states, logical_pages] |
 | State and request IDs | Input | Current state ID per request and request ID per query | INT32 | 1D |
@@ -23,7 +23,7 @@
 
 ## Constraints
 
-The compact selection and resident block table have dense last dimensions. Block zero is reserved for unmapped pages. The current QSA integration uses a ratio of 4 and a power-of-two head width. The gather is graph-capturable. Batches with nonresident context use the standard eager swap-in path.
+Packed KV, compact selections, the resident block table and both ID vectors require unit stride in the last dimension. Block zero is reserved for unmapped pages. The current QSA integration uses a ratio of 4 and a power-of-two head width. The gather is graph-capturable. Batches with nonresident context use the standard eager swap-in path.
 
 ## Origin and Differences
 

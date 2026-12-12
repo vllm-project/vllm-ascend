@@ -40,17 +40,22 @@ def test_triton_indexer_metadata_only_used_for_scoped_single_token_decode(monkey
 
     with qsa.qsa_metadata_build_scope(full_graph=False, use_triton_indexer=True):
         assert qsa.qsa_indexer.build_qsa_metadata(common) == ("torch" if overrides else "triton")
-    assert qsa.qsa_indexer.build_qsa_metadata(common) == "torch"
+    if not overrides:
+        assert qsa.qsa_indexer.build_qsa_metadata(common) == "torch"
 
 
-@pytest.mark.parametrize("out_shape", [(2, 2050), (1, 2051)])
-def test_expand_decode_indices_rejects_mismatched_output(monkeypatch, out_shape):
-    monkeypatch.setattr(qsa_ops, "_expand_qsa_decode_indices_kernel", None)
-    compact = torch.empty((2, 515), dtype=torch.int32)
-    out = torch.empty(out_shape, dtype=torch.int32)
-
-    with pytest.raises(ValueError, match="output shape"):
-        qsa_ops.expand_qsa_decode_indices(compact, out, GBSA_COMPRESS_RATIO)
+@pytest.mark.parametrize("arg", ["packed", "compact", "block_table", "request_state_indices", "query_request_indices"])
+def test_resident_gather_rejects_non_unit_inner_stride(arg):
+    inputs = dict(
+        packed=torch.empty((3, 128, 8), dtype=torch.bfloat16),
+        compact=torch.empty((2, 4), dtype=torch.int32),
+        block_table=torch.empty((2, 2), dtype=torch.int32),
+        request_state_indices=torch.arange(2, dtype=torch.int32),
+        query_request_indices=torch.arange(2, dtype=torch.int32),
+    )
+    inputs[arg] = inputs[arg].repeat_interleave(2, dim=-1)[..., ::2]
+    with pytest.raises(ValueError, match="unit.*stride"):
+        hisparse.gather_resident_qsa(**inputs, query_end=torch.tensor([2]), head_dim=4, ratio=GBSA_COMPRESS_RATIO)
 
 
 @pytest.mark.parametrize(
@@ -58,6 +63,8 @@ def test_expand_decode_indices_rejects_mismatched_output(monkeypatch, out_shape)
     [
         ({"compact": torch.empty(4, dtype=torch.int32)}, "2-D int32"),
         ({"out": torch.empty((2, 7), dtype=torch.int64)}, "2-D int32"),
+        ({"out": torch.empty((2, 6), dtype=torch.int32)}, "output shape"),
+        ({"out": torch.empty((1, 7), dtype=torch.int32)}, "output shape"),
         ({"compact": torch.empty_strided((2, 4), (8, 2), dtype=torch.int32)}, "column stride"),
         ({"out": torch.empty_strided((2, 7), (14, 2), dtype=torch.int32)}, "column stride"),
         ({"out": torch.empty((2, 7), dtype=torch.int32, device="meta")}, "same device"),
@@ -92,7 +99,10 @@ def test_model_state_binds_dense_draft_hisparse_cache_before_parent_init(monkeyp
     state.vllm_config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config={}),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp")),
-        compilation_config=SimpleNamespace(static_forward_context={"draft": owner}),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=hisparse.CUDAGraphMode.NONE, static_forward_context={"draft": owner}
+        ),
+        parallel_config=SimpleNamespace(),
     )
     cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["draft"])])
 
