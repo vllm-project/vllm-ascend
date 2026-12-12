@@ -32,6 +32,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get i
     AscendECMooncakeConnectorMetadata,
     AscendECMooncakeWorkerMetadata,
 )
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.claim_scheduler import LocalClaimClient
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.load_ack import LoadAckMailbox, LoadAckTransferTable
 
 
@@ -47,6 +48,8 @@ class _StoreGetState(Enum):
 
 class AscendECMooncakeScheduler(ECMooncakeScheduler):
     """Coordinate direct cache loads and asynchronous Store GETs."""
+
+    _claim_client: LocalClaimClient | None = None
 
     def __init__(self, vllm_config: Any) -> None:
         """Initialize asynchronous GET admission budgets and request waiters."""
@@ -72,14 +75,26 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         self._text_prefix_window = 0
         scheduler_config = vllm_config.scheduler_config
         kv_config = vllm_config.kv_transfer_config
-        if self._is_consumer and not self._is_producer and kv_config is not None and kv_config.kv_role == "kv_producer":
-            parallel_config = vllm_config.parallel_config
+        parallel_config = vllm_config.parallel_config
+        if (
+            self._is_consumer
+            and not self._is_producer
+            and kv_config is not None
+            and kv_config.kv_role == "kv_producer"
+            # Local replies identify receivers by TP rank, which repeats across PCP groups.
+            and parallel_config.prefill_context_parallel_size == 1
+        ):
             ascend_scheduler_config = init_ascend_config(vllm_config).scheduler_config
-            if parallel_config.pipeline_parallel_size > 1 and ascend_scheduler_config.enable_ec_mooncake_early_load_ack:
-                self._initialize_load_acks(vllm_config)
+            # A load can miss admission even without a pipeline. Only the
+            # post-dispatch ACK needs to bypass ordered pipeline results.
+            early_ack = (
+                parallel_config.pipeline_parallel_size > 1 and ascend_scheduler_config.enable_ec_mooncake_early_load_ack
+            )
+            early_claim = ascend_scheduler_config.enable_ec_mooncake_early_claim
+            if early_ack or early_claim:
+                self._initialize_local_loads(vllm_config, early_ack=early_ack, early_claim=early_claim)
             if (
                 scheduler_config.enable_chunked_prefill
-                and parallel_config.prefill_context_parallel_size == 1
                 and ascend_scheduler_config.enable_ec_mooncake_text_prefix_overlap
             ):
                 # Include positions that a speculative drafter can read past the chunk.
@@ -95,18 +110,26 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
                 )
                 logger.info("Mooncake EC prefix overlap enabled with a %d-token window", self._text_prefix_window)
 
-    def _initialize_load_acks(self, vllm_config: Any) -> None:
+    def _initialize_local_loads(self, vllm_config: Any, *, early_ack: bool, early_claim: bool) -> None:
         config = MooncakeECConfig.from_vllm_config(vllm_config)
         shards = vllm_config.parallel_config.tensor_parallel_size
-        try:
-            self._load_ack_mailbox = LoadAckMailbox()
-        except OSError as error:
-            logger.warning("Mooncake EC cannot open a local load ACK socket: %s", error)
-            return
-        # Replace the empty base table before handling any request.
-        self._load_ack_transfers = LoadAckTransferTable(config.pool_size, _RESERVATION_TTL_SECONDS, shards)
-        self._transfers = self._load_ack_transfers
-        logger.info("Mooncake EC early load ACK enabled for %d receiving TP ranks", shards)
+        table = LoadAckTransferTable(config.pool_size, _RESERVATION_TTL_SECONDS, shards)
+        if early_ack:
+            try:
+                self._load_ack_mailbox = LoadAckMailbox()
+                logger.info("Mooncake EC early load ACK enabled for %d receiving TP ranks", shards)
+            except OSError as error:
+                logger.warning("Mooncake EC cannot open a local load ACK socket: %s", error)
+        if early_claim:
+            address = self._load_ack_mailbox.address if self._load_ack_mailbox is not None else None
+            try:
+                self._claim_client = LocalClaimClient(address, shards, table)
+                logger.info("Mooncake EC early claim enabled for %d receiving TP ranks", shards)
+            except OSError as error:
+                logger.warning("Mooncake EC local claims unavailable, using regular loads: %s", error)
+        if self._load_ack_mailbox is not None or self._claim_client is not None:
+            # Claims, early ACKs and ordered worker results share one generation per load.
+            self._transfers = self._load_ack_transfers = table
 
     def _drain_push_notifications(self) -> None:
         super()._drain_push_notifications()
@@ -129,6 +152,17 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         upstream_ready = super().ensure_cache_available(request, num_computed_tokens)
         if request.request_id in self._pool_full_requests:
             return False
+        if not upstream_ready and self._claim_client is not None and num_computed_tokens == 0:
+            transfers = {
+                transfer_id: feature.identifier
+                for index, feature in enumerate(request.mm_features)
+                if (transfer_id := self._request_transfer_id(request, index)) is not None
+            }
+            if self._claim_client.try_claim(request.request_id, transfers):
+                # Recheck the entire request, including missing and later images.
+                upstream_ready = super().ensure_cache_available(request, num_computed_tokens)
+                if request.request_id in self._pool_full_requests:
+                    return False
         if not self._store_get_enabled or not self._is_producer:
             return upstream_ready or self._can_prefill_ready_prefix(request, num_computed_tokens)
 
@@ -228,11 +262,14 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
             store_get_recompute=self._store_get_to_recompute,
             store_get_discard=self._store_get_to_discard,
         )
-        if self._load_ack_mailbox is not None and self._load_ack_transfers is not None and base.loads:
-            metadata.load_ack_address = self._load_ack_mailbox.address
-            metadata.load_generations = {
-                spec.transfer_id: self._load_ack_transfers.register_load(spec) for spec in base.loads
-            }
+        if self._claim_client is not None:
+            self._claim_client.finish_step(metadata)
+        if self._load_ack_transfers is not None and metadata.loads:
+            if self._load_ack_mailbox is not None:
+                metadata.load_ack_address = self._load_ack_mailbox.address
+            for spec in metadata.loads:
+                if spec.transfer_id not in metadata.load_generations:
+                    metadata.load_generations[spec.transfer_id] = self._load_ack_transfers.register_load(spec)
         self._store_get_to_dispatch = {}
         self._store_get_to_consume = set()
         self._store_get_to_recompute = set()
@@ -311,6 +348,8 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         )
 
     def close(self) -> None:
+        if self._claim_client is not None:
+            self._claim_client.close()
         if self._load_ack_mailbox is not None:
             self._load_ack_mailbox.close()
         super().close()

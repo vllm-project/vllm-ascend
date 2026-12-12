@@ -107,6 +107,21 @@ class LoadAckTransferTable(SchedulerTransferTable):
         self._generations: dict[str, LoadGeneration] = {}
         self._pending: dict[int, _PendingLoad] = {}
 
+    def queued_remote_load(self, transfer_id: str, mm_hash: str, request_id: str) -> ECMooncakeLoadSpec | None:
+        """Exclude prior steps, resident reloads and upstream hash-based substitutions."""
+        record = self.get(transfer_id)
+        if (
+            record is None
+            or record.state is not SchedulerTransferState.LOADING
+            or transfer_id not in self._loads_to_dispatch
+            or record.mm_hash != mm_hash
+            or record.request_id != request_id
+            or record.spec is None
+            or record.spec.local
+        ):
+            return None
+        return record.spec
+
     def register_load(self, spec: ECMooncakeLoadSpec) -> LoadGeneration:
         generation = LoadGeneration(next(self._next_generation), spec.transfer_id, spec.mm_hash)
         self._generations[spec.transfer_id] = generation

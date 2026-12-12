@@ -1,0 +1,10 @@
+pr: 25417
+entries:
+  - category: performance
+    text: >-
+      Dedicated Mooncake prefill nodes with PCP=1 now use early claims by
+      default. Prefill can start in the same step when all receiving TP ranks
+      confirm, including at PP=1. At PP>1, workers also acknowledge loads
+      early after dispatch. To disable either optimization, set
+      enable_ec_mooncake_early_claim or enable_ec_mooncake_early_load_ack
+      to false in scheduler_config. Early claims can change batch composition.
