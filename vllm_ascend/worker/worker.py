@@ -835,7 +835,9 @@ class NPUWorker(GPUWorker):
             # Explicit and startup-plan budgets are physical bytes too. Apply
             # the same private multi-group allocation correction as profiling
             # before the offload and KVPP budget conversions.
-            kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(kv_cache_memory_bytes)
+            kv_cache_memory_bytes = self._reserve_kv_cache_memory(
+                self._scale_kv_cache_memory_for_multi_group(kv_cache_memory_bytes)
+            )
             return self._apply_kvpp_memory_budget(
                 self._apply_kv_offload_decode_memory_constraints(kv_cache_memory_bytes)
             )
@@ -884,8 +886,8 @@ class NPUWorker(GPUWorker):
             "isolate vLLM in its own container."
         )
         self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
-        self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
-            self.available_kv_cache_memory_bytes,
+        self.available_kv_cache_memory_bytes = self._reserve_kv_cache_memory(
+            self._scale_kv_cache_memory_for_multi_group(self.available_kv_cache_memory_bytes)
         )
 
         logger.debug(profile_result)
@@ -896,6 +898,23 @@ class NPUWorker(GPUWorker):
             self.available_kv_cache_memory_bytes
         )
         return self._apply_kvpp_memory_budget(self.available_kv_cache_memory_bytes)
+
+    def _get_kv_cache_groups_for_memory_planning(self) -> list[KVCacheGroupSpec]:
+        if vllm_version_is("0.34.0"):
+            layouts = self.get_kv_cache_spec()
+            if not isinstance(layouts, dict) or not layouts:
+                return []
+            return get_kv_cache_groups(self.vllm_config, layouts)
+        configs = self.get_kv_cache_layer_configs()
+        return get_kv_cache_groups(self.vllm_config, configs) if configs else []
+
+    def _reserve_kv_cache_memory(self, available_memory: int) -> int:
+        """Let a loaded speculator reserve its auxiliary KV storage before planning blocks."""
+        speculator = getattr(getattr(self, "model_runner", None), "speculator", None)
+        reserve = getattr(type(speculator), "reserve_kv_cache_memory", None)
+        if callable(reserve):
+            return reserve(speculator, available_memory, self._get_kv_cache_groups_for_memory_planning())
+        return available_memory
 
     def _scale_kv_cache_memory_for_multi_group(self, available_memory: int) -> int:
         """Scale the KV cache budget for vllm main's multi-group layout.
@@ -916,16 +935,7 @@ class NPUWorker(GPUWorker):
             if transfer is not None and transfer.has_connector("AscendStoreConnector"):
                 return max(0, available_memory - (DEVICE_BUFFER_ALIGNMENT - 1))
             return available_memory
-        if vllm_version_is("0.34.0"):
-            layouts = self.get_kv_cache_spec()
-            if not isinstance(layouts, dict) or not layouts:
-                return available_memory
-            kv_cache_groups = get_kv_cache_groups(self.vllm_config, layouts)
-        else:
-            configs = self.get_kv_cache_layer_configs()
-            if not configs:
-                return available_memory
-            kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
+        kv_cache_groups = self._get_kv_cache_groups_for_memory_planning()
         if not kv_cache_groups:
             return available_memory
         # Ascend's DSV4/V4.1 and GLM-Next planners already account for shared
