@@ -2,6 +2,7 @@ from vllm import ModelRegistry
 
 
 def register_model():
+    ModelRegistry.register_model("ErgoForCausalLM", "vllm_ascend.models.ergo.model:AscendErgoForCausalLM")
     ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
