@@ -10,8 +10,85 @@ import torch
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.ops.triton.hy_v4_flash import dfly as draft_ops
+from vllm_ascend.ops.triton.spec_decode import dfly_paged_c8 as paged_ops
 from vllm_ascend.ops.triton.spec_decode.dfly_paged_c8 import merge_paged_c8_partitions
 from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
+
+
+@pytest.mark.parametrize("control", ["active", "sources", "anchors"])
+def test_metadata_rejects_short_controls_without_mutating_outputs(monkeypatch, control):
+    monkeypatch.setattr(paged_ops, "HAS_TRITON", True)
+    controls = {
+        "active": torch.tensor([True, False]),
+        "sources": torch.tensor([0, 0]),
+        "anchors": torch.tensor([7, 0]),
+    }
+    controls[control] = controls[control][:1]
+    indices = torch.full((2, 6, 10), -77, dtype=torch.int64)
+    table = torch.full((2, 2), -77, dtype=torch.int32)
+    assert not paged_ops.try_prepare_draft_c8_metadata(
+        torch.ones(1, 4, dtype=torch.int64),
+        torch.ones(1, 2, dtype=torch.int32),
+        table,
+        indices,
+        controls["active"],
+        controls["sources"],
+        controls["anchors"],
+        1,
+        2,
+        0,
+    )
+    assert table.eq(-77).all() and indices.eq(-77).all()
+
+
+@pytest.mark.parametrize("operator", ["dual_rms_concat", "gated_residual", "rounded_add_rms_norm"])
+def test_matrix_wrappers_reject_mismatched_rows_before_launch(operator):
+    hidden, other = torch.zeros(2, 8), torch.zeros(3, 8)
+    norm = SimpleNamespace(weight=torch.ones(8), variance_epsilon=1e-6)
+    with pytest.raises(ValueError):
+        if operator == "dual_rms_concat":
+            draft_ops.dual_rms_concat(hidden, other, norm, norm)
+        elif operator == "gated_residual":
+            draft_ops.gated_residual(hidden, other, torch.ones(8))
+        else:
+            draft_ops.rounded_add_rms_norm(hidden, other, norm)
+    assert hidden.eq(0).all() and other.eq(0).all()
+
+
+def test_paged_reader_rejects_unaligned_field_before_launch():
+    with pytest.raises(ValueError, match="aligned byte fields"):
+        draft_ops.gather_paged_field(
+            torch.zeros(64, C8_ROW_BYTES, dtype=torch.uint8), torch.tensor([0]), torch.tensor([0]), 64, 1, 5
+        )
+
+
+def test_compaction_rejects_a_different_candidate_width():
+    with pytest.raises(ValueError, match="matching byte C8 rows"):
+        draft_ops.compact_draft_c8_rows(torch.zeros(2, 7, C8_ROW_BYTES, dtype=torch.uint8), torch.zeros(2, 6).long())
+
+
+def test_partition_metadata_rejects_floating_point_positions():
+    with pytest.raises(ValueError, match="integer candidate positions"):
+        paged_ops.prepare_paged_c8_metadata(
+            torch.zeros(1, 6, 14, dtype=torch.int32),
+            torch.zeros(1, 6),
+            torch.zeros(1, 2, dtype=torch.int32),
+            64,
+            3,
+            index_alignment=128,
+        )
+
+
+def test_merge_rejects_non_fp32_statistics_before_launch():
+    with pytest.raises(ValueError, match="matching contiguous QSFA"):
+        paged_ops.merge_paged_c8_partitions(
+            torch.zeros(4, 2, 16),
+            torch.zeros(4, 2, dtype=torch.float16),
+            torch.ones(4, 2),
+            torch.ones(4, dtype=torch.bool),
+            torch.zeros(2),
+        )
 
 
 def make_planner(monkeypatch):

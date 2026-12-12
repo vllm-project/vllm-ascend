@@ -12,7 +12,7 @@ from vllm.model_executor.model_loader.utils import get_draft_load_config, proces
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.models.hy_v4.common.dfly_inputs import prepare_dfly_inputs
 from vllm.models.hy_v4.common.dfly_speculator import DFlyProposeInputs
-from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -25,6 +25,7 @@ from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.hy_v4_flash.dfly import CHECKPOINT_PREFIX, MODEL_PREFIX, FlashDFlyDraft, target_attention_layers
 from vllm_ascend.ops.triton.hy_v4_flash.dfly import ATTENTION_BATCH_CHUNK
+from vllm_ascend.ops.triton.spec_decode.dfly_paged_c8 import try_prepare_draft_c8_metadata
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 
@@ -46,110 +47,6 @@ def _get_kv_cache_pool_bytes_per_block(vllm_config, kv_cache_groups) -> int | No
         return None
     builder = get_kv_cache_config_builder(vllm_config)
     return get_pool_bytes(builder, vllm_config, kv_cache_groups)
-
-
-PREPARE_BLOCK = 256
-
-
-@triton.jit(do_not_specialize=["num_reqs"])
-def _prepare_c8_metadata_kernel(
-    output,
-    table_out,
-    snapshot,
-    table_in,
-    active_ptr,
-    sources,
-    anchors,
-    num_reqs,
-    WIDTH: tl.constexpr,
-    TOPK: tl.constexpr,
-    WINDOW: tl.constexpr,
-    SNAPSHOT_STRIDE: tl.constexpr,
-    SNAPSHOT_COL_STRIDE: tl.constexpr,
-    TABLE_IN_STRIDE: tl.constexpr,
-    TABLE_IN_COL_STRIDE: tl.constexpr,
-    TABLE_OUT_STRIDE: tl.constexpr,
-    TABLE_COLS: tl.constexpr,
-    OUT_WIDTH: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    req = tl.program_id(0)
-    query_offset = tl.program_id(1)
-    real = req < num_reqs
-    active = tl.load(active_ptr + req).to(tl.int1)
-    source = tl.load(sources + req).to(tl.int64)
-    anchor = tl.load(anchors + req)
-    start = anchor - WINDOW
-    # Each query writes its own complete index row. No fill/cat/copy staging.
-    for first in range(0, OUT_WIDTH, BLOCK):
-        col = first + tl.arange(0, BLOCK)
-        history = tl.load(
-            snapshot + source * SNAPSHOT_STRIDE + col * SNAPSHOT_COL_STRIDE,
-            active & (col < TOPK),
-            -1,
-        )
-        history = tl.where((history >= 0) & (history < start), history, -1)
-        local_col = col - TOPK
-        local = tl.maximum(start + local_col, -1)
-        causal_col = local_col - WINDOW
-        value = tl.where(
-            col < TOPK,
-            history,
-            tl.where(local_col < WINDOW, local, tl.where(causal_col <= query_offset, anchor + causal_col, -1)),
-        )
-        value = tl.where(active, value, -1)
-        tl.store(output + (req * WIDTH + query_offset) * OUT_WIDTH + col, value, col < OUT_WIDTH)
-    if query_offset == 0:
-        for first in range(0, TABLE_COLS, BLOCK):
-            col = first + tl.arange(0, BLOCK)
-            value = tl.load(
-                table_in + req * TABLE_IN_STRIDE + col * TABLE_IN_COL_STRIDE,
-                real & (col < TABLE_COLS),
-                0,
-            )
-            tl.store(table_out + req * TABLE_OUT_STRIDE + col, value, col < TABLE_COLS)
-
-
-def try_prepare_c8_metadata(snapshot, current, table, indices, active, sources, anchors, num_reqs, batch, window):
-    if not HAS_TRITON or indices.device.type != "npu":
-        return False
-    if (
-        indices.ndim != 3
-        or not indices.is_contiguous()
-        or snapshot.ndim != 2
-        or current.ndim != 2
-        or table.ndim != 2
-        or not table.is_contiguous()
-        or current.shape[0] < num_reqs
-        or current.shape[1] < table.shape[1]
-        or any(t.device != indices.device for t in (snapshot, current, table, active, sources, anchors))
-        or any(t.ndim != 1 or not t.is_contiguous() for t in (active, sources, anchors))
-        or indices.shape[-1] != snapshot.shape[1] + window + indices.shape[1]
-    ):
-        return False
-    _prepare_c8_metadata_kernel[(batch, indices.shape[1])](
-        indices,
-        table,
-        snapshot,
-        current,
-        active,
-        sources,
-        anchors,
-        num_reqs,
-        indices.shape[1],
-        snapshot.shape[1],
-        window,
-        snapshot.stride(0),
-        snapshot.stride(1),
-        current.stride(0),
-        current.stride(1),
-        table.stride(0),
-        table.shape[1],
-        indices.shape[-1],
-        PREPARE_BLOCK,
-        num_warps=1,
-    )
-    return True
 
 
 def draft_quant_config(config):
@@ -553,7 +450,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
     def _prepare_layer_metadata(self, snapshot, current, table, indices, num_reqs, batch):
         window = self.model.config.context_local_window or 0
         if num_reqs and self.device.type == "npu":
-            if try_prepare_c8_metadata(
+            if try_prepare_draft_c8_metadata(
                 snapshot,
                 current,
                 table,
