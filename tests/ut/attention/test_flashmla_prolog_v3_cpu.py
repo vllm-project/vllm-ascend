@@ -5,7 +5,8 @@
 import ast
 from pathlib import Path
 from types import MethodType, SimpleNamespace
-from unittest.mock import Mock
+from unittest import TestCase
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -539,3 +540,105 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
     torch.testing.assert_close(history[0, 1, 0].float(), torch.cat((torch.full((512,), 2.0), torch.full((64,), 4.0))))
     torch.testing.assert_close(history[1, 0, 0].float(), torch.cat((torch.full((512,), 4.0), torch.full((64,), 5.0))))
     torch.testing.assert_close(history[0, 0, 0].float(), torch.full((576,), -8.0))
+
+
+def contiguous_writer_impl(quantized=True):
+    npu = SimpleNamespace(npu_kv_rmsnorm_rope_cache=Mock())
+    scope = {"torch": torch, "torch_npu": npu}
+    impl = SimpleNamespace(
+        use_quant_flashmla=False,
+        use_pcp=False,
+        use_mla_rope=True,
+        support_fp8_attention=True,
+        fa_quant_layer=quantized,
+        enable_kv_nz=False,
+        _quant_flashmla_writer_scales=None,
+        _flashmla_writer_buffers=None,
+        fak_descale_reciprocal=torch.tensor([4.0]),
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        num_kv_heads=1,
+        dtype=torch.float8_e4m3fn if quantized else torch.bfloat16,
+        W_UV=torch.empty(1),
+        kv_a_layernorm=SimpleNamespace(weight=torch.ones(512), variance_epsilon=1e-5),
+        _uses_strided_kv_adapter=lambda: False,
+        vllm_config=SimpleNamespace(),
+        _npu=npu,
+    )
+    for name in ("_prepare_fp8_kv_writer_scales", "_load_fa_quant_scales", "exec_kv_prefill", "exec_kv_decode"):
+        setattr(impl, name, MethodType(load(MLA, name, scope, "AscendMLAImpl"), impl))
+    return impl
+
+
+class TestContiguousFP8KVWriter(TestCase):
+    def test_scales_are_prepared_without_flashmla_and_refreshed_in_place(self):
+        impl = contiguous_writer_impl()
+        impl.use_quant_flashmla = False
+        impl.use_pcp = True
+        impl.support_fp8_attention = True
+        impl.layer_name = "draft.attn"
+        layer = SimpleNamespace(
+            quant_kscale=torch.ones(1),
+            fak_descale_float=torch.tensor([0.25]),
+            fak_descale_reciprocal=torch.tensor([4.0]),
+        )
+        impl.vllm_config.compilation_config = SimpleNamespace(static_forward_context={impl.layer_name: layer})
+        impl._load_fa_quant_scales()
+        rope_scale, latent_scale = impl._quant_flashmla_writer_scales
+        addresses = rope_scale.data_ptr(), latent_scale.data_ptr()
+        torch.testing.assert_close(rope_scale, torch.ones(impl.qk_rope_head_dim))
+        torch.testing.assert_close(latent_scale, torch.full((impl.kv_lora_rank,), 4.0))
+        self.assertTrue(rope_scale.is_contiguous() and latent_scale.is_contiguous())
+        self.assertIsNone(impl._flashmla_writer_buffers)
+        layer.fak_descale_reciprocal = torch.tensor([8.0])
+        impl._load_fa_quant_scales()
+        self.assertEqual(addresses, tuple(x.data_ptr() for x in impl._quant_flashmla_writer_scales))
+        torch.testing.assert_close(latent_scale, torch.full((impl.kv_lora_rank,), 8.0))
+        impl.fak_descale_reciprocal = torch.ones(2)
+        with self.assertRaisesRegex(ValueError, "single per-tensor"):
+            impl._prepare_fp8_kv_writer_scales()
+
+    def test_contiguous_prefill_and_decode_pass_both_scales(self):
+        # PCP cannot select QuantFlashMLA, but still writes FP8 MLA KV.
+        for quantized in (True, False):
+            for mode in ("prefill", "decode", "decode_current"):
+                with self.subTest(quantized=quantized, mode=mode):
+                    impl = contiguous_writer_impl(quantized)
+                    impl.use_quant_flashmla = False
+                    impl.use_pcp = False
+                    impl.use_mla_rope = True
+                    impl.support_fp8_attention = True
+                    impl.fa_quant_layer = quantized
+                    impl.enable_kv_nz = False
+                    impl._uses_strided_kv_adapter = lambda: False
+                    if quantized:
+                        impl._prepare_fp8_kv_writer_scales()
+                        expected_rope_scale, expected_latent_scale = impl._quant_flashmla_writer_scales
+                    else:
+                        expected_rope_scale = expected_latent_scale = None
+                    cache = (
+                        torch.empty(1, 128, 1, impl.kv_lora_rank, dtype=impl.dtype),
+                        torch.empty(1, 128, 1, impl.qk_rope_head_dim, dtype=impl.dtype),
+                    )
+                    current_rope = torch.empty(1, 1, impl.qk_rope_head_dim, dtype=torch.bfloat16)
+                    current_latent = torch.empty(1, 1, impl.kv_lora_rank, dtype=torch.bfloat16)
+                    inputs = (
+                        torch.zeros(1, impl.kv_lora_rank + impl.qk_rope_head_dim, dtype=torch.bfloat16),
+                        torch.ones(1, 1, 1, impl.qk_rope_head_dim),
+                        torch.zeros(1, 1, 1, impl.qk_rope_head_dim),
+                        cache,
+                        torch.zeros(1, dtype=torch.int64),
+                    )
+                    result = (cache[1], cache[0], current_rope, current_latent)
+                    with patch.object(impl._npu, "npu_kv_rmsnorm_rope_cache", return_value=result) as writer:
+                        if mode == "prefill":
+                            returned = impl.exec_kv_prefill(*inputs)
+                            self.assertIs(returned[0], current_rope)
+                            self.assertIs(returned[1], current_latent)
+                        else:
+                            returned = impl.exec_kv_decode(*inputs, return_current_kv=mode == "decode_current")
+                            self.assertIs(returned[0], cache[1])
+                            self.assertIs(returned[1], cache[0])
+                            self.assertEqual(len(returned), 4 if mode == "decode_current" else 2)
+                    self.assertIs(writer.call_args.kwargs["k_rope_scale"], expected_rope_scale)
+                    self.assertIs(writer.call_args.kwargs["c_kv_scale"], expected_latent_scale)

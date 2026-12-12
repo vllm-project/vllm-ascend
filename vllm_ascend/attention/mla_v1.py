@@ -1474,19 +1474,7 @@ class AscendMLAImpl(MLAAttentionImpl):
     def _prepare_flashmla_writer_buffers(self) -> None:
         """Keep a bounded dense PROLOG workspace alive across graph replay."""
         if self.use_quant_flashmla:
-            if self.fak_descale_reciprocal.numel() != 1:
-                raise ValueError("QuantFlashMLA requires a single per-tensor latent KV scale")
-            if self._quant_flashmla_writer_scales is None:
-                self._quant_flashmla_writer_scales = (
-                    torch.ones(self.qk_rope_head_dim, dtype=torch.float32, device=self.W_UV.device),
-                    torch.empty(self.kv_lora_rank, dtype=torch.float32, device=self.W_UV.device),
-                )
-            # Refresh in place on weight reload, before the workspace early return.
-            # The writer ABI requires dense per-channel scale vectors, while
-            # QuantFlashMLA uses one calibrated per-tensor latent KV scale.
-            self._quant_flashmla_writer_scales[1].copy_(
-                self.fak_descale_reciprocal.reshape(1).expand(self.kv_lora_rank)
-            )
+            self._prepare_fp8_kv_writer_scales()
         if self._flashmla_writer_buffers is not None:
             return
         capacity = self.vllm_config.scheduler_config.max_num_batched_tokens
@@ -1606,6 +1594,23 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.quant_kscale = layer.quant_kscale
         self.fak_descale_float = layer.fak_descale_float
         self.fak_descale_reciprocal = layer.fak_descale_reciprocal
+        if self.support_fp8_attention and self.qk_rope_head_dim > 0:
+            # PCP uses the contiguous writer without enabling QuantFlashMLA.
+            self._prepare_fp8_kv_writer_scales()
+
+    def _prepare_fp8_kv_writer_scales(self) -> None:
+        """Prepare dense writer scales independently of the attention backend."""
+        if self.fak_descale_reciprocal.numel() != 1:
+            raise ValueError("FP8 MLA KV writer requires a single per-tensor latent KV scale")
+        if self._quant_flashmla_writer_scales is None:
+            self._quant_flashmla_writer_scales = (
+                torch.ones(self.qk_rope_head_dim, dtype=torch.float32, device=self.W_UV.device),
+                torch.empty(self.kv_lora_rank, dtype=torch.float32, device=self.W_UV.device),
+            )
+        # The CANN ABI requires both dense per-channel vectors. RoPE remains
+        # unscaled; the latent vector broadcasts the calibrated per-tensor scale.
+        # Refresh in place on reload so graph-captured addresses remain valid.
+        self._quant_flashmla_writer_scales[1].copy_(self.fak_descale_reciprocal.reshape(1).expand(self.kv_lora_rank))
 
     def _process_weights_for_fused(self, act_dtype: torch.dtype):
         if self.fa_quant_layer:
@@ -2107,9 +2112,11 @@ class AscendMLAImpl(MLAAttentionImpl):
                 return kv_cache[1], kv_cache[0], *result
             return result
         cache_mode = "PA_NZ" if self.enable_kv_nz else "PA"
+        k_rope_scale = None
         c_kv_scale = None
         if self.support_fp8_attention and self.fa_quant_layer:
-            c_kv_scale = self.fak_descale_reciprocal
+            assert self._quant_flashmla_writer_scales is not None
+            k_rope_scale, c_kv_scale = self._quant_flashmla_writer_scales
         k_pe, k_nope, current_k_pe, current_k_nope = torch_npu.npu_kv_rmsnorm_rope_cache(
             kv_no_split,
             self.kv_a_layernorm.weight,  # type: ignore[union-attr]
@@ -2118,6 +2125,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             slots.to(torch.int64),
             kv_cache[1],
             kv_cache[0],
+            k_rope_scale=k_rope_scale,
             c_kv_scale=c_kv_scale,
             epsilon=self.kv_a_layernorm.variance_epsilon,  # type: ignore[union-attr]
             cache_mode=cache_mode,
@@ -3064,9 +3072,11 @@ class AscendMLAImpl(MLAAttentionImpl):
                 )
             else:
                 cache_mode = "PA"
+                k_rope_scale = None
                 c_kv_scale = None
                 if self.support_fp8_attention and self.fa_quant_layer:
-                    c_kv_scale = self.fak_descale_reciprocal
+                    assert self._quant_flashmla_writer_scales is not None
+                    k_rope_scale, c_kv_scale = self._quant_flashmla_writer_scales
                 _, _, k_pe, k_nope = torch_npu.npu_kv_rmsnorm_rope_cache(
                     kv_no_split,
                     self.kv_a_layernorm.weight,  # type: ignore[union-attr]
@@ -3075,6 +3085,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                     slots.to(torch.int64),
                     kv_cache[1],
                     kv_cache[0],
+                    k_rope_scale=k_rope_scale,
                     c_kv_scale=c_kv_scale,
                     epsilon=self.kv_a_layernorm.variance_epsilon,  # type: ignore[union-attr]
                     cache_mode=cache_mode,

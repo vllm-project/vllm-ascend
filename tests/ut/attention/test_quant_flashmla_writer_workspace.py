@@ -16,7 +16,7 @@ MANAGER_BLOCK_SIZES = (16, 32, 128, 6144)
 
 
 def _impl(manager_block_size, capacity, quant=True):
-    return SimpleNamespace(
+    impl = SimpleNamespace(
         use_quant_flashmla=quant,
         _quant_flashmla_writer_scales=None,
         _flashmla_writer_buffers=None,
@@ -33,6 +33,8 @@ def _impl(manager_block_size, capacity, quant=True):
             cache_config=SimpleNamespace(block_size=manager_block_size),
         ),
     )
+    impl._prepare_fp8_kv_writer_scales = MethodType(AscendMLAImpl._prepare_fp8_kv_writer_scales, impl)
+    return impl
 
 
 @pytest.mark.parametrize("manager_block_size", MANAGER_BLOCK_SIZES)
