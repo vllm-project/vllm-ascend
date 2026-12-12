@@ -11,6 +11,8 @@ from vllm.platforms import current_platform
 
 from vllm_ascend.utils import speculator_uses_target_hidden_states
 
+_ROPE_RUNTIME_VIEW_CACHE_SIZE = 2
+
 
 class RopeGlobalState:
     def __init__(self):
@@ -18,6 +20,10 @@ class RopeGlobalState:
         self.flashmla_rope_cache: dict[str, torch.Tensor] = {}
         self.runtime_buffer: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
         self.spec_runtime_buffer: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
+        self.runtime_views: dict[
+            tuple[str, str, int | None],
+            tuple[torch.Tensor, torch.Tensor, dict[int, tuple[torch.Tensor, torch.Tensor]]],
+        ] = {}
         self.layer_info: dict[str, tuple[str, list[str]]] = {}
         self.registry_summary: dict[str, set] = {}
 
@@ -156,7 +162,22 @@ def get_cos_and_sin_dsa(
                     continue
 
                 buf_cos, buf_sin = group_buffers
+                if draft_index is not None:
+                    buf_cos, buf_sin = buf_cos[draft_index - 1], buf_sin[draft_index - 1]
                 num_tokens = pos_tensor.size(0)
+                view_key = (config_key, group_name, draft_index)
+                cached = _ROPE_STATE.runtime_views.get(view_key)
+                if cached is None or cached[0] is not buf_cos or cached[1] is not buf_sin:
+                    cached = (buf_cos, buf_sin, {})
+                    _ROPE_STATE.runtime_views[view_key] = cached
+                views_by_size = cached[2]
+                views = views_by_size.get(num_tokens)
+                if views is None:
+                    # Target and draft can alternate between two row counts.
+                    if len(views_by_size) == _ROPE_RUNTIME_VIEW_CACHE_SIZE:
+                        del views_by_size[next(iter(views_by_size))]
+                    views = (buf_cos[:num_tokens], buf_sin[:num_tokens])
+                    views_by_size[num_tokens] = views
 
                 # This is semantically equivalent to the previous
                 # `full_rope_cos[pos_tensor] / full_rope_sin[pos_tensor]`
@@ -172,18 +193,9 @@ def get_cos_and_sin_dsa(
                 gather_idx = (
                     pos_tensor.to(torch.long).reshape(-1, 1, 1, 1).expand(num_tokens, 1, 1, full_rope_cos.size(-1))
                 )
-                if draft_index is None:
-                    torch.gather(full_rope_cos, 0, gather_idx, out=buf_cos[:num_tokens])
-                    torch.gather(full_rope_sin, 0, gather_idx, out=buf_sin[:num_tokens])
-
-                    batch_result[config_key][group_name] = (buf_cos[:num_tokens], buf_sin[:num_tokens])
-                else:
-                    torch.gather(full_rope_cos, 0, gather_idx, out=buf_cos[draft_index - 1][:num_tokens])
-                    torch.gather(full_rope_sin, 0, gather_idx, out=buf_sin[draft_index - 1][:num_tokens])
-                    batch_result[config_key][group_name] = (
-                        buf_cos[draft_index - 1][:num_tokens],
-                        buf_sin[draft_index - 1][:num_tokens],
-                    )
+                torch.gather(full_rope_cos, 0, gather_idx, out=views[0])
+                torch.gather(full_rope_sin, 0, gather_idx, out=views[1])
+                batch_result[config_key][group_name] = views
             else:
                 curr_cos = full_rope_cos[pos_tensor]
                 curr_sin = full_rope_sin[pos_tensor]

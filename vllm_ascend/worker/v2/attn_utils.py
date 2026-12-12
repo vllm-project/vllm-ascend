@@ -434,7 +434,7 @@ def build_attn_metadata(
             # FIA accuracy by overstating individual KV sequence lengths.
             seq_lens_np = np.full(num_reqs, max_seq_len, dtype=np.int32)
 
-    seq_lens_cpu = torch.from_numpy(seq_lens_np)[:num_reqs]
+    seq_lens_cpu = torch.from_numpy(seq_lens_np[:num_reqs])
     if seq_lens_cpu_upper_bound is None:
         # seq_lens_cpu is already an upper bound (possibly exact), so reuse it
         # when no separate CPU upper bound was supplied.
@@ -476,6 +476,8 @@ def build_attn_metadata(
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[Hashable, Any] = {}
     flashmla_swa_groups: list[SWAGroup] = []
+    reuse_decode_views = full_graph_mode and not for_cudagraph_capture and pcp_context is None
+    active_seq_lens = seq_lens if seq_lens.shape[0] == num_reqs else seq_lens[:num_reqs]
     kv_cache_groups = kv_cache_config.kv_cache_groups
     batch_tq_slots = uses_turboquant_groups(kv_cache_groups)
     formatted_slot_mappings = None
@@ -516,7 +518,12 @@ def build_attn_metadata(
         if not attn_groups[i]:
             continue
         block_table = block_tables[i]
-        slot_mapping = slot_mappings[i]
+        group_builder = attn_groups[i][0].get_metadata_builder(0) if reuse_decode_views else None
+        slot_mapping = (
+            group_builder.get_decode_group_slots(slot_mappings, i)
+            if isinstance(group_builder, AscendDSAV41MetadataBuilder)
+            else slot_mappings[i]
+        )
         # Hybrid drafters can configure causality per KV cache group.
         group_causal = causal if isinstance(causal, bool) else causal.get(i, True)
         common_v41_metadata: dict[Hashable, Any] = {}
@@ -536,7 +543,7 @@ def build_attn_metadata(
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens_cpu=seq_lens_cpu,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-            seq_lens=seq_lens[:num_reqs],
+            seq_lens=active_seq_lens,
             num_reqs=num_reqs,
             num_computed_tokens_cpu=num_computed_tokens_cpu,
             num_actual_tokens=num_actual_tokens,
@@ -634,6 +641,7 @@ def build_attn_metadata(
                 attn_metadata_extra_kwargs.update(
                     num_actual_reqs=num_actual_reqs,
                     skip_ring_state_update=skip_ring_state_update,
+                    reuse_decode_views=reuse_decode_views,
                     common_v41_metadata=common_v41_metadata,
                     common_v41_batch_metadata=common_v41_batch_metadata,
                     flashmla_swa_groups=flashmla_swa_groups
