@@ -169,3 +169,96 @@ def test_grouped_matmul_swiglu_quant_kernel():
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+def _make_counts(e: int, m: int, mode: str) -> torch.Tensor:
+    if mode in ("spread", "padded"):
+        return torch.bincount(torch.arange(min(45, m) if mode == "padded" else m) % e, minlength=e).to(torch.int64)
+    counts = torch.zeros(e, dtype=torch.int64)
+    if mode == "single_expert":
+        counts[e // 2] = m
+    return counts
+
+
+def _prepare_v2_inputs(e: int, m: int, k: int, n: int):
+    torch.manual_seed(143 + m)
+    x_cpu = torch.randint(-5, 5, (m, k), dtype=torch.int8)
+    w_cpu = torch.randint(-5, 5, (e, k, n), dtype=torch.int8)
+    w_scale_cpu = torch.empty((e, n), dtype=torch.float32).uniform_(0.05, 0.2)
+    x_scale_cpu = torch.empty(m, dtype=torch.float32).uniform_(0.1, 1.0)
+    bias_cpu = torch.empty((e, n), dtype=torch.float32).uniform_(-1.0, 1.0)
+    packed = torch.bitwise_or(torch.bitwise_left_shift(w_cpu[..., 1::2], 4), w_cpu[..., ::2] & 0x0F).contiguous()
+    w_npu = torch_npu.npu_format_cast(packed.npu(), 29).view(torch.int32).contiguous()
+    w_scale_npu = torch.from_numpy(w_scale_cpu.numpy().view(np.uint32).astype(np.int64)).npu()
+    cpu = (x_cpu, w_cpu, w_scale_cpu, x_scale_cpu, bias_cpu)
+    npu_kw = dict(
+        x=x_cpu.npu(),
+        weight=[w_npu],
+        weight_scale=[w_scale_npu],
+        x_scale=x_scale_cpu.npu(),
+        weight_assist_matrix=[bias_cpu.npu()],
+        dequant_mode=0,
+    )
+    return cpu, npu_kw
+
+
+def _check_v2(out_pair, cpu, counts: torch.Tensor) -> None:
+    out, out_scale = out_pair
+    m, n = cpu[0].shape[0], cpu[1].shape[2]
+    assert out.shape == (m, n // 2) and out_scale.shape == (m,)
+    valid = int(counts.sum().item())
+    if valid == 0:
+        torch.npu.synchronize()
+        return
+    x_cpu, w_cpu, w_scale_cpu, x_scale_cpu, bias_cpu = cpu
+    golden_out, golden_scale = gmm_swiglu_quant_golden_a8_w4(
+        x_cpu, w_cpu, w_scale_cpu, x_scale_cpu, bias_cpu, counts.cumsum(0)
+    )
+    torch.testing.assert_close(out[:valid].cpu(), golden_out[:valid], atol=1, rtol=0.005)
+    torch.testing.assert_close(out_scale[:valid].cpu(), golden_scale[:valid], atol=1e-4, rtol=0.005)
+
+
+_A2_A3_SKIP = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="A8W4 MSD grouped_matmul_swiglu_quant_v2 requires Ascend A2/A3",
+)
+
+
+@_A2_A3_SKIP
+@pytest.mark.parametrize(
+    ("m", "gl_type", "mode"),
+    [
+        (8, 1, "spread"),
+        (16, 1, "spread"),
+        (32, 1, "spread"),
+        (64, 1, "spread"),
+        (16, 1, "single_expert"),
+        (16, 0, "zero"),
+        (16, 1, "zero"),
+        (64, 1, "padded"),
+    ],
+)
+@torch.inference_mode()
+def test_grouped_matmul_swiglu_quant_v2_small_m(m: int, gl_type: int, mode: str):
+    cpu, npu_kw = _prepare_v2_inputs(16, m, 512, 512)
+    counts = _make_counts(16, m, mode)
+    gl = (counts.cumsum(0) if gl_type == 0 else counts).npu()
+    out_pair = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(**npu_kw, group_list=gl, group_list_type=gl_type)
+    _check_v2(out_pair, cpu, counts)
+
+
+@_A2_A3_SKIP
+@torch.inference_mode()
+def test_grouped_matmul_swiglu_quant_v2_small_m_npugraph():
+    cpu, npu_kw = _prepare_v2_inputs(16, 64, 512, 512)
+    group_list = _make_counts(16, 64, "spread").npu()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        captured = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(
+            **npu_kw, group_list=group_list, group_list_type=1
+        )
+    for mode in ("spread", "single_expert", "padded", "zero"):
+        counts = _make_counts(16, 64, mode)
+        group_list.copy_(counts.npu())
+        graph.replay()
+        _check_v2(captured, cpu, counts)
