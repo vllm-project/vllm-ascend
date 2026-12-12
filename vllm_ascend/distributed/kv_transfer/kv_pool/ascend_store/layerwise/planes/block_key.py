@@ -271,6 +271,12 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             )
             load_masks = None if resident_prefix else worker._compute_reachable_load_masks(request, cached_tokens)
             for group in worker.cacheable_group_ids:
+                if group not in worker.group_num_layers:
+                    raise RuntimeError(f"Mooncake layerwise: missing group_num_layers entry for cache group {group}")
+                if worker.group_num_layers[group] == 0:
+                    # PP projects global groups onto this stage; empty groups
+                    # have no local cache object to save or load.
+                    continue
                 # Skip private rings before deriving token hashes: their physical
                 # capacity need not even be divisible by the hash block size.
                 block_size = worker.grouped_block_size[group]
