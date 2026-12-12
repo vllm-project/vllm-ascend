@@ -22,6 +22,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import GlobalTE
 
 
 def make_facade() -> MooncakeBaseConnector:
@@ -159,6 +160,42 @@ def test_connector_selects_implementation_by_role(connector_cls, prefix, extra) 
     worker_cls.assert_called_once_with(config, "engine", kv_cache_config)
     scheduler_connector.shutdown()
     scheduler_cls.return_value.shutdown.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("role", "extra", "expected_unregistrations"),
+    [
+        ("kv_producer", {}, 1),
+        ("kv_consumer", {}, 0),
+        ("kv_producer", {"transfer_backend": "memfabric"}, 0),
+    ],
+)
+def test_pull_worker_shutdown_unregisters_direct_producer_once(
+    role, extra, expected_unregistrations, monkeypatch
+) -> None:
+    transfer = GlobalTE()
+    engine = MagicMock()
+    engine.register_memory.return_value = 0
+    engine.unregister_memory.return_value = 0
+    transfer.transfer_engine = engine
+    transfer.register_buffer([0x10000000], [0x1400000])
+    monkeypatch.setattr(connector_module, "global_te", transfer)
+
+    connector = MooncakePullConnector.__new__(MooncakePullConnector)
+    connector.connector_scheduler = None
+    connector.connector_worker = MagicMock()
+    connector.kv_transfer_config = KVTransferConfig(
+        kv_connector="MooncakeConnectorV2",
+        kv_role=role,
+        kv_connector_extra_config=extra,
+    )
+
+    connector.shutdown()
+    connector.shutdown()
+
+    assert engine.unregister_memory.call_count == expected_unregistrations
+    if expected_unregistrations:
+        engine.unregister_memory.assert_called_once_with(0x10000000)
 
 
 @pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer"])

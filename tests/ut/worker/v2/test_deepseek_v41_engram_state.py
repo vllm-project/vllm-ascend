@@ -129,11 +129,16 @@ def test_capture_discards_pending_lookup_and_resets_history(state):
     assert result["lookback_token_ids"] is state.lookback_token_ids
 
 
-def test_model_selects_ascend_state():
+@pytest.mark.parametrize("encoder_only_prefill", [False, True])
+def test_model_selects_ascend_state(encoder_only_prefill):
+    from vllm_ascend.models.deepseek_v41.cache_only_prefill import DeepseekV41CacheOnlyModelState
     from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41LLMForCausalLM
 
     model = AscendDeepseekV41LLMForCausalLM.__new__(AscendDeepseekV41LLMForCausalLM)
-    assert model.get_model_state_cls() is deepseek_v41.EngramModelState
+    torch.nn.Module.__init__(model)
+    model.model = SimpleNamespace(_encoder_only_prefill=encoder_only_prefill)
+    expected = DeepseekV41CacheOnlyModelState if encoder_only_prefill else deepseek_v41.EngramModelState
+    assert model.get_model_state_cls() is expected
 
 
 def test_eager_hook_forwards_lookup_events(state):

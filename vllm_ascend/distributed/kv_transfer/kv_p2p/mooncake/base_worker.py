@@ -576,6 +576,10 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             ):
                 raise ValueError(f"KV sharing layer {layer_name!r} must bind to the same cache as {target_name!r}.")
 
+    def _get_handshake_group_ids(self) -> frozenset[int] | None:
+        """Return the published KV group IDs, or None for the default full set."""
+        return None
+
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
@@ -604,6 +608,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         block_size_scales_per_layer: list[list[int]] = []
         indexer_replication_sizes: list[int] = []
         configured_layer_names: set[str] = set()
+        transfer_group_ids = self._get_handshake_group_ids()
 
         for tensor_config in self.kv_cache_config.kv_cache_tensors:
             for layer_name in get_kv_cache_tensor_layers(tensor_config):
@@ -617,6 +622,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     raise ValueError(f"No KV cache was registered for configured layer {layer_name!r}.")
 
                 configured_layer_names.add(layer_name)
+                group_index = self.layer_name_to_group_index[layer_name]
+                if transfer_group_ids is not None and group_index not in transfer_group_ids:
+                    continue
                 # Foreign target layers alias scratch. Publish persistent owners
                 # only; MTP caches are absent from owners and remain replicated.
                 owner = self.kvpp_layer_owners.get(layer_name)
@@ -682,7 +690,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     # remains an ordinary DCP-sharded FA block.
                     layer_block_size *= spec.sfa_dcp_replicated_indexer_size
                 layer_block_sizes.append(layer_block_size)
-                group_indices.append(self.layer_name_to_group_index[layer_name])
+                group_indices.append(group_index)
                 kv_caches_base_addr.append(base_addrs)
                 block_strides_per_layer.append(block_strides)
                 block_lens_per_layer.append(block_lens)

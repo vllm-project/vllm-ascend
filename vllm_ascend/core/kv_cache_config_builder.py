@@ -70,7 +70,9 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     is_deepseek_v41_cache,
     make_cache_groups,
     place_deepseek_v41_cache,
+    select_encoder_only_transfer_groups,
 )
+from vllm_ascend.models.deepseek_v41.encoder_only_config import uses_dsv41_encoder_only_handoff
 from vllm_ascend.models.glm5next.cache_config import (
     _get_glm5_next_cache_layout,
     get_glm5_next_kv_cache_config,
@@ -137,6 +139,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
 
+        if uses_dsv41_encoder_only_handoff(vllm_config):
+            select_encoder_only_transfer_groups(groups, vllm_config.model_config.hf_text_config.kv_source_layer_ids)
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
         return groups

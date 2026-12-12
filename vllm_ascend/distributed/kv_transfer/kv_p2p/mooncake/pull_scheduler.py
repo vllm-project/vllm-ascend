@@ -662,16 +662,14 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             params["do_remote_prefill"] = False
             return False, None
 
-        if (
-            params is None
-            or not params.get("do_remote_decode")
-            or request.status != RequestStatus.FINISHED_LENGTH_CAPPED
-        ):
+        if params is None or not params.get("do_remote_decode"):
             return False, None
 
-        prompt_token_ids = request.prompt_token_ids or []
-        prompt_len = len(prompt_token_ids)
-        computed_block_ids = self._get_transfer_block_ids(block_ids, prompt_len)
+        transfer = self._get_completed_prefill(request, block_ids)
+        if transfer is None:
+            return False, None
+        computed_block_ids, prompt_len, extra_params = transfer
+
         num_computed_blocks = sum(len(group_block_ids) for group_block_ids in computed_block_ids)
         delay_free_blocks = num_computed_blocks > 0
         if delay_free_blocks:
@@ -686,7 +684,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                 raise RuntimeError("Mooncake scheduler metadata has not been initialized")
             self._sending_thread.add_delayed_request(request.request_id)
 
-        return delay_free_blocks, {
+        handoff: dict[str, Any] = {
             "do_remote_prefill": True,
             "do_remote_decode": False,
             "remote_block_ids": computed_block_ids,
@@ -696,8 +694,21 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             "remote_host": self.side_channel_host,
             "remote_port": self.side_channel_port,
             "remote_kv_lease_duration": self._kv_lease_duration,
-            "last_token_id": request.output_token_ids[-1],
+            **extra_params,
         }
+        return delay_free_blocks, handoff
+
+    def _get_completed_prefill(
+        self, request: "Request", block_ids: BlockIds
+    ) -> tuple[BlockIds, int, dict[str, Any]] | None:
+        if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
+            return None
+        prompt_len = len(request.prompt_token_ids or [])
+        return (
+            self._get_transfer_block_ids(block_ids, prompt_len),
+            prompt_len,
+            {"last_token_id": request.output_token_ids[-1]},
+        )
 
     def update_connector_output(
         self,

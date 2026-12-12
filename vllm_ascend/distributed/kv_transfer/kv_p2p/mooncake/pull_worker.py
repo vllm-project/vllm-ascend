@@ -731,6 +731,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
 
         return future_to_task, submission_error
 
+    def _get_transfer_end_token(self, request_metadata: ReqMeta) -> int | None:
+        """Return the exclusive token boundary for an explicit prefix transfer."""
+        return None
+
     def _build_transfer_block_buckets(
         self,
         remote_metadata: MooncakePPTransferMetadata,
@@ -768,6 +772,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         for selection_index, (request_id, request_metadata) in enumerate(
             requests.items(), start=selection_index_offset
         ):
+            transfer_end_token = self._get_transfer_end_token(request_metadata)
             request_block_ids_by_spec = transfer_block_ids_by_spec.setdefault(request_id, {})
             for local_layer_index, remote_layer_index in layer_pairs:
                 spec_index = self.spec_indices[local_layer_index]
@@ -828,6 +833,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         remote_metadata.cp_kv_cache_interleave_size,
                         local_dcp_size,
                         remote_metadata.indexer_replication_sizes[remote_layer_index],
+                        transfer_end_token=transfer_end_token,
                     )
                     request_block_ids_by_spec[cache_key] = transfer_block_ids
 
@@ -877,6 +883,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_interleave_size: int,
         local_dcp_size: int | None = None,
         remote_indexer_replication_size: int = 1,
+        *,
+        transfer_end_token: int | None = None,
     ) -> list[tuple[int, list[int], list[int]]]:
         """Pair remote TP ranks with local and remote kernel block IDs."""
         if local_dcp_size is None:
@@ -958,7 +966,11 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                             f"interleave={interleave}, page_size={page_size}"
                         )
 
-                end_token = min(local_num_prompt_tokens - 1, remote_num_prompt_tokens)
+                end_token = (
+                    transfer_end_token
+                    if transfer_end_token is not None
+                    else min(local_num_prompt_tokens - 1, remote_num_prompt_tokens)
+                )
                 if end_token <= num_computed_tokens:
                     return []
                 start_token = num_computed_tokens // kernel_block_size * kernel_block_size
@@ -1014,11 +1026,21 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         for rank, (local_ids, remote_ids) in block_ids_by_remote_dcp_rank.items()
                     )
                 return transfer_block_ids
-            local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
             remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
             kernel_block_size = local_block_size // local_block_size_scale
             remote_start_block_idx = num_computed_tokens // kernel_block_size
-            remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
+            if transfer_end_token is None:
+                local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
+                remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
+            else:
+                # The two block tables are indexed by absolute prompt position.
+                # Core can accept less than P advertised after D-side alignment.
+                end_block_idx = transfer_end_token // kernel_block_size
+                local_kernel_block_ids = self._expand_block_ids(local_full_group_block_ids, local_block_size_scale)
+                if end_block_idx > min(len(local_kernel_block_ids), len(remote_kernel_block_ids)):
+                    raise ValueError("Mooncake block tables do not cover the accepted KV prefix.")
+                local_kernel_block_ids = local_kernel_block_ids[remote_start_block_idx:end_block_idx]
+                remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:end_block_idx]
         elif isinstance(spec, MambaSpec):
             local_kernel_block_ids = [local_group_block_ids[-spec.num_speculative_blocks - 1]]
             remote_kernel_block_ids = [remote_group_block_ids[-1]]

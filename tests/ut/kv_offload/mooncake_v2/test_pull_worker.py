@@ -19,6 +19,10 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pull_worker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.dsv41_encoder_only import (
+    DeepseekV41EncoderOnlyPullRecvingThread,
+    DeepseekV41EncoderOnlyPullWorker,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakeTransferMetadataGroups,
@@ -431,6 +435,34 @@ def test_compute_full_attention_blocks_skips_remote_prefix_and_balances_replica(
     )
 
     assert result == [(3, [10, 11], [21, 22])]
+
+
+@pytest.mark.parametrize(
+    ("dcp_size", "prompt_len", "num_external_tokens", "expected"),
+    [
+        (1, 81, 32, ("request", [12, 13], [22, 23])),
+        (1, 81, 16, ("request", [12], [22])),
+        (2, 64, 32, ("request", [13], [23])),
+    ],
+)
+def test_cache_only_maps_absolute_blocks_until_the_accepted_prefix(dcp_size, prompt_len, num_external_tokens, expected):
+    rank = dcp_size - 1
+    thread_cls = DeepseekV41EncoderOnlyPullWorker.receiving_thread_cls
+    assert thread_cls is DeepseekV41EncoderOnlyPullRecvingThread
+    thread = make_thread(thread_cls=thread_cls, tp_size=dcp_size, tp_rank=rank, dcp_size=dcp_size, dcp_rank=rank)
+    request = replace(
+        make_req_meta(local=([14],), remote=([20, 21, 22, 23, 24],)),
+        local_full_block_ids=([10, 11, 12, 13, 14],) if dcp_size == 1 else ([12, 13],),
+        local_num_prompt_tokens=prompt_len,
+        remote_num_prompt_tokens=prompt_len,
+        num_computed_tokens=32,
+        num_external_tokens=num_external_tokens,
+    )
+    buckets, request_ids = thread._build_transfer_block_buckets(
+        make_pp_metadata(), [(0, 0)], {(0, 0): [[0]]}, 1, 1, {"request": request}, {}
+    )
+    assert buckets == {(0, 0): {0: {(0, 0): [expected]}}}
+    assert request_ids == {(0, 0): {"request"}}
 
 
 @pytest.mark.parametrize(
@@ -1070,8 +1102,9 @@ def test_transfer_bucket_separates_same_spec_layers_with_different_tp_owners() -
         request_id: str,
         remote_tp_rank_groups: list[list[int]],
         *args: object,
+        transfer_end_token: int | None = None,
     ) -> list[tuple[int, list[int], list[int]]]:
-        del request_id, args
+        del request_id, args, transfer_end_token
         return [(remote_tp_rank_groups[0][0], [10], [20])]
 
     thread._compute_group_block_ids = MagicMock(side_effect=compute_block_ids)  # type: ignore[method-assign]

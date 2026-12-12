@@ -40,6 +40,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.outputs import AsyncModelRunnerOutput
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -112,6 +113,7 @@ from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
 from vllm_ascend.observability.runtime_guard.hooks import (
+    runtime_guard_prefill_output,
     runtime_guard_sample_tokens,
     runtime_guard_step,
 )
@@ -183,6 +185,7 @@ class NPUModelRunner(GPUModelRunner):
     kv_connector: KVConnector
     max_num_reqs: int
     max_num_tokens: int
+    _returns_prefill_output: bool = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
@@ -405,6 +408,8 @@ class NPUModelRunner(GPUModelRunner):
             # memory profiling.
             join_nz_warm_thread()
 
+        self._returns_prefill_output = getattr(self.model_state, "returns_prefill_output", False) is True
+
         if self.is_pooling_model and not vllm_version_is("0.34.0"):
             from vllm.model_executor.models.transformers.pooling import (
                 ClassifierWithReshape,
@@ -456,6 +461,33 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.join_pending()
         return output
+
+    @runtime_guard_prefill_output
+    def _finish_prefill_output(self) -> AsyncModelRunnerOutput:
+        state = self.execute_model_state
+        if state is None:
+            raise RuntimeError("Returning a prefill output requires a pending execute_model_state.")
+        make_prefill_output = getattr(self.model_state, "make_prefill_output", None)
+        if make_prefill_output is None:
+            raise RuntimeError("A model state that returns prefill output must implement make_prefill_output().")
+        self.execute_model_state = None
+
+        input_batch = state.input_batch
+        self.postprocess_num_computed_tokens(input_batch)
+        self.model_state.postprocess_state(input_batch.idx_mapping, 0)
+        result = make_prefill_output(
+            input_batch.req_ids,
+            kv_connector_output=self.kv_connector.post_forward(state.finished_req_ids),
+            ec_connector_output=state.ec_connector_output,
+            cudagraph_stats=state.cudagraph_stats,
+        )
+        self.eplb.step(is_dummy=False, is_profile=False)
+        d2h_record_source_ready(self)
+        self._lmhead_pad_size = None
+        self._finalize_dump_data()
+        if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
+            mirror.join_pending()
+        return result
 
     def pool(self):
         output = super().pool()
@@ -558,6 +590,11 @@ class NPUModelRunner(GPUModelRunner):
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
+        if self._returns_prefill_output:
+            validate_connector = getattr(self.model_state, "validate_prefill_output_connector", None)
+            if validate_connector is not None:
+                transfer_group = get_kv_transfer_group() if has_kv_transfer_group() else None
+                validate_connector(transfer_group)
         # Match V1's physical buffer plan without mutating the scheduler's
         # logical cache configuration. Allocation must honor zero-stride aliases.
         kv_cache_config = deepcopy(kv_cache_config)
@@ -934,6 +971,10 @@ class NPUModelRunner(GPUModelRunner):
                 # finalize after sample_tokens(), including non-last PP ranks.
                 self._finalize_dump_data()
 
+        # A concrete result lets EngineCore skip its sample_tokens RPC. Dummy
+        # runs still need the pending state for the upstream _dummy_run caller.
+        if output is None and not dummy_run and not is_profile and self._returns_prefill_output:
+            return self._finish_prefill_output()
         return output
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:

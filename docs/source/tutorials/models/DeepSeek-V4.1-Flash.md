@@ -1425,6 +1425,36 @@ that includes that change to get the optimization with the same serving flags.
       INFO:     Application startup complete.
       ```
 
+    #### 5.2.1.6 A3 cache-only prefill {: #a3-cache-only-prefill }
+
+    Use the vLLM `v0.34.0` release and the same W4A8 checkpoint on both roles.
+    Add `"dsv41_encoder_only_prefill": true` to both `--additional-config`
+    objects. Keep dedicated `kv_producer` and `kv_consumer` roles with direct
+    `MooncakeConnectorV2` pull. Enable `--swa-bounded-replay`,
+    `--enable-prefix-caching` and the hybrid KV cache manager on both roles.
+
+    For a first run with one A3 host per role, start both launchers with
+    `--dp-size 16 --dp-size-local 16 --tp-size 1 --pcp-size 1 --pp-size 1`.
+    Keep expert parallelism and Engram CPU offload with DP shared memory.
+    For a TP4 producer on one 16-device A3 host, set
+    `--dp-size 4 --dp-size-local 4 --tp-size 4` on P.
+    Start P with `--enforce-eager`, DCP1, and omit the speculative configuration
+    on P. P can use `--async-scheduling`. For the initial check, use eager and
+    synchronous scheduling on D, omit its speculative and graph configurations,
+    and remove `recompute_scheduler_enable` so SWA replay stays enabled. Both roles can
+    start with `--block-size 128 --max-model-len 4096
+    --max-num-batched-tokens 1024 --max-num-seqs 2`.
+
+    Send a cold 513-token text prompt to P using `POST /v1/completions` with
+    `temperature=0`, `max_tokens=1`, and `stream=false`. Set `kv_transfer_params`
+    to `{"do_remote_decode": true, "cache_only": true}`. P should return zero
+    completion tokens and advertise a 512-token KV prefix.
+
+    Send the same prompt and generation settings to D using `POST /v1/completions`
+    with the `kv_transfer_params` from P's response. Check that D completes the
+    Mooncake receive and compare its first token ID with a separate D request
+    that computes the same prompt locally.
+
 === "A2 series"
 
     This example uses two Atlas 800 A2 servers: one Prefill server and one

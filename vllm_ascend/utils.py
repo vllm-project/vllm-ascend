@@ -1585,6 +1585,9 @@ def is_hif8_c8_kv_quant(vllm_config: VllmConfig) -> bool:
     return cache_config is not None and cache_config.cache_dtype == HIF8_C8_KV_CACHE_DTYPE
 
 
+_DSV41_ENCODER_ONLY_KV_BLOCK_SIZE = 64
+
+
 def refresh_block_size(vllm_config):
     """
     Refresh the block size in cache config.
@@ -1638,6 +1641,16 @@ def refresh_block_size(vllm_config):
         # Hybrid attention+mamba models rely on the model-specific sizing
         # logic rather than the generic platform default.
         return
+
+    if (
+        cache_config.block_size == _DSV41_ENCODER_ONLY_KV_BLOCK_SIZE
+        and getattr(cache_config, "user_specified_block_size", False)
+        and getattr(model_config, "architecture", None) == "DeepseekV41ForCausalLM"
+    ):
+        from vllm_ascend.models.deepseek_v41.encoder_only_config import uses_dsv41_encoder_only_handoff
+
+        if uses_dsv41_encoder_only_handoff(vllm_config):
+            return
 
     if cache_config.block_size != 128:
         if cache_config.enable_prefix_caching or scheduler_config.enable_chunked_prefill:

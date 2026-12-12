@@ -12,6 +12,7 @@ from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layer
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
+    resolve_bounded_replay,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
@@ -30,6 +31,7 @@ def build_v41_cache_specs(config: Any, vllm_config: Any, prefix: str = "model"):
     width = config.head_dim
     index_width = config.index_head_dim
     window = config.sliding_window
+    bounded_replay = resolve_bounded_replay(vllm_config, vllm_config.cache_config)
     specs = {}
     for role in build_layer_plan(config).layers:
         attn_prefix = f"{prefix}.layers.{role.layer_idx}.self_attn"
@@ -40,6 +42,7 @@ def build_v41_cache_specs(config: Any, vllm_config: Any, prefix: str = "model"):
             dtype=torch.bfloat16,
             sliding_window=window,
             model_version="deepseek_v41",
+            bounded_replay=bounded_replay,
         )
         if not role.is_kv_source:
             continue

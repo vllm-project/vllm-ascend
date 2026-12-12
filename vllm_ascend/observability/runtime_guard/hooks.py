@@ -60,9 +60,8 @@ def runtime_guard_step(execute_model_fn):
 
     - before the step body: ``begin_wave`` (config bus, wave arm, reap;
       no-op on non-last PP)
-    - ``finally``: ``end_of_wave(has_scheduled_tokens=False)`` on no-sample paths
-      (early return / exception / dummy wave) so last-PP lockstep collectives
-      can never be skipped.
+    - ``finally``: drain early returns, exceptions and dummy waves that did
+      not already produce a sampling or prefill output.
 
     Must be listed BELOW ``@torch.inference_mode()``.
     Production runners always ``bind``; UT shells built with ``__new__`` may
@@ -80,11 +79,18 @@ def runtime_guard_step(execute_model_fn):
         dummy_run = kwargs.get("dummy_run", args[1] if len(args) > 1 else False)
         has_scheduled_tokens = int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0) > 0
         guard.begin_wave(scheduler_output=scheduler_output, has_scheduled_tokens=has_scheduled_tokens)
+        prefill_output_completed = False
         try:
-            return execute_model_fn(self, scheduler_output, *args, **kwargs)
+            output = execute_model_fn(self, scheduler_output, *args, **kwargs)
+            # A direct prefill result has already closed the wave in its
+            # completion hook. A no-forward result is a plain ModelRunnerOutput.
+            prefill_output_completed = getattr(self, "_returns_prefill_output", False) and isinstance(
+                output, AsyncModelRunnerOutput
+            )
+            return output
         finally:
             # Collectives must stay lockstep — do not soft-fail this gate.
-            if dummy_run or self.execute_model_state is None:
+            if not prefill_output_completed and (dummy_run or self.execute_model_state is None):
                 guard.end_of_wave(has_scheduled_tokens=False)
 
     return wrapper
@@ -179,6 +185,28 @@ def _build_sample_phase_result(runner: Any, output: Any, input_batch: Any, finis
         req_ids_output_copy=req_ids,
         finished_req_ids=finished_req_ids,
     )
+
+
+def runtime_guard_prefill_output(finish_fn):
+    """Run the completion hooks for a prefill batch that produces no samples."""
+
+    @functools.wraps(finish_fn)
+    def wrapper(self):
+        guard = getattr(self, "runtime_guard", None)
+        if guard is None or guard.is_fully_off():
+            return finish_fn(self)
+
+        note_postprocess_sampled(self, None, None)
+        input_batch, finished_req_ids = _peek_sample_pre_state(self)
+
+        def complete() -> SamplePhaseResult:
+            output = finish_fn(self)
+            return _build_sample_phase_result(self, output, input_batch, finished_req_ids)
+
+        result = guard.run_sample_phase(sample_fn=complete, speculative_config=None, use_async=False)
+        return result.model_runner_output
+
+    return wrapper
 
 
 def runtime_guard_sample_tokens(sample_tokens_fn):

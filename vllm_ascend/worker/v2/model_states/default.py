@@ -82,6 +82,9 @@ if TYPE_CHECKING:
 class AscendModelState(DefaultModelState):
     """Model state for Ascend NPUs."""
 
+    # Opt in only if every real forward can complete without sampling. The
+    # state must provide make_prefill_output() for the runner to hand off.
+    returns_prefill_output: bool = False
     pcp_manager: "AscendPCPManager | None" = None
     pcp_context: "AscendPCPAttentionContext | None" = None
     kvpp_runtime: "KVPPRuntime | None" = None

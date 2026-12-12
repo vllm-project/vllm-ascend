@@ -14,17 +14,43 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import vllm.v1.engine.core as _engine_core_mod
-from vllm.v1.engine.core import EngineCoreProc
+from vllm.v1.engine.core import EngineCore, EngineCoreProc
 
 from vllm_ascend.ascend_config import init_ascend_config
+from vllm_ascend.models.deepseek_v41.encoder_only_config import (
+    is_dsv41_encoder_only_prefill,
+)
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceDPEngineCoreProc, _balance_scheduling_enabled
 from vllm_ascend.patch.platform.patch_dyntra_lb_core import DyntraLBDPEngineCoreProc, _get_dyntra_lb_config
 from vllm_ascend.patch.platform.patch_dyntra_lb_core import _print_rank_0 as dyntra_print_rank_0
 
+if TYPE_CHECKING:
+    from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest
+    from vllm.v1.request import Request
+
 _PATCHED = False
 
 _OriginalRunEngineCore = EngineCoreProc.run_engine_core
+_OriginalStepWithBatchQueue = EngineCore.step_with_batch_queue
+
+
+def _step_with_batch_queue(self: EngineCore) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
+    if not is_dsv41_encoder_only_prefill(self.vllm_config):
+        return _OriginalStepWithBatchQueue(self)
+
+    # Use Core's execute-only queue path. The producer's execute_model result
+    # already waits for KV readiness and contains all the output for this step.
+    was_pooling_model = self.is_pooling_model
+    self.is_pooling_model = True
+    try:
+        return _OriginalStepWithBatchQueue(self)
+    finally:
+        self.is_pooling_model = was_pooling_model
 
 
 def _patch_dp_engine_core_proc(vllm_config, dp_rank: int):
@@ -60,6 +86,7 @@ def _apply_patch() -> None:
     # 1. Patch EngineCore.__init__ by _apply_profiling_patches
     # 2. Patch class DPEngineCoreProc by _patch_dp_engine_core_proc
     EngineCoreProc.run_engine_core = staticmethod(_run_engine_core_patch_func)
+    EngineCore.step_with_batch_queue = _step_with_batch_queue
 
 
 _apply_patch()

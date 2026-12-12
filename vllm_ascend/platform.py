@@ -910,6 +910,10 @@ class NPUPlatform(Platform):
         _validate_initial_dcp_kv_interleave(vllm_config)
         _validate_sequence_parallelism(vllm_config)
 
+        from vllm_ascend.models.deepseek_v41.encoder_only_config import _configure_dsv41_encoder_only_handoff
+
+        _configure_dsv41_encoder_only_handoff(vllm_config, ascend_config)
+
         # 10.Set pytorch NPU allocator env (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
 
