@@ -20,9 +20,9 @@ class TestStartupDelay(unittest.TestCase):
         self.assertEqual(self.load_case().startup_delay_seconds, 0)
 
     def test_configured_delay_is_preserved(self):
-        self.assertEqual(self.load_case(startup_delay_seconds=600).startup_delay_seconds, 600)
+        self.assertEqual(self.load_case(startup_delay_seconds=3600).startup_delay_seconds, 3600)
 
     def test_invalid_delay_is_rejected(self):
-        for value in (-1, 0.5, "600", True, None):
+        for value in (-1, 0.5, "3600", True, None):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "non-negative integer"):
                 self.load_case(startup_delay_seconds=value)

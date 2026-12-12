@@ -1,7 +1,7 @@
 test_cases:
   - name: "GLM-5.3-W4A4C8-MTP-A5"
     model: "Eco-Tech/GLM-5.3-w4a4c8-mxfp4"
-    startup_delay_seconds: 600
+    startup_delay_seconds: 3600
     envs:
       ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
       ASCEND_GLOBAL_LOG_LEVEL: "1"
