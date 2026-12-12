@@ -80,10 +80,7 @@ from vllm_ascend.ascend_config import (
 )
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
-from vllm_ascend.attention.dsa_v41 import (
-    DeepseekV41CacheLayer,
-    scatter_cache_sk,
-)
+from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer, scatter_cache_sk
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -798,7 +795,12 @@ class V41PPCacheHandler(PPDependencyTransport):
         for source in sorted(set(incoming.cache_sources + outgoing.cache_sources)):
             ratio = config.compress_ratios[source]
             block_size = vllm_config.cache_config.block_size
-            long_spec = make_mla_cache_spec(block_size=block_size, head_size=config.head_dim, compress_ratio=ratio)
+            long_spec = make_mla_cache_spec(
+                block_size=block_size,
+                head_size=config.head_dim,
+                compress_ratio=ratio,
+                int8_long_kv=get_ascend_config().dsv41_int8_long_kv,
+            )
             index_spec = make_index_cache_spec(
                 block_size=block_size, head_size=config.index_head_dim, compress_ratio=ratio
             )
@@ -1060,6 +1062,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
                     block_size=block_size,
                     head_size=width,
                     compress_ratio=role.compress_ratio,
+                    int8_long_kv=get_ascend_config().dsv41_int8_long_kv,
                     use_flashmla=use_flashmla,
                 ),
             )

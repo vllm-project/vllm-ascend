@@ -7,9 +7,15 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
+from vllm.v1.worker.gpu.input_batch import set_dummy_context as _set_dummy_context
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_compat import get_group_layout
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.models.deepseek_v41.cache_config import (
+    dummy_ring_pages_per_group,
+    is_deepseek_v41_cache,
+)
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
@@ -34,6 +40,20 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
             get_ascend_config().enable_shared_expert_dp,
         )
     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
+
+
+def set_dummy_context(input_batch, block_tables, context_len, num_kv_blocks, max_model_len, input_block_tables=None):
+    ring_groups = getattr(block_tables, "v41_shared_ring_groups", ())
+    if ring_groups:
+        tables = block_tables.input_block_tables if input_block_tables is None else input_block_tables
+        attention_tables = [t[:, :0] if gid in ring_groups else t for gid, t in enumerate(tables)]
+        is_release = vllm_version_is("0.34.0")
+        pool_blocks = num_kv_blocks if is_release else num_kv_blocks[ring_groups[0]]
+        live = dummy_ring_pages_per_group(pool_blocks, input_batch.num_reqs, len(ring_groups))
+        read_blocks = pool_blocks - live * len(ring_groups)
+        num_kv_blocks = read_blocks if is_release else [read_blocks] * len(tables)
+        input_block_tables = attention_tables
+    return _set_dummy_context(input_batch, block_tables, context_len, num_kv_blocks, max_model_len, input_block_tables)
 
 
 # Adapted from vLLM ced6857afa GPUModelRunner.initialize_kv_cache.
@@ -154,6 +174,12 @@ def initialize_kv_cache(
         dcp_sharded=dcp_sharded,
         sliding_window_reach=sliding_window_reach,
     )
+    if is_deepseek_v41_cache(kv_cache_config.kv_cache_groups):
+        self.block_tables.v41_shared_ring_groups = tuple(
+            gid
+            for gid, group in enumerate(kv_cache_config.kv_cache_groups)
+            if is_circular_kv_cache_spec(get_group_layout(group))
+        )
     if self.pcp_manager is not None:
         self.pcp_manager.set_block_tables(self.block_tables)
     self.ubatch_runner = upstream.maybe_build_ubatch_runner(
@@ -275,6 +301,7 @@ def initialize_kv_cache(
             self.aux_output_connector.initialize_output_storage(kv_cache_config)
 
 
+upstream.set_dummy_context = set_dummy_context
 upstream.copy_kv_cache_blocks_inplace = copy_kv_cache_blocks_inplace
 
 upstream.dispatch_cg_and_sync_dp = dispatch_cg_and_sync_dp

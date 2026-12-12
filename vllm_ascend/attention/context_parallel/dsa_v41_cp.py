@@ -432,34 +432,26 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             hidden_restore_idx=hidden_restore_idx,
         )
 
-    def _build_local_common_attn_metadata(
+    def _local_slots(
         self,
-        pcp_context,
-        common_attn_metadata: AscendCommonAttentionMetadata,
-        cache_group_idx: int,
-        has_prefill: bool,
-    ) -> AscendCommonAttentionMetadata:
-        num_local_padded_tokens = common_attn_metadata.num_input_tokens
-        # Sharded decode owns different requests per rank, so it uses the same
-        # rank-local slot slice as prefill. Replicated decode writes every rank.
-        if has_prefill or self._is_decode_sharded:
-            gathered_slot_mapping = common_attn_metadata.slot_mapping
-            if pcp_context.global_batch.is_dummy:
-                gathered_slot_mapping.fill_(-1)
-            local_slot_mapping = gathered_slot_mapping.view(
-                self._pcp_world_size,
-                num_local_padded_tokens,
-            )[self._pcp_rank]
-        else:
-            # Decode tokens are replicated, so every rank must write its own
-            # SWA cache. The gathered mapping masks these writes off rank 0.
-            local_slot_mapping = pcp_context.global_slot_mappings[cache_group_idx]
-            if pcp_context.global_batch.is_dummy:
-                local_slot_mapping.fill_(-1)
-            assert local_slot_mapping.shape[0] == num_local_padded_tokens
-        return common_attn_metadata.replace(
-            slot_mapping=local_slot_mapping,
-        )
+        gathered: torch.Tensor,
+        global_slots: torch.Tensor,
+        local_tokens: int,
+        needs_global_metadata: bool,
+        is_dummy: bool,
+    ) -> torch.Tensor:
+        # Accept a single group or the whole [groups, tokens] matrix. Only
+        # the last axis is partitioned, including for strided padded views.
+        if needs_global_metadata:
+            if is_dummy:
+                gathered.fill_(-1)
+            return gathered.unflatten(-1, (self._pcp_world_size, local_tokens)).select(-2, self._pcp_rank)
+        # Replicated decode writes on every rank. The gathered view masks
+        # writes on ranks other than zero, so use scheduler-order slots.
+        if is_dummy:
+            global_slots.fill_(-1)
+        assert global_slots.shape[-1] == local_tokens
+        return global_slots
 
     def build(
         self,
@@ -498,12 +490,10 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         cached_signature = shared.setdefault("signature", signature)
         if cached_signature != signature:
             raise ValueError("V4.1 PCP metadata sharing requires matching batch signatures")
-        mode = shared.get("mode")
-        if mode is None:
-            has_prefill = has_requests_to_run_as_prefill(pcp_context.global_batch)
-            mode = (has_prefill, has_prefill or self._is_decode_sharded)
-            shared["mode"] = mode
-        has_prefill, needs_global_metadata = mode
+        needs_global_metadata = shared.get("needs_global_metadata")
+        if needs_global_metadata is None:
+            needs_global_metadata = self._is_decode_sharded or has_requests_to_run_as_prefill(pcp_context.global_batch)
+            shared["needs_global_metadata"] = needs_global_metadata
         self._global_builder.take_device_metadata_tasks()
 
         if needs_global_metadata:
@@ -533,9 +523,29 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                     causal=common_attn_metadata.causal,
                 )
 
-        local_common = self._build_local_common_attn_metadata(
-            pcp_context, common_attn_metadata, pcp_cache_group_idx, has_prefill
-        )
+        batch_swa = self._cache_kind == "swa" and "v41_group_slots" in kwargs
+        if batch_swa:
+            if "local_swa_slots" not in shared:
+                shared["local_swa_slots"] = self._local_slots(
+                    kwargs["v41_group_slots"][0],
+                    pcp_context.global_slot_mappings,
+                    common_attn_metadata.num_input_tokens,
+                    needs_global_metadata,
+                    pcp_context.global_batch.is_dummy,
+                )
+            local_slots = shared["local_swa_slots"]
+            local_mapping = local_slots[pcp_cache_group_idx]
+            kwargs["v41_group_slots"] = (local_slots, pcp_cache_group_idx)
+            kwargs["v41_swa_slot_owner"] = self._pcp_context_owner
+        else:
+            local_mapping = self._local_slots(
+                common_attn_metadata.slot_mapping,
+                pcp_context.global_slot_mappings[pcp_cache_group_idx],
+                common_attn_metadata.num_input_tokens,
+                needs_global_metadata,
+                pcp_context.global_batch.is_dummy,
+            )
+        local_common = common_attn_metadata.replace(slot_mapping=local_mapping)
         if full_graph_mode:
             offsets = shared.get("local_graph_offsets")
             if offsets is None:
@@ -553,6 +563,11 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         kwargs["common_v41_batch_metadata"] = shared
         if needs_global_metadata:
             global_kwargs = dict(kwargs)
+            if batch_swa:
+                # Writes after gathering KV follow scheduler order. Keep the
+                # global and local graph buffers independent across steps.
+                global_kwargs["v41_group_slots"] = (pcp_context.global_slot_mappings, pcp_cache_group_idx)
+                global_kwargs["v41_swa_slot_owner"] = self._pcp_context_owner._global_builder
             global_kwargs.update(
                 num_actual_reqs=pcp_context.global_batch.num_reqs,
                 build_query=False,

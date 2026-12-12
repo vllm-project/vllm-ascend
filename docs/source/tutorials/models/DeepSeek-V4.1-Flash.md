@@ -81,6 +81,28 @@ W4A8; W8A8 alternatives and their PD layouts are listed in the table.
 For A2/A3, you can also use [ModelSlim](https://github.com/Ascend/msmodelslim)
 to prepare a compatible W8A8 checkpoint from the official weights.
 
+For worker-local KV on A2/A3 with Model Runner V2, set `"dsv41_int8_long_kv": true` in `--additional-config` to
+store C1/C2 long-context KV in INT8. Each post-RoPE 512-channel row uses
+eight FP32 scales, one per 64 channels, for 544 bytes per compressed position.
+The dedicated SparseFlashMlaG64 operator reads selected rows in this format. The default long KV format
+is BF16. The INT8 option requires PP=1 and DCP=1 with KV transfer, KVPP and sparse KV offload disabled.
+
+Each attention layer gathers its selected G64 rows in mode 1 for every batch size.
+Build and install the G64 kernel and OPP from the same checkout as the Python worker.
+On one A2 or A3 device, compare the outputs of all 38 attention layers in the
+two-slot pool against independent CPU dequantization and attention.
+
+```bash
+python -m pytest -q \
+    tests/e2e/nightly/single_node/ops/singlecard_ops/test_sparse_flash_mla.py::test_g64_attention_matches_cpu_reference
+```
+
+With INT8 enabled, all cache groups allocate block IDs from one pool. The four long KV sources
+and their indexers occupy two physical slots. With 128-token blocks, each
+slot uses 128 KiB. SWA keeps BF16 and C2 ring state keeps FP32. Restart the
+workers to allocate this layout. PCP replicates the same layout on each rank.
+KV transfer and DCP require a different cache layout.
+
 Download the selected checkpoint to the same absolute path on every server
 and make that directory available inside each container. Replace
 `<YOUR_MODEL_PATH>` in the subsequent `MODEL_PATH` assignments with this path.

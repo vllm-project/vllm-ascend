@@ -227,6 +227,9 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     is_draft: bool = field(default=False, compare=False)
     non_causal_multi_token_decode: bool = False
 
+    # V4.1 long sources carry the placement choice from the worker to the Core planner.
+    layer_packed: bool = False
+
     # Query-head metadata must not shadow upstream num_heads, which describes
     # physical cache heads (1 for MLA) and drives layout stride calculation.
     num_query_heads: int = 1

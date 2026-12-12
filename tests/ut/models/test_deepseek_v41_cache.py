@@ -38,6 +38,7 @@ from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41Impl,
     AscendDSAV41MetadataBuilder,
+    AscendDSAV41SWAMetadataBuilder,
     DeepseekV41CacheLayer,
     compressed_slot_mapping,
     pad_sparse_indices,
@@ -177,6 +178,83 @@ def collect_specs(runtime, prefix="model"):
     return build_v41_cache_specs(runtime.model_config.hf_text_config, runtime, prefix)
 
 
+def test_g64_batch_swa_slots_keep_group_addresses_across_capture_and_replay(runtime, monkeypatch):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+    from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: False)
+    runtime.cache_config.block_size = 128
+    specs = collect_specs(runtime)
+    for name, spec in specs.items():
+        if name.endswith(".long_kv_cache"):
+            ratio = spec.tokens_per_state
+            specs[name] = make_mla_cache_spec(block_size=128, head_size=512, compress_ratio=ratio, int8_long_kv=True)
+    groups = make_cache_groups(group_cache_specs(specs))
+    config = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=256)
+    attn_groups: list[list[SimpleNamespace]] = [[] for _ in groups]
+    swa_groups = []
+    for gid, group in enumerate(groups):
+        layers = get_group_layer_layouts(group)
+        names = list(layers)
+        spec = layers[names[0]]
+        if not isinstance(spec, AscendSlidingWindowMLASpec):
+            continue
+        assert len(names) == 2
+        swa_groups.append((gid, names))
+        builder = AscendDSAV41SWAMetadataBuilder(spec, names, runtime, torch.device("cpu"))
+        attn_groups[gid].append(
+            SimpleNamespace(
+                layer_names=names,
+                get_metadata_builder=lambda _, b=builder: b,
+                _with_kernel_block_table=lambda common: common,
+                build_metadata=builder.build,
+            )
+        )
+    assert len(swa_groups) == 20
+
+    def build(tokens, offset, capture=False):
+        slots = torch.arange(len(groups))[:, None] * 128 + torch.arange(12)[None, :] + offset
+        slots[:, tokens - 1] = -1
+        starts = torch.tensor([0, tokens], dtype=torch.int32)
+        tables = [torch.tensor([[i]], dtype=torch.int32) for i in range(len(groups))]
+        with patch.object(torch, "div", wraps=torch.div) as div:
+            result = build_attn_metadata(
+                attn_groups=attn_groups,
+                num_reqs=1,
+                num_tokens=tokens,
+                num_actual_tokens=tokens - 1,
+                query_start_loc_gpu=starts,
+                query_start_loc_cpu=starts,
+                max_query_len=tokens,
+                seq_lens=starts[1:],
+                max_seq_len=tokens,
+                block_tables=tables,
+                slot_mappings=slots[:, :tokens],
+                kv_cache_config=config,
+                for_cudagraph_capture=capture,
+                full_graph_mode=True,
+                skip_ring_state_update=False,
+            )
+        assert div.call_count == 1
+        addresses = []
+        for gid, (first, second) in swa_groups:
+            metadata = result[first]
+            assert result[second] is metadata
+            flat = slots[gid, :tokens]
+            expected = torch.stack((flat // 128, flat % 128), dim=-1).int()
+            expected[-1].fill_(-1)
+            torch.testing.assert_close(metadata.block_table, tables[gid])
+            torch.testing.assert_close(metadata.slot_mapping, expected)
+            torch.testing.assert_close(metadata.flat_slot_mapping, flat)
+            addresses.append((metadata.slot_mapping.data_ptr(), metadata.flat_slot_mapping.data_ptr()))
+        assert len(set(addresses)) == 20
+        return addresses
+
+    pointers = build(8, 126, capture=True)
+    assert build(3, 251) == pointers
+    assert build(8, 127) == pointers
+
+
 @pytest.mark.parametrize("packed", [False, True])
 def test_compressor_registers_state_cache_and_preserves_norm_weights(config, runtime, monkeypatch, packed):
     from vllm_ascend.core.kv_cache_interface import AscendCircularBufferSpec
@@ -292,6 +370,39 @@ def test_twelve_groups_share_four_layer_slots(config, runtime):
                 assert scale.data_ptr() - key.data_ptr() == num_states * spec.head_size
                 assert scale.shape == (blocks, num_states, 1, 1)
         slot_offset += blocks * page_size
+
+
+@pytest.mark.parametrize("block_size", [32, 64, 128])
+@pytest.mark.parametrize("int8_long_kv", [False, True])
+def test_long_kv_page_allocation(config, runtime, monkeypatch, block_size, int8_long_kv):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: False)
+    config.head_dim, config.index_head_dim = 512, 128
+    runtime.cache_config.block_size = block_size
+    specs = collect_specs(runtime)
+    for name, spec in list(specs.items()):
+        if name.endswith(".long_kv_cache"):
+            specs[name] = make_mla_cache_spec(
+                block_size=block_size,
+                head_size=512,
+                compress_ratio=spec.tokens_per_state,
+                int8_long_kv=int8_long_kv,
+            )
+    groups = make_cache_groups(group_cache_specs(specs))
+    cache = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=2)
+    _, views = allocate_cache_views(cache)
+    for name, tensor in views.items():
+        if name.endswith(".long_kv_cache"):
+            index_k, index_scale = views[name.removesuffix(".long_kv_cache") + ".indexer.k_cache"]
+            physical_rows = block_size // specs[name].tokens_per_state
+            assert specs[name].layer_packed == int8_long_kv
+            assert tensor.shape == (2, physical_rows, 1, 544 if int8_long_kv else 512)
+            assert tensor.dtype == (torch.int8 if int8_long_kv else torch.bfloat16)
+            assert index_k.data_ptr() - tensor.data_ptr() == physical_rows * tensor.shape[-1] * tensor.element_size()
+            assert index_scale.dtype == torch.float16
+        elif name.endswith(".swa_cache"):
+            assert tensor.shape[-1] == 512 and tensor.dtype == torch.bfloat16
 
 
 def test_candidate_source_folded_index_cache_is_in_same_physical_slot(runtime):

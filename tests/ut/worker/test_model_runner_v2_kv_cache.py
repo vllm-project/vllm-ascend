@@ -91,7 +91,7 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
         assert indexer_view.untyped_storage().data_ptr() % alignment == 0
         return []
 
-    def initialize_upstream(runner_config, allocation_context):
+    def initialize_upstream(runner_config, allocation_context, *, is_profiling=False):
         assert runner_config is not config
         patch_model_runner.initialize_kv_cache(runner, runner_config, kv_cache_allocation_context=allocation_context)
         assert runner.kv_cache_config is not runner_config
@@ -364,6 +364,7 @@ def grouped_copy_runner():
         "attention": torch.arange(32, 64).reshape(4, 8),
     }
     runner._cow_page_views = {}
+    runner.kv_block_zeroer = None
     return runner
 
 

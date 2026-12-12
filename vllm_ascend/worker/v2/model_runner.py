@@ -60,7 +60,7 @@ from vllm.v1.worker.gpu.model_runner import (
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
-from vllm.v1.worker.utils import get_uniform_decode_token_count
+from vllm.v1.worker.utils import KVBlockZeroer, get_uniform_decode_token_count
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
@@ -110,7 +110,10 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
-from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
+from vllm_ascend.models.deepseek_v41.cache_config import (
+    is_deepseek_v41_cache,
+    uses_a5_packed_cache,
+)
 from vllm_ascend.models.host_offload import track_host_offload_owners
 from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_sample_tokens,
@@ -161,6 +164,7 @@ from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     C8KVBlockZeroer,
     C8VScaleCacheEntry,
+    KVCacheBlockOps,
     communicator_switch,
     prepare_v41_dummy_ring_state,
     prepare_v41_source_rope,
@@ -185,6 +189,7 @@ class NPUModelRunner(GPUModelRunner):
     execute_model_state: ExecuteModelState | None
     attn_groups: list[list["AttentionGroup"]]
     kv_connector: KVConnector
+    kv_block_zeroer: KVBlockZeroer | None
     max_num_reqs: int
     max_num_tokens: int
 
@@ -538,6 +543,17 @@ class NPUModelRunner(GPUModelRunner):
 
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
+        page_owners = getattr(self.kv_cache_config, "page_owners", None)
+        if page_owners is not None:
+            self.kv_block_zeroer = KVCacheBlockOps(
+                self.device,
+                self.kv_cache_config,
+                page_owners,
+                (g for groups in self.attn_groups for g in groups),
+                self.kernel_block_sizes,
+                self.compilation_config.static_forward_context,
+            )
+            return
         offload_manager = getattr(self, "sparse_kv_offload_manager", None)
         excluded_cache_components = (
             offload_manager.get_topk_cache_components() if offload_manager is not None else set()
@@ -562,6 +578,8 @@ class NPUModelRunner(GPUModelRunner):
         self,
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None,
+        *,
+        is_profiling: bool = False,
     ) -> None:
         # Upstream initialize_kv_cache builds the attention metadata builders
         # via init_attn_backend; the DSA builder registers its fused Q-RMS
@@ -576,6 +594,7 @@ class NPUModelRunner(GPUModelRunner):
             super().initialize_kv_cache(
                 kv_cache_config,
                 kv_cache_allocation_context=kv_cache_allocation_context,
+                is_profiling=is_profiling,
             )
 
     def _has_target_flashmla_attention(self) -> bool:
@@ -593,6 +612,8 @@ class NPUModelRunner(GPUModelRunner):
         self,
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None = None,
+        *,
+        is_profiling: bool = False,
     ) -> None:
         self._cow_page_views = {}
         # Match V1's physical buffer plan without mutating the scheduler's
@@ -632,7 +653,9 @@ class NPUModelRunner(GPUModelRunner):
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
         with graph_manager_wrapper(self):
-            self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
+            self._initialize_kv_cache_upstream(
+                allocation_config, kv_cache_allocation_context, is_profiling=is_profiling
+            )
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
             max_metadata_reqs = (
@@ -841,6 +864,10 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(zeroer, C8KVBlockZeroer):
             zeroer.entries.clear()
             self.kv_block_zeroer = zeroer.delegate
+        else:
+            self.kv_block_zeroer = None
+        # A zeroer can hold cache views. Drop the local reference before the parent frees memory.
+        del zeroer
         self._shared_engram_shutdown_pending = shared_embeddings
         if not getattr(self, "_shared_engram_parent_stopped", False):
             super().shutdown()
@@ -1075,8 +1102,16 @@ class NPUModelRunner(GPUModelRunner):
                 self.max_num_tokens = global_tokens
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
-        if not scheduler_output.kv_cache_block_copies:
+        copies = scheduler_output.kv_cache_block_copies
+        if not copies:
             return super().update_requests(scheduler_output)
+
+        copy_blocks = getattr(self.kv_block_zeroer, "copy_blocks", None)
+        if copy_blocks is not None:
+            # The parent stages requests and clears newly allocated pages first.
+            super().update_requests(replace(scheduler_output, kv_cache_block_copies=None))
+            copy_blocks(copies)
+            return
         with defer_grouped_kv_cache_copies(
             scheduler_output,
             getattr(self, "kv_cache_config", None),
@@ -1450,6 +1485,18 @@ class NPUModelRunner(GPUModelRunner):
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        if self.pcp_manager is not None and getattr(self.kv_cache_config, "use_pcp_local_dummy_tables", False):
+            # PCP dummy metadata masks persistent ring updates. Use its local
+            # tables and rank-major slot buffer, leaving all live pages intact.
+            num_reqs = input_batch.num_reqs if vllm_version_is("0.34.0") else input_batch.num_reqs_after_padding
+            return (
+                self.pcp_manager.get_dummy_block_tables(num_reqs),
+                self.pcp_manager.get_dummy_slot_mappings(input_batch.num_tokens_after_padding),
+            )
+        # Upstream assigns 1..N to every group for recurrent state. V4.1
+        # installs C2 slots below; its attention tables must stay in range.
+        if valid_state_slots and is_deepseek_v41_cache(self.kv_cache_config.kv_cache_groups):
+            valid_state_slots = False
         block_tables, slot_mappings = super().prepare_dummy_attn(
             input_batch,
             valid_state_slots=valid_state_slots,
