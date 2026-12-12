@@ -73,19 +73,22 @@ class RecycledGroupInvalidator:
         dummy_states = async_tensor_h2d([-1], first.device, torch.int64)
         if dummy_states.data_ptr() % _JIT_POINTER_ALIGNMENT:
             return None
-        owner._tiles = triton.cdiv(owner._hot, _TILE)
-        constants = (owner._states, owner._hot, owner._block_size, _TILE)
-        owner._kernel = _invalidate_recycled_groups[(len(tables), 1, owner._tiles)](
-            owner._pointer_table, dummy_states, *([0] * _BLOCK_BUCKET), *constants
-        )
-        # Triton versions differ in whether a compiled launcher takes constexpr arguments.
-        owner._constants = constants if "constexpr" in owner._kernel.src.signature.values() else ()
+        owner._prewarm(dummy_states)
         logger.info(
             "HiSparse recycled invalidation prewarmed: rank=%d groups=%d state_dtype=int64 bucket=8",
             owner._rank,
             len(tables),
         )
         return owner
+
+    def _prewarm(self, dummy_states: torch.Tensor) -> None:
+        self._tiles = triton.cdiv(self._hot, _TILE)
+        constants = (self._states, self._hot, self._block_size, _TILE)
+        self._kernel = _invalidate_recycled_groups[(len(self._tables), 1, self._tiles)](
+            self._pointer_table, dummy_states, *([0] * _BLOCK_BUCKET), *constants
+        )
+        # Triton versions differ in whether a compiled launcher takes constexpr arguments.
+        self._constants = constants if "constexpr" in self._kernel.src.signature.values() else ()
 
     def try_call(self, worker, block_ids, indices) -> bool:
         # The pinned caller passes unique, live scheduler indices, not the
