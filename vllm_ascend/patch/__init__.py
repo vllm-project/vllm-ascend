@@ -873,6 +873,9 @@
 #       instead of returning None as the upstream helper expects.
 #    How：
 #       Replace ops.* with the internal implementation of vllm-ascend.
+#       Skip rows evicted from every sliding-window draft group before the
+#       context projection; graph capture, mixed-attention drafts, short
+#       contexts, and missing slot mappings retain the original path.
 #       Consume returned RoPE keys for both in-place and out-of-place NPU backends,
 #       using a key-only call to avoid cloning the entire context buffer.
 #       When the paired vLLM revision provides LiLiCorr, bind its decoder factory to the

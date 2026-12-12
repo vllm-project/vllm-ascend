@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
 
-from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer
+from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer, _compact_dflash_context_inputs
 
 try:
     import vllm.model_executor.models.lilicorr as lilicorr_module
@@ -60,6 +60,13 @@ def precompute_and_store_context_kv(
     kv = self._kv_size
     hd = self._head_dim
     nkv = self._num_kv_heads
+
+    context_states, context_positions, context_slot_mapping = _compact_dflash_context_inputs(
+        context_states, context_positions, context_slot_mapping, self.layers
+    )
+    num_ctx = context_states.shape[0]
+    if num_ctx == 0:
+        return
 
     all_k, all_v = self._project_context_kv(context_states, num_ctx, L, nkv, hd)
 

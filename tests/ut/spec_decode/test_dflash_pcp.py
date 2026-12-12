@@ -77,6 +77,7 @@ def test_candidate_topk_covers_all_resident_vocab_shards(monkeypatch, pcp_size, 
         ),
     )
     model = SimpleNamespace(
+        config=SimpleNamespace(vocab_size=id_offset + world_size * shard_size - 1),
         lm_head=head,
         lmhead_tp_candidate_capacity=2,
         model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=top_k)),
@@ -123,6 +124,32 @@ def test_candidate_topk_covers_all_resident_vocab_shards(monkeypatch, pcp_size, 
     torch.testing.assert_close(ids, expected_ids + id_offset)
     torch.testing.assert_close(values, expected_values.float())
     assert len(calls) == (1 if packed else 2) * (int(pcp_size > 1) + int(tp_size > 1))
+
+
+def test_candidate_topk_excludes_target_only_vocab_rows():
+    hidden = torch.eye(2)
+    weight = torch.tensor([[1.0, 0.0], [0.0, 1.0], [100.0, 100.0], [200.0, 200.0]])
+    head = SimpleNamespace(
+        weight=weight,
+        quant_method=UnquantizedEmbeddingMethod(),
+        parallel_mode=VocabParallelMode.REPLICATED,
+        num_embeddings_padded=4,
+        shard_indices=SimpleNamespace(num_org_vocab_padding=0, org_vocab_start_index=0),
+    )
+    model = SimpleNamespace(
+        config=SimpleNamespace(vocab_size=2),
+        lm_head=head,
+        lmhead_tp_candidate_capacity=2,
+        model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=2)),
+        output_multiplier=1.0,
+        final_logit_softcapping=None,
+    )
+
+    ids, values = model_module.DFlash2Qwen3ForCausalLM.compute_candidates(model, hidden)
+
+    expected_values, expected_ids = (hidden @ weight[:2].T).topk(2, dim=-1)
+    torch.testing.assert_close(ids, expected_ids)
+    torch.testing.assert_close(values, expected_values)
 
 
 @pytest.mark.parametrize("rank", range(8))
@@ -181,6 +208,7 @@ def test_candidate_topk_lmhead_tp_preserves_each_dp_request(monkeypatch, rank, d
         ),
     )
     model = SimpleNamespace(
+        config=SimpleNamespace(vocab_size=id_offset + world_size * shard_size - 1),
         lm_head=head,
         lmhead_tp_candidate_capacity=capacity,
         model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=top_k)),
@@ -311,6 +339,7 @@ def test_candidate_topk_composes_standard_tp(monkeypatch, rank):
         shard_indices=SimpleNamespace(num_org_vocab_padding=0, org_vocab_start_index=rank * shard_size),
     )
     model = SimpleNamespace(
+        config=SimpleNamespace(vocab_size=fg_world * tp_world * shard_size),
         lm_head=head,
         lmhead_tp_candidate_capacity=capacity,
         model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=top_k)),
