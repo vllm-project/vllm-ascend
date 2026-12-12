@@ -209,6 +209,17 @@ def test_segmented_source_rows_and_short_vectors(packed):
     exec(compile(tree, "<segmented-wrapper>", "exec"), namespace)
     launch = namespace[wrapper]
     rows, sources = 3, 2
+    payload = None
+    if packed:
+        # Use the producer's width and check the consumer's views at the launch boundary.
+        producer = _ROOT / "vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope.py"
+        width_fn, _ = _function(producer.read_text(encoding="utf-8"), "_index_payload_width")
+        exec(compile(ast.Module(body=[width_fn], type_ignores=[]), str(producer), "exec"), namespace)
+        width = namespace["_index_payload_width"](128)
+        keys = torch.arange(sources * 128, dtype=torch.bfloat16).reshape(sources, 128)
+        positions = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32)
+        payload = tensor(sources, width, dtype=torch.int32)
+        payload.copy_(torch.cat((keys.view(torch.int32), positions), dim=1))
     kwargs = dict(
         raw_keys=tensor(sources, 1, 128),
         raw_positions=tensor(sources, 1, 3, dtype=torch.int64),
@@ -225,7 +236,7 @@ def test_segmented_source_rows_and_short_vectors(packed):
         compressed_cache=tensor(1, 4, 1, 128),
         norm_eps=1e-6,
         source_row_map=tensor(rows, dtype=torch.int64),
-        packed_payload=tensor(sources, 67, dtype=torch.int32) if packed else None,
+        packed_payload=payload,
     )
     for key in ("logical_positions", "compressed_slots"):
         assert not launch(**{**kwargs, key: kwargs[key][:-1]})
@@ -234,4 +245,12 @@ def test_segmented_source_rows_and_short_vectors(packed):
     kernel.__getitem__.assert_not_called()
     assert launch(**kwargs)
     kernel.__getitem__.assert_called_once_with((rows,))
-    assert kernel.__getitem__.return_value.call_args.kwargs["RAW_POSITION_OFFSET"] == (64 if packed else 0)
+    call = kernel.__getitem__.return_value.call_args
+    offset = call.kwargs["RAW_POSITION_OFFSET"]
+    if packed:
+        key_view, position_view = call.args[:2]
+        assert offset == keys.view(torch.int32).shape[1]
+        assert torch.equal(key_view[:, 0, :128], keys)
+        assert torch.equal(position_view[:, offset:], positions)
+    else:
+        assert offset == 0

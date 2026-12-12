@@ -24,8 +24,10 @@ from vllm_ascend.ops.triton.triton_utils import extract_slice, get_vectorcore_nu
 
 
 def _index_payload_width(head_size: int) -> int:
-    # Two BF16 key elements per int32 word, followed by T/H/W positions.
-    return head_size // 2 + 3
+    """Size the PCP row in int32 words: packed BF16 key followed by T/H/W."""
+    bf16_per_word = 2
+    position_axes = 3
+    return head_size // bf16_per_word + position_axes
 
 
 def _validate_qk_weights(
