@@ -38,6 +38,10 @@ class TestHcclDataTypeEnum(TestBase):
             torch.float32: hcclDataTypeEnum.hcclFloat32,
             torch.float64: hcclDataTypeEnum.hcclFloat64,
             torch.bfloat16: hcclDataTypeEnum.hcclBfloat16,
+            # Verify the native HcclDataType values from hccl_types.h.
+            torch.float8_e4m3fn: 15,
+            torch.float8_e5m2: 16,
+            torch.float8_e8m0fnu: 17,
         }
 
         for torch_dtype, expected_enum in expected.items():
