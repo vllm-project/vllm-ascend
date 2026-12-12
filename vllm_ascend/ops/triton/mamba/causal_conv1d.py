@@ -91,8 +91,12 @@ def causal_conv1d_update_varlen(
 
 
 def extract_last_width(x, start_loc, width):
-    end_loc = start_loc[1:]
+    seq_start = start_loc[:-1].unsqueeze(1)
+    end_loc = start_loc[1:].unsqueeze(1)
+    if x.shape[1] == 0:
+        return x.new_zeros((end_loc.shape[0], x.shape[0], width))
     offsets = torch.arange(width, device=x.device)
-    indices = end_loc.unsqueeze(1) - width + offsets.unsqueeze(0)  # (num_seqs, width)
-
-    return x[:, indices].permute(1, 0, 2)
+    indices = end_loc - width + offsets.unsqueeze(0)  # (num_seqs, width)
+    valid = indices >= seq_start
+    clamped = indices.clamp(min=0)
+    return x[:, clamped].masked_fill_(~valid.unsqueeze(0), 0).permute(1, 0, 2)
