@@ -22,38 +22,6 @@ def prefill_rope_position(row, absolute, delta, mask, use_table):
     return pos
 
 
-@triton.jit
-def _prepare_hy4_rope_positions(
-    positions,
-    table,
-    deltas,
-    linear,
-    mapping,
-    starts,
-    prefill_lens,
-    input_positions,
-    DIMS: tl.constexpr,
-    STRIDE: tl.constexpr,
-    ROW: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    batch = tl.program_id(0)
-    req = tl.load(mapping + batch)
-    first = tl.load(starts + batch)
-    end = tl.load(starts + batch + 1)
-    first_position = tl.load(input_positions + first, mask=first < end, other=0)
-    delta = tl.load(deltas + req)
-    use_table = has_prefill_rope_row(linear, req, first_position < tl.load(prefill_lens + req))
-    row = table + req.to(tl.int64) * DIMS * ROW
-    for offset in range(0, end - first, BLOCK):
-        lane = offset + tl.arange(0, BLOCK)
-        mask = first + lane < end
-        absolute = tl.load(input_positions + first + lane, mask=mask, other=0)
-        for dim in tl.static_range(DIMS):
-            pos = prefill_rope_position(row + dim * ROW, absolute, delta, mask, use_table)
-            tl.store(positions + dim * STRIDE + first + lane, pos, mask)
-
-
 @triton.jit(do_not_specialize=["rows"])
 def _gather_mrope_factors(
     cache,

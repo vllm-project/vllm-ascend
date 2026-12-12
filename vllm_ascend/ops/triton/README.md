@@ -37,6 +37,7 @@ examples and links together.
 | --- | --- | --- |
 | [engram_lookback.py](engram_lookback.py) | `models/deepseek_v41/engram/model_state.py` | [engram.md](docs/engram.md) |
 | [hy_v4_flash/engram_kernels.py](hy_v4_flash/engram_kernels.py) | `models/hy_v4_flash/engram.py` | [engram.md](docs/engram.md#hy4-flash-adapter) |
+| [hy_v4_flash/prepare.py](hy_v4_flash/prepare.py) | `models/hy_v4_flash/engram.py` ModelState | [hy4_flash_cache.md](docs/hy4_flash_cache.md) |
 | [apply_grammar_bitmask.py](apply_grammar_bitmask.py) | `triton_kernel_overrides.py` | [apply_grammar_bitmask.md](docs/apply_grammar_bitmask.md) |
 | [block_table/compute_slot_mappings.py](block_table/compute_slot_mappings.py) | `worker/v2/block_table.py` | [compute_slot_mappings.md](docs/compute_slot_mappings.md) |
 | [mamba/precopy.py](mamba/precopy.py) | `triton_kernel_overrides.py` | [mamba_precopy.md](docs/mamba_precopy.md) |
@@ -136,6 +137,11 @@ configuration rather than the runner input or sampling interface.
 | [kda/solve_tril.py](kda/solve_tril.py) | KDA computation |
 | [kda/utils.py](kda/utils.py) | KDA computation |
 | [hisparse.py](hisparse.py) | HiSparse mapped-Host refill, Resident gather, KV packing and invalidation; see [operator documentation](docs/hisparse.md). |
+| [hy_v4_flash/attention_ops.py](hy_v4_flash/attention_ops.py) | HY4 attention launch wrappers and metadata; [operator documentation](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/cache.py](hy_v4_flash/cache.py) | HY4 packed-cache reads, writes and stable compaction; [operator documentation](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/indexpool_ops.py](hy_v4_flash/indexpool_ops.py) | HY4 paged IndexPool scoring and selection; [operator documentation](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/rope.py](hy_v4_flash/rope.py) | HY4 rotary-layout packing; [operator documentation](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/window_flash256.py](hy_v4_flash/window_flash256.py) | HY4 expanded Prefill window attention; [operator documentation](docs/hy4_flash_cache.md). |
 | [layernorm_gated.py](layernorm_gated.py) | Model/attention primitive or shared utility |
 | [linearnorm/fused_eh_norm.py](linearnorm/fused_eh_norm.py) | Normalization/rotary fusion |
 | [linearnorm/qsa_rmsnorm_mrope.py](linearnorm/qsa_rmsnorm_mrope.py) | Model/attention primitive or shared utility |

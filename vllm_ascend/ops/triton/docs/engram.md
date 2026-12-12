@@ -268,13 +268,27 @@ row offsets retain 64-bit arithmetic across pointer chunks.
 
 HY4-specific lookup normalization, key/query gates and residual kernels retain
 the model's BF16 rounding boundaries and learned per-channel residual scales.
-The four-layer Decode gather and row-scatter wrappers are retained for
-compatible callers; this eager baseline does not introduce ACLGraph serving.
+The four-layer Decode gather and row-scatter wrappers write the model's
+persistent graph inputs for compatible callers. Capture and replay are owned
+by the common graph manager.
+
+`prepare.py` owns the public `fused_engram_hashes` and
+`gather_engram_lookback` wrappers. The former writes request-local hashes and
+optional RoPE positions, including padding and an optional compact hash copy;
+the latter reuses the common Engram lookback kernel. Inputs and histories have
+contiguous rows, INT32 hash outputs may be capacity slices, and the optional
+compact copy has the same shape and dtype with contiguous storage. ModelState
+allocates these layouts and checks the query-length bound before selection.
+Wrappers retain the empty-output guard and do not repeat fixed-layout checks
+on every step. They allocate no additional device output and synchronize no
+CPU lengths.
 
 Layout, width, grouping and dtype are compile-time choices. Request lengths
-and hash contents remain runtime values; wrappers validate shape and stride
-constraints and keep tensor fallbacks when they do not apply. No new JIT
-warmup registry is introduced for this eager path. Imported CPU regression
+and hash contents remain runtime values where declared by the kernel. The
+fused preparation's NTOK/NREQ, strides and query bound remain constexpr values;
+changing them can compile another variant. This cleanup does not change those
+keys or add a JIT warmup registry. Lookup wrappers retain eligibility checks
+and tensor fallbacks. Imported CPU regression
 coverage checks hash boundaries, projection packing, shared storage, reload
 and read-only registration. BF16/INT8 NPU cases live in the corresponding
 `test_hy4_flash_*_engram.py` files. End-to-end performance remains unqualified.

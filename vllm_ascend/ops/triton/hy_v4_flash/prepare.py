@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
 from vllm_ascend.ops.triton.hy_v4_flash.rope import has_prefill_rope_row, prefill_rope_position
 
 
@@ -136,22 +137,105 @@ def _fused_engram_hash_kernel(
                     tl.store(packed_output + (layer * NTOK + position) * TOTAL_HEADS + head, value, write)
 
 
-@triton.jit
-def _target_embedding_prepare_kernel(
-    ids,
-    weight,
+MAX_FUSED_QUERY_LEN = 6
+
+
+def fused_engram_hashes(
+    input_ids,
+    query_start_loc,
+    idx_mapping,
+    num_computed_tokens,
+    all_token_ids,
+    token_map,
+    multipliers,
+    primes,
+    offsets,
+    pad_id,
+    pad_token_id,
+    visual_ids,
     output,
-    ID_STRIDE: tl.constexpr,
-    WEIGHT_ROW: tl.constexpr,
-    WEIGHT_COL: tl.constexpr,
-    OUTPUT_ROW: tl.constexpr,
-    OUTPUT_COL: tl.constexpr,
-    HIDDEN: tl.constexpr,
-    BLOCK: tl.constexpr,
+    *,
+    num_reqs=None,
+    max_query_len=MAX_FUSED_QUERY_LEN,
+    rope_state=None,
+    prefill_lens=None,
+    packed_output=None,
 ):
-    row = tl.program_id(0)
-    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    token = tl.load(ids + row * ID_STRIDE).to(tl.int64)
-    token = tl.maximum(token, 0)
-    values = tl.load(weight + token * WEIGHT_ROW + col * WEIGHT_COL, col < HIDDEN, other=0)
-    tl.store(output + row * OUTPUT_ROW + col * OUTPUT_COL, values, col < HIDDEN)
+    """Write integer-exact hashes including -1 padding in one kernel launch.
+
+    All tensor inputs are NPU tensors. max_query_len is a host-side upper bound,
+    not a device reduction; caller must ensure it covers the batch's query size.
+    Metadata and history rows are contiguous, as allocated by ModelState.
+    Output may be a noncontiguous capacity slice; packed_output is contiguous
+    with the same shape and dtype. These model-owned layouts are fixed at setup.
+    """
+    nreq = idx_mapping.numel() if num_reqs is None else num_reqs
+    layers, ntok, total_heads = output.shape
+    depth = multipliers.shape[1] - 1
+    if layers == 0 or ntok == 0:
+        return output
+    linear = None
+    if rope_state is not None:
+        positions = rope_state.positions
+        prefill = rope_state.prefill_positions.gpu
+        delta = rope_state.prefill_delta.gpu
+        linear = getattr(rope_state, "prefill_linear", None)
+        dims, pos_stride, prefill_stride = rope_state.num_dims, positions.stride(0), rope_state.max_model_len
+    else:
+        positions = prefill = delta = prefill_lens = input_ids
+        dims, pos_stride, prefill_stride = 0, 0, 0
+    _fused_engram_hash_kernel[(layers, nreq + 1)](
+        input_ids,
+        query_start_loc,
+        idx_mapping,
+        num_computed_tokens,
+        all_token_ids,
+        token_map,
+        multipliers,
+        primes,
+        offsets,
+        output,
+        positions,
+        prefill,
+        delta,
+        linear.gpu if linear is not None else None,
+        prefill_lens,
+        output if packed_output is None else packed_output,
+        all_token_ids.stride(0),
+        *output.stride(),
+        nreq,
+        ntok,
+        token_map.numel(),
+        depth,
+        total_heads // depth,
+        total_heads,
+        max_query_len,
+        pad_id,
+        pad_token_id,
+        tuple(visual_ids),
+        triton.next_power_of_2(max_query_len * total_heads),
+        triton.next_power_of_2(ntok * total_heads),
+        rope_state is not None,
+        triton.next_power_of_2(max_query_len),
+        dims,
+        pos_stride,
+        prefill_stride,
+        packed_output is not None,
+    )
+    return output
+
+
+def gather_engram_lookback(output, idx_mapping, num_computed_tokens, all_token_ids):
+    """Gather each request's preceding tokens into its preallocated history row."""
+    num_reqs, depth = output.shape
+    if num_reqs:
+        _gather_lookback_kernel[(num_reqs,)](
+            output,
+            idx_mapping,
+            num_computed_tokens,
+            all_token_ids,
+            all_token_ids.stride(0),
+            num_reqs,
+            DEPTH=depth,
+            BLOCK_DEPTH=triton.next_power_of_2(depth),
+        )

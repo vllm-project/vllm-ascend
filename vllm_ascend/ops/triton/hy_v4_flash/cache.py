@@ -505,7 +505,8 @@ def write_c8_rows(cache, slots, latent, rope, scales, keys=None, positions=None,
         assert positions is not None
         positions = positions.to(torch.int64)
         if positions.stride(-1) != 1:
-            positions = positions.contiguous()
+            # Singleton slices can be contiguous with a non-unit last stride.
+            positions = positions.clone(memory_format=torch.contiguous_format)
         token_stride = positions.stride(-1) * 2
         axis_stride = positions.stride(0) * 2 if positions.ndim == 2 else 0
         position_words = positions.view(torch.int32)
@@ -577,10 +578,19 @@ def empty_packed_c8_rows(queries, candidates, device):
     )
 
 
-def gather_compact_c8_packed_rows(cache, block_table, block_size, positions, *, output=None):
-    """Read stable-packed BF16 KV with its invalid mask for attention."""
+def gather_compact_c8_packed_rows(cache, block_table, block_size, positions, *, output=None, queries_per_request=None):
+    """Stable-pack BF16 KV from one page table or a batch of request tables.
 
+    ``queries_per_request`` selects rank-wide tables, with adjacent query rows
+    belonging to the same request. Both layouts use the same two launches.
+    """
     queries, candidates = positions.shape
+    batched = queries_per_request is not None
+    if batched:
+        if queries_per_request <= 0 or queries % queries_per_request or block_table.ndim != 2:
+            raise ValueError("Batched C8 rows require equal query counts and a rank-wide page table")
+        if block_table.shape[0] != queries // queries_per_request:
+            raise ValueError("Batched C8 page table does not match the query batch")
     if output is None:
         output = empty_packed_c8_rows(queries, candidates, cache.device)
     values, mask = output
@@ -604,16 +614,25 @@ def gather_compact_c8_packed_rows(cache, block_table, block_size, positions, *, 
         and cache.shape[-1] % 4 == 0
         and cache.storage_offset() % 4 == 0
         and block_size > 0
-        and block_table.ndim == 1
-        and block_table.is_contiguous()
         and block_table.dtype in (torch.int32, torch.int64)
         and block_table.device == cache.device
         and positions.device == cache.device
-        and positions.stride(1) == 1
         and positions.dtype in (torch.int32, torch.int64)
         and candidates <= _MAX_COMPACT_CANDIDATES
+        and (batched or (block_table.ndim == 1 and block_table.is_contiguous() and positions.stride(1) == 1))
     )
     if not use_direct_layout:
+        if batched:
+            for request in range(block_table.shape[0]):
+                slots = slice(request * queries_per_request, (request + 1) * queries_per_request)
+                gather_compact_c8_packed_rows(
+                    cache,
+                    block_table[request],
+                    block_size,
+                    positions[slots],
+                    output=PackedC8KV(values[slots], mask[slots]),
+                )
+            return PackedC8KV(values, mask)
         # Compact indices before reading 576-wide rows so holes and leading padding
         # have the same layout as in the fused reader. Dequantization stays in FP32.
         order = torch.argsort((positions < 0).to(torch.int32), dim=1, stable=True)
@@ -622,6 +641,8 @@ def gather_compact_c8_packed_rows(cache, block_table, block_size, positions, *, 
         values.copy_(gather_c8_rows_torch(cache, block_table, block_size, packed, padding_mask=invalid))
         mask.copy_(invalid[:, None, None, :])
         return PackedC8KV(values, mask)
+    if batched:
+        positions = positions.contiguous()
     packed = torch.empty((queries, candidates), dtype=positions.dtype, device=positions.device)
     if queries and candidates:
         _compact_c8_positions_and_mask[(queries,)](
@@ -648,6 +669,9 @@ def gather_compact_c8_packed_rows(cache, block_table, block_size, positions, *, 
             _ROPE,
             SFA_QSFA_TILE_SIZE,
             _ROWS_PER_PROGRAM,
+            block_table.stride(0) if batched else 0,
+            block_table.stride(1) if batched else 1,
+            queries_per_request * candidates if batched else 1,
             num_warps=1,
             enable_fp_fusion=False,
             enable_graph_optimize=False,
@@ -674,12 +698,6 @@ def write_prefill_c8_rows(cache, slots, latent, rope, scales, keys=None, positio
     if not slots.numel():
         return
     if HAS_TRITON and cache.device.type == "npu" and cache.is_contiguous():
-        if keys is not None:
-            assert positions is not None
-            positions = positions.to(torch.int64)
-            if positions.stride(-1) != 1:
-                # A singleton slice can report contiguous with a non-unit stride.
-                positions = positions.clone(memory_format=torch.contiguous_format)
         return write_c8_rows(cache, slots, latent, rope, scales, keys, positions, prefill=True, index_norm=index_norm)
 
     if index_norm is not None:
@@ -1103,87 +1121,7 @@ def gather_packed_c8_rows(cache, table, block_size, positions):
 
 
 def gather_compact_c8_batch(cache, block_table, block_size, positions, queries_per_request, *, output):
-    """Stable-compact each query and read request-specific paged BF16 KV in two launches.
-
-    Retain the single-request reader for unsupported layouts or oversized rows.
-    Existing FP32 dequantization and the final BF16 store stay unchanged.
-    """
-
-    queries, candidates = positions.shape
-    values, mask = output
-    if queries_per_request <= 0 or queries % queries_per_request or block_table.ndim != 2:
-        raise ValueError("Batched C8 rows require equal query counts and a rank-wide page table")
-    batch = queries // queries_per_request
-    if block_table.shape[0] != batch:
-        raise ValueError("Batched C8 page table does not match the query batch")
-    if (
-        values.shape != (queries, candidates, _LATENT + _ROPE)
-        or mask.shape != (queries, 1, 1, candidates)
-        or values.dtype != torch.bfloat16
-        or mask.dtype != torch.bool
-        or values.device != cache.device
-        or mask.device != cache.device
-        or not values.is_contiguous()
-        or not mask.is_contiguous()
-    ):
-        raise ValueError("Batched C8 output must be contiguous BF16 KV and a matching boolean mask")
-    direct = (
-        cache.device.type == "npu"
-        and cache.ndim == 2
-        and cache.dtype == torch.uint8
-        and cache.is_contiguous()
-        and cache.storage_offset() % 4 == 0
-        and cache.shape[-1] >= _LATENT + 2 * _ROPE + 4 * (_LATENT // SFA_QSFA_TILE_SIZE)
-        and cache.shape[-1] % 4 == 0
-        and block_size > 0
-        and block_table.dtype in (torch.int32, torch.int64)
-        and block_table.device == cache.device
-        and positions.device == cache.device
-        and positions.dtype in (torch.int32, torch.int64)
-        and candidates <= _MAX_COMPACT_CANDIDATES
+    """Read rank-wide page tables through the common compact C8 wrapper."""
+    return gather_compact_c8_packed_rows(
+        cache, block_table, block_size, positions, output=output, queries_per_request=queries_per_request
     )
-    if not direct:
-        for request in range(batch):
-            slots = slice(request * queries_per_request, (request + 1) * queries_per_request)
-            gather_compact_c8_packed_rows(
-                cache,
-                block_table[request],
-                block_size,
-                positions[slots],
-                output=PackedC8KV(values[slots], mask[slots]),
-            )
-        return PackedC8KV(values, mask)
-    contiguous = positions.contiguous()
-    packed = torch.empty_like(contiguous)
-    if queries and candidates:
-        _compact_c8_positions_and_mask[(queries,)](
-            contiguous,
-            packed,
-            mask,
-            candidates,
-            contiguous.stride(0),
-            triton.next_power_of_2(candidates),
-            num_warps=1,
-        )
-        _read_c8_rows[(triton.cdiv(packed.numel(), _ROWS_PER_PROGRAM),)](
-            cache,
-            cache.view(torch.bfloat16),
-            cache.view(torch.float32),
-            block_table,
-            packed,
-            values,
-            packed.numel(),
-            cache.shape[-1],
-            block_size,
-            _LATENT,
-            _ROPE,
-            SFA_QSFA_TILE_SIZE,
-            _ROWS_PER_PROGRAM,
-            block_table.stride(0),
-            block_table.stride(1),
-            queries_per_request * candidates,
-            num_warps=1,
-            enable_fp_fusion=False,
-            enable_graph_optimize=False,
-        )
-    return PackedC8KV(values, mask)
