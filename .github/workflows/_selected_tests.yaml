@@ -152,9 +152,28 @@ jobs:
           ref: ${{ inputs.vllm }}
           path: ./vllm-empty
 
+      # With the PyTorch index in UV_EXTRA_INDEX_URL, uv looks up every
+      # package there, one HTTPS request per package. On the 310P pool that
+      # path drops packets, so the vllm source install stalls or fails
+      # (e.g. https://github.com/vllm-project/vllm-ascend/actions/runs/47787067715/job/146600498273).
+      # UV_TORCH_BACKEND is uv's pip-interface setting that restricts the
+      # PyTorch index to PyTorch-ecosystem packages, and it resolves the same
+      # wheels. Only the 310P branch takes it; every other pool keeps the
+      # current setting.
       - name: Install vllm-project/vllm from source
         working-directory: ./vllm-empty
         run: |
+          # With the PyTorch index in UV_EXTRA_INDEX_URL, uv looks every package up
+          # there, one HTTPS request per package, and that path drops packets on the
+          # 310P pool (e.g.
+          # https://github.com/vllm-project/vllm-ascend/actions/runs/47787067715/job/146600498273).
+          # UV_TORCH_BACKEND restricts the PyTorch index to PyTorch-ecosystem
+          # packages and resolves the same wheels, so only the 310P branch takes it;
+          # every other pool keeps the container-level env.
+          if [ "${{ matrix.group.npu_type }}" = "310p" ]; then
+            export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
+            export UV_TORCH_BACKEND=cpu
+          fi
           VLLM_TARGET_DEVICE=empty uv pip install .
           pip uninstall -y triton
 
@@ -299,6 +318,16 @@ jobs:
           CSRC_CACHE_HIT: ${{ steps.cache-csrc.outputs.cache-hit }}
         run: |
           export MAX_JOBS=$(( ${{ matrix.group.num_npus }} * 23 ))
+          # Same reason as the 310P vllm install above: with the PyTorch index in
+          # UV_EXTRA_INDEX_URL uv looks every package up there (226 lookups for
+          # requirements-dev.txt, 129 for the editable install below), and that path
+          # drops packets on the 310P pool. UV_TORCH_BACKEND restricts the PyTorch
+          # index to PyTorch-ecosystem packages and resolves the same wheels, so only
+          # the 310P branch takes it. Every other pool keeps the container-level env.
+          if [ "${{ matrix.group.npu_type }}" = "310p" ]; then
+            export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
+            export UV_TORCH_BACKEND=cpu
+          fi
           pip install uc-manager
           uv pip install -r requirements-dev.txt
           uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
