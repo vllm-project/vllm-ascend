@@ -694,26 +694,49 @@ def get_hw_from_local(path: str, image_root: Path | None = None):
 
 
 def calculate_messages_size(ori_req_data, ori_req_body, image_root: Path | None = None):
-    messages = ori_req_data.get("messages") or []
+    messages = ori_req_data.get("messages", [])
+    if not isinstance(messages, list):
+        raise HTTPException(status_code=400, detail="messages must be a list")
+    prompt = ori_req_data.get("prompt") or ""
+    if not isinstance(prompt, (str, list)):
+        raise HTTPException(status_code=400, detail="Invalid prompt")
     stats = {
-        "text_char_count": len(ori_req_data.get("prompt") or ""),
+        "text_char_count": len(prompt),
         "mul_token": 0,
     }
     for msg in messages:
-        if not isinstance(msg.get("content"), list):
+        if not isinstance(msg, dict):
+            raise HTTPException(status_code=400, detail="Each message must be an object")
+        content = msg.get("content")
+        if content is None:
             continue
+        if isinstance(content, str):
+            stats["text_char_count"] += len(content)
+            continue
+        if not isinstance(content, list):
+            raise HTTPException(status_code=400, detail="Invalid message content")
 
-        for content_item in msg["content"]:
+        for content_item in content:
+            if isinstance(content_item, str):
+                stats["text_char_count"] += len(content_item)
+                continue
+            if not isinstance(content_item, dict) or not isinstance(content_item.get("type", ""), str):
+                raise HTTPException(status_code=400, detail="Invalid message content part")
             content_type = content_item.get("type")
             if not content_type:
                 continue
 
             if content_type == "text":
                 text = content_item.get("text", "")
+                if not isinstance(text, str):
+                    raise HTTPException(status_code=400, detail="Invalid text input")
                 stats["text_char_count"] += len(text)
 
             elif content_type == "image_url":
-                img_url = content_item.get("image_url", {}).get("url", "")
+                image = content_item.get("image_url")
+                img_url = image.get("url") if isinstance(image, dict) else None
+                if not isinstance(img_url, str) or not img_url:
+                    raise HTTPException(status_code=400, detail="Invalid image input")
                 if img_url.startswith(("http://", "https://")):
                     # Let the backend fetch remote images. A nonzero estimate routes them through E.
                     stats["mul_token"] += 1

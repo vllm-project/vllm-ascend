@@ -353,12 +353,23 @@ def extract_mm_items(request_data: dict) -> list[dict]:
         { "type": "image_url", "image_url": {...} }
     """
     items: list[dict] = []
-    for msg in request_data.get("messages", []):
+    messages = request_data.get("messages", [])
+    if not isinstance(messages, list):
+        raise HTTPException(status_code=400, detail="messages must be a list")
+    for msg in messages:
+        if not isinstance(msg, dict):
+            raise HTTPException(status_code=400, detail="Each message must be an object")
         content = msg.get("content")
-        if not isinstance(content, list):
+        if content is None or isinstance(content, str):
             continue
+        if not isinstance(content, list):
+            raise HTTPException(status_code=400, detail="Invalid message content")
 
         for item in content:
+            if isinstance(item, str):
+                continue
+            if not isinstance(item, dict) or not isinstance(item.get("type", ""), str):
+                raise HTTPException(status_code=400, detail="Invalid message content part")
             if item.get("type") in MM_TYPES:
                 items.append(item)
     return items
@@ -952,6 +963,8 @@ async def chat_completions(request: Request):
         is_streaming = req_data.get("stream", False)
 
         if is_streaming:
+            # Validate before StreamingResponse sends HTTP 200 and starts the generator.
+            extract_mm_items(req_data)
             response = _TrackedStreamingResponse(
                 forward_stream(req_data, req_id, p_url, d_url),
                 media_type="text/event-stream",

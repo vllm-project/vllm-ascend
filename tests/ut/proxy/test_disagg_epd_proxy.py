@@ -423,6 +423,22 @@ def test_separate_prefill_rejects_multiple_handoffs_before_encode(monkeypatch, s
     assert proxy.app.state.stats.inflight == 0
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_image_followed_by_plain_text_is_forwarded_unchanged(monkeypatch, stream):
+    encode, decode = FakeSession([FakeResponse()]), FakeSession([FakeResponse()])
+    monkeypatch.setattr(proxy, "encode_session", encode)
+    monkeypatch.setattr(proxy, "decode_session", decode)
+    payload = {**_image_request(), "stream": stream}
+    payload["messages"][0]["content"].append("Describe this diagram.")
+
+    response = TestClient(proxy.app).post("/v1/chat/completions", json=payload)
+
+    assert response.status_code == 200
+    assert len(proxy.extract_mm_items(payload)) == 1
+    assert encode.calls[0]["json"]["messages"] == payload["messages"]
+    assert decode.calls[0]["json"] == payload
+
+
 @pytest.mark.parametrize("options", [{"n": 2, "temperature": 1.0}, {"use_beam_search": True}])
 def test_combined_pd_preserves_sampling_options(monkeypatch, options):
     encode, decode = FakeSession([FakeResponse()]), FakeSession([FakeResponse()])
@@ -1110,7 +1126,23 @@ def test_tracked_streaming_response_releases_on_cancellation():
     assert stats.inflight == 0
 
 
-@pytest.mark.parametrize("body", [b"", b"{", b"\xff", b"null", b"[]", b'"text"', b"1"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"{",
+        b"\xff",
+        b"null",
+        b"[]",
+        b'"text"',
+        b"1",
+        b'{"messages":null}',
+        b'{"messages":[null]}',
+        b'{"messages":[{"content":1}]}',
+        b'{"messages":[{"content":[null]}],"stream":true}',
+        b'{"messages":[{"content":[{"type":[]}]}]}',
+    ],
+)
 def test_invalid_chat_body_returns_400_before_dispatch(monkeypatch, body):
     monkeypatch.setattr(proxy.app.state, "p_urls", [PREFILL_URL])
     session = FakeSession([])

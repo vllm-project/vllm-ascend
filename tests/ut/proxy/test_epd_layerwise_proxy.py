@@ -31,6 +31,15 @@ def test_remote_image_is_routed_without_local_open(monkeypatch, url):
     assert proxy.calculate_messages_size({"messages": [message]}, b"")["mul_token"] > 0
 
 
+def test_image_followed_by_plain_text_counts_both_modalities():
+    image = {"type": "image_url", "image_url": {"url": "https://example.org/image.jpg"}}
+    messages = [{"content": "hello"}, {"content": [image, "Describe this.", {"type": "text", "text": "Now."}]}]
+    assert proxy.calculate_messages_size({"messages": messages}, b"") == {
+        "text_char_count": len("helloDescribe this.Now."),
+        "mul_token": 1,
+    }
+
+
 @pytest.mark.parametrize("url", ["", "data:image/png;base64,invalid", "data:image/png"])
 def test_invalid_image_returns_client_error(url):
     message = {"content": [{"type": "image_url", "image_url": {"url": url}}]}
@@ -285,6 +294,33 @@ def test_invalid_body_returns_400_before_dispatch(http_routing, api, body):
             httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client,
         ):
             response = await client.post(f"/v1/{api}", content=body, headers={"content-type": "application/json"})
+            assert response.status_code == 400
+            handler.assert_not_called()
+            assert_routing_released(routing)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        None,
+        [None],
+        [{"content": 1}],
+        [{"content": [None]}],
+        [{"content": [{"type": []}]}],
+        [{"content": [{"type": "text", "text": None}]}],
+        [{"content": [{"type": "image_url", "image_url": None}]}],
+    ],
+)
+def test_invalid_messages_rejected_before_dispatch(http_routing, messages):
+    async def check():
+        handler = Mock(side_effect=AssertionError("unexpected dispatch"))
+        async with (
+            http_routing(handler) as routing,
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client,
+        ):
+            response = await client.post("/v1/chat/completions", json={"messages": messages, "stream": True})
             assert response.status_code == 400
             handler.assert_not_called()
             assert_routing_released(routing)
