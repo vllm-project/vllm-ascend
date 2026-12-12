@@ -180,6 +180,8 @@ def test_transfer_parameter_keepalive_and_sync_on_error(monkeypatch):
     _patch_fake_npu(monkeypatch)
     tensor = torch.arange(16, dtype=torch.float32).reshape(4, 4)
     pieces = plan_rank_transfers((4, 4), M2NLayout(M2NMesh((1, 1), 0), None), M2NLayout(M2NMesh((1, 2), 1), (-1, 1)), 0)
+    with pytest.raises(ValueError, match="requires keepalive"):
+        transfer_parameter(Mock(), cast(Any, _FakeStream()), tensor, pieces, send=True, sync=False)
     keepalive: list[torch.Tensor] = []
     stream = _FakeStream()
     transfer_parameter(
