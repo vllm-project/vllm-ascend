@@ -25,6 +25,7 @@ from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.utils import replace_parameter
 
+from vllm_ascend.ascend_config import is_mega_moe_token_gated
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, draft_megamoe_requires_mxfp, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -339,8 +340,15 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 setattr(layer, f"{tensor_name}_list", expert_list)
                 delattr(layer, tensor_name)
         elif use_mega_moe:
-            layer.cann_mega_moe_w13_weight_list = [weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)]
-            layer.cann_mega_moe_w2_weight_list = [weight.clone() for weight in layer.w2_weight.data.unbind(dim=0)]
+            # Token-gated MegaMoe keeps the stacked weights for the non-fused
+            # prefill path; the per-expert lists are views over the same storage.
+            keep_prefill_layout = is_mega_moe_token_gated()
+            if keep_prefill_layout:
+                layer.cann_mega_moe_w13_weight_list = list(layer.w13_weight.data.unbind(dim=0))
+                layer.cann_mega_moe_w2_weight_list = list(layer.w2_weight.data.unbind(dim=0))
+            else:
+                layer.cann_mega_moe_w13_weight_list = [weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)]
+                layer.cann_mega_moe_w2_weight_list = [weight.clone() for weight in layer.w2_weight.data.unbind(dim=0)]
 
             layer.cann_mega_moe_w13_weight_scale_list = [
                 t.reshape(-1) for t in layer.w13_weight_scale.data.unbind(dim=0)
@@ -352,8 +360,13 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             layer.cann_mega_moe_w2_scale_bias_list = [
                 t.reshape(-1).to(torch.float32) for t in layer.w2_scale_bias.data.unbind(dim=0)
             ]
-            for tensor_name in tensor_names:
-                delattr(layer, tensor_name)
+            if keep_prefill_layout:
+                # Same storage as the int8 views, only the dtype differs.
+                layer.w13_weight.data = self._pack_to_int32(layer.w13_weight.data)
+                layer.w2_weight.data = self._pack_to_int32(layer.w2_weight.data)
+            else:
+                for tensor_name in tensor_names:
+                    delattr(layer, tensor_name)
         else:
             layer.w13_weight.data = self._pack_to_int32(layer.w13_weight.data)
             layer.w2_weight.data = self._pack_to_int32(layer.w2_weight.data)

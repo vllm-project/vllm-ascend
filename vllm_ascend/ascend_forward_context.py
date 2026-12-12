@@ -10,7 +10,12 @@ from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parall
 from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
 from vllm.logger import logger
 
-from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
+from vllm_ascend.ascend_config import (
+    get_ascend_config,
+    is_deepgemm_mega_moe_requested,
+    is_mega_moe_supported,
+    is_mega_moe_token_gated,
+)
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     MoECommPolicy,
@@ -129,6 +134,42 @@ def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _mega_moe_token_bound(vllm_config: VllmConfig) -> int:
+    """Largest pure decode step: ``max_num_seqs * (1 + num_speculative_tokens)``."""
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    num_speculative_tokens = getattr(speculative_config, "num_speculative_tokens", 0) or 0
+    return vllm_config.scheduler_config.max_num_seqs * (1 + num_speculative_tokens)
+
+
+def use_cann_megamoe_for_batch(
+    num_tokens: int | None,
+    vllm_config: VllmConfig,
+    cudagraph_runtime_mode: CUDAGraphMode | None = None,
+) -> bool:
+    """Whether MegaMoe runs for this batch.
+
+    ``use_cann_megamoe`` only says the weights were prepared. On A2/A3 any
+    batch within the decode-size token bound runs the fused operator, including
+    mixed batches and short prefills; larger batches keep the non-fused path in
+    the same process. FULL graphs replay their captured padded size, PIECEWISE
+    graphs stay non-fused, and A5 is not gated.
+    """
+    if not use_cann_megamoe(vllm_config):
+        return False
+    if not is_mega_moe_token_gated():
+        return True
+    if cudagraph_runtime_mode == CUDAGraphMode.FULL and (num_tokens is None or num_tokens <= 0):
+        # Capture has no settled token count; replay keeps this decision.
+        return True
+    if cudagraph_runtime_mode not in (None, CUDAGraphMode.NONE, CUDAGraphMode.FULL):
+        return False
+    logger.info_once(
+        "MegaMoe token gate: batches within max_num_seqs * (1 + num_speculative_tokens) tokens "
+        "use the CANN MegaMoe operator; larger batches keep the non-fused path."
+    )
+    return num_tokens is not None and 0 < num_tokens <= _mega_moe_token_bound(vllm_config)
+
+
 @contextmanager
 def set_ascend_forward_context(
     attn_metadata: Any,
@@ -185,6 +226,7 @@ def set_ascend_forward_context(
             vllm_config,
             is_draft_model=is_draft_model,
             draft_moe_quant_type=draft_moe_quant_type,
+            cudagraph_runtime_mode=aclgraph_runtime_mode,
         )
 
         forward_context.moe_comm_type = moe_comm_type
@@ -196,7 +238,7 @@ def set_ascend_forward_context(
             model_comm_methods[moe_comm_type] if model_comm_methods is not None else get_moe_comm_method(moe_comm_type)
         )
         forward_context.is_decode_only_node = _is_decode_only_node(vllm_config)
-        forward_context.use_mega_moe = use_cann_megamoe(vllm_config)
+        forward_context.use_mega_moe = use_cann_megamoe_for_batch(max_num_tokens, vllm_config, aclgraph_runtime_mode)
         forward_context.draft_moe_quant_type = draft_moe_quant_type
 
         tp_world_size = get_tensor_model_parallel_world_size()
@@ -369,13 +411,18 @@ def _select_capacity_and_expert_density_moe_comm_method(
     mc2_tokens_capacity: int,
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
+    cudagraph_runtime_mode: CUDAGraphMode | None = None,
 ) -> MoECommType:
-    # Prefer FUSED_MC2 whenever the mega_moe operator is available and the
-    # profile grants CANN_MEGAMOE; a plain enable_fused_mc2=1 keeps the
-    # dispatch_ffn_combine path.
-    if use_cann_megamoe(vllm_config):
+    # Batches within the token bound take FUSED_MC2; larger prefill batches
+    # fall through to the non-fused path that reads the retained weights.
+    if use_cann_megamoe_for_batch(num_tokens, vllm_config, cudagraph_runtime_mode):
         return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
+    # Plain dispatch_ffn_combine: only when MegaMoe weights were never prepared.
+    if (
+        get_ascend_config().enable_fused_mc2 == 1
+        and not use_cann_megamoe(vllm_config)
+        and get_ep_group().world_size <= 32
+    ):
         return MoECommType.FUSED_MC2
     num_experts = vllm_config.model_config.get_num_experts()
     ep_world_size = (
@@ -397,10 +444,16 @@ def _select_fused_or_capacity_moe_comm_method(
     mc2_tokens_capacity: int,
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
+    cudagraph_runtime_mode: CUDAGraphMode | None = None,
 ) -> MoECommType:
-    if use_cann_megamoe(vllm_config):
+    if use_cann_megamoe_for_batch(num_tokens, vllm_config, cudagraph_runtime_mode):
         return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
+    # Plain dispatch_ffn_combine: only when MegaMoe weights were never prepared.
+    if (
+        get_ascend_config().enable_fused_mc2 == 1
+        and not use_cann_megamoe(vllm_config)
+        and get_ep_group().world_size <= 32
+    ):
         return MoECommType.FUSED_MC2
 
     if num_tokens is None or num_tokens <= mc2_tokens_capacity:
@@ -415,6 +468,7 @@ def _select_capacity_and_world_size_moe_comm_method(
     mc2_tokens_capacity: int,
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
+    cudagraph_runtime_mode: CUDAGraphMode | None = None,
 ) -> MoECommType:
     if is_deepgemm_mega_moe_requested(vllm_config) and getattr(get_ep_group(), "_deepgemm_supported", False) is True:
         if not is_draft_model or draft_moe_quant_type == QuantType.W4A8MXFP:
@@ -422,12 +476,11 @@ def _select_capacity_and_world_size_moe_comm_method(
     if get_ascend_config().enable_fused_mc2 == 1:
         if is_mega_moe_supported():
             if is_draft_model and draft_moe_quant_type not in A5_SUPPORT_MEGA_MOE_QUANT_TYPES:
-                # The A5 mega moe (FUSED_MC2) operator only supports a subset of
-                # quantized weight layouts. An unquantized (or unsupported-quantized)
-                # MTP draft MoE layer must skip FUSED_MC2 and fall through to the
-                # original MoE path (MC2/ALLGATHER/ALLTOALL) below.
+                # The A5 operator only supports a subset of quantized weight
+                # layouts; other draft MoE layers fall through below.
                 pass
             else:
+                # A5 is the only profile on this policy and is not token-gated.
                 return MoECommType.FUSED_MC2
     draft_config = None
     if is_draft_model:
@@ -465,6 +518,7 @@ def select_moe_comm_method(
     vllm_config: VllmConfig,
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
+    cudagraph_runtime_mode: CUDAGraphMode | None = None,
 ) -> MoECommType | None:
     """Select the MoE communication method from the active hardware policy,
     parallel settings, and token count.
@@ -474,6 +528,8 @@ def select_moe_comm_method(
         vllm_config (VllmConfig): Runtime configuration for the model.
         is_draft_model (bool): Whether the model runs in MTP mode.
         draft_moe_quant_type (QuantType): Quantization type of the draft MoE experts.
+        cudagraph_runtime_mode (CUDAGraphMode | None): Graph mode of the current
+            batch; PIECEWISE graphs stay on the non-fused path.
     Returns:
         MoECommType | None: The selected MoE communication method.
     """
@@ -505,6 +561,7 @@ def select_moe_comm_method(
             mc2_tokens_capacity,
             is_draft_model,
             draft_moe_quant_type,
+            cudagraph_runtime_mode,
         )
     logger.debug(
         "MoE comm method selected: policy=%s, method=%s, num_tokens=%d, mc2_capacity=%s, "
@@ -520,7 +577,9 @@ def select_moe_comm_method(
 
 
 def select_draft_moe_comm_routes(
-    num_tokens: int, vllm_config: VllmConfig
+    num_tokens: int,
+    vllm_config: VllmConfig,
+    cudagraph_runtime_mode: CUDAGraphMode | None = None,
 ) -> tuple[MoECommType | None, dict[str, MoECommType | None]]:
     """Select the batch and layer routes from the loaded draft's quantization types."""
     speculative_config = getattr(vllm_config, "speculative_config", None)
@@ -535,14 +594,22 @@ def select_draft_moe_comm_routes(
     if quant_types:
         default_quant_type = next(iter(quant_types)) if len(quant_types) == 1 else QuantType.NONE
     default_route = select_moe_comm_method(
-        num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=default_quant_type
+        num_tokens,
+        vllm_config,
+        is_draft_model=True,
+        draft_moe_quant_type=default_quant_type,
+        cudagraph_runtime_mode=cudagraph_runtime_mode,
     )
     if len(quant_types) <= 1 or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
         return default_route, {}
 
     routes = {
         quant_type: select_moe_comm_method(
-            num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=quant_type
+            num_tokens,
+            vllm_config,
+            is_draft_model=True,
+            draft_moe_quant_type=quant_type,
+            cudagraph_runtime_mode=cudagraph_runtime_mode,
         )
         for quant_type in quant_types
     }

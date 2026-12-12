@@ -90,6 +90,11 @@ def is_mega_moe_supported() -> bool:
     return _MEGA_MOE_SUPPORTED
 
 
+def is_mega_moe_token_gated() -> bool:
+    """Whether MegaMoe runs only within the decode-size token budget (A2/A3)."""
+    return not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
+
+
 def validate_additional_config_bool(value: Any, path: str) -> bool:
     """Apply the same pydantic bool rules to values read before config init."""
     try:

@@ -35,6 +35,7 @@ def _make_vllm_config(
     cudagraph_capture_sizes: list[int] | None = None,
     max_cudagraph_capture_size: int = 0,
     max_num_batched_tokens: int = 0,
+    max_num_seqs: int = 256,
     hidden_size: int = 2048,
     kv_connector: str | None = None,
     kv_role: str | None = None,
@@ -77,6 +78,7 @@ def _make_vllm_config(
         compilation_config=compilation_config,
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=max_num_batched_tokens,
+            max_num_seqs=max_num_seqs,
             recompute_scheduler_enable=recompute_scheduler_enable,
         ),
         kv_transfer_config=kv_transfer_config,
@@ -104,6 +106,11 @@ def _patch_select_moe_comm_method_deps(
         "get_ascend_config",
         lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2),
     )
+    # enable_fused_mc2=1 has no MegaMoe weights, whatever is installed.
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: False)
+    # Keep the selector tests independent of the host hardware profile.
+    token_gated = device_type in (AscendDeviceType.A2, AscendDeviceType.A3)
+    monkeypatch.setattr(afc, "is_mega_moe_token_gated", lambda: token_gated, raising=False)
 
 
 def test_set_mc2_tokens_capacity_without_cudagraph_aligns_per_tp_rank():
@@ -333,8 +340,8 @@ def test_select_moe_comm_method_a2_enable_fused_mc2(
 
 @pytest.mark.parametrize("cann_megamoe_available", [True, False])
 def test_select_moe_comm_method_a2_cann_megamoe_selection(monkeypatch, cann_megamoe_available):
-    # EP=48 is above the plain dispatch_ffn_combine bound (32), so only the
-    # MegaMoe capability branch can select FUSED_MC2 here.
+    # EP=48 exceeds the dispatch bound (32), so only the MegaMoe branch can
+    # select FUSED_MC2; keep the batch within the token bound.
     _patch_select_moe_comm_method_deps(
         monkeypatch,
         device_type=AscendDeviceType.A2,
@@ -343,10 +350,85 @@ def test_select_moe_comm_method_a2_cann_megamoe_selection(monkeypatch, cann_mega
         enable_fused_mc2=1,
     )
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: cann_megamoe_available)
-    vllm_config = _make_vllm_config(world_size=48, num_experts=128, quant_type="w4a8")
+    monkeypatch.setattr(afc, "is_mega_moe_token_gated", lambda: True, raising=False)
+    vllm_config = _make_vllm_config(world_size=48, num_experts=128, quant_type="w4a8", max_num_seqs=8192)
 
     expected = MoECommType.FUSED_MC2 if cann_megamoe_available else MoECommType.ALLGATHER
     assert afc.select_moe_comm_method(4097, vllm_config) == expected
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "expected"),
+    [
+        (256, MoECommType.FUSED_MC2),
+        (4097, MoECommType.ALLGATHER),
+    ],
+)
+def test_select_moe_comm_method_a2_token_gate(monkeypatch, num_tokens, expected):
+    # Within the bound -> fused; above it -> non-fused.
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A2,
+        capacity=128,
+        ep_world_size=8,
+        enable_fused_mc2=1,
+    )
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    monkeypatch.setattr(afc, "is_mega_moe_token_gated", lambda: True, raising=False)
+    vllm_config = _make_vllm_config(world_size=8, num_experts=128, quant_type="w4a8", max_num_seqs=256)
+
+    assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
+
+
+def test_select_moe_comm_method_a2_graph_mode(monkeypatch):
+    # FULL graphs apply the same bound at their captured size; PIECEWISE stays
+    # non-fused.
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A2,
+        capacity=128,
+        ep_world_size=8,
+        enable_fused_mc2=1,
+    )
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    monkeypatch.setattr(afc, "is_mega_moe_token_gated", lambda: True, raising=False)
+    vllm_config = _make_vllm_config(world_size=8, num_experts=128, quant_type="w4a8", max_num_seqs=64)
+
+    assert (
+        afc.select_moe_comm_method(4097, vllm_config, cudagraph_runtime_mode=CUDAGraphMode.FULL)
+        == MoECommType.ALLGATHER
+    )
+    assert (
+        afc.select_moe_comm_method(64, vllm_config, cudagraph_runtime_mode=CUDAGraphMode.FULL) == MoECommType.FUSED_MC2
+    )
+    assert (
+        afc.select_moe_comm_method(6, vllm_config, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
+        == MoECommType.ALLGATHER
+    )
+
+
+def test_use_cann_megamoe_for_batch_token_gate(monkeypatch):
+    # Bound is max_num_seqs without speculation and max_num_seqs * (1 + k) with MTP.
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    monkeypatch.setattr(afc, "is_mega_moe_token_gated", lambda: True, raising=False)
+    vllm_config = _make_vllm_config(max_num_seqs=256)
+
+    assert afc.use_cann_megamoe_for_batch(256, vllm_config) is True
+    assert afc.use_cann_megamoe_for_batch(257, vllm_config) is False
+    assert afc.use_cann_megamoe_for_batch(None, vllm_config) is False
+
+    vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=4)
+    assert afc.use_cann_megamoe_for_batch(1280, vllm_config) is True
+    assert afc.use_cann_megamoe_for_batch(1281, vllm_config) is False
+
+    # FULL keeps the bound; PIECEWISE stays non-fused.
+    assert afc.use_cann_megamoe_for_batch(1280, vllm_config, CUDAGraphMode.FULL) is True
+    assert afc.use_cann_megamoe_for_batch(4097, vllm_config, CUDAGraphMode.FULL) is False
+    assert afc.use_cann_megamoe_for_batch(6, vllm_config, CUDAGraphMode.PIECEWISE) is False
+
+    # A5 keeps the fused operator for every batch.
+    monkeypatch.setattr(afc, "is_mega_moe_token_gated", lambda: False, raising=False)
+    assert afc.use_cann_megamoe_for_batch(4097, vllm_config) is True
 
 
 @pytest.mark.parametrize(
