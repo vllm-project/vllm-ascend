@@ -12,6 +12,7 @@ import logging
 from pathlib import Path
 
 import torch
+import torch_npu
 from safetensors import safe_open
 from torch import nn
 from vllm.distributed import get_pp_group
@@ -20,6 +21,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, 
 from vllm_ascend.utils import (
     get_rotation_matrix,
     get_rotation_path,
+    is_internal_npu_format,
     lmhead_tp_enable,
 )
 
@@ -138,7 +140,15 @@ def align_draft_weights(model, projection, vllm_config):
     if rotation_path is not None:
         rotation = get_rotation_matrix(rotation_path).cpu()
         weight = projection.weight
-        weight.copy_(process_weight(weight.cpu(), rotation).to(weight.device))
+        aligned = process_weight(weight.cpu(), rotation).to(weight.device)
+        if is_internal_npu_format(weight):
+            # In-place copy_ from an ND tensor into a FRACTAL_NZ weight can
+            # trigger an unsupported TransData op on CANN; cast the new tensor
+            # to the original internal format and rebind weight.data instead.
+            npu_format = int(torch_npu.get_npu_format(weight))
+            weight.data = torch_npu.npu_format_cast(aligned, npu_format)
+        else:
+            weight.copy_(aligned)
     else:
         if get_pp_group().world_size == 1:
             return
