@@ -63,6 +63,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `msmonitor_use_daemon`              | bool | `False` | Whether to use daemon mode for msmonitor. The legacy `MSMONITOR_USE_DAEMON` environment variable is no longer supported. |
 | `torch_npu_profiler_with_stack`     | bool | `False` | Enables operator-level call stacks by default when `torch_profiler_with_stack` is true in `--profiler-config`. For one session, set `profiler_kwargs.with_stack` in the `/start_profile` request. Call stack collection adds overhead. |
 | `enable_mlapo`                      | bool | `True`  | Whether to enable fused preprocessing on eligible dense MLA layers. Sparse Flash Attention (SFA) selects its preprocessing path independently. The legacy `VLLM_ASCEND_ENABLE_MLAPO` environment variable is no longer supported. |
+| `kda_verify_backend` | string | `"triton"` | Set to `"fla"` to enable ordinary GLM RecoverSSM Verify on Ascend 950 after model projections. Requires an FLA NPU build exposing the 17-tensor `npu_glm_kda_pd_verify` API. Eligible batches contain 1–16 requests and use BF16 projections, 96 local heads, head dimension 128, convolution width 4, five speculative tokens, PCP=1 and no LoRA, with last-contiguous history and FP32/BF16 checkpoint state; outer cache strides may be non-contiguous. Other configurations and mixed batches retain the regular path. O projection, TP handling and post-sampling Commit remain in the model. See the ordinary Verify notes below. |
 | `mlapo_keep_prefill_weights`        | bool | `False` | When True, keep MLAPO prefill weights on NPU instead of freeing them on kv_consumer (decode-only D) nodes. D nodes have normal local-prefill paths (recompute / fallback / preempt) that crash when the weights are freed (issue #11882). Enable this to trade NPU memory for stability. |
 | `weight_nz_mode`                    | int  | `1`     | Weight NZ mode. `0` disables NZ, `1` enables NZ only for quantized weights, and `2` also enables NZ for BF16/FP16 weights when supported. The legacy `VLLM_ASCEND_ENABLE_NZ` environment variable is no longer supported. |
 | `fp8_mode`                          | str  | `"mxfp8"` | How a block-wise FP8 checkpoint (`quant_method: "fp8"`) is executed. `"mxfp8"` re-quantizes the weights to MXFP8, one E8M0 scale per 32 elements. `"native"` keeps the checkpoint's float8 weights and their 128x128 block scales for the block-wise FP8 matmul. `"mxfp8"` remains the default because it is currently the faster of the two; both this option and the MXFP8 implementation will be deprecated and removed once the native path is optimized. See [Native FP8 checkpoints](../feature_guide/quantization.md#3-native-fp8-checkpoints-no-quantization-step-needed). |
@@ -564,3 +565,35 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## GLM ordinary RecoverSSM Verify
+
+Ascend 950 上可设置 `--additional-config '{"kda_verify_backend":"fla"}'`，
+启用 GLM-5.3-Flash 的普通投机 Verify 融合入口。默认仍为 `"triton"`。
+安装的 FLA NPU 包必须提供 `npu_glm_kda_pd_verify` 的 17 张量接口；
+只有旧 `npu_glm_kda_recover_ssm` 接口的包不满足要求。
+配套算子及安装方法见 [FLA #1590](https://github.com/flashserve/flash-linear-attention-npu/pull/1590)。
+
+模型先执行 QKV、beta 和两路门投影，融合算子再完成卷积、Verify 和 sigmoid 门控 RMSNorm，
+最后继续模型原有的 O 投影和 TP 处理。输入投影、输出投影与通信不进入融合算子。
+Verify 只读 checkpoint，更新卷积历史及四份候选记录；采样后的 Commit 沿用原路径。
+卷积和范数权重在加载阶段准备，重载时原地刷新，保持图所引用的缓存地址。
+
+优化路径要求完整的 96 个本地 head、head dimension 128、卷积宽度 4、
+五个 speculative tokens、PCP=1、无 LoRA，且批次只有普通 speculative Verify，
+请求数（batch）为 1–16。需使用配套 #1590 的 H96 版本；早期 H64 构建不适用。
+投影输出需为 BF16，checkpoint 可为 FP32 或 BF16；历史池的通道末维须连续。`conv_history`、`checkpoint`、`correction`、`key_gate`、`decay_cache` 和 `normalized_key_cache` 均支持外层 padding、切片或轴置换及非零 storage_offset，末维 stride 必须为 1；正步长须满足按 stride 排序后的不重叠条件。六个 view 原样传给算子并保留原地写回，需安装配套 #1590 的非连续布局版本。
+不满足条件时使用常规路径，包括其他 head 数、batch=0 或 batch>16。
+动态前缀、状态页和上一轮接受数直接作为设备张量传入。
+
+调用级回归入口：
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/models/test_glm5next_fla_verify.py
+```
+
+单测检查 17 个实参、缓存别名、connector 顺序、O 投影、输出缓冲、容量裁剪、
+H96 的 batch 1–16、范围外回退以及权重重载。硬件侧另有实际模型方法的 FP32/BF16 调用检查、
+动态 graph 和原模型 Commit 接续验证，证据随配套算子提供。
+当前提交按调用级范围验收；整模加载、实际多卡 TP、128K 服务容量、整模精度与吞吐尚未验证。
+配套算子的加速比是卷积到门控 RMSNorm 范围内的设备耗时，不代表整模吞吐提升。

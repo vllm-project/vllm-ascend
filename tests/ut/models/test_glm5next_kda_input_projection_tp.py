@@ -166,6 +166,7 @@ def test_projection_tp_matches_dense_weights_with_ragged_and_idle_owners(monkeyp
             g_b_proj=linear(gate_weight),
             o_proj=linear(output_weight) if output_op is None else output_op.apply,
             o_norm=lambda output, gate: output * gate.unsqueeze(0).sigmoid(),
+            _can_pd_verify=lambda *args: False,
             _forward_core=lambda qkv_proj_states, g1, beta, core_attn_out: core(
                 qkv_proj_states, g1, beta, core_attn_out
             ),
