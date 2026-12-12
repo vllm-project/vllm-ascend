@@ -1,0 +1,4 @@
+pr: 24673
+entries:
+  - category: documentation
+    text: Added GLM-5 W8A8 recipes for single-node, two-node data parallel, and four-node prefill/decode serving on Ascend A3. The presets include the validated 0.23.0 image and Mooncake V1 topology.
