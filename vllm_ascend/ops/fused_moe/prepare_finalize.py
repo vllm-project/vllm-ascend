@@ -15,6 +15,7 @@
 # This file is a part of the vllm-ascend project.
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 import torch
 import torch.distributed as dist
@@ -553,6 +554,54 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             padded_hidden_states_shape=None,
             pertoken_scale=pertoken_scale,
         )
+
+    def prepare_dp_local_topk(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        select_experts: Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+        *,
+        quantize_activations: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        # Pad both inputs before TopK so the dummy rows match the gathered-logits path.
+        self.num_tokens = hidden_states.shape[0]
+        pad_size = _EXTRA_CTX.max_tokens_across_dp - self.num_tokens
+        if pad_size > 0:
+            hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
+            router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
+        route_stream = getattr(self, "_local_topk_stream", None)
+        if route_stream is None:
+            self._local_topk_stream = route_stream = torch.npu.Stream(device=hidden_states.device)
+
+        main = torch.npu.current_stream(device=hidden_states.device)
+        route_stream.wait_stream(main)
+        with torch.npu.stream(route_stream):
+            weights, expert_ids = select_experts(hidden_states, router_logits)
+            packed_weights = weights.to(torch.float32).contiguous().view(torch.int32)
+            packed = torch.cat((packed_weights, expert_ids.to(torch.int32)), dim=1)
+            router_logits.record_stream(route_stream)
+            hidden_states.record_stream(route_stream)
+            ready = route_stream.record_event()
+
+        group = self.moe_config.dp_group
+        pertoken_scale = None
+        if quantize_activations:
+            # Match the scale calculation of fused routing quant_mode=3.
+            quantized, scale = torch_npu.npu_dynamic_mx_quant(
+                hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=DynamicMXQuantScaleAlg.CEIL
+            )
+            # HCCL carries E4M3 bytes; the consumer interprets them as FP8.
+            hidden_states = group.all_gather(quantized.view(torch.uint8), 0).view(quantized.dtype)
+            pertoken_scale = group.all_gather(scale, 0)
+        else:
+            hidden_states = group.all_gather(hidden_states, 0)
+
+        # Only the final collective depends on local TopK.
+        main.wait_event(ready)
+        packed.record_stream(main)
+        packed = group.all_gather(packed, 0)
+        packed_weights, packed_ids = packed.chunk(2, dim=1)
+        return hidden_states, packed_weights.contiguous().view(torch.float32), packed_ids.contiguous(), pertoken_scale
 
     def _prepare_with_dp_group(
         self,

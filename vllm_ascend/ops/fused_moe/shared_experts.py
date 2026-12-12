@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import wraps
 from typing import TypeAlias
@@ -121,6 +121,7 @@ class SubmittedSharedExpertGateUp:
     gate_up_input_scale: torch.Tensor | None
     local_dp_metadata: tuple[int, int] | None
     path: SharedExpertMLPPath
+    early_down_input: LinearInput | None = field(default=None, kw_only=True)
 
 
 class AscendSharedExperts:
@@ -1295,23 +1296,33 @@ class AscendSharedExperts:
         shared_act = self.apply_activation(gate_up)
         return self._prepare_linear_input_for_overlap(self.layer.down_proj, shared_act)
 
+    def enqueue_activation_before_routed(
+        self, submitted_gate_up: SubmittedSharedExpertGateUp
+    ) -> SubmittedSharedExpertGateUp:
+        if not self.multistream_overlap or submitted_gate_up.path is not SharedExpertMLPPath.W8A8_MXFP_LINEAR:
+            return submitted_gate_up
+        with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
+            down_input = self._prepare_w8a8_mxfp_down_input(submitted_gate_up.gate_up)
+        return replace(submitted_gate_up, early_down_input=down_input)
+
     def _finish_linear_wrapped_mlp(
         self,
         submitted_gate_up: SubmittedSharedExpertGateUp,
         milestones: RoutedMoEMilestones,
     ) -> torch.Tensor:
-        self._wait_for_routed_stage(
-            milestones,
-            milestones.shared_activation_overlap_start,
-            "shared_activation_overlap_start",
-        )
-        # All staged backends place activation/quantization alongside routed
-        # GMM2. The Down matmul remains behind combine.
-        if submitted_gate_up.path is SharedExpertMLPPath.W8A8_MXFP_LINEAR:
-            down_input = self._prepare_w8a8_mxfp_down_input(submitted_gate_up.gate_up)
-        else:
-            shared_act = self.apply_activation(submitted_gate_up.gate_up)
-            down_input = self._prepare_linear_input_for_overlap(self.layer.down_proj, shared_act)
+        down_input = getattr(submitted_gate_up, "early_down_input", None)
+        if down_input is None:
+            self._wait_for_routed_stage(
+                milestones,
+                milestones.shared_activation_overlap_start,
+                "shared_activation_overlap_start",
+            )
+            # Run activation/quantization alongside routed GMM2 on the default path.
+            if submitted_gate_up.path is SharedExpertMLPPath.W8A8_MXFP_LINEAR:
+                down_input = self._prepare_w8a8_mxfp_down_input(submitted_gate_up.gate_up)
+            else:
+                shared_act = self.apply_activation(submitted_gate_up.gate_up)
+                down_input = self._prepare_linear_input_for_overlap(self.layer.down_proj, shared_act)
         self._wait_for_routed_stage(
             milestones,
             milestones.routed_combine_start,

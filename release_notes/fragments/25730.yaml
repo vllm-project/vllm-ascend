@@ -1,0 +1,8 @@
+pr: 25730
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash on Ascend 950 can use CATLASS sparse attention, fused iHC and
+      overlapping projection/MoE execution with the shared target adapter.
+      Existing W4A8 decode and W4A4 prefill configurations need no new switches.
+      First-iHC reuses its compiled kernels across prefill batch sizes.

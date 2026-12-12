@@ -408,6 +408,18 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:
+        from vllm.config import get_current_vllm_config_or_none
+
+        from vllm_ascend.device.device_config import is_950
+
+        config = get_current_vllm_config_or_none()
+        if (
+            config is not None
+            and config.parallel_config.use_sequence_parallel_moe
+            and getattr(getattr(config.model_config, "hf_text_config", None), "model_type", None) == "hy_v4_flash"
+            and is_950()
+        ):
+            return "vllm_ascend.models.hy_v4_flash.parallel.FlashSequenceCommunicator"
         return "vllm_ascend.distributed.device_communicators.npu_communicator.NPUCommunicator"
 
     @classmethod

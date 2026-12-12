@@ -21,7 +21,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from abc import ABC, abstractmethod
-from typing import Generic
+from typing import Generic, cast
 
 import torch
 import torch_npu
@@ -42,6 +42,7 @@ from vllm_ascend.lora.fused_moe import (
 )
 from vllm_ascend.lora.quant_moe import validate_quant_moe_lora_activation_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
+    LocalExpertWeightMask,
     MoEAllGatherCombineMetadata,
     MoEAllToAllCombineMetadata,
     MoEMC2CombineMetadata,
@@ -432,10 +433,14 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         else:
             quant_mode = -1
 
+        mask = token_dispatch_input.local_expert_weight_mask
+        fuse_local_mask = (
+            expert_map is not None and mask is not None and mask.supports(expert_map, topk_ids, topk_weights)
+        )
         if expert_map is not None:
             global_num_experts = len(expert_map) + global_redundant_expert_num
-            mask = expert_map[topk_ids] != -1
-            topk_weights = topk_weights * mask
+            if not fuse_local_mask:
+                topk_weights = topk_weights * (expert_map[topk_ids] != -1)
             first_expert_idx = get_ep_group().rank_in_group * self.num_experts_local
             last_expert_idx = first_expert_idx + self.num_experts_local
         else:
@@ -454,6 +459,16 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             quant_mode=quant_mode,
             act_quant_type=act_quant_type,
         )
+        if fuse_local_mask:
+            # MXFP8's second expert projection returns BF16 on this dispatch path.
+            bf16_combine = quant_type == QuantType.W8A8MXFP and sorted_hidden_states.dtype in (
+                torch.bfloat16,
+                torch.float8_e4m3fn,
+            )
+            weight_dtype = torch.bfloat16 if bf16_combine else topk_weights.dtype
+            topk_weights = cast(LocalExpertWeightMask, mask).apply(
+                expert_map, topk_ids, topk_weights, dtype=weight_dtype
+            )
         expert_tokens = expert_tokens.to(torch.int64)
         group_list_type = 1  # `count` mode
 

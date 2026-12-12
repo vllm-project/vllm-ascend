@@ -19,6 +19,7 @@
 from dataclasses import dataclass
 from enum import Enum, auto
 from math import lcm
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -303,6 +304,9 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
 
         self.update_param_tp_status()
 
+    # A model can provide a lookup for standard vocabulary shards.
+    sharded_lookup: Any = None
+
     def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
         """Publish the padded batch length for lookup outside model forward."""
         # Empty batches still use a nonzero collective size; output rows are
@@ -339,6 +343,8 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
     def forward(self, input_):
         if self.token_exchange_group is not None:
             return self._forward_with_token_exchange(input_)
+        if self.sharded_lookup is not None:
+            return self.sharded_lookup(self, input_)
         return self._forward_standard(input_)
 
     def _forward_with_token_exchange(self, input_):
@@ -426,7 +432,6 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
 
     def _forward_standard(self, input_):
         if self.tp_size > 1:
-            # Build the mask.
             masked_input, input_mask = self._mask_input_for_vocab_range(
                 input_,
                 self.shard_indices.org_vocab_start_index,
@@ -436,15 +441,13 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 self.shard_indices.added_vocab_end_index,
             )
         else:
-            masked_input = input_
-        # Get the embeddings.
-        output_parallel = self.quant_method.embedding(self, masked_input.long())
-        # Mask the output embedding.
-        if self.tp_size > 1:
-            output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
-        else:
-            return output_parallel
+            return self.quant_method.embedding(self, input_.long())
 
+        output_parallel = self.quant_method.embedding(self, masked_input.long())
+        output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
+        return self._reduce_standard_embedding(output_parallel)
+
+    def _reduce_standard_embedding(self, output_parallel):
         reduce_group = self.output_reduce_group
         if reduce_group is None or reduce_group.world_size == 1:
             return output_parallel

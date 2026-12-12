@@ -422,6 +422,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     matching upstream vLLM's RoutedExperts responsibility split.
     """
 
+    use_dp_local_topk = False
+    local_expert_weight_mask = None
+
     def __init__(
         self,
         *args,
@@ -725,8 +728,39 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             prepare_quant_type = QuantType.NONE
         if self.router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
+
         topk_done = None
+        prepare = moe_comm_method.prepare_finalize if self.use_dp_local_topk else None
         if (
+            mega_gate is None
+            and topk_after is None
+            and isinstance(prepare, PrepareAndFinalizeWithAllGather)
+            and not enable_force_load_balance
+            and isinstance(self.router, AscendFusedTopKRouter)
+            and self.router.tid2eid is None
+            and self.router.bias_vl is None
+            and self.router.custom_routing_function is None
+            and self.moe_config.dp_size > 1
+            and self.moe_config.pcp_size == 1
+            and not self.moe_config.is_sequence_parallel
+            and not prepare._use_ep_sequence_parallel()
+        ):
+
+            def select_local(input_: torch.Tensor, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                return self._select_experts(input_, logits, enable_force_load_balance=False, input_ids=input_ids)
+
+            quantize_activations = (
+                self.quant_type == QuantType.W4A8MXFP
+                and hidden_states.dtype == torch.bfloat16
+                and not self.apply_router_weight_on_input
+                and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE)
+            )
+            hidden_states, topk_weights, topk_ids, pertoken_scale = prepare.prepare_dp_local_topk(
+                hidden_states, router_logits, select_local, quantize_activations=quantize_activations
+            )
+            mc2_mask = None
+            padded_hidden_states_shape = None
+        elif (
             mega_gate is None
             and topk_after is None
             and self._can_route_on_owner(moe_comm_method, enable_force_load_balance)
