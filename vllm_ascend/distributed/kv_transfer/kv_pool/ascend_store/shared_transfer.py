@@ -858,17 +858,30 @@ class SharedPoolTransfer:
         finally:
             self._abort_all()
 
-    def lookup(self, token_len, hashes, draft_suffixes=()):
+    def lookup(self, token_len, hashes, draft_suffixes=(), *, hbm_hit_tokens=0):
+        if not 0 <= hbm_hit_tokens <= token_len:
+            raise ValueError("hbm_hit_tokens must be between zero and token_len")
         if not self.layouts:
             return 0
         layouts = [(layout, draft) for _, layout, draft in self.prefix_layouts()]
+        for layout, _ in layouts:
+            if layout.chunk_size <= 0 or layout.hash_block_size <= 0 or layout.chunk_size % layout.hash_block_size != 0:
+                raise ValueError("Shared pool chunk_size must be a positive multiple of hash_block_size")
         alignment = math.lcm(self.worker.cache_transfer_granularity, *(layout.chunk_size for layout, _ in layouts))
         upper = token_len // alignment * alignment
+        # This is the complete common prefix already present in HBM. It is
+        # returned when no external object extends it, so callers never create
+        # an external load plan for a result at or below hbm_hit_tokens.
+        lower = hbm_hit_tokens // alignment * alignment
+        if upper <= lower:
+            return lower
 
         def block_keys(layout, draft, end):
             hash_index = end // layout.hash_block_size - 1
             if hash_index >= len(hashes):
                 return []
+            if hash_index < hbm_hit_tokens // layout.hash_block_size:
+                raise ValueError("Shared lookup attempted to read an omitted HBM hash")
             digest = (
                 draft_block_digest(hashes, hash_index, draft_suffixes)
                 if draft
@@ -885,12 +898,15 @@ class SharedPoolTransfer:
         config = self.worker.vllm_config.kv_transfer_config
 
         def attention_bound(layout, draft, limit):
-            ends = range(layout.chunk_size, limit + 1, layout.chunk_size)
+            # Loads include the whole chunk containing hbm_hit_tokens. Probe
+            # its terminal hash, but never any chunk wholly covered by HBM.
+            first_end = (hbm_hit_tokens // layout.chunk_size + 1) * layout.chunk_size
+            ends = range(first_end, limit + 1, layout.chunk_size)
             if config.kv_role != "kv_producer":
                 for end in ends:
                     if not readable(layout, draft, end):
-                        return (end - 1) // alignment * alignment
-                return limit
+                        return max(lower, (end - layout.chunk_size) // alignment * alignment)
+                return max(lower, limit)
 
             keys_by_block = []
             for end in ends:
@@ -901,7 +917,8 @@ class SharedPoolTransfer:
             max_blocks = int(config.kv_connector_extra_config.get("layerwise_max_transfer_blocks", 0))
             hits = query_block_hits(self.worker.m_store, keys_by_block, max_blocks)
             first_miss = hits.index(False) if False in hits else len(hits)
-            return first_miss * layout.chunk_size // alignment * alignment
+            hit_end = first_end - layout.chunk_size + first_miss * layout.chunk_size
+            return max(lower, hit_end // alignment * alignment)
 
         attention = [(layout, draft) for layout, draft in layouts if not layout.state]
         if self._lookup_executor is None or len(attention) < 2:
@@ -917,10 +934,10 @@ class SharedPoolTransfer:
         # Recurrent checkpoints are sparse and only the chosen boundary will
         # be loaded. Probe candidates newest first without scanning history.
         checkpoints = [(layout, draft) for layout, draft in layouts if layout.state]
-        for end in range(upper, 0, -alignment):
+        for end in range(upper, lower, -alignment):
             if all(readable(layout, draft, end) for layout, draft in checkpoints):
                 return end
-        return 0
+        return lower
 
     def _abort_all(self):
         errors = []
