@@ -993,6 +993,8 @@ class AscendEplbState(_eplb_state.EplbState):
     ) -> torch.Tensor | None:
         # The upstream profile path scatters against the full physical map.
         # Reconstruct that input only for the duration of the fallback call.
+        # Upstream must read the window through model_state during this call
+        # and must not cache a tensor reference across the temporary swap.
         local_windows = []
         try:
             for model_state in self.model_states.values():

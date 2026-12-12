@@ -329,6 +329,44 @@ def test_profile_rearrange_restores_compact_history(monkeypatch, fails):
     assert model_state.expert_load_window is window
 
 
+def test_profile_rearrange_matches_full_window_logical_load(monkeypatch):
+    group = SimpleNamespace(rank=lambda: 1, size=lambda: 2)
+    monkeypatch.setattr(upstream_eplb_state, "get_ep_group", lambda: SimpleNamespace(device_group=group))
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._suspended = False
+    state.is_async = True
+    state.expert_load_window_size = 2
+    model = SimpleNamespace(num_moe_layers=1, num_logical_experts=4)
+    # Rank 1 owns slots 3..5, including two replicas of logical expert 1.
+    mapping = torch.tensor([[0, 1, 2, 1, 3, 1]])
+    full = torch.tensor([[[0, 0, 0, 2, 3, 5]], [[0, 0, 0, 7, 11, 13]]], dtype=torch.int32)
+    local = full[..., 3:].clone()
+    state.model_states = {
+        "baseline": SimpleNamespace(model=model, physical_to_logical_map=mapping, expert_load_window=full),
+        "compact": SimpleNamespace(
+            model=model,
+            physical_to_logical_map=mapping,
+            expert_load_window=local,
+            _local_load_window_slice=eplb_state._local_expert_slice(mapping.shape[-1], group.size(), group.rank()),
+        ),
+    }
+
+    class ReachedAllReduce(Exception):
+        pass
+
+    def check_logical_load(loads):
+        baseline, compact = loads
+        torch.testing.assert_close(baseline, torch.tensor([[0, 27, 0, 14]]))
+        torch.testing.assert_close(compact, baseline)
+        raise ReachedAllReduce
+
+    # Run upstream's real scatter and window sum, stopping before communication.
+    monkeypatch.setattr(state, "_allreduce_list", check_logical_load)
+    with pytest.raises(ReachedAllReduce):
+        state.rearrange(is_profile=True)
+    assert state.model_states["compact"].expert_load_window is local
+
+
 def test_first_commit_discards_load_history_on_a_non_allgather_profile():
     """The first commit must clear the history too, with no earlier refresh.
 
