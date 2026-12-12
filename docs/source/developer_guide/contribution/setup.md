@@ -63,6 +63,11 @@ Then run the checks:
 bash format.sh ci
 ```
 
+!!! note
+    `bash format.sh ci` runs `pre-commit run --all-files --hook-stage manual`: the
+    lint and static checks of the CI pipeline, not the unit or E2E tests. See
+    [Write and run tests](./testing.md) for the test commands.
+
 If `format.sh ci` fails on `gitleaks-offline-scan` alone, the hook could not run on your machine. This happens for environment or Git history reasons even when the change adds no secret. Continue and let CI confirm.
 
 ## Test containers
