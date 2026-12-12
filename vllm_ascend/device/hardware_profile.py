@@ -146,6 +146,9 @@ class HardwareCapability(Enum):
     GRAPH_MM_REDUCE_SCATTER_FUSION = auto()
     # Register the FX graph rewrite that fuses the supported muls-plus-add pattern.
     GRAPH_MULS_ADD_FUSION = auto()
+    # Out-of-place torch._foreach_add (aclnnForeachAddListV2). The in-place V1
+    # form exists on every generation; only V2 is missing on A6.
+    FOREACH_ADD_V2 = auto()
     # Register the FX graph rewrites for supported RMSNorm-plus-quant patterns.
     GRAPH_NORM_QUANT_FUSION = auto()
     # Register the FX graph rewrite that fuses q/k RMSNorm, RoPE and the weight-less
@@ -210,6 +213,10 @@ class HardwareCapability(Enum):
     # Import and register the compiled vLLM-Ascend custom-op library at runtime.
     # This is independent of whether custom ops are enabled by default.
     RUNTIME_CUSTOM_OPS = auto()
+    # Fused Gemma RMSNorm custom op (requires aclnnGemmaRmsNorm binary).
+    GEMMA_RMS_NORM_OP = auto()
+    # Fused add+RMSNorm+bias custom op (requires aclnnAddRmsNormBias binary).
+    ADD_RMS_NORM_BIAS_OP = auto()
     # Legacy implementation selector: install the standard worker patch bundle.
     STANDARD_WORKER_PATCHES = auto()
     # Legacy implementation selector: install the standard Mamba platform patch.
@@ -403,6 +410,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
         HardwareCapability.ATB_EXTENSIONS,
         HardwareCapability.ATB_WARMUP,
+        HardwareCapability.ADD_RMS_NORM_BIAS_OP,
         HardwareCapability.BGMV_SGMV_META_REGISTRATION,
         HardwareCapability.FLA_GDN_PREFILL,
         HardwareCapability.FLA_GDN_RECURRENT_FUSION,
@@ -410,6 +418,8 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
         HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
         HardwareCapability.GRAPH_MULS_ADD_FUSION,
+        HardwareCapability.FOREACH_ADD_V2,
+        HardwareCapability.GEMMA_RMS_NORM_OP,
         HardwareCapability.GRAPH_NORM_QUANT_FUSION,
         HardwareCapability.GRAPH_QKV_NORM_ROPE_FUSION,
         HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN,
@@ -474,6 +484,9 @@ _A5_CAPABILITIES = frozenset(
         HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
         HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
         HardwareCapability.GRAPH_MULS_ADD_FUSION,
+        HardwareCapability.FOREACH_ADD_V2,
+        HardwareCapability.GEMMA_RMS_NORM_OP,
+        HardwareCapability.ADD_RMS_NORM_BIAS_OP,
         HardwareCapability.GRAPH_NORM_QUANT_FUSION,
         HardwareCapability.LOCAL_KV_COMM_RESOURCE,
         HardwareCapability.LORA_CUSTOM_OPS,
@@ -508,15 +521,21 @@ _A6_UNSUPPORTED_CAPABILITIES = frozenset(
         HardwareCapability.ATB_WARMUP,
         # No flash-attention-npu models are enabled on A6.
         HardwareCapability.FLASH_ATTN_NPU_3,
-        # The muls_add fusion pass traces torch._foreach_add (aclnnForeachAddListV2),
-        # which has no ascend960dt binary on A6.
-        HardwareCapability.GRAPH_MULS_ADD_FUSION,
+        # Only the out-of-place V2 form is missing; plain muls_add fusion stays
+        # enabled on A6 while skipping the foreach patterns.
+        HardwareCapability.FOREACH_ADD_V2,
         # The current A6 CANN MatMul+ReduceScatter kernel rejects the fusion pass's
         # AIV communication mode. Sequence parallelism uses unfused ops.
         HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
         # CANN registers no ascend960dt TopKTopP binary, so sampling falls back
         # to the PyTorch implementation.
         HardwareCapability.NPU_TOP_K_TOP_P,
+        # CANN registers no ascend960dt GemmaRmsNorm binary; fall back to
+        # npu_rms_norm with (1 + weight).
+        HardwareCapability.GEMMA_RMS_NORM_OP,
+        # CANN registers no ascend960dt AddRmsNormBias binary; fall back to
+        # npu_add_rms_norm plus bias add.
+        HardwareCapability.ADD_RMS_NORM_BIAS_OP,
     }
 )
 _A6_CAPABILITIES = (_A5_CAPABILITIES - _A6_UNSUPPORTED_CAPABILITIES) | {
@@ -596,10 +615,12 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             capabilities=frozenset(
                 {
                     HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS,
+                    HardwareCapability.ADD_RMS_NORM_BIAS_OP,
                     HardwareCapability.DISTRIBUTED_COMMUNICATION_ADAPTATION,
                     HardwareCapability.FUSED_MOE_COMPATIBILITY,
                     HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
                     HardwareCapability.GDN_COMPATIBILITY,
+                    HardwareCapability.GEMMA_RMS_NORM_OP,
                     HardwareCapability.IRQ_CPU_RESERVATION,
                     HardwareCapability.LORA_CUSTOM_OPS,
                     HardwareCapability.NPU_TOP_K_TOP_P,

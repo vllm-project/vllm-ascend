@@ -7,10 +7,67 @@ import torch
 import torch_npu
 
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
-from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
+from vllm_ascend.device.device_op import (
+    A5DeviceAdaptor,
+    A6DeviceAdaptor,
+    Ascend310PDeviceAdaptor,
+    BaseDeviceAdaptor,
+)
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
+
+
+@pytest.mark.parametrize(
+    ("storage_dtype", "use_fp4", "expect_dtype"),
+    [(torch.uint8, True, True), (torch.uint8, False, False), (torch.bfloat16, True, False)],
+)
+def test_moe_routing_passes_logical_dtype_only_for_packed_fp4(storage_dtype, use_fp4, expect_dtype):
+    hidden_states = torch.zeros((1, 2), dtype=storage_dtype)
+    topk_ids = torch.zeros((1, 1), dtype=torch.int32)
+    fp4 = object()
+    with (
+        mock.patch("vllm_ascend.device.device_op.torch_npu.float4_e2m1fn_x2", fp4, create=True),
+        mock.patch("vllm_ascend.device.device_op.torch_npu.npu_moe_init_routing_v2", create=True) as op,
+    ):
+        BaseDeviceAdaptor.npu_moe_init_routing(
+            hidden_states, topk_ids, active_num=1, expert_num=1, act_quant_type=fp4 if use_fp4 else None
+        )
+
+    op.assert_called_once()
+    if expect_dtype:
+        assert op.call_args.kwargs["x_dtype"] is fp4
+    else:
+        assert "x_dtype" not in op.call_args.kwargs
+
+
+def test_a6_gemma_rms_norm_falls_back_to_rms_norm():
+    x = torch.ones((2, 4), dtype=torch.bfloat16)
+    weight = torch.full((4,), 0.5, dtype=torch.bfloat16)
+    expected = torch.zeros_like(x)
+    with (
+        mock.patch(
+            "vllm_ascend.device.device_op.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A6),
+        ),
+        mock.patch("vllm_ascend.device.device_op.torch_npu.npu_rms_norm", return_value=(expected, None)) as op,
+    ):
+        out = BaseDeviceAdaptor.npu_gemma_rms_norm(x, weight, 1e-6)
+
+    assert out is expected
+    op.assert_called_once()
+    torch.testing.assert_close(op.call_args.args[1], 1.0 + weight)
+
+
+def test_a6_moe_token_unpermute_preserves_negative_indices():
+    permuted = torch.zeros((2, 4))
+    sorted_indices = torch.tensor([-1, 0], dtype=torch.int32)
+    probs = torch.ones((2, 1))
+    with mock.patch("vllm_ascend.device.device_op.torch_npu.npu_moe_token_unpermute", return_value=permuted) as op:
+        A6DeviceAdaptor.npu_moe_token_unpermute(permuted, sorted_indices, probs)
+
+    op.assert_called_once()
+    assert torch.equal(op.call_args.kwargs["sorted_indices"], sorted_indices)
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])

@@ -29,6 +29,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
         HardwareCapability.ATB_EXTENSIONS,
         HardwareCapability.ATB_WARMUP,
+        HardwareCapability.ADD_RMS_NORM_BIAS_OP,
         HardwareCapability.BGMV_SGMV_META_REGISTRATION,
         HardwareCapability.FLA_GDN_PREFILL,
         HardwareCapability.FLA_GDN_RECURRENT_FUSION,
@@ -36,6 +37,8 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
         HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
         HardwareCapability.GRAPH_MULS_ADD_FUSION,
+        HardwareCapability.FOREACH_ADD_V2,
+        HardwareCapability.GEMMA_RMS_NORM_OP,
         HardwareCapability.GRAPH_NORM_QUANT_FUSION,
         HardwareCapability.GRAPH_QKV_NORM_ROPE_FUSION,
         HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN,
@@ -86,6 +89,9 @@ _A5_EXPECTED_CAPABILITIES = frozenset(
         HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
         HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
         HardwareCapability.GRAPH_MULS_ADD_FUSION,
+        HardwareCapability.FOREACH_ADD_V2,
+        HardwareCapability.GEMMA_RMS_NORM_OP,
+        HardwareCapability.ADD_RMS_NORM_BIAS_OP,
         HardwareCapability.GRAPH_NORM_QUANT_FUSION,
         HardwareCapability.LOCAL_KV_COMM_RESOURCE,
         HardwareCapability.LORA_CUSTOM_OPS,
@@ -149,10 +155,12 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType._310P: frozenset(
         {
             HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS,
+            HardwareCapability.ADD_RMS_NORM_BIAS_OP,
             HardwareCapability.DISTRIBUTED_COMMUNICATION_ADAPTATION,
             HardwareCapability.FUSED_MOE_COMPATIBILITY,
             HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
             HardwareCapability.GDN_COMPATIBILITY,
+            HardwareCapability.GEMMA_RMS_NORM_OP,
             HardwareCapability.IRQ_CPU_RESERVATION,
             HardwareCapability.LORA_CUSTOM_OPS,
             HardwareCapability.NPU_TOP_K_TOP_P,
@@ -170,9 +178,11 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.ATB_EXTENSIONS,
             HardwareCapability.ATB_WARMUP,
             HardwareCapability.FLASH_ATTN_NPU_3,
-            HardwareCapability.GRAPH_MULS_ADD_FUSION,
+            HardwareCapability.FOREACH_ADD_V2,
             HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
             HardwareCapability.NPU_TOP_K_TOP_P,
+            HardwareCapability.GEMMA_RMS_NORM_OP,
+            HardwareCapability.ADD_RMS_NORM_BIAS_OP,
         }
     )
     | {HardwareCapability.DISABLE_OP_EARLY_START},
@@ -413,5 +423,10 @@ def test_a6_uses_unfused_matmul_reduce_scatter_and_disables_op_early_start() -> 
     a5 = get_hardware_profile(AscendDeviceType.A5)
     assert not a6.supports(HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION)
     assert a6.supports(HardwareCapability.DISABLE_OP_EARLY_START)
+    assert a6.supports(HardwareCapability.GRAPH_MULS_ADD_FUSION)
+    assert not a6.supports(HardwareCapability.FOREACH_ADD_V2)
+    assert not a6.supports(HardwareCapability.GEMMA_RMS_NORM_OP)
+    assert not a6.supports(HardwareCapability.ADD_RMS_NORM_BIAS_OP)
     assert a5.supports(HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION)
     assert not a5.supports(HardwareCapability.DISABLE_OP_EARLY_START)
+    assert a5.supports(HardwareCapability.FOREACH_ADD_V2)
