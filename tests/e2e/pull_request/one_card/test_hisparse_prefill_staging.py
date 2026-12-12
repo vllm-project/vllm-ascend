@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch_npu  # noqa: F401
-import triton
+from vllm.triton_utils import triton
 from vllm.v1.hisparse.runtime import HiSparseRuntime, PagedCacheView
 
 from vllm_ascend.attention import sfa_hisparse
