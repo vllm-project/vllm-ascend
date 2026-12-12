@@ -440,7 +440,6 @@ class TestNPUWorkerV2(TestBase):
             enable_cpu_binding=False,
         )
         manager = ExpertOffloadManager()
-        seen_suppressed: list[bool] = []
         with (
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
             patch.object(NPUWorker, "_warm_up_atb"),
@@ -474,15 +473,16 @@ class TestNPUWorkerV2(TestBase):
             worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
             worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
             worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
-            mock_warmup_kernels.side_effect = lambda *args, **kwargs: seen_suppressed.append(
-                manager.observation_suppressed
+            mock_warmup_kernels.side_effect = lambda *args, **kwargs: manager.prepare_cache_observation(
+                1, has_prefill=False
             )
 
             worker.compile_or_warm_up_model()
 
             mock_warmup_kernels.assert_called_once_with(worker.model_runner, worker.execute_model, worker.sample_tokens)
-            assert seen_suppressed == [True]
-            assert manager.observation_suppressed is False
+            assert manager.num_observed_tokens == 0
+            manager.prepare_cache_observation(1, has_prefill=False)
+            assert manager.num_observed_tokens == 1
 
     def test_compile_or_warm_up_model_skips_v2_warmup_for_encoder_only_runner(self):
         """Encoder-only workers use the upstream MMEncoderModelRunner.

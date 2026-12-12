@@ -173,24 +173,6 @@ def test_lrc_full_pool_observes_decode_only_and_preserves_residency(expert_facto
     assert binding.lrc.layer_step(0) == 2
 
 
-def test_suppressed_decode_skips_lrc_history_and_cache_stats(expert_factory, manager_factory):
-    layer, _ = expert_factory(cache_stats_log_interval=1)
-    manager = manager_factory(layer)
-    binding = layer._expert_offload_binding
-    ids, weights = torch.tensor([[4, 5]]), torch.full((1, 2), 0.5)
-
-    with manager.suppress_cache_observation():
-        manager.prepare_cache_observation(1, has_prefill=False)
-        binding.prepare(layer, ids, weights)
-    assert binding.lrc.layer_step(0) == 0
-    assert binding.cache_calls == 0
-
-    manager.prepare_cache_observation(1, has_prefill=False)
-    binding.prepare(layer, ids, weights)
-    assert binding.lrc.layer_step(0) == 1
-    assert binding.cache_calls == 1
-
-
 @pytest.mark.parametrize("kind", ["mxfp4", "mxfp8"])
 def test_full_pool_fallback_counts_host_loads_on_rebuild_and_reuse(
     expert_factory, manager_factory, native_runtime, kind
