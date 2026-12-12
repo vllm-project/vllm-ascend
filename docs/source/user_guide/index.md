@@ -19,7 +19,7 @@ The vLLM Ascend user guide covers deployment with MindIE Motor and Volcano Kthen
 - **[Environment Variables](configuration/env_vars.md)** — Configure vLLM Ascend via environment variables
 - **[Additional Configuration](configuration/additional_config.md)** — Additional configuration options
 - **[Runtime Configuration](configuration/runtime_config.md)** — Runtime Guard JSON configuration reference
-- **[MS Service Metric](ms_service_metric.md)** — Enable metrics and add vLLM Ascend metric points
+- **[MS Service Metric](configuration/ms_service_metric.md)** — Enable metrics and add vLLM Ascend metric points
 - **[Score Encoder Cache Manager](configuration/encoder_cache_manager.md)** — Configure score-based encoder caching for online and offline inference
 
 ## Feature Guide
