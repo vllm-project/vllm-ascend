@@ -563,3 +563,33 @@ def test_init_device_selects_runner_and_orders_registration(
     assert worker.model_runner is runner
     if xlite:
         assert worker.xlite_runner is runner
+
+
+@pytest.mark.parametrize("runner_fails", [False, True])
+def test_static_kernel_release_requires_successful_runner_shutdown(monkeypatch, runner_fails):
+    from vllm.v1.worker import gpu_worker
+
+    from vllm_ascend.worker.worker import NPUWorker
+
+    events = []
+
+    def stop_runner():
+        events.append("runner")
+        if runner_fails:
+            raise RuntimeError("runner shutdown failed")
+
+    worker = object.__new__(NPUWorker)
+    worker._static_kernel_runtime_initialized = True
+    worker.profiler = None
+    worker.elastic_ep_executor = Mock()
+    worker.model_runner = SimpleNamespace(model=None, shutdown=stop_runner)
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_shutdown", lambda: events.append("kv"))
+    monkeypatch.setattr(gpu_worker, "ensure_ec_transfer_shutdown", lambda: events.append("ec"))
+    monkeypatch.setattr(worker, "_release_static_kernel_runtime", lambda: events.append("static"))
+    if runner_fails:
+        with pytest.raises(RuntimeError, match="runner shutdown failed"):
+            worker.shutdown()
+        assert events == ["kv", "ec", "runner"]
+    else:
+        worker.shutdown()
+        assert events == ["kv", "ec", "runner", "static"]
