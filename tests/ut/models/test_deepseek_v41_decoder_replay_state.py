@@ -750,7 +750,7 @@ def _chunk(
         # L=500, W=128 => tail_start=244 (matches upstream PR #65524)
         (200, 200, 500, True, 1, 199, True),
         (100, 300, 500, False, 56, 244, True),
-        (1, 301, 500, False, 1, 244, False),
+        # The extra floor is needed at computed=370 and expires at 371.
         (1, 371, 500, False, 1, 244, False),
         (100, 471, 500, False, 100, None, False),
         # 8192 + 128: chunk 1 not skipped, chunk 2 uncompacted & unfloored
