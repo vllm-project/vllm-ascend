@@ -14,6 +14,7 @@
  */
 
 #include "../op_kernel/arch35/qsfa_a5_address_precompute.h"
+#include "../op_kernel/arch35/qsfa_a5_bsnd_kv_cache_policy.h"
 #include <map>
 #include <vector>
 #include <numeric>
@@ -667,6 +668,56 @@ ge::graphStatus QSFAMlaTiling::DoOpTiling(QSFATilingInfo *qsfaInfo)
     CalcBlockDim();
     GetWorkspaceSize();
     GenTilingKey();
+    const auto &cfg = *qsfaInfo_;
+    if (cfg.isA5 && cfg.inputQType == ge::DT_BF16 && cfg.inputKvType == ge::DT_FLOAT8_E4M3FN &&
+        cfg.qLayout == QSFALayout::BSND && cfg.kvLayout == QSFALayout::BSND &&
+        cfg.n1Size == 32 && cfg.n2Size == 1 && cfg.qHeadDim == 576 && cfg.kHeadDim == 656 &&
+        cfg.vHeadDim == 656 && cfg.sparseBlockCount == 2048 && cfg.sparseBlockSize == 1 &&
+        cfg.sparseMode == 3 && cfg.attentionMode == 2 && cfg.ropeHeadDim == 64 &&
+        cfg.quantScaleRepoMode == 1 && cfg.tileSize == 128 && !cfg.actualQSeqLenFlag && !cfg.returnSoftmaxLse &&
+        cfg.preTokens == INT64_MAX && cfg.nextTokens == INT64_MAX && cfg.bSize > 0 && cfg.s1Size > 0 &&
+        cfg.s2Size > 0 && cfg.bSize <= INT32_MAX / cfg.s1Size / 2048 && cfg.bSize <= INT32_MAX / cfg.s2Size) {
+        const uint32_t rows = cfg.bSize * cfg.s1Size;
+        // Dense sparse lists avoid a per-query GM count and AIV/AIC handshake.
+        // Negative and out-of-window indices remain masked inside every tile.
+        constexpr uint64_t topK = 2048;
+        const bool fixedPrefill = cfg.bSize == 1 && !cfg.actualSeqLenFlag;
+        const bool skipPrefix = fixedPrefill && cfg.s1Size >= cfg.s2Size + 32;
+        const int64_t firstVisible = static_cast<int64_t>(cfg.s2Size) - static_cast<int64_t>(cfg.s1Size) + 1;
+        const uint64_t missing = firstVisible > 0 && firstVisible < static_cast<int64_t>(topK) ? topK - firstVisible : 0;
+        // With a compact top-k list, the potential padding of the first rows is triangular.
+        // This is a scheduling heuristic. Every slot still checks its own logical/causal mask.
+        const bool nearlyFull = fixedPrefill && rows >= 128 && firstVisible > 0 &&
+            100 * missing * (missing + 1) <= 2 * topK * cfg.s1Size;
+        const bool fullSpan = (fixedPrefill || rows >= 65) && (firstVisible >= static_cast<int64_t>(topK) || nearlyFull);
+        if (cfg.s1Size == 1) {
+            tilingKey_ = GET_TPL_TILING_KEY(
+                0U, 0U, QSFA_LAYOUT_BSND, QSFA_LAYOUT_BSND, QSFA_BSND_DECODE_TEMPLATE, 0U);
+        } else if (skipPrefix) {
+            tilingKey_ = GET_TPL_TILING_KEY(
+                0U, 0U, QSFA_LAYOUT_BSND, QSFA_LAYOUT_BSND, QSFA_BSND_SKIP_PREFIX_TEMPLATE, 0U);
+        } else if (fullSpan && fixedPrefill && cfg.s2Size > 524288 && cfg.s1Size >= 512) {
+            tilingKey_ = GET_TPL_TILING_KEY(
+                0U, 0U, QSFA_LAYOUT_BSND, QSFA_LAYOUT_BSND, QSFA_BSND_LONG_PACKED_TEMPLATE, 0U);
+        } else if (fullSpan) {
+            tilingKey_ = GET_TPL_TILING_KEY(
+                0U, 0U, QSFA_LAYOUT_BSND, QSFA_LAYOUT_BSND, QSFA_BSND_FULL_TEMPLATE, 0U);
+        } else {
+            tilingKey_ = GET_TPL_TILING_KEY(
+                0U, 0U, QSFA_LAYOUT_BSND, QSFA_LAYOUT_BSND, QSFA_BSND_TRIM_TEMPLATE, 0U);
+        }
+        const uint32_t liveRows = skipPrefix ? cfg.s2Size : rows;
+        const uint32_t maximum = std::min<uint32_t>(aicNum_, std::min<uint32_t>(32, liveRows));
+        const uint32_t waves = (liveRows + maximum - 1) / maximum;
+        const uint32_t cores = (liveRows + waves - 1) / waves;
+        auto plat = platform_ascendc::PlatformAscendC(cfg.platformInfo);
+        blockDim_ = plat.CalcTschBlockDim(cores*2, cores, cores*2);
+        workspaceSize_ = libapiSize_ + static_cast<uint64_t>(rows) * 64;
+        if (qsfa_a5_bsnd::UseSharedDecodedKv(fullSpan && fixedPrefill, cfg.s1Size, cfg.s2Size)) {
+            workspaceSize_ += (1 + static_cast<uint64_t>(cfg.s2Size)) * 576 * sizeof(uint16_t);
+        }
+    }
+
 
     if ((SetBlockDim(blockDim_) != ge::GRAPH_SUCCESS) ||
         (SetTilingKey(tilingKey_) != ge::GRAPH_SUCCESS) ||
