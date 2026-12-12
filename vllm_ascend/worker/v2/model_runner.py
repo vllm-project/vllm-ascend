@@ -1968,8 +1968,7 @@ def graph_manager_wrapper(model_runner):
         decode_query_lens: Mapping[int, int] | None = None,
     ):
         assert decode_query_lens is not None
-        manager_cls = getattr(model_runner.model_state, "aclgraph_manager_cls", ModelAclGraphManager)
-        return manager_cls(
+        return ModelAclGraphManager(
             vllm_config,
             device,
             cudagraph_mode,

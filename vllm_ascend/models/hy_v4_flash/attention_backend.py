@@ -1210,11 +1210,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
         return
 
-    score_groups = (
-        layer.indexer is not None
-        and not layer._short_indexpool_capture
-        and layer.max_model_len > (layer.indexer.budget + 1) * layer.indexer.ratio
-    )
+    score_groups = layer.indexer is not None and layer.max_model_len > (layer.indexer.budget + 1) * layer.indexer.ratio
     use_paged_pool = False
     page_scales = layer.decode_index_scales
     use_c8_pages = page_scales is not None and num_queries <= PAGED_C8_MAX_QUERIES

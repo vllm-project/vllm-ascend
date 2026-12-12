@@ -31,8 +31,9 @@ existing tensor/CANN alternatives; no test score is inherited for the port.
 
 The model-owned input state prepares n-gram hashes, RoPE positions and
 Engram rows before graph execution. Fixed buffers are reused for matching
-capture descriptors. Short/long context graphs are selected from metadata;
-exceptions restore the original graph entry. BF16 four-layer UVA and INT8
+capture descriptors. The common ModelAclGraphManager owns capture,
+dispatch and replay. Short and long contexts use the same complete-path
+graph with device-side visibility masks. BF16 four-layer UVA and INT8
 mapped group dequantization retain separate eligibility gates.
 
 Mooncake transfers complete packed pages through its unchanged pull path.
@@ -64,5 +65,7 @@ pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash
 Ascend 950DT operator regression passed 36 cases, including exact INT8
 lookup equivalence and C8 page/scale/padding checks. Real W4A4 P DP2 +
 W4A8 BF16 RTG16 D DP2 completed 12/12 AISBench requests with remote KV
-and target graph replay. These functional checks, CPU tests and the
+and target graph replay using the common graph manager. The official
+CUDAGraph statistics reported FULL mode on both Decode ranks. These
+functional checks, CPU tests and the
 source-copy audit do not qualify dataset accuracy or performance.

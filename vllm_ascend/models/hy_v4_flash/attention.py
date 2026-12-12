@@ -759,7 +759,6 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         self._prefill_input_projection = None
         self._prefill_shared_input_schemes = None
         self.use_pd_decode = is_decode_consumer(vllm_config)
-        self._short_indexpool_capture = False
         self.native_decode_attention = not reuse_target and uses_decode_fusions(vllm_config)
         self.decode_data_fusions = self.native_decode_attention and HAS_TRITON
         self.decode_index_pages = None
@@ -1058,7 +1057,6 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 if (
                     decode
                     and self.indexer is not None
-                    and not self._short_indexpool_capture
                     and self.max_model_len > (self.indexer.budget + 1) * self.indexer.ratio
                 ):
                     q_c = torch_npu.npu_rms_norm(q_a, norm.weight, norm.variance_epsilon)[0]

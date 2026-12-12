@@ -29,15 +29,12 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.hy_v4_flash.common.engram import FlashNgramHashState as UpstreamFlashNgramHashState
 from vllm.models.hy_v4_flash.common.engram import head_range
 from vllm.triton_utils import HAS_TRITON, triton
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 
-from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
 from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
 from vllm_ascend.ops.triton.hy_v4_flash import engram_kernels
 from vllm_ascend.ops.triton.hy_v4_flash.prepare import _fused_engram_hash_kernel
-from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 from .attention_backend import flash_metadata_batch
@@ -1296,7 +1293,6 @@ NUM_LAYERS = 4
 pack_engram_row_hashes = engram_kernels.pack_engram_row_hashes
 scatter_engram_rows = engram_kernels.scatter_engram_rows
 try_gather_decode_engram_rows = engram_kernels.try_gather_decode_engram_rows
-graph_logger = logger
 
 
 def fused_engram_hashes(
@@ -1413,102 +1409,6 @@ def _supports_fused_query_lengths(input_batch):
     return all(0 <= int(end) - int(start) <= MAX_FUSED_QUERY_LEN for start, end in zip(starts, starts[1:]))
 
 
-class FlashAclGraphManager(ModelAclGraphManager):
-    graphs: dict[Any, Any]
-
-    def capture(self, model, model_state, *args, **kwargs):
-        super().capture(model, model_state, *args, **kwargs)
-        self._short_graphs = {}
-        if not uses_decode_fusions(self.vllm_config):
-            return
-        layers = [
-            module
-            for module in model.modules()
-            if getattr(module, "indexer", None) is not None and hasattr(module, "_short_indexpool_capture")
-        ]
-        if not layers:
-            return
-        self._short_limits = {layer.layer_name: (layer.indexer.budget + 1) * layer.indexer.ratio for layer in layers}
-        long_graphs = self.graphs
-        self.graphs = {}
-        try:
-            for layer in layers:
-                layer._short_indexpool_capture = True
-            super().capture(model, model_state, *args, **kwargs)
-            self._short_graphs = self.graphs
-        finally:
-            self.graphs = long_graphs
-            for layer in layers:
-                layer._short_indexpool_capture = False
-
-    def _init_candidates(self):
-        super()._init_candidates()
-        decode_graphs = [
-            desc for desc in self._capture_descs.get(CUDAGraphMode.FULL, ()) if desc.uniform_token_count is not None
-        ]
-        self._capture_descs.clear()
-        self._candidates.clear()
-        if decode_graphs:
-            self._capture_descs[CUDAGraphMode.FULL] = decode_graphs
-
-    def dispatch(self, num_reqs, num_tokens, uniform_token_count, num_active_loras, max_query_len=None, num_ubatches=1):
-        if uniform_token_count is not None:
-            desc = super().dispatch(
-                num_reqs, num_tokens, uniform_token_count, num_active_loras, max_query_len, num_ubatches
-            )
-            if desc in self.graphs:
-                return desc
-        return BatchExecutionDescriptor(
-            cg_mode=CUDAGraphMode.NONE,
-            num_tokens=num_tokens,
-            num_reqs=num_reqs,
-            num_active_loras=num_active_loras,
-            num_ubatches=num_ubatches,
-        )
-
-    def run_fullgraph(self, desc):
-        short_graph = getattr(self, "_short_graphs", {}).get(desc)
-        state = self.model_runner.model_state
-        if short_graph is not None and self._can_replay_short_graph(state.attn_metadata):
-            original = self.graphs[desc]
-            self.graphs[desc] = short_graph
-            try:
-                output = super().run_fullgraph(desc)
-            finally:
-                self.graphs[desc] = original
-        else:
-            output = super().run_fullgraph(desc)
-        graph_logger.info_once(
-            "FULL ACLGraph replay is active for HYV4 Flash target (%d requests, %d query tokens).",
-            desc.num_reqs,
-            desc.num_tokens,
-        )
-        return output
-
-    def _updatable_graph_replay(self, desc, attn_metadata):
-        graph = self.graphs[desc]
-        if isinstance(graph, UpdatableGraph) and not graph.tasks and not graph.provider_sizes:
-            return ModelCudaGraphManager.run_fullgraph(self, desc)
-        return super()._updatable_graph_replay(desc, attn_metadata)
-
-    def _can_replay_short_graph(self, metadata):
-        if not isinstance(metadata, dict):
-            return False
-        # KV groups can supply different sequence lengths. Check every captured
-        # sparse layer and reuse the maximum across layers sharing a group.
-        maxima = {}
-        for name, limit in self._short_limits.items():
-            batch = metadata.get(name)
-            if batch is None or not batch.seq_lens:
-                return False
-            key = id(batch)
-            if key not in maxima:
-                maxima[key] = max(batch.seq_lens)
-            if maxima[key] > limit:
-                return False
-        return True
-
-
 def has_decode_engram_mapping(embedding):
     """Retain BF16 routing and accept the target adapter's mapped INT8 tables."""
     if embedding.has_decode_bf16_mapping:
@@ -1523,7 +1423,6 @@ class FlashModelState(AscendModelState):
     """Own fixed graph inputs through the public ModelState preparation hooks."""
 
     _graph_hashes: Any
-    aclgraph_manager_cls = FlashAclGraphManager
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)

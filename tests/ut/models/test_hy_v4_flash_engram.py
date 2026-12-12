@@ -12,20 +12,13 @@ from unittest.mock import MagicMock, Mock
 import numpy as np
 import pytest
 import torch
-from vllm.config import CUDAGraphMode
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
-from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.models.deepseek_v41.engram import npu
 from vllm_ascend.models.deepseek_v41.engram.npu import SharedUvaBuffer
 from vllm_ascend.models.hy_v4_flash import attention_backend as metadata
 from vllm_ascend.models.hy_v4_flash import engram
 from vllm_ascend.models.hy_v4_flash import engram as runtime
-from vllm_ascend.models.hy_v4_flash.engram import FlashAclGraphManager as Manager
 from vllm_ascend.models.hy_v4_flash.engram import FlashEngram, ReadOnlySharedUvaBuffer, batched_hashes
-from vllm_ascend.models.hy_v4_flash.engram import FlashModelState as State
-from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
-from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 # SPDX-License-Identifier: Apache-2.0
 
@@ -522,50 +515,6 @@ def test_readonly_registration_is_private_to_hy4_instance(buffer_cls):
     unregister.assert_called_once_with(2)
 
 
-def make_state(**fields):
-    state = cast(Any, State.__new__(State))
-    state.__dict__.update(fields)
-    return state
-
-
-def Graph(tasks=(), providers=None):
-    return Mock(spec=UpdatableGraph, tasks=list(tasks), provider_sizes=providers or {})
-
-
-@pytest.fixture()
-def graph_replay_boundary(monkeypatch):
-    def replay(manager, desc):
-        manager.selected = manager.graphs[desc]
-        if getattr(manager, "fail", False):
-            raise RuntimeError("replay failed")
-        return manager.selected
-
-    monkeypatch.setattr(ModelAclGraphManager, "run_fullgraph", replay)
-    monkeypatch.setattr(AscendModelState, "prepare_attn", lambda self, batch, *a, **kw: batch)
-
-
-@pytest.mark.parametrize("fail", [False, True])
-@pytest.mark.parametrize("length", [2048, 2049])
-@pytest.mark.usefixtures("graph_replay_boundary")
-def test_capture_selection_uses_metadata_and_restores_graph_on_failure(length, fail):
-    state = make_state(attn_metadata={"layer": NS(seq_lens=(length, length))})
-    manager = cast(Any, Manager.__new__(Manager))
-    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, num_tokens=12, num_reqs=2)
-    long_graph, short_graph = Graph(), Graph()
-    manager.graphs = {desc: long_graph}
-    manager._short_graphs = {desc: short_graph}
-    manager._short_limits = {"layer": 2048}
-    manager.model_runner = NS(model_state=state)
-    manager.fail = fail
-    expected = short_graph if length <= 2048 else long_graph
-    if fail:
-        with pytest.raises(RuntimeError, match="replay failed"):
-            manager.run_fullgraph(desc)
-    else:
-        assert manager.run_fullgraph(desc) is expected
-    assert manager.selected is expected and manager.graphs[desc] is long_graph
-
-
 @pytest.mark.parametrize(
     "mapped,tp,fusable,route,storage",
     [
@@ -576,7 +525,6 @@ def test_capture_selection_uses_metadata_and_restores_graph_on_failure(length, f
         (4, 1, True, "layer", "mixed"),
     ],
 )
-@pytest.mark.usefixtures("graph_replay_boundary")
 def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(monkeypatch, mapped, tp, fusable, route, storage):
     torch = MagicMock()
     fused = Mock(return_value=fusable)
@@ -644,7 +592,6 @@ def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(monkeypatch, m
 @pytest.mark.parametrize("n", [0, 1, 8, 32])
 @pytest.mark.parametrize("precise", [False, True])
 @pytest.mark.parametrize("mask", ["none", "decode", "mixed"])
-@pytest.mark.usefixtures("graph_replay_boundary")
 def test_fields_match_original_and_groups_remain_independent(n, precise, mask):
     meta = SimpleNamespace(
         num_reqs=n,
@@ -685,7 +632,6 @@ def test_fields_match_original_and_groups_remain_independent(n, precise, mask):
         assert metadata.flash_request_fields(meta, precise)[1] == tuple(meta.seq_lens_cpu.tolist())
 
 
-@pytest.mark.usefixtures("graph_replay_boundary")
 def test_distinct_sources_and_request_counts_do_not_alias():
     a = SimpleNamespace(
         num_reqs=2,
@@ -702,7 +648,6 @@ def test_distinct_sources_and_request_counts_do_not_alias():
         assert metadata.flash_request_fields(b, True)[1] == (30,)
 
 
-@pytest.mark.usefixtures("graph_replay_boundary")
 def test_nested_and_failed_scopes_reset():
     with metadata.flash_metadata_batch():
         outer = metadata._metadata_batch_fields.get()

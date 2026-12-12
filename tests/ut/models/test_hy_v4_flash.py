@@ -643,7 +643,6 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
         decode_index_pages=object(),
         decode_index_scales=page_scales,
         ops=attention_backend.triton_ops,
-        _short_indexpool_capture=False,
     )
 
     def update_pool(layer, cache, page_table, block_size, seq_lens, num_queries, position_ndim):
