@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from vllm.model_executor.model_loader import ep_weight_filter
 
 from vllm_ascend.distributed.eplb.eplb_state import EXPERT_MAPPING_EP_SIZE
 from vllm_ascend.patch.platform.patch_eplb import (
@@ -19,6 +20,27 @@ def test_initial_replicas_are_spread_across_ep_ranks():
     layout = _build_distributed_initial_expert_map(5, 3, ep_size=2)
     assert layout == [0, 1, 2, 3, 2, 3, 4, 0]
     assert [layout[:4].count(0), layout[4:].count(0)] == [1, 1]
+
+
+@pytest.mark.parametrize("num_experts, redundant, ep_size", [(8, 2, 2), (256, 0, 16), (256, 32, 16), (384, 16, 8)])
+def test_eplb_weight_filter_matches_distributed_rank_slices(num_experts, redundant, ep_size):
+    layout = _build_distributed_initial_expert_map(num_experts, redundant, ep_size=ep_size)
+    slots = (num_experts + redundant) // ep_size
+    assert len(layout) == num_experts + redundant
+    assert set(layout) == set(range(num_experts))
+    for rank in range(ep_size):
+        expected = set(layout[rank * slots : (rank + 1) * slots])
+        assert ep_weight_filter.compute_eplb_local_expert_ids(num_experts, redundant, ep_size, rank) == expected
+
+
+def test_eplb_rank_one_loads_distributed_replica_weights():
+    # Issue #24921: rank 1 owns logical experts 4-7 and a replica of 0.
+    local_ids = ep_weight_filter.compute_eplb_local_expert_ids(8, 2, ep_size=2, ep_rank=1)
+    assert local_ids == {0, 4, 5, 6, 7}
+    for expert in range(8):
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            weight = f"model.layers.0.mlp.experts.{expert}.{projection}.weight"
+            assert ep_weight_filter.should_skip_weight(weight, local_ids) == (expert not in local_ids)
 
 
 def test_initial_layout_handles_single_rank_and_zero_redundancy():
