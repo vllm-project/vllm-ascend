@@ -89,7 +89,13 @@ def test_nonfused_verify_uses_simt_path(monkeypatch, dtype, window):
     monkeypatch.setattr(verify, "prepare", Mock(return_value=(out, cfg, ("input",))))
     simt_jit, fused_jit = Mock(), Mock(side_effect=AssertionError("unexpected fused"))
     result = verify.verify(
-        None, None, None, None, q, q, q,
+        None,
+        None,
+        None,
+        None,
+        q,
+        q,
+        q,
         checkpoint_state=torch.zeros((4, 8, 128, 128), dtype=dtype),
         spec_query_len=window,
         state_indices=torch.tensor([1]),

@@ -312,8 +312,16 @@ def _make_state_commit_jit() -> Any:
                                     for snapshot in T.unroll(1, window, explicit=True):
                                         if cut == snapshot:
                                             recur(
-                                                state_ub, smid, records, slot, count, vbase, snapshot,
-                                                window, value_tile, row_group,
+                                                state_ub,
+                                                smid,
+                                                records,
+                                                slot,
+                                                count,
+                                                vbase,
+                                                snapshot,
+                                                window,
+                                                value_tile,
+                                                row_group,
                                             )
                                 else:
                                     recur(state_ub, smid, records, slot, count, vbase, 0, window, value_tile, row_group)
@@ -569,24 +577,59 @@ def commit(
         value_tile = 64 if spec_query_len <= 4 else 32
         effective_cap = block_cap if spec_query_len <= 4 else max(block_cap, 128)
         generic_key = GenericCommitKey(
-            num_layers, hv, spec_query_len, channels, history_len, capacity, index_stride, index_dtype,
-            state_dtype, conv_dtype, ss, rs, align, commit_conv, effective_cap, value_tile,
+            num_layers,
+            hv,
+            spec_query_len,
+            channels,
+            history_len,
+            capacity,
+            index_stride,
+            index_dtype,
+            state_dtype,
+            conv_dtype,
+            ss,
+            rs,
+            align,
+            commit_conv,
+            effective_cap,
+            value_tile,
         )
         generic_jit(generic_key, state_table, conv_table, flat_inputs[1], plan, batch, pages)
         return
 
     if commit_conv:
         compact_key = CompactKey(
-            num_layers, hv, spec_query_len, channels, history_len, capacity, index_stride, index_dtype,
-            conv_dtype, align, block_cap, conv_dim_stride,
+            num_layers,
+            hv,
+            spec_query_len,
+            channels,
+            history_len,
+            capacity,
+            index_stride,
+            index_dtype,
+            conv_dtype,
+            align,
+            block_cap,
+            conv_dim_stride,
         )
         compact_jit(compact_key, state_table, conv_table, flat_inputs[1], plan, batch, pages)
 
     value_tile = 128
     parts_per_task = static_state_parts_per_task(num_layers, hv, value_tile, block_cap)
     state_key = StateCommitKey(
-        num_layers, hv, spec_query_len, capacity, index_stride, index_dtype, state_dtype, ss, rs,
-        align, block_cap, value_tile, parts_per_task,
+        num_layers,
+        hv,
+        spec_query_len,
+        capacity,
+        index_stride,
+        index_dtype,
+        state_dtype,
+        ss,
+        rs,
+        align,
+        block_cap,
+        value_tile,
+        parts_per_task,
     )
     state_jit(state_key, state_table, conv_table, flat_inputs[1], plan, batch, pages)
 

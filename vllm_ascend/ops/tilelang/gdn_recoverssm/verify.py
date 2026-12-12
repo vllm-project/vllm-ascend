@@ -591,16 +591,46 @@ def verify(
     if mixed:
         al, ga, gb, bias, qs, ks, vs, ss0, rs, off, ids, os = desc
         fused_key = FusedVerifyKey(
-            al[2], bias[2], off[2], ids[2],
-            al[1], ga[1], gb[1], bias[1], qs[1], ks[1], vs[1], ss0[1], rs[1], off[1], ids[1], os[1],
-            hk, hv, window, cube_block_cap, normalize, scale, sp_beta, threshold,
+            al[2],
+            bias[2],
+            off[2],
+            ids[2],
+            al[1],
+            ga[1],
+            gb[1],
+            bias[1],
+            qs[1],
+            ks[1],
+            vs[1],
+            ss0[1],
+            rs[1],
+            off[1],
+            ids[1],
+            os[1],
+            hk,
+            hv,
+            window,
+            cube_block_cap,
+            normalize,
+            scale,
+            sp_beta,
+            threshold,
         )
         fused_kernel(fused_key, (*inputs[:7], inputs[7].reshape(-1, 128), *inputs[8:]), rows, pages)
     else:
         _, strides, dtypes = zip(*desc)
         simt_key = SimtVerifyKey(
-            tuple(dtypes), tuple(strides), hk, hv, window, tile_v, block_cap if block_cap > 0 else 64,
-            normalize, scale, sp_beta, threshold,
+            tuple(dtypes),
+            tuple(strides),
+            hk,
+            hv,
+            window,
+            tile_v,
+            block_cap if block_cap > 0 else 64,
+            normalize,
+            scale,
+            sp_beta,
+            threshold,
         )
         simt_kernel(simt_key, inputs, rows, pages)
     return out

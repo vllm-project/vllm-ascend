@@ -160,30 +160,76 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
             fused_kernel.register_warmup(
                 [
                     FusedVerifyKey(
-                        al_dt, bias_dt, "int32", idx_dt,
-                        (1,), (hv, 1), (hv, 1), (1,), qs, ks, vs,
-                        tuple(checkpoint_stride), tuple(replay_stride), (1,), (1,), (hv * HEAD_DIM, HEAD_DIM, 1),
-                        hk, hv, window, cube_block_cap, bool(use_qk_l2norm_in_kernel),
-                        scale_val, float(softplus_beta), float(softplus_threshold),
+                        al_dt,
+                        bias_dt,
+                        "int32",
+                        idx_dt,
+                        (1,),
+                        (hv, 1),
+                        (hv, 1),
+                        (1,),
+                        qs,
+                        ks,
+                        vs,
+                        tuple(checkpoint_stride),
+                        tuple(replay_stride),
+                        (1,),
+                        (1,),
+                        (hv * HEAD_DIM, HEAD_DIM, 1),
+                        hk,
+                        hv,
+                        window,
+                        cube_block_cap,
+                        bool(use_qk_l2norm_in_kernel),
+                        scale_val,
+                        float(softplus_beta),
+                        float(softplus_threshold),
                     )
                     for qs, ks, vs in qkv_layouts
                 ]
             )
         else:
             simt_dtypes = (
-                al_dt, "bfloat16", "bfloat16", bias_dt, "bfloat16", "bfloat16", "bfloat16",
-                state_dt, "float32", "int32", idx_dt, "bfloat16",
+                al_dt,
+                "bfloat16",
+                "bfloat16",
+                bias_dt,
+                "bfloat16",
+                "bfloat16",
+                "bfloat16",
+                state_dt,
+                "float32",
+                "int32",
+                idx_dt,
+                "bfloat16",
             )
             simt_kernel.register_warmup(
                 [
                     SimtVerifyKey(
                         simt_dtypes,
                         (
-                            (1,), (hv, 1), (hv, 1), (1,), qs, ks, vs,
-                            tuple(checkpoint_stride), tuple(replay_stride), (1,), (1,), (hv * HEAD_DIM, HEAD_DIM, 1),
+                            (1,),
+                            (hv, 1),
+                            (hv, 1),
+                            (1,),
+                            qs,
+                            ks,
+                            vs,
+                            tuple(checkpoint_stride),
+                            tuple(replay_stride),
+                            (1,),
+                            (1,),
+                            (hv * HEAD_DIM, HEAD_DIM, 1),
                         ),
-                        hk, hv, window, 8, block_cap, bool(use_qk_l2norm_in_kernel),
-                        scale_val, float(softplus_beta), float(softplus_threshold),
+                        hk,
+                        hv,
+                        window,
+                        8,
+                        block_cap,
+                        bool(use_qk_l2norm_in_kernel),
+                        scale_val,
+                        float(softplus_beta),
+                        float(softplus_threshold),
                     )
                     for qs, ks, vs in qkv_layouts
                 ]
@@ -222,8 +268,22 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
             generic_kernel.register_warmup(
                 [
                     GenericCommitKey(
-                        num_layers, hv, window, conv_channels, conv_history_len, capacity, (1,), idx_dt,
-                        state_dt, conv_dt, ss_inner, rs_inner, align, conv_flag, effective_cap, value_tile,
+                        num_layers,
+                        hv,
+                        window,
+                        conv_channels,
+                        conv_history_len,
+                        capacity,
+                        (1,),
+                        idx_dt,
+                        state_dt,
+                        conv_dt,
+                        ss_inner,
+                        rs_inner,
+                        align,
+                        conv_flag,
+                        effective_cap,
+                        value_tile,
                     )
                     for conv_flag in (False, True)
                 ]
@@ -232,8 +292,18 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
             compact_kernel.register_warmup(
                 [
                     CompactKey(
-                        num_layers, hv, window, conv_channels, conv_history_len, capacity, (1,), idx_dt,
-                        conv_dt, align, block_cap, conv_shared_dim_stride,
+                        num_layers,
+                        hv,
+                        window,
+                        conv_channels,
+                        conv_history_len,
+                        capacity,
+                        (1,),
+                        idx_dt,
+                        conv_dt,
+                        align,
+                        block_cap,
+                        conv_shared_dim_stride,
                     )
                 ]
             )
@@ -241,8 +311,19 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
             state_kernel.register_warmup(
                 [
                     StateCommitKey(
-                        num_layers, hv, window, capacity, (1,), idx_dt, state_dt, ss_inner, rs_inner,
-                        align, block_cap, 128, parts_per_task,
+                        num_layers,
+                        hv,
+                        window,
+                        capacity,
+                        (1,),
+                        idx_dt,
+                        state_dt,
+                        ss_inner,
+                        rs_inner,
+                        align,
+                        block_cap,
+                        128,
+                        parts_per_task,
                     )
                 ]
             )
