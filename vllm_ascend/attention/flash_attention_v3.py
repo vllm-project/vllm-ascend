@@ -27,6 +27,7 @@ from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs, get_pcp_num_replicated_tokens
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -79,16 +80,13 @@ class AscendFlashAttentionBackend(AttentionBackend):
         layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe FA3 K/V components in physical [B, N, H, C] or [B, H, N, C] order."""
-        tokens = kernel_block_size or spec.num_states
-        blocks = num_blocks * (spec.num_states // tokens)
-        if layout is KVCacheLayout.LBHNC:
-            prefix = (blocks, spec.num_kv_heads, tokens)
-        elif layout is KVCacheLayout.LBNHC:
-            prefix = (blocks, tokens, spec.num_kv_heads)
-        else:
-            raise ValueError(f"{cls.get_name()} does not support KV cache layout {layout.name}.")
-        return ((*prefix, spec.head_size), (*prefix, spec.head_size_v)), (spec.dtype, spec.dtype)
+        """Describe FA3 K/V components using AscendAttentionBackend's dense layout."""
+        return AscendAttentionBackend.get_runtime_shapes_and_dtypes(
+            spec,
+            num_blocks,
+            layout=layout,
+            kernel_block_size=kernel_block_size,
+        )
 
     @staticmethod
     def get_name() -> str:

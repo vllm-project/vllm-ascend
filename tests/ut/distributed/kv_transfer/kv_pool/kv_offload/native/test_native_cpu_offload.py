@@ -356,3 +356,10 @@ def test_offloading_connector_is_registered_with_ascend_adapter(
         "CPUOffloadingSpec",
         "TieringOffloadingSpec",
     }
+
+
+def test_ascend_offloading_connector_layout_requirement() -> None:
+    standard_cfg = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
+    hisparse_cfg = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=object()))
+    assert AscendOffloadingConnector.get_required_kvcache_layout(standard_cfg) is None  # type: ignore[arg-type]
+    assert AscendOffloadingConnector.get_required_kvcache_layout(hisparse_cfg) == "BLHNC"  # type: ignore[arg-type]
