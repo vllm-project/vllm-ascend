@@ -85,3 +85,21 @@ class Hif8AscendHandler:
 
     def quant_mode(self):
         return KVQuantMode.CUSTOM
+
+
+@register_kv_cache_dtype("fp4")
+class Fp4AscendHandler:
+    """Packed FP4 KV cache payload stored as raw ``torch.uint8`` bytes.
+
+    The SFA FP4 path owns the in-page layout: one row per token holds packed
+    FLOAT4_E2M1 values plus inline group scales. The generic dtype/quant-mode
+    tables therefore only need to expose the byte storage.
+    """
+
+    name = "fp4"
+
+    def torch_dtype(self) -> torch.dtype:
+        return torch.uint8
+
+    def quant_mode(self):
+        return KVQuantMode.CUSTOM

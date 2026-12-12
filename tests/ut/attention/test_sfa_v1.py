@@ -1074,6 +1074,7 @@ class TestAscendSFAImpl(TestBase):
         mock_ascend_config = MagicMock()
         mock_ascend_config.enable_sparse_sfa_c8 = False
         mock_ascend_config.enable_sparse_sfa_turboquant = False
+        mock_ascend_config.enable_sparse_sfa_fp4 = False
         mock_ascend_config.enable_sparse_li_c8 = False
         mock_ascend_config.enable_shared_expert_dp = False
         mock_ascend_config.is_sparse_li_c8_layer.return_value = False

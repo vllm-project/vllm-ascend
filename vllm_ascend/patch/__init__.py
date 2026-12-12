@@ -371,13 +371,24 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config`
 #    Why:
-#       block size is set to 16 in vLLM which is not supported by Ascend.
-#    How：
-#       Set block size to 128 on npu.
+#       vLLM sets the block size to 16, which Ascend does not support. Upstream
+#       alignment also derives one token's attention page from the unpacked
+#       bf16 latent width, so it cannot size the shared page for the packed
+#       C8/TQ4/FP4 main caches, the compressed indexer's C16 `index_kpool`
+#       granularity, or the recurrent-state overlay.
+#    How:
+#       Detect sparse index-kpool models and settle the geometry from the
+#       cache dtype: size one token from the packed row for C8/TQ4/FP4 rather
+#       than the bf16 latent, align the block to lcm(128 kernel block,
+#       index_kpool * 16), clamp the packed C8/FP4 block to the smallest one
+#       covering the mamba page, then pad the mamba page to the resulting
+#       attention page.
 #    Related PR (if no, explain why):
-#       we'll fix this in vLLM soon.
+#       https://github.com/vllm-project/vllm/pull/53906
+#       https://github.com/vllm-project/vllm/pull/55449
 #    Future Plan:
-#       Remove this patch when vLLM merges the PR.
+#       Remove this patch when vLLM supports backend-specific block and page
+#       alignment constraints, including packed KV page geometry.
 #
 # ** 12. File: platform/patch_mamba_config_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

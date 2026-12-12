@@ -661,3 +661,91 @@ def test_nope_c8_output_returns_kernel_buffer_without_python_mask(monkeypatch):
             torch.empty(4, 2, 8), None, (cache,), None, metadata, None, None
         )
     assert result is dispatch.return_value
+
+
+def _fp4_plan_metadata(query_num_tokens=2, capacity=4):
+    """Metadata for one FP4 request.
+
+    ``capacity`` is the persistent buffer length the builder captured while
+    ``query_num_tokens`` is how many rows actually reach the kernel, so
+    ``capacity > query_num_tokens`` reproduces eager graph-padding trimming.
+    """
+    return SimpleNamespace(
+        block_size=128,
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        block_table=torch.zeros(1, 2, dtype=torch.int32),
+        smla_sinks=torch.zeros(2, dtype=torch.float32),
+        smla_metadata=torch.zeros(sparse_mla.SMLA_METADATA_SIZE, dtype=torch.int32),
+        smla_topk_length=torch.zeros(capacity, dtype=torch.int32),
+        smla_valid_mask=torch.ones(capacity, dtype=torch.bool),
+        query_start_loc=torch.tensor([0, query_num_tokens], dtype=torch.int32),
+        max_query_len=query_num_tokens,
+        max_seq_len=4,
+    )
+
+
+def _fp4_plan_namespace(plan=None):
+    """Stand-in for the cann_ops_transformer namespace holding the FP4 ops."""
+    return SimpleNamespace(mixed_quant_sparse_flash_mla_metadata=plan)
+
+
+def test_fp4_plan_pins_the_cmp_only_positional_contract(monkeypatch):
+    """``quant_mode`` is the fourth positional argument and stays 1 here.
+
+    The metadata op only derives tiling: mode 1 and mode 4 build the same
+    buffer, so the plan is kept on the mode-1 form while the compute operator
+    runs mode 4. CMP-only also means the ori branch is never populated.
+    """
+    seen = {}
+
+    def plan(*args, **kwargs):
+        seen["args"], seen["kwargs"] = args, kwargs
+        return torch.zeros(sparse_mla.SMLA_METADATA_SIZE, dtype=torch.int32)
+
+    monkeypatch.setattr(sparse_mla, "_cann_ops_transformer", lambda: _fp4_plan_namespace(plan=plan))
+    metadata = _fp4_plan_metadata()
+    topk_length = torch.zeros(2, dtype=torch.int32)
+
+    sparse_mla.generate_fp4_cmp_plan(metadata, 2, 512, 7, metadata.query_start_loc, topk_length)
+
+    assert seen["args"] == (2, 1, 512, 1), "num_heads_q, num_heads_kv, head_dim, quant_mode"
+    kwargs = seen["kwargs"]
+    assert kwargs["has_ori_kv"] is False
+    assert kwargs["has_cmp_kv"] is True
+    assert kwargs["cmp_ratio"] == 1
+    assert kwargs["cmp_topk"] == 7
+    assert kwargs["layout_kv"] == "PA_BBND"
+    assert (kwargs["ori_win_left"], kwargs["ori_win_right"]) == (-1, -1)
+    # Both tensors must be the builder-owned objects, not copies of them.
+    assert kwargs["seqused_cmp_kv"] is metadata.seq_lens
+    assert kwargs["cmp_topk_length"] is topk_length
+    # CMP-only: no original-KV branch, so no ori sizing keys are ever passed.
+    assert "ori_topk_length" not in kwargs
+    assert "ori_ratio" not in kwargs
+
+
+def test_build_smla_metadata_routes_fp4_to_the_cmp_plan(monkeypatch):
+    """The fp4 flag must select the CMP-only plan and keep the buffer address."""
+    calls = []
+
+    def fp4_plan(*args, **kwargs):
+        calls.append("fp4")
+        return torch.zeros(sparse_mla.SMLA_METADATA_SIZE, dtype=torch.int32)
+
+    def dense_plan(*args, **kwargs):
+        calls.append("dense")
+        return torch.zeros(sparse_mla.SMLA_METADATA_SIZE, dtype=torch.int32)
+
+    monkeypatch.setattr(sparse_mla, "generate_fp4_cmp_plan", fp4_plan)
+    monkeypatch.setattr(sparse_mla, "generate_smla_plan", dense_plan)
+    metadata = _fp4_plan_metadata()
+    buffer = torch.full((sparse_mla.SMLA_METADATA_SIZE,), -1, dtype=torch.int32)
+
+    plan = sparse_mla.build_smla_metadata(
+        metadata, buffer, 2, 512, 7, metadata.query_start_loc, torch.zeros(2, dtype=torch.int32), fp4=True
+    )
+
+    assert calls == ["fp4"]
+    # The plan has to stay at the builder-owned address for ACL Graph replay.
+    assert plan.data_ptr() == buffer.data_ptr()
+    assert (plan == 0).all()

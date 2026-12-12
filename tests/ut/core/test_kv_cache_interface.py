@@ -12,6 +12,13 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, compute_layout_strides
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.attention.utils import (
+    FP4_KV_QUANT_GROUP_SIZE,
+    get_sfa_fp4_packed_head_dim,
+)
+
+# Registers the Ascend KV-cache dtype handlers.
+from vllm_ascend.core import kv_cache_dtype_handlers as _kv_cache_dtype_handlers  # noqa: F401
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,
@@ -48,6 +55,17 @@ def _mla_spec():
         num_kv_heads=1,
         head_size=128,
         dtype=torch.bfloat16,
+    )
+
+
+def make_packed_fp4_spec(block_size: int = 16) -> AscendMLAAttentionSpec:
+    """A GLM-5.3-Flash packed FP4 main cache: 512-wide latent, 320-byte rows."""
+    return AscendMLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=get_sfa_fp4_packed_head_dim(512),
+        dtype=torch.uint8,
+        cache_sparse_sfa_fp4=True,
     )
 
 
@@ -445,3 +463,32 @@ def test_uniform_hif8_group_merges_with_flag_preserved():
     specs = [replace(_mla_spec(), cache_sparse_sfa_hif8=True) for _ in range(2)]
     merged = AscendMLAAttentionSpec.merge(specs)
     assert merged.cache_sparse_sfa_hif8
+
+
+def test_packed_fp4_row_is_a_half_width_payload_plus_group_scales():
+    # 512 / 2 = 256 payload bytes + 32 groups * 2 bytes = 320.
+    assert get_sfa_fp4_packed_head_dim(512) == 320
+    assert get_sfa_fp4_packed_head_dim(512, FP4_KV_QUANT_GROUP_SIZE) == 320
+    # 1024 / 2 = 512 payload + 64 groups * 2 = 640.
+    assert get_sfa_fp4_packed_head_dim(1024) == 640
+
+
+@pytest.mark.parametrize("latent", [500, 511, 513])
+def test_packed_fp4_row_requires_a_whole_number_of_groups(latent):
+    with pytest.raises(ValueError, match="must be divisible by the FP4 group size"):
+        get_sfa_fp4_packed_head_dim(latent)
+
+
+def test_fp4_spec_from_this_backend_keeps_its_packed_geometry():
+    spec = make_packed_fp4_spec(block_size=128)
+    assert spec.page_size_bytes == 128 * 320
+    assert spec.uses_packed_sfa_main_cache
+
+
+def test_fp4_flag_selects_the_packed_main_cache():
+    assert make_packed_fp4_spec().cache_sparse_sfa_fp4
+    assert make_packed_fp4_spec().uses_packed_sfa_main_cache
+
+
+def test_a_plain_mla_cache_is_not_packed():
+    assert not _mla_spec().uses_packed_sfa_main_cache
