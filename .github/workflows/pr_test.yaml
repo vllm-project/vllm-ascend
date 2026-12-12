@@ -1244,7 +1244,6 @@ jobs:
           HAS_TESTS_A5="${{ needs.select-tests.outputs.has_tests_a5 == 'true' }}"
           # Path categories from the pre-commit paths-filter, read once so the
           # cpu-ut check and the select-tests skip branch below share them.
-          SRC_FILTER="${{ needs.pre-commit.outputs.src }}"
           NON_UT_SRC_FILTER="${{ needs.pre-commit.outputs.non_ut_src }}"
           CI_PIPELINE_LOGIC_FILTER="${{ needs.pre-commit.outputs.ci_pipeline_logic }}"
           UT_RELEVANT="${{ needs.pre-commit.outputs.ut_relevant }}"
