@@ -817,6 +817,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         quant_key: torch.Tensor,
         quant_value: torch.Tensor,
         key_scale: torch.Tensor,
+        value_scale: torch.Tensor,
         kv_cache: tuple[torch.Tensor, ...],
         attn_metadata: AscendMetadata,
     ) -> None:
@@ -836,14 +837,17 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             slot_mapping,
         )
 
-        # Only K's scale is per-token; the runner fills static V scales at
-        # setup and restores them when a physical page is reassigned to C8.
         scatter_mxfp_k_scale_cache(
             # Byte view: index_put_ on float8 falls back to AICPU.
             key_scale.view(torch.uint8) if key_scale.dtype != torch.uint8 else key_scale,
             kv_cache[2],
             self._qfa_k_scale_slot_index(attn_metadata, slot_mapping, block_size),
         )
+        # Distinct cache groups can share storage. Initialize the static scales
+        # for the token pairs that this layer owns before attention or transfer.
+        from vllm_ascend.ops.triton.mxfp_k_scale import scatter_v_scales
+
+        scatter_v_scales(value_scale, kv_cache[3], slot_mapping)
         notify_kv_cache_written()
 
     def forward(
@@ -914,7 +918,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             )
             value_mxfp8 = value_mxfp8.view((attn_metadata.num_actual_tokens, *original_value_shape[1:]))
 
-            self.reshape_and_cache(key_mxfp8, value_mxfp8, key_scale, kv_cache, attn_metadata)
+            self.reshape_and_cache(key_mxfp8, value_mxfp8, key_scale, layer.v_cache_scale, kv_cache, attn_metadata)
 
         # PA_NZ: QFA reads the packet-packed strided cache views directly
         # (built once at allocation) -- no transpose, no storage copy.
