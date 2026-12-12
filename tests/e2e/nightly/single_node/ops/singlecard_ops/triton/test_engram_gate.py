@@ -33,8 +33,9 @@ def _inputs(tokens, dim, dtype, strided, device):
     return hidden, kv, q, k, mask, rotation
 
 
-def _inverse_rotate(hidden, rotation):
-    return (hidden.float().unflatten(-1, (-1, 32)) @ rotation.T).flatten(-2)
+def _inverse_rotate(hidden, rotation, *, bf16: bool = False):
+    rot_dtype = torch.bfloat16 if bf16 and hidden.dtype == torch.bfloat16 else torch.float32
+    return (hidden.to(rot_dtype).unflatten(-1, (-1, 32)) @ rotation.to(rot_dtype).T).flatten(-2).float()
 
 
 def _reference(hidden, kv, q, k, mask, original):
@@ -83,6 +84,18 @@ def test_engram_gate_matches_unfused(tokens, dim, strided, rotated, dtype):
     if rotated:
         wrong_basis = _reference(hidden, kv, q, k, mask, hidden.float())
         assert (actual[mask].float() - wrong_basis[mask].float()).abs().max() > 0.05
+
+
+@pytest.mark.parametrize("tokens,dim,strided", [(132, 5120, False), (432, 5120, True)])
+@torch.inference_mode()
+def test_engram_gate_bf16_rotation_matches_unfused(tokens, dim, strided):
+    device = "cpu" if INTERPRET else "npu"
+    hidden, kv, q, k, mask, rotation = _inputs(tokens, dim, torch.bfloat16, strided, device)
+    actual = fused_engram_gate_a3(hidden, kv, q, k, rotation, mask, 1e-6, bf16_rotation=True)
+    original = _inverse_rotate(hidden, rotation, bf16=True)
+    expected = _reference(*(x.cpu() for x in (hidden, kv, q, k, mask, original)))
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(actual[~mask], hidden[~mask], rtol=0, atol=0)
 
 
 @pytest.mark.skipif(INTERPRET or not is_950(), reason="MXFP8 ACL graph replay requires Ascend 950 (A5)")
@@ -154,7 +167,7 @@ def test_engram_gate_replay_reads_updated_inputs():
         ("A5", False, "fused_engram_gate"),
         ("A3", False, "engram_gate"),
         ("A5", True, "engram_gate"),
-        ("A2", True, "engram_gate"),
+        ("A2", True, "fused_engram_gate_a3"),
         ("A2", False, "engram_gate"),
     ],
 )
@@ -185,7 +198,7 @@ def test_engram_gate_dispatch_preserves_hardware_paths(monkeypatch, hardware, ro
 
         monkeypatch.setattr(layer_module, name, record_call)
     actual = layer(hidden, kv, mask, rotation if rotated else None)
-    original = _inverse_rotate(hidden, rotation) if rotated else hidden.float()
+    original = _inverse_rotate(hidden, rotation, bf16=hardware == "A2") if rotated else hidden.float()
     expected = _reference(*(x.cpu() for x in (hidden, kv, q, k, mask, original)))
     assert calls == [expected_call]
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-2, atol=1e-2)
