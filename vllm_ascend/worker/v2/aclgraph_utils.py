@@ -51,8 +51,17 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.utils import use_updatable_graph, vllm_version_is
+from vllm_ascend.utils import is_drafter_moe_model, is_moe_model, use_updatable_graph, vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
+
+
+def uses_ep_lora_alltoall(vllm_config: VllmConfig, *, is_draft_model: bool = False) -> bool:
+    """Return True when EP (>1 rank) with LoRA forces ALLTOALL MoE dispatch."""
+    parallel_config = vllm_config.parallel_config
+    ep_world_size = parallel_config.world_size_across_dp // parallel_config.pipeline_parallel_size
+    if vllm_config.lora_config is None or not parallel_config.enable_expert_parallel or ep_world_size <= 1:
+        return False
+    return is_drafter_moe_model(vllm_config) if is_draft_model else is_moe_model(vllm_config)
 
 
 def collect_sorted_captured_token_sizes(capture_descs: dict) -> list[int]:
@@ -116,6 +125,14 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         varlen_decode: bool = False,
         ubatch_runner: UBatchRunner | None = None,
     ):
+        if cudagraph_mode != CUDAGraphMode.NONE and uses_ep_lora_alltoall(vllm_config):
+            cudagraph_mode = CUDAGraphMode.NONE
+            logger.warning_once(
+                "EP with LoRA uses ALLTOALL MoE communication whose host sync "
+                "cannot run inside FULL or PIECEWISE ACLGraph capture; "
+                "downgrading target ACLGraph mode to %s.",
+                cudagraph_mode,
+            )
         # vLLM main (#51700) passes the microbatch runner into the graph
         # manager.
         super().__init__(

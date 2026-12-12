@@ -25,6 +25,7 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import tensor_model_parallel_all_gather, tensor_model_parallel_reduce_scatter
 from vllm.logger import logger
+from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.activation import (
     SiluAndMul,
     SiluAndMulWithClamp,
@@ -1077,13 +1078,20 @@ class AscendSharedExperts:
             )
         return self._prepare_linear_input_for_overlap(self.layer.gate_up_proj, hidden_states)
 
+    def _has_shared_expert_lora(self) -> bool:
+        return (
+            has_lora(self.lora_context)
+            or isinstance(getattr(self.layer, "gate_up_proj", None), BaseLayerWithLoRA)
+            or isinstance(getattr(self.layer, "down_proj", None), BaseLayerWithLoRA)
+        )
+
     def _prepare_linear_input_for_overlap(
         self,
         layer: torch.nn.Module,
         hidden_states: LinearInput,
     ) -> LinearInput:
         """Run scheme-owned Vector/AIV preparation before a stage barrier."""
-        if not self.multistream_overlap or has_lora(self.lora_context):
+        if not self.multistream_overlap or self._has_shared_expert_lora():
             return hidden_states
         if not isinstance(hidden_states, torch.Tensor):
             # Activation may have already quantized the Down input and scale.
@@ -1254,7 +1262,7 @@ class AscendSharedExperts:
         return self.part2(submitted_gate_up.hidden_states, (quantized_x, swiglu_out_scale))
 
     def _can_fuse_w8a8_mxfp_activation(self, gate_up: torch.Tensor) -> bool:
-        if self.quant_type != QuantType.W8A8MXFP or has_lora(self.lora_context):
+        if self.quant_type != QuantType.W8A8MXFP or self._has_shared_expert_lora():
             return False
 
         # Lazy import: the quantization module imports routed/shared MoE code.
@@ -1380,8 +1388,9 @@ class AscendSharedExperts:
         other schemes use the generic wrapper path. Active LoRA always uses
         that generic path to preserve its adapters.
         """
+        has_shared_lora = self._has_shared_expert_lora()
         has_quantized_shared_without_lora = (
-            not has_lora(self.lora_context)
+            not has_shared_lora
             and hasattr(self.layer.gate_up_proj, "weight_scale")
             and hasattr(self.layer.down_proj, "weight_scale")
         )
@@ -1399,7 +1408,7 @@ class AscendSharedExperts:
             return SharedExpertMLPPath.A8_MXFP_FUSED
         # Selecting this path does not guarantee fusion: tensor metadata and
         # the Down scheme are checked after the registered Gate-Up linear.
-        if not has_lora(self.lora_context) and self.quant_type == QuantType.W8A8MXFP:
+        if not has_shared_lora and self.quant_type == QuantType.W8A8MXFP:
             return SharedExpertMLPPath.W8A8_MXFP_LINEAR
         return SharedExpertMLPPath.LINEAR_WRAPPER
 
