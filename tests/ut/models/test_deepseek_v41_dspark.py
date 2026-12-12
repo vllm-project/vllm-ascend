@@ -705,8 +705,7 @@ def test_context_kv_uses_one_stacked_wkv_projection(monkeypatch):
     assert stored[1][1] is slot_mappings[2]
 
 
-@pytest.mark.parametrize("rotation_path", [None, "/path/to/rotation.safetensors"])
-def test_dspark_is_unused_checkpoint_weight_parity(rotation_path):
+def test_dspark_is_unused_checkpoint_weight_parity():
     from vllm_ascend.models.deepseek_v4.dspark import DSparkDeepseekV4ForCausalLM
 
     for model_cls in (DSparkDeepseekV4ForCausalLM, DSparkDeepseekV41ForCausalLM):
@@ -714,7 +713,7 @@ def test_dspark_is_unused_checkpoint_weight_parity(rotation_path):
         torch.nn.Module.__init__(draft)
         draft.config = SimpleNamespace(num_hidden_layers=61)
         draft.model = SimpleNamespace(num_dspark_layers=3)
-        draft.rotation_path = rotation_path
+        draft.rotation_path = None
 
         # Must stay False so patch_external_weight_filter does not block
         # multithreaded or eager safetensors loading.
@@ -736,13 +735,6 @@ def test_dspark_is_unused_checkpoint_weight_parity(rotation_path):
         for key in used_always:
             assert not draft.is_unused_checkpoint_weight(key), (model_cls.__name__, key)
 
-        for key in ("embed.weight", "head.weight"):
-            assert draft.is_unused_checkpoint_weight(key) is bool(rotation_path), (
-                model_cls.__name__,
-                key,
-                rotation_path,
-            )
-
         unused_always = [
             "model.layers.0.self_attn.wq_a.weight",
             "model.layers.1.engram.embed.weight",
@@ -753,6 +745,15 @@ def test_dspark_is_unused_checkpoint_weight_parity(rotation_path):
         ]
         for key in unused_always:
             assert draft.is_unused_checkpoint_weight(key), (model_cls.__name__, key)
+
+        for rotation_path in (None, "/path/to/rotation.safetensors"):
+            draft.rotation_path = rotation_path
+            for key in ("embed.weight", "head.weight"):
+                assert draft.is_unused_checkpoint_weight(key) is bool(rotation_path), (
+                    model_cls.__name__,
+                    key,
+                    rotation_path,
+                )
 
 
 @pytest.mark.parametrize("rotation_path", [None, "/path/to/rotation.safetensors"])
