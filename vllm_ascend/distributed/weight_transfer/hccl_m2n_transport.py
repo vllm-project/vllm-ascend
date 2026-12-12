@@ -91,8 +91,8 @@ def transfer_parameter(
 ) -> None:
     """Transfer one parameter. Stage only views that are not contiguous.
 
-    When ``sync=False``, the caller owns draining ``stream`` before releasing
-    tensors appended to ``keepalive``.
+    The caller retains ``keepalive`` until a successful stream drain, including
+    when a synchronous transfer raises.
     """
     if not pieces:
         return
@@ -104,16 +104,24 @@ def transfer_parameter(
     with torch.npu.stream(stream):
         buffers: list[tuple[int, torch.Tensor]] = []
         staged: list[tuple[torch.Tensor, torch.Tensor]] = []
+        # DP replicas read the same immutable slice. Stage it once per call.
+        send_buffers: dict[tuple[tuple[int | None, int | None, int | None], ...], torch.Tensor] = {}
         for piece in pieces:
             view = tensor[piece.local_slice]
             if view.is_contiguous():
                 buffer = view
+            elif send:
+                key = tuple((s.start, s.stop, s.step) for s in piece.local_slice)
+                if key not in send_buffers:
+                    send_buffers[key] = view.contiguous()
+                buffer = send_buffers[key]
             else:
-                buffer = view.contiguous() if send else view.new_empty(view.shape)
+                buffer = view.new_empty(view.shape)
                 staged.append((view, buffer))
             buffers.append((piece.peer, buffer))
-        if not sync and keepalive is not None:
+        if keepalive is not None:
             keepalive.append(tensor)
+            keepalive.extend(send_buffers.values())
             keepalive.extend(buffer for _, buffer in staged)
         # Raw HCCL pointers are invisible to PyTorch's allocator. Keep tensors
         # alive through the stream drain, including when HCCL reports an error.
