@@ -135,8 +135,7 @@ def _prepare_gdn_kernel(
                 if row >= NUM_SPEC_DECODES:
                     if row < SPEC_ROWS:
                         cols = tl.arange(0, STATE_BLOCK)
-                        pad_states = tl.full([STATE_BLOCK], PAD_BLOCK_ID, dtype=spec_states.dtype.element_ty)
-                        tl.store(spec_states + row * SPEC_WIDTH + cols, pad_states, cols < SPEC_WIDTH)
+                        tl.store(spec_states + row * SPEC_WIDTH + cols, PAD_BLOCK_ID, cols < SPEC_WIDTH)
                         tl.store(conv_indices + row, PAD_BLOCK_ID)
                         tl.store(accepted_out + row, 1)
                         tl.store(spec_query + row + 1, NUM_SPEC_TOKENS)
