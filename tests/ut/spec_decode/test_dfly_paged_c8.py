@@ -83,6 +83,88 @@ def test_metadata_keeps_external_device_gate_without_writing(monkeypatch, extern
     assert table.eq(-77).all() and indices.eq(-77).all()
 
 
+@pytest.mark.parametrize("unavailable", ["triton", "target_rows", "target_columns", "output_width"])
+def test_metadata_capacity_fallback_leaves_outputs_untouched(monkeypatch, unavailable):
+    monkeypatch.setattr(paged_ops, "HAS_TRITON", unavailable != "triton")
+    current = torch.ones(1, 2, dtype=torch.int32)
+    if unavailable == "target_rows":
+        current = current[:0]
+    elif unavailable == "target_columns":
+        current = current[:, :1]
+    indices = torch.full((2, 6, 9 if unavailable == "output_width" else 10), -77, dtype=torch.int64)
+    table = torch.full((2, 2), -77, dtype=torch.int32)
+    assert not paged_ops.try_prepare_draft_c8_metadata(
+        torch.ones(1, 4, dtype=torch.int64),
+        current,
+        table,
+        indices,
+        torch.tensor([True, False]),
+        torch.zeros(2, dtype=torch.int64),
+        torch.zeros(2, dtype=torch.int64),
+        1,
+        2,
+        0,
+    )
+    assert table.eq(-77).all() and indices.eq(-77).all()
+
+
+@pytest.mark.parametrize("queries,candidates,columns", [(0, 8, 2), (65, 66, 2), (6, 6, 2), (6, 8, 0)])
+def test_partition_metadata_rejects_geometry_before_allocating(queries, candidates, columns):
+    with pytest.raises(ValueError, match="Paged C8"):
+        paged_ops.prepare_paged_c8_metadata(
+            torch.zeros(1, queries, candidates, dtype=torch.int32),
+            torch.zeros(1, queries, dtype=torch.int32),
+            torch.zeros(1, columns, dtype=torch.int32),
+            64,
+            3,
+            index_alignment=128,
+        )
+
+
+@pytest.mark.parametrize("columns,column_stride", [(32, 1), (129, 2), (2080, 2)])
+def test_partition_workspace_abi_and_large_table_tiling(monkeypatch, columns, column_stride):
+    """CPU covers allocation/launch planning; NPU E2E checks buffer contents."""
+    monkeypatch.setattr(
+        paged_ops,
+        "triton",
+        SimpleNamespace(
+            cdiv=lambda size, tile: (size + tile - 1) // tile,
+            next_power_of_2=lambda size: 1 << (size - 1).bit_length(),
+        ),
+    )
+    metadata, copy_table = Mock(), Mock()
+    monkeypatch.setattr(paged_ops, "_prepare_partitioned_c8_metadata_kernel", {(3,): metadata})
+    monkeypatch.setattr(
+        paged_ops,
+        "_copy_partitioned_c8_block_tables_kernel",
+        {
+            (3, (columns + 127) // 128): copy_table,
+        },
+    )
+    table = torch.zeros(3, columns * column_stride, dtype=torch.int32)[:, ::column_stride]
+    outputs = paged_ops.prepare_paged_c8_metadata(
+        torch.zeros(3, 6, 2054, dtype=torch.int32),
+        torch.zeros(3, 6, dtype=torch.int64),
+        table,
+        64,
+        3 * columns,
+        index_alignment=128,
+    )
+    expected = [
+        ((36, 1, 1, 2048), torch.int32),
+        ((36, columns), torch.int32),
+        ((36,), torch.int32),
+        ((36,), torch.bool),
+        ((18,), torch.int64),
+    ]
+    for output, (shape, dtype) in zip(outputs, expected):
+        assert output.shape == shape and output.dtype == dtype and output.is_contiguous()
+    # Large tables must use a bounded 128-column copy, not a giant UB tile.
+    assert metadata.call_args.kwargs["TABLE_TILE"] == (32 if columns == 32 else 0)
+    assert metadata.call_args.kwargs["TABLE_COLUMN_STRIDE"] == column_stride
+    assert copy_table.call_count == (columns > 128)
+
+
 @pytest.mark.parametrize("scratch_page", [-1, 1])
 def test_scratch_bounds_are_checked_before_the_writer(scratch_page):
     cache = torch.full((64, C8_ROW_BYTES), 77, dtype=torch.uint8)
