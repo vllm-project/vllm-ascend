@@ -538,12 +538,12 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             # metadata must describe the actual model-input tensor width.
             num_tokens = input_batch.num_tokens_after_padding if use_pcp_padding else input_batch.num_tokens
 
-        # Keep recurrent queries logical while attention inputs include graph padding.
+        # Keep recurrent queries logical while attention inputs include graph or TP padding.
         # TODO: Remove this dummy-padding special case once the common metadata
         # path handles padded attention inputs separately from logical queries.
-        num_input_tokens = num_tokens
-        if cudagraph_mode == CUDAGraphMode.PIECEWISE and input_batch.is_dummy:
-            num_input_tokens = input_batch.num_tokens_after_padding
+        num_input_tokens = (
+            input_batch.num_tokens_after_padding if getattr(input_batch, "is_dummy", False) else num_tokens
+        )
 
         is_prefilling_np = input_batch.is_prefilling_np[: input_batch.num_reqs]
         if input_batch.prefill_runs_as_decode_np is not None:

@@ -205,6 +205,8 @@ def test_mixed_dp_dummy_keeps_graphs_and_reuses_sync(buffers, runner, draft_mode
         ({}, CUDAGraphMode.PIECEWISE, None, True, 1),
         ({}, CUDAGraphMode.FULL_AND_PIECEWISE, None, False, None),
         ({}, CUDAGraphMode.NONE, None, False, None),
+        ({"uniform_decode": True}, CUDAGraphMode.NONE, None, True, 2),
+        ({"uniform_decode": True}, CUDAGraphMode.NONE, object(), False, None),
     ],
 )
 def test_dummy_scope_restores_state_on_exception(buffers, runner, kwargs, mode, pcp, is_hybrid, expected):
@@ -340,7 +342,12 @@ def test_dummy_slot_mapping_uses_padded_persistent_buffer(buffers, runner):
 @pytest.mark.parametrize("state_type", [AscendModelState, AscendMambaHybridModelState])
 @pytest.mark.parametrize(
     "mode,is_dummy,expected_input_tokens",
-    [(CUDAGraphMode.PIECEWISE, True, 16), (CUDAGraphMode.PIECEWISE, False, 2), (CUDAGraphMode.NONE, True, 2)],
+    [
+        (CUDAGraphMode.PIECEWISE, True, 16),
+        (CUDAGraphMode.PIECEWISE, False, 2),
+        (CUDAGraphMode.NONE, True, 16),
+        (CUDAGraphMode.NONE, False, 2),
+    ],
 )
 def test_attention_keeps_actual_queries_and_padded_dummy_inputs(
     buffers, mode, is_dummy, expected_input_tokens, state_type
@@ -375,3 +382,52 @@ def test_attention_keeps_actual_queries_and_padded_dummy_inputs(
     assert kwargs["max_query_len"] == 2
     assert kwargs["query_start_loc_cpu"].tolist() == [0, 2]
     assert kwargs["seq_lens_np"].tolist() == [2]
+
+
+@pytest.mark.parametrize("peer_uniform", [4, None])
+def test_eager_tp_padding_preserves_idle_mtp_query_width(runner, buffers, peer_uniform):
+    from vllm_ascend.patch.worker import patch_model_runner
+
+    runner.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    runner.decode_query_len = 4  # One target token plus three draft tokens.
+    manager = _make_graph_manager(buffers, CUDAGraphMode.NONE, 4, 8)
+    manager.vllm_config.compilation_config = runner.compilation_config
+    manager.vllm_config.parallel_config = SimpleNamespace(
+        tensor_parallel_size=8,
+        prefill_context_parallel_size=1,
+        pcp_shard_decode_requests=False,
+        use_sequence_parallel_moe=True,
+    )
+
+    def peer_vote(votes):
+        # The peer either has the same decode width or is still prefilling.
+        votes[:, 1] = votes[:, 0]
+        if peer_uniform is None:
+            votes[0, 1] = 16
+            votes[2, 1] = 0
+
+    group = Mock()
+    group.cpu_all_reduce_.side_effect = peer_vote
+    with (
+        patch("vllm.v1.worker.gpu.dp_utils.get_dp_group", return_value=group),
+        patch.object(
+            patch_model_runner, "get_ascend_config", return_value=SimpleNamespace(enable_shared_expert_dp=True)
+        ),
+        patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
+        runner._preserve_dummy_query_tokens(4, uniform_decode=True),
+    ):
+        desc, sync = patch_model_runner.dispatch_cg_and_sync_dp(manager, 1, 4, 4, 2, 0)
+        assert sync is not None and sync.eager and sync.uniform_token_count == peer_uniform
+        assert desc.num_tokens == 8
+        uniform_kwargs = {} if vllm_version_is("0.34.0") else {"uniform_token_count": sync.uniform_token_count}
+        batch = AscendInputBatch.make_dummy(1, desc.num_tokens, buffers, desc.max_query_len, **uniform_kwargs)
+        width = get_uniform_decode_token_count(
+            batch.num_reqs, batch.num_tokens, int(batch.num_scheduled_tokens.max()), batch.decode_graph_eligible
+        )
+        _, reused = dispatch_cg_and_sync_dp(
+            manager, batch.num_reqs, batch.num_tokens_after_padding, width, 2, 0, dp_sync_state=sync
+        )
+        assert reused is sync
+        assert batch.num_scheduled_tokens.tolist() == [4]
+        assert batch.num_tokens_after_padding == 8
+    group.cpu_all_reduce_.assert_called_once()
