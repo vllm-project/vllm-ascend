@@ -111,6 +111,16 @@ def register_connector():
         "MooncakePushConnector",
     )
 
+    # Prefill side of a heterogeneous deployment whose decode node runs upstream
+    # vLLM's MooncakeConnector. Registered through the alias helper because it
+    # reports Mooncake transfer statistics, which MultiConnector keys by class
+    # name.
+    _register_with_class_name_alias(
+        "MooncakeHeterogeneousConnector",
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_heterogeneous.connector",
+        "MooncakeHeterogeneousConnector",
+    )
+
     KVConnectorFactory.register_connector(
         "LayerwisePoolConnector",
         "vllm_ascend.distributed.kv_transfer.pd_pool.connector",
