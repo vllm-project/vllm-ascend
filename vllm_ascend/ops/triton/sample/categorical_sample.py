@@ -16,6 +16,20 @@ _COARSE_BLOCK_SIZE = 8192
 _FINE_BLOCK_SIZE = 1024
 _NUM_FINE_BLOCKS = _COARSE_BLOCK_SIZE // _FINE_BLOCK_SIZE
 
+# Token-level selection inside the 1K fine block: tl.cumsum lowers to a serial
+# per-lane chain on AIV (~68us for 1024 lanes, measured), so the crossing is
+# located hierarchically instead — select the 128-lane sub-block from the
+# sub-mass prefixes, then scan inside it (~8us total). Instantiated as
+# tl.constexpr so the kernels can reference them as module globals.
+_NUM_SUB_BLOCKS = tl.constexpr(8)
+_SUB_BLOCK_SIZE = tl.constexpr(_FINE_BLOCK_SIZE // _NUM_SUB_BLOCKS.value)
+
+# Fused single-kernel path (one launch, one alloc per call). The fused kernel
+# keeps the per-token hierarchical stats in registers instead of global
+# workspaces, so NUM_BLOCKS is compile-time specialized (bounded, see
+# _FUSED_MAX_NUM_BLOCKS).
+_FUSED_MAX_NUM_BLOCKS = 64
+
 
 def _get_vectorcore_num() -> int:
     try:
@@ -294,20 +308,262 @@ def _categorical_sample_kernel(
             tl.exp(logits - safe_global_max),
             0.0,
         )
-        token_prefix = tl.cumsum(token_mass, axis=0)
-        candidate_offsets = tl.where(
-            (token_prefix > token_threshold) & token_mask & has_total_mass,
-            fine_offsets,
-            FINE_BLOCK_SIZE,
-        )
-        selected_offset = tl.min(candidate_offsets, axis=0)
         fallback_offset = tl.max(
             tl.where(token_mask & (token_mass > 0.0), fine_offsets, 0),
             axis=0,
         )
+        # Two-level crossing search; see _NUM_SUB_BLOCKS. token_mass is zero
+        # outside active_token_mask, so a flat prefix can never cross the
+        # threshold past the vocab bound or when there is no mass, and the
+        # first strict crossing always lands on a lane with positive mass.
+        mass_2d = tl.reshape(token_mass, (_NUM_SUB_BLOCKS, _SUB_BLOCK_SIZE))
+        sub_mass = tl.sum(mass_2d, axis=1)
+        sub_ids = tl.arange(0, _NUM_SUB_BLOCKS)
+        sub_prefix = tl.cumsum(sub_mass, axis=0)
+        candidate_sub = tl.where(sub_prefix > token_threshold, sub_ids, _NUM_SUB_BLOCKS)
+        selected_sub = tl.min(candidate_sub, axis=0)
+        prefix_before_sub = tl.sum(tl.where(sub_ids < selected_sub, sub_mass, 0.0), axis=0)
+        sub_threshold = token_threshold - prefix_before_sub
+        sub_token_mass = tl.sum(tl.where(sub_ids[:, None] == selected_sub, mass_2d, 0.0), axis=0)
+        sub_lane_prefix = tl.cumsum(sub_token_mass, axis=0)
+        lane_ids = tl.arange(0, _SUB_BLOCK_SIZE)
+        selected_lane = tl.min(
+            tl.where(sub_lane_prefix > sub_threshold, lane_ids, _SUB_BLOCK_SIZE),
+            axis=0,
+        )
         selected_offset = tl.where(
-            selected_offset < FINE_BLOCK_SIZE,
-            selected_offset,
+            selected_sub < _NUM_SUB_BLOCKS,
+            selected_sub * _SUB_BLOCK_SIZE + selected_lane,
+            fallback_offset,
+        )
+        categorical_token = fine_base + selected_offset
+        categorical_token = tl.where(has_total_mass, categorical_token, 0)
+        sampled_token = tl.where(is_random, categorical_token, greedy_token)
+        tl.store(sampled_ptr + token_idx, sampled_token)
+
+
+# Fused single-kernel path: one program per token (grid-stride). Stage 1 scans
+# the whole row and builds the hierarchical stats in registers; stage 2 runs
+# the same coarse/fine/token selection as the two-kernel path. This exists
+# because triton has no grid-wide barrier, so prepare/sample cannot share one
+# kernel unless each token's dependency chain closes inside a single program.
+# The win is host-side: 2 launches + 6 workspace allocs collapse to
+# 1 launch + 1 alloc; the random stream (tl.rand(tl.randint(seed, pos), 1)
+# once per token) is kept identical to the two-kernel path so outputs align
+# token-for-token under the same seed.
+@triton.jit(
+    do_not_specialize=[
+        "logits_cache_stride_0",
+        "logits_cache_stride_1",
+        "logits_stride",
+        "num_tokens",
+        "vocab_size",
+        "num_blocks",
+    ]
+)
+def _fused_sample_kernel(
+    sampled_ptr,
+    logits_ptr,
+    logits_stride,
+    expanded_idx_mapping_ptr,
+    temp_ptr,
+    seeds_ptr,
+    pos_ptr,
+    logits_cache_ptr,
+    logits_cache_stride_0,
+    logits_cache_stride_1,
+    logits_cache_col_ptr,
+    num_tokens,
+    vocab_size,
+    num_blocks,
+    COARSE_BLOCK_SIZE: tl.constexpr,
+    FINE_BLOCK_SIZE: tl.constexpr,
+    NUM_FINE_BLOCKS: tl.constexpr,
+    NUM_BLOCKS: tl.constexpr,
+    APPLY_TEMPERATURE: tl.constexpr,
+    IS_DRAFTING: tl.constexpr,
+    PER_TOKEN_COL: tl.constexpr,
+):
+    num_programs = tl.num_programs(0).to(tl.int64)
+    num_tokens_i64 = num_tokens.to(tl.int64)
+    num_blocks_i64 = num_blocks.to(tl.int64)
+    block_ids = tl.arange(0, NUM_BLOCKS)
+    valid_block_mask = block_ids < num_blocks_i64
+    fine_block_ids = tl.arange(0, NUM_FINE_BLOCKS)
+
+    for token_idx in tl.range(tl.program_id(0).to(tl.int64), num_tokens_i64, num_programs):
+        req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
+        is_valid_req = req_state_idx >= 0
+        temp = tl.load(temp_ptr + req_state_idx, mask=is_valid_req, other=0.0).to(tl.float32)
+        is_random = temp != 0.0
+
+        # ---- stage 1: single scan of the row (prepare logic, registers) ----
+        cache_col = 0
+        if logits_cache_ptr is not None:
+            if logits_cache_col_ptr is not None:
+                if PER_TOKEN_COL:
+                    cache_col = tl.load(logits_cache_col_ptr + token_idx).to(tl.int64)
+                else:
+                    cache_col = tl.load(logits_cache_col_ptr).to(tl.int64)
+
+        block_max_v = tl.full((NUM_BLOCKS,), float("-inf"), tl.float32)
+        block_argmax_v = tl.zeros((NUM_BLOCKS,), tl.int64)
+        fine_mass_v = tl.zeros((NUM_BLOCKS, NUM_FINE_BLOCKS), tl.float32)
+
+        # Plain scan: a software-pipelined double buffer here was measured to
+        # be worthless (~2us) and costs a full extra 8K fp32 UB buffer, which
+        # tips the heavier variants (temperature/cache) over the 192KB UB
+        # limit, so blocks are loaded straight in the loop.
+        chunk_ids = tl.arange(0, COARSE_BLOCK_SIZE)
+
+        for b in tl.range(0, num_blocks_i64):
+            base = b * COARSE_BLOCK_SIZE
+            offsets = base + chunk_ids
+            mask = offsets < vocab_size
+            logits = tl.load(
+                logits_ptr + token_idx * logits_stride + offsets,
+                mask=mask,
+                other=float("-inf"),
+            ).to(tl.float32)
+
+            if logits_cache_ptr is not None:
+                tl.store(
+                    logits_cache_ptr
+                    + req_state_idx * logits_cache_stride_0
+                    + cache_col * logits_cache_stride_1
+                    + offsets,
+                    logits,
+                    mask=mask & is_valid_req,
+                )
+
+            if APPLY_TEMPERATURE:
+                safe_temp = tl.where(is_random, temp, 1.0)
+                logits = logits / safe_temp
+
+            block_max, block_argmax = tl.max(logits, axis=0, return_indices=True)
+            has_mass = block_max > float("-inf")
+            safe_block_max = tl.where(has_mass, block_max, 0.0)
+            weights = tl.where(mask & is_random & has_mass, tl.exp(logits - safe_block_max), 0.0)
+            weights_2d = tl.reshape(weights, (NUM_FINE_BLOCKS, FINE_BLOCK_SIZE))
+            fine_mass_values = tl.sum(weights_2d, axis=1)
+            sel = block_ids == b
+            block_max_v = tl.where(sel, block_max, block_max_v)
+            block_argmax_v = tl.where(sel, (base + block_argmax).to(tl.int64), block_argmax_v)
+            fine_mass_v = tl.where(sel[:, None], fine_mass_values[None, :], fine_mass_v)
+
+        # ---- stage 2: selection (sample logic, data stays in registers) ----
+        # block_mass is derivable from fine_mass, so no separate workspace.
+        block_mass_v = tl.sum(fine_mass_v, axis=1)
+        greedy_block = tl.argmax(block_max_v, axis=0)
+        greedy_token = tl.sum(tl.where(block_ids == greedy_block, block_argmax_v, 0), axis=0)
+
+        stored_mass = tl.where(valid_block_mask & is_random, block_mass_v, 0.0)
+        global_max = tl.max(
+            tl.where(valid_block_mask & is_random, block_max_v, float("-inf")),
+            axis=0,
+        )
+        safe_global_max = tl.where(global_max > float("-inf"), global_max, 0.0)
+        block_mass = stored_mass * tl.exp(block_max_v - safe_global_max)
+        block_mass = tl.where(valid_block_mask & is_random, block_mass, 0.0)
+        total_mass = tl.sum(block_mass, axis=0)
+        has_total_mass = total_mass > 0.0
+
+        seed = tl.load(seeds_ptr + req_state_idx, mask=is_valid_req & is_random, other=0)
+        position = tl.load(pos_ptr + token_idx).to(tl.int32)
+        if IS_DRAFTING:
+            DRAFT_NOISE_SALT: tl.constexpr = 1 << 30
+            position += DRAFT_NOISE_SALT
+            # The dispatch binds the draft step only when the logits cache is
+            # present, mirroring the two-kernel path's draft_step_ptr.
+            if logits_cache_col_ptr is not None:
+                step = tl.load(logits_cache_col_ptr + token_idx) if PER_TOKEN_COL else tl.load(logits_cache_col_ptr)
+                seed = spec_step_seed(seed, step)
+        uniform = tl.max(
+            tl.rand(tl.randint(seed, position), tl.arange(0, 1)).to(tl.float32),
+            axis=0,
+        )
+        threshold = uniform * total_mass
+
+        block_prefix = tl.cumsum(block_mass, axis=0)
+        candidate_blocks = tl.where(
+            (block_prefix > threshold) & valid_block_mask & has_total_mass,
+            block_ids,
+            NUM_BLOCKS,
+        )
+        selected_block = tl.minimum(tl.min(candidate_blocks, axis=0), num_blocks_i64 - 1)
+        prefix_before_block = tl.sum(
+            tl.where(valid_block_mask & (block_ids < selected_block), block_mass, 0.0),
+            axis=0,
+        )
+        block_threshold = threshold - prefix_before_block
+
+        stored_fine_mass = tl.sum(
+            tl.where(block_ids[:, None] == selected_block, fine_mass_v, 0.0),
+            axis=0,
+        )
+        selected_block_max = tl.sum(tl.where(block_ids == selected_block, block_max_v, 0.0), axis=0)
+        block_scale = tl.exp(selected_block_max - safe_global_max)
+        fine_mass_values = tl.where(
+            is_random & has_total_mass,
+            stored_fine_mass * block_scale,
+            0.0,
+        )
+        fine_prefix = tl.cumsum(fine_mass_values, axis=0)
+        candidate_fine_blocks = tl.where(
+            (fine_prefix > block_threshold) & is_random & has_total_mass,
+            fine_block_ids,
+            NUM_FINE_BLOCKS,
+        )
+        selected_fine_block = tl.minimum(tl.min(candidate_fine_blocks, axis=0), NUM_FINE_BLOCKS - 1)
+        prefix_before_fine = tl.sum(
+            tl.where(fine_block_ids < selected_fine_block, fine_mass_values, 0.0),
+            axis=0,
+        )
+        token_threshold = block_threshold - prefix_before_fine
+
+        fine_offsets = tl.arange(0, FINE_BLOCK_SIZE)
+        fine_base = selected_block * COARSE_BLOCK_SIZE + selected_fine_block * FINE_BLOCK_SIZE
+        token_ids = fine_base + fine_offsets
+        token_mask = token_ids < vocab_size
+        active_token_mask = token_mask & is_random & has_total_mass
+        logits = tl.load(
+            logits_ptr + token_idx * logits_stride + token_ids, mask=active_token_mask, other=float("-inf")
+        ).to(tl.float32)
+        if APPLY_TEMPERATURE:
+            safe_temp = tl.where(is_random, temp, 1.0)
+            logits = logits / safe_temp
+
+        token_mass = tl.where(
+            active_token_mask,
+            tl.exp(logits - safe_global_max),
+            0.0,
+        )
+        fallback_offset = tl.max(
+            tl.where(token_mask & (token_mass > 0.0), fine_offsets, 0),
+            axis=0,
+        )
+        # Two-level crossing search; see _NUM_SUB_BLOCKS. token_mass is zero
+        # outside active_token_mask, so a flat prefix can never cross the
+        # threshold past the vocab bound or when there is no mass, and the
+        # first strict crossing always lands on a lane with positive mass.
+        mass_2d = tl.reshape(token_mass, (_NUM_SUB_BLOCKS, _SUB_BLOCK_SIZE))
+        sub_mass = tl.sum(mass_2d, axis=1)
+        sub_ids = tl.arange(0, _NUM_SUB_BLOCKS)
+        sub_prefix = tl.cumsum(sub_mass, axis=0)
+        candidate_sub = tl.where(sub_prefix > token_threshold, sub_ids, _NUM_SUB_BLOCKS)
+        selected_sub = tl.min(candidate_sub, axis=0)
+        prefix_before_sub = tl.sum(tl.where(sub_ids < selected_sub, sub_mass, 0.0), axis=0)
+        sub_threshold = token_threshold - prefix_before_sub
+        sub_token_mass = tl.sum(tl.where(sub_ids[:, None] == selected_sub, mass_2d, 0.0), axis=0)
+        sub_lane_prefix = tl.cumsum(sub_token_mass, axis=0)
+        lane_ids = tl.arange(0, _SUB_BLOCK_SIZE)
+        selected_lane = tl.min(
+            tl.where(sub_lane_prefix > sub_threshold, lane_ids, _SUB_BLOCK_SIZE),
+            axis=0,
+        )
+        selected_offset = tl.where(
+            selected_sub < _NUM_SUB_BLOCKS,
+            selected_sub * _SUB_BLOCK_SIZE + selected_lane,
             fallback_offset,
         )
         categorical_token = tl.minimum(fine_base + selected_offset, vocab_size - 1)
@@ -351,6 +607,45 @@ def _categorical_sample(
         )
     if num_tokens == 0:
         return torch.empty(0, dtype=torch.int64, device=logits.device)
+
+    num_blocks_f = triton.cdiv(vocab_size, _COARSE_BLOCK_SIZE)
+    padded_f = triton.next_power_of_2(num_blocks_f)
+    # The fused kernel is host-launch-bound, which only pays off while the
+    # grid covers one token per program (M <= vector cores). Past that,
+    # grid-stride serializes tokens per program and the two-kernel pair's
+    # token x block parallelism wins (measured crossover: M=64).
+    vectorcore_num = _get_vectorcore_num()
+    if padded_f <= _FUSED_MAX_NUM_BLOCKS and num_tokens <= vectorcore_num:
+        sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
+        grid = (min(vectorcore_num, num_tokens),)
+        # Mirror the two-kernel dispatch: the draft step is bound only when
+        # the logits cache is present, so sampling is invariant to batch
+        # size and path selection for cache-absent calls.
+        draft_step = logits_cache_col if logits_cache is not None else None
+        _fused_sample_kernel[grid](
+            sampled,
+            logits,
+            logits.stride(0),
+            expanded_idx_mapping,
+            temperature,
+            seed,
+            pos,
+            logits_cache,
+            logits_cache.stride(0) if logits_cache is not None else 0,
+            logits_cache.stride(1) if logits_cache is not None else 0,
+            draft_step,
+            num_tokens,
+            vocab_size,
+            num_blocks_f,
+            COARSE_BLOCK_SIZE=_COARSE_BLOCK_SIZE,
+            FINE_BLOCK_SIZE=_FINE_BLOCK_SIZE,
+            NUM_FINE_BLOCKS=_NUM_FINE_BLOCKS,
+            NUM_BLOCKS=padded_f,
+            APPLY_TEMPERATURE=apply_temperature,
+            IS_DRAFTING=is_drafting,
+            PER_TOKEN_COL=draft_step is not None and draft_step.dim() > 0,
+        )
+        return sampled
 
     num_blocks = triton.cdiv(vocab_size, _COARSE_BLOCK_SIZE)
     padded_num_blocks = triton.next_power_of_2(num_blocks)

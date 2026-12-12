@@ -9,6 +9,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.sample import categorical_sample as categorical_sample_module
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
@@ -829,3 +830,255 @@ def test_categorical_sample_use_fp64_is_not_supported():
             apply_temperature=True,
             use_fp64=True,
         )
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+def test_categorical_sample_fused_matches_two_kernel_path(monkeypatch):
+    """Fused and two-kernel paths must replay token-for-token under one seed.
+
+    The fused kernel preserves the exact once-per-token RNG call order, so
+    shrinking the vector-core budget (which forces the two-kernel dispatch
+    guard to fail) must not change any sampled token id.
+    """
+    torch.manual_seed(8)
+    num_tokens = 16
+    logits = torch.randn(
+        num_tokens,
+        VOCAB_SIZE,
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    expanded_idx_mapping = torch.arange(
+        num_tokens,
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    temperature = torch.tensor(
+        [0.0, 0.5, 1.0, 2.0] * (num_tokens // 4),
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    seed, pos = _seed_and_pos(num_tokens, num_tokens)
+
+    sampled_fused = _sample(
+        logits,
+        expanded_idx_mapping,
+        temperature,
+        seed,
+        pos,
+        apply_temperature=True,
+    )
+
+    # 4 workers keeps both kernels valid while 16 tokens exceed the fused
+    # dispatch guard (num_tokens <= vector cores), selecting the two-kernel path.
+    monkeypatch.setattr(categorical_sample_module, "_get_vectorcore_num", lambda: 4)
+    sampled_two_kernel = _sample(
+        logits,
+        expanded_idx_mapping,
+        temperature,
+        seed,
+        pos,
+        apply_temperature=True,
+    )
+    torch.npu.synchronize()
+
+    torch.testing.assert_close(sampled_fused, sampled_two_kernel, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("per_token_col", [False, True])
+@pytest.mark.parametrize("cache_present", [False, True])
+def test_categorical_sample_fused_draft_step_seed_matches_two_kernel(monkeypatch, per_token_col, cache_present):
+    """Draft seed stepping must match the two-kernel path in every cache/col
+    combination.
+
+    The two-kernel dispatch binds the draft step only when the logits cache
+    is supplied, so a col without a cache must be a no-op: sampling is
+    invariant to fusion toggles and to cache presence for the same seed.
+    """
+    torch.manual_seed(10)
+    num_tokens = 8
+    logits = torch.randn(
+        num_tokens,
+        VOCAB_SIZE,
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    expanded_idx_mapping = torch.arange(
+        num_tokens,
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    temperature = torch.ones(
+        num_tokens,
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    seed, pos = _seed_and_pos(num_tokens, num_tokens)
+
+    if per_token_col:
+        logits_cache_col = torch.tensor(
+            [2, 0, 4, 1, 3, 1, 0, 4],
+            dtype=torch.int32,
+            device=DEVICE,
+        )
+        num_cols = 5
+    else:
+        logits_cache_col = torch.tensor(
+            3,
+            dtype=torch.int32,
+            device=DEVICE,
+        )
+        num_cols = 4
+    logits_cache = (
+        torch.zeros(
+            num_tokens,
+            num_cols,
+            VOCAB_SIZE,
+            dtype=torch.float32,
+            device=DEVICE,
+        )
+        if cache_present
+        else None
+    )
+
+    kwargs = dict(logits_cache=logits_cache, logits_cache_col=logits_cache_col)
+
+    sampled_fused = _sample(
+        logits,
+        expanded_idx_mapping,
+        temperature,
+        seed,
+        pos,
+        apply_temperature=True,
+        is_drafting=True,
+        **kwargs,
+    )
+    if not cache_present:
+        # Cache-absent calls must ignore the draft step entirely.
+        sampled_no_step = _sample(
+            logits,
+            expanded_idx_mapping,
+            temperature,
+            seed,
+            pos,
+            apply_temperature=True,
+            is_drafting=True,
+        )
+
+    monkeypatch.setattr(categorical_sample_module, "_get_vectorcore_num", lambda: 4)
+    sampled_two_kernel = _sample(
+        logits,
+        expanded_idx_mapping,
+        temperature,
+        seed,
+        pos,
+        apply_temperature=True,
+        is_drafting=True,
+        **kwargs,
+    )
+    torch.npu.synchronize()
+
+    torch.testing.assert_close(sampled_fused, sampled_two_kernel, rtol=0, atol=0)
+    if not cache_present:
+        torch.testing.assert_close(sampled_fused, sampled_no_step, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize(
+    "vocab_size,expect_fused",
+    [
+        (458752, True),  # 56 coarse blocks -> padded 64 == bound -> fused
+        (524289, False),  # 65 coarse blocks -> padded 128 > bound -> two-kernel
+    ],
+)
+def test_categorical_sample_padded_block_bound_dispatch(monkeypatch, vocab_size, expect_fused):
+    """Greedy stays exact across the NUM_BLOCKS compile-time bound (64).
+
+    Vocabularies within the padded-block bound compile the fused kernel with
+    NUM_BLOCKS specialized; one block past the bound must fall back to the
+    two-kernel path. Launch counting pins which kernel actually runs on each
+    side of the boundary, and both paths must agree with the exact argmax.
+    """
+    num_blocks = (vocab_size + 8191) // 8192
+    assert expect_fused == ((1 << (num_blocks - 1).bit_length()) <= 64)
+
+    logits = torch.zeros(
+        1,
+        vocab_size,
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    expected = torch.tensor(
+        [vocab_size - 1],
+        dtype=torch.int64,
+        device=DEVICE,
+    )
+    logits[0, vocab_size - 1] = 3.0
+    logits[0, 0] = 2.0
+    expanded_idx_mapping = torch.zeros(
+        1,
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    temperature = torch.zeros(
+        1,
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    seed, pos = _seed_and_pos(1, 1)
+
+    fused_launches = [0]
+    pair_launches = [0]
+
+    def _spy(kernel, counter):
+        class _LaunchSpy:
+            def __getitem__(self, grid):
+                runner = kernel[grid]
+
+                def launch(*args, **kwargs):
+                    counter[0] += 1
+                    return runner(*args, **kwargs)
+
+                return launch
+
+        return _LaunchSpy()
+
+    monkeypatch.setattr(
+        categorical_sample_module,
+        "_fused_sample_kernel",
+        _spy(categorical_sample_module._fused_sample_kernel, fused_launches),
+    )
+    monkeypatch.setattr(
+        categorical_sample_module,
+        "_categorical_prepare_mass_kernel",
+        _spy(categorical_sample_module._categorical_prepare_mass_kernel, pair_launches),
+    )
+    monkeypatch.setattr(
+        categorical_sample_module,
+        "_categorical_sample_kernel",
+        _spy(categorical_sample_module._categorical_sample_kernel, pair_launches),
+    )
+
+    sampled = _sample(
+        logits,
+        expanded_idx_mapping,
+        temperature,
+        seed,
+        pos,
+        apply_temperature=False,
+    )
+    torch.npu.synchronize()
+
+    assert fused_launches[0] == (1 if expect_fused else 0)
+    assert pair_launches[0] == (0 if expect_fused else 2)
+    torch.testing.assert_close(sampled, expected, rtol=0, atol=0)
