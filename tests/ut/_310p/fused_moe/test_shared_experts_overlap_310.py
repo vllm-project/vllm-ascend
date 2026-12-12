@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+import inspect
 from contextlib import ExitStack, nullcontext
+from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -107,3 +109,24 @@ def test_configuration_preserves_executor_and_does_not_change_common_class():
     assert executor._select_mlp_path() is SharedExpertMLPPath.LINEAR_WRAPPER
     assert executor.layer.process_weights_after_loading is hook
     assert AscendSharedExperts._select_mlp_path is original_selector
+
+
+def test_submitted_work_310_keeps_required_fields_after_base_default():
+    """Required subclass fields coexist with the base routed_output default."""
+    signature = inspect.signature(SubmittedSharedExpertWork310)
+    assert signature.parameters["down_input"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert signature.parameters["output_gate"].kind is inspect.Parameter.KEYWORD_ONLY
+    names = {field.name for field in fields(SubmittedSharedExpertWork310)}
+    assert {"routed_output", "down_input", "output_gate"} <= names
+    x = torch.ones(1, 8)
+    submitted = SubmittedSharedExpertWork310(
+        hidden_states=x,
+        gate_up=x,
+        gate_up_input_scale=None,
+        local_dp_metadata=None,
+        path=SharedExpertMLPPath.LINEAR_WRAPPER,
+        down_input=x,
+        output_gate=None,
+    )
+    assert submitted.routed_output is None
+    assert submitted.down_input is x

@@ -73,11 +73,14 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "QuantType": self.quant,
             "Enum": Enum,
             "auto": auto,
-            "SubmittedSharedExpertGateUp": SimpleNamespace,
+            "SubmittedSharedExpertGateUp": lambda **kwargs: SimpleNamespace(
+                routed_output=None, routed_output_is_reduced=False, **kwargs
+            ),
             "npu_stream_switch": lambda *args, **kwargs: nullcontext(),
             "shared_experts_calculation_stream": lambda: None,
             "PreparedLinearInput": self.prepared_cls,
             "has_lora": bool,
+            "apply_prepared_linear": lambda layer, value: layer(value),
             "AscendSiluAndMul": self.activation_cls,
             "F": SimpleNamespace(sigmoid=lambda x: x),
             "logger": Mock(),
@@ -115,7 +118,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.executor._wait_for_routed_stage = Mock()
         self.executor._wait_for_milestone = Mock()
         self.events = SimpleNamespace(shared_activation_overlap_start="activation", routed_combine_start="combine")
-        self.submitted = SimpleNamespace(hidden_states="input", gate_up=self.gate_up)
+        self.submitted = SimpleNamespace(hidden_states="input", gate_up=self.gate_up, routed_output=None)
 
     def load_ast(self, source, nodes):
         module = ast.Module(

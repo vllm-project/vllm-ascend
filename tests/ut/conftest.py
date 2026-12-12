@@ -164,6 +164,9 @@ if not _npu_available:
     # Use the mock class so NPUGraph subclasses retain their Python methods.
     torch.npu.NPUGraph = MagicMock
     torch.npu.is_available = MagicMock(return_value=False)
+    # Dynamo now queries the generic accelerator API before tracing CPU graphs.
+    # A renamed, mocked NPU backend has no compiled device hooks on CPU CI.
+    torch.accelerator.is_available = MagicMock(return_value=False)
     torch.npu.Stream = _NpuStreamStub
     torch.npu.Event = MagicMock
     torch.npu.current_stream = MagicMock(return_value=_default_npu_stream)

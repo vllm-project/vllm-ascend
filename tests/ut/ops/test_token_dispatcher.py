@@ -137,6 +137,7 @@ class TestTokenDispatcherWithMC2(TestBase):
 
         # Mock get_ascend_config()
         mock_ascend_config = MagicMock()
+        mock_ascend_config.enable_fused_mc2 = 0
         mock_ascend_config.mc2_comm_alg = ""
         mock_ascend_config.eplb_config = MagicMock()
         mock_ascend_config.combine_quant_mode = 0
@@ -146,6 +147,11 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.ascend_config_patch.start()
         self.ascend_config_utils_patch = patch("vllm_ascend.utils.get_ascend_config", return_value=mock_ascend_config)
         self.ascend_config_utils_patch.start()
+        # The rank-capacity helper resolves the same initialized config from
+        # ascend_forward_context rather than the dispatcher module.
+        capacity_config_patch = patch.object(afc, "get_ascend_config", return_value=mock_ascend_config)
+        capacity_config_patch.start()
+        self.addCleanup(capacity_config_patch.stop)
         # Keep a handle so individual tests can set combine_quant_mode.
         self.mock_ascend_config = mock_ascend_config
         self.skip_allreduce_patch = patch(
@@ -225,12 +231,21 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.mock_get_config.return_value.parallel_config.tensor_parallel_size = 4
         self.mock_skip_allreduce.return_value = True
         self.mock_get_standard_mc2_capacity.side_effect = afc.get_standard_mc2_capacity
-        with patch.object(afc, "_mc2_tokens_capacity", 4096):
-            ordinary = TokenDispatcherWithMC2()
-            fused = TokenDispatcherWithMC2(fused_mc2=True)
+        for cached_rank_capacity in (None, 1024, 4096):
+            with (
+                self.subTest(cached_rank_capacity=cached_rank_capacity),
+                patch.object(afc, "_mc2_tokens_capacity", 4096),
+                patch.object(afc, "_mc2_rank_tokens_capacity", cached_rank_capacity),
+            ):
+                ordinary = TokenDispatcherWithMC2()
+                fused = TokenDispatcherWithMC2(fused_mc2=True)
 
-        self.assertEqual((ordinary.max_num_tokens_per_rank, ordinary.global_bs), (512, 4096))
-        self.assertEqual((fused.max_num_tokens_per_rank, fused.global_bs), (1024, 8192))
+                self.assertEqual((ordinary.max_num_tokens_per_rank, ordinary.global_bs), (512, 4096))
+                fused_rank_capacity = cached_rank_capacity or 1024
+                self.assertEqual(
+                    (fused.max_num_tokens_per_rank, fused.global_bs),
+                    (fused_rank_capacity, fused_rank_capacity * self.mc2_group.world_size),
+                )
 
     def test_get_dispatch_mc2_kwargs_with_skip_allreduce_omits_mc2_mask(self):
         self.mock_get_config.return_value.parallel_config.tensor_parallel_size = 4

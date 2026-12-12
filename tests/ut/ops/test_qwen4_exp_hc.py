@@ -207,3 +207,15 @@ def test_hc_combine_norm_passes_wide_offset_flag(monkeypatch: pytest.MonkeyPatch
     _, _, kwargs = kernel.launches[0]
     assert kwargs["STREAMS_PER_PROGRAM"] == 4
     assert kwargs["WIDE_OFFSETS"] is True
+
+
+def test_segmented_final_norm_passes_wide_offset_flag(monkeypatch):
+    kernel = _KernelRecorder()
+    monkeypatch.setattr(hc, "_hc_combine_final_norm_segmented_kernel", kernel)
+    monkeypatch.setattr(hc, "_hc_combine_norm_needs_wide_offsets", lambda *_: True)
+    residual = torch.empty((2, 40), dtype=torch.bfloat16)
+    block = torch.empty((2, 10), dtype=torch.bfloat16)
+    injection = torch.empty((2, 4), dtype=torch.bfloat16)
+    hc._hc_combine_final_norm_segmented(residual, block, injection, torch.ones(40), 1e-6, 4)
+    assert len(kernel.launches) == 1
+    assert kernel.launches[0][2]["WIDE_OFFSETS"] is True
