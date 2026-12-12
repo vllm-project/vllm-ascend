@@ -87,6 +87,8 @@ Run tests appropriate to the change and complete required checks. Broaden or rep
 
 When preparing or reviewing a PR, read the [Choose coverage for your change](docs/source/developer_guide/contribution/testing.md#choose-coverage-for-your-change) and [Write the PR description](docs/source/developer_guide/contribution/pull_requests.md#write-the-pr-description) for coverage, hardware evidence, and validation reporting. Use the other sections of the same guide for environment setup and test commands as needed.
 
+Before adding or modifying tests, read [tests/AGENTS.md](tests/AGENTS.md) for test design principles: decide what to test and at which level first, reuse existing tests and fixtures, assert observable behavior, and keep each test minimal.
+
 **What you can verify without NPU hardware:**
 
 - Unit tests run on CPU: `TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut` (commands and mocking conventions in the [Unit tests](docs/source/developer_guide/contribution/testing.md#unit-tests) section)
