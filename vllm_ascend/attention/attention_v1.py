@@ -53,7 +53,6 @@ from vllm_ascend.attention.utils import (
     needs_layer_aware_fia_graph_replay,
     notify_kv_cache_written,
     split_decodes_and_prefills,
-    submit_early_tail_save,
     uses_pcp_sharded_layout,
     using_paged_attention,
 )
@@ -67,6 +66,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
 # default max value of sliding window size
 SWA_INT_MAX = 2147483647
@@ -1388,37 +1388,37 @@ class AscendAttentionBackendImpl(AttentionImpl):
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
     ):
-        submit_early_tail_save()
-        if attn_metadata.num_actual_tokens == 0:
-            return output.zero_()
+        with attention_transfer_window():
+            if attn_metadata.num_actual_tokens == 0:
+                return output.zero_()
 
-        diffusion_causal = getattr(attn_metadata, "diffusion_causal", None)
-        if isinstance(diffusion_causal, torch.Tensor):
-            # KV has already been written once by forward(). Both calls
-            # read the same cache; each has a fixed FIA mask mode even
-            # when request phases change between graph replays.
-            causal = replace(attn_metadata, num_decodes=0)
-            bidirectional = replace(causal, causal=False)
-            alternate = torch.empty_like(output)
-            self.forward_fused_infer_attention(query, key, value, causal, output, kv_cache)
-            self.forward_fused_infer_attention(query, key, value, bidirectional, alternate, kv_cache)
-            num_tokens = attn_metadata.actual_seq_lengths_q[-1]
-            mask = diffusion_causal[:num_tokens].view(-1, 1, 1)
-            output[:num_tokens].copy_(torch.where(mask, output[:num_tokens], alternate[:num_tokens]))
+            diffusion_causal = getattr(attn_metadata, "diffusion_causal", None)
+            if isinstance(diffusion_causal, torch.Tensor):
+                # KV has already been written once by forward(). Both calls
+                # read the same cache; each has a fixed FIA mask mode even
+                # when request phases change between graph replays.
+                causal = replace(attn_metadata, num_decodes=0)
+                bidirectional = replace(causal, causal=False)
+                alternate = torch.empty_like(output)
+                self.forward_fused_infer_attention(query, key, value, causal, output, kv_cache)
+                self.forward_fused_infer_attention(query, key, value, bidirectional, alternate, kv_cache)
+                num_tokens = attn_metadata.actual_seq_lengths_q[-1]
+                mask = diffusion_causal[:num_tokens].view(-1, 1, 1)
+                output[:num_tokens].copy_(torch.where(mask, output[:num_tokens], alternate[:num_tokens]))
+                return output
+
+            num_tokens = query.shape[0]
+
+            if (
+                attn_metadata.attn_state == AscendAttentionState.DecodeOnly
+                and self.sliding_window is None
+                and using_paged_attention(num_tokens, self.vllm_config, self.head_size)
+            ):
+                output = self.forward_paged_attention(query, attn_metadata, output)
+            else:
+                output = self.forward_fused_infer_attention(query, key, value, attn_metadata, output, kv_cache)
+
             return output
-
-        num_tokens = query.shape[0]
-
-        if (
-            attn_metadata.attn_state == AscendAttentionState.DecodeOnly
-            and self.sliding_window is None
-            and using_paged_attention(num_tokens, self.vllm_config, self.head_size)
-        ):
-            output = self.forward_paged_attention(query, attn_metadata, output)
-        else:
-            output = self.forward_fused_infer_attention(query, key, value, attn_metadata, output, kv_cache)
-
-        return output
 
     def forward(
         self,

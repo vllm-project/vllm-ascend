@@ -718,20 +718,6 @@ def maybe_save_kv_layer_to_connector(
         layer_connector.save_kv_layer(layer_name, kv_cache_layer, attn_metadata)
 
 
-def submit_early_tail_save() -> None:
-    if not has_kv_transfer_group() or not is_v1_kv_transfer_group():
-        return
-
-    def submit(connector: Any) -> None:
-        callback = getattr(connector, "submit_early_tail_save", None)
-        if callback is not None:
-            callback()
-        for child in getattr(connector, "sub_connectors", ()):
-            submit(child)
-
-    submit(get_kv_transfer_group())
-
-
 def notify_kv_cache_written(layer_name: str = ""):
     """Notify the connector that the paged KV cache for ``layer_name`` has been
     written for the current step.
