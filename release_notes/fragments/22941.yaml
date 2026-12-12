@@ -1,4 +1,0 @@
-pr: 22941
-entries:
-  - category: bugfix
-    text: Fixed a weight reload failure that could occur when updating W8A8-MXFP8 models during reinforcement learning.
