@@ -132,6 +132,8 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
     _get_minimax_m3_dense_backend,
     _register_m3_sparse_packed_modules,
     _use_fused_qkv_indexer,
+    _validate_indexer_cp_config,
+    get_indexer_cp_size,
 )
 from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import (
     insert_mxfp4_index_cache,
@@ -284,7 +286,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         assert self.total_idx_heads == self.total_num_kv_heads, (
             "MiniMax M3 sparse attention requires sparse_num_index_heads == num_key_value_heads"
         )
-        self.num_idx_heads = self.num_kv_heads
+        vllm_config = get_current_vllm_config()
+        replicate_index_query = get_indexer_cp_size(vllm_config) > 1
+        self.num_idx_heads = self.total_idx_heads if replicate_index_query else self.num_kv_heads
         self.index_q_size = self.num_idx_heads * self.idx_head_dim
         self._use_fused_qkv_indexer = _use_fused_qkv_indexer(quant_config, prefix)
         _register_m3_sparse_packed_modules(quant_config, self._use_fused_qkv_indexer)
@@ -300,6 +304,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 bias=qkv_bias,
                 quant_config=quant_config,
                 prefix=f"{prefix}.qkv_proj",
+                replicate_index_query=replicate_index_query,
             )
             self.indexer_proj = None
         else:
@@ -319,6 +324,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 bias=qkv_bias,
                 quant_config=quant_config,
                 prefix=f"{prefix}.indexer_proj",
+                replicate_index_query=replicate_index_query,
             )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
@@ -343,7 +349,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=rms_norm_eps)
 
-        vllm_config = get_current_vllm_config()
         self.layer_name = f"{prefix}.attn"
         self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_layer_kv_cache_dtypes(
             cache_config,
@@ -431,9 +436,14 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             return FullAttentionManager.layer_config(spec)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+        block_size = vllm_config.cache_config.block_size
+        indexer_cp = get_indexer_cp_size(vllm_config)
+        if indexer_cp > 1 and vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+            # Match Index K's logical span in the native unified cache.
+            block_size *= indexer_cp
         spec_cls = AscendMiniMaxM3Int8CacheSpec if self.kv_cache_torch_dtype == torch.int8 else FullAttentionSpec
         return spec_cls(
-            block_size=vllm_config.cache_config.block_size,
+            block_size=block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
             head_size_v=self.head_dim,
@@ -1693,6 +1703,7 @@ class MiniMaxM3SparseForCausalLM(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        _validate_indexer_cp_config(vllm_config)
         self.model = MiniMaxM3Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         config = self.model.config
         quant_config = vllm_config.quant_config

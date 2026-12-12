@@ -20,6 +20,7 @@ sys.modules["mooncake.engine"] = fake_engine
 fake_torch_npu = types.ModuleType("torch_npu")
 fake_torch_npu.__spec__ = importlib.util.spec_from_loader("torch_npu", loader=None)
 fake_torch_npu.npu = MagicMock()  # type: ignore[attr-defined]
+fake_torch_npu.npu.is_available.return_value = False
 fake_torch_npu.npu.current_device = MagicMock(return_value=0)  # type: ignore[attr-defined]
 fake_torch_npu.npu.Stream = MagicMock  # type: ignore[attr-defined]
 fake_torch_npu.npu_fusion_attention = MagicMock()  # type: ignore[attr-defined]

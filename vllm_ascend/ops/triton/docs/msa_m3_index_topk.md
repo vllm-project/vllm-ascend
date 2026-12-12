@@ -86,3 +86,12 @@ need attribution. This does not validate multi-node communication or throughput.
 Record the tested source hashes and runtime with each result. Reused model
 accuracy scores must identify their source and actual backend; single-operator
 exactness and trace coverage are reported separately.
+
+## Indexer CP
+
+The sorted postprocess also accepts optional `init_blocks` and
+`local_blocks`. Indexer CP uses them to insert forced pages before the
+ordinary candidates from the shared pack/merge; ordinary candidates must
+exclude these pages. CP supplies contiguous output buffers and preserves
+their addresses across graph replay. Scoring and legacy output layouts
+are unchanged.
