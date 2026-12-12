@@ -289,7 +289,7 @@ def minimax_qknorm_rope_cache(
     assert v_scale is None or (
         v_scale.dtype == torch.float32
         and v_scale.shape == (num_kv_heads, head_dim)
-        and v_scale.stride(-1) == 1
+        and v_scale.is_contiguous()
     )
     assert all(w.ndim == 1 and w.is_contiguous() for w in (q_weight, k_weight, index_q_weight, index_k_weight))
     assert slot_mapping.ndim == index_slot_mapping.ndim == 1
