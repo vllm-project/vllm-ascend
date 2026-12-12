@@ -1,5 +1,7 @@
-- category: feature
-  description: >-
-    Add Qwen4Exp/Qwen4Moe GDN RecoverSSM TileLang operator binding and startup
-    JitWarmupRegistry integration on Ascend 950DT within the upstream
-    RecoverSSMState.commit_step execution path.
+pr: 25161
+entries:
+  - category: feature
+    text: >-
+      On Ascend 950DT, Qwen4Exp and Qwen4Moe models with GDN layers can now
+      use TileLang for state recovery during speculative decoding. Enable
+      `--use-replayssm` with MTP and install TileLang with Ascend support.

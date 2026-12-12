@@ -360,7 +360,9 @@ def test_qwen4exp_descriptors_and_selector_boundaries(architecture, model_type, 
     config.model_config.hf_config = NS(architectures=[architecture])
     config.model_config.hf_text_config.model_type = model_type
     config.cache_config.use_replayssm = enabled
-    cls: Any = AscendQwen4ExpForCausalLM if architecture.endswith("ForCausalLM") else AscendQwen4ExpForConditionalGeneration
+    cls: Any = (
+        AscendQwen4ExpForCausalLM if architecture.endswith("ForCausalLM") else AscendQwen4ExpForConditionalGeneration
+    )
     expected = helpers["gdn_mamba_state_shape_from_config"](config)
     assert helpers["is_qwen4_exp_gdn_model"](config) is True
     assert cls.get_mamba_state_shape_from_config(config) == expected and len(expected) == (3 if enabled else 2)

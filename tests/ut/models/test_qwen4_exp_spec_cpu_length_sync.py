@@ -249,7 +249,9 @@ def test_ple_consumer_audit_with_recoverssm(runner):
     from vllm_ascend.models.qwen4_exp.ple import AscendPLEBackend, AscendPLEMetadataBuilder
 
     runner.cache_config = NS(use_replayssm=True)
-    runner.attn_groups[0].append(NS(backend=AscendPLEBackend, get_metadata_builder=lambda _: object.__new__(AscendPLEMetadataBuilder)))
+    runner.attn_groups[0].append(
+        NS(backend=AscendPLEBackend, get_metadata_builder=lambda _: object.__new__(AscendPLEMetadataBuilder))
+    )
     assert policy.can_skip_qwen_cpu_length_sync(runner) is True
     runner.attn_groups[0][-1] = NS(
         backend=AscendPLEBackend,
