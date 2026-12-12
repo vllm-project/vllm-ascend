@@ -227,7 +227,10 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
     sysctl -w vm.swappiness=0
     sysctl -w kernel.numa_balancing=0
-    sysctl kernel.sched_migration_cost_ns=50000
+    # Apply this optional tuning when the kernel exposes a writable setting.
+    if [ -w /proc/sys/kernel/sched_migration_cost_ns ]; then
+      sysctl -w kernel.sched_migration_cost_ns=50000 || true
+    fi
 
     # Ensure the model path matches the directory recorded during download
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
@@ -369,7 +372,8 @@ export HCCL_EXEC_TIMEOUT=204
 export HCCL_CONNECT_TIMEOUT=120
 export VLLM_HOST_IP="$local_ip"
 export VLLM_KV_CACHE_LAYOUT=HND
-export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')"
+export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --host "$local_ip" \
@@ -460,7 +464,8 @@ export HCCL_EXEC_TIMEOUT=204
 export HCCL_CONNECT_TIMEOUT=120
 export VLLM_HOST_IP="$local_ip"
 export VLLM_KV_CACHE_LAYOUT=HND
-export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')"
+export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --host "$local_ip" \
@@ -617,7 +622,8 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
-    export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+    mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')"
+    export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
     vllm serve /mnt/weight/Qwen3.6-35B-A3B-w8a8 \
       --host "$local_ip" \
@@ -639,7 +645,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
       --additional-config '{
         "enable_cpu_binding": true,
         "enable_fused_mc2": 0,
-        "enable_flashcomm1": true,
+        "enable_flashcomm1": false,
         "multistream_overlap_shared_expert": true,
         "ascend_compilation_config": {
           "enable_npugraph_ex": true,
@@ -720,7 +726,8 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
-    export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+    mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')"
+    export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
     vllm serve /mnt/weight/Qwen3.6-35B-A3B-w8a8 \
       --host "$local_ip" \
@@ -742,7 +749,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
       --additional-config '{
         "enable_cpu_binding": true,
         "enable_fused_mc2": 0,
-        "enable_flashcomm1": true,
+        "enable_flashcomm1": false,
         "multistream_overlap_shared_expert": true,
         "ascend_compilation_config": {
           "enable_npugraph_ex": true,
@@ -824,7 +831,8 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     - Both services use `--served-model-name qwen3.6`, matching the request and evaluation examples in Sections 6 and 7.2. They use `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`, consistent with Sections 5.1 and 9.3.
     - P and D each use DP=1 and TP=2, so both `kv_connector_extra_config` blocks specify `prefill: DP1/TP2` and `decode: DP1/TP2`. P is the `kv_producer`; D is the `kv_consumer`.
-    - Both use `--max-num-batched-tokens 16384` as a starting point inherited from the colocated configuration, not a measured PD optimum. Both enable prefix caching. Tune batching against request lengths, concurrency, KV cache use, and TTFT/TPOT.
+    - Both use `--max-num-batched-tokens 16384` as an initial PD setting. The A2/A3 colocated example in Section 5.1 uses `4096`. Both PD services enable prefix caching. Tune batching against request lengths, concurrency, KV cache use, and TTFT/TPOT.
+    - Both disable FlashComm1. FlashComm1 sequence parallelism for this MoE model requires TP greater than 1, PP=1, and expert parallelism. These PD services run with TP=2 and leave expert parallelism disabled.
     - Both use Model Runner V2 and MTP. Both retain the colocated `FULL_AND_PIECEWISE` mode with `enable_npugraph_ex=true` and the hybrid KV cache manager enabled.
 
     Profiling is optional. To collect traces, export `VLLM_SERVER_DEV_MODE=1` and add `--profiler-config` to the relevant service command with a writable, service-specific `torch_profiler_dir`. Mount that output directory into the container. Validate this example on A3 hardware before relying on it; no PD performance result is implied by the starting parameters.
@@ -1207,10 +1215,14 @@ to download [AI-ModelScope/MMMU](https://modelscope.cn/datasets/AI-ModelScope/MM
 
 Refer to [Using lm_eval](../../developer_guide/evaluation/using_lm_eval.md) for installation and usage details. When using online serving, set `base_url` to the endpoint started in [Section 5](#5-online-service-deployment).
 
+Set `model` to the server's `--served-model-name`. Set `TOKENIZER_PATH` to the directory on the machine running `lm_eval` that contains the tokenizer files for the served checkpoint from Section 3.1. For example, when running in the A3 PD container from Section 5.3, use `/mnt/weight/Qwen3.6-35B-A3B-w8a8`.
+
 ```shell
+TOKENIZER_PATH="/path/to/local/checkpoint"
+
 lm_eval \
   --model local-completions \
-  --model_args model=qwen3.6,base_url=http://127.0.0.1:8000/v1/completions,tokenized_requests=False,trust_remote_code=True \
+  --model_args "model=qwen3.6,tokenizer=${TOKENIZER_PATH},tokenizer_backend=huggingface,base_url=http://127.0.0.1:8000/v1/completions,tokenized_requests=False,trust_remote_code=True" \
   --tasks gsm8k \
   --output_path ./
 ```
