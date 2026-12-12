@@ -852,6 +852,10 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
+    # Run the routed experts on DeepGEMM's MegaMoE kernel instead of the CANN operator.
+    # It covers intermediate_hidden shapes the CANN operator rejects, e.g. DeepSeek V4.1
+    # (2 * moe_intermediate_size = 4608).
+    enable_deep_gemm_megamoe: bool = False
     # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
     # keeps the shared expert separate. Internal flag, not user-settable.
@@ -1106,7 +1110,51 @@ class AscendConfig:
                 "Fused MoE is incompatible with multistream_overlap_shared_expert. "
                 "Setting multistream_overlap_shared_expert to False."
             )
-        if self.enable_fused_mc2 == 1 and self._megamoe_supported and not self._is_megamoe_supported_by_config(vc):
+        # Fail-fast checks for the DeepGEMM MegaMoE backend: report a missing dependency
+        # or an over-capacity batch during initialisation instead of crashing later in
+        # weight loading or the first forward.
+        if self.enable_deep_gemm_megamoe:
+            # Probe for the package without loading its native extension.
+            if importlib.util.find_spec("deep_gemm") is None:
+                raise ValueError(
+                    "enable_deep_gemm_megamoe requires DeepGEMM-Ascend (import name: deep_gemm). "
+                    "Install a build compatible with your Ascend software stack or disable enable_deep_gemm_megamoe."
+                )
+            # The cap is deep_gemm_megamoe.MAX_DECODE_TOKENS; every rank must use the same
+            # constant, otherwise the barrier in the symmetric buffer constructor hangs.
+            megamoe_max_tokens = 4096
+            if vc.scheduler_config.max_num_batched_tokens > megamoe_max_tokens:
+                raise ValueError(
+                    "enable_deep_gemm_megamoe is enabled, but max_num_batched_tokens "
+                    f"({vc.scheduler_config.max_num_batched_tokens}) exceeds the DeepGEMM "
+                    f"MegaMoE capacity ({megamoe_max_tokens}). Lower max_num_batched_tokens "
+                    "or disable enable_deep_gemm_megamoe."
+                )
+            # Without these the backend is never selected and the switch would silently do
+            # nothing, so fail at startup; this mirrors select_moe_comm_method().
+            if self.enable_fused_mc2 != 1:
+                raise ValueError(
+                    "enable_deep_gemm_megamoe requires a fused MC2 mode: set "
+                    "additional_config.enable_fused_mc2 to 2 (or 3)."
+                )
+            parallel_config = vc.parallel_config
+            if not parallel_config.enable_expert_parallel:
+                raise ValueError("enable_deep_gemm_megamoe requires enable_expert_parallel=True.")
+            if getattr(parallel_config, "enable_eplb", False):
+                raise ValueError(
+                    "enable_deep_gemm_megamoe does not support EPLB: it assumes linear expert "
+                    "placement and never builds the expert weight lists EPLB needs."
+                )
+            if getattr(vc, "lora_config", None) is not None:
+                raise ValueError("enable_deep_gemm_megamoe does not support LoRA.")
+        # Do not downgrade fusion just because the CANN operator cannot serve the shape
+        # when the DeepGEMM backend is selected.
+        if (
+            self.enable_fused_mc2 == 1
+            and self._megamoe_supported
+            and not self.enable_deep_gemm_megamoe
+            and not self._is_megamoe_supported_by_config(vc)
+        ):
             self.enable_fused_mc2 = 0
             logger.warning_once(
                 "MegaMoe is not supported for this model config; additional_config.enable_fused_mc2 will be set to 0."

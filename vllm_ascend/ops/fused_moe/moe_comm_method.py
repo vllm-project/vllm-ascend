@@ -722,6 +722,16 @@ class FusedMC2CommImpl(MC2CommImpl):
         fused_experts_input: MoEFusedExpertsInput,
         quant_method=None,
     ):
+        # This backend carries its own weights, so it decides before the MC2 payload is
+        # fetched - that payload needs weight lists this backend never builds.
+        from vllm_ascend.ops.fused_moe import deep_gemm_megamoe
+
+        if deep_gemm_megamoe.is_enabled():
+            deep_gemm_result = deep_gemm_megamoe.apply(self, fused_experts_input)
+            if deep_gemm_result is not None:
+                out, expert_tokens = deep_gemm_result
+                return FusedExpertsResult(routed_out=out, expert_tokens=expert_tokens)
+
         if quant_method is not None:
             weights = quant_method.get_fused_mc2_weights(fused_experts_input.layer)
         else:
