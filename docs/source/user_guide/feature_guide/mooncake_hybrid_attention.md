@@ -1,5 +1,7 @@
 # Mooncake Layerwise Hybrid Attention
 
+This document describes Mooncake layerwise hybrid attention, which extends KV cache pooling to models with multiple cache groups by saving and restoring each group's cache layer by layer, for users deploying hybrid-attention models with Mooncake KV cache pooling.
+
 ## Feature Introduction
 
 Mooncake layerwise hybrid attention extends KV cache pooling to models with
@@ -34,7 +36,7 @@ The common Mooncake dependency and deployment requirements are listed in the
 | Attention backend | Compute/transfer overlap is integrated with Ascend FA, SFA, and DSA paths. Other attention backends need their own integration. |
 | Execution mode | Eager and graph-mode compatibility follows the selected model and attention backend. |
 | Recurrent state | Recurrent and linear-attention groups, including GDN and KDA state, require `mamba_cache_mode="align"`. |
-| Parallelism | Use matching TP, PP, PCP, and DCP sizes and the same PP layer partitions on sharing instances. PCP and DCP cannot be enabled together. TP mismatch is not supported. |
+| Parallelism | Use matching TP, PP, PCP, and DCP sizes and the same PP layer partitions on sharing instances. For supported PCP and DCP layouts, see [Decode Context Parallelism](#decode-context-parallelism-dcp). Sharing instances with stacked PCP and DCP must also use the same KV interleave size. |
 | PP | Uneven partitions and stage-local groups are supported only when every stage owns layers in every required group. Empty stage-local groups are not supported. |
 | PCP | Replicated cache groups share Store objects and only one PCP rank saves them. PCP-sharded Mamba groups retain a distinct state shard per PCP rank. |
 | KVPP | Hybrid layerwise pooling does not support KVPP. Mooncake layerwise DCP also cannot be combined with `enable_kvpp`. |
@@ -52,8 +54,8 @@ A hybrid model can use different block sizes and cache entries in different
 groups. Mooncake stores one object per group, logical block, and storing
 TP rank or head within each pipeline stage. PCP-sharded Mamba groups also
 include the PCP size and rank in their object keys. Replicated groups share
-objects across PCP ranks. Each object contains that group's layer data;
-range transfers read or write only the entries needed by the current layer.
+objects across PCP ranks. Each object contains that group's layer data.
+Range transfers read or write only the entries needed by the current layer.
 
 For example, a model may have the following layout:
 
@@ -181,14 +183,15 @@ not require one stored copy per PCP rank. Keep `enable_kvpp` disabled.
 
 ### Decode Context Parallelism (DCP)
 
-Hybrid cache groups that vLLM shards across DCP support standalone DCP under
-the same topology rules as the
+Hybrid cache groups that vLLM shards across DCP support standalone DCP.
+Models with `use_mla=True` can also use `DCP = PCP` or `DCP = PCP × TP` when
+every cache group is DCP-sharded and meets the layout requirements in the
 [layerwise pooling guide](mooncake_layerwise_adaptation_and_optimization.md#decode-context-parallelism-dcp).
 Each DCP rank owns its shard; a prefix is reusable only after every PP stage and
 DCP rank committed it.
 
 Sliding-window, recurrent/align-state, circular-buffer and other groups whose
-block size is not scaled by DCP are unsupported. PCP and DCP cannot be combined.
+block size is not scaled by DCP are unsupported with DCP.
 Hybrid DCP is experimental: the startup/key paths are unit-tested, but no hybrid
 E2E run has been validated.
 
@@ -205,7 +208,7 @@ model's cache configuration.
 | `kv_connector_extra_config.use_layerwise` | Set to `true`. |
 | `kv_connector_extra_config.layerwise_prefetch_layers` | Positive integer, default `2`; controls future-layer load distance. |
 | `mamba_cache_mode` | Use `"align"` for models with recurrent-state groups. |
-| `decode_context_parallel_size` | Default `1`; sharing instances must use the same value. Cannot be enabled together with PCP. |
+| `decode_context_parallel_size` | Default `1`. Sharing instances must use the same value. See the [supported DCP layouts](#decode-context-parallelism-dcp). |
 | `prefill_context_parallel_size` | Default `1`; sharing instances must use the same value. |
 
 ## Tuning Suggestions

@@ -256,7 +256,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             elif _has_deepseek_v4_layout(legacy_groups):
                 config = _place_deepseek_v4_cache(vllm_config, kv_cache_groups, legacy_groups, num_blocks)
             else:
-                config = get_qwen4_exp_kv_cache_config(vllm_config, legacy_groups, 0, num_blocks=num_blocks)
+                config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, 0, num_blocks=num_blocks)
             if config is None:
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
             config.kv_cache_groups = kv_cache_groups
@@ -317,7 +317,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)
         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
             return get_glm5_next_pool_bytes_per_block(kv_cache_groups)
-        qwen_bytes = get_qwen4_exp_pool_bytes_per_block(kv_cache_groups)
+        qwen_bytes = get_qwen4_exp_pool_bytes_per_block(native_groups)
         if qwen_bytes is not None:
             return qwen_bytes
         if tq_cache.uses_turboquant_groups(kv_cache_groups):

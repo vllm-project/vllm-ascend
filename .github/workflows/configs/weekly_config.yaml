@@ -29,6 +29,9 @@ allowed_runner_patterns:
   # Cloud karc-fed pools (A2 + A3-800I)
   - '^linux-aarch64-a2b3-karc-fed-[0-9]+$'
   - '^linux-aarch64-a3-800i-karc-fed-[0-9]+$'
+  # Cloud-only a2b3 nightly-fed pool (federation members: ascend-hk-001,
+  # wlcb-001; no production alias, so the exact label must be used)
+  - '^linux-aarch64-a2b3-nightly-fed-[0-9]+$'
   # A5 fed pools (wlcb002 / 950pr / 950dt / generic), incl. the -0 hosts
   - '^linux-aarch64-a5-wlcb002-[0-9]+$'
   - '^linux-aarch64-a5-950pr-fed-[0-9]+$'

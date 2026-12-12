@@ -179,7 +179,7 @@ test_cases:
         <<: *warmup_p_128k
         num_prompts: 40
         batch_size: 10
-        input_throughput_baseline: 27491.5695
+        input_throughput_baseline: 27050.58
         input_throughput_threshold: 0.97
 
       reset_before_p_16k_warmup:

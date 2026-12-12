@@ -5,10 +5,13 @@ import os
 import shlex
 import signal
 import subprocess
+import sys
 import tarfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -124,6 +127,42 @@ def terminate_process_tree(pid: int, timeout: int = 30, *, kill_group: bool = Fa
             os.killpg(pid, signal.SIGKILL)
         if targets:
             psutil.wait_procs(targets, timeout=5)
+
+
+@contextmanager
+def run_standalone_memcache(config_path: Path, timeout: int) -> Iterator[None]:
+    ready = config_path.with_suffix(".ready")
+    ready.unlink(missing_ok=True)
+    log = config_path.with_suffix(".log")
+    script = """
+import sys
+from pathlib import Path
+from threading import Event
+
+from memcache_hybrid import DistributedObjectStore
+
+store = DistributedObjectStore()
+result = store.init(0)
+if result != 0:
+    raise RuntimeError(f"Standalone MemCache initialization failed with code {result}")
+Path(sys.argv[1]).touch()
+Event().wait()
+"""
+    process = start_logged_process(
+        [sys.executable, "-c", script, str(ready)], {"MMC_LOCAL_CONFIG_PATH": str(config_path)}, log
+    )
+    try:
+        deadline = time.monotonic() + timeout
+        while process.poll() is None and time.monotonic() < deadline:
+            if ready.is_file():
+                yield
+                return
+            time.sleep(0.1)
+        raise RuntimeError(f"Standalone MemCache did not become ready (exit code {process.poll()}). See {log}")
+    finally:
+        if process.poll() is None:
+            terminate_process_tree(process.pid, timeout=10)
+        process.wait(timeout=10)
 
 
 def is_http_ready(url: str, timeout: float = 5.0) -> bool:

@@ -11,6 +11,7 @@ import torch
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
+from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState
 from vllm_ascend.models.kimi_k3.recoverssm_metadata import AscendKimiKDARecoverSSMMetadataBuilder
@@ -58,20 +59,33 @@ def runner():
     return runner
 
 
+def use_gqa_draft(runner):
+    runner.speculative_config.draft_model_config.architectures = ["Qwen3DSparkModel"]
+    runner.speculator.use_a3_mla_sink = False
+    runner.speculator.use_dcp = False
+    runner.speculator.attn_backends = {"draft": AscendFlashAttentionBackend}
+    runner.model_state.device_metadata = object()
+
+
+@pytest.mark.parametrize("draft,recover", [("mla", False), ("mla", True), ("gqa", True)])
 @pytest.mark.parametrize("dcp", [1, 8])
-@pytest.mark.parametrize("native", [True, False], ids=["a3_mla", "fia"])
-@pytest.mark.parametrize("recover", [False, True])
-def test_copy_and_wait_after_rejection(runner, monkeypatch, native, dcp, recover):
-    if not recover:
-        runner.model_state.recoverssm = None
-        runner.attn_groups[0][0].metadata_builders = [object.__new__(KimiKDAHostMetadataBuilder)]
+@pytest.mark.parametrize("supported", [True, False])
+def test_copy_and_wait_after_rejection(runner, monkeypatch, draft, recover, dcp, supported):
     runner.parallel_config.decode_context_parallel_size = dcp
-    sfa = AscendSFAMetadataBuilder if dcp == 1 else AscendSFADCPMetadataBuilder
-    runner.attn_groups[0][0].metadata_builders.append(object.__new__(sfa))
-    runner.speculator.use_a3_mla_sink = native
+    if draft == "gqa":
+        use_gqa_draft(runner)
+        if not supported:
+            runner.speculator.attn_backends["fallback"] = object
+    else:
+        if not recover:
+            runner.model_state.recoverssm = None
+            runner.attn_groups[0][0].metadata_builders = [object.__new__(KimiKDAHostMetadataBuilder)]
+        sfa = AscendSFAMetadataBuilder if dcp == 1 else AscendSFADCPMetadataBuilder
+        runner.attn_groups[0][0].metadata_builders.append(object.__new__(sfa))
+        runner.speculator.use_a3_mla_sink = supported
     NPUModelRunner.initialize_spec_cpu_length_sync(runner)
-    assert runner._can_skip_spec_cpu_length_sync() is native
-    assert runner.num_computed_tokens_stream.synchronize.call_count == int(native)
+    assert runner._can_skip_spec_cpu_length_sync() is supported
+    assert runner.num_computed_tokens_stream.synchronize.call_count == int(supported)
     runner.num_computed_tokens_event = Mock()
     runner.req_states = SimpleNamespace(
         num_computed_tokens=SimpleNamespace(gpu=torch.tensor([98, 195])),
@@ -93,20 +107,39 @@ def test_copy_and_wait_after_rejection(runner, monkeypatch, native, dcp, recover
         num_scheduled_tokens=np.array([4, 4], dtype=np.int32),
     )
     NPUModelRunner._update_seq_lens_cpu(runner, scheduler, batch_req_state)
-    assert runner.num_computed_tokens_event.record.call_count == int(not native)
-    assert runner.num_computed_tokens_event.synchronize.call_count == int(not native)
-    assert runner.num_computed_tokens_cpu.tolist() == ([-1, -1] if native else [98, 195])
-    assert runner.input_buffers.seq_lens_cpu.tolist() == ([204, 104] if native else [199, 102])
+    assert runner.num_computed_tokens_event.record.call_count == int(not supported)
+    assert runner.num_computed_tokens_event.synchronize.call_count == int(not supported)
+    assert runner.num_computed_tokens_cpu.tolist() == ([-1, -1] if supported else [98, 195])
+    assert runner.input_buffers.seq_lens_cpu.tolist() == ([204, 104] if supported else [199, 102])
     assert runner.req_states.num_computed_tokens.gpu.tolist() == [98, 195]
 
 
 @pytest.mark.parametrize(
-    "change", ["unknown_target", "draft_only", "custom_recover", "offload", "adaptive", "pcp", "pp", "a5"]
+    "draft,change",
+    [(draft, change) for draft in ("mla", "gqa") for change in ("offload", "adaptive", "pcp", "pp")]
+    + [("gqa", change) for change in ("metadata", "uninitialized", "mixed", "fia", "draft_dcp", "draft", "target")]
+    + [("mla", change) for change in ("unknown_target", "draft_only", "custom_recover", "a5")],
 )
-def test_reinitialize_length_policy(runner, change):
+def test_reinitialize_length_policy(runner, draft, change):
+    if draft == "gqa":
+        use_gqa_draft(runner)
     NPUModelRunner.initialize_spec_cpu_length_sync(runner)
     assert runner._can_skip_spec_cpu_length_sync()
-    if change == "unknown_target":
+    if change == "metadata":
+        runner.model_state.device_metadata = None
+    elif change == "uninitialized":
+        runner.speculator.attn_backends = {}
+    elif change == "mixed":
+        runner.speculator.attn_backends["fallback"] = object
+    elif change == "fia":
+        runner.speculator.attn_backends = {"draft": object}
+    elif change == "draft_dcp":
+        runner.speculator.use_dcp = True
+    elif change == "draft":
+        runner.speculative_config.draft_model_config.architectures = ["OtherDraft"]
+    elif change == "target":
+        runner.model_config.architecture = "OtherTarget"
+    elif change == "unknown_target":
         runner.attn_groups[0][0].metadata_builders.append(object())
     elif change == "draft_only":
         runner.attn_groups[0].pop(0)
@@ -127,3 +160,4 @@ def test_reinitialize_length_policy(runner, change):
     NPUModelRunner.initialize_spec_cpu_length_sync(runner)
     assert not runner.model_state.can_skip_spec_cpu_length_sync()
     assert runner._can_skip_spec_cpu_length_sync() is (change == "a5")
+    runner.num_computed_tokens_stream.synchronize.assert_called_once()

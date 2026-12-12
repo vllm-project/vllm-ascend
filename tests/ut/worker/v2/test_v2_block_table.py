@@ -26,6 +26,7 @@ def _parent_init(
     cp_interleave=1,
     slot_mapping_enabled=None,
     dcp_sharded=None,
+    sliding_window_reach=None,
 ):
     self.block_sizes = block_sizes
     self.num_kv_cache_groups = len(block_sizes)
@@ -36,6 +37,7 @@ def _parent_init(
     self.cp_interleave = cp_interleave
     self.slot_mapping_enabled = slot_mapping_enabled
     self.dcp_sharded = dcp_sharded
+    self._sliding_window_reach = sliding_window_reach
     self.block_tables = [SimpleNamespace(gpu=torch.zeros(2, 8))]
     self.block_table_ptrs = MagicMock()
     self.block_table_strides = MagicMock()
@@ -78,7 +80,7 @@ def test_init_uses_upstream_positional_cp_arguments():
     assert not hasattr(tables, "kernel_block_sizes")
 
 
-def test_init_forwards_slot_mapping_enabled_on_newer_vllm():
+def test_init_forwards_per_group_options():
     seen: dict[str, Any] = {}
 
     def recording_init(self, *args, **kwargs):
@@ -88,6 +90,7 @@ def test_init_forwards_slot_mapping_enabled_on_newer_vllm():
 
     enabled = [True, False]
     sharded = [True, False]
+    sliding_window_reach = [0, 8]
     with (
         patch.object(BlockTables, "__init__", recording_init),
         patch(
@@ -96,9 +99,19 @@ def test_init_forwards_slot_mapping_enabled_on_newer_vllm():
             create=True,
         ),
     ):
-        AscendBlockTables([4, 4], 2, 8, [4, 8], torch.device("cpu"), slot_mapping_enabled=enabled, dcp_sharded=sharded)
+        tables = AscendBlockTables(
+            [4, 4],
+            2,
+            8,
+            [4, 8],
+            torch.device("cpu"),
+            slot_mapping_enabled=enabled,
+            dcp_sharded=sharded,
+            sliding_window_reach=sliding_window_reach,
+        )
     assert seen["kwargs"]["slot_mapping_enabled"] is enabled
     assert seen["kwargs"]["dcp_sharded"] is sharded
+    assert tables._sliding_window_reach is sliding_window_reach
 
 
 def test_init_forwards_single_group_slot_mapping_enabled():

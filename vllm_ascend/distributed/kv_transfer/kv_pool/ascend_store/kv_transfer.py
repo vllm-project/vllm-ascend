@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ctypes
-import logging
 import queue
 import threading
 import time
@@ -29,6 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database imp
 )
 
 _TRANSFER_SHUTDOWN_POLL_S = 0.1
+_MEMCACHE_GET_DATA_FOR_LAYER_WISE = 1
 
 
 def get_bulk_by_memory_location(
@@ -88,7 +88,6 @@ class KVTransferThread(threading.Thread):
         self.tp_rank = tp_rank
         self.dcp_size = dcp_size
         self.token_database = token_database
-        self.num_addrs_per_block = len(token_database.group_block_len[0])
         self.done_task_lock = threading.Lock()
         # Serialize request submission with the transition to a fatal state.
         # Otherwise a producer can enqueue immediately after the failed
@@ -191,23 +190,53 @@ class KVTransferThread(threading.Thread):
         if self._fatal_error is not None:
             raise RuntimeError(f"{self.name} failed during asynchronous transfer") from self._fatal_error
 
+    def drain(self) -> None:
+        """Wait for copies before callers publish or release source buffers.
+
+        A failed worker may leave unstarted tasks queued. Join it first so no
+        native copy can still read the source, then discard those tasks. The
+        caller retains ownership of task resources and receives the failure.
+        """
+        pending = self.request_queue
+        with pending.all_tasks_done:
+            while pending.unfinished_tasks and self._fatal_error is None:
+                if not self.is_alive():
+                    raise RuntimeError(f"{self.name} stopped with pending transfers")
+                pending.all_tasks_done.wait(timeout=0.1)
+        if self._fatal_error is not None:
+            self.join()
+            while True:
+                try:
+                    pending.get_nowait()
+                except queue.Empty:
+                    break
+                pending.task_done()
+        self.raise_if_failed()
+
     def set_finished_request(self, req_id):
         with self.done_task_lock:
             self.finished_requests.add(req_id)
 
-    def _batch_copy(self, gvas: np.ndarray, addrs: np.ndarray, sizes: np.ndarray, direction: int) -> int:
+    def _batch_copy(
+        self,
+        gvas: np.ndarray,
+        addrs: np.ndarray,
+        sizes: np.ndarray,
+        direction: int,
+        *,
+        uses_scheduler_lease: bool = False,
+    ) -> int:
         if len(gvas) == 0:
             return 0
 
-        # direction: 0/SMEMB_COPY_L2G = save (write), 1/SMEMB_COPY_G2L = load (read)
-        dir_name = "save(L2G)" if direction == 0 else "load(G2L)" if direction == 1 else f"dir{direction}"
-        gva_list, size_list = gvas.tolist(), sizes.tolist()
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("[KVPOOL] batch_copy %s gvas=%d total_bytes=%d", dir_name, len(gvas), sizes.sum())
-            logger.debug("[KVPOOL] batch_copy %s gvas=%s sizes=%s", dir_name, gva_list, size_list)
         assert self.m_store.store is not None
-        res = self.m_store.store.batch_copy(gva_list, addrs.tolist(), size_list, direction)
+        batch_copy = self.m_store.store.batch_copy
+        if uses_scheduler_lease and direction == 1:
+            res = batch_copy(gvas, addrs, sizes, direction, _MEMCACHE_GET_DATA_FOR_LAYER_WISE)
+        else:
+            res = batch_copy(gvas, addrs, sizes, direction)
         if res != 0:
+            dir_name = "save(L2G)" if direction == 0 else "load(G2L)" if direction == 1 else f"dir{direction}"
             logger.error("[KVPOOL] batch_copy %s FAILED res=%d", dir_name, res)
         return res
 
