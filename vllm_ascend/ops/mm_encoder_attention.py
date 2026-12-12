@@ -24,15 +24,20 @@ matching the LLM full-graph pattern in :mod:`vllm_ascend.attention.attention_v1`
 
 from __future__ import annotations
 
+from threading import Lock
+from weakref import WeakValueDictionary
+
 import einops
 import numpy as np
 import torch
 import torch.nn.functional as F
 import torch_npu
 from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention  # type: ignore
+from vllm.triton_utils import HAS_TRITON
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from vllm_ascend.utils import weak_ref_tensors
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, weak_ref_tensors
 from vllm_ascend.worker.encoder_acl_graph import (
     EncoderGraphKey,
     get_encoder_forward_context,
@@ -45,6 +50,79 @@ MIN_PAD_SIZE: int = 64
 MAX_PAD_SIZE: int = 128
 SWA_INT_MAX: int = 2147483647
 FIA_BLOCK_SIZE: int = 128
+
+
+class _CompiledAttentionLayerRegistry:
+    """Map compiled graph prefixes to live layers without extending their lifetime."""
+
+    def __init__(self) -> None:
+        self._layers: WeakValueDictionary[str, MMEncoderAttention] = WeakValueDictionary()
+        self._lock = Lock()
+
+    def register(self, key: str, layer: MMEncoderAttention) -> None:
+        with self._lock:
+            self._layers[key] = layer
+
+    def get(self, key: str) -> MMEncoderAttention | None:
+        with self._lock:
+            return self._layers.get(key)
+
+
+# The custom op cannot carry a module. Stable prefixes survive graph cache reuse.
+_COMPILED_ATTENTION_LAYER_REGISTRY = _CompiledAttentionLayerRegistry()
+
+
+def _get_fused_fia_seq_lengths(
+    cu_seqlens: torch.Tensor,
+    token_count: int,
+) -> list[int] | None:
+    """Validate packed FIA boundaries without introducing a device sync.
+
+    ``maybe_compute_actual_seq_lengths`` also normalizes capture metadata, but
+    may copy device boundaries to CPU. This eager-only fast path requires CPU
+    metadata and falls back when it is absent or malformed.
+    """
+    if cu_seqlens.ndim != 1 or cu_seqlens.device.type != "cpu" or cu_seqlens.dtype not in (torch.int32, torch.int64):
+        return None
+    boundaries = cu_seqlens.tolist()
+    if token_count <= 0 or len(boundaries) < 2 or boundaries[0] != 0 or boundaries[-1] != token_count:
+        return None
+    lengths = boundaries[1:]
+    if any(end < start for start, end in zip(boundaries, lengths)):
+        return None
+    return lengths
+
+
+def _compiled_mm_encoder_attention_fia(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    layer_key: str,
+) -> torch.Tensor:
+    layer = _COMPILED_ATTENTION_LAYER_REGISTRY.get(layer_key)
+    if layer is None:
+        raise RuntimeError(f"MM encoder attention layer {layer_key!r} is no longer available")
+    return layer._forward_oot_impl(query, key, value, cu_seqlens)
+
+
+def _compiled_mm_encoder_attention_fia_fake(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    layer_key: str,
+) -> torch.Tensor:
+    return torch.empty_like(query, memory_format=torch.contiguous_format)
+
+
+direct_register_custom_op(
+    op_name="ascend_mm_encoder_attention_fia",
+    op_func=_compiled_mm_encoder_attention_fia,
+    fake_impl=_compiled_mm_encoder_attention_fia_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
 
 
 class AscendMMEncoderAttention(MMEncoderAttention):
@@ -82,8 +160,7 @@ class AscendMMEncoderAttention(MMEncoderAttention):
             head_size: hidden_size per attention head.
             scale: scale factor.
             num_kv_heads: number of kv heads.
-            prefix: This has no effect, it is only here to make it easier to
-                    swap between Attention and MMEncoderAttention.
+            prefix: Stable layer name used by the compiled FIA custom op.
             multimodal_config: configs for multi-modal.
         """
         super().__init__(
@@ -95,6 +172,10 @@ class AscendMMEncoderAttention(MMEncoderAttention):
         )
 
         self.enable_pad = self.head_size > MIN_PAD_SIZE and self.head_size < MAX_PAD_SIZE
+        # Production model builders provide a unique, stable prefix. Keep an
+        # identity fallback for direct callers that omit it.
+        self._compiled_fia_layer_key = prefix or f"anonymous:{id(self)}"
+        _COMPILED_ATTENTION_LAYER_REGISTRY.register(self._compiled_fia_layer_key, self)
 
     def _reshape_qkv_to_3d(
         self,
@@ -217,6 +298,46 @@ class AscendMMEncoderAttention(MMEncoderAttention):
             **fia_kwargs,
         )
         return out
+
+    def forward_qkv_rope_pad_fia(
+        self,
+        qkv_proj: torch.Tensor,
+        rotary_pos_emb_cos: torch.Tensor | None,
+        rotary_pos_emb_sin: torch.Tensor | None,
+        *,
+        cu_seqlens: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Return fused eager FIA output as ``[1, T, H, 72]``, or ``None`` for fallback."""
+        if not HAS_TRITON or get_ascend_device_type() != AscendDeviceType.A2:
+            return None
+        if get_encoder_forward_context().capturing:
+            return None
+        if (self.num_heads, self.num_kv_heads, self.head_size) != (8, 8, 72):
+            return None
+        if cu_seqlens is None or rotary_pos_emb_cos is None or rotary_pos_emb_sin is None:
+            return None
+        if qkv_proj.ndim != 3 or qkv_proj.shape[1:] != (1, 3 * self.num_heads * self.head_size):
+            return None
+        token_count = qkv_proj.shape[0]
+        cos, sin = rotary_pos_emb_cos, rotary_pos_emb_sin
+        if cos.shape != (token_count, self.head_size // 2) or sin.shape != cos.shape:
+            return None
+        if not (qkv_proj.dtype == cos.dtype == sin.dtype == torch.bfloat16):
+            return None
+        if qkv_proj.device.type != "npu" or not (qkv_proj.device == cos.device == sin.device):
+            return None
+        if not (qkv_proj.is_contiguous() and cos.is_contiguous() and sin.is_contiguous()):
+            return None
+
+        actual_seq_lengths = _get_fused_fia_seq_lengths(cu_seqlens, token_count)
+        if actual_seq_lengths is None:
+            return None
+
+        from vllm_ascend.ops.triton.vision_qkv_rope_pad import vision_qkv_rope_pad
+
+        q_pad, k_pad, v_pad = vision_qkv_rope_pad(qkv_proj[:, 0, :], cos, sin)
+        context = self._run_vit_fia(q_pad, k_pad, v_pad, actual_seq_lengths, actual_seq_lengths)
+        return self._maybe_unpad_output(context, self.head_size).unsqueeze(0)
 
     def _forward_eager_fia(
         self,
@@ -356,6 +477,23 @@ class AscendMMEncoderAttention(MMEncoderAttention):
         cu_seqlens: torch.Tensor | None = None,
         max_seqlen: torch.Tensor | None = None,
         sequence_lengths: torch.Tensor | None = None,
+    ):
+        if torch.compiler.is_compiling() and query.dim() == 4:
+            return torch.ops.vllm.ascend_mm_encoder_attention_fia(
+                query,
+                key,
+                value,
+                cu_seqlens,
+                self._compiled_fia_layer_key,
+            )
+        return self._forward_oot_impl(query, key, value, cu_seqlens)
+
+    def _forward_oot_impl(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        cu_seqlens: torch.Tensor | None,
     ):
         bsz, q_len = query.size()[:2]
         kv_len = key.size(1)

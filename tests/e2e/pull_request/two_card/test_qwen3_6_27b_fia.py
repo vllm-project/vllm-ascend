@@ -97,6 +97,7 @@ def test_qwen3_6_27b_multimodel_encoder_acl_graph_mrv2():
             "fps": 1,
         },
         compilation_config={
+            "compile_mm_encoder": True,
             "cudagraph_mm_encoder": True,
             "cudagraph_mode": "NONE",
             "encoder_cudagraph_max_vision_items_per_batch": 4,

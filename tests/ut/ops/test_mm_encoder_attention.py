@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -9,9 +10,11 @@ from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderA
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from tests.ut.base import TestBase
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.mm_encoder_attention import (
     MAX_PAD_SIZE,
     AscendMMEncoderAttention,
+    _compiled_mm_encoder_attention_fia,
 )
 from vllm_ascend.worker import encoder_acl_graph
 from vllm_ascend.worker.encoder_acl_graph import (
@@ -36,12 +39,13 @@ class FIAMockMixin(TestBase):
         get_cached_compilation_config.cache_clear()
         self.addCleanup(get_cached_compilation_config.cache_clear)
 
-    def _make_layer(self, num_heads=4, num_kv_heads=4, head_size=72, scale=None):
+    def _make_layer(self, num_heads=4, num_kv_heads=4, head_size=72, scale=None, prefix=""):
         return AscendMMEncoderAttention(
             num_heads=num_heads,
             head_size=head_size,
             scale=scale,
             num_kv_heads=num_kv_heads,
+            prefix=prefix,
         )
 
     def _fake_fia(self, **kwargs):
@@ -194,6 +198,43 @@ class TestAscendMMEncoderAttentionEager(FIAMockMixin):
         self.assertEqual(self.captured["actual_seq_lengths"], [3, 10, 12])
         self.assertEqual(self.captured["q_shape"], (len(seq_lens) * max_q_len, 4, MAX_PAD_SIZE))
 
+    @patch("vllm_ascend.ops.mm_encoder_attention.HAS_TRITON", True)
+    @patch("vllm_ascend.ops.mm_encoder_attention.get_ascend_device_type", return_value=AscendDeviceType.A2)
+    @patch("vllm_ascend.ops.triton.vision_qkv_rope_pad.vision_qkv_rope_pad")
+    def test_fused_qkv_uses_packed_boundaries(self, kernel, device_type):
+        layer = self._make_layer(num_heads=8, num_kv_heads=8)
+        device = SimpleNamespace(type="npu")
+        qkv = MagicMock(ndim=3, shape=(41, 1, 1728), dtype=torch.bfloat16, device=device)
+        rope = MagicMock(shape=(41, 36), dtype=torch.bfloat16, device=device)
+        qkv.is_contiguous.return_value = rope.is_contiguous.return_value = True
+        kernel.return_value = (torch.empty(41, 8, MAX_PAD_SIZE, dtype=torch.bfloat16),) * 3
+
+        boundaries = torch.tensor([0, 20, 41, 41], dtype=torch.int32)
+        out = layer.forward_qkv_rope_pad_fia(qkv, rope, rope, cu_seqlens=boundaries)
+        assert out is not None
+        self.assertEqual(out.shape, (1, 41, 8, 72))
+        self.assertEqual(self.captured["actual_seq_lengths"], [20, 41, 41])
+
+        for invalid in (
+            torch.tensor([0, 40]),
+            torch.tensor([1, 41]),
+            torch.tensor([0, 30, 20, 41]),
+            torch.tensor([[0, 41]]),
+            boundaries.float(),
+            torch.empty(2, dtype=torch.int32, device="meta"),
+        ):
+            with self.subTest(boundaries=invalid):
+                self.assertIsNone(layer.forward_qkv_rope_pad_fia(qkv, rope, rope, cu_seqlens=invalid))
+
+        with set_encoder_forward_context(2048, True):
+            self.assertIsNone(layer.forward_qkv_rope_pad_fia(qkv, rope, rope, cu_seqlens=boundaries))
+        layer.head_size = 80
+        self.assertIsNone(layer.forward_qkv_rope_pad_fia(qkv, rope, rope, cu_seqlens=boundaries))
+        layer.head_size = 72
+        device_type.return_value = AscendDeviceType.A3
+        self.assertIsNone(layer.forward_qkv_rope_pad_fia(qkv, rope, rope, cu_seqlens=boundaries))
+        kernel.assert_called_once()
+
 
 class TestAscendMMEncoderAttentionCapture(FIAMockMixin):
     def setUp(self):
@@ -220,6 +261,19 @@ class TestAscendMMEncoderAttentionCapture(FIAMockMixin):
         self.assertIsNotNone(params)
         self.assertEqual(len(params.attn_params[("default", 2048)]), 1)
         self.assertEqual(len(params.handles[("default", 2048)]), 1)
+        self.assertEqual(self.captured["mode"], "out")
+        self.mock_graph_begin.assert_called_once()
+        self.mock_graph_end.assert_called_once()
+
+    def test_compiled_custom_op_uses_capture_path(self):
+        layer = self._make_layer(num_heads=4, num_kv_heads=4, head_size=72, prefix="visual.blocks.0.attn")
+        query = torch.randn(2, 4, layer.num_heads, layer.head_size, dtype=torch.bfloat16)
+        cu_seqlens = torch.tensor([0, 4, 8], dtype=torch.int32)
+
+        with set_encoder_forward_context(2048, True):
+            output = _compiled_mm_encoder_attention_fia(query, query, query, cu_seqlens, "visual.blocks.0.attn")
+
+        self.assertEqual(output.shape, query.shape)
         self.assertEqual(self.captured["mode"], "out")
         self.mock_graph_begin.assert_called_once()
         self.mock_graph_end.assert_called_once()
