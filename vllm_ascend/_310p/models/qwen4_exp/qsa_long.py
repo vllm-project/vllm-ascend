@@ -188,7 +188,9 @@ def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
         anchor = rope_cache.index_select(0, history_slots[:1]).squeeze(1)
     compressed_key = indexer.normalize_compressed_keys(pooled, anchor)
     completed = ((pos + 1) % ratio == 0).view(1, 1, 1)
-    group_slot = group_rows.index_select(0, pos // ratio)
+    # An incomplete final group has no compressed row to write.
+    group_index = (pos // ratio).clamp_max(group_rows.numel() - 1)
+    group_slot = group_rows.index_select(0, group_index)
     groups.index_copy_(0, group_slot, torch.where(completed, compressed_key, groups.index_select(0, group_slot)))
     raw_slot = raw_page * ring_width + pos % ring_width
     raw.index_copy_(0, raw_slot, token_key)
