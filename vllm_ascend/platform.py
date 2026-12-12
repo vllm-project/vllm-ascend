@@ -239,6 +239,7 @@ class NPUPlatform(Platform):
     dispatch_key: str = "PrivateUse1"
 
     supported_quantization: list[str] = [
+        "inkling2",
         ASCEND_QUANTIZATION_METHOD,
         COMPRESSED_TENSORS_METHOD,
         FP8_METHOD,
@@ -868,6 +869,20 @@ class NPUPlatform(Platform):
         if vllm_config.model_config is None:
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
             return
+
+        if vllm_config.model_config.hf_config.model_type == "inkling2_loop":
+            from vllm_ascend.device.device_config import get_device_config
+            from vllm_ascend.device.hardware import AscendDeviceType
+
+            if get_device_config()._device_type != AscendDeviceType.A5:
+                raise ValueError("Inkling 2 Mini requires Ascend A5.")
+            spec = vllm_config.speculative_config
+            if spec is not None:
+                if spec.method != "dspark" or spec.num_speculative_tokens != 7:
+                    raise ValueError("Inkling 2 Mini uses the bundled seven-token DSpark draft.")
+                if vllm_config.parallel_config.tensor_parallel_size != 1:
+                    raise ValueError("Inkling 2 Mini DSpark on Ascend requires tensor parallel size 1.")
+                spec.enforce_eager = True
 
         _normalize_sleep_backend(vllm_config.model_config)
 
