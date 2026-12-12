@@ -1,0 +1,6 @@
+pr: 25177
+entries:
+  - category: documentation
+    text: >-
+      Added documentation for using the MindIE-Motor Coordinator as an alternative
+      inference proxy for PD disaggregation in selected model deployment guides.

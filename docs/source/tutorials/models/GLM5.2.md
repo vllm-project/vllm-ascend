@@ -1352,6 +1352,22 @@ layerwise setting and topology.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    P2_IP="<P2_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 8000 \
+        --prefill "${P0_IP}:8000" \
+        --prefill "${P2_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
+    ```
+
     Use `glm` in requests to the proxy and follow [Section 6](#6-functional-verification) for smoke tests.
     For pooling, additionally verify MemCache saves, remote loads and hit metrics
     with repeated prefixes; a successful request alone is not evidence of pool
@@ -1947,6 +1963,20 @@ layerwise setting and topology.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 8000 \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
+    ```
+
     Use `glm5` as the request model when following
     [Section 6](#6-functional-verification) with this deployment.
 
@@ -2326,6 +2356,24 @@ layerwise setting and topology.
         "$D3_IP" "$D3_IP" "$D3_IP" "$D3_IP" \
       --decoder-ports 10010 10011 10012 10013 10010 10011 10012 10013 \
         10010 10011 10012 10013 10010 10011 10012 10013
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+    D2_IP="<D2_IP>"
+    D3_IP="<D3_IP>"
+
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 8000 \
+        --prefill "${P0_IP}:8077" \
+        --decode "${D0_IP}:10010,10011,10012,10013;${D1_IP}:10010,10011,10012,10013;${D2_IP}:10010,10011,10012,10013;${D3_IP}:10010,10011,10012,10013"
     ```
 
     Check the proxy and send requests with model name `glm`, explicitly
@@ -2960,6 +3008,19 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 8000 \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
+    ```
 
     **Key Parameter Descriptions — 950DT products**
 
@@ -4012,6 +4073,22 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             8000 8001 8002 8003 8000 8001 8002 8003
         ```
 
+        Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+        ```shell
+        P0_IP="<P0_IP>"
+        D0_IP="<D0_IP>"
+        D1_IP="<D1_IP>"
+        D2_IP="<D2_IP>"
+        D3_IP="<D3_IP>"
+
+        python3 -m coord \
+            --host 0.0.0.0 \
+            --port 1999 \
+            --prefill "${P0_IP}:8000" \
+            --decode "${D0_IP}:8000,8001,8002,8003;${D1_IP}:8000,8001,8002,8003;${D2_IP}:8000,8001,8002,8003;${D3_IP}:8000,8001,8002,8003"
+        ```
+
 ### 5.2 1M Context Configuration {: #52-1m-context-configuration }
 
 Shared parameter meanings are listed in [Common Parameter Descriptions](#glm-common-parameters).
@@ -4344,6 +4421,20 @@ Select the tab that matches your deployment hardware.
         --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
         --decoder-hosts "$D0_IP" "$D1_IP" \
         --decoder-ports 8000 8000
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 8000 \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000;${D1_IP}:8000"
     ```
 
     **Key Parameter Descriptions — 950DT products**
@@ -4841,6 +4932,20 @@ Select the tab that matches your deployment hardware.
         --prefiller-hosts "$P0_IP" --prefiller-ports 8077 \
         --decoder-hosts "$D0_IP" "$D0_IP" "$D1_IP" "$D1_IP" \
         --decoder-ports 8000 8001 8000 8001
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 8000 \
+        --prefill "${P0_IP}:8077" \
+        --decode "${D0_IP}:8000,8001;${D1_IP}:8000,8001"
     ```
 
     Send requests to `<PROXY_IP>:8000` using the served model name `glm5`.

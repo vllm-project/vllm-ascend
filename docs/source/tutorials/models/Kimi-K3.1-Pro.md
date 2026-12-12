@@ -747,6 +747,22 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
         --decoder-ports '<D0_API_PORT>' '<D1_API_PORT>' '<D2_API_PORT>' '<D3_API_PORT>'
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```bash
+    P_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+    D2_IP="<D2_IP>"
+    D3_IP="<D3_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port "<PROXY_PORT>" \
+        --prefill "${P_IP}:<P0_API_PORT>" \
+        --decode "${D0_IP}:<D0_API_PORT>;${D1_IP}:<D1_API_PORT>;${D2_IP}:<D2_API_PORT>;${D3_IP}:<D3_API_PORT>"
+    ```
+
     Register only P0 as the Prefill service. Send client inference requests to the Proxy, which forwards them to P0 and the four Decode nodes. The Decode APIs also support health checks, metrics queries, and profiling.
 
     **Key PD Settings:**
@@ -838,6 +854,22 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
         --prefiller-ports '<P0_API_PORT>' \
         --decoder-hosts '<D0_IP>' '<D1_IP>' '<D2_IP>' '<D3_IP>' \
         --decoder-ports '<D0_API_PORT>' '<D1_API_PORT>' '<D2_API_PORT>' '<D3_API_PORT>'
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```bash
+    P_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+    D2_IP="<D2_IP>"
+    D3_IP="<D3_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port "<PROXY_PORT>" \
+        --prefill "${P_IP}:<P0_API_PORT>" \
+        --decode "${D0_IP}:<D0_API_PORT>;${D1_IP}:<D1_API_PORT>;${D2_IP}:<D2_API_PORT>;${D3_IP}:<D3_API_PORT>"
     ```
 
     **Key PD Settings**
@@ -2513,6 +2545,29 @@ python '<VLLM_ASCEND_SOURCE_DIR>/examples/disaggregated_prefill_v1/load_balance_
     --prefiller-ports '<P0_API_PORT>' \
     --decoder-hosts "${DECODER_HOSTS[@]}" \
     --decoder-ports "${DECODER_PORTS[@]}"
+```
+
+Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+```bash
+P_IP="<P0_IP>"
+DECODER_IPS=(
+    "<D0_IP>" "<D1_IP>" "<D2_IP>" "<D3_IP>"
+    "<D4_IP>" "<D5_IP>" "<D6_IP>" "<D7_IP>"
+)
+DECODE_PORTS="18564,18565,18566,18567,18568,18569,18570,18571"
+DECODE_BACKENDS=""
+
+for decoder_ip in "${DECODER_IPS[@]}"; do
+    [[ -z "$DECODE_BACKENDS" ]] || DECODE_BACKENDS+=";"
+    DECODE_BACKENDS+="${decoder_ip}:${DECODE_PORTS}"
+done
+
+python3 -m coord \
+    --host 0.0.0.0 \
+    --port "<PROXY_PORT>" \
+    --prefill "${P_IP}:<P0_API_PORT>" \
+    --decode "$DECODE_BACKENDS"
 ```
 
 Port `18572` is the Decode supervisor health port. Send inference requests to the Proxy and verify text and multimodal requests using [Section 6](#6-functional-verification).
