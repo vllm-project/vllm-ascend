@@ -698,12 +698,15 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             self.q_norm.variance_epsilon,
             a8c4_cache=extras,
             compact_a8c4=self.main_kv_cache_format == "a8c4",
+            has_prefill=main_meta.num_prefills > 0,
             index_packed=index_qk,
             # Union prefill and decode both consume FP8 Q. Other prefill
             # backends retain their existing BF16 query contract.
             query_fp8=key_cache.dtype == torch.float8_e4m3fn
-            and self.main_kv_cache_format != "fp8_fallback"
-            and (main_meta.num_prefills == 0 or getattr(self.impl, "use_union_attention", False)),
+            and (
+                (main_meta.num_prefills == 0 and self.main_kv_cache_format != "fp8_fallback")
+                or (main_meta.num_prefills > 0 and getattr(self.impl, "use_union_attention", False))
+            ),
             index_key_out=index_key,
             index_query_out=index_query_out,
         )

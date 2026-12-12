@@ -40,22 +40,31 @@
   Block strides may exceed the payload when K/V planes are interleaved.
 - The input and cache devices must agree. There is no FP8 shadow cache or
   persistent dequantized workspace. The scatter path accepts zero active tokens.
-- Quantized-layer prefill converts FP8 Q and FP4 K/V to BF16. CANN mode 8
-  limits query length to 16 and cannot consume the Union mask. For Union
-  prefill, gather the current layer's pages in request order, then run
-  UnionSparseGen and BF16 GBSA (mode 0) with the exact per-query mask.
-  One page pair costs 64 KiB. The temporary K/V allocation is capped at
-  4096 pages (256 MiB per rank), counting padding to the longest request.
+- For Union prefill, keep Q in FP8 and expand the current layer's compact
+  pages into temporary E4M3 K/V. The unpack kernel restores each group in
+  FP32, rounds through BF16, clamps to the finite E4M3 range and casts to FP8.
+  This adds one rounding step compared with BF16 attention. Use FP8 GBSA
+  mode 5 and the per-query Union mask. Mode 8 limits query length to 16 and
+  cannot consume this mask. One K/V page pair costs 32 KiB, allowing
+  8192 pages (256 MiB per rank), counting padding to the longest request.
   For groups at least 256 pages wide with at most 64 queries per
   request and a single contiguous int32 TopK-16 index head, each page
   checks the request's selected IDs before reading K/V. The original
   logical page numbers and Union mask stay unchanged.
+  In an unsplit batch with long queries and at least 256 pages per
+  request, identical physical page IDs at the same position as the first
+  request can share a temporary page. Only complete pages are eligible.
+  A private source table marks redundant expansions with -2. The GBSA
+  table points to the first request's copy. Short queries keep independent
+  mappings because each may skip a different set of pages.
   Larger batches share one IndexScore call and split at request boundaries.
   Each group reuses its own Union schedule across layers and releases its
   workspace before the next group. If a single request exceeds the page
   limit or Union is unsupported, the streaming kernel processes selected
   FP4 pages in 32-token tiles.
-- Native FP8 fallback layers keep their non-Union GBSA precision. When fused
+- Native FP8 fallback layers also use FP8 Union prefill on supported A5
+  shapes. The decode cache and consumer are unchanged. If Union is
+  unavailable, the non-Union path retains its own precision. When fused
   IndexScore returns ordered int32 block IDs and matching counts, reuse both
   and the batch's int64 query offsets. Uniform prefills can share a schedule
   within that batch because the causal counts are layer-independent. Other
@@ -75,7 +84,10 @@
   extends the existing `msa_m3_triton` paged GQA kernel's K/V loads with E2M1
   unpacking and group scales; the native dense/FP8 branch stays available.
 - **Differences**: No FP8 mirror, no dual writes, no padding to D256. The fused
-  wrapper has one boolean compile-time branch suppressing dense stores.
+  wrapper suppresses dense stores. Single-head prefills with at least
+  2048 active tokens stage only the incoming K/V rows in BF16, then pack
+  64 rows per program before the cache is read or transferred. Short
+  batches and pure decode still use the fused per-token writer.
   The public fallback selection remains internal. No new environment variable,
   HF override, or additional-config switch is introduced.
 - **Specialization**: Existing shapes/strides and head counts remain kernel
@@ -98,4 +110,4 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/models/minimax_m3/test_msa_m3
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_prefill.py
 ```
 
-The PR records the completed hardware checks and full-model evaluation.
+Check both FP8 Union accuracy and Decode compatibility before deployment.

@@ -133,9 +133,9 @@ else:
 # CANN GenericBlockSparseAttentionMetadata returns exactly 1024 int32 values.
 _GBSA_METADATA_SIZE = 1024
 
-# Each D128 BF16 K/V page pair costs 64 KiB. Bound temporary prefill
+# Each D128 FP8 K/V page pair costs 32 KiB. Bound temporary prefill
 # storage to 256 MiB per rank, including padding between requests.
-_MAX_COMPACT_UNION_PAGES = 4096
+_MAX_COMPACT_UNION_PAGES = 8192
 
 
 @lru_cache
@@ -864,6 +864,7 @@ class AscendMiniMaxM3SparsePrefillMetadata:
     union_gbsa_metadata: dict[tuple[int, int], torch.Tensor] | None = None
     compact_union_gbsa_metadata: dict[tuple[int, int], torch.Tensor] | None = None
     compact_block_table: torch.Tensor | None = None
+    compact_source_table: torch.Tensor | None = None
     compact_splits: list[tuple[slice, AscendMiniMaxM3SparsePrefillMetadata]] | None = None
     union_topk_counts: dict[int, torch.Tensor] | None = None
     union_topk_counts_cpu: dict[int, torch.Tensor] | None = None
@@ -942,14 +943,13 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         for name in layer_names:
             layer = context[name]
             cache_format = getattr(layer, "main_kv_cache_format", "native")
-            if cache_format != "fp8_fallback" and _can_use_union_attention(
+            if _can_use_union_attention(
                 kv_cache_spec.dtype, layer.num_heads, layer.num_kv_heads, layer.head_dim, self.block_size
             ):
                 union_configs.add((layer.num_heads, layer.topk_blocks, cache_format == "a8c4"))
         self.has_compact_union = any(compact for _, _, compact in union_configs)
         # Like decode metadata, keep stable addresses for graph capture.
-        # Native and unpacked BF16 pages can have the same head count and TopK
-        # but need different quantization modes in the GBSA schedule.
+        # Compact layers may split the batch differently from native FP8 layers.
         self.union_gbsa_metadata_buffers = {
             config: torch.empty(_GBSA_METADATA_SIZE, dtype=torch.int32, device=device) for config in union_configs
         }
@@ -1099,7 +1099,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         query_lens_cpu: torch.Tensor,
         kv_lens_cpu: torch.Tensor,
     ) -> list[tuple[slice, AscendMiniMaxM3SparsePrefillMetadata]]:
-        """Keep the BF16 K/V workspace bounded even for many long prefixes."""
+        """Keep the FP8 K/V workspace bounded even for many long prefixes."""
         per_batch = _MAX_COMPACT_UNION_PAGES // prefill.max_kv_blocks
         splits = []
         token_start = 0
@@ -1129,7 +1129,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 ),
                 compact_union_gbsa_metadata={
                     (heads, topk): prepare_union_gbsa_metadata(
-                        cu64, seq, groups, width, max_q, max_seq, heads, topk, torch.bfloat16
+                        cu64, seq, groups, width, max_q, max_seq, heads, topk, torch.float8_e4m3fn
                     )
                     for heads, topk, compact in self.union_gbsa_metadata_buffers
                     if compact
@@ -1216,6 +1216,21 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                     prefill_metadata.compact_block_table = torch.arange(
                         pages, device=block_table.device, dtype=torch.int32
                     ).view(active_prefills, max_kv_blocks)
+                    if active_prefills > 1 and max_kv_blocks >= 256 and prefill_metadata.max_query_len > 64:
+                        # A shared prefix has the same physical block ID at the
+                        # same logical position. Only alias full pages. Short
+                        # queries can skip pages per request and stay independent.
+                        full = int(prefill_kv_lens_cpu.min().item()) // self.block_size
+                        if full:
+                            source = prefill_metadata.block_table[:, :max_kv_blocks].clone()
+                            dest = prefill_metadata.compact_block_table
+                            other = source[1:, :full]
+                            shared = (other == source[:1, :full]) & (other >= 0)
+                            dest[1:, :full] = torch.where(shared, dest[:1, :full], dest[1:, :full])
+                            # -2 skips the redundant writes in the unpack kernel.
+                            # Neither the original cache nor its table is mutated.
+                            other.masked_fill_(shared, -2)
+                            prefill_metadata.compact_source_table = source
                 elif self.has_compact_union and 0 < max_kv_blocks <= _MAX_COMPACT_UNION_PAGES:
                     # Split only at request boundaries. Keep one IndexScore call for the
                     # entire batch and share the smaller GBSA schedules across layers.
@@ -1241,7 +1256,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                             prefill_metadata.max_seq_len,
                             num_heads,
                             topk,
-                            torch.bfloat16 if compact else self.decode_gbsa_kv_dtype,
+                            torch.float8_e4m3fn if compact else self.decode_gbsa_kv_dtype,
                         )
                     )
 
@@ -1311,8 +1326,8 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         self.block_size = sparse_block_size
         self._dequant_scale: torch.Tensor | None = None
         self.main_kv_cache_format = main_kv_cache_format
-        # Keep the eight FP8 fallback layers on their validated precision path.
-        self.use_union_attention = main_kv_cache_format != "fp8_fallback" and _can_use_union_attention(
+        # Native FP8 layers use the same Union prefill as an uncompressed cache.
+        self.use_union_attention = _can_use_union_attention(
             kv_cache_dtype, num_heads, self.num_kv_heads, head_size, sparse_block_size
         )
 
@@ -1418,8 +1433,8 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     from .ops.msa_m3_npu import _to_fp8_e4m3
                     from .ops.msa_m3_triton import unpack_compact_prefill
 
-                    # Mode 8 has no Union mask. Preserve the FP8 Q rounding.
-                    prefill_q = _to_fp8_e4m3(prefill_q).bfloat16()
+                    # Use the same FP8 Union contract for native and unpacked pages.
+                    prefill_q = _to_fp8_e4m3(prefill_q)
                     splits = p.compact_splits
                 for tokens, part in splits or [(slice(None), p)]:
                     schedules = part.union_gbsa_metadata
@@ -1430,7 +1445,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                         cache = unpack_compact_prefill(
                             prefill_cache,
                             fp4_scales,
-                            table,
+                            table if part.compact_source_table is None else part.compact_source_table,
                             part.seq_lens,
                             part.max_kv_blocks,
                             topk_idx=part_indices,
@@ -1459,7 +1474,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                         select_num_idx=part_counts,
                         indices_are_sorted=part_counts is not None,
                     )
-                    del cache  # Release this chunk before allocating the next BF16 workspace.
+                    del cache  # Release this chunk before allocating the next FP8 workspace.
             elif (
                 self.main_kv_cache_format == "fp8_fallback"
                 and _USE_ASCENDC_INDEX_SCORE_PREFILL

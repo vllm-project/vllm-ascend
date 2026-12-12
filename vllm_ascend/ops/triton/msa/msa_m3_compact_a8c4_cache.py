@@ -80,20 +80,7 @@ def compact_a8c4_cache_views(caches):
 
 
 @triton.jit
-def _store_fp4_head(
-    values,
-    data,
-    scales,
-    slot,
-    ROW_HEADS: tl.constexpr,
-    DATA_BLOCK: tl.constexpr,
-    SCALE_BLOCK: tl.constexpr,
-    TOKENS_PER_PAGE: tl.constexpr = A8C4_TOKENS_PER_PAGE,
-    PACKED_BYTES: tl.constexpr = A8C4_PACKED_BYTES_PER_HEAD,
-    SCALES_PER_HEAD: tl.constexpr = A8C4_SCALES_PER_HEAD,
-    GROUP_SIZE: tl.constexpr = A8C4_QUANT_GROUP_SIZE,
-):
-    x = values.to(tl.float32).reshape(SCALES_PER_HEAD, GROUP_SIZE)
+def _fp4_codes(x):
     amax = tl.max(tl.abs(x), axis=1)
     scale = tl.where(amax > 0, amax / 6.0, 1.0).to(tl.bfloat16).to(tl.float32)
     y = tl.minimum(tl.abs(x / scale[:, None]), 6.0)
@@ -109,6 +96,78 @@ def _store_fp4_head(
     even_lower_tie = (y == 0.25) | (y == 1.25) | (y == 2.5) | (y == 5.0)
     code = code - even_lower_tie.to(tl.int32)
     code = code | ((x < 0).to(tl.int32) << 3)
+    return code, scale
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _store_prefill_fp4_kernel(
+    src,
+    key,
+    value,
+    key_scale,
+    value_scale,
+    slots,
+    num_tokens,
+    KEY_BLOCK: tl.constexpr,
+    VALUE_BLOCK: tl.constexpr,
+    KS_BLOCK: tl.constexpr,
+    VS_BLOCK: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    # A token-at-a-time FP4 reduction stalls the normalization loop on long prefills.
+    # Pair K/V programs and vectorize across independent 16-element groups.
+    pid = tl.program_id(0)
+    tokens = (pid // 2) * TILE + tl.arange(0, TILE)
+    slot = tl.load(slots + tokens, tokens < num_tokens, other=-1).to(tl.int64)
+    offset = (tokens + (pid % 2) * num_tokens)[:, None] * 128 + tl.arange(0, 128)[None, :]
+    values = tl.load(src + offset, slot[:, None] >= 0, other=0.0)
+    code, scale = _fp4_codes(values.to(tl.float32).reshape(TILE * 8, 16))
+    # Split the innermost pair explicitly. A reduction over the packed
+    # byte dimension can broadcast the low nibble on multi-row tiles.
+    low, high = tl.split(code.reshape(TILE * 64, 2))
+    packed = (low | (high << 4)).to(tl.uint8)
+    block = slot // 128
+    row = slot % 128
+    if pid % 2 == 0:
+        tl.store(
+            key + (block * KEY_BLOCK + row * 64)[:, None] + tl.arange(0, 64)[None, :],
+            tl.reshape(packed, (TILE, 64)),
+            slot[:, None] >= 0,
+        )
+        tl.store(
+            key_scale + (block * KS_BLOCK + row * 8)[:, None] + tl.arange(0, 8)[None, :],
+            tl.reshape(scale, (TILE, 8)),
+            slot[:, None] >= 0,
+        )
+    else:
+        tl.store(
+            value + (block * VALUE_BLOCK + row * 64)[:, None] + tl.arange(0, 64)[None, :],
+            tl.reshape(packed, (TILE, 64)),
+            slot[:, None] >= 0,
+        )
+        tl.store(
+            value_scale + (block * VS_BLOCK + row * 8)[:, None] + tl.arange(0, 8)[None, :],
+            tl.reshape(scale, (TILE, 8)),
+            slot[:, None] >= 0,
+        )
+
+
+@triton.jit
+def _store_fp4_head(
+    values,
+    data,
+    scales,
+    slot,
+    ROW_HEADS: tl.constexpr,
+    DATA_BLOCK: tl.constexpr,
+    SCALE_BLOCK: tl.constexpr,
+    TOKENS_PER_PAGE: tl.constexpr = A8C4_TOKENS_PER_PAGE,
+    PACKED_BYTES: tl.constexpr = A8C4_PACKED_BYTES_PER_HEAD,
+    SCALES_PER_HEAD: tl.constexpr = A8C4_SCALES_PER_HEAD,
+    GROUP_SIZE: tl.constexpr = A8C4_QUANT_GROUP_SIZE,
+):
+    x = values.to(tl.float32).reshape(SCALES_PER_HEAD, GROUP_SIZE)
+    code, scale = _fp4_codes(x)
     pair = code.reshape(PACKED_BYTES, 2)
     packed = tl.sum(pair << (tl.arange(0, 2)[None, :] * 4), axis=1).to(tl.uint8)
     row = slot % TOKENS_PER_PAGE

@@ -731,7 +731,23 @@ def test_a3_int8_prefill_keeps_native_dispatch(monkeypatch, mock_union_ops):
         extension.load.assert_not_called()
 
 
-def test_fp8_fallback_prefill_reuses_only_fused_topk(monkeypatch, mock_union_ops):
+def test_fp8_fallback_prefill_uses_native_union_on_a5(monkeypatch, mock_union_ops):
+    monkeypatch.setattr(
+        msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    impl = AscendMiniMaxM3SparseImpl(
+        16, 128, 0.5, 1, "fp8", topk_blocks=16, sparse_block_size=128, main_kv_cache_format="fp8_fallback"
+    )
+    assert impl.use_union_attention
+    builder = _make_sparse_builder(torch.device("cpu"), torch.float8_e4m3fn, impl=impl)
+    common = _create_common_attn_metadata(BatchSpec([4096], [50]), 128, torch.device("cpu"))
+    md = builder.build(0, common)
+    assert md.prefill.union_gbsa_metadata is not None
+    assert md.prefill.compact_block_table is None
+    assert mock_union_ops[1].call_args.kwargs["quant_mode"] == 5
+
+
+def test_fp8_fallback_without_union_reuses_only_fused_topk(monkeypatch, mock_gbsa_ops):
     monkeypatch.setattr(
         msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
     )
@@ -781,6 +797,32 @@ def test_fp8_fallback_prefill_reuses_only_fused_topk(monkeypatch, mock_union_ops
     monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", False)
     forward((indices, counts))
     assert native.call_count == 5 and run.call_count == 3
+
+
+@pytest.mark.parametrize("query", [50, 2048])
+def test_compact_union_shares_only_full_physical_pages(monkeypatch, mock_union_ops, query):
+    monkeypatch.setattr(
+        msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    impl = AscendMiniMaxM3SparseImpl(
+        16, 128, 0.5, 1, "fp8", topk_blocks=16, sparse_block_size=128, main_kv_cache_format="a8c4"
+    )
+    builder = _make_sparse_builder(torch.device("cpu"), torch.float8_e4m3fn, impl=impl)
+    common = _create_common_attn_metadata(BatchSpec([32767, 32768], [query, query]), 128, torch.device("cpu"))
+    table = common.block_table_tensor
+    table[1, :120] = table[0, :120]
+    table[1, -1] = table[0, -1]  # Partial in request 0.
+    original = table.clone()
+    prefill = builder.build(0, common).prefill
+    torch.testing.assert_close(table, original)
+    expected = torch.arange(512, dtype=torch.int32).view(2, 256)
+    if query <= 64:
+        assert prefill.compact_source_table is None
+    else:
+        expected[1, :120] = expected[0, :120]
+        original[1, :120] = -2
+        torch.testing.assert_close(prefill.compact_source_table, original)
+    torch.testing.assert_close(prefill.compact_block_table, expected)
 
 
 @pytest.mark.parametrize("page_limit", [2, 5, 6])
@@ -837,10 +879,10 @@ def test_compact_union_prefill_workspace_boundary(monkeypatch, mock_union_ops, p
     assert unpack.call_args.args[2] is md.prefill.block_table
     union.assert_called_once()
     args, kwargs = union.call_args
-    assert args[0].dtype == torch.bfloat16 and args[1] is unpack.return_value
+    assert args[0].dtype == torch.float8_e4m3fn and args[1] is unpack.return_value
     torch.testing.assert_close(args[3], torch.arange(6, dtype=torch.int32).view(2, 3))
     assert args[12] is md.prefill.compact_union_gbsa_metadata[(16, 16)]
-    assert mock_union_ops[1].call_args.kwargs["quant_mode"] == 0
+    assert mock_union_ops[1].call_args.kwargs["quant_mode"] == 5
     assert kwargs["select_num_idx"] is counts and kwargs["indices_are_sorted"]
 
 

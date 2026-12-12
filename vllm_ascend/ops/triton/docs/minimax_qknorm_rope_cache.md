@@ -2,12 +2,11 @@
 
 ## Description
 
-- **Function**: `minimax_qknorm_rope_cache` applies four Gemma RMSNorms, partial NeoX RoPE, and three cache writes in one Triton kernel. Only Q and index Q are returned. K, V, and index K are written directly into their paged caches.
+- **Function**: `minimax_qknorm_rope_cache` applies four Gemma RMSNorms and partial NeoX RoPE, writes the paged caches and returns Q and index Q. The compact prefill path described below batches the main K/V writes across tokens.
 
   The optional `index_key_out` mode writes normalized/rotated BF16 index keys
   to `[T,128]` instead of the index cache. Its caller quantizes those keys and
-  inserts packed FP4 bytes and E8M0 scales. Main K/V still go directly to their
-  caches. This mode requires BF16 normalization weights. Both modes compute
+  inserts packed FP4 bytes and E8M0 scales. Main K/V follow the cache path described below. This mode requires BF16 normalization weights. Both modes compute
   `1+weight` in FP32, preserving the ordinary fused prepare's Q/K values before
   the caller quantizes index Q/K. Materializing index keys does not introduce
   additional rounding in main Q/K or index Q/K.
@@ -18,10 +17,15 @@
 - **Compact A8C4 caches**: `compact_a8c4=True` suppresses
   the dense FP8 K/V writes. `a8c4_cache` supplies packed data and scale views
   in the same accounted D80 physical page. Both prefill and decode then
-  consume FP4. Ordinary FP8 fallback layers keep the existing dense writes.
+  use the same FP4 storage. Ordinary FP8 fallback layers keep the dense writes.
+  For single-head compact batches containing prefill and at least 2048
+  active tokens, stage incoming K/V rows in BF16 (4 MiB for 8192 tokens).
+  A second kernel packs 64 rows per program and scatters to the physical
+  page offsets. It uses the same scales, ties-to-even rules and negative
+  slot handling as the fused writer. Pure decode keeps the one-kernel path.
 - **Algorithm flow**:
   1. The grid uses `min(num_tokens, vector_core_count)` programs. Each program handles tokens cyclically and vectorizes Q/K and index Q/K along contiguous head rows. The four normalization weights and Gemma scales are prepared before the token loop and reused across its iterations.
-  2. Cos/sin is loaded from the RoPE cache by `positions`. No external gather, slice-contiguous, or cache-scatter kernel is launched.
+  2. Cos/sin is loaded from the RoPE cache by `positions`. The RoPE lookup requires no separate gather.
   3. The model calls this through the opaque op `minimax_m3_fused_sparse_forward`, then runs the indexer and sparse attention. The original cache-insertion path is not called again.
 - **Supported modes**: BF16 NPU input, main and index head dimension 128, at most 262144 tokens including graph padding. Packed `[Q | K | V | index Q | index K]` projections and separate QKV/index projections are both supported. Other shapes keep the existing prepare path.
 

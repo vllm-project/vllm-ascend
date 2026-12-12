@@ -250,6 +250,7 @@ def test_fused_query_precision_follows_actual_cache_and_consumer(cache_dtype, nu
         MiniMaxM3SparseAttention._run_fused_sparse_attention(
             layer, torch.empty(4, 1536, dtype=torch.bfloat16), slots, output
         )
+    assert kernel.call_args.kwargs["has_prefill"] == (num_prefills > 0)
     assert kernel.call_args.kwargs["query_fp8"] == query_fp8
     layer.indexer.assert_called_once_with(index_query)
     assert layer.impl.forward.call_args.args[1] is query

@@ -102,6 +102,8 @@ def _unpack_compact_prefill_kernel(
             if tl.max((ids == block).to(tl.int32), 0) == 0:
                 return
     page = tl.load(table + batch * table_stride + block).to(tl.int64)
+    if page == -2:  # The GBSA table points to a previously mapped physical page.
+        return
     remaining = tl.where(page >= 0, remaining, 0)
     page = tl.maximum(page, 0)
     byte_offsets = tl.arange(0, 8192)
@@ -120,9 +122,18 @@ def _unpack_compact_prefill_kernel(
     x = packed.to(tl.int16)
     low = ((x & 7) << 9) | ((x & 8) << 12)
     high = ((x & 112) << 5) | ((x & 128) << 8)
-    bits = tl.reshape(tl.join(low.to(tl.uint16), high.to(tl.uint16)), (1024, 16))
+    bits = tl.reshape(tl.join(low.to(tl.uint16), high.to(tl.uint16)), (16384,))
     raw = bits.to(tl.float16, bitcast=True).to(tl.float32) * 16384.0
-    result = tl.reshape(raw * scale[:, None].to(tl.float32), (16384,)).to(tl.bfloat16)
+    # A contiguous 16-way repeat avoids the strided group-scale broadcast
+    # emitted by Triton for [1024, 16] * [1024, 1] on Ascend.
+    twice = tl.reshape(tl.join(scale, scale), (2048,))
+    four = tl.reshape(tl.join(twice, twice), (4096,))
+    eight = tl.reshape(tl.join(four, four), (8192,))
+    expanded = tl.reshape(tl.join(eight, eight), (16384,))
+    result = (raw * expanded.to(tl.float32)).to(tl.bfloat16)
+    # E2M1 has magnitude at most 6. Skip the FP8 clamp only for safe pages.
+    if tl.max(scale.to(tl.float32), 0) > 74.5:
+        result = tl.minimum(tl.maximum(result, -448.0), 448.0).to(tl.bfloat16)
     offsets = tl.arange(0, 16384)
     if remaining < 128:
         result = tl.where(offsets // 128 < remaining, result, 0.0).to(tl.bfloat16)
@@ -140,7 +151,7 @@ def unpack_compact_prefill(
     cu_seqlens_q: torch.Tensor | None = None,
     max_query_len: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather one layer's compact pages into the bounded BF16 Union workspace."""
+    """Gather one layer's compact pages into the bounded FP8 Union workspace."""
     # Avoid expanding an entire long prefix for a few new tokens. Padded
     # TopK entries may cause redundant loads but cannot hide a selected page.
     selected_only = (
@@ -156,7 +167,7 @@ def unpack_compact_prefill(
         and cu_seqlens_q.is_contiguous()
     )
     pages = seq_lens.shape[0] * width
-    out = torch.empty((2, pages, 128, 1, 128), device=block_table.device, dtype=torch.bfloat16)
+    out = torch.empty((2, pages, 128, 1, 128), device=block_table.device, dtype=torch.float8_e4m3fn)
     if pages:
         _unpack_compact_prefill_kernel[(2 * pages,)](
             *cache,
