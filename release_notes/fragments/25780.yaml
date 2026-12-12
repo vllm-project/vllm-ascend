@@ -1,0 +1,10 @@
+pr: 25780
+entries:
+  - category: feature
+    text: >-
+      Single-node tensor-parallel deployments can now release NPU worker contexts
+      during sleep with `--distributed-executor-backend vllm_ascend.device_allocator.checkpoint_executor.NPUCheckpointExecutor`,
+      `--enable-sleep-mode`, and both `rl_config.enabled` and
+      `rl_config.sleep_mode_extra_cleanup` set to true.
+      Level 1 requires space for the live weights in `/dev/shm`.
+      Waking takes longer because the engine recreates workers and captures graphs again.
