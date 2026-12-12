@@ -38,6 +38,10 @@ on:
         type: string
         default: ''
         description: CONFIG_BASE_PATH used by the YAML loader
+      run_on_recipe:
+        type: boolean
+        default: false
+        description: Try a Recipe-rendered SIT config before the original config
       soc_version:
         required: true
         type: string
@@ -399,6 +403,23 @@ jobs:
           set -o pipefail
           pytest -sv "${{ inputs.tests }}" 2>&1 | tee /tmp/test-logs/pytest-driven.log
 
+      - name: Generate Recipe SIT config
+        id: recipe-config
+        if: ${{ !cancelled() && inputs.run_on_recipe && inputs.config_file_path != '' }}
+        continue-on-error: true
+        env:
+          CONFIG_YAML_PATH: ${{ inputs.config_file_path }}
+          CONFIG_BASE_PATH: ${{ inputs.config_base_path }}
+        working-directory: /vllm-workspace/vllm-ascend
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/test-logs
+          recipe_logs=$(mktemp -d /tmp/test-logs/recipe.XXXXXX)
+          python3 .github/workflows/scripts/nightly_recipe.py \
+            "${CONFIG_BASE_PATH:+$CONFIG_BASE_PATH/}$CONFIG_YAML_PATH" "$recipe_logs/config.yaml" \
+            2>&1 | tee "$recipe_logs/render.log"
+          echo "config_dir=$recipe_logs" >> "$GITHUB_OUTPUT"
+
       - name: Run Pytest (YAML-driven)
         id: yaml-test
         if: ${{ !cancelled() && inputs.config_file_path != '' }}
@@ -409,15 +430,44 @@ jobs:
           CONFIG_YAML_PATH: ${{ inputs.config_file_path }}
           CONFIG_BASE_PATH: ${{ inputs.config_base_path }}
           BENCHMARK_JOB_NAME: ${{ inputs.vllm_ascend_branch }}-${{ inputs.name }}
+          RECIPE_CONFIG_DIR: ${{ steps.recipe-config.outputs.config_dir }}
+          RECIPE_CONFIG_OUTCOME: ${{ steps.recipe-config.outcome }}
         working-directory: /vllm-workspace/vllm-ascend
         run: |
           export LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH
           echo "export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib" >> ~/.bashrc
-          echo "Running YAML-driven test with config: ${{ inputs.config_file_path }}"
           mkdir -p /tmp/test-logs
           set -o pipefail
-          pytest -sv tests/e2e/common/single_node/test_single_node.py \
-            2>&1 | tee /tmp/test-logs/yaml-test.log
+
+          run_sit() {
+            echo "Running YAML-driven test with config: $CONFIG_YAML_PATH"
+            pytest -sv tests/e2e/common/single_node/test_single_node.py 2>&1 | tee "$1"
+          }
+
+          recipe_failure=""
+          if [[ -n "$RECIPE_CONFIG_DIR" ]]; then
+            if CONFIG_BASE_PATH="$RECIPE_CONFIG_DIR" CONFIG_YAML_PATH=config.yaml \
+                run_sit "$RECIPE_CONFIG_DIR/pytest.log"; then
+              cp "$RECIPE_CONFIG_DIR/pytest.log" /tmp/test-logs/yaml-test.log
+              echo "Recipe Nightly passed." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            # Isolate failed Recipe outputs before the legacy test writes its results.
+            for output in benchmark_results outputs log_archives output_accuracy.txt output_performance.txt; do
+              if [[ -e "$output" ]]; then
+                mv -- "$output" "$RECIPE_CONFIG_DIR/"
+              fi
+            done
+            recipe_failure="pytest failed"
+          elif [[ "$RECIPE_CONFIG_OUTCOME" == "failure" ]]; then
+            recipe_failure="configuration generation failed"
+          fi
+
+          if [[ -n "$recipe_failure" ]]; then
+            echo "::warning::Recipe Nightly $recipe_failure. Running the original SIT configuration."
+            echo "Recipe Nightly $recipe_failure. Fallback: original SIT configuration." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          run_sit /tmp/test-logs/yaml-test.log
 
       - name: Dispatch Daily Issue update
         id: daily-report

@@ -74,6 +74,7 @@ a2:
         os: linux-aarch64-a2b3-2
         config_file_path: Qwen3.8-27B-w8a8-A2.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
+        run-on-recipe: true
   multi_node:
     test_config:
   accuracy:
