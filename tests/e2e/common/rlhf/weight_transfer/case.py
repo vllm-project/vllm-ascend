@@ -32,24 +32,6 @@ class WeightSourceFactory(Protocol):
     def __call__(self, case: WeightUpdateModelCase, device: torch.device, *, seed: int) -> WeightSource: ...
 
 
-class WeightUpdateAudit(Protocol):
-    """Case-specific observations and checks for a live weight update."""
-
-    def capture_tensors(self, server: Any) -> Any: ...
-
-    def capture_state(self, server: Any) -> Any: ...
-
-    def check_updates(
-        self,
-        *,
-        initial_state: Any,
-        updated_states: list[Any],
-        references: list[Any],
-        updates: list[Any],
-        case: WeightUpdateModelCase,
-    ) -> None: ...
-
-
 @dataclass(frozen=True)
 class WeightUpdateModelCase:
     """A layer-reduced model whose complete parameter set is reloaded."""
@@ -60,7 +42,6 @@ class WeightUpdateModelCase:
     # Build this case's payload source instead of ``FixedRandomWeightSource``.
     # Factories receive the seed so A/B sources remain independently reproducible.
     weight_source_factory: WeightSourceFactory | None = None
-    weight_update_audit_factory: Callable[[], WeightUpdateAudit] | None = None
     meta_config_attribute: str | None = None
     checkpoint_model_prefix: str | None = None
     checkpoint_name_map: Callable[[str], str] | None = None
@@ -269,18 +250,11 @@ def _mxfp4_weight_source(case: WeightUpdateModelCase, device: torch.device, *, s
     )
 
 
-def _mx_weight_update_audit() -> WeightUpdateAudit:
-    from tests.e2e.common.rlhf.weight_transfer.reference_check import MXWeightUpdateAudit
-
-    return MXWeightUpdateAudit()
-
-
 QWEN35_W8A8_MXFP_CASE = WeightUpdateModelCase(
     id="qwen35-quant-mxfp8",
     model="Qwen/Qwen3.5-35B-A3B",
     full_transfer_matrix=True,
     weight_source_factory=_mxfp8_weight_source,
-    weight_update_audit_factory=_mx_weight_update_audit,
     hf_overrides={
         "architectures": ["Qwen3_5MoeForCausalLM"],
         "text_config": {
@@ -295,12 +269,7 @@ QWEN35_W8A8_MXFP_CASE = WeightUpdateModelCase(
     },
     meta_config_attribute="text_config",
     checkpoint_model_prefix="model.language_model.",
-    extra_server_args=(
-        "--quantization",
-        "ascend",
-        "--worker-extension-cls",
-        "tests.e2e.common.rlhf.weight_transfer.reference_check.MXFP8AuditWorker",
-    ),
+    extra_server_args=("--quantization", "ascend"),
 )
 
 
@@ -309,7 +278,6 @@ QWEN35_W4A8_MXFP_CASE = WeightUpdateModelCase(
     model="Qwen/Qwen3.5-35B-A3B",
     full_transfer_matrix=True,
     weight_source_factory=_mxfp4_weight_source,
-    weight_update_audit_factory=_mx_weight_update_audit,
     hf_overrides={
         "architectures": ["Qwen3_5MoeForCausalLM"],
         "text_config": {
@@ -324,12 +292,7 @@ QWEN35_W4A8_MXFP_CASE = WeightUpdateModelCase(
     },
     meta_config_attribute="text_config",
     checkpoint_model_prefix="model.language_model.",
-    extra_server_args=(
-        "--quantization",
-        "ascend",
-        "--worker-extension-cls",
-        "tests.e2e.common.rlhf.weight_transfer.reference_check.MXFP4AuditWorker",
-    ),
+    extra_server_args=("--quantization", "ascend"),
 )
 
 

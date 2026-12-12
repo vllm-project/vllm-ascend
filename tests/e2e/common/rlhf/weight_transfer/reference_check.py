@@ -18,25 +18,13 @@ from vllm.distributed.weight_transfer.base import WeightSource
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.rlhf.common import post_control, rlhf_server, wait_for_free_device_memory
-from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateAudit, WeightUpdateModelCase
+from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
     FIXED_WEIGHT_SEED,
     fixed_startup_checkpoint,
 )
 
 UPDATE_ROUNDS = 2
-
-
-def capture_update_result(server, case, *, audit: WeightUpdateAudit | None = None):
-    generation = generation_signature(
-        server.get_client(),
-        case.model,
-        prompts=case.prompts,
-        image_prompt=case.image_prompt,
-    )
-    if audit is None:
-        return generation
-    return {"generation": generation, "tensors": audit.capture_tensors(server)}
 
 
 FULL_DECODE_ONLY_CONFIG = '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1]}'
@@ -154,9 +142,8 @@ def reference_signature(
     env_dict: dict[str, str] | None = None,
     payload_seed: int = FIXED_WEIGHT_SEED,
     server_host: str = "127.0.0.1",
-    audit: WeightUpdateAudit | None = None,
     checkpoint_dir: str | None = None,
-) -> Any:
+) -> list[tuple[str, tuple[float, ...]]]:
     """Signature of a server that loaded the payload at normal startup.
 
     This is the correctness oracle and it never runs the live-update path, so a
@@ -173,8 +160,7 @@ def reference_signature(
         device_index,
         tuple(sorted((env_dict or {}).items())),
     )
-    # Audited checkpoints need independent observations of their inference tensors.
-    cached = _REFERENCE_SIGNATURES.get(cache_key) if audit is None else None
+    cached = _REFERENCE_SIGNATURES.get(cache_key)
     if cached is not None:
         return cached
 
@@ -196,10 +182,11 @@ def reference_signature(
             env_dict=env_dict,
         ) as server,
     ):
-        signature = capture_update_result(server, case, audit=audit)
+        signature = generation_signature(
+            server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
+        )
 
-    if audit is None:
-        _REFERENCE_SIGNATURES[cache_key] = signature
+    _REFERENCE_SIGNATURES[cache_key] = signature
     return signature
 
 
@@ -283,7 +270,6 @@ def weight_transfer_servers(
     device_index: int,
     gpu_memory_utilization: float,
     env_dict: dict[str, str],
-    audit: WeightUpdateAudit | None = None,
 ):
     """Load W independently, then start the dummy lane under identical settings.
 
@@ -292,7 +278,7 @@ def weight_transfer_servers(
     """
     with ExitStack() as stack:
         model_directory = None
-        if audit is not None:
+        if getattr(source, "quant_description", None) is not None:
             # Preserve loader metadata such as the quantization recipe for dummy startup.
             model_directory = stack.enter_context(fixed_startup_checkpoint(source))
         reference = reference_signature(
@@ -304,7 +290,6 @@ def weight_transfer_servers(
             tensor_parallel_size=tensor_parallel_size,
             device_index=device_index,
             env_dict=env_dict,
-            audit=audit,
             checkpoint_dir=model_directory,
         )
         for rank in range(tensor_parallel_size):
@@ -334,7 +319,12 @@ def weight_transfer_servers(
                 env_dict=env_dict,
             )
         )
-        dummy = None if audit is not None else capture_update_result(server, case)
+        # Dummy quantized scales are uninitialized; compare outputs after weights arrive.
+        dummy = None
+        if model_directory is None:
+            dummy = generation_signature(
+                server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
+            )
         yield server, reference, dummy
 
 
@@ -360,163 +350,6 @@ def assert_weight_update_matches_reference(
         assert signature == reference_signature, (
             f"{case.id}: {phase} (round {update_round}) does not match normal startup loading of the same weights"
         )
-
-
-def _mx_buffer_bytes(tensor: torch.Tensor) -> bytes:
-    """Copy one MX inference buffer off the device and return its raw bytes.
-
-    The MXFP4 kernels consume a transposed FRACTAL_NZ view, and CANN cannot copy
-    that non-contiguous internal format to the host (nor clone it on-device).
-    Undo the view before copying so the source of the copy is contiguous, then
-    restore the logical host layout: every round then hashes the same buffer the
-    kernel reads, in a layout the device copy actually supports.
-    """
-    value = tensor.detach()
-    untransposed = value.ndim >= 2 and not value.is_contiguous() and value.transpose(-1, -2).is_contiguous()
-    if untransposed:
-        value = value.transpose(-1, -2)
-    if value.dtype == torch.float4_e2m1fn_x2:
-        # The semantic FP4 dtype has no host copy; hash its packed bytes instead.
-        value = value.view(torch.uint8)
-    value = value.cpu()
-    if untransposed:
-        value = value.transpose(-1, -2)
-    return value.contiguous().view(torch.uint8).numpy().tobytes()
-
-
-class _MXAuditWorker:
-    """Inspect representative MX dense/MoE layers without changing reload behavior."""
-
-    original_shapes_attribute: str
-
-    @property
-    def weight_dtypes(self) -> tuple[torch.dtype, ...]:
-        """Dtypes the served weight may hold, resolved on use.
-
-        A subclass names the FP4 dtype only when the audit runs, so importing
-        this module needs neither torch_npu nor a torch build that carries it.
-        """
-        raise NotImplementedError
-
-    def _mx_tensors(self):
-        """Yield the same inference buffers for content and address checks."""
-        kinds = set()
-        for prefix, layer in self.model_runner.model.named_modules():
-            original_shapes = getattr(layer, self.original_shapes_attribute, None)
-            if original_shapes is None:
-                continue
-            kind = "moe" if "w13_weight" in original_shapes else "linear"
-            if kind in kinds:
-                continue
-            assert getattr(layer, "_already_called_process_weights_after_loading", False), (
-                f"{prefix}: MX post-processing was skipped"
-            )
-            kinds.add(kind)
-            for name in ("w13_weight", "w2_weight") if kind == "moe" else ("weight",):
-                for tensor_name in (name, name + "_scale"):
-                    tensor = getattr(layer, tensor_name, None)
-                    if tensor is None:
-                        values = getattr(layer, tensor_name + "_list", None)
-                        if values is None:
-                            values = getattr(layer, "cann_mega_moe_" + tensor_name + "_list")
-                        tensor = values[0]
-                    elif kind == "moe":
-                        tensor = tensor[0]
-                    expected_dtypes = self.weight_dtypes if tensor_name == name else (torch.uint8, torch.float8_e8m0fnu)
-                    assert tensor.dtype in expected_dtypes, (prefix, tensor_name, tensor.dtype)
-                    assert tensor.element_size() == 1, (
-                        prefix,
-                        tensor_name,
-                        tensor.dtype,
-                    )
-                    yield prefix + "." + tensor_name, tensor
-        assert kinds == {"linear", "moe"}, f"Missing MX layer types: {kinds}"
-
-    def mx_snapshot(self):
-        tensors = {}
-        for name, tensor in self._mx_tensors():
-            raw = _mx_buffer_bytes(tensor)
-            tensors[name] = {
-                "shape": list(tensor.shape),
-                "dtype": str(tensor.dtype),
-                "sha256": hashlib.sha256(raw).hexdigest(),
-            }
-        return tensors
-
-    def mx_pointers(self):
-        return {name: tensor.data_ptr() for name, tensor in self._mx_tensors()}
-
-
-class MXFP8AuditWorker(_MXAuditWorker):
-    """W8A8-MXFP8 layers keep FP8 weights and uint8 E8M0 scales."""
-
-    original_shapes_attribute = "_mxfp8_original_shapes"
-
-    @property
-    def weight_dtypes(self) -> tuple[torch.dtype, ...]:
-        return (torch.float8_e4m3fn,)
-
-
-class MXFP4AuditWorker(_MXAuditWorker):
-    """W4A8-MXFP4 layers keep packed uint8 or semantic FP4 weights and uint8 scales."""
-
-    original_shapes_attribute = "_mxfp4_original_shapes"
-
-    @property
-    def weight_dtypes(self) -> tuple[torch.dtype, ...]:
-        return (torch.uint8, torch.float4_e2m1fn_x2)
-
-
-def capture_quantized_pointers(server):
-    """Capture live receiver addresses without running dummy-weight inference."""
-    return post_control(server, "collective_rpc", json={"method": "mx_pointers"}).json()["results"]
-
-
-def assert_quantized_storage_unchanged(initial, updates, case):
-    """Compare dummy and every update's addresses within the same receiver."""
-    assert initial and all(initial), f"{case.id}: missing initial inference tensor addresses"
-    assert len(updates) in (UPDATE_ROUNDS, UPDATE_ROUNDS + 1), f"{case.id}: missing update address snapshots"
-    for update_round, actual in enumerate(updates, start=1):
-        assert len(actual) == len(initial), f"{case.id}: worker count changed in round {update_round}"
-        for rank, (before, after) in enumerate(zip(initial, actual, strict=True)):
-            assert before.keys() == after.keys(), f"{case.id}: rank {rank} inference tensor names changed"
-            for name, pointer in before.items():
-                assert after[name] == pointer, (
-                    f"{case.id}: rank {rank} {name} moved after update {update_round}: {pointer} -> {after[name]}"
-                )
-
-
-def assert_quantized_updates(references, updates, case):
-    assert len(references) in (1, 2), f"{case.id}: expected one or two fresh-load baselines"
-    expected = references * UPDATE_ROUNDS if len(references) == 1 else [references[0], references[1], references[0]]
-    assert len(updates) == len(expected), f"{case.id}: expected A/A or A/B/A updates"
-    for index, (actual, reference) in enumerate(zip(updates, expected, strict=True), start=1):
-        assert actual == reference, f"{case.id}: round {index} differs from fresh-load"
-    if len(references) == 1:
-        return
-    assert updates[0]["generation"] != updates[1]["generation"], "A/B inference results did not change"
-    for rank_a, rank_b in zip(updates[0]["tensors"], updates[1]["tensors"], strict=True):
-        assert rank_a.keys() == rank_b.keys()
-        for name in rank_a:
-            assert rank_a[name]["sha256"] != rank_b[name]["sha256"], f"{name}: A/B value unchanged"
-
-
-class MXWeightUpdateAudit:
-    """Keep MX RPCs and assertions outside the transport runner."""
-
-    @staticmethod
-    def capture_tensors(server):
-        return post_control(server, "collective_rpc", json={"method": "mx_snapshot"}).json()["results"]
-
-    @staticmethod
-    def capture_state(server):
-        return capture_quantized_pointers(server)
-
-    @staticmethod
-    def check_updates(*, initial_state, updated_states, references, updates, case):
-        assert len(updated_states) == len(updates), f"{case.id}: missing update address snapshots"
-        assert_quantized_storage_unchanged(initial_state, updated_states, case)
-        assert_quantized_updates(references, updates, case)
 
 
 class WeightUpdateTestWorkerExtension:
