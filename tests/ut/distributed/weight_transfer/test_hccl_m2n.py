@@ -108,7 +108,8 @@ def _patch_fake_npu(monkeypatch):
         ),
         raising=False,
     )
-    monkeypatch.setattr(hccl_m2n_engine, "_require_nd", Mock())
+    if HAS_M2N_ROUTES:
+        monkeypatch.setattr(hccl_m2n_engine, "_require_nd", Mock())
 
 
 class _MemoryStore:
