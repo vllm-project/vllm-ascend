@@ -227,6 +227,10 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
     sysctl -w vm.swappiness=0
     sysctl -w kernel.numa_balancing=0
+    # Apply this optional tuning when the kernel exposes a writable setting.
+    if [ -w /proc/sys/kernel/sched_migration_cost_ns ]; then
+      sysctl -w kernel.sched_migration_cost_ns=50000 || true
+    fi
 
     # Ensure the model path matches the directory recorded during download
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
@@ -1209,12 +1213,14 @@ to download [AI-ModelScope/MMMU](https://modelscope.cn/datasets/AI-ModelScope/MM
 
 Refer to [Using lm_eval](../../developer_guide/evaluation/using_lm_eval.md) for installation and usage details. When using online serving, set `base_url` to the endpoint started in [Section 5](#5-online-service-deployment).
 
-Set `model` to the server's `--served-model-name` and `tokenizer` to the local directory containing the tokenizer files for the served checkpoint. The example uses the A2/A3 W8A8 checkpoint from Section 3.1.
+Set `model` to the server's `--served-model-name`. Set `TOKENIZER_PATH` to the directory on the machine running `lm_eval` that contains the tokenizer files for the served checkpoint from Section 3.1. For example, when running in the A3 PD container from Section 5.3, use `/mnt/weight/Qwen3.6-35B-A3B-w8a8`.
 
 ```shell
+TOKENIZER_PATH="/path/to/local/checkpoint"
+
 lm_eval \
   --model local-completions \
-  --model_args "model=qwen3.6,tokenizer=/mnt/weight/Qwen3.6-35B-A3B-w8a8,tokenizer_backend=huggingface,base_url=http://127.0.0.1:8000/v1/completions,tokenized_requests=False,trust_remote_code=True" \
+  --model_args "model=qwen3.6,tokenizer=${TOKENIZER_PATH},tokenizer_backend=huggingface,base_url=http://127.0.0.1:8000/v1/completions,tokenized_requests=False,trust_remote_code=True" \
   --tasks gsm8k \
   --output_path ./
 ```
