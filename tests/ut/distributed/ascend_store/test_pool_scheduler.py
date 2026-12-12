@@ -3141,3 +3141,21 @@ def test_layerwise_partial_tail_preserves_zero_external_load(pool_hit_tokens):
     assert load_spec.vllm_cached_tokens == aligned_local_tokens
     assert load_spec.kvpool_cached_tokens == pool_hit_tokens
     assert load_spec.can_load
+
+
+@pytest.mark.parametrize(("use_layerwise", "expected_can_save"), [(True, True), (False, False)])
+def test_partial_hit_save_policy_for_layerwise_vs_async_bulk(use_layerwise, expected_can_save):
+    config = make_config(extra_config={"backend": "mooncake"})
+    scheduler = create_kv_pool_scheduler(
+        config, use_layerwise=use_layerwise, kv_cache_config=make_resolved_cache_config(config)
+    )
+    tracker = RequestTracker(req_id="partial-hit", token_len=64, allocated_block_ids=[[1, 2, 3, 4]], num_saved_tokens=0)
+    request = SimpleNamespace(block_hashes=[b"h0", b"h1", b"h2", b"h3"], all_token_ids=list(range(64)))
+    load_spec = LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=16, can_load=True, kvpool_store_skip_tokens=16)
+
+    meta = scheduler._build_req_meta(tracker, request, load_spec, list(range(64)), skip_save=False)
+    assert meta is not None
+    assert meta.can_save is expected_can_save
+    if expected_can_save:
+        assert (meta.save_start_token, meta.save_end_token) == (0, 64)
+        assert load_spec.clamp_save_start(0, 16) == 1

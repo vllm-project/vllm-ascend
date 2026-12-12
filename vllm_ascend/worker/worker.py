@@ -102,6 +102,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -1181,11 +1182,13 @@ class NPUWorker(GPUWorker):
                 # before this method runs). A tight budget can nevertheless be
                 # pushed over the edge by these buffers, which is another reason
                 # to keep the warmup behind enable_jit_warmup.
-                # Mirror upstream: hold the EPLB record gate closed around the
-                # dummy forward. Guarded because a runner that never initialises
-                # eplb (or a non-NPUModelRunner mock) must not raise
-                # AttributeError here, before the warmup itself even starts.
+                # Mirror upstream: hold the EPLB record gate and expert-offload
+                # LRC observation closed around the dummy forward. Guarded
+                # because a runner that never initialises them (or a
+                # non-NPUModelRunner mock) must not raise AttributeError here,
+                # before the warmup itself even starts.
                 eplb = getattr(self.model_runner, "eplb", None)
+                offload_manager = expert_offload.get_manager(getattr(self.model_runner, "model", None))
                 # The dummy forwards allocate real activation buffers on top of
                 # the already profiled weights and KV cache. On a tight device
                 # (measured: A2 single card running MTP spec decode, 57.8 of
@@ -1213,7 +1216,10 @@ class NPUWorker(GPUWorker):
                     )
                 try:
                     torch.npu.empty_cache()
-                    with eplb.suppress() if eplb is not None else nullcontext():
+                    with (
+                        eplb.suppress() if eplb is not None else nullcontext(),
+                        offload_manager.suppress_cache_observation() if offload_manager is not None else nullcontext(),
+                    ):
                         warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
                 except torch.OutOfMemoryError:
                     # A warmup is an optimization, never a reason to fail engine

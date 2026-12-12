@@ -326,6 +326,7 @@ class ReqMeta:
         save_partial_block: bool = False,
         hash_block_size: int | None = None,
         enable_partial_hash_hits: bool = False,
+        allow_save_with_load: bool = False,
     ) -> ReqMeta | None:
         """Apply this step's save decision and snapshot the connector payload."""
         block_hashes = [] if block_hashes is None else block_hashes
@@ -338,6 +339,7 @@ class ReqMeta:
             save_partial_block=save_partial_block,
             hash_block_size=hash_block_size,
             enable_partial_hash_hits=enable_partial_hash_hits,
+            allow_save_with_load=allow_save_with_load,
         )
         if decision.skip_save and load_spec is None:
             return None
