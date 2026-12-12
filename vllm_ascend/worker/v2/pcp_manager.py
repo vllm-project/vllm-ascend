@@ -33,7 +33,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
@@ -67,6 +67,9 @@ class AscendPCPAttentionContext:
     local_num_tokens: int | None = None
     # Local request order, including dual-chunk duplicates and graph padding.
     local_request_state_indices: torch.Tensor | None = None
+    # Number of contiguous suffix rows owned by PCP rank 0 in a single prefill.
+    rank_zero_prefill_tail_rows: int = 0
+    prefill_segments_by_rank: list[list[RankSegment]] | None = None
 
     # Shared across steps, with storage isolated from the local Group mapping.
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
@@ -143,6 +146,8 @@ class AscendPCPManager(PCPManager):
     # publishes this before graph dispatch; partition_batch later receives the
     # same mask on AscendInputBatch and keeps the original request phase intact.
     _dispatch_prefill_runs_as_decode_np: np.ndarray | None = None
+    _rank_zero_prefill_tail_rows: int = 0
+    _prefill_segments_by_rank: list[list[RankSegment]] | None = None
 
     def __init__(
         self,
@@ -471,6 +476,31 @@ class AscendPCPManager(PCPManager):
         self._local_batch = local_batch
         self._sampling_global_batch = None
         return local_batch
+
+    def _build_batch_layout(
+        self,
+        num_scheduled_tokens: np.ndarray,
+        num_computed_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        query_start_loc_np: np.ndarray,
+        padded_num_tokens: int | None = None,
+    ) -> tuple[list[list[RankSegment]], list[int]]:
+        segments_by_rank, per_rank_num_tokens = super()._build_batch_layout(
+            num_scheduled_tokens, num_computed_tokens, is_prefilling, query_start_loc_np, padded_num_tokens
+        )
+        self._prefill_segments_by_rank = (
+            segments_by_rank if len(num_scheduled_tokens) > 1 and is_prefilling.all() else None
+        )
+        rank_zero_segments = segments_by_rank[0]
+        self._rank_zero_prefill_tail_rows = (
+            rank_zero_segments[-1].num_tokens
+            if len(num_scheduled_tokens) == 1
+            and is_prefilling[0]
+            and rank_zero_segments
+            and rank_zero_segments[-1].global_batch_slice.stop == query_start_loc_np[1]
+            else 0
+        )
+        return segments_by_rank, per_rank_num_tokens
 
     def _finalize_partition(
         self,
@@ -878,4 +908,6 @@ class AscendPCPManager(PCPManager):
             padded_gather_idx=self._padded_gather_idx,
             gathered_kv_write_mask=self._gathered_kv_write_mask,
             global_block_table_num_blocks=global_block_table_num_blocks,
+            rank_zero_prefill_tail_rows=self._rank_zero_prefill_tail_rows,
+            prefill_segments_by_rank=self._prefill_segments_by_rank,
         )

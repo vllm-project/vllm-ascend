@@ -82,6 +82,7 @@ from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_meth
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
+    DeepseekV41ReplayCacheSource,
     scatter_cache_sk,
 )
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
@@ -1106,14 +1107,26 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         )
         context[self.v41_layer_name] = self
 
-    def forward(self, positions, hidden_states, llama_4_scaling=None, *, packed_qkv=None):
+    def forward(
+        self,
+        positions,
+        hidden_states,
+        llama_4_scaling=None,
+        *,
+        cache_source: DeepseekV41ReplayCacheSource | None = None,
+        packed_qkv=None,
+    ):
         shard_size = getattr(self, "output_token_shard_size", 1)
         if shard_size > 1:
             num_output_tokens = (hidden_states.shape[0] + shard_size - 1) // shard_size
             output = hidden_states.new_empty((num_output_tokens, hidden_states.shape[1]))
         else:
             output = torch.empty_like(hidden_states)
-        if packed_qkv is None:
+        if cache_source is not None:
+            assert packed_qkv is None
+            # PCP replay already executes inside the eager decoder replay op.
+            self.v41_impl.forward(self, positions, hidden_states, output, cache_source=cache_source)
+        elif packed_qkv is None:
             torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name)
         else:
             torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name, *packed_qkv)
@@ -1387,6 +1400,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         *,
         mhc_state: DecoderMHCState | None = None,
         next_layer: DeepseekV41DecoderLayer | None = None,
+        cache_source: DeepseekV41ReplayCacheSource | None = None,
     ):
         packed_qkv = None
         if mhc_state is None or mhc_state.attention_inputs is None:
@@ -1397,7 +1411,10 @@ class DeepseekV41DecoderLayer(nn.Module):
             packed_qkv, mhc_state.attention_qkv = mhc_state.attention_qkv, None
         if self.use_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
-        if packed_qkv is None:
+        if cache_source is not None:
+            assert packed_qkv is None
+            x = self.self_attn(positions, x, llama_4_scaling, cache_source=cache_source)
+        elif packed_qkv is None:
             x = self.self_attn(positions, x, llama_4_scaling)
         else:
             x = self.self_attn(positions, x, llama_4_scaling, packed_qkv=packed_qkv)
@@ -2573,9 +2590,19 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             return hidden_states, aux_hidden_states
         return hidden_states
 
-    def _run_replay_layers(self, hidden_states, pre_mix, positions, input_ids, image_token_mask=None):
+    def _run_replay_layers(
+        self,
+        hidden_states,
+        pre_mix,
+        positions,
+        input_ids,
+        image_token_mask=None,
+        *,
+        cut_attention_inputs=None,
+        cut_cache_source=None,
+    ):
         aux = []
-        mhc_state = DecoderMHCState(image_token_mask=image_token_mask)
+        mhc_state = DecoderMHCState(attention_inputs=cut_attention_inputs, image_token_mask=image_token_mask)
         for layer_idx in range(self.decoder_replay_start, self.end_layer):
             layer = self.layers[layer_idx]
             if layer.layer_idx in self.aux_hidden_state_layers:
@@ -2586,8 +2613,16 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             next_idx = layer_idx + 1
             next_layer = self.layers[next_idx] if next_idx < self.end_layer else None
             hidden_states, pre_mix = layer(
-                positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
+                positions,
+                hidden_states,
+                pre_mix,
+                None,
+                input_ids=input_ids,
+                next_layer=next_layer,
+                mhc_state=mhc_state,
+                cache_source=cut_cache_source,
             )
+            cut_cache_source = None
         return hidden_states, pre_mix, *aux
 
 
