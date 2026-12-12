@@ -39,10 +39,7 @@ from tests.e2e.pull_request.kv_pool_watch import (
     run_pool_hit_sequence,
 )
 
-MODEL = os.environ.get(
-    "DEEPSEEK_V41_MODEL_PATH",
-    "/home/weight/DeepSeek-V4.1-Flash-1017",
-)
+MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 
 DATA_PARALLEL_SIZE = 8
 TENSOR_PARALLEL_SIZE = 1
@@ -208,4 +205,3 @@ def test_dsv41_flash_a5_mooncake_perf() -> None:
         perf_assert_equal_hits=True,
         throughput_ratio=0.90,
     )
-

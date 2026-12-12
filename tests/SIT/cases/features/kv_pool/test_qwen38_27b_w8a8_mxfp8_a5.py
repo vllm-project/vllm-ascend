@@ -27,7 +27,7 @@ from tests.e2e.pull_request.kv_pool_watch import (
     run_pool_hit_sequence,
 )
 
-MODEL = os.environ.get("QWEN38_DENSE_MODEL", "/home/weight/Qwen3.8-27B-w8a8-mxfp8")
+MODEL = "Eco-Tech/Qwen3.8-27B-w8a8-mxfp8"
 # Both backend runs in /home/c00893695/qwen38.log report hash/LCM size 896
 # on this A5 TP1 checkpoint. Revalidate this constant for another topology.
 CACHE_ALIGNMENT_TOKENS = 896
@@ -155,15 +155,13 @@ def test_qwen38_w8a8_mxfp8_pool_ab(backend: str) -> None:
     def accuracy(runner: Any) -> None:
         block_size = runner.model.llm_engine.vllm_config.cache_config.block_size
         state["block_size"] = block_size
-        assert CACHE_ALIGNMENT_TOKENS % block_size == 0, (
-            f"Revalidate A5 cache alignment: block_size={block_size}, alignment={CACHE_ALIGNMENT_TOKENS}"
-        )
+        assert (
+            CACHE_ALIGNMENT_TOKENS % block_size == 0
+        ), f"Revalidate A5 cache alignment: block_size={block_size}, alignment={CACHE_ALIGNMENT_TOKENS}"
         tokenizer = runner.model.get_tokenizer()
         prompts, params = [], []
         for index in range(BOUNDARY_REQUESTS):
-            tokens = tokenizer.encode(
-                f"Request {index}: continue counting 1, 2, 3, 4. ", add_special_tokens=False
-            )
+            tokens = tokenizer.encode(f"Request {index}: continue counting 1, 2, 3, 4. ", add_special_tokens=False)
             prompt_len = block_size - BOUNDARY_PROMPT_HEADROOM - index
             assert prompt_len > 0
             prompts.append({"prompt_token_ids": (tokens * (prompt_len // len(tokens) + 1))[:prompt_len]})

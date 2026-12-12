@@ -25,7 +25,7 @@ from tests.e2e.pull_request.kv_pool_watch import (
     run_pool_hit_sequence,
 )
 
-MODEL = "/home/weight/GLM-5.3-Flash-w8a8-mxfp8"
+MODEL = "Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8"
 BLOCK_SIZE = 128
 # Engine config on A5 TP8 FP8 selects 1,152-token hybrid cache pages.
 CACHE_ALIGNMENT_TOKENS = 1152

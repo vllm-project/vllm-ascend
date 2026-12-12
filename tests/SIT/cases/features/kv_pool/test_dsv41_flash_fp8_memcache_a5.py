@@ -28,7 +28,7 @@ from tests.e2e.pull_request.kv_pool_watch import (
     run_pool_hit_sequence,
 )
 
-MODEL = os.environ.get("DEEPSEEK_V41_MODEL_PATH", "/home/weight/DeepSeek-V4.1-Flash-1017")
+MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 DP_SIZE = 8
 BLOCK_SIZE = 128
 PROMPT_TOKENS = 64 * 1024 + 4

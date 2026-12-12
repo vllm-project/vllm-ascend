@@ -37,7 +37,7 @@ from tests.e2e.pull_request.kv_pool_watch import (
     run_pool_hit_sequence,
 )
 
-MODEL = os.environ.get("QWEN38_DENSE_MODEL", "/home/weight/Qwen3.8-27B-w8a8-mxfp8")
+MODEL = "Eco-Tech/Qwen3.8-27B-w8a8-mxfp8"
 # Both backend runs in /home/c00893695/qwen38.log report hash/LCM size 896
 # on this A5 TP1 checkpoint. Revalidate this constant for another topology.
 CACHE_ALIGNMENT_TOKENS = 896
