@@ -93,6 +93,15 @@ vllm serve /path/to/model --tensor-parallel-size 4 \
     --additional-config '{"rl_config":{"enabled":true,"sleep_mode_extra_cleanup":true}}'
 ```
 
+For two data-parallel replicas on eight NPUs, add
+`--data-parallel-size 2 --api-server-count 1` to the TP4 command above.
+For MoE models such as DeepSeek-V4-Flash, also add
+`--enable-expert-parallel` when using DP. Use the built-in load balancer
+and the local multiprocessing backend. Send one sleep or wake request
+to the API server for all replicas. Each engine monitors its own devices
+and saves its local weight shards. For Level 1, provision shared memory
+for **all** ranks.
+
 - Level 1 saves the live, post-processed weight tensors for each rank in a
   private directory under `/dev/shm`. Size shared memory for all ranks'
   weights plus the normal vLLM queues. The directory is removed after
@@ -101,8 +110,8 @@ vllm serve /path/to/model --tensor-parallel-size 4 \
 - Level 2 skips the host copy. Waking loads the original model checkpoint.
   To install newer weights, wake `weights` first, update them, then wake
   `kv_cache`. A full wake also follows this order.
-- This mode targets single-node, text-only tensor parallelism. It excludes
-  expert parallelism, speculative decoding, LoRA, external transfer engines
+- This mode supports single-node text generation with TP and local DP. It excludes
+  expert load balancing, speculative decoding, LoRA, external transfer engines
   and extensible KV cache. Worker-local state such as random number
   generators is recreated on wake.
 

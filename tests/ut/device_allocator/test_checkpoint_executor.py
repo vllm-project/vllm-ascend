@@ -46,11 +46,25 @@ class TestCheckpointExecutor(TestCase):
             for (_, actual), (_, expected) in zip(target, source):
                 torch.testing.assert_close(actual, expected)
 
-    def make_executor(self):
+    def make_executor(self, **parallel):
         config = MagicMock()
         config.parallel_config = SimpleNamespace(
-            nnodes=1, data_parallel_size=1, tensor_parallel_size=2, world_size=2, enable_expert_parallel=False
+            nnodes=1,
+            data_parallel_size=1,
+            data_parallel_size_local=1,
+            data_parallel_backend="mp",
+            data_parallel_external_lb=False,
+            data_parallel_hybrid_lb=False,
+            data_parallel_rank_local=0,
+            data_parallel_index=0,
+            assigned_physical_gpu_ids=None,
+            tensor_parallel_size=2,
+            world_size=2,
+            enable_expert_parallel=False,
+            enable_eplb=False,
+            _coord_store_port=0,
         )
+        vars(config.parallel_config).update(parallel)
         config.lora_config = config.speculative_config = config.weight_transfer_config = None
         config.kv_transfer_config = config.ec_transfer_config = None
         config.cache_config.enable_extensible_kv_cache = False
@@ -58,12 +72,80 @@ class TestCheckpointExecutor(TestCase):
         factory = patch.object(checkpoint, "MultiprocExecutor", side_effect=[first, second])
         factory.start()
         self.addCleanup(factory.stop)
-        with patch.object(checkpoint, "init_ascend_config"), patch.object(checkpoint, "_HBMMonitor"):
+        with patch.object(checkpoint, "init_ascend_config"), patch.object(checkpoint, "_HBMMonitor") as monitor:
             executor = checkpoint.NPUCheckpointExecutor(config)
+            self.monitor = monitor
         self.addCleanup(executor.shutdown)
         executor.set_kv_cache_layout("LBNHC", 1)
         executor.initialize_from_config(["rank0", "rank1"])
         return executor, first, second
+
+    def test_dp_monitors_only_its_assigned_shard(self):
+        self.make_executor(
+            data_parallel_size=2,
+            data_parallel_size_local=2,
+            data_parallel_rank_local=1,
+            enable_expert_parallel=True,
+            assigned_physical_gpu_ids=[6, 4],
+        )
+        self.monitor.assert_called_once_with([6, 4])
+
+    def test_dp_applies_local_rank_offset_before_visibility_mapping(self):
+        with patch.object(checkpoint.current_platform, "device_id_to_physical_device_id", side_effect=[7, 5]) as remap:
+            self.make_executor(
+                data_parallel_size=2,
+                data_parallel_size_local=2,
+                data_parallel_rank_local=1,
+                enable_expert_parallel=True,
+            )
+        self.assertEqual([call.args[0] for call in remap.call_args_list], [2, 3])
+        self.monitor.assert_called_once_with([7, 5])
+
+    def test_dp_workers_rendezvous_on_fresh_ports_after_launcher_exits(self):
+        published = {}
+        control = MagicMock(port=5001)
+        control.set.side_effect = published.__setitem__
+        control.get.side_effect = published.__getitem__
+        startup = MagicMock()
+        startup.get.return_value = b"5001"
+        options = dict(
+            data_parallel_size=2,
+            data_parallel_size_local=2,
+            enable_expert_parallel=True,
+            data_parallel_master_ip="127.0.0.1",
+            _coord_store_port=5000,
+        )
+        with (
+            patch.object(checkpoint, "get_cached_tcp_store_client", return_value=startup),
+            patch.object(checkpoint, "create_tcp_store", side_effect=[control, MagicMock(port=5002), control]),
+        ):
+            leader, _, _ = self.make_executor(data_parallel_rank=0, **options)
+            follower, _, _ = self.make_executor(data_parallel_rank=1, **options)
+
+        startup.set.assert_called_once_with("ascend_sleep_port", b"5001")
+        self.assertEqual(published, {"workers/1": b"5002"})
+        leader.sleep(2)
+        follower.sleep(2)
+        self.assertIsNone(leader._worker_store)
+        with patch.object(checkpoint, "create_tcp_store", return_value=MagicMock(port=5003)):
+            leader_config = leader._worker_config()
+            follower_config = follower._worker_config()
+        for executor, config in [(leader, leader_config), (follower, follower_config)]:
+            self.assertEqual(config.parallel_config._coord_store_port, 5003)
+            self.assertEqual(executor.parallel_config._coord_store_port, 5000)
+        control.get.assert_called_with("workers/2")
+
+    def test_rejects_remote_dp_or_external_balancing(self):
+        for options in [
+            dict(data_parallel_size=2),
+            dict(data_parallel_size=2, data_parallel_size_local=2, data_parallel_external_lb=True),
+        ]:
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "single-node"):
+                self.make_executor(**options)
+
+    def test_rejects_moe_dp_without_expert_parallelism(self):
+        with self.assertRaisesRegex(ValueError, "enable-expert-parallel"):
+            self.make_executor(data_parallel_size=2, data_parallel_size_local=2)
 
     def test_backup_failure_keeps_workers_and_removes_partial_files(self):
         executor, old, _ = self.make_executor()
