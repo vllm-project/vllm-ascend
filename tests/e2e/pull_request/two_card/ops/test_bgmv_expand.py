@@ -172,6 +172,21 @@ def test_expand_empty_batch_and_sentinel_noop():
     torch.npu.synchronize()
     assert y_empty.shape == (0, slice_size)
 
+    # Zero-rank (maxLoRARank=0) is an empty reduction (y += 0) and must return cleanly without div0.
+    x_zero_rank = torch.empty([4, 0], dtype=torch.float).npu()
+    w_zero_rank = torch.empty([2, slice_size, 0], dtype=torch.float16).npu()
+    idx_zero_rank = torch.zeros([4], dtype=torch.int64).npu()
+    seq_zero_rank = torch.tensor([4], dtype=torch.int64).npu()
+    lora_zero_rank = torch.tensor([0], dtype=torch.int64).npu()
+    y_zero_ref = torch.empty([4, slice_size], dtype=torch.float16).uniform_(-0.5, 0.5)
+    y_zero_bgmv = y_zero_ref.npu()
+    y_zero_sgmv = y_zero_ref.npu()
+    torch.ops._C_ascend.bgmv_expand(x_zero_rank, w_zero_rank, idx_zero_rank, y_zero_bgmv, 0, slice_size)
+    torch.ops._C_ascend.sgmv_expand(x_zero_rank, w_zero_rank, lora_zero_rank, seq_zero_rank, y_zero_sgmv, 0, slice_size)
+    torch.npu.synchronize()
+    assert torch.equal(y_zero_bgmv.cpu(), y_zero_ref)
+    assert torch.equal(y_zero_sgmv.cpu(), y_zero_ref)
+
     # All-sentinel (-1) indices must leave y untouched.
     torch.manual_seed(2)
     batch_size = 128

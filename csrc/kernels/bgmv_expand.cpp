@@ -435,7 +435,7 @@ extern void bgmv_expand_impl(AscendType type, void* stream, void* x, void* weigh
                              void* yIn, void* yOut, uint32_t batchSize, uint32_t numTokensPerCore, uint32_t maxLoRARank,
                              uint32_t outputHiddenDim, uint32_t sliceOffset, uint32_t outputFullDim)
 {
-    if (batchSize == 0 || numTokensPerCore == 0 || outputHiddenDim == 0) {
+    if (batchSize == 0 || numTokensPerCore == 0 || outputHiddenDim == 0 || maxLoRARank == 0) {
         return;
     }
     uint32_t blockDim = (batchSize - 1) / numTokensPerCore + 1;
