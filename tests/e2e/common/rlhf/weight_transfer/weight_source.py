@@ -182,7 +182,7 @@ def _apply_hf_overrides(config, overrides: dict[str, Any]) -> None:
             setattr(config, name, value)
 
 
-# Default seed preserves existing payloads; HCCL updates select independent seeds.
+# Default payload shared by the transfer tests.
 FIXED_WEIGHT_SEED = 20260915
 
 
@@ -603,12 +603,10 @@ class MXFPWeightSource(WeightSource):
         *,
         seed: int = FIXED_WEIGHT_SEED,
         scheme: MXQuantScheme = MXFP8_SCHEME,
-        weight_multiplier: float = 1.0,
     ) -> None:
         self._source = FixedRandomWeightSource(case, device, seed=seed)
         self._case = case
         self._scheme = scheme
-        self._weight_multiplier = weight_multiplier
         with tempfile.TemporaryDirectory(prefix=f"mx-recipe-{scheme.name}-") as directory:
             path = write_msmodelslim_quant_config(case, directory, source=self._source, scheme=scheme)
             self.quant_description = json.loads(path.read_text())
@@ -620,6 +618,10 @@ class MXFPWeightSource(WeightSource):
     @property
     def seed(self) -> int:
         return self._source.seed
+
+    @seed.setter
+    def seed(self, value: int) -> None:
+        self._source.seed = value
 
     @cached_property
     def metadata(self) -> list[ParamMeta]:
@@ -642,10 +644,6 @@ class MXFPWeightSource(WeightSource):
                 if self.quant_description.get(name) != self._scheme.quant_type:
                     yield name, tensor
                     continue
-                # The constructor fixes this source's payload; HCCL selects
-                # independent sources rather than mutating a revision counter.
-                if self._weight_multiplier != 1.0:
-                    tensor = tensor * self._weight_multiplier
                 weight, scale = self._scheme.quantize(tensor.to(torch.bfloat16).contiguous())
                 groups = math.ceil(tensor.shape[-1] / MX_GROUP_SIZE)
                 shape = (*tensor.shape[:-1], tensor.shape[-1] // self._scheme.weight_pack_factor)
@@ -901,11 +899,12 @@ class DeepseekV41WeightSource(WeightSource):
     because nothing is synthesised through an HF model first.
     """
 
-    def __init__(self, case: Any, device: torch.device, *, seed: int = FIXED_WEIGHT_SEED) -> None:
+    seed = FIXED_WEIGHT_SEED
+
+    def __init__(self, case: Any, device: torch.device) -> None:
         text = _dsv41_text_config(case)
         self._case = case
         self._device = device
-        self.seed = seed
         self._num_layers = int(text.get("num_hidden_layers", 40))
         self._num_experts = int(text.get("n_routed_experts", 384))
         self._num_nextn = int(text.get("num_nextn_predict_layers", 0))
@@ -1091,12 +1090,11 @@ class Step5WeightSource(WeightSource):
 
     seed = FIXED_WEIGHT_SEED
 
-    def __init__(self, case: WeightUpdateModelCase, device: torch.device, *, seed: int = FIXED_WEIGHT_SEED) -> None:
+    def __init__(self, case: WeightUpdateModelCase, device: torch.device) -> None:
         from modelscope import snapshot_download
 
         self.case_id = case.id
         self.device = device
-        self.seed = seed
         # Resolve tokenizer, config and the BF16 reference implementation from the same snapshot.
         backbone_files = ["inference/model.py", "inference/vision_encoder.py", "inference/kernel.py"]
         self.asset_dir = Path(
@@ -1159,22 +1157,18 @@ def packed_buffer_size_for(source: WeightSource) -> int:
     return max(max_tensor_bytes + 128 * 2**20, 2**30)
 
 
-def make_weight_source(
-    case: WeightUpdateModelCase,
-    device: torch.device,
-    *,
-    seed: int = FIXED_WEIGHT_SEED,
-) -> WeightSource:
+def make_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
     """Build the payload source a case declares, or the default random one.
 
-    A case factory owns format conversion or architecture-specific enumeration
-    and receives the seed for independent A/B payloads. Cases without a factory
-    use BF16 ``FixedRandomWeightSource``. Every implementation supplies the same
-    ``WeightSource`` metadata/iterator contract to the transport.
+    Cases whose architecture Transformers can enumerate use
+    ``FixedRandomWeightSource``. DeepSeek-V4.1 cannot - ``AutoConfig`` raises
+    ``KeyError: 'deepseek_v41'`` - so it names the header-driven source that
+    lives in this module too. ``packed_buffer_size_for`` works on either, because
+    both answer ``metadata()`` with the same ``ParamMeta``.
     """
     if case.weight_source_factory is not None:
-        return case.weight_source_factory(case, device, seed=seed)
-    return FixedRandomWeightSource(case, device, seed=seed)
+        return case.weight_source_factory(case, device)
+    return FixedRandomWeightSource(case, device)
 
 
 @contextlib.contextmanager
