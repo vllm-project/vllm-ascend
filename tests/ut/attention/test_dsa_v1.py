@@ -83,6 +83,16 @@ _DSA_C_ASCEND_OPS = (
 
 
 @pytest.fixture(autouse=True)
+def _cpu_builders_do_not_use_dspark_triton():
+    # Every builder in this file lives on the CPU device, and the dspark SWA
+    # triton kernel dereferences host pointers instead of raising (#21270).
+    # Match the CPU-only CI lane, where the kernel is unavailable and the
+    # eager torch chain builds the indices.
+    with patch("vllm_ascend.attention.dsa_v1.build_dspark_swa_slot_indices_triton", None):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _stub_dsa_c_ascend_ops():
     # CPU images do not register these custom ops on torch.ops._C_ascend.
     with ExitStack() as stack:
