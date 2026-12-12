@@ -77,6 +77,44 @@ cycles; they are released when the allocation is discarded or freed. In
 colocated RL deployments this increases host memory usage during active
 inference.
 
+## Release NPU worker contexts during sleep
+
+On drivers without process memory snapshots, use the experimental
+`NPUCheckpointExecutor` to release the NPU runtime context as well as model
+allocations. The API server and scheduler stay up. Each wake starts a new
+set of local workers, initializes HCCL, warms up the model and captures
+graphs again. Use this mode when the trainer needs the extra HBM and the
+longer wake latency fits the training schedule.
+
+```bash
+vllm serve /path/to/model --tensor-parallel-size 4 \
+    --enable-sleep-mode \
+    --distributed-executor-backend vllm_ascend.device_allocator.checkpoint_executor.NPUCheckpointExecutor \
+    --additional-config '{"rl_config":{"enabled":true,"sleep_mode_extra_cleanup":true}}'
+```
+
+- Level 1 saves the live, post-processed weight tensors for each rank in a
+  private directory under `/dev/shm`. Size shared memory for all ranks'
+  weights plus the normal vLLM queues. The directory is removed after
+  restoration or orderly shutdown. Changes to the tensors in place are
+  included. Replacing parameter objects is unsupported.
+- Level 2 skips the host copy. Waking loads the original model checkpoint.
+  To install newer weights, wake `weights` first, update them, then wake
+  `kv_cache`. A full wake also follows this order.
+- This mode targets single-node, text-only tensor parallelism. It excludes
+  expert parallelism, speculative decoding, LoRA, external transfer engines
+  and extensible KV cache. Worker-local state such as random number
+  generators is recreated on wake.
+
+The engine needs access to `libdcmi.so` and the device management interface.
+Start with idle devices. After the workers exit, the engine waits up to
+30 seconds for two consecutive readings within 5 MiB of the initial HBM
+usage per chip (10 MiB per dual-chip A3 card). Other processes can use HBM
+during that interval. A timeout logs a warning and leaves the engine asleep.
+Check per-process memory and the change in total HBM from the idle
+device using `npu-smi info`. Driver memory is present even on idle devices.
+Omit the executor option to keep workers alive across sleep cycles.
+
 ## Prepare model weights
 
 Use the `Qwen2.5-0.5B-Instruct` model weights. With `VLLM_USE_MODELSCOPE=True`, the model will be downloaded automatically from ModelScope.
