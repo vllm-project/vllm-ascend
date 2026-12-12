@@ -112,6 +112,79 @@ def test_mla_layer_attention_settings(
 
 
 @pytest.fixture
+def build_mla_fc(monkeypatch):
+    def build(*, rank=0, tp=2, draft_tp=2, target="kimi_k31", quant=None, use_aux=True):
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=target)),
+            speculative_config=SimpleNamespace(draft_tensor_parallel_size=draft_tp),
+        )
+
+        def init_parent(self, **kwargs):
+            nn.Module.__init__(self)
+            self.use_aux_hidden_state = use_aux
+            self.quant_config = quant
+            self._context_kv_proj = None
+            if use_aux:
+                self.fc = dflash2.ReplicatedLinear(
+                    48, 8, bias=False, params_dtype=torch.bfloat16, prefix="model.fc", return_bias=False
+                )
+
+        monkeypatch.setattr(dflash2.DFlash2Qwen3Model, "__init__", init_parent)
+        monkeypatch.setattr(dflash2, "get_tensor_model_parallel_world_size", lambda: tp)
+        for module in ("vllm.model_executor.layers.linear", "vllm.model_executor.parameter"):
+            monkeypatch.setattr(f"{module}.get_tensor_model_parallel_world_size", lambda: tp)
+            monkeypatch.setattr(f"{module}.get_tensor_model_parallel_rank", lambda: rank)
+        for op in ("get_replicated_op", "get_parallel_op"):
+            monkeypatch.setattr(f"vllm_ascend.ops.linear.{op}", lambda *args: (None, rank, tp))
+        return dflash2.DFlash2Qwen3MLAModel(vllm_config=config, prefix="model")
+
+    return build
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_kimi_mla_fc_loads_output_shard_and_gathers_features(build_mla_fc, monkeypatch, rank):
+    model = build_mla_fc(rank=rank)
+    weight = torch.arange(8 * 48).view(8, 48).to(torch.bfloat16)
+    model.load_weights([("fc.weight", weight)])
+    torch.testing.assert_close(model.fc.weight, weight.chunk(2)[rank])
+    assert model.fc.prefix == "model.fc"
+
+    # Exercise the real projection and gather dispatch with a CPU GEMM and
+    # the other TP rank's output supplied by the unsharded reference.
+    features = torch.arange(3 * 48, dtype=torch.float32).view(3, 48)
+    expected = nn.functional.linear(features.to(weight.dtype), weight)
+
+    def gather(local):
+        shards = list(expected.chunk(2, dim=-1))
+        shards[rank] = local
+        return torch.cat(shards, dim=-1)
+
+    monkeypatch.setattr(
+        model.fc.quant_method, "apply", lambda layer, x, bias: nn.functional.linear(x, layer.weight, bias)
+    )
+    monkeypatch.setattr("vllm.model_executor.layers.linear.tensor_model_parallel_all_gather", gather)
+    draft = SimpleNamespace(model=model)
+    actual = dflash2.DFlash2Qwen3ForCausalLM.combine_hidden_states(draft, features)
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"tp": 1, "draft_tp": 1}, {"draft_tp": 1}, {"tp": 3, "draft_tp": 3}, {"quant": object()}, {"target": "other"}],
+)
+def test_mla_fc_keeps_replicated_weight(build_mla_fc, options):
+    model = build_mla_fc(**options)
+    assert isinstance(model.fc, dflash2.ReplicatedLinear)
+    assert model.fc.weight.shape == (8, 48)
+
+
+def test_mla_without_aux_skips_fc(build_mla_fc):
+    draft = SimpleNamespace(model=build_mla_fc(use_aux=False))
+    features = torch.randn(3, 8)
+    assert dflash2.DFlash2Qwen3ForCausalLM.combine_hidden_states(draft, features) is features
+
+
+@pytest.fixture
 def mla_context_model(monkeypatch):
     class TupleLinear(nn.Linear):
         def forward(self, x):

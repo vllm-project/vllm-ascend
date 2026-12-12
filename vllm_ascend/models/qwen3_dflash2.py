@@ -8,7 +8,7 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
@@ -379,6 +379,37 @@ class DFlash2Qwen3MLAModel(DFlash2Qwen3Model):
             ".kv_a_proj_with_mqa": (".fused_qkv_a_proj", 1),
         },
     )
+
+    def __init__(self, *, vllm_config: VllmConfig, start_layer_id: int = 0, prefix: str = "") -> None:
+        super().__init__(vllm_config=vllm_config, start_layer_id=start_layer_id, prefix=prefix)
+        if (
+            not self.use_aux_hidden_state
+            or self.quant_config is not None
+            or vllm_config.model_config.hf_config.model_type != "kimi_k31"
+        ):
+            return
+
+        spec = vllm_config.speculative_config
+        assert spec is not None
+        tp_size = get_tensor_model_parallel_world_size()
+        fc = self.fc
+        if tp_size == 1 or spec.draft_tensor_parallel_size != tp_size or fc.output_size % tp_size:
+            return
+
+        # The parent allocates a replicated FC before checkpoint loading. Release
+        # its full weight now, even if the layer's custom op retains a reference.
+        del fc.weight
+        # Every rank has the same target features. Shard output channels and
+        # restore the full hidden state before RMSNorm and context KV projection.
+        self.fc = ColumnParallelLinear(
+            fc.input_size,
+            fc.output_size,
+            bias=False,
+            params_dtype=fc.params_dtype,
+            prefix=fc.prefix,
+            gather_output=True,
+            return_bias=False,
+        )
 
     def _build_fused_kv_buffers(self) -> None:
         """The MLA writer uses the loaded per-layer projections directly."""
