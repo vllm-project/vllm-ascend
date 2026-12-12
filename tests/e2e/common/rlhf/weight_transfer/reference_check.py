@@ -84,6 +84,10 @@ def live_update_serve_args(
 ) -> list[str]:
     """A lane that starts from dummy weights and receives W over ``backend``."""
     return [
+        "--tokenizer",
+        case.model,
+        "--served-model-name",
+        case.model,
         "--load-format",
         "dummy",
         "--weight-transfer-config",
@@ -302,14 +306,6 @@ def weight_transfer_servers(
             gpu_memory_utilization=gpu_memory_utilization,
             tensor_parallel_size=tensor_parallel_size,
         )
-        if model_directory is not None:
-            serve_args = [
-                "--tokenizer",
-                case.model,
-                "--served-model-name",
-                case.model,
-                *serve_args,
-            ]
         server = stack.enter_context(
             rlhf_server(
                 model_directory if model_directory is not None else case.model,
