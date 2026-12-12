@@ -40,7 +40,8 @@ def npu_add_rms_norm_bias_golden(input_x1, input_x2, input_gamma, input_beta, ke
     n = xlength - gammaLength
     gammaSize = np.multiply.reduce(np.array(ori_gamma_shape))
     input_gamma = input_gamma.reshape(gammaSize)
-    input_beta = input_beta.reshape(gammaSize)
+    if input_beta is not None:
+        input_beta = input_beta.reshape(gammaSize)
     x1_shape = ori_x_shape[0:n] + input_gamma.shape
     input_x1 = input_x1.reshape(x1_shape)
     input_x2 = input_x2.reshape(x1_shape)
@@ -67,14 +68,17 @@ def npu_add_rms_norm_bias_golden(input_x1, input_x2, input_gamma, input_beta, ke
     if kernelType == 1:
         result_mid_ori = result_mid.to(oriType)
         y_array = result_mid_ori * input_gamma.to(oriType)
-        y_array = y_array + input_beta.to(oriType)
+        if input_beta is not None:
+            y_array = y_array + input_beta.to(oriType)
     elif kernelType == 2:
         result_mid_ori = result_mid.to(oriType)
         y_array = result_mid_ori.to(torchType32) * input_gamma.to(torchType32)
-        y_array = y_array + input_beta.to(torchType32)
+        if input_beta is not None:
+            y_array = y_array + input_beta.to(torchType32)
     else:
         y_array = result_mid.to(torchType32) * input_gamma.to(torchType32)
-        y_array = y_array + input_beta.to(torchType32)
+        if input_beta is not None:
+            y_array = y_array + input_beta.to(torchType32)
     rstdOut = rstd.reshape(rstdShape).to(torchType32)
     yOut = y_array.reshape(ori_x_shape).to(oriType)
     xOut = x_fp32.reshape(ori_x_shape).to(oriType)
@@ -143,6 +147,67 @@ def test_quant_fpx_linear(row: int, col: int, dtype, atol, rtol, kernelType):
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Legacy AddRmsNormBias reference targets A2/A3; A5 has a separate reference",
+)
+@pytest.mark.parametrize(
+    "shape,dtype,has_beta,atol,rtol,kernelType",
+    [
+        # MODE_MULTI_N -> MODE_NORMAL fallback with and without beta (beta=True previously overflowed 192 KiB UB).
+        ((64, 10240), torch.float16, True, 2e-3, 2e-3, 1),
+        ((64, 11264), torch.float16, True, 2e-3, 2e-3, 1),
+        ((64, 11264), torch.float16, False, 2e-3, 2e-3, 1),
+        # MODE_SPLIT_D FP32 with beta: exact new max tile (8032) and previous UB OOM shape (8096).
+        ((64, 16064), torch.float32, True, 5e-4, 5e-4, 3),
+        ((64, 16192), torch.float32, True, 5e-4, 5e-4, 3),
+        ((64, 16192), torch.float32, False, 5e-4, 5e-4, 3),
+    ],
+)
+@torch.inference_mode()
+def test_add_rms_norm_bias_a2_a3_tiling_regressions(shape, dtype, has_beta, atol, rtol, kernelType):
+    generator = torch.Generator(device="cpu").manual_seed(45)
+    col = shape[-1]
+    input_x1_tensor = (torch.rand(shape, generator=generator) * 9.0 + 1.0).to(dtype)
+    input_x2_tensor = (torch.rand(shape, generator=generator) * 9.0 + 1.0).to(dtype)
+    input_gamma_tensor = (torch.rand((col,), generator=generator) * 9.0 + 1.0).to(dtype)
+    grad_bias = (torch.rand((col,), generator=generator) * 9.0 + 1.0).to(dtype) if has_beta else None
+
+    y, rstd, x = torch.ops._C_ascend.npu_add_rms_norm_bias(
+        input_x1_tensor.npu(),
+        input_x2_tensor.npu(),
+        input_gamma_tensor.npu(),
+        grad_bias.npu() if grad_bias is not None else None,
+        EPSILON,
+    )
+    y_ref, rstd_ref, x_ref = npu_add_rms_norm_bias_golden(
+        input_x1_tensor, input_x2_tensor, input_gamma_tensor, grad_bias, kernelType, epsilon=EPSILON
+    )
+
+    torch.testing.assert_close(y.cpu(), y_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(rstd.cpu(), rstd_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(x.cpu(), x_ref, atol=atol, rtol=rtol)
+    gc.collect()
+    torch.npu.empty_cache()
+    torch.npu.reset_peak_memory_stats()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Legacy AddRmsNormBias reference targets A2/A3; A5 has a separate reference",
+)
+@pytest.mark.parametrize("epsilon", [-1.0, float("nan"), float("inf")])
+@torch.inference_mode()
+def test_add_rms_norm_bias_a2_a3_rejects_invalid_epsilon(epsilon):
+    columns = 256
+    x1 = torch.ones((4, columns), dtype=torch.float16, device="npu")
+    x2 = torch.zeros_like(x1)
+    gamma = torch.ones((columns,), dtype=torch.float16, device="npu")
+    beta = torch.zeros((columns,), dtype=torch.float16, device="npu")
+    with pytest.raises(RuntimeError):
+        torch.ops._C_ascend.npu_add_rms_norm_bias(x1, x2, gamma, beta, epsilon)
 
 
 @pytest.fixture(scope="module")
