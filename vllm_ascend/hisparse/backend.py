@@ -13,6 +13,8 @@ import torch
 from vllm.logger import logger
 from vllm.v1.hisparse.backend import HiSparseBackend
 
+from vllm_ascend.utils import vllm_version_is
+
 if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -38,7 +40,7 @@ def _allocate_resolver_workspace(runtime: HiSparseRuntime):
 
     return ResolverWorkspace(
         max_rows=runtime.max_swap_rows,
-        hot_size=runtime.region_stride,
+        hot_size=runtime.region_stride if vllm_version_is("0.34.0") else runtime.hot_buffer_stride,
         max_union_rows=runtime.max_union_rows,
         device=runtime.device,
         max_topk=runtime.index_group.shared_topk.device_topk_rows.shape[1],
@@ -208,10 +210,13 @@ class AscendHiSparseBackend(HiSparseBackend):
     def is_current_stream_capturing(self) -> bool:
         return torch.npu.is_current_stream_capturing()
 
-    def gather_resident_rows(self, source: torch.Tensor, destination: torch.Tensor, row_ids: torch.Tensor) -> None:
+    def gather_device_rows(self, source: torch.Tensor, destination: torch.Tensor, row_ids: torch.Tensor) -> None:
         from .cache_ops import gather_resident_rows
 
         gather_resident_rows(source, destination, row_ids)
+
+    if vllm_version_is("0.34.0"):
+        gather_resident_rows = gather_device_rows
 
     def swap_blocks_batch(self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor) -> None:
         if self._failed_dma_batches:

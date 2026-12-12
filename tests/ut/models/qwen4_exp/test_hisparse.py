@@ -9,6 +9,7 @@ from vllm_ascend.models.qwen4_exp import hisparse
 from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
 from vllm_ascend.models.qwen4_exp.model_state import AscendMambaHybridModelState, AscendQwen4ExpModelState
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSAMetadataBuilder, AscendQwen4ExpQSAAttention
+from vllm_ascend.utils import vllm_version_is
 
 
 def test_model_state_binds_dense_draft_hisparse_cache_before_parent_init(monkeypatch):
@@ -119,7 +120,8 @@ def test_bind_uses_layer_views_and_skips_connector_only_allocations(monkeypatch)
     unbound = IndexerCache((2, 1, 32, 8))
     unbound.kv_cache = None
     context = {"indexer": indexer, "recurrent": recurrent, "unbound": unbound}
-    hisparse.bind_qsa_hisparse_kv_caches(context, [*context, "attention.hisparse_resident"])
+    device_layer = "attention.hisparse_resident" if vllm_version_is("0.34.0") else "attention.hisparse_device"
+    hisparse.bind_qsa_hisparse_kv_caches(context, [*context, device_layer])
 
     indexer.bind_kv_cache.assert_called_once_with(indexer.kv_cache)
     recurrent.bind_kv_cache.assert_called_once_with(recurrent.kv_cache)
@@ -156,7 +158,8 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch):
     slots = torch.arange(3)
     cache.write_target.return_value = resident, slots, slots.numel()
     physical = torch.tensor([[8, 9, 10, 11, 16, 17, 18]], dtype=torch.int32)
-    cache.swap_in.return_value = physical
+    resolve = cache.swap_in if vllm_version_is("0.34.0") else cache.resolve_residency
+    resolve.return_value = physical
     group = Mock(logical_topk_indices=torch.empty(1, 7, dtype=torch.int32))
     group.stage_prefill_rows.return_value = resident.expand(table.numel(), -1, -1), table, prefill_requests
     layer = SimpleNamespace(
@@ -185,9 +188,10 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch):
 
     store.assert_called_once()
     cache.finish_kv_update.assert_called_once_with()
-    cache.swap_in.assert_called_once()
+    resolve = cache.swap_in if vllm_version_is("0.34.0") else cache.resolve_residency
+    resolve.assert_called_once()
     torch.testing.assert_close(
-        cache.swap_in.call_args.kwargs["logical_topk_indices"], torch.arange(7, dtype=torch.int32)[None, :]
+        resolve.call_args.kwargs["logical_topk_indices"], torch.arange(7, dtype=torch.int32)[None, :]
     )
     attend_decode.assert_called_once()
     torch.testing.assert_close(attend_decode.call_args.args[2], physical)
@@ -227,4 +231,5 @@ def test_decode_skips_kv_store_when_no_rows_are_written(monkeypatch):
     hisparse.run_qsa_hisparse(layer, metadata, None, selected, query, query, query, torch.empty_like(query))
 
     store.assert_not_called()
-    cache.swap_in.assert_called_once()
+    resolve = cache.swap_in if vllm_version_is("0.34.0") else cache.resolve_residency
+    resolve.assert_called_once()
