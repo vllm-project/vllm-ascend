@@ -429,6 +429,43 @@ def test_categorical_sample_logits_cache(per_token_col, dtype, is_drafting):
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
+@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
+def test_categorical_sample_markov_bias_matches_adding_first(dtype):
+    """DSpark's strided step view and dense bias must give identical ids and cached logits."""
+    torch.manual_seed(6)
+    num_tokens, vocab_size = 32, 8192 + 113
+    logits = torch.randn(num_tokens, 3, vocab_size, dtype=dtype, device=DEVICE)[:, 1]
+    bias = torch.randn(num_tokens, vocab_size, dtype=dtype, device=DEVICE)
+    # Rounding to the input dtype makes the two coarse-block maxima tie.
+    logits[0] = float("-inf")
+    logits[0, 0] = logits[0, -1] = 1.0
+    bias[0, 0] = 0.0
+    bias[0, -1] = torch.finfo(dtype).eps / 4
+    temperature = torch.full((num_tokens,), 0.8, device=DEVICE)
+    temperature[0] = 0.0
+    seed, pos = _seed_and_pos(num_tokens, num_tokens)
+    kwargs = dict(
+        expanded_idx_mapping=torch.arange(num_tokens, dtype=torch.int32, device=DEVICE),
+        temperature=temperature,
+        seed=seed,
+        pos=pos,
+        apply_temperature=True,
+        is_drafting=True,
+        logits_cache_col=torch.tensor(1, dtype=torch.int32, device=DEVICE),
+    )
+    cache = torch.zeros(num_tokens, 2, vocab_size, dtype=dtype, device=DEVICE)
+    expected_cache = torch.zeros_like(cache)
+    expected = categorical_sample(logits + bias, logits_cache=expected_cache, **kwargs)
+    sampled = categorical_sample(logits, bias=bias, logits_cache=cache, **kwargs)
+
+    torch.testing.assert_close(sampled, expected, rtol=0, atol=0)
+    torch.testing.assert_close(cache, expected_cache, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 def test_categorical_sample_padding_mapping_does_not_write_cache():
     """CUDAGraph padding request index -1 must not write logits_cache."""
     torch.manual_seed(5)

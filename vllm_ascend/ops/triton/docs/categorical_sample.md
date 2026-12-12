@@ -4,7 +4,8 @@
 
 - **Function**: Samples one token per input row from the categorical distribution represented by `logits`. It is used as the Ascend NPU replacement for vLLM `gumbel_sample`: `temperature == 0` performs greedy argmax; non-zero temperature performs random categorical sampling. The implementation keeps the existing sampling interface, including optional raw-logit caching for speculative decoding.
 - **Formula**:
-    - Let the effective logit for token `i` be `x_i = logits_i / temperature` when `apply_temperature=True` and `temperature != 0`, otherwise `x_i = logits_i`.
+    - With a DSpark Markov bias, both stages compute `z_i = cast(logits_i + bias_i, logits.dtype)` using FP32 addition. Without a bias, `z_i = logits_i`. The draft cache stores `z_i`.
+    - The effective logit is `x_i = z_i / temperature` when `apply_temperature=True` and `temperature != 0`. Otherwise, `x_i = z_i`.
     - Greedy mode (`temperature == 0`): `sample = argmax_i x_i`.
     - Random mode (`temperature != 0`): `P(sample=i) = exp(x_i) / sum_j exp(x_j)`.
     - For numerical stability, each coarse block `b` uses `m_b = max_{i in b} x_i` and `S_b = sum_{i in b} exp(x_i - m_b)`. With `M = max_b m_b`, the global block mass is `W_b = S_b * exp(m_b - M)`.
@@ -13,32 +14,30 @@
   1. Split each vocabulary row into 8192-element coarse blocks. Flatten `(token, coarse_block)` tasks and distribute them across at most the available Vector Cores.
   2. `_categorical_prepare_mass_kernel` loads each coarse block, optionally stores raw pre-temperature logits into `logits_cache`, applies temperature when requested, computes the block max/argmax, and computes probability masses. Each 8192-element block is further reduced into eight 1024-element fine-block masses.
   3. `_categorical_sample_kernel` processes token rows across at most the available Vector Cores. For random rows, it uses the prepared block masses to select one 8192-element coarse block, then uses the eight prepared fine-block masses to select one 1024-element fine block.
-  4. Reload only the selected 1024 logits, apply the same temperature rule, compute the token masses and cumulative sum, and return the token whose cumulative mass crosses the propagated threshold.
+  4. Reload only the selected 1024 logits and their optional bias, apply the same rounding and temperature rules, compute the token masses and cumulative sum, and return the token whose cumulative mass crosses the propagated threshold.
   5. For greedy rows, use the prepared block maxima/argmax metadata to return the global argmax.
 - **Supported modes**: Atlas A2, Atlas A3, and Ascend 950
 
 ## Parameters
 
-> [!NOTE]
-> All parameters are required.
-
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `logits` | Input | Logits with shape `[num_tokens, vocab_size]`; vocabulary dimension must be contiguous | fp32 / bf16 | ND |
+| `logits` | Input | Logits with shape `[num_tokens, vocab_size]` and contiguous vocabulary dimension | fp32 / fp16 / bf16 | ND |
+| `bias` | Input | Optional DSpark Markov bias with the same shape and dtype as `logits` and contiguous vocabulary dimension. Its row stride can differ from that of `logits`. | fp32 / fp16 / bf16 | ND |
 | `expanded_idx_mapping` | Input | Maps each token row to a request-state index, shape `[num_tokens]` | int32 | ND |
 | `temperature` | Input | Per-request temperature, shape `[max_num_reqs]`; `0` selects greedy mode | fp32 | ND |
 | `seed` | Input | Per-request stateless RNG seed, shape `[max_num_reqs]` | int64 | ND |
 | `pos` | Input | Per-token RNG position, shape `[num_tokens]`; converted to int32 inside the Triton sampling kernel | int32 / int64 | ND |
 | `apply_temperature` | Attribute | If `True`, non-zero-temperature rows use `logits / temperature`; if `False`, logits are sampled as provided | bool | scalar |
 | `is_drafting` | Attribute | If `True`, adds a fixed RNG-position salt to keep the optional drafting stream separate | bool | scalar |
-| `logits_cache` | Input/Output | Optional cache buffer `[max_num_reqs, num_cols, cache_vocab_size]`; stores raw logits before temperature scaling | fp32 / bf16 | ND |
+| `logits_cache` | Input/Output | Optional cache buffer `[max_num_reqs, num_cols, cache_vocab_size]` storing logits after any bias addition and before temperature scaling | fp32 / fp16 / bf16 | ND |
 | `logits_cache_col` | Input | Optional cache-column selector; either a scalar or shape `[num_tokens]` | int32 | scalar / ND |
 | `use_fp64` | Attribute | Compatibility argument; must be `False` on this NPU implementation | bool | scalar |
 | `sampled_token_ids` | Output | Sampled token ID for each input row, shape `[num_tokens]` | int64 | ND |
 
 ## Constraints
 
-- `logits` must be rank 2 with shape `[num_tokens, vocab_size]`, `vocab_size > 0`, and `logits.stride(-1) == 1`. The current single-operator tests cover fp32 and bf16.
+- `logits` must be rank 2 with shape `[num_tokens, vocab_size]`, `vocab_size > 0`, and `logits.stride(-1) == 1`.
 - `expanded_idx_mapping.shape == [num_tokens]`; valid rows index `temperature` and `seed` by request state. A negative mapping is treated as an invalid/padded request by the kernel and must not be used to write `logits_cache`.
 - `temperature.shape[0]` and `seed.shape[0]` must cover every non-negative request index referenced by `expanded_idx_mapping`. Temperature values are expected to be non-negative.
 - `temperature == 0` is greedy mode. For non-zero temperature, random sampling is categorical. `apply_temperature=False` means the caller has already applied any required temperature scaling.
@@ -62,6 +61,8 @@
     - FP64/fixed-point sampling is not added by this operator; `use_fp64=True` remains unsupported on NPU.
 
 ## Test Cases
+
+The DSpark case compares sampled IDs and cached logits exactly against sampling from `logits + bias` with the same seed and positions. It covers a strided draft step, a partial final block, and a near tie that rounds to a tie in FP16 and BF16.
 
 The single-operator tests use the long-vocabulary inference shape `vocab_size=151936`, which is not divisible by either the 8192 coarse block or the 1024 fine block and therefore covers hierarchy-tail masking. Batch/token counts include `1`, `16`, and `64`, matching the operator's long-vocabulary performance validation range. Greedy and cache results are checked bit-exact. Random sampling cannot be validated by exact token equality against Gumbel-Max because the RNG consumption pattern is intentionally different; the tests instead cover deterministic replay, mixed greedy/random rows, exact single-support sampling across hierarchy boundaries, temperature-scaling equivalence, cache semantics, and an equal-mass finite-support distribution sanity check.
 
