@@ -234,9 +234,8 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         input_ids_are_local: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         fused_supported = self.is_fused_supported(router_logits)
-        # TODO: Revisit this one-time cache if router_logits.shape[-1] changes
-        # across calls: fused_supported is shape-dependent, but the cached
-        # gating-map decision is not recomputed after the first call.
+        # The expert count and group layout are fixed for this router, so
+        # changes in the token count do not affect the cached gating-map choice.
         if self._use_gating_top_k_with_map is None:
             self._use_gating_top_k_with_map = fused_supported and self._can_fuse_gating_map()
         if self.bias_vl is None and not fused_supported:
