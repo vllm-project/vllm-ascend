@@ -35,17 +35,23 @@ def triton_rms_kernel(
     offset_d = tl.arange(0, DIM)
 
     for row_start in tl.range(start_batch, end_batch, BLOCK_M):
-        offset_row = row_start + tl.arange(0, BLOCK_M)
-        mask_r = offset_row < total_batch
+        row_base = row_start.to(tl.int64) * hidden_state_stride_bs
+        offset_row = tl.arange(0, BLOCK_M)
+        mask_r = (row_start + offset_row) < total_batch
         mask_row = mask_r[:, None]
         offset_hidden = offset_row[:, None] * hidden_state_stride_bs + offset_d[None, :]
 
-        x = tl.load(hidden_state_ptr + offset_hidden, mask=mask_row)
+        x = tl.load(hidden_state_ptr + row_base + offset_hidden, mask=mask_row, other=0.0)
+        x_f32 = x.to(tl.float32)
 
-        variance = tl.sum(x * x, axis=-1) / DIM
-        output = x * tl.rsqrt(variance[:, None] + variance_epsilon)
+        variance = tl.sum(x_f32 * x_f32, axis=-1) / DIM
+        output = x_f32 * tl.rsqrt(variance[:, None] + variance_epsilon)
 
-        tl.store(norm_output_ptr + offset_hidden, output, mask=mask_row)
+        tl.store(
+            norm_output_ptr + row_base + offset_hidden,
+            output.to(norm_output_ptr.dtype.element_ty),
+            mask=mask_row,
+        )
 
 
 def _rms_row_block_size(dim: int, dtype: torch.dtype) -> int:
