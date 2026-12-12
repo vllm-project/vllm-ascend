@@ -1,0 +1,13 @@
+test_name: Kimi-K3.1-Pro-W4A8-E256-A3-1P1D-APC-Performance
+dp_load_balancing: external
+num_nodes: 2
+pd_apc:
+  base_config: Kimi-K3.1-Pro-W4A8-E256-A3-1P1D.yaml
+  scenario: performance
+  performance_args:
+    mode: calibrate
+    input_tokens: 16384
+    prefix_tokens: 13824
+    output_tokens: 128
+    concurrency: 4
+    request_count: 128
