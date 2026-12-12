@@ -2126,7 +2126,7 @@ def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool, reuse_offse
     builder._global_metadata_builder = SimpleNamespace(
         build=MagicMock(),
     )
-    shared_local_metadata = {"local": True}
+    shared_local_metadata: dict[str, object] = {"local": True}
     if reuse_offsets:
         builder._use_specialized_metadata = MagicMock(return_value=True)
         shared_local_metadata["pcp_local_offsets"] = (expected_query_start_loc, expected_query_start_loc.clone())
