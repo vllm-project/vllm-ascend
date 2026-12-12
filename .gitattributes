@@ -1,0 +1,2 @@
+# Unified-diff context for an empty source line is one literal space.
+tools/diagnostics/*.patch whitespace=-blank-at-eol

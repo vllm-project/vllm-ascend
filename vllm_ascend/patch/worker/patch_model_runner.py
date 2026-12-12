@@ -4,11 +4,13 @@
 from contextlib import AbstractContextManager
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.observability.kv_pipeline_diagnostics import phase, trace_cpu_all_reduce
 from vllm_ascend.utils import pad_num_tokens
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
@@ -32,7 +34,8 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
             vllm_config,
             get_ascend_config().enable_shared_expert_dp,
         )
-    return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
+    with phase("dp_dispatch", num_reqs=num_reqs, num_tokens=num_tokens, uniform_token_count=uniform_token_count):
+        return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
 
 
 # Adapted from vLLM ced6857afa GPUModelRunner.initialize_kv_cache.
@@ -247,5 +250,10 @@ def initialize_kv_cache(
 upstream.copy_kv_cache_blocks_inplace = copy_kv_cache_blocks_inplace
 
 upstream.dispatch_cg_and_sync_dp = dispatch_cg_and_sync_dp
+
+# Diagnostic-only CPU wrapper; no new collective and no device Tensor reads.
+# Remove after the Store/save skew investigation; inactive outside an armed trace.
+if hasattr(GroupCoordinator, "cpu_all_reduce_"):
+    GroupCoordinator.cpu_all_reduce_ = trace_cpu_all_reduce(GroupCoordinator.cpu_all_reduce_)
 
 upstream.GPUModelRunner.initialize_kv_cache = initialize_kv_cache

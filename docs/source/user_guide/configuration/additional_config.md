@@ -463,3 +463,16 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## KV pipeline diagnostics
+
+`kv_pipeline_diagnostics` is an opt-in, temporary CPU diagnostic for the MRV2 whole-block AscendStore path. It correlates external lookup, save batches, readiness waits, backend I/O and existing DP padding coordination. It does not add device synchronization or collectives and is not a performance optimization. See [Scheduler admission and KV pipeline diagnostics](../feature_guide/kv_pipeline_diagnostics.md).
+
+| Name | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `output_dir` | `str` or `null` | `null` | Disabled when unset. With a directory configured, creating its `ENABLE` file arms recording. Remove the file to stop new root spans. |
+| `scheduler_admission` | `bool` | `true` | Capture admission snapshots and branch reasons when an output directory is configured. Ordinary Core branches require the paired source probes. |
+| `scheduler_interval_ms` | positive `int` | `1000` | Scheduler summary interval in milliseconds; step snapshots are recorded separately. |
+| `max_events` | positive `int` | `20000` | Per-process event budget. Full queues or exhausted budgets drop records and report loss rather than block execution. |
+
+The typed sub-config is declared on `AscendConfig`. Background file I/O and bounded queues reduce tracing disturbance but do not establish zero Host overhead. Compare with tracing disabled before interpreting performance changes.

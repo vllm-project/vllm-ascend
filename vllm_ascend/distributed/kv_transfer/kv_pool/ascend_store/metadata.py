@@ -1403,6 +1403,8 @@ class AscendConnectorMetadata(KVConnectorMetadata):
         self.cancelled_load_req_ids = cancelled_load_req_ids if cancelled_load_req_ids is not None else set()
         self.scheduler_gva_read_lease: SchedulerGvaReadLease | None = None
         self.snapshot_batch_id: str | None = None
+        # Observational dispatch identity; never used for cache or scheduling decisions.
+        self.pipeline_diag_step: str | None = None
 
     def add_request(self, req_meta: ReqMeta) -> None:
         """Add a request to the metadata."""
