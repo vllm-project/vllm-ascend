@@ -1,0 +1,135 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+# Ascend-owned Qwen3-Reranker-4B recipe (Atlas 800 A3, single NPU).
+# Split from the former multi-size Qwen3-Reranker entry per review on
+# vllm-project/vllm-ascend#23894. Complements historical
+# recipes/models/Qwen/Qwen3-Reranker-0.6B.yaml (v0.23.0rc1 pin).
+meta:
+  title: "Qwen3-Reranker-4B (Ascend)"
+  slug: "qwen3-reranker-4b"
+  provider: "Qwen"
+  description: "Qwen3-Reranker-4B on Ascend with pooling runner and /v1/rerank, verified on Atlas 800 A3 (single NPU, v0.23.0-a3)."
+  date_added: "2026-11-04"
+  date_updated: "2026-12-09"
+  tasks:
+    - embedding
+  related_recipes:
+    - "qwen3-reranker-0.6b"
+    - "qwen3-reranker-8b"
+  performance_headline: "A3 single-NPU Qwen3-Reranker-4B with pooling runner and /v1/rerank"
+  default_hardware: ascend_910c
+  hardware:
+    ascend_910c: verified
+
+model:
+  model_id: "Qwen/Qwen3-Reranker-4B"
+  min_vllm_version: "0.23.0"
+  install:
+    docker:
+      command: "docker pull quay.io/ascend/vllm-ascend:v0.23.0-a3"
+      note: "Official Ascend A3 image used for lab verification. Qwen3-Reranker is discontinued in vLLM Ascend v0.30.0 and later."
+    pip: false
+  architecture: dense
+  parameter_count: "4B"
+  active_parameters: "4B"
+  context_length: 40960
+  base_args:
+    - "--runner"
+    - "pooling"
+    - "--hf-overrides"
+    - '{"architectures":["Qwen3ForSequenceClassification"],"classifier_from_token":["no","yes"],"is_original_qwen3_reranker":true}'
+    - "--dtype"
+    - "bfloat16"
+    - "--max-model-len"
+    - "8192"
+    - "--port"
+    - "8000"
+  base_env:
+    ASCEND_RT_VISIBLE_DEVICES: "0"
+    OMP_PROC_BIND: "false"
+    OMP_NUM_THREADS: "1"
+    PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+
+variants:
+  default:
+    precision: bf16
+    vram_minimum_gb: 10
+    description: "BF16 Qwen3-Reranker-4B, single NPU, Atlas 800 A3 (verified)"
+    supported_hardware: [ascend_910c]
+    hardware_overrides:
+      ascend_910c:
+        docker_image: "quay.io/ascend/vllm-ascend:v0.23.0-a3"
+        docker_serve_command: "vllm serve"
+
+compatible_strategies:
+  - single_node_tp
+
+strategy_overrides:
+  single_node_tp:
+    tp: 1
+
+guide: |
+  ## Overview
+
+context_length reflects the model card (40k). The launch defaults to
+--max-model-len 8192 for A3 single-NPU headroom; raise toward 40960 only
+if VRAM allows.
+
+
+  Qwen3-Reranker-4B on Ascend Atlas 800 A3 with the pooling runner and
+  `/v1/rerank`. Verified on A3 single NPU (`TP=1`) with `v0.23.0-a3`:
+  `/v1/models` and `/v1/rerank` HTTP 200 with the official Instruct templates
+  (Beijing ≈0.99809, Gravity ≈5.58e-07).
+
+  Related size recipes: historical
+  [`Qwen3-Reranker-0.6B`](https://docs.vllm.ai/projects/ascend/en/latest/)
+  (v0.23.0rc1 pin) and `Qwen3-Reranker-8B`. Qwen3-Reranker is discontinued in
+  vLLM Ascend v0.30.0 and later.
+
+  ## Launch (A3 single NPU)
+
+  The served model name defaults to the selected `model_id` (do not hard-code
+  a fixed `--served-model-name`).
+
+  ```bash
+  export ASCEND_RT_VISIBLE_DEVICES=0
+  export OMP_PROC_BIND=false
+  export OMP_NUM_THREADS=1
+  export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+
+  vllm serve Qwen/Qwen3-Reranker-4B \
+    --runner pooling \
+    --hf-overrides '{"architectures":["Qwen3ForSequenceClassification"],"classifier_from_token":["no","yes"],"is_original_qwen3_reranker":true}' \
+    --dtype bfloat16 \
+    --max-model-len 8192 \
+    --port 8000
+  ```
+
+  ## Smoke
+
+  Use the official Instruct templates (required for sharp scores):
+
+  ```bash
+  python3 - <<'PY'
+  import json, urllib.request
+  prefix = '<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be "yes" or "no".<|im_end|>\n<|im_start|>user\n'
+  suffix = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  instruction = "Given a web search query, retrieve relevant passages that answer the query"
+  query = "What is the capital of China?"
+  docs = [
+      "The capital of China is Beijing.",
+      "Gravity is a force that attracts two bodies towards each other. It gives weight to physical objects and is responsible for the movement of planets around the sun.",
+  ]
+  model = "Qwen/Qwen3-Reranker-4B"
+  body = {
+      "model": model,
+      "query": f"{prefix}<Instruct>: {instruction}\n<Query>: {query}\n",
+      "documents": [f"<Document>: {d}{suffix}" for d in docs],
+  }
+  req = urllib.request.Request(
+      "http://127.0.0.1:8000/v1/rerank",
+      data=json.dumps(body).encode(),
+      headers={"Content-Type": "application/json"},
+  )
+  print(urllib.request.urlopen(req).read().decode())
+  PY
+  ```
