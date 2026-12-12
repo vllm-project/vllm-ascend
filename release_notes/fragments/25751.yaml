@@ -2,7 +2,11 @@ pr: 25751
 entries:
   - category: config
     text: >-
-      Models on vLLM's Breakable ACLGraph default list, including DeepSeek V4 and
-      V4.1, now use Breakable ACLGraph on Ascend when
-      `VLLM_USE_BREAKABLE_CUDAGRAPH` is unset. Set
-      `VLLM_USE_BREAKABLE_CUDAGRAPH=0` to keep Breakable ACLGraph disabled.
+      Models on vLLM's Breakable ACLGraph default list now use Breakable ACLGraph
+      on Ascend when `VLLM_USE_BREAKABLE_CUDAGRAPH` is unset.
+      Set `VLLM_USE_BREAKABLE_CUDAGRAPH=0` to disable Breakable ACLGraph.
+  - category: breaking
+    text: >-
+      DeepSeek V4 and V4.1 and their DSpark draft models no longer support
+      model-level `torch.compile` on Ascend, including when Breakable ACLGraph
+      is explicitly disabled.
