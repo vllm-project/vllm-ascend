@@ -784,7 +784,7 @@ def test_host_positions_after_rejection_or_chunk(
         "MambaHybridModelState": type("MambaHybridModelState", (), {}),
         "contextmanager": contextmanager,
     }
-    load_definitions("vllm_ascend/utils.py", {"is_deepseek_v41"}, namespace)
+    load_definitions("vllm_ascend/utils.py", {"is_deepseek_v4", "is_deepseek_v41"}, namespace)
     load_definitions(
         "vllm_ascend/worker/v2/model_runner.py",
         {"NPUModelRunner", "early_num_computed_tokens_copy"},

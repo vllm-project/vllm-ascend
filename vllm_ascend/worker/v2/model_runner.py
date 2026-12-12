@@ -124,6 +124,7 @@ from vllm_ascend.utils import (
     enable_sfa_dcp_sharded_indexer,
     get_pcp_profile_num_tokens,
     is_c8_mxfp_kv_quant,
+    is_deepseek_v4,
     is_deepseek_v41,
     lmhead_tp_enable,
     lmhead_tp_max_num_logits,
@@ -1483,7 +1484,7 @@ class NPUModelRunner(GPUModelRunner):
         if self.sync_spec_pp_cpu_counts:
             return False
 
-        if is_deepseek_v41(self.model_config.hf_config):
+        if is_deepseek_v4(self.model_config.hf_config) or is_deepseek_v41(self.model_config.hf_config):
             return True
 
         model_can_skip = getattr(getattr(self, "model_state", None), "can_skip_spec_cpu_length_sync", None)
