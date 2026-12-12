@@ -79,6 +79,44 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         result = self.config._detect_quant_type(weight, None, None)
         self.assertEqual(result, "W4A16")
 
+    def test_detect_packed_w8a16_compressed_tensors(self):
+        from compressed_tensors.quantization import QuantizationType
+
+        weight = MagicMock()
+        weight.num_bits = 8
+        weight.strategy = "channel"
+        weight.dynamic = False
+        weight.symmetric = True
+        weight.type = QuantizationType.INT
+
+        result = self.config._detect_quant_type(weight, None, "pack-quantized")
+        self.assertEqual(result, "W8A16")
+
+    def test_reject_unsupported_w8a16_variants(self):
+        from compressed_tensors.quantization import QuantizationType
+
+        valid = {
+            "num_bits": 8,
+            "strategy": "channel",
+            "dynamic": False,
+            "symmetric": True,
+            "type": QuantizationType.INT,
+        }
+        for attribute, value in (
+            ("num_bits", 4),
+            ("strategy", "group"),
+            ("dynamic", True),
+            ("symmetric", False),
+        ):
+            weight = MagicMock(**valid)
+            setattr(weight, attribute, value)
+            with self.subTest(attribute=attribute), self.assertRaises(NotImplementedError):
+                self.config._detect_quant_type(weight, None, "pack-quantized")
+
+        weight = MagicMock(**valid)
+        with self.assertRaises(NotImplementedError):
+            self.config._detect_quant_type(weight, None, "int-quantized")
+
     def test_detect_mxfp4_dynamic(self):
         weight = self._make_mx_quant(num_bits=4, dynamic=False)
         input_q = self._make_mx_quant(num_bits=4, dynamic=True)
