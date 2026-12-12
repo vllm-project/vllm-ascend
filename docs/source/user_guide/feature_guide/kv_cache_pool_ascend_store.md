@@ -504,6 +504,8 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     echo "vLLM started. Log file: log_mix.log"
     ```
 
+    Before running the warm-up example, [verify Mooncake registration](#verify-mooncake-registration-before-sending-requests).
+
     **Note:** For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, it is recommended to perform a warm-up phase before running actual performance benchmarks. Because HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections require a one-time overhead (4MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x the number of devices.
 
     ```shell
@@ -512,6 +514,15 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     ```
     
 The `kv_connector_extra_config` fields used in the scripts above are documented in [kv-transfer-config Common Parameters](#kv-transfer-config-common-parameters).
+
+#### Verify Mooncake registration before sending requests
+
+Wait for all vLLM instances to finish starting up. Before sending any requests, including warm-up and benchmark requests, check the periodic metrics in the `mooncake_master` log. Wait until both values reach their expected totals and remain stable across consecutive reports:
+
+- **`Mem Storage`**: Check the capacity **after** the slash in `used / capacity`. It should match the sum of the DRAM segments contributed by all workers or standalone clients. For example, eight workers contributing `30GB` each provide `240GB` in total.
+- **`Clients`**: Check the expected number of active Mooncake clients connected to this master. This equals the NPU count only when each NPU runs one client and no other clients connect to the master.
+
+In PD disaggregation, check both prefill and decode instances. If a decode worker is still allocating memory when it starts receiving KV cache, the transfer can time out and leave the service unresponsive.
 
 #### Step 5: MooncakeStore SSD Offload (Embedded Real Client Mode)
 
