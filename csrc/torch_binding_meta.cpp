@@ -62,6 +62,26 @@ void sgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Te
                       int64_t) {}
 #endif
 
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+void gdn_recoverssm_compact_meta(
+    at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &, int64_t, int64_t,
+    int64_t, bool) {}
+
+void gdn_recoverssm_step_meta_meta(
+    const at::Tensor &, const at::Tensor &, at::Tensor &, int64_t, int64_t, int64_t) {}
+
+void gdn_recoverssm_verify_bf16_meta(
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, const at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &,
+    const at::Tensor &, const at::Tensor &, at::Tensor &, at::Tensor &, const at::Tensor &,
+    const at::Tensor &, double, bool, int64_t) {}
+
+void gdn_recoverssm_commit_bf16_meta(
+    at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, bool) {}
+#endif
+
 void device_print_meta(c10::string_view msg)
 {
     (void)msg;
@@ -1708,6 +1728,11 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
+    // GDN RecoverSSM pure AscendC kernels
+    ops.impl("gdn_recoverssm_compact", &vllm_ascend::meta::gdn_recoverssm_compact_meta);
+    ops.impl("gdn_recoverssm_step_meta", &vllm_ascend::meta::gdn_recoverssm_step_meta_meta);
+    ops.impl("gdn_recoverssm_verify_bf16", &vllm_ascend::meta::gdn_recoverssm_verify_bf16_meta);
+    ops.impl("gdn_recoverssm_commit_bf16", &vllm_ascend::meta::gdn_recoverssm_commit_bf16_meta);
 #endif
     // grouped_matmul_swiglu_quant_weight_nz meta implementation
     ops.impl("grouped_matmul_swiglu_quant_weight_nz", &vllm_ascend::meta::grouped_matmul_swiglu_quant);

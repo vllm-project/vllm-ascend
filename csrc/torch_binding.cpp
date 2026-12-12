@@ -725,6 +725,95 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
 }
 #endif
 
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+namespace {
+constexpr int64_t kRecoverSSMMaxRows = 256;
+constexpr int64_t kRecoverSSMMaxHeads = 32;
+constexpr uint32_t kRecoverSSMVectorCores = 48;
+
+int64_t RecoverSSMRows(const at::Tensor &indices)
+{
+    TORCH_CHECK(indices.numel() <= kRecoverSSMMaxRows, "RecoverSSM supports up to ", kRecoverSSMMaxRows, " rows");
+    return indices.numel();
+}
+
+// Resolve pointers before enqueueing so the handler captures only launch arguments.
+template <typename Kernel, typename... Args>
+void LaunchRecoverSSM(const char* name, Kernel kernel, Args... args)
+{
+    auto stream = c10_npu::getCurrentNPUStream().stream();
+    at_npu::native::OpCommand cmd;
+    cmd.Name(name);
+    cmd.SetCustomHandler([=]() -> int {
+        kernel(stream, args...);
+        return 0;
+    });
+    cmd.Run();
+}
+}  // namespace
+
+void gdn_recoverssm_compact(
+    at::Tensor &conv_state_ref,
+    const at::Tensor &base_addr, const at::Tensor &block_strides, const at::Tensor &token_strides,
+    const at::Tensor &source, const at::Tensor &counts, const at::Tensor &finals,
+    const at::Tensor &boundaries, const at::Tensor &lengths,
+    int64_t null_page, int64_t history, int64_t tile, bool align)
+{
+    TORCH_CHECK(source.scalar_type() == torch::kInt32 || source.scalar_type() == torch::kInt64,
+                "gdn_recoverssm_compact: source must be int32 or int64");
+    LaunchRecoverSSM("gdn_recoverssm_compact", gdn_recoverssm_compact_impl,
+        base_addr.data_ptr(), block_strides.data_ptr(), token_strides.data_ptr(), source.data_ptr(),
+        counts.data_ptr(), finals.data_ptr(), boundaries.data_ptr(), lengths.data_ptr(),
+        RecoverSSMRows(source), base_addr.numel(), source.stride(0), null_page, conv_state_ref.size(1),
+        history, tile, align, source.scalar_type() == torch::kInt64, kRecoverSSMVectorCores);
+}
+
+void gdn_recoverssm_step_meta(
+    const at::Tensor &starts, const at::Tensor &slots, at::Tensor &meta,
+    int64_t tokens, int64_t pages, int64_t page_rows)
+{
+    LaunchRecoverSSM("gdn_recoverssm_step_meta", gdn_recoverssm_step_meta_impl,
+        starts.data_ptr<int32_t>(), slots.data_ptr<int32_t>(), meta.data_ptr<int32_t>(), tokens,
+        RecoverSSMRows(slots), slots.stride(0), pages, page_rows);
+}
+
+void gdn_recoverssm_verify_bf16(
+    const at::Tensor &q, const at::Tensor &k, const at::Tensor &a, const at::Tensor &b,
+    const at::Tensor &alog, const at::Tensor &bias, const at::Tensor &meta,
+    at::Tensor &packed, at::Tensor &gates, at::Tensor &yws, at::Tensor &gws,
+    const at::Tensor &state, const at::Tensor &v, at::Tensor &replay, at::Tensor &output,
+    const at::Tensor &norm_z, const at::Tensor &norm_w, double norm_eps, bool prefetch_state, int64_t norm_mode)
+{
+    const auto heads = q.size(2);
+    const auto values = v.size(2);
+    TORCH_CHECK(heads > 0 && values <= kRecoverSSMMaxHeads && (values == 2 * heads || values == 3 * heads),
+                "Unsupported RecoverSSM heads: ", heads, ", ", values);
+    const auto ratio = values / heads;
+    LaunchRecoverSSM("gdn_recoverssm_verify_bf16_fused", gdn_recoverssm_verify_bf16_cube_impl,
+        q.data_ptr(), k.data_ptr(), a.data_ptr(), b.data_ptr(), alog.data_ptr<float>(), bias.data_ptr<float>(),
+        q.stride(1), k.stride(1), a.stride(0), b.stride(0),
+        state.data_ptr(), meta.data_ptr(), packed.data_ptr(), gates.data_ptr(), yws.data_ptr(), gws.data_ptr(),
+        v.data_ptr(), replay.data_ptr(), output.data_ptr(), norm_z.data_ptr(), norm_w.data_ptr(), state.size(0),
+        replay.stride(0), v.stride(1), static_cast<float>(norm_eps), heads, ratio, prefetch_state,
+        norm_mode, norm_w.scalar_type() == torch::kFloat32);
+}
+
+void gdn_recoverssm_commit_bf16(
+    at::Tensor &state, const at::Tensor &replay, const at::Tensor &table, const at::Tensor &src,
+    const at::Tensor &counts, const at::Tensor &finals, const at::Tensor &bounds, const at::Tensor &prefixes,
+    bool align)
+{
+    const auto num_v_heads = state.size(1);
+    (void)replay;
+    TORCH_CHECK(num_v_heads >= 1 && num_v_heads <= kRecoverSSMMaxHeads,
+                "gdn_recoverssm_commit_bf16: num_v_heads out of range: ", num_v_heads);
+    LaunchRecoverSSM("gdn_recoverssm_commit_bf16", gdn_recoverssm_commit_bf16_impl,
+        table.data_ptr(), src.data_ptr<int32_t>(), counts.data_ptr<int32_t>(), finals.data_ptr<int32_t>(),
+        bounds.data_ptr<int32_t>(), prefixes.data_ptr<int32_t>(), RecoverSSMRows(src), table.size(2),
+        src.stride(0), num_v_heads, align, kRecoverSSMVectorCores);
+}
+#endif
+
 std::tuple<at::Tensor, at::Tensor> npu_gemma_rms_norm(
     const at::Tensor& x,
     const at::Tensor& gamma,
@@ -3067,6 +3156,32 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "sgmv_expand(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y,"
         "            int slice_offset, int slice_size) -> ()");
     ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
+
+    ops.def(
+        "gdn_recoverssm_compact(Tensor! conv_state_ref, Tensor base_addr, Tensor block_strides,"
+        "                       Tensor token_strides, Tensor source, Tensor counts, Tensor finals,"
+        "                       Tensor boundaries, Tensor lengths, int null_page, int history,"
+        "                       int tile, bool align) -> ()");
+    ops.impl("gdn_recoverssm_compact", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_compact);
+
+    ops.def(
+        "gdn_recoverssm_step_meta(Tensor starts, Tensor slots, Tensor! meta, int tokens, int pages,"
+        "                         int page_rows) -> ()");
+    ops.impl("gdn_recoverssm_step_meta", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_step_meta);
+
+    ops.def(
+        "gdn_recoverssm_verify_bf16(Tensor q, Tensor k, Tensor a, Tensor b, Tensor alog, Tensor bias,"
+        "                           Tensor meta, Tensor! packed, Tensor! gates, Tensor! yws,"
+        "                           Tensor! gws, Tensor state, Tensor v, Tensor! replay,"
+        "                           Tensor! output, Tensor norm_z, Tensor norm_w, float norm_eps,"
+        "                           bool prefetch_state, int norm_mode) -> ()");
+    ops.impl("gdn_recoverssm_verify_bf16", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_verify_bf16);
+
+    ops.def(
+        "gdn_recoverssm_commit_bf16(Tensor! state, Tensor replay, Tensor table, Tensor src,"
+        "                           Tensor counts, Tensor finals, Tensor bounds, Tensor prefixes,"
+        "                           bool align) -> ()");
+    ops.impl("gdn_recoverssm_commit_bf16", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_commit_bf16);
 
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);
