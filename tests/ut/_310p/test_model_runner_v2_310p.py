@@ -12,6 +12,8 @@ import torch
 
 import vllm_ascend._310p.worker.v2.model_runner as model_runner_module
 from vllm_ascend._310p.worker.v2.model_runner import NPUModelRunner310V2
+from vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator import AscendMTPSpeculator310
+from vllm_ascend._310p.worker.v2.spec_utils import set_async_mtp_commit
 from vllm_ascend._310p.worker.v2.states import Ascend310PStagedWriteTensor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -98,6 +100,39 @@ def test_config_accepts_prefix_caching() -> None:
 
 def test_config_accepts_tensor_parallelism() -> None:
     NPUModelRunner310V2._validate_config(_make_vllm_config())
+
+
+def test_sample_tokens_clears_mirror_published_by_deferred_commit(monkeypatch):
+    runner = object.__new__(NPUModelRunner310V2)
+    speculator = object.__new__(AscendMTPSpeculator310)
+    speculator.use_dcp = False
+    speculator._last_num_rejected_cpu = torch.tensor([3])
+    runner.speculator = speculator
+    runner.num_speculative_steps = 1
+    runner.pp_handler = runner.pcp_manager = None
+    runner.model_state = SimpleNamespace(recoverssm=None)
+    runner.execute_model_state = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=1, num_tokens=2, idx_mapping_np=np.array([0])),
+        num_spec_tokens_to_schedule=1,
+    )
+    output = object()
+
+    def publish_rejections():
+        speculator._last_num_rejected_cpu = torch.tensor([1])
+
+    commit = Mock(side_effect=publish_rejections)
+
+    def sample_tokens(self, grammar_output):
+        assert self._async_mtp_eligible
+        assert self.speculator._last_num_rejected_cpu is None
+        # K=1 returns from propose without consuming the deferred callback.
+        set_async_mtp_commit(commit)
+        return output
+
+    monkeypatch.setattr(NPUModelRunner, "sample_tokens", sample_tokens)
+    assert runner.sample_tokens(None) is output
+    commit.assert_called_once_with()
+    assert speculator._last_num_rejected_cpu is None
 
 
 @pytest.mark.parametrize(
