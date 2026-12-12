@@ -173,3 +173,36 @@ def test_failed_snapshot_drain_keeps_policy_disabled(runner):
     with pytest.raises(RuntimeError, match="D2H failed"):
         runner.model_state.initialize_spec_cpu_length_sync(runner)
     assert runner.model_state.can_skip_spec_cpu_length_sync() is False
+
+
+def test_dflash2_requires_device_length_draft_and_supported_target(runner):
+    from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend, AscendFlashAttentionMetadataBuilder
+    from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
+
+    group = NS(
+        backend=AscendFlashAttentionBackend,
+        get_metadata_builder=lambda _: object.__new__(AscendFlashAttentionMetadataBuilder),
+    )
+    runner.attn_groups.append([group])
+    assert not policy.can_skip_qwen_cpu_length_sync(runner)
+    runner.speculator = object.__new__(AscendDFlash2Speculator)
+    runner.speculator.attn_groups = [[group]]
+    runner.speculator.supports_decode_metadata_update = True
+    runner.vllm_config = NS(kv_transfer_config=None)
+    runner.model_state.initialize_spec_cpu_length_sync(runner)
+    assert runner.model_state.can_skip_spec_cpu_length_sync() is True
+
+    runner.vllm_config.kv_transfer_config = object()
+    assert not policy.can_skip_qwen_cpu_length_sync(runner)
+    runner.vllm_config.kv_transfer_config = None
+    runner.speculator.supports_decode_metadata_update = False
+    assert not policy.can_skip_qwen_cpu_length_sync(runner)
+    runner.speculator.supports_decode_metadata_update = True
+    runner.speculator.attn_groups = [[group, runner.attn_groups[0][0]]]
+    assert not policy.can_skip_qwen_cpu_length_sync(runner)
+    runner.speculator.attn_groups = [[group]]
+    group.get_metadata_builder = lambda _: object()
+    assert not policy.can_skip_qwen_cpu_length_sync(runner)
+    group.get_metadata_builder = lambda _: object.__new__(AscendFlashAttentionMetadataBuilder)
+    runner.attn_groups = [[group]]
+    assert not policy.can_skip_qwen_cpu_length_sync(runner)
