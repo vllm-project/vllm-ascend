@@ -1258,22 +1258,20 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     # Chunk32 applies sigmoid internally.
                     output_raw_beta=use_chunk32,
                 )
-            use_fla_checkpoint = use_checkpoint_prefill and _fla_prefill_exports_checkpoints(
-                fla_gdn_prefill_op, ssm_state.dtype
-            )
             # The built-in fused operator is NPU-only. Keep CPU/unit-test
             # dispatch on the Triton-compatible path even when its availability
             # probe was cached globally.
             use_fused_chunk = (
                 fla_gdn_prefill_op is None
                 and supports_fused_prefill
-                and not use_checkpoint_prefill
                 and query_non_spec.device.type != "cpu"
                 and AscendGatedDeltaNetAttention._probe_fused_chunk()
             )
             # Wider caches and older FLA packages keep the Triton recurrence,
             # including batches that do not create a new checkpoint.
-            if use_checkpoint_prefill and not use_fla_checkpoint:
+            if use_checkpoint_prefill and not _fla_prefill_exports_checkpoints(
+                fla_gdn_prefill_op, ssm_state.dtype
+            ):
                 initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
                 core_attn_out_non_spec, last_recurrent_state = run_gdn_checkpoint_prefill(
                     self,
@@ -1293,7 +1291,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     prefill_state_indices,
                     prefill_has_initial_state,
                 )
-                checkpoint = attn_metadata.checkpoint if use_fla_checkpoint else None
+                # Reuse this prefill for checkpoint export. Ask for chunk states
+                # only when this batch has a checkpoint target.
+                prefill_checkpoint = attn_metadata.checkpoint if use_checkpoint_prefill else None
                 core_attn_out_non_spec, last_recurrent_state, *chunk_states = DeviceOperator.fla_gdn_prefill(
                     q=query_non_spec,
                     k=key_non_spec,
@@ -1304,9 +1304,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     scale=key_non_spec.shape[-1] ** -0.5,
                     prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
                     fused_fwd=fla_gdn_prefill_op,
-                    return_intermediate_states=checkpoint is not None,
+                    return_intermediate_states=prefill_checkpoint is not None,
                 )
-                if chunk_states:
+                if prefill_checkpoint is not None:
                     export_fla_checkpoint_states(
                         self, attn_metadata, raw_prefill_qkv, chunk_states[0], last_recurrent_state
                     )
