@@ -13,7 +13,8 @@
   plans. `HiSparseNPUOps` validates them and launches the kernels below on the
   current stream. Completion dependencies remain owned by the runtime/connector.
 - **Supported modes**: 950PR&950DT Products with the qualified CANN 9.2 stack.
-  A2/A3 use batched written-slot invalidation for small writes. Refill, layout and written-slot
+  A2/A3 use batched written-slot invalidation for small writes. A3 also supports
+  batched recycled-block invalidation. Refill, layout and written-slot
   invalidation have eager and ACLGraph test cases. Recycled-block invalidation
   runs outside capture and uses an initialization-time sentinel warmup.
 
@@ -152,16 +153,17 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 | `SOURCE_STRIDE`, `DEST_STRIDE` | Attribute | Physical page strides in bytes | Integer | Scalar |
 | `ROW_BYTES`, `BLOCK_ROWS`, `BLOCK_BYTES` | Attribute | Payload bytes and launch tiles | Integer | Scalar |
 
-### `_invalidate_recycled_groups`
+### `_invalidate_recycled_groups` and `_invalidate_recycled_groups_scalar`
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `tables` | Input | Pointers to nonoverlapping live group tag tables | INT64 | `[groups]` |
-| `blocks` | Input | Sorted recycled Host block IDs, padded by repeating the last ID | INT32 | `[BLOCK_COUNT]` |
+| `blocks` | Input | A5 binary search over sorted recycled Host block IDs, padded by repeating the last ID | INT32 | `[BLOCK_COUNT]` |
 | `state_indices` | Input | Live scheduler state indices; negative sentinel masks warmup | INT64 | Contiguous 1D |
 | Tables addressed by `tables` | Input/Output | Tags whose `tag // PAGE_ROWS` is recycled become `-1` | INT32 | Contiguous `[STATES, HOT]` |
 | `STATES`, `HOT`, `PAGE_ROWS` | Attribute | State count, Hot capacity and Host block rows | Integer | Scalar |
-| `BLOCK_COUNT`, `ITERATIONS`, `TILE` | Attribute | Eight-ID bucket, search iterations and tag scan tile | Integer | Scalar |
+| `BLOCK_COUNT`, `ITERATIONS`, `TILE` | Attribute | A5 bucket size and search iterations, both kernels use a tag scan tile | Integer | Scalar |
+| `b0` through `b7` | Input | A3 compares eight runtime IDs directly, without a block-ID tensor | INT32 | Scalars |
 
 ## Constraints
 
@@ -180,11 +182,11 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 - Resident gather follows Core's negative-ID-to-row-zero convention; it is not
   a skip convention. IDs above the source capacity leave staging unchanged.
   Source and destination must have matching row byte widths and separate storage.
-- Recycled invalidation supports the bound tables and stream on 950PR&950DT Products only. Its
+- Recycled invalidation supports the bound tables and stream on A3 and 950PR&950DT Products. Its
   initialization launch uses state `-1`, so no payload/tag memory is modified.
   Unsupported geometry, changed owners/stream, capture or disabled warmup retain
   the upstream worker path. Recycled block lists are deduplicated and split into
-  eight-ID buckets before launch.
+  eight-ID buckets before launch. A3 processes 2048 tags per program and A5 processes 256.
 - These operations do not change quantization or Attention arithmetic. Pure
   copies and tag updates are tested exactly (`rtol=0`, `atol=0`), including
   neighboring bytes, page gaps and invalid rows.
@@ -212,6 +214,7 @@ operator tests.
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse_invalidate_written_slots.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse_recycled_invalidate.py
 pytest -sv tests/ut/model_executor/warmup/test_hisparse_recycled_invalidate.py
 pytest -sv tests/ut/model_executor/warmup/test_hisparse_representatives.py
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse_representatives.py

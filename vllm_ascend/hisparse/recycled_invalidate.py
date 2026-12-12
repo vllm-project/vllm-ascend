@@ -10,11 +10,12 @@ from vllm.logger import logger
 from vllm.triton_utils import triton
 from vllm.utils.torch_utils import async_tensor_h2d
 
-from vllm_ascend.ops.triton.hisparse import _invalidate_recycled_groups
+from vllm_ascend.ops.triton.hisparse import _invalidate_recycled_groups, _invalidate_recycled_groups_scalar
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 _BLOCK_BUCKET = 8
 _TILE = 256
+_SCALAR_TILE = 2048
 _INT32_MAX = 2**31 - 1
 _JIT_POINTER_ALIGNMENT = 16
 
@@ -31,6 +32,7 @@ def _normalize_blocks(block_ids, block_size):
 
 class RecycledGroupInvalidator:
     def __init__(self, tables, block_size):
+        self._linear_scan = get_ascend_device_type() == AscendDeviceType.A3
         self._rank = get_tensor_model_parallel_rank()
         # Retain the bound tensors and their storage through queued invalidations.
         self._tables = tables
@@ -46,7 +48,7 @@ class RecycledGroupInvalidator:
         kernel_config = getattr(worker.vllm_config, "kernel_config", None)
         if (
             not getattr(kernel_config, "enable_jit_warmup", True)
-            or get_ascend_device_type() != AscendDeviceType.A5
+            or get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5)
             or worker.backend.is_current_stream_capturing()
             or worker.kernel_block_size <= 0
             or not worker.leader_runtimes
@@ -82,6 +84,12 @@ class RecycledGroupInvalidator:
         return owner
 
     def _launch(self, blocks, indices):
+        if self._linear_scan:
+            grid = (len(self._tables), indices.numel(), triton.cdiv(self._hot, _SCALAR_TILE))
+            _invalidate_recycled_groups_scalar[grid](
+                self._pointer_table, indices, *blocks, self._states, self._hot, self._block_size, _SCALAR_TILE
+            )
+            return
         device_blocks = async_tensor_h2d(blocks, self._device, torch.int32)
         grid = (len(self._tables), indices.numel(), triton.cdiv(self._hot, _TILE))
         _invalidate_recycled_groups[grid](

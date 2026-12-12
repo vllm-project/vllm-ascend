@@ -407,3 +407,45 @@ def _invalidate_recycled_groups(
         low = tl.where(advance, middle + 1, low)
     key = tl.load(blocks + low, mask=valid & (low < BLOCK_COUNT), other=0)
     tl.store(table + state * HOT + slot, _INVALID_INDEX, mask=valid & (low < BLOCK_COUNT) & (key == page))
+
+
+# Keep the eight block IDs dynamic across warmup and serving. Fixed comparisons
+# avoid the binary search that fails TritonToUnstructure on A3.
+@triton.jit(
+    do_not_specialize=["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7"],
+    do_not_specialize_on_alignment=["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7"],
+)
+def _invalidate_recycled_groups_scalar(
+    tables,
+    state_indices,
+    b0,
+    b1,
+    b2,
+    b3,
+    b4,
+    b5,
+    b6,
+    b7,
+    STATES: tl.constexpr,
+    HOT: tl.constexpr,
+    PAGE_ROWS: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    table = tl.load(tables + tl.program_id(0)).to(tl.pointer_type(tl.int32))
+    state = tl.load(state_indices + tl.program_id(1))
+    slot = tl.program_id(2) * TILE + tl.arange(0, TILE)
+    mask = (state >= 0) & (state < STATES) & (slot < HOT)
+    ptr = table + state * HOT + slot
+    value = tl.load(ptr, mask=mask, other=_INVALID_INDEX)
+    page = tl.maximum(value, 0) // PAGE_ROWS
+    hit = (value >= 0) & (
+        (page == b0)
+        | (page == b1)
+        | (page == b2)
+        | (page == b3)
+        | (page == b4)
+        | (page == b5)
+        | (page == b6)
+        | (page == b7)
+    )
+    tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)

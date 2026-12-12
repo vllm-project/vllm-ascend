@@ -26,8 +26,8 @@ def _tensor(device, *, address, shape, dtype):
     )
 
 
-@pytest.fixture
-def binding(monkeypatch):
+@pytest.fixture(params=[AscendDeviceType.A3, AscendDeviceType.A5])
+def binding(monkeypatch, request):
     device = SimpleNamespace(type="npu")
     stream = object()
     tables = [_tensor(device, address=0x100000 + i * 0x100000, shape=(3, 10240), dtype=torch.int32) for i in range(2)]
@@ -41,7 +41,7 @@ def binding(monkeypatch):
     sentinel = _tensor(device, address=0x2000000, shape=(1,), dtype=torch.int64)
     upload = Mock(return_value=sentinel)
     launch = Mock()
-    monkeypatch.setattr(recycled, "get_ascend_device_type", lambda: AscendDeviceType.A5)
+    monkeypatch.setattr(recycled, "get_ascend_device_type", lambda: request.param)
     monkeypatch.setattr(recycled, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(recycled.torch.accelerator, "current_stream", lambda: stream)
     monkeypatch.setattr(recycled, "async_tensor_h2d", upload)
