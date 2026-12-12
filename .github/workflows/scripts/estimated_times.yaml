@@ -153,6 +153,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_shared_expert_dp.py: 210
   tests/e2e/pull_request/two_card/test_shared_expert_dp_graph.py: 200
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_qwen_ipc.py: 760
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_qwen_mxfp_ipc.py: 510
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/draft/test_qwen_ipc.py: 480
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_glm_ipc.py: 730
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_minimax_ipc.py: 670
