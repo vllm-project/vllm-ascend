@@ -2113,7 +2113,7 @@ def test_has_pending_block_frees_tracks_delayed_send_requests() -> None:
 
     scheduler._sending_thread = MagicMock()
     scheduler._sending_thread.get_and_clear_finished_requests.return_value = {"request-p"}
-    scheduler._reqs_need_send["request-p"] = time.time()
+    scheduler._reqs_need_send["request-p"] = time.monotonic()
 
     assert scheduler.has_pending_block_frees() is True
     assert connector.has_pending_block_frees() is True

@@ -42,7 +42,7 @@ def test_zero_token_step_drains_delayed_free_without_worker_output(monkeypatch, 
         kv_lease_duration=30,
     )
     pull_sched._sending_thread = thread
-    pull_sched._reqs_need_send["req-1"] = time.time()
+    pull_sched._reqs_need_send["req-1"] = time.monotonic()
     thread.add_delayed_request("req-1")
     if trigger == "ack":
         thread._handle_finished_request("req-1")
