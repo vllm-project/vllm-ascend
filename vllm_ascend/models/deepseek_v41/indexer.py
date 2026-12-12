@@ -41,6 +41,9 @@ from vllm_ascend.worker.device_metadata import (
 )
 
 _QW_FLASH_SHAPE = (5120, 1280, 32, 128, 64)
+_FAST_SORT_SENTINEL = 1 << 23
+# A3 crossover where masked FP32 torch.sort beats Triton prepare_indexer_indices.
+_FAST_SORT_MIN_ELEMENTS = 1024 * 512
 _logger = logging.getLogger(__name__)
 _audited = set()
 _observed = set()
@@ -382,14 +385,98 @@ class DeepseekV41Indexer(nn.Module):
         )
         if is_candidate_source and candidate_lengths is not None:
             candidate_lengths.copy_(candidate_len)
-        selected = prepare_indexer_indices(
-            selected.squeeze(1),
+        sel2d = selected.squeeze(1)
+        if _can_use_fast_indexer_sort(
+            sel2d,
             positions,
-            self.compress_ratio,
+            topk=topk,
+            compress_ratio=self.compress_ratio,
+            max_model_len=getattr(self, "mqa_context", 0),
             indices_output=indices_output,
             lengths_output=topk_lengths,
-        )
+        ):
+            selected = _fast_prepare_indexer_indices(
+                sel2d,
+                positions,
+                self.compress_ratio,
+                indices_output=indices_output,
+                lengths_output=topk_lengths,
+            )
+        else:
+            selected = prepare_indexer_indices(
+                sel2d,
+                positions,
+                self.compress_ratio,
+                indices_output=indices_output,
+                lengths_output=topk_lengths,
+            )
         return selected, candidate_out if is_candidate_source else candidates
+
+
+def _can_use_fast_indexer_sort(
+    selected_2d: torch.Tensor,
+    positions: torch.Tensor,
+    *,
+    topk: int,
+    compress_ratio: int,
+    max_model_len: int,
+    indices_output: torch.Tensor | None,
+    lengths_output: torch.Tensor | None,
+) -> bool:
+    """Return True when masked FP32 torch.sort is exact and faster than Triton."""
+    if (
+        selected_2d.ndim != 2
+        or selected_2d.dtype != torch.int32
+        or selected_2d.shape[1] != topk
+        or not (1 <= topk <= 2048)
+        or selected_2d.numel() < _FAST_SORT_MIN_ELEMENTS
+        or positions.ndim != 1
+        or positions.shape[0] != selected_2d.shape[0]
+        or positions.dtype not in (torch.int32, torch.int64)
+        or compress_ratio not in (1, 2)
+        or max_model_len <= 0
+        or max_model_len // compress_ratio > _FAST_SORT_SENTINEL
+        or getattr(torch.npu, "is_current_stream_capturing", lambda: False)()
+    ):
+        return False
+    if indices_output is not None and (
+        tuple(indices_output.shape) != tuple(selected_2d.shape)
+        or indices_output.dtype != torch.int32
+        or indices_output.device != selected_2d.device
+        or not indices_output.is_contiguous()
+    ):
+        return False
+    return lengths_output is None or (
+        tuple(lengths_output.shape) == (selected_2d.shape[0], 1)
+        and lengths_output.dtype == torch.int32
+        and lengths_output.device == selected_2d.device
+        and lengths_output.is_contiguous()
+    )
+
+
+def _fast_prepare_indexer_indices(
+    selected_2d: torch.Tensor,
+    positions: torch.Tensor,
+    compress_ratio: int,
+    *,
+    indices_output: torch.Tensor | None,
+    lengths_output: torch.Tensor | None,
+) -> torch.Tensor:
+    """Mask out-of-window entries, sort in FP32, and restore invalid slots to -1."""
+    visible = torch.div(positions + 1, compress_ratio, rounding_mode="floor").to(torch.int32).unsqueeze(1)
+    valid = (selected_2d >= 0) & (selected_2d < visible)
+    keys = selected_2d.float()
+    keys.masked_fill_(~valid, float(_FAST_SORT_SENTINEL))
+    values = torch.sort(keys, dim=-1).values
+    values.masked_fill_(values >= float(_FAST_SORT_SENTINEL), -1.0)
+    if indices_output is not None:
+        indices_output.copy_(values)
+        selected = indices_output
+    else:
+        selected = values.to(torch.int32)
+    if lengths_output is not None:
+        torch.sum(valid, dim=-1, keepdim=True, dtype=torch.int32, out=lengths_output)
+    return selected
 
 
 def page_view(cache, page_rows):
