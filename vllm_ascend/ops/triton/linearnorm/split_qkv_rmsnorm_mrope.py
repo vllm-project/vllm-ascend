@@ -23,6 +23,34 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_ascend.ops.triton.triton_utils import extract_slice, get_vectorcore_num, insert_slice
 
 
+def _index_payload_width(head_size: int) -> int:
+    # Two BF16 key elements per int32 word, followed by T/H/W positions.
+    return head_size // 2 + 3
+
+
+def _validate_qk_weights(
+    q_weight: torch.Tensor, k_weight: torch.Tensor, head_size: int, projection: torch.Tensor
+) -> None:
+    for weight in (q_weight, k_weight):
+        if (
+            weight.shape != (head_size,)
+            or not weight.is_contiguous()
+            or weight.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+            or weight.device != projection.device
+        ):
+            raise ValueError("QSA Q/K weights must match the head width, dtype and device")
+
+
+def _validate_gate_output(gate: torch.Tensor, projection: torch.Tensor, width: int) -> None:
+    if (
+        gate.shape != (projection.shape[0], width)
+        or not gate.is_contiguous()
+        or gate.dtype != projection.dtype
+        or gate.device != projection.device
+    ):
+        raise ValueError("gate_output must match the packed gate shape, dtype and device")
+
+
 def _validate_rope_positions(
     positions: torch.Tensor,
     cache: torch.Tensor,
@@ -428,27 +456,32 @@ def split_qkv_rmsnorm_mrope_kernel(
                 out_index_k_ptr + token_id * INDEX_K_SIZE + tl.arange(0, INDEX_K_SIZE),
                 index_k_tensor,
             )
+            # Pack adjacent BF16 bit patterns into the low/high halves of an int32.
+            BF16_BITS: tl.constexpr = 16
+            BF16_MASK: tl.constexpr = (1 << BF16_BITS) - 1
+            KEY_WORDS: tl.constexpr = INDEX_K_SIZE // 2
+            POSITION_AXES: tl.constexpr = INDEX_PAYLOAD_WIDTH - KEY_WORDS
             key_bits = index_k_tensor.to(tl.uint16, bitcast=True).to(tl.int32)
             even_bits = extract_slice(
                 key_bits,
                 offsets=(0,),
-                sizes=(INDEX_K_SIZE // 2,),
+                sizes=(KEY_WORDS,),
                 strides=(2,),
             )
             odd_bits = extract_slice(
                 key_bits,
                 offsets=(1,),
-                sizes=(INDEX_K_SIZE // 2,),
+                sizes=(KEY_WORDS,),
                 strides=(2,),
             )
             payload = out_index_payload_ptr + token_id * INDEX_PAYLOAD_WIDTH
             tl.store(
-                payload + tl.arange(0, INDEX_K_SIZE // 2),
-                (even_bits & 0xFFFF) | ((odd_bits & 0xFFFF) << 16),
+                payload + tl.arange(0, KEY_WORDS),
+                (even_bits & BF16_MASK) | ((odd_bits & BF16_MASK) << BF16_BITS),
             )
             tl.store(
-                payload + INDEX_K_SIZE // 2 + tl.arange(0, 3),
-                tl.load(position_row + tl.arange(0, 3) * position_stride_axis).to(tl.int32),
+                payload + KEY_WORDS + tl.arange(0, POSITION_AXES),
+                tl.load(position_row + tl.arange(0, POSITION_AXES) * position_stride_axis).to(tl.int32),
             )
 
 
@@ -492,14 +525,7 @@ def _triton_split_qkv_rmsnorm_mrope(
         _validate_rope_positions(positions, cos_sin, qkv, rope_dim)
         if not qkv.is_contiguous() or qkv.shape[1] != q_size + gate_size + 2 * kv_size:
             raise ValueError("QSA QKV projection must be packed and contiguous")
-        if any(
-            w.shape != (head_size,)
-            or not w.is_contiguous()
-            or w.dtype not in (torch.bfloat16, torch.float16, torch.float32)
-            or w.device != qkv.device
-            for w in (q_weight, k_weight)
-        ):
-            raise ValueError("QSA Q/K weights must match the head width, dtype and device")
+        _validate_qk_weights(q_weight, k_weight, head_size, qkv)
     IS_PARTIAL_ROPE = rope_dim != head_size
 
     front_core_num = core_num
@@ -519,13 +545,8 @@ def _triton_split_qkv_rmsnorm_mrope(
     v_output = torch.empty(num_tokens, kv_size, device=qkv.device, dtype=qkv.dtype)
     if gate_output is None:
         gate_output = torch.empty(num_tokens, gate_size, device=qkv.device, dtype=qkv.dtype)
-    elif (
-        gate_output.shape != (num_tokens, gate_size)
-        or not gate_output.is_contiguous()
-        or gate_output.dtype != qkv.dtype
-        or gate_output.device != qkv.device
-    ):
-        raise ValueError("gate_output must match the packed gate shape, dtype and device")
+    else:
+        _validate_gate_output(gate_output, qkv, gate_size)
 
     if not num_tokens:
         return q_output, k_output, v_output, gate_output
@@ -712,19 +733,18 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
         or not index_projection.is_contiguous()
     ):
         raise ValueError("Separate QSA Indexer projection has an incompatible shape, dtype or layout")
-    if (
-        positions.ndim not in (1, 2)
-        or positions.shape[-1] != projection.shape[0]
-        or (positions.ndim == 2 and positions.shape[0] != 3)
-    ):
-        raise ValueError("Fused QSA preparation requires one- or three-axis positions")
     if index_head_size <= 0 or index_head_size % 2 or rope_dim > index_head_size:
         raise ValueError("Fused QSA Indexer head and rotary widths are incompatible")
-    if index_q_weight.shape != (index_head_size,) or index_q_weight.dtype != projection.dtype:
+    _validate_qk_weights(q_weight, k_weight, head_size, projection)
+    if (
+        index_q_weight.shape != (index_head_size,)
+        or index_q_weight.dtype != projection.dtype
+        or index_q_weight.device != projection.device
+        or not index_q_weight.is_contiguous()
+    ):
         raise ValueError("Fused QSA Indexer norm weight is incompatible")
     _validate_rope_positions(positions, cos_sin, projection, rope_dim)
-    if gate_output.shape != (projection.shape[0], q_size) or not gate_output.is_contiguous():
-        raise ValueError("Fused QSA gate output has an invalid layout")
+    _validate_gate_output(gate_output, projection, q_size)
 
     num_tokens = projection.shape[0]
     q_output = torch.empty((num_tokens, q_size), dtype=projection.dtype, device=projection.device)
@@ -735,7 +755,7 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
         device=projection.device,
     )
     index_k_output = torch.empty((num_tokens, 1, index_head_size), dtype=projection.dtype, device=projection.device)
-    payload_width = index_head_size // 2 + 3
+    payload_width = _index_payload_width(index_head_size)
     index_payload = torch.empty((num_tokens, payload_width), dtype=torch.int32, device=projection.device)
     if not num_tokens:
         return q_output, kv_output, index_q_output, index_k_output, index_payload
@@ -842,7 +862,7 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out_fake(
     kv = projection.new_empty((rows, 2, num_kv_heads * head_size))
     index_q = projection.new_empty((rows, index_num_q_heads, index_head_size))
     index_k = projection.new_empty((rows, 1, index_head_size))
-    payload = torch.empty((rows, index_head_size // 2 + 3), dtype=torch.int32, device=projection.device)
+    payload = torch.empty((rows, _index_payload_width(index_head_size)), dtype=torch.int32, device=projection.device)
     if gate_output.shape != q.shape:
         raise ValueError("Fused QSA fake gate output has an invalid layout")
     return q, kv, index_q, index_k, payload
