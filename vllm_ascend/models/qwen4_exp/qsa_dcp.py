@@ -18,7 +18,7 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import resolve_qsa_kv_layout
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+    from vllm.config import ModelConfig, ParallelConfig
 
 
 def supports_dcp(model_config: "ModelConfig") -> bool:
@@ -43,23 +43,19 @@ def validate_topology(parallel: "ParallelConfig") -> None:
         )
 
 
-def resolve_kv_interleave(vllm_config: "VllmConfig", block_size: int) -> int:
-    parallel = vllm_config.parallel_config
-    interleave = parallel.cp_kv_cache_interleave_size
-    if interleave == 1 and parallel._allow_auto_resolve_cp_interleave_size:
-        interleave = block_size
+def _check_interleave_ratio(interleave: int, ratio: int) -> int:
     # A compression group and its original tokens must have the same DCP owner.
-    ratio = vllm_config.model_config.hf_text_config.indexer_compress_ratio
-    if interleave % ratio:
-        raise ValueError(f"QSA DCP interleave ({interleave}) must be divisible by compression ratio {ratio}")
-    return interleave
-
-
-def _compressed_interleave(parallel, ratio: int) -> int:
-    interleave = parallel.cp_kv_cache_interleave_size
     if interleave <= 0 or interleave % ratio:
         raise ValueError(f"QSA DCP interleave ({interleave}) must be divisible by compression ratio {ratio}")
     return interleave // ratio
+
+
+def validate_kv_interleave(model_config: "ModelConfig", interleave: int) -> None:
+    _check_interleave_ratio(interleave, model_config.hf_text_config.indexer_compress_ratio)
+
+
+def _compressed_interleave(parallel, ratio: int) -> int:
+    return _check_interleave_ratio(parallel.cp_kv_cache_interleave_size, ratio)
 
 
 def _page_budget(config, page: int, ratio: int) -> int:
