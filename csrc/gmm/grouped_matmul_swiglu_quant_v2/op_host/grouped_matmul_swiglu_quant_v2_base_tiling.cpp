@@ -57,29 +57,28 @@ int64_t GroupedMatmulSwigluQuantV2BaseTiling::CalMaxRowInUbA8W4(const uint64_t u
 {
     const uint64_t ALIGNMENT = 8;
     const float WEIGHT_FACTOR = isA4W4_ ? 4.5f : 8.5f;
-    const uint64_t ALIGNMENT_TERM_FACTOR = 4;
     const uint64_t LINEAR_TERM_FACTOR = 6;
     const uint64_t CONSTANT_TERM = 64;
     const int64_t MIN_ROW_THRESHOLD = 1;
 
-    // A8W4 表达式：8.5 * row * n + 4 * alignUp(row, 8) + 6n + 64 <= ubSize
-    // A4W4 表达式：4.5 * row * n + 4 * alignUp(row, 8) + 6n + 64 <= ubSize
+    auto calcUbBytes = [&](uint64_t row) -> uint64_t {
+        uint64_t mmOutBytes = AlignUp<uint64_t>((isA4W4_ ? 1U : 2U) * row * n * FP32_DTYPE_SIZE, BLOCK_BYTE);
+        uint64_t quantOutBytes = AlignUp<uint64_t>((row * n) / SWIGLU_REDUCE_FACTOR, BLOCK_BYTE);
+        uint64_t scaleBytes = AlignUp<uint64_t>(row, ALIGNMENT) * FP32_DTYPE_SIZE;
+        uint64_t auxBytes = AlignUp<uint64_t>(n * FP32_DTYPE_SIZE, BLOCK_BYTE);
+        uint64_t reduceWsBytes =
+            AlignUp<uint64_t>((n / SWIGLU_REDUCE_FACTOR) * FP32_DTYPE_SIZE + CONSTANT_TERM, BLOCK_BYTE);
+        // A8W4 post-process allocates both quantScaleOutQueue and perTokenScaleBuf.
+        return mmOutBytes + quantOutBytes + (isA4W4_ ? 1U : 2U) * scaleBytes + auxBytes + reduceWsBytes;
+    };
 
     // 忽略对齐项的初始估计
     int64_t maxRowEstimate =
         (ubSize - CONSTANT_TERM - LINEAR_TERM_FACTOR * n) / static_cast<int64_t>(WEIGHT_FACTOR * n);
 
-    // 考虑对齐影响
-    uint64_t alignedRow = (maxRowEstimate + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
-    uint64_t totalSize = static_cast<uint64_t>(WEIGHT_FACTOR * maxRowEstimate * n) +
-                         ALIGNMENT_TERM_FACTOR * alignedRow + LINEAR_TERM_FACTOR * n + CONSTANT_TERM;
-
-    // 如果超过UB大小，逐步减少row直到满足条件
-    while (totalSize > ubSize && maxRowEstimate > 0) {
+    // 按各 InitBuffer 实际 32B 对齐后的总占用逐步收敛
+    while (maxRowEstimate > 0 && calcUbBytes(static_cast<uint64_t>(maxRowEstimate)) > ubSize) {
         maxRowEstimate--;
-        alignedRow = (maxRowEstimate + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
-        totalSize = static_cast<uint64_t>(WEIGHT_FACTOR * maxRowEstimate * n) + ALIGNMENT_TERM_FACTOR * alignedRow +
-                    LINEAR_TERM_FACTOR * n + CONSTANT_TERM;
     }
 
     if (maxRowEstimate < MIN_ROW_THRESHOLD) {
@@ -234,6 +233,8 @@ ge::graphStatus GroupedMatmulSwigluQuantV2BaseTiling::ParseInputAndAttr()
     } else { // perChannel量化模式
         quantGroupNum_ = 1;
     }
+    // PreNZ packs 64-element INT4 K-blocks and iterates quantGroupSize-sized K-slices in NZ layout.
+    useA8W4PreNz_ = isA8W4MSD_ && (k_ % 64 == 0) && (quantGroupNum_ > 0) && ((k_ / quantGroupNum_) % 64 == 0);
 
     groupNum_ = groupListTensor->GetStorageShape().GetDim(0);
 
@@ -346,13 +347,15 @@ ge::graphStatus GroupedMatmulSwigluQuantV2BaseTiling::DoOpTiling()
     }
 
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context_->GetPlatformInfo());
+    const int64_t baseM = useA8W4PreNz_ ? A8W4_PRE_NZ_BASEM : A8W4_BASEM;
+    const int64_t baseN = useA8W4PreNz_ ? A8W4_PRE_NZ_BASEN : A8W4_BASEN;
     MatmulApiTiling tiling(ascendcPlatform);
-    tiling.SetAType(TPosition::GM, CubeFormat::ND, matmul_tiling::DataType::DT_INT4);
+    tiling.SetAType(TPosition::GM, useA8W4PreNz_ ? CubeFormat::NZ : CubeFormat::ND, matmul_tiling::DataType::DT_INT4);
     tiling.SetBType(TPosition::GM, CubeFormat::NZ, matmul_tiling::DataType::DT_INT4);
     tiling.SetCType(TPosition::GM, CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16);
     tiling.SetBias(false);
-    tiling.SetShape(A8W4_BASEM, A8W4_BASEN, k_);
-    tiling.SetFixSplit(A8W4_BASEM, A8W4_BASEN, A8W4_BASEK);
+    tiling.SetShape(baseM, baseN, k_);
+    tiling.SetFixSplit(baseM, baseN, A8W4_BASEK);
     tiling.SetOrgShape(m_, n_, k_);
     tiling.SetBufferSpace(-1, -1, -1);
     OP_CHECK_IF(tiling.GetTiling(tilingData_.mmTilingData) == -1,
@@ -360,8 +363,8 @@ ge::graphStatus GroupedMatmulSwigluQuantV2BaseTiling::DoOpTiling()
                                             "grouped_matmul_swiglu_quant_base_tiling, get tiling failed"),
                 return ge::GRAPH_FAILED);
     if (isA8W4MSD_ || isA4W4_) {
-        tilingData_.mmTilingData.set_baseM(A8W4_BASEM);
-        tilingData_.mmTilingData.set_baseN(A8W4_BASEN);
+        tilingData_.mmTilingData.set_baseM(baseM);
+        tilingData_.mmTilingData.set_baseN(baseN);
         tilingData_.mmTilingData.set_baseK(A8W4_BASEK);
         tilingData_.mmTilingData.set_dbL0B(DOUBLE_BUFFER);
         tilingData_.mmTilingData.set_stepKa(NUM_FOUR);
@@ -370,7 +373,11 @@ ge::graphStatus GroupedMatmulSwigluQuantV2BaseTiling::DoOpTiling()
         tilingData_.mmTilingData.set_depthB1(NUM_EIGHT);
         tilingData_.mmTilingData.set_stepM(1);
         tilingData_.mmTilingData.set_stepN(1);
-
+        if (isA8W4MSD_) {
+            tilingData_.mmTilingData.set_singleCoreM(baseM);
+            tilingData_.mmTilingData.set_singleCoreN(baseN);
+            tilingData_.mmTilingData.set_dbL0A(DOUBLE_BUFFER);
+        }
     }
 
     usrWorkspaceLimit_ = USER_WORKSPACE_LIMIT;
@@ -378,6 +385,9 @@ ge::graphStatus GroupedMatmulSwigluQuantV2BaseTiling::DoOpTiling()
     if (isA8W4MSD_) {
         mLimit_ =
             ((usrWorkspaceLimit_ / DOUBLE_WORKSPACE_SPLIT) / (k_ * sizeof(int8_t) + DOUBLE_ROW * n_ * SIZE_OF_HALF_2));
+        if (useA8W4PreNz_ && mLimit_ >= 16) {
+            mLimit_ = (mLimit_ / 16) * 16;
+        }
     } else if (isA4W4_) {
         mLimit_ = ((usrWorkspaceLimit_ / DOUBLE_WORKSPACE_SPLIT) / (n_ * SIZE_OF_HALF_2));
     } else {
@@ -389,10 +399,14 @@ ge::graphStatus GroupedMatmulSwigluQuantV2BaseTiling::DoOpTiling()
                 return ge::GRAPH_FAILED);
     tilingData_.gmmSwigluQuantV2BaseParams.set_mLimit(mLimit_);
 
-    DynamicTilingSingleN(context_, blockDim_, A8W4_BASEM, A8W4_BASEN, A8W4_BASEK);
+    DynamicTilingSingleN(context_, blockDim_, baseM, baseN, A8W4_BASEK);
+    if (isA8W4MSD_) {
+        tilingData_.gmmSwigluQuantV2BaseParams.set_singleN(baseN);
+    }
 
     if (isA8W4MSD_) {
-        int workSpaceMTemp = mLimit_ * DOUBLE_WORKSPACE_SPLIT;
+        int workSpaceMTemp = (useA8W4PreNz_ ? AlignUp(mLimit_, static_cast<int64_t>(8)) : mLimit_) *
+                             DOUBLE_WORKSPACE_SPLIT;
         tilingData_.gmmSwigluQuantV2BaseParams.set_workSpaceOffset1(workSpaceMTemp * k_ * sizeof(int8_t));
         tilingData_.gmmSwigluQuantV2BaseParams.set_workSpaceOffset2(DOUBLE_ROW * workSpaceMTemp * n_ * SIZE_OF_HALF_2);
         workspaceSize_ =
@@ -432,8 +446,8 @@ void GroupedMatmulSwigluQuantV2BaseTiling::FillTilingData()
     tilingData_.gmmSwigluQuantV2BaseParams.set_K(k_);
     tilingData_.gmmSwigluQuantV2BaseParams.set_N(n_);
     tilingData_.gmmSwigluQuantV2BaseParams.set_M(m_);
-    tilingData_.gmmSwigluQuantV2BaseParams.set_baseM(A8W4_BASEM);
-    tilingData_.gmmSwigluQuantV2BaseParams.set_baseN(A8W4_BASEN);
+    tilingData_.gmmSwigluQuantV2BaseParams.set_baseM(useA8W4PreNz_ ? A8W4_PRE_NZ_BASEM : A8W4_BASEM);
+    tilingData_.gmmSwigluQuantV2BaseParams.set_baseN(useA8W4PreNz_ ? A8W4_PRE_NZ_BASEN : A8W4_BASEN);
     tilingData_.gmmSwigluQuantV2BaseParams.set_quantGroupNum(quantGroupNum_);
     tilingData_.gmmSwigluQuantV2BaseParams.set_isSingleTensor(isSingleTensor_);
     tilingData_.gmmSwigluQuantV2BaseParams.set_groupListType(groupListType_);
@@ -471,7 +485,7 @@ void GroupedMatmulSwigluQuantV2BaseTiling::PrintTilingData()
 void GroupedMatmulSwigluQuantV2BaseTiling::SetTilingKeyAndScheMode()
 {
     if (isA8W4MSD_) { // A8W4 MSD tiling_key
-        tilingKey_ = A8W4_MSD_TILING_KEY_MODE;
+        tilingKey_ = useA8W4PreNz_ ? A8W4_MSD_NZ_TILING_KEY_MODE : A8W4_MSD_TILING_KEY_MODE;
         context_->SetScheduleMode(BATCH_MODE_SCHEDULE);
     } else if (isA4W4_ && !isWeightTrans_) {
         tilingKey_ = A4W4_WEIGHT_NOTRANS_TILING_KEY_MODE;

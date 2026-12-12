@@ -31,35 +31,37 @@ namespace GroupedMatmulDequantSwigluQuant {
 template <class mmType>
 class GMMSwigluQuantPipelineSchedule {
 private:
-    typename mmType::MT &mm;
-    TPipe *pipe;
-    const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParams;
-    const GMMSwigluQuantV2 *__restrict gmmSwigluQuantV2;
+    typename mmType::MT& mm;
+    TPipe* pipe;
+    const GMMSwigluQuantV2BaseParams* __restrict gmmSwigluQuantV2BaseParams;
+    const GMMSwigluQuantV2* __restrict gmmSwigluQuantV2;
     // WorkSpaceSplitConfig控制Workspace切割方式的结构体;
     WorkSpaceSplitConfig workspaceSplitConfig;
     WorkSpaceSplitConfig tempWorkspaceSplitConfig;
     // 记录GM_ADDR的结构体
     GMAddrParams gmAddrParams;
     // 前处理GMMA8W4PreProcess类
-    GMMA8W4PreProcess preProcess;
+    GMMA8W4PreProcess<mmType::AT::format> preProcess;
     // 中间处理GMMA8W4MidProcess类
     GMMA8W4MidProcess<mmType> midProcess;
     // 后处理GMMA8W4PostProcess类
     GMMA8W4PostProcess postProcess;
     GlobalTensor<int64_t> groupListGM;
-    __aicore__ inline void InitWorkSpaceSplitConfig(WorkSpaceSplitConfig &workspaceSplitConfig);
+    __aicore__ inline void InitWorkSpaceSplitConfig(WorkSpaceSplitConfig& workspaceSplitConfig);
 
-    __aicore__ inline void UpdateWorkSpaceSplitConfig(WorkSpaceSplitConfig &workspaceSplitConfig,
+    __aicore__ inline void UpdateWorkSpaceSplitConfig(WorkSpaceSplitConfig& workspaceSplitConfig,
                                                       int32_t workspaceSplitLoopIdx);
 
 public:
     __aicore__ inline GMMSwigluQuantPipelineSchedule(
-        typename mmType::MT &mm_, const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParamsIN,
-        const GMMSwigluQuantV2 *__restrict gmmSwigluIN, TPipe *tPipeIN)
-        : mm(mm_), midProcess(mm), gmmSwigluQuantV2BaseParams(gmmSwigluQuantV2BaseParamsIN),
-          gmmSwigluQuantV2(gmmSwigluIN), pipe(tPipeIN)
-    {
-    }
+        typename mmType::MT& mm_, const GMMSwigluQuantV2BaseParams* __restrict gmmSwigluQuantV2BaseParamsIN,
+        const GMMSwigluQuantV2* __restrict gmmSwigluIN, TPipe* tPipeIN)
+        : mm(mm_),
+          midProcess(mm),
+          gmmSwigluQuantV2BaseParams(gmmSwigluQuantV2BaseParamsIN),
+          gmmSwigluQuantV2(gmmSwigluIN),
+          pipe(tPipeIN)
+    {}
     __aicore__ inline void Init(GM_ADDR x, GM_ADDR weight, GM_ADDR weightScale, GM_ADDR xScale,
                                 GM_ADDR weightAssistanceMatrix, GM_ADDR groupList, GM_ADDR y, GM_ADDR yScale,
                                 GM_ADDR workspace);
@@ -85,7 +87,7 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Init(GM_ADDR x, G
     gmAddrParams.workSpaceOffset2 = gmmSwigluQuantV2BaseParams->workSpaceOffset1;
     gmAddrParams.workSpaceOffset3 =
         gmmSwigluQuantV2BaseParams->workSpaceOffset1 + gmmSwigluQuantV2BaseParams->workSpaceOffset2 / 2;
-    groupListGM.SetGlobalBuffer((__gm__ int64_t *)gmAddrParams.groupListGM);
+    groupListGM.SetGlobalBuffer((__gm__ int64_t*)gmAddrParams.groupListGM);
     InitWorkSpaceSplitConfig(workspaceSplitConfig);
 }
 
@@ -113,18 +115,18 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Process()
 
         preProcess.Process(workspaceSplitConfig, workspaceSplitLoopIdx + 1, pipe);
         if ASCEND_IS_AIV {
+            PipeBarrier<PIPE_ALL>();
             pipe->Reset();
-            SyncAll<true>();
         }
         postProcess.Process(tempWorkspaceSplitConfig, workspaceSplitLoopIdx - 1, pipe);
         // 3.第n-1次后处理需要保留第n次的切分数据
         tempWorkspaceSplitConfig = workspaceSplitConfig;
         // reset
         if ASCEND_IS_AIV {
+            PipeBarrier<PIPE_ALL>();
             pipe->Reset();
         }
-        SyncAll<false>();
-        // 3.前一次后处理 && 后一次MM 并行
+        // Single SyncAll at top of next loop (or after loop exit) covers all double-buffered halves!
     }
     // reset
     if ASCEND_IS_AIV {
@@ -139,8 +141,8 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Process()
 }
 
 template <class mmType>
-__aicore__ inline void
-GMMSwigluQuantPipelineSchedule<mmType>::InitWorkSpaceSplitConfig(WorkSpaceSplitConfig &workspaceSplitConfig)
+__aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::InitWorkSpaceSplitConfig(
+    WorkSpaceSplitConfig& workspaceSplitConfig)
 {
     if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
         workspaceSplitConfig.M = groupListGM.GetValue(gmmSwigluQuantV2->groupListLen - 1);
@@ -162,9 +164,8 @@ GMMSwigluQuantPipelineSchedule<mmType>::InitWorkSpaceSplitConfig(WorkSpaceSplitC
 }
 
 template <class mmType>
-__aicore__ inline void
-GMMSwigluQuantPipelineSchedule<mmType>::UpdateWorkSpaceSplitConfig(WorkSpaceSplitConfig &workspaceSplitConfig,
-                                                                   int32_t workspaceSplitLoopIdx)
+__aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::UpdateWorkSpaceSplitConfig(
+    WorkSpaceSplitConfig& workspaceSplitConfig, int32_t workspaceSplitLoopIdx)
 {
     if (workspaceSplitLoopIdx < 0)
         return;
@@ -183,7 +184,7 @@ GMMSwigluQuantPipelineSchedule<mmType>::UpdateWorkSpaceSplitConfig(WorkSpaceSpli
         if (workspaceSplitConfig.rightMatrixExpertEndIndex == 0) {
             nextTaskNumTmp = groupListGM.GetValue(0);
         } else {
-            for (uint32_t i = 0; i < workspaceSplitConfig.rightMatrixExpertEndIndex; i++) {
+            for (uint32_t i = 0; i <= workspaceSplitConfig.rightMatrixExpertEndIndex && i < gmmSwigluQuantV2->groupListLen; i++) {
                 nextTaskNumTmp += groupListGM.GetValue(i);
             }
         }
