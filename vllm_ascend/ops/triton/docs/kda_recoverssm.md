@@ -441,3 +441,5 @@ show how to allocate page views, call `kda_recoverssm_verify`, construct a commi
 context and commit accepted prefixes. Model activation and configuration are
 described in the model-specific feature guide. The operator test does not
 establish model dataset accuracy or serving performance.
+
+See [KDA RecoverSSM Chunked Verify](kda_chunked_verify.md) for the Atlas A3 verify path.

@@ -46,6 +46,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
     SizedDict,
+    align_swa_blocks,
     ensure_zmq_recv,
     ensure_zmq_send,
     worker_rank_to_dcp_rank,
@@ -784,11 +785,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote_ids = np.uint64(remote_blocks[0] * remote_scale) + offsets
         elif isinstance(spec, SlidingWindowSpec):
             page_size = self.transfer_metadata.layer_block_sizes[local_index]
-            if page_size != pp.layer_block_sizes[remote_index]:
-                raise ValueError("Mooncake SWA requires the same P/D logical block size.")
+            remote_page_size = pp.layer_block_sizes[remote_index]
             local_scale = self.transfer_metadata.block_size_scales[local_index][0]
             remote_scale = pp.block_size_scales[remote_index][0]
-            if local_scale != remote_scale:
+            if page_size == remote_page_size and local_scale != remote_scale:
                 raise ValueError("Push requires equal P/D kernel block sizes")
             cache_key = (spec_index, remote_group, local_scale, remote_scale, 1)
             cached = destination.block_mapping_cache.get(cache_key)
@@ -797,17 +797,33 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             # Align suffixes, skipping D's null prefix and locally computed pages.
             local_origin = max(0, cdiv(meta.num_prompt_tokens, page_size) - len(local_blocks))
             remote_end = params["num_computed_tokens"] + params["num_external_tokens"]
-            remote_origin = max(0, cdiv(remote_end, page_size) - len(remote_blocks))
-            first = max(local_origin, remote_origin, max(start, remote_end - spec.num_retained_tokens) // page_size)
-            count = min(len(local_blocks) + local_origin, len(remote_blocks) + remote_origin) - first
-            local_ids = np.asarray(local_blocks[first - local_origin : first - local_origin + count], dtype=np.uint64)
-            remote_ids = np.asarray(
-                remote_blocks[first - remote_origin : first - remote_origin + count], dtype=np.uint64
-            )
-            if local_scale > 1:
-                offsets = np.arange(local_scale, dtype=np.uint64)
-                local_ids = (local_ids[:, None] * np.uint64(local_scale) + offsets).reshape(-1)
-                remote_ids = (remote_ids[:, None] * np.uint64(remote_scale) + offsets).reshape(-1)
+            remote_origin = max(0, cdiv(remote_end, remote_page_size) - len(remote_blocks))
+            if page_size == remote_page_size:
+                first = max(local_origin, remote_origin, max(start, remote_end - spec.num_retained_tokens) // page_size)
+                count = min(len(local_blocks) + local_origin, len(remote_blocks) + remote_origin) - first
+                local_ids = np.asarray(
+                    local_blocks[first - local_origin : first - local_origin + count], dtype=np.uint64
+                )
+                remote_ids = np.asarray(
+                    remote_blocks[first - remote_origin : first - remote_origin + count], dtype=np.uint64
+                )
+                if local_scale > 1:
+                    offsets = np.arange(local_scale, dtype=np.uint64)
+                    local_ids = (local_ids[:, None] * np.uint64(local_scale) + offsets).reshape(-1)
+                    remote_ids = (remote_ids[:, None] * np.uint64(remote_scale) + offsets).reshape(-1)
+            else:
+                local_ids, remote_ids = align_swa_blocks(
+                    local_blocks,
+                    remote_blocks,
+                    local_origin,
+                    remote_origin,
+                    page_size,
+                    remote_page_size,
+                    local_scale,
+                    remote_scale,
+                    max(start, remote_end - spec.num_retained_tokens),
+                    end,
+                )
         else:
             local_scale = self.transfer_metadata.block_size_scales[local_index][0]
             remote_scale = pp.block_size_scales[remote_index][0]

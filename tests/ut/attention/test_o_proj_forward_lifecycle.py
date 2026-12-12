@@ -74,17 +74,20 @@ def sfa_impl(request, monkeypatch):
 def _metadata(attn_state, *, global_prefill=False):
     lengths = torch.tensor([1])
     slots = torch.tensor([0])
+    prefill = attn_state is AscendAttentionState.ChunkedPrefill
     metadata = object.__new__(AscendSFADCPMetadata)
     vars(metadata).update(
         attn_state=attn_state,
         pcp_has_global_prefill=global_prefill,
-        num_prefills=int(global_prefill),
+        num_prefills=int(prefill),
         num_input_tokens=1,
         cum_query_lens=lengths,
         seq_lens=lengths,
         slot_mapping=slots,
         pcp_slot_mapping=slots,
-        dcp_context=SimpleNamespace(slot_mapping=slots),
+        dcp_context=SimpleNamespace(
+            slot_mapping=slots, kv_gather_block_ids=slots if prefill or global_prefill else None
+        ),
     )
 
     return metadata
@@ -100,7 +103,7 @@ def test_sfa_prefill_decode_and_profile_share_one_mode(sfa_impl, monkeypatch):
         entry_modes.append(impl._parallel_o_proj.uses_full_weight)
         if metadata is None:
             return output.zero_()
-        impl._start_o_proj_weight_gather()
+        impl._parallel_o_proj.all_gather_weights()
         modes.append(impl._parallel_o_proj.uses_full_weight)
         if impl._parallel_o_proj.uses_full_weight:
             with impl._parallel_o_proj.use_full_weights():
@@ -139,7 +142,7 @@ def test_sfa_prefill_decode_and_profile_share_one_mode(sfa_impl, monkeypatch):
         (AscendAttentionState.ChunkedPrefill, False, True, True, OProjectionMode.FULL_WEIGHT),
         (AscendAttentionState.DecodeOnly, True, True, True, OProjectionMode.FULL_WEIGHT),
         (None, False, True, True, OProjectionMode.LOCAL_WEIGHT),
-        (AscendAttentionState.ChunkedPrefill, False, True, False, OProjectionMode.LOCAL_WEIGHT),
+        (AscendAttentionState.DecodeOnly, True, True, False, OProjectionMode.LOCAL_WEIGHT),
     ],
     ids=[
         "replicated_decode",
@@ -167,7 +170,7 @@ def test_sfa_pcp_forward_selects_batch_mode_before_attention(
     def forward(impl, name, hidden, cache, metadata, output):
         entry_modes.append(projection.mode)
         if metadata is not None:
-            impl._start_o_proj_weight_gather()
+            impl._parallel_o_proj.all_gather_weights()
             assert projection.mode is expected_mode
         return output.zero_()
 
@@ -191,7 +194,7 @@ def test_failed_sfa_prefill_restores_local_weights_and_next_decode(sfa_impl, mon
     weight_state = sfa_impl._parallel_o_proj._weight_switch_states[0][2]
 
     def forward(impl, name, hidden, cache, metadata, output):
-        impl._start_o_proj_weight_gather()
+        impl._parallel_o_proj.all_gather_weights()
         if metadata.attn_state == AscendAttentionState.DecodeOnly:
             assert not impl._parallel_o_proj.uses_full_weight
             assert not weight_state.handles
