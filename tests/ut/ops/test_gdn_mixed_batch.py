@@ -3,6 +3,7 @@
 import sys
 from contextlib import ExitStack
 from types import ModuleType, SimpleNamespace
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 import pytest
@@ -945,3 +946,127 @@ def test_recurrent_gate_bias_refresh_preserves_loaded_values_and_storage():
     assert layer._recurrent_dt_bias_fp32.data_ptr() == ptr
     torch.testing.assert_close(layer._recurrent_dt_bias_fp32, layer.dt_bias.float(), rtol=0, atol=0)
     assert "_recurrent_dt_bias_fp32" not in layer.state_dict()
+
+
+@pytest.mark.parametrize("layout", ["prefix", "suffix"])
+@pytest.mark.parametrize("backend", ["a3", "a5", "recoverssm"])
+def test_contiguous_slice_mixed_batch_matches_indexed_fallback(layout, backend):
+    """Verify contiguous token-slice routing matches indexed gather/scatter bit-for-bit."""
+    total = 5
+    spec_slice = slice(0, 2) if layout == "prefix" else slice(3, 5)
+    non_spec_slice = slice(2, 5) if layout == "prefix" else slice(0, 3)
+    spec_indx = torch.arange(spec_slice.start, spec_slice.stop, dtype=torch.int64)
+    non_spec_indx = torch.arange(non_spec_slice.start, non_spec_slice.stop, dtype=torch.int64)
+
+    # Include an extra padding row after `total` to verify inactive rows stay untouched.
+    packed = torch.arange((total + 1) * 6, dtype=torch.bfloat16).reshape(total + 1, 6) + 1.0
+    b = torch.linspace(-1.5, 1.5, total + 1, dtype=torch.bfloat16).unsqueeze(1)
+    a = torch.linspace(0.2, 1.4, total + 1, dtype=torch.bfloat16).unsqueeze(1)
+
+    def run_forward(use_slices: bool) -> torch.Tensor:
+        # Execute `_forward_core` with either contiguous slices or index tensors.
+        layer = _make_layer()
+        layer.dt_bias.fill_(1.25)
+        layer.A_log.fill_(0.4)
+        if backend == "recoverssm":
+            layer.use_gdn_recoverssm = True
+            layer.kv_cache = (layer.kv_cache[0], layer.kv_cache[1], torch.zeros(4, 4, 2, 2))
+
+        metadata = _make_mixed_metadata()
+        metadata.num_decodes = 0
+        metadata.num_decode_tokens = 0
+        metadata.num_prefills = 1
+        metadata.num_prefill_tokens = 3
+        metadata.num_spec_decodes = 1
+        metadata.num_spec_decode_tokens = 2
+        metadata.num_actual_tokens = total
+        metadata.spec_sequence_masks = torch.tensor([True, False] if layout == "prefix" else [False, True])
+        metadata.spec_token_indx = None if use_slices else spec_indx
+        metadata.non_spec_token_indx = None if use_slices else non_spec_indx
+        metadata.spec_token_slice = spec_slice if use_slices else None
+        metadata.non_spec_token_slice = non_spec_slice if use_slices else None
+        metadata.spec_state_indices_tensor = torch.tensor([[0, 0]], dtype=torch.int32)
+        metadata.non_spec_state_indices_tensor = torch.tensor([1], dtype=torch.int32)
+        metadata.prefill_state_indices = torch.tensor([1], dtype=torch.int64)
+        metadata.prefill_query_start_loc = torch.tensor([0, 3], dtype=torch.int32)
+        metadata.non_spec_query_start_loc = torch.tensor([0, 3], dtype=torch.int32)
+        metadata.non_spec_prefill_metadata.causal_conv1d.query_start_loc = metadata.prefill_query_start_loc
+        metadata.non_spec_prefill_metadata.causal_conv1d.cache_indices = torch.tensor([1], dtype=torch.int32)
+        metadata.non_spec_prefill_metadata.causal_conv1d.initial_state_mode = torch.tensor([1], dtype=torch.int32)
+        metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
+            spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
+                query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+                cache_indices=torch.tensor([[0, 0]], dtype=torch.int32),
+                num_accepted_tokens=torch.tensor([1], dtype=torch.int32),
+            ),
+            actual_seq_lengths=torch.tensor([0, 2], dtype=torch.int32),
+        )
+
+        output = torch.full((total + 1, 1, 2), -77.0, dtype=torch.bfloat16)
+        device_type = AscendDeviceType.A5 if backend == "a5" else AscendDeviceType.A3
+        context = ForwardContext(
+            no_compile_layers={layer.prefix: layer},
+            attn_metadata={layer.prefix: metadata},
+            slot_mapping={},
+        )
+
+        def gating(A_log, gate_a, gate_b, dt_bias):
+            g = -A_log.exp() * torch.nn.functional.softplus(gate_a.float() + dt_bias)
+            beta = gate_b.float().sigmoid().to(gate_b.dtype)
+            return g.unsqueeze(0), beta.unsqueeze(0)
+
+        with ExitStack() as stack:
+            _get_fla_gdn_prefill_op.cache_clear()
+            stack.callback(_get_fla_gdn_prefill_op.cache_clear)
+            fla_module = ModuleType("fla_npu.ops.ascendc")
+            fla_module.__dict__["chunk_gated_delta_rule_fwd"] = Mock()
+            stack.enter_context(patch.dict(sys.modules, {fla_module.__name__: fla_module}))
+            stack.enter_context(override_forward_context(context))
+            replacements = {
+                "get_pcp_group": {"return_value": SimpleNamespace(world_size=1)},
+                "get_current_hardware_profile": {"return_value": get_hardware_profile(device_type)},
+                "DeviceOperator.fused_gdn_gating": {"side_effect": gating},
+                "DeviceOperator.fla_gdn_prefill": {
+                    "side_effect": lambda **kw: (
+                        kw["v"] + kw["beta"].to(kw["v"].dtype).unsqueeze(-1),
+                        kw["initial_state"],
+                    )
+                },
+                "recurrent_gated_delta_rule": {
+                    "side_effect": lambda q, k, v, state, **kw: v + kw["beta"].to(v.dtype).unsqueeze(-1)
+                },
+                "gdn_recoverssm_verify": {
+                    "side_effect": lambda A_log, a_s, b_s, dt, q_s, k_s, v_s, **kw: v_s + b_s.unsqueeze(0).unsqueeze(-1)
+                },
+                "causal_conv1d_fn": {"side_effect": lambda x, *args, **kw: x * 2},
+                "causal_conv1d_update": {"side_effect": lambda x, *args, **kw: x * 3},
+                "l2norm_fwd": {"side_effect": lambda x: x},
+                "gather_ssm_states": {"side_effect": lambda state, indices, *args: state[indices].clone()},
+                "scatter_ssm_states_": {},
+                "wait_for_kv_layer_from_connector": {},
+                "maybe_save_kv_layer_to_connector": {},
+            }
+            for name, kw in replacements.items():
+                stack.enter_context(patch(f"vllm_ascend.attention.gdn.{name}", **kw))
+            if use_slices:
+                stack.enter_context(
+                    patch.object(
+                        torch.Tensor,
+                        "index_select",
+                        side_effect=AssertionError("Contiguous slice path must not call Tensor.index_select"),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        torch.Tensor,
+                        "index_copy_",
+                        side_effect=AssertionError("Contiguous slice path must not call Tensor.index_copy_"),
+                    )
+                )
+            AscendGatedDeltaNetAttention._forward_core(cast(Any, layer), packed, b, a, output)
+        return output
+
+    sliced_out = run_forward(use_slices=True)
+    indexed_out = run_forward(use_slices=False)
+    torch.testing.assert_close(sliced_out, indexed_out, rtol=0, atol=0)
+    torch.testing.assert_close(sliced_out[total], torch.full((1, 2), -77.0, dtype=torch.bfloat16), rtol=0, atol=0)

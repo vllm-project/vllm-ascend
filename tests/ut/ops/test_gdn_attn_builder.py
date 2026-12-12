@@ -3021,3 +3021,107 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     builder.decode_cudagraph_max_bs = 4
     assert builder._can_pad_spec_decode(4, 4)
     assert not builder._can_pad_spec_decode(4, 16)
+
+
+@pytest.mark.parametrize(
+    ("layout", "seq_lens", "query_lens", "draft_tokens", "accepted"),
+    [
+        ("prefix", [24, 32, 16], [4, 3, 7], [3, 2, -1], [2, 1, 0]),
+        ("suffix", [16, 24, 32], [7, 4, 3], [-1, 3, 2], [0, 2, 1]),
+        ("interleaved", [24, 16, 32], [4, 7, 3], [3, -1, 2], [2, 0, 1]),
+    ],
+)
+def test_mixed_spec_contiguous_slices_bypass_argsort_and_rebind_cleanly(
+    layout, seq_lens, query_lens, draft_tokens, accepted
+):
+    device = torch.device("cpu")
+    common = create_common_attn_metadata(BatchSpec(seq_lens, query_lens), 16, device)
+    common.block_table_tensor = (torch.arange(len(seq_lens) * 16, dtype=torch.int32) + 10).view(-1, 16)
+    other_table = common.block_table_tensor + 500
+    other_common = common.replace(block_table_tensor=other_table)
+
+    builders = [
+        _make_builder(
+            device=device,
+            num_heads=32,
+            num_speculative_tokens=3,
+            num_speculative_blocks=3,
+        )
+        for _ in range(3)
+    ]
+    draft_tensor = torch.tensor(draft_tokens, dtype=torch.int32)
+    accepted_tensor = torch.tensor(accepted, dtype=torch.int32)
+
+    if layout in ("prefix", "suffix"):
+        with (
+            patch.object(
+                ascend_gdn_attn_builder,
+                "_stable_argsort_for_npu",
+                side_effect=AssertionError("Contiguous mixed batch must not run argsort"),
+            ),
+            patch.object(
+                builders[0],
+                "_copy_sequence_indices_to_device",
+                side_effect=AssertionError("Contiguous mixed batch must not copy sequence indices"),
+            ),
+        ):
+            source = builders[0].build(0, common, accepted_tensor, draft_tensor, num_actual_reqs=3)
+        expected = builders[2].build(0, other_common, accepted_tensor, draft_tensor, num_actual_reqs=3)
+        with patch("torch.index_select", side_effect=AssertionError("Contiguous rebind must slice directly")):
+            rebound = builders[1].update_block_table(source, other_table, common.slot_mapping)
+        _assert_reused_gdn_metadata_matches(rebound, expected)
+        assert source.spec_token_indx.dtype == torch.int64
+        assert source.non_spec_token_indx.dtype == torch.int64
+        assert source.spec_token_indx.data_ptr() == builders[0].mixed_spec_token_indx.data_ptr()
+        assert source.non_spec_token_indx.data_ptr() == builders[0].mixed_non_spec_token_indx.data_ptr()
+        # Mixed-batch index_copy_ consumers (e.g. KDA) require int64 token indices.
+        merged_probe = torch.zeros((14, 2), dtype=torch.float32)
+        merged_probe.index_copy_(0, source.spec_token_indx, torch.ones((7, 2), dtype=torch.float32))
+        merged_probe.index_copy_(0, source.non_spec_token_indx, torch.full((7, 2), 2.0, dtype=torch.float32))
+        if layout == "prefix":
+            assert source.spec_req_slice == slice(0, 2)
+            assert source.non_spec_req_slice == slice(2, 3)
+            assert source.spec_token_slice == slice(0, 7)
+            assert source.non_spec_token_slice == slice(7, 14)
+            assert source.spec_query_start_loc.tolist() == [0, 4, 7]
+            assert source.non_spec_query_start_loc.tolist() == [0, 7]
+            assert source.spec_query_start_loc.data_ptr() == common.query_start_loc.data_ptr()
+            assert source.non_spec_query_start_loc.data_ptr() == builders[0].non_spec_query_start_loc.data_ptr()
+            assert source.num_accepted_tokens.tolist() == [2, 1]
+        else:
+            assert source.non_spec_req_slice == slice(0, 1)
+            assert source.spec_req_slice == slice(1, 3)
+            assert source.non_spec_token_slice == slice(0, 7)
+            assert source.spec_token_slice == slice(7, 14)
+            assert source.non_spec_query_start_loc.tolist() == [0, 7]
+            assert source.spec_query_start_loc.tolist() == [0, 4, 7]
+            assert source.non_spec_query_start_loc.data_ptr() == common.query_start_loc.data_ptr()
+            assert source.spec_query_start_loc.data_ptr() == builders[0].spec_query_start_loc.data_ptr()
+            assert source.num_accepted_tokens.tolist() == [2, 1]
+
+        # Long chunked-prefill mixed steps exceeding pre-allocated decode graph capacity
+        # must allocate fresh views rather than resizing pre-allocated buffers via out=.
+        small_builder = _make_builder(
+            device=device,
+            num_heads=32,
+            num_speculative_tokens=3,
+            num_speculative_blocks=3,
+        )
+        small_builder.mixed_spec_token_indx = torch.empty(3, dtype=torch.int64, device=device)
+        small_builder.mixed_non_spec_token_indx = torch.empty(3, dtype=torch.int64, device=device)
+        small_builder.spec_query_start_loc = torch.empty(2, dtype=torch.int32, device=device)
+        small_builder.non_spec_query_start_loc = torch.empty(1, dtype=torch.int32, device=device)
+        overflow = small_builder.build(0, common, accepted_tensor, draft_tensor, num_actual_reqs=3)
+        assert small_builder.mixed_spec_token_indx.numel() == 3
+        assert small_builder.mixed_non_spec_token_indx.numel() == 3
+        assert small_builder.spec_query_start_loc.numel() == 2
+        assert small_builder.non_spec_query_start_loc.numel() == 1
+        assert overflow.spec_token_indx.data_ptr() != small_builder.mixed_spec_token_indx.data_ptr()
+        assert overflow.non_spec_token_indx.data_ptr() != small_builder.mixed_non_spec_token_indx.data_ptr()
+        _assert_reused_gdn_metadata_matches(overflow, source)
+    else:
+        source = builders[0].build(0, common, accepted_tensor, draft_tensor, num_actual_reqs=3)
+        assert source.spec_req_slice is None
+        assert source.spec_token_slice is None
+        assert source.spec_token_indx.tolist() == [0, 1, 2, 3, 11, 12, 13]
+        assert source.non_spec_token_indx.tolist() == [4, 5, 6, 7, 8, 9, 10]
