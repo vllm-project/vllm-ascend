@@ -170,7 +170,14 @@ def test_v2_registration_publishes_only_persistent_components(monkeypatch):
     monkeypatch.setattr(manager_module, "get_sparse_kv_offload_manager", lambda: manager)
     engine = MagicMock()
     monkeypatch.setattr(base_worker, "global_te", engine)
+    monkeypatch.setattr(sfa_worker, "global_te", engine)
+    engine.registered_buffers = []
+    engine.register_buffer.side_effect = lambda ptrs, sizes: engine.registered_buffers.extend(zip(ptrs, sizes))
+    reader = MagicMock()
+    reader.get_register_region.return_value = (0x100000000000000, 32 << 20)
+    monkeypatch.setattr(sfa_worker, "MooncakeSFAStagingReader", MagicMock(return_value=reader))
     worker = MooncakeSFAConnectorWorker.__new__(MooncakeSFAConnectorWorker)
+    worker.engine = object()
     worker.kv_cache_config = manager.kv_cache_config
     worker.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
     worker.ascend_config = SimpleNamespace(
