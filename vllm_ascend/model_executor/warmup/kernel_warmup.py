@@ -195,6 +195,70 @@ def _prune_unlaunchable_registrations(registry) -> int:
     return len(pruned)
 
 
+def _register_dspark_prepare_inputs_warmup(worker: NPUWorker) -> int:
+    """Late-register the DFlash prepare-inputs kernel for the DSpark drafter.
+
+    The tile width is the only specialization dimension that varies after
+    startup; ``get_warmup_keys`` expands it over all power-of-two buckets
+    up to ``_MAX_CONTEXT_BLOCK_SIZE``, so no width is compiled for the
+    first time during serving (see #20334).
+    """
+    runner = worker.model_runner
+    if not hasattr(runner, "jit_warmup_registry"):
+        return 0
+
+    speculator = getattr(runner, "speculator", None)
+    if speculator is None or not hasattr(speculator, "attn_groups"):
+        return 0
+
+    spec_config = getattr(runner, "speculative_config", None)
+    if spec_config is None:
+        spec_config = getattr(worker.vllm_config, "speculative_config", None)
+    if spec_config is None:
+        return 0
+
+    # Kimi-K3-style DSpark: one query per speculative step plus the anchor.
+    num_speculative_steps = int(getattr(spec_config, "num_speculative_tokens", 3))
+    num_query_per_req = num_speculative_steps + 1
+
+    # Read from vllm_config (not runner.input_batch): the v2 model runner
+    # does not expose input_batch on the runner object, and these values
+    # are final at worker-construction time.
+    vllm_config = worker.vllm_config
+    block_size = vllm_config.cache_config.block_size
+    max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+    max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    max_model_len = vllm_config.model_config.max_model_len
+
+    from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import (
+        register_dflash_prepare_inputs_warmup,
+    )
+
+    registered = 0
+    with runner.jit_warmup_registry.activate():
+        # All draft groups share the same prepare-inputs kernel; register once.
+        # block_stride defaults to block_size for contiguous pages.
+        try:
+            registered += int(
+                register_dflash_prepare_inputs_warmup(
+                    block_size=block_size,
+                    block_stride=block_size,
+                    cp_size=int(getattr(spec_config, "cp_size", 1)),
+                    cp_interleave=int(getattr(spec_config, "cp_interleave", 1)),
+                    parallel_drafting_token_id=int(getattr(spec_config, "parallel_drafting_token_id", 151669)),
+                    num_query_per_req=num_query_per_req,
+                    num_speculative_steps=num_speculative_steps,
+                    max_num_reqs=max_num_reqs,
+                    max_num_tokens=max_num_tokens,
+                    max_model_len=max_model_len,
+                )
+            )
+        except (AttributeError, TypeError, ValueError):
+            # Configuration not yet final for this drafter; skip registration.
+            return 0
+    return registered
+
+
 def kernel_warmup(worker: NPUWorker) -> None:
     """Expand JIT warmup registrations and compile every kernel/key pair
     before ACL graph capture."""
@@ -208,6 +272,7 @@ def kernel_warmup(worker: NPUWorker) -> None:
     registry = worker.model_runner.jit_warmup_registry
 
     dspark_registered = 0
+    dflash_registered = 0
     if HAS_TRITON:
         # Cache-dependent keys are unavailable during model construction.
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
@@ -220,11 +285,15 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
+        dflash_registered = _register_dspark_prepare_inputs_warmup(worker)
     pruned = _prune_unlaunchable_registrations(registry)
-    if dspark_registered or pruned:
+    if dspark_registered or dflash_registered or pruned:
         logger.info(
-            "JIT warmup registrations adjusted: %d dspark group(s) added, %d non-Ascend registration(s) pruned.",
+            "JIT warmup registrations adjusted: "
+            "%d dspark group(s), %d dflash prepare-inputs group(s), "
+            "%d non-Ascend registration(s) pruned.",
             dspark_registered,
+            dflash_registered,
             pruned,
         )
 
