@@ -4,8 +4,9 @@
 
 import sys
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -969,11 +970,40 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         assert descriptor.layer_stride == 2 * full.page_size_bytes
 
 
-def test_flash_backend_supports_updatable_graph():
-    from vllm_ascend.models.hy_v4_flash.attention import FlashAttentionBackend
-    from vllm_ascend.utils import use_updatable_graph
+def test_flash_backend_uses_public_full_graph_replay():
+    from vllm_ascend.worker.v2 import aclgraph_utils
 
-    assert use_updatable_graph(FlashAttentionBackend)
+    manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
+    manager.vllm_config = MagicMock()
+    manager.update_stream = MagicMock()
+    manager.model_runner = MagicMock()
+    manager.model_runner.attn_groups = [[SimpleNamespace(backend=attention_backend.FlashAttentionBackend)]]
+    metadata = {"attn": object()}
+    manager.model_runner.model_state = SimpleNamespace(attn_metadata=metadata)
+    manager.model_runner.dp_size = 2
+    manager.model_runner.speculative_config = None
+    manager.recovery_replayed_graphs = None
+    descriptor = MagicMock(num_tokens=2, cg_mode=CUDAGraphMode.FULL)
+    forward_context = object()
+    output = torch.tensor([7.0])
+    with (
+        patch.object(aclgraph_utils, "set_current_vllm_config", side_effect=lambda _: nullcontext()),
+        patch("vllm.config.set_current_vllm_config", side_effect=lambda _: nullcontext()),
+        patch.object(aclgraph_utils, "set_forward_context", return_value=nullcontext()),
+        patch.object(aclgraph_utils, "get_forward_context", return_value=forward_context),
+        patch.object(aclgraph_utils.ModelCudaGraphManager, "run_fullgraph", return_value=output) as replay,
+        patch.object(
+            attention_backend.FlashAttentionImpl,
+            "update_graph_params",
+            wraps=attention_backend.FlashAttentionImpl.update_graph_params,
+        ) as update,
+    ):
+        result = manager.run_fullgraph(descriptor)
+    assert result is output
+    replay.assert_called_once_with(descriptor)
+    update.assert_called_once_with(
+        manager.update_stream, forward_context, 2, manager.vllm_config, None, draft_attn_metadatas=None
+    )
 
 
 def test_compaction_retains_order_and_zeros_all_invalid_rows():

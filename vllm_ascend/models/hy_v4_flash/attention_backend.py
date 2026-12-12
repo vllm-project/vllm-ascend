@@ -155,7 +155,6 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
 
 
 class FlashAttentionBackend(CacheOnlyAttentionBackend):
-    supports_updatable_graph = True
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "bfloat16", "fp8"]
 
     @staticmethod
