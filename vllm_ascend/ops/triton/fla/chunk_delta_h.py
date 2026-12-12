@@ -226,7 +226,10 @@ def chunk_gated_delta_rule_fwd_h(
     BT = chunk_size
 
     # This kernel never receives ``chunk_indices`` - only its row count is used - and the row
-    # count has a closed form, so building the tensor would be pure overhead.
+    # count has a closed form, so building the tensor would be pure overhead. The bound
+    # ``T // BT + N`` over-allocates by at most one row per sequence (32 rows for 32 aligned
+    # 1024-token sequences), i.e. at most ``N * H * K * V`` extra state elements; the state
+    # buffers are indexed through ``chunk_offsets``, so the unused tail is never written.
     num_chunks = None
     if cu_seqlens is not None:
         num_chunks = len(chunk_indices) if chunk_indices is not None else T // BT + len(cu_seqlens) - 1
