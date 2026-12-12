@@ -116,6 +116,9 @@ class _PackedSlot:
                     end = offset + nbytes
                     copies.append((view, buffer[offset:end].view(view.dtype).view(view.shape)))
                     offset += _aligned_nbytes(nbytes)
+                    if send and end < offset:
+                        # A reused slot may contain payload from a previous batch.
+                        buffer[end:offset].zero_()
 
         if not buffers:
             return

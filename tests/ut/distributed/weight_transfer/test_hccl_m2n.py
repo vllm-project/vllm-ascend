@@ -750,6 +750,22 @@ def test_plan_batches_packs_mixed_dtypes_within_budget():
     assert plan_batches(metas, max_bytes=96) == (range(0, 3), range(3, 4), range(4, 5))
 
 
+def test_packed_padding_cleared_on_slot_reuse(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+    src = M2NLayout(M2NMesh((1, 1), 0), None)
+    dst = M2NLayout(M2NMesh((1, 1), 1), None)
+    pieces = [plan_rank_transfers((1,), src, dst, 0)] * 2
+    slot = _PackedSlot()
+    stream = cast(Any, _FakeStream())
+    group = Mock()
+    for sentinel in (99, 77):
+        slot.buffers[1] = torch.full((32,), sentinel, dtype=torch.uint8)
+        tensors = [torch.tensor([value], dtype=torch.uint8) for value in (1, 2)]
+        slot.submit(group, stream, stream, tensors, pieces, send=True)
+        wire = group.batch_send_recv.call_args.args[0][0][1]
+        assert wire.tolist() == [1] + [0] * 15 + [2] + [0] * 15
+
+
 def test_packed_transfer_mixed_dtypes_and_noncontiguous_slices(monkeypatch):
     _patch_fake_npu(monkeypatch)
     src = M2NLayout(M2NMesh((1, 2), 0), (-1, 0))
