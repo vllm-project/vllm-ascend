@@ -1,0 +1,8 @@
+pr: 25037
+entries:
+  - category: performance
+    text: >-
+      Single-group Mooncake block-key layerwise AscendStoreConnector now skips
+      redundant PUT sessions for blocks already loaded or present in the pool,
+      and pipelines non-offload layerwise loads behind a single step-start
+      boundary rather than per-layer attention gates.
