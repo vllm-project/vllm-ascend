@@ -10,7 +10,13 @@ import torch
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, ReqMeta, block_hash_to_str
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import lookup_key
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    KeyMetadata,
+    LoadSpec,
+    ReqMeta,
+    block_hash_to_str,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemCacheAllocationError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_key_suffixes
@@ -1151,7 +1157,8 @@ def test_pd_dynamic_topology_schema_failure_does_not_copy_or_release(monkeypatch
     common.close()
 
 
-def test_pd_scheduler_preserves_producer_topology_in_writeback_and_local_hit_release():
+def test_pd_scheduler_preserves_producer_topology_in_writeback_and_local_hit_release(monkeypatch):
+    monkeypatch.setattr(pd_scheduler, "get_shared_groups", lambda *a, **kw: {"handoff_schema": "tp4"})
     pool = MagicMock()
     scheduler = PoolPDScheduler(pool, local_tp=2, handoff_schema="tp2")
     output = SimpleNamespace(finished_req_ids=set(), preempted_req_ids=set(), num_scheduled_tokens={})
@@ -1178,3 +1185,126 @@ def test_pd_scheduler_preserves_producer_topology_in_writeback_and_local_hit_rel
     scheduler.update_connector_output(SimpleNamespace(failed_recving={"r4"}))
     pool.build_connector_meta.return_value = step(reqs[0])
     assert scheduler.build_connector_meta(output).pool.requests[0].store_tp is None
+
+
+def test_local_hit_retries_failed_schema_lookup_and_caches_only_worker_schema(monkeypatch):
+    lookup = MagicMock(side_effect=[RuntimeError("unavailable"), {"handoff_schema": "tp4"}])
+    monkeypatch.setattr(pd_scheduler, "get_shared_groups", lookup)
+    scheduler = PoolPDScheduler(MagicMock(), local_tp=2, handoff_schema="tp2")
+    for rid, schema in (("unavailable", "tp4"), ("valid", "tp4"), ("invalid", "wrong")):
+        req = request(
+            [1, 2, 3],
+            request_id=rid,
+            kv_transfer_params=dict(
+                do_remote_prefill=True,
+                pool_pd_protocol=POOL_PD_PROTOCOL,
+                remote_num_prompt_tokens=3,
+                pool_pd_store_tp=4,
+                pool_pd_schema=schema,
+            ),
+        )
+        assert scheduler.get_num_new_matched_tokens(req, 2) == (0, False)
+        scheduler.update_state_after_alloc(req, SimpleNamespace(get_block_ids=lambda: [[1]]), 0)
+    assert lookup.call_count == 2
+    assert scheduler.published_prompt_ends == {"valid": 3}
+    assert scheduler.releases["unavailable"].load_error
+    assert scheduler.releases["invalid"].load_error
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_full_local_hit_validates_dynamic_schema_before_decode_writeback(tmp_path, monkeypatch, compatible):
+    monkeypatch.setattr(lookup_key, "get_zmq_rpc_path_lookup", lambda _: f"ipc://{tmp_path}/groups")
+    backend = MemoryBackend()
+    common, _ = transfer(backend, 2, 0, False, False, store_tp=2)
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_size=2))
+    server = lookup_key.LookupKeyServer(worker.pool, None)
+    pool = MagicMock(kv_cache_config=common.worker.kv_cache_config)
+    scheduler = PoolPDScheduler(pool, local_tp=2, handoff_schema=common.describe_groups()["handoff_schema"])
+    params = dict(
+        do_remote_prefill=True,
+        pool_pd_protocol=POOL_PD_PROTOCOL,
+        remote_num_prompt_tokens=5,
+        pool_pd_store_tp=4,
+        pool_pd_schema=common.describe_groups(4)["handoff_schema"] if compatible else "wrong",
+        pool_pd_handoff_id="h",
+    )
+    req = request(list(range(5)), kv_transfer_params=params)
+    output = SimpleNamespace(finished_req_ids=set(), preempted_req_ids=set(), num_scheduled_tokens={})
+    unpin = MagicMock(return_value=[0] * 4)
+    monkeypatch.setattr(backend, "soft_pin_dec", unpin)
+    try:
+        assert scheduler.get_num_new_matched_tokens(req, 4) == (0, False)
+        scheduler.update_state_after_alloc(req, SimpleNamespace(get_block_ids=lambda: [[1, 2]]), 0)
+        pool.build_connector_meta.return_value = step()
+        worker.start_load(scheduler.build_connector_meta(output))
+        scheduler.update_connector_output(worker.take_results())
+        assert unpin.called is compatible
+
+        # The first decode save completes a second page. Only a validated P
+        # can supply the first page and select the continuation's Store keys.
+        save = ReqMeta(
+            "r", block_ids_by_group=[[1, 2]], block_hashes=[b"h2", b"h4", b"h6", b"h8"], can_save=True, save_end_token=8
+        )
+        pool.build_connector_meta.return_value = step(save)
+        meta = scheduler.build_connector_meta(output).pool.requests[0]
+        assert pool.build_connector_meta.call_args.kwargs["writeback_starts"] == ({"r": 5} if compatible else {})
+        layout = next(common.prefix_layouts(4 if compatible else 2))[1]
+        hashes = [b"h8"] if compatible else [b"h4", b"h8"]
+        assert {plan.key for plan in common._plans(meta, writing=True)} == {
+            key for block_hash in hashes for key in layout.object_keys(block_hash_to_str(block_hash))
+        }
+    finally:
+        server.close()
+        common.close()
+
+
+def test_preempted_pd_request_reads_lookup_layout_and_writes_producer_layout():
+    backend = MemoryBackend()
+    common, _ = transfer(backend, 2, 0, False, False, store_tp=2, kv_role="kv_consumer")
+    pool = MagicMock()
+    scheduler = PoolPDScheduler(pool, local_tp=2, handoff_schema=common.describe_groups()["handoff_schema"])
+    req = request(
+        list(range(5)),
+        kv_transfer_params=dict(
+            do_remote_prefill=True,
+            pool_pd_protocol=POOL_PD_PROTOCOL,
+            remote_num_prompt_tokens=5,
+            pool_pd_store_tp=4,
+            pool_pd_schema=common.describe_groups(4)["handoff_schema"],
+        ),
+    )
+    output = SimpleNamespace(finished_req_ids=set(), preempted_req_ids=set(), num_scheduled_tokens={})
+    blocks = SimpleNamespace(get_block_ids=lambda: [[1, 2]], get_unhashed_block_ids_all_groups=lambda: [[1]])
+    try:
+        assert scheduler.get_num_new_matched_tokens(req, 0) == (4, True)
+        scheduler.update_state_after_alloc(req, blocks, 4)
+        pool.build_connector_meta.return_value = step()
+        scheduler.build_connector_meta(output)
+        scheduler.update_connector_output(SimpleNamespace(failed_recving=set(), finished_recving={"r"}))
+        output.preempted_req_ids = {"r"}
+        scheduler.build_connector_meta(output)
+        output.preempted_req_ids = set()
+
+        # Only D's regular lookup keys are still readable after preemption.
+        local = common.layouts[0]
+        digest = block_hash_to_str(b"h4")
+        backend.readable.update(local.key(shard, digest) for shard in range(local.store_tp))
+        pool.get_num_new_matched_tokens.side_effect = lambda req, n: (common.lookup(4, req.block_hashes), False)
+        assert scheduler.get_num_new_matched_tokens(req, 0) == (4, False)
+        scheduler.update_state_after_alloc(req, blocks, 4)
+        load = ReqMeta("r", block_ids_by_group=[[1, 2]], block_hashes=req.block_hashes, load_spec=LoadSpec(0, 4, True))
+        pool.build_connector_meta.return_value = step(load)
+        meta = scheduler.build_connector_meta(output).pool.requests[0]
+        assert {plan.key for plan in common._plans(meta, writing=False)} == set(local.object_keys(digest))
+
+        save = ReqMeta(
+            "r", block_ids_by_group=[[1, 2]], block_hashes=[b"h2", b"h4", b"h6", b"h8"], can_save=True, save_end_token=8
+        )
+        pool.build_connector_meta.return_value = step(save)
+        meta = scheduler.build_connector_meta(output).pool.requests[0]
+        producer = next(common.prefix_layouts(4))[1]
+        assert {plan.key for plan in common._plans(meta, writing=True)} == set(
+            producer.object_keys(block_hash_to_str(b"h8"))
+        )
+    finally:
+        common.close()

@@ -172,7 +172,7 @@ class ReqMeta:
     save_start_token: int = 0
     # Exact producer-computed boundary for an admitted shared PD handoff.
     published_prompt_end: int = 0
-    # Per-request object topology, including PD continuation writeback.
+    # Producer topology for PD continuation writes only. Ordinary reads use lookup's layout.
     store_tp: int | None = None
     # Prefix found during admission, carried to later save-only steps as a hint.
     shared_pool_prefix_end: int = 0
