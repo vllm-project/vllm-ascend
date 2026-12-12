@@ -1263,6 +1263,8 @@ class AscendPCPQSAIndexerBackend(QSAIndexerBackend):
 class AscendPCPQSARawKeyCache(QSARawKeyCache):
     supports_dcp = True
 
+    # TODO(main2main): Once all supported vLLM versions expose get_kv_cache_config, remove this guard,
+    # the v0.34.0 get_kv_cache_spec branch, and the matching guard in test_qsa_upstream_abi.py.
     if hasattr(QSARawKeyCache, "get_kv_cache_config"):
 
         def get_kv_cache_config(self, vllm_config):
