@@ -362,6 +362,68 @@ class TestGlobalTE(unittest.TestCase):
             ],
         )
 
+    def test_partial_initial_registration_rolls_back_before_retry(self):
+        backend = self.global_te_cls()
+        engine = backend.transfer_engine = MagicMock()
+        active = set()
+        failures = [0x2000]
+
+        def register(ptr, size):
+            if ptr in active:
+                return -7
+            if ptr in failures:
+                failures.remove(ptr)
+                return -1
+            active.add(ptr)
+            return 0
+
+        def unregister(ptr):
+            active.remove(ptr)
+            return 0
+
+        engine.register_memory.side_effect = register
+        engine.unregister_memory.side_effect = unregister
+        with self.assertRaisesRegex(RuntimeError, "ptr=0x2000, ret_value=-1"):
+            backend.register_buffer([0x1000, 0x2000], [128, 256])
+        engine.unregister_memory.assert_called_once_with(0x1000)
+        self.assertFalse(active)
+        self.assertFalse(backend.registered_buffers)
+
+        backend.register_buffer([0x1000, 0x2000], [128, 256])
+        self.assertEqual(active, {0x1000, 0x2000})
+        self.assertEqual(backend.registered_buffers, [(0x1000, 128), (0x2000, 256)])
+
+    def test_registration_exception_rolls_back_only_successful_regions(self):
+        backend = self.global_te_cls()
+        engine = backend.transfer_engine = MagicMock()
+        engine.register_memory.side_effect = [0, 0, ValueError("native failure")]
+        engine.unregister_memory.return_value = 0
+        with self.assertRaisesRegex(ValueError, "native failure"):
+            backend.register_buffer([0x1000, 0x2000, 0x3000], [128, 256, 512])
+        self.assertEqual(engine.unregister_memory.call_args_list, [call(0x2000), call(0x1000)])
+        self.assertFalse(backend.registered_buffers)
+
+    def test_failed_rollback_blocks_registration_until_cleanup(self):
+        for failure in (-2, OSError("unregister failed")):
+            with self.subTest(failure=failure):
+                backend = self.global_te_cls()
+                engine = backend.transfer_engine = MagicMock()
+                engine.register_memory.side_effect = [0, 0, -1, 0]
+                engine.unregister_memory.side_effect = [failure, 0, 0]
+                with self.assertRaisesRegex(RuntimeError, "rollback failed.*0x2000") as error:
+                    backend.register_buffer([0x1000, 0x2000, 0x3000], [128, 256, 512])
+                self.assertIn(str(failure), str(error.exception))
+                self.assertIn("ptr=0x3000", str(error.exception.__context__))
+                self.assertFalse(backend.registered_buffers)
+                with self.assertRaisesRegex(RuntimeError, "rollback"):
+                    backend.register_buffer([0x4000], [64])
+                self.assertEqual(engine.register_memory.call_count, 3)
+
+                backend.unregister_buffer()
+                self.assertEqual(engine.unregister_memory.call_args_list, [call(0x2000), call(0x1000), call(0x2000)])
+                backend.register_buffer([0x4000], [64])
+                self.assertEqual(backend.registered_buffers, [(0x4000, 64)])
+
     def test_transfer_arrays_detection_and_dispatch(self):
         src = np.array([0xFF00000000100000, 0xFF00000000200000], dtype=np.uint64)
         dst = np.array([0xFF00000000300000, 0xFF00000000400000], dtype=np.uint64)
