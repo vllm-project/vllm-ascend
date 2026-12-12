@@ -1806,6 +1806,7 @@ def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
         model_config=SimpleNamespace(),
         compilation_config=SimpleNamespace(static_forward_context={}),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
+        kv_transfer_config=None,
     )
     mock_kv_dtype.return_value = torch.bfloat16
     mock_sparse_impl.return_value = SimpleNamespace(name="impl")
@@ -1990,6 +1991,20 @@ def test_cann_index_score_uses_dense_mode_without_mask() -> None:
     assert kwargs["local_blocks"] == 0
 
 
+def test_cann_index_score_reuses_quantized_query() -> None:
+    operands = _index_score_call_operands(num_heads=1)
+    query = operands.pop("idx_q").to(torch.int8)
+    key = operands.pop("index_kv_cache").to(torch.int8)
+    key_scale = torch.ones((*key.shape[:-1], 1))
+    query_scale = torch.ones(query.shape[:-1])
+    index_score = MagicMock()
+    with patch.dict("sys.modules", {"cann_ops_transformer.ops": SimpleNamespace(msa_index_score_v2=index_score)}):
+        _minimax_m3_index_score(query, (key, key_scale), **operands, query_scale=query_scale)
+
+    assert index_score.call_args.args[0] is query
+    assert index_score.call_args.kwargs["query_scale"] is query_scale
+
+
 @pytest.mark.parametrize(
     ("max_seq_len", "expected_score_width"),
     [
@@ -2053,6 +2068,7 @@ def test_ascendc_index_prefill_limits_score_width_for_topk(
         causal_mask,
         init_blocks=1,
         local_blocks=1,
+        query_scale=None,
     )
     mock_topk.assert_called_once()
     topk_args = mock_topk.call_args.args

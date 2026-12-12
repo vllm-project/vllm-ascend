@@ -105,7 +105,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
-from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -114,6 +114,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm_ascend.models.minimax_m3.msa_m3 import (
+    _USE_ASCENDC_INDEX_SCORE_PREFILL,
     AscendMiniMaxM3Indexer,
     AscendMiniMaxM3IndexerLinear,
     AscendMiniMaxM3IndexerMetadata,
@@ -139,6 +140,7 @@ if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 _FP8_E4M3_MAX = 448.0
+_FUSED_INDEX_ROPE_QUANT_TOKENS = 32768
 _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS = 262144
 # Prefill batches fuse the O-projection MM + ReduceScatter only inside this
 # token-count range; other batches stay on the plain MM + ReduceScatter path.
@@ -364,6 +366,21 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             kv_cache_dtype=self.kv_cache_dtype,
             kv_cache_torch_dtype=self.kv_cache_torch_dtype,
         )
+        transfer = vllm_config.kv_transfer_config
+        self._enable_prefill_index_rope_quant = (
+            HAS_TRITON
+            and _USE_ASCENDC_INDEX_SCORE_PREFILL
+            and tp_size == 4
+            and self.head_dim == self.idx_head_dim == 128
+            and self.num_idx_heads == 1
+            and self.kv_cache_torch_dtype == torch.int8
+            and vllm_config.model_config.enforce_eager
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+            and (transfer is None or not transfer.is_kv_consumer)
+            and self.rotary_emb.rotary_dim == 64
+            and get_current_hardware_profile().supports(HardwareCapability.MINIMAX_M3_INT8_INDEX_ROPE_QUANT)
+        )
 
         compilation_config = vllm_config.compilation_config
         if self.layer_name in compilation_config.static_forward_context:
@@ -471,7 +488,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         positions: torch.Tensor,
         qkv: torch.Tensor,
         index_qk: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         main_qkv_size = self.q_size + 2 * self.kv_size
         if index_qk is None:
             main_qkv = qkv.narrow(-1, 0, main_qkv_size)
@@ -515,7 +532,17 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             )
 
         index_q, index_k = self._index_qk_norm(index_q, index_k)
-        if self.indexer.index_cache.dtype == torch.float8_e4m3fn:
+        index_query_scale = None
+        if self._can_fuse_prefill_index_rope_quant(positions, index_q):
+            from vllm_ascend.ops.triton.msa.minimax_indexq_rope_quant import minimax_indexq_rope_quant
+
+            index_q, index_query_scale, index_k = minimax_indexq_rope_quant(
+                index_q,
+                index_k,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+            )
+        elif self.indexer.index_cache.dtype == torch.float8_e4m3fn:
             index_q, index_k = self.rotary_emb(
                 positions,
                 index_q,
@@ -525,7 +552,22 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         else:
             index_q, index_k = self.rotary_emb(positions, index_q, index_k)
 
-        return q, k, v, index_q, index_k
+        return q, k, v, index_q, index_k, index_query_scale
+
+    def _can_fuse_prefill_index_rope_quant(self, positions: torch.Tensor, index_q: torch.Tensor) -> bool:
+        if not (
+            self._enable_prefill_index_rope_quant
+            and index_q.shape[0] == _FUSED_INDEX_ROPE_QUANT_TOKENS
+            and positions.shape == (_FUSED_INDEX_ROPE_QUANT_TOKENS,)
+            and index_q.dtype == torch.bfloat16
+            and self.rotary_emb.cos_sin_cache.dtype == torch.bfloat16
+        ):
+            return False
+        metadata = get_forward_context().attn_metadata
+        if not isinstance(metadata, dict):
+            return False
+        index_md = metadata[self.indexer.index_cache.prefix]
+        return index_md.num_prefill_tokens == index_md.num_actual_tokens == _FUSED_INDEX_ROPE_QUANT_TOKENS
 
     def _run_sparse_attention(
         self,
@@ -535,10 +577,12 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         index_query: torch.Tensor,
         index_key: torch.Tensor,
         attn_output: torch.Tensor,
+        *,
+        index_query_scale: torch.Tensor | None = None,
     ) -> None:
         """Insert KV, build sparse top-k indices, then run sparse attention."""
         self._insert_kv(key, value, index_key)
-        topk_idx = self.indexer(index_query)
+        topk_idx = self.indexer(index_query, query_scale=index_query_scale)
         self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
 
     def _can_fuse_sparse_prepare(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> bool:
@@ -642,9 +686,12 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             attn_out = attention_input.new_empty((attention_input.shape[0], self.q_size))
             torch.ops.vllm.minimax_m3_fused_sparse_forward(qkv, positions, attn_out, self.layer_name, index_qk)
         else:
-            q, k, v, index_q, index_k = self._sparse_prepare(positions, qkv, index_qk)
+            q, k, v, index_q, index_k, index_query_scale = self._sparse_prepare(positions, qkv, index_qk)
             attn_out = torch.empty_like(q)
-            torch.ops.vllm.minimax_m3_sparse_forward(q, k, v, index_q, index_k, attn_out, self.layer_name)
+            if index_query_scale is not None:
+                self._run_sparse_attention(q, k, v, index_q, index_k, attn_out, index_query_scale=index_query_scale)
+            else:
+                torch.ops.vllm.minimax_m3_sparse_forward(q, k, v, index_q, index_k, attn_out, self.layer_name)
         projected, _ = self.o_proj(attn_out)
         return projected
 

@@ -385,6 +385,7 @@ def _minimax_m3_index_score(
     *,
     init_blocks: int = 0,
     local_blocks: int = 0,
+    query_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute MSA index scores with the CANN operator.
 
@@ -394,16 +395,17 @@ def _minimax_m3_index_score(
     scoring interface; candidate forcing is applied by the TopK stage.
 
     An INT8 index cache (with its per-token ``key_scale``) selects the native
-    A8C8 path: the BF16 query is quantized per token/head on the fly and the
-    operator call is switched to ``msa_index_score_v2``.
+    A8C8 path. The caller can supply packed INT8 queries and their per-head
+    FP32 scales, or let this path quantize the BF16 query.
     """
     key = _as_ascendc_index_kv_cache(index_kv_cache)
     if key.dtype == torch.int8:
         from cann_ops_transformer.ops import msa_index_score_v2
 
-        idx_q_int8, query_scale = _quantize_index_int8(idx_q)
+        if query_scale is None:
+            idx_q, query_scale = _quantize_index_int8(idx_q)
         return msa_index_score_v2(
-            idx_q_int8,
+            idx_q,
             key,
             start_loc,
             block_table=block_table,
@@ -545,6 +547,7 @@ def minimax_m3_index_prefill(
     topk: int,
     init_blocks: int,
     local_blocks: int,
+    query_scale: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Compute AscendC prefill scores and finalize their block TopK.
 
@@ -579,6 +582,7 @@ def minimax_m3_index_prefill(
         causal_mask,
         init_blocks=init_blocks,
         local_blocks=local_blocks,
+        query_scale=query_scale,
     )
     logical_block_count = (max_seq_len + _MSA_INDEX_BLOCK_SIZE - 1) // _MSA_INDEX_BLOCK_SIZE
     logical_score_width = (
