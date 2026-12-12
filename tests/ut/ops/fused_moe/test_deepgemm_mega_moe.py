@@ -254,12 +254,13 @@ def test_target_draft_share_one_allocation_and_keep_layouts(context):
     assert torch.npu.synchronize.call_count == 2
 
 
-def test_optimized_deep_gemm_uses_the_pod_activation_and_weight_buffers(context):
+@pytest.mark.parametrize(("ep_size", "kv_role"), [(8, None), (64, "kv_consumer")])
+def test_optimized_deep_gemm_uses_the_pod_activation_and_weight_buffers(context, ep_size, kv_role):
     backend, config, group, original = context
     config.enable_optimized_deep_gemm = True
-    config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
-    group.world_size = 64
-    item = layer(ep_size=64)
+    config.kv_transfer_config = SimpleNamespace(kv_role=kv_role) if kv_role is not None else None
+    group.world_size = ep_size
+    item = layer(ep_size=ep_size)
     pod = MagicMock()
     pod._C.get_dry_run.return_value = False
     allocate = original.SymmBuffer.side_effect
@@ -287,7 +288,10 @@ def test_optimized_deep_gemm_uses_the_pod_activation_and_weight_buffers(context)
     adapter.buffer.transform_weights.assert_called_once()
     call_args = pod.fp8_fp4_mega_moe.call_args
     assert call_args.args[3] is adapter.buffer
-    assert call_args.kwargs["low_latency"] is True
+    if kv_role == "kv_consumer":
+        assert call_args.kwargs["low_latency"] is True
+    else:
+        assert "low_latency" not in call_args.kwargs
     assert call_args.kwargs["y_fp4"].shape == (0, adapter.hidden // 2)
 
     x = torch.empty((2, adapter.hidden), dtype=torch.bfloat16)

@@ -2,6 +2,6 @@ pr: 25709
 entries:
   - category: feature
     text: >-
-      Users can opt in to POD W4A4 DeepGEMM MegaMoE on Ascend 950 EP64 decode with
+      Users can opt in to POD W4A4 DeepGEMM MegaMoE on Ascend 950 with
       `additional_config.enable_optimized_deep_gemm` and a compatible `deep_gemm_pod` wheel.
       The option defaults to false.

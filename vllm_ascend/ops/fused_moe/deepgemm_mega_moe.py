@@ -141,8 +141,6 @@ class DeepGemmExperts:
         self.use_pod_a4 = ascend_config.enable_optimized_deep_gemm
         moe_runtime = deep_gemm
         if self.use_pod_a4:
-            if group.world_size != 64 or not self._mode_kwargs.get("low_latency"):
-                raise ValueError("enable_optimized_deep_gemm requires EP64 low-latency decode on a KV consumer")
             try:
                 import deep_gemm_pod
             except ModuleNotFoundError as exc:
