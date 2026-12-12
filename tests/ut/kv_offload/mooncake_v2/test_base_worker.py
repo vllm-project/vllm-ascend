@@ -68,36 +68,34 @@ def test_qsa_component_registration(monkeypatch) -> None:
     assert metadata.kv_caches_base_addr == [[tensor.data_ptr() for tensor in caches]]
 
     config.kv_cache_layout = "BLNHC"
-    with pytest.raises(ValueError, match="expected KVCacheComponentLayout"):
+    with pytest.raises(ValueError, match="expected QSA MXFP8 component 0"):
         worker.register_kv_caches({"layer.0": caches})
 
 
 def test_qsa_scale_layout_validation() -> None:
     spec = QSAMXFP8Spec(block_size=256, num_kv_heads=2, head_size=256, head_size_v=256, dtype=torch.float8_e4m3fn)
     scale = torch.empty((4, 2, 2, 512), dtype=torch.uint8)
-    shape = MooncakeBaseConnectorWorker._get_transfer_block_shape
-    hnd = spec.get_kv_cache_component_layouts("BLHNC")[-1]
-    nhd = spec.get_kv_cache_component_layouts("BLNHC")[-1]
-    assert hnd.shape == nhd.shape
+    shape = MooncakeBaseConnectorWorker._get_qsa_mxfp8_transfer_block_shape
+    assert shape(spec, scale, 3, "BLHNC") == (2, 2, 512)
     with pytest.raises(ValueError, match="exactly one KV head"):
-        shape(spec, scale, nhd)
+        shape(spec, scale, 3, "BLNHC")
     with pytest.raises(ValueError, match="contiguous"):
-        shape(spec, scale.transpose(1, 2), hnd)
+        shape(spec, scale.transpose(1, 2), 3, "BLHNC")
     with pytest.raises(ValueError, match="dtype"):
-        shape(spec, scale.float(), hnd)
+        shape(spec, scale.float(), 3, "BLHNC")
     with pytest.raises(ValueError, match="cannot distinguish"):
-        shape(make_full_spec(num_kv_heads=2), scale)
+        MooncakeBaseConnectorWorker._get_transfer_block_shape(make_full_spec(num_kv_heads=2), scale)
     with pytest.raises(ValueError, match="non-overlapping"):
-        shape(spec, scale[:1].expand_as(scale), hnd)
+        shape(spec, scale[:1].expand_as(scale), 3, "BLHNC")
 
 
 def test_qsa_single_head_nhd_components() -> None:
     spec = QSAMXFP8Spec(block_size=256, num_kv_heads=1, head_size=256, head_size_v=256, dtype=torch.float8_e4m3fn)
-    layouts = spec.get_kv_cache_component_layouts("BLNHC")
     expected = [(1, 128, 256), (1, 128, 256), (1, 128, 8), (1, 2, 512)]
-    for layout, block_shape in zip(layouts, expected, strict=True):
-        cache = torch.empty((4, *layout.shape), dtype=layout.dtype)
-        assert MooncakeBaseConnectorWorker._get_transfer_block_shape(spec, cache, layout) == block_shape
+    for index, (_, rows, width) in enumerate(expected):
+        cache = torch.empty((4, rows, 1, width), dtype=spec.dtype if index < 2 else torch.uint8)
+        shape = MooncakeBaseConnectorWorker._get_qsa_mxfp8_transfer_block_shape(spec, cache, index, "BLNHC")
+        assert shape == expected[index]
 
 
 def test_transfer_max_workers() -> None:
