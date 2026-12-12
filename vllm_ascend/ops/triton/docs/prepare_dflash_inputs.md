@@ -52,10 +52,10 @@
      - the minimum workers needed to keep Sample work within 16 elements per worker.
   3. Launch a 2-D grid `(num_reqs, workers_per_req)`.
   4. Split each request's Context range across request-local workers with quotient/remainder balancing. Each worker processes one contiguous range and writes `context_positions` and `context_slot_mapping`.
-  5. Independently split `num_query_per_req` across the same workers. Worker 0 owns query offset 0 and loads the bonus token; all other query rows use `parallel_drafting_token_id`.
+  5. Independently split `num_query_per_req` across the same workers. Worker 0 owns query offset 0 and loads the bonus token; all other query rows use `parallel_drafting_token_id`. When `input_buffers.is_padding` is present, active query rows are marked `False` in the same pass.
   6. Independently split `num_speculative_steps` across the same workers and write `sample_indices`, `sample_pos`, and `sample_idx_mapping`.
   7. Worker 0 writes the per-request scalar outputs `query_start_loc`, `seq_lens`, `temperature`, and `seeds`.
-  8. Flatten the complete launch grid and quotient/remainder-balance graph-safety padding for `query_start_loc`, `seq_lens`, sample buffers, and `query_slot_mapping`.
+  8. Flatten the complete launch grid and quotient/remainder-balance graph-safety padding for `query_start_loc`, `seq_lens`, sample buffers, `query_slot_mapping`, and optional `input_buffers.is_padding` (marked `True` on padded tail rows).
 - **Supported modes**: Atlas A2, Atlas A3, and Ascend 950. This change was
   validated on Atlas A3.
 
@@ -63,7 +63,7 @@
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `input_buffers` | Output | Preallocated DFlash query buffers containing `input_ids`, `positions`, `query_start_loc`, and `seq_lens`, written in place | `InputBuffers` | N/A |
+| `input_buffers` | Output | Preallocated DFlash query buffers containing `input_ids`, `positions`, `query_start_loc`, `seq_lens`, and optional `is_padding`, written in place | `InputBuffers` | N/A |
 | `query_slot_mapping` | Output | Physical KV slot for each DFlash query token; graph padding uses `PAD_SLOT_ID` | int32 | dense tensor |
 | `context_positions` | Output | Absolute target positions used for DFlash context KV precompute | int64 | dense tensor |
 | `context_slot_mapping` | Output | Physical KV slot for each target context token | int32 | dense tensor |

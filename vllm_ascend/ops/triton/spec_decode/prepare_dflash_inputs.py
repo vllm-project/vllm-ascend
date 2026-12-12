@@ -90,6 +90,7 @@ def _prepare_dflash_inputs_kernel(
     out_query_start_loc_ptr,
     out_seq_lens_ptr,
     out_query_slot_mapping_ptr,
+    out_is_padding_ptr,
     out_context_positions_ptr,
     out_context_slot_mapping_ptr,
     out_sample_indices_ptr,
@@ -222,6 +223,8 @@ def _prepare_dflash_inputs_kernel(
     tl.store(out_input_ids_ptr + query_idx, input_id, mask=query_mask)
     tl.store(out_query_positions_ptr + query_idx, tl.minimum(query_pos, max_model_len - 1), mask=query_mask)
     tl.store(out_query_slot_mapping_ptr + query_idx, q_slot, mask=query_mask)
+    if out_is_padding_ptr is not None:
+        tl.store(out_is_padding_ptr + query_idx, tl.full((QUERY_BLOCK_SIZE,), False, tl.int1), mask=query_mask)
 
     # Sample
     sample_begin, sample_count = _partition_work(num_speculative_steps, worker_idx, workers_per_req)
@@ -295,7 +298,10 @@ def _prepare_dflash_inputs_kernel(
 
     for i in range(qp_begin, qp_end, QUERY_PADDING_BLOCK_SIZE):
         qp_off = i + tl.arange(0, QUERY_PADDING_BLOCK_SIZE)
-        tl.store(out_query_slot_mapping_ptr + qp_off, PAD_SLOT_ID, mask=qp_off < qp_end)
+        qp_mask = qp_off < qp_end
+        tl.store(out_query_slot_mapping_ptr + qp_off, PAD_SLOT_ID, mask=qp_mask)
+        if out_is_padding_ptr is not None:
+            tl.store(out_is_padding_ptr + qp_off, tl.full((QUERY_PADDING_BLOCK_SIZE,), True, tl.int1), mask=qp_mask)
 
 
 def prepare_dflash_inputs_triton(
@@ -379,6 +385,7 @@ def prepare_dflash_inputs_triton(
         input_buffers.query_start_loc,
         input_buffers.seq_lens,
         query_slot_mapping,
+        getattr(input_buffers, "is_padding", None),
         context_positions,
         context_slot_mapping,
         sample_indices,
@@ -417,9 +424,3 @@ def prepare_dflash_inputs_triton(
         SAMPLE_PADDING_BLOCK_SIZE=_SAMPLE_PADDING_BLOCK_SIZE,
         QUERY_PADDING_BLOCK_SIZE=_QUERY_PADDING_BLOCK_SIZE,
     )
-    # Upstream's prepare kernel also writes is_padding: the query rows above are
-    # real and the rest up to max_num_tokens is padding. MoE layers in the draft
-    # read it to skip padding rows, and graph capture leaves it all True.
-    num_query_tokens = num_reqs * num_query_per_req
-    input_buffers.is_padding[:num_query_tokens].fill_(False)
-    input_buffers.is_padding[num_query_tokens:max_num_tokens].fill_(True)
