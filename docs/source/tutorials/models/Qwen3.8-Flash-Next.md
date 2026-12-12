@@ -324,7 +324,7 @@ Before starting:
 **Common settings:**
 
 - All three examples enable Model Runner V2, async scheduling, expert parallelism, prefix caching, decode graph capture (`FULL_DECODE_ONLY`), and three-token MTP. MTP explicitly sets `enforce_eager=false` to allow graph execution; `true` forces eager execution for MTP.
-- `cpu_offload=true` places Engram embedding tables in host memory; `dp_shared_memory=false` disables sharing for DP1. Use a checkpoint with supported n-gram layers and sufficient host memory.
+- W4A8 / W4A8-MXFP checkpoints store the PLE n-gram table in quantized INT8 or MXFP8 form. On the recommended `v0.32.0rc` line, Ascend Engram CPU offload only accepts BF16 host tables, so these examples set `cpu_offload=false`. Keep `dp_shared_memory=false` for DP1; set it to `true` only when multiple Decode DP replicas share one host.
 - CPU binding, FlashComm1, shared expert DP, and shared expert overlap are enabled. Shared expert DP requires expert parallelism and TP > 1. `enable_fused_mc2=0` disables fused MC2; norm/quantization fusion is disabled.
 - `--mamba-cache-mode align` aligns GDN and PLE state checkpoints for prefix caching. Tool calling and reasoning parsing are covered in [Section 6](#6-functional-verification).
 - Multimodal requests require a vision encoder; add `--language-model-only` for text-only serving.
@@ -359,9 +359,9 @@ Before starting:
         --enable-auto-tool-choice \
         --tool-call-parser qwen3_xml \
         --reasoning-parser qwen3 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":false}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
     ```
 
@@ -399,9 +399,9 @@ Before starting:
         --enable-auto-tool-choice \
         --tool-call-parser qwen3_xml \
         --reasoning-parser qwen3 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":false}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}'
     ```
 
@@ -445,10 +445,10 @@ Before starting:
         --enable-auto-tool-choice \
         --tool-call-parser qwen3_xml \
         --reasoning-parser qwen3 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":false}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}'
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}'
     ```
 
     **Key parameters:**
@@ -481,7 +481,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     Before starting:
 
-    - Expose the required devices, mount `/etc/hccn.conf`, and use `--shm-size=128g`. Provide sufficient host memory for Engram CPU offload and DP shared memory.
+    - Expose the required devices, mount `/etc/hccn.conf`, and use `--shm-size=128g`. Provide sufficient host and container shared memory for Decode DP sharing when `dp_shared_memory=true`.
     - Run P and D in separate terminals. After both APIs are ready, start the proxy on the prefill host from the vLLM-Ascend repository root.
 
     **Prefill:**
@@ -529,10 +529,10 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-expert-parallel \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":false}' \
         --enforce-eager \
         --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_prefill_mc2":true,"enable_fused_mc2":0,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":32600,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4,"pp_size":2},"decode":{"dp_size":4,"tp_size":2}}}'
     ```
 
@@ -581,10 +581,10 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-expert-parallel \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":32700,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4,"pp_size":2},"decode":{"dp_size":4,"tp_size":2}}}'
     ```
 
@@ -637,7 +637,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     Before starting:
 
-    - Expose the required devices, mount `/etc/hccn.conf`, and use `--shm-size=128g`. Provide sufficient host memory for Engram CPU offload and DP shared memory.
+    - Expose the required devices, mount `/etc/hccn.conf`, and use `--shm-size=128g`. Provide sufficient host and container shared memory for Decode DP sharing when `dp_shared_memory=true`.
     - Run P and D in separate terminals. After both APIs are ready, start the proxy on the prefill host from the vLLM-Ascend repository root.
 
     **Prefill:**
@@ -689,10 +689,10 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-expert-parallel \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":false}' \
         --enforce-eager \
         --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_prefill_mc2":true,"enable_fused_mc2":0,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":32600,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4},"decode":{"dp_size":4,"tp_size":2}}}'
     ```
 
@@ -744,10 +744,10 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-expert-parallel \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":32700,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4},"decode":{"dp_size":4,"tp_size":2}}}'
     ```
 
@@ -804,7 +804,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     | Mooncake role / KV base port | `kv_producer` / 30000 | `kv_consumer` / 30100 |
     | Maximum context / sequences / batched tokens | 143360 / 64 / 4096 | 143360 / 64 / 4096 |
 
-    Both roles load `Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp`. Set `local_ip` to the serving host address and `nic_name` to its network interface in each command block. Provide sufficient host memory for Engram CPU offload and shared memory.
+    Both roles load `Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp`. Set `local_ip` to the serving host address and `nic_name` to its network interface in each command block. Provide sufficient host and container shared memory for Decode DP sharing when `dp_shared_memory=true`.
 
     Run Prefill and Decode in separate terminals. Start the proxy after both APIs are ready. Port 8087 is also used by the colocated example, so stop that service before starting this proxy.
 
@@ -868,7 +868,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --max-num-seqs 64 \
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.90 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":true}' \
         --enable-prefix-caching \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
@@ -876,7 +876,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-expert-parallel \
         --compilation-config '{"cudagraph_mode":"NONE"}' \
         --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":30000,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2},"decode":{"dp_size":2,"tp_size":2}}}'
     ```
 
@@ -938,7 +938,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --max-num-seqs 64 \
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.90 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":true}' \
         --enable-prefix-caching \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
@@ -946,7 +946,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-expert-parallel \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false},"scheduler_config":{"recompute_scheduler_enable":true}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":30100,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2},"decode":{"dp_size":2,"tp_size":2}}}'
     ```
 
@@ -994,7 +994,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 - A2 Prefill uses TP4 × PP2 × DP1 (EP4), and A3 Prefill uses TP2 × PP4 × DP1 (EP2). Both run in eager mode with `enable_prefill_mc2=true` and fused MC2 disabled. Check MC2 token limits before increasing the batch budget.
 - A2 and A3 Decode use TP2 × DP4 (EP8), `FULL_DECODE_ONLY`, NPU graph extension, static kernels, and recompute scheduling; super kernels are disabled.
 - Both roles use three MTP draft tokens, with `enforce_eager=true` on P and `false` on D. Batch tokens are 8192; P/D HCCL buffers are 8192/512.
-- Engram CPU offload requires supported n-gram layers and sufficient host memory. P uses `dp_shared_memory=false`; D uses `true`. Shared-memory DP replicas must share a host and shared-memory namespace.
+- These W4A8 examples keep Engram on device (`cpu_offload=false`). Prefill uses `dp_shared_memory=false`; Decode uses `true`. Shared-memory DP replicas must share a host and shared-memory namespace.
 - Both roles set prefix caching, Mamba cache mode `align`, and Mamba state dtype `bfloat16`. Keep Mooncake TP/PP/DP declarations consistent with the model commands; clear `VLLM_PP_LAYER_PARTITION` to use the default partition.
 - Prefill sets `enable_fused_mc2=0` while enabling shared expert overlap.
 
@@ -1002,7 +1002,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
 - Each command starts TP2 × DP2 (EP4) on four devices. `--api-server-count 1` exposes one API endpoint per role. Use distinct DP RPC ports for Prefill and Decode.
 - Model Runner V2, async scheduling, and expert parallelism are enabled.
-- Engram uses CPU offload and DP shared memory. DP replicas must share the same host and shared-memory namespace.
+- These W4A8 examples keep Engram on device (`cpu_offload=false`) and enable Decode DP shared memory. DP replicas must share the same host and shared-memory namespace.
 - Both roles enable prefix caching with Mamba cache mode `align` and Mamba SSM cache dtype `bfloat16`.
 - Prefill uses `cudagraph_mode=NONE` with static kernels disabled.
 - Decode uses `FULL_DECODE_ONLY`, static kernels, and recompute scheduling. MTP sets `enforce_eager=false` to allow graph execution.
@@ -1075,9 +1075,9 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
         --async-scheduling \
         --enable-expert-parallel \
         --compilation-config '{"cudagraph_mode":"NONE"}' \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":false}' \
         --additional-config '{"enable_shared_expert_dp":false,"enable_flashcomm1":true,"enable_prefill_mc2":true,"enable_fused_mc2":0,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"34600","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4,"pp_size":2,"pp_layer_partition":"24,24"},"decode":{"dp_size":4,"tp_size":2}}}'
     ```
 
@@ -1123,10 +1123,10 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
             --no-enable-prefix-caching \
             --async-scheduling \
             --enable-expert-parallel \
-            --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+            --engram-config '{"cpu_offload":false,"dp_shared_memory":true}' \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
             --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
-            --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
+            --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
             --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"'"$kv_port"'","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4,"pp_size":2,"pp_layer_partition":"24,24"},"decode":{"dp_size":4,"tp_size":2}}}' &
     done
     wait
@@ -1228,9 +1228,9 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
         --async-scheduling \
         --enable-expert-parallel \
         --compilation-config '{"cudagraph_mode":"NONE"}' \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":false}' \
         --additional-config '{"enable_shared_expert_dp":false,"enable_flashcomm1":true,"enable_prefill_mc2":true,"enable_fused_mc2":0,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"34600","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4,"pp_size":2,"pp_layer_partition":"24,24"},"decode":{"dp_size":4,"tp_size":2}}}'
     ```
 
@@ -1276,10 +1276,10 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
             --no-enable-prefix-caching \
             --async-scheduling \
             --enable-expert-parallel \
-            --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+            --engram-config '{"cpu_offload":false,"dp_shared_memory":true}' \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
             --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
-            --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
+            --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
             --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"'"$kv_port"'","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4,"pp_size":2,"pp_layer_partition":"24,24"},"decode":{"dp_size":4,"tp_size":2}}}' &
     done
     wait
@@ -1362,10 +1362,10 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":false}' \
         --compilation-config '{"cudagraph_mode":"NONE"}' \
         --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":32470,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":2,"pp_layer_partition":"25,23"},"decode":{"dp_size":2,"tp_size":2}}}'
     ```
 
@@ -1397,10 +1397,10 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false},"enable_fused_mc2":0}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":32480,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":2,"pp_layer_partition":"25,23"},"decode":{"dp_size":2,"tp_size":2}}}'
     ```
 
@@ -1439,7 +1439,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     - Prefill partitions the layers across two pipeline stages with `VLLM_PP_LAYER_PARTITION=25,23`. Keep `pp_size=2` and `pp_layer_partition="25,23"` in both Mooncake configurations consistent with this partition.
     - Decode uses TP2 × DP2 behind one API endpoint on port `8248`; the proxy routes to that endpoint rather than separate DP-rank APIs.
     - Both roles enable prefix caching. Prefill disables graph capture and sets MTP `enforce_eager=true`. Decode uses `FULL_DECODE_ONLY`, sets MTP `enforce_eager=false`, enables static kernels, and disables super kernels.
-    - Both roles enable Engram CPU offload. Decode enables DP shared memory for its two replicas. Both roles use `HCCL_BUFFSIZE=512` and set `VLLM_ENGINE_READY_TIMEOUT_S=4800`. Provide sufficient host memory and container shared memory for the deployment.
+    - Both roles keep Engram on device (`cpu_offload=false`). Decode enables DP shared memory for its two replicas. Both roles use `HCCL_BUFFSIZE=512` and set `VLLM_ENGINE_READY_TIMEOUT_S=4800`. Provide sufficient host and container shared memory for the deployment.
     - `VLLM_ASCEND_PLE_BACKEND` only applies to runtimes that implement it; an unknown-variable warning means it has no effect.
 
 ### 5.4 Long-Context PD Separation Deployment
@@ -1508,10 +1508,10 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-expert-parallel \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":false}' \
         --enforce-eager \
         --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_prefill_mc2":true,"enable_fused_mc2":0,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --hf-overrides '{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":4.0,"original_max_position_embeddings":262144}}}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":32600,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4},"decode":{"dp_size":4,"tp_size":2}}}'
     ```
@@ -1562,10 +1562,10 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-expert-parallel \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --hf-overrides '{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":4.0,"original_max_position_embeddings":262144}}}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":32700,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4},"decode":{"dp_size":4,"tp_size":2}}}'
     ```
@@ -1658,10 +1658,10 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-expert-parallel \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":false}' \
         --enforce-eager \
         --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_prefill_mc2":true,"enable_fused_mc2":0,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --hf-overrides '{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":4.0,"original_max_position_embeddings":262144}}}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":32600,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4},"decode":{"dp_size":4,"tp_size":2}}}'
     ```
@@ -1710,10 +1710,10 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-expert-parallel \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --hf-overrides '{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":4.0,"original_max_position_embeddings":262144}}}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":32700,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2,"pp_size":4},"decode":{"dp_size":4,"tp_size":2}}}'
     ```
@@ -1790,10 +1790,10 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --mamba-ssm-cache-dtype bfloat16 \
         --async-scheduling \
         --enable-expert-parallel \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":false}' \
         --compilation-config '{"cudagraph_mode":"NONE"}' \
         --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --hf-overrides '{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":4.0,"original_max_position_embeddings":262144}}}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"32470","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4},"decode":{"dp_size":1,"tp_size":4}}}'
     ```
@@ -1831,10 +1831,10 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --mamba-ssm-cache-dtype bfloat16 \
         --async-scheduling \
         --enable-expert-parallel \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":false}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --hf-overrides '{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":4.0,"original_max_position_embeddings":262144}}}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"32480","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4},"decode":{"dp_size":1,"tp_size":4}}}'
     ```
@@ -1874,7 +1874,7 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
     - Both roles use TP4 × DP1 without pipeline parallelism. The Mooncake declarations use `tp_size=4` and `dp_size=1` for both roles.
     - Both roles use Mamba cache mode `align` and Mamba SSM cache dtype `bfloat16`.
     - Prefill disables graph capture and sets MTP `enforce_eager=true`. Decode uses `FULL_DECODE_ONLY`, sets MTP `enforce_eager=false`, and enables static kernels and recompute scheduling.
-    - Both roles enable Engram CPU offload with `dp_shared_memory=false` and use `HCCL_BUFFSIZE=512`. The supplied configuration sets the engine-ready timeout to 2400 seconds on Prefill and 4800 seconds on Decode; the model-execution timeout is 3000 seconds on both roles.
+    - Both roles keep Engram on device (`cpu_offload=false`) with `dp_shared_memory=false` and use `HCCL_BUFFSIZE=512`. The supplied configuration sets the engine-ready timeout to 2400 seconds on Prefill and 4800 seconds on Decode; the model-execution timeout is 3000 seconds on both roles.
     - `VLLM_ASCEND_PLE_BACKEND` only applies to runtimes that implement it; an unknown-variable warning means it has no effect.
 
 ### 5.5 PD Separation with MemCache Three-Tier KV Cache Pool
@@ -2081,10 +2081,10 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-expert-parallel \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":false}' \
         --enforce-eager \
         --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_prefill_mc2":true,"enable_fused_mc2":0,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":32600,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4,"pp_size":2},"decode":{"dp_size":4,"tp_size":2}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p","use_layerwise":false}}]}}'
     ```
 
@@ -2142,10 +2142,10 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-expert-parallel \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":32700,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4,"pp_size":2},"decode":{"dp_size":4,"tp_size":2}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_d","use_layerwise":false}}]}}'
     ```
 
@@ -2153,7 +2153,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
 
 === "A3 series"
 
-    The 128k/1k multi-prefix pooling example uses 16 devices, eight per role. Prefill uses TP2 × PP2 × DP2 (EP4) on devices 0–7, and Decode uses TP2 × DP4 (EP8) on devices 8–15. Both Mooncake configurations declare this topology. Both roles enable Engram CPU offload and DP shared memory.
+    The 128k/1k multi-prefix pooling example uses 16 devices, eight per role. Prefill uses TP2 × PP2 × DP2 (EP4) on devices 0–7, and Decode uses TP2 × DP4 (EP8) on devices 8–15. Both Mooncake configurations declare this topology. Both roles keep Engram on device (`cpu_offload=false`) and enable DP shared memory.
 
     **Prepare a new pool:**
 
@@ -2280,10 +2280,10 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-expert-parallel \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":true}' \
         --enforce-eager \
         --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_prefill_mc2":true,"enable_fused_mc2":0,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":32600,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":2},"decode":{"dp_size":4,"tp_size":2}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_p","use_layerwise":false}}]}}'
     ```
 
@@ -2340,10 +2340,10 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-expert-parallel \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --engram-config '{"cpu_offload":false,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":32700,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2,"pp_size":2},"decode":{"dp_size":4,"tp_size":2}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen38_pool_d","use_layerwise":false}}]}}'
     ```
 
@@ -2480,10 +2480,10 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --mamba-ssm-cache-dtype bfloat16 \
       --async-scheduling \
       --enable-expert-parallel \
-      --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+      --engram-config '{"cpu_offload":false,"dp_shared_memory":true}' \
       --compilation-config '{"cudagraph_mode":"NONE"}' \
       --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}' \
-      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
+      --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
       --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"32470","kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2},"decode":{"dp_size":2,"tp_size":2}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}' \
       --enable-auto-tool-choice \
       --tool-call-parser qwen3_coder \
@@ -2520,10 +2520,10 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --mamba-ssm-cache-dtype bfloat16 \
       --async-scheduling \
       --enable-expert-parallel \
-      --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+      --engram-config '{"cpu_offload":false,"dp_shared_memory":true}' \
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
       --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
-      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
+      --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
       --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"32480","kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2},"decode":{"dp_size":2,"tp_size":2}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"1","use_layerwise":false}}]}}' \
       --enable-auto-tool-choice \
       --tool-call-parser qwen3_coder \
@@ -2820,7 +2820,7 @@ Use the configuration for your hardware and deployment mode. The table summarize
 
 Pair the P/D rows for your hardware. A2 uses two eight-device hosts; A3 uses one 16-device host. On A2 and A3, Prefill uses `--enforce-eager` for basic PD, long context, and three-tier pooling. The 10k image-and-text Prefill example in Section 5.3 uses `cudagraph_mode=NONE` on all three platforms. All 950DT Prefill examples use `cudagraph_mode=NONE`. All PD Decode examples use `FULL_DECODE_ONLY` with static kernels enabled.
 
-For MemCache three-tier pooling, A2 uses the basic PD token budgets above. Use the dedicated pooling rows for A3 and 950DT products and the corresponding commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). Both 950DT products roles use `HCCL_BUFFSIZE=512`. Pool and UBS IO memory must be budgeted separately from Engram CPU offload.
+For MemCache three-tier pooling, A2 uses the basic PD token budgets above. Use the dedicated pooling rows for A3 and 950DT products and the corresponding commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). Both 950DT products roles use `HCCL_BUFFSIZE=512`. Pool and UBS IO memory must be budgeted separately from Engram device memory and other host reservations.
 
 ### 9.2 Tuning Guidelines
 
