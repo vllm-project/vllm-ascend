@@ -829,6 +829,19 @@ that includes that change to get the optimization with the same serving flags.
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 1999 \
+        --prefill "${P_IP}:7100,7101,7102,7103,7104,7105,7106,7107" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
+    ```
+
     Check `GET /health` on every backend API endpoint (`7100-7107` on each
     node) before sending requests through the proxy. The proxy's
     `/healthcheck` reports configured instance counts, not backend readiness.
@@ -1335,6 +1348,19 @@ that includes that change to get the optimization with the same serving flags.
         --decoder-ports {7100..7115}
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 1999 \
+        --prefill "${P_IP}:7100,7101,7102,7103" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107,7108,7109,7110,7111,7112,7113,7114,7115"
+    ```
+
     `--workers 4` starts four proxy worker processes with shared scheduling
     state. This does not change the number of Prefill or Decode engines.
     For more details, see
@@ -1695,6 +1721,19 @@ that includes that change to get the optimization with the same serving flags.
         --prefiller-ports 7100 7101 \
         --decoder-hosts <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> \
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 2999 \
+        --prefill "${P_IP}:7100,7101" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
     ```
 
     #### 5.2.2.5 Key Parameter Descriptions
@@ -2121,6 +2160,19 @@ Select the tab for the target hardware.
         --prefiller-ports 7100 7101 7102 7103 7104 7105 7106 7107 \
         --decoder-hosts "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 1999 \
+        --prefill "${P_IP}:7100,7101,7102,7103,7104,7105,7106,7107" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107"
     ```
 
     Check `GET /health` on every backend API endpoint (`7100-7107` on each
@@ -2576,6 +2628,19 @@ Select the tab for the target hardware.
                         "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
                         "$D_IP" "$D_IP" "$D_IP" "$D_IP" \
         --decoder-ports {7100..7115}
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P_IP="<PREFILL_IP>"
+    D_IP="<DECODE_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 1999 \
+        --prefill "${P_IP}:7100,7101,7102,7103" \
+        --decode "${D_IP}:7100,7101,7102,7103,7104,7105,7106,7107,7108,7109,7110,7111,7112,7113,7114,7115"
     ```
 
     `--workers 4` starts four proxy worker processes with shared scheduling

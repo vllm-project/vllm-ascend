@@ -786,6 +786,19 @@ For DP>1, the launcher executes the role script without filtering.
         --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 8000 \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
+    ```
+
     **Key Parameter Descriptions**
 
     - `--data-parallel-size`, `--tensor-parallel-size`, and
@@ -1052,6 +1065,30 @@ For DP>1, the launcher executes the role script without filtering.
       --prefiller-ports $(seq "$P_PORT0" $((P_PORT0 + P_N - 1))) \
       --decoder-hosts $(printf "$D_IP %.0s" $(seq 1 "$D_N")) \
       --decoder-ports $(seq "$D_PORT0" $((D_PORT0 + D_N - 1)))
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    #!/usr/bin/env bash
+
+    P_IP="${P_IP:-<PREFILL_NODE_IP>}"
+    P_N=${P_N:-1}
+    P_PORT0=${P_PORT0:-9081}
+    D_IP="${D_IP:-<DECODE_NODE_IP>}"
+    D_N=${D_N:-16}
+    D_PORT0=${D_PORT0:-9900}
+
+    P_PORTS=$(seq -s, "$P_PORT0" "$((P_PORT0 + P_N - 1))")
+    D_PORTS=$(seq -s, "$D_PORT0" "$((D_PORT0 + D_N - 1))")
+
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+      --host 0.0.0.0 \
+      --port 8081 \
+      --prefill "${P_IP}:${P_PORTS}" \
+      --decode "${D_IP}:${D_PORTS}"
     ```
 
     **Key Parameter Descriptions**
@@ -1434,6 +1471,20 @@ For DP>1, the launcher executes the role script without filtering.
       --prefiller-ports 9081 \
       --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
       --decoder-ports 9900 9901 9902 9903 9900 9901 9902 9903
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 8081 \
+        --prefill "${P0_IP}:9081" \
+        --decode "${D0_IP}:9900,9901,9902,9903;${D1_IP}:9900,9901,9902,9903"
     ```
 
     ##### Key parameter differences from the A3 series layout

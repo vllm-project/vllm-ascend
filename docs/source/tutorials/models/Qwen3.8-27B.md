@@ -595,6 +595,22 @@ python load_balance_proxy_server_example.py \
     --decoder-ports 8088
 ```
 
+Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+```shell
+unset ftp_proxy
+unset https_proxy
+unset http_proxy
+
+python3 -m coord \
+    --host 0.0.0.0 \
+    --port 8199 \
+    --prefill "127.0.0.1:8081" \
+    --prefill "127.0.0.1:8082" \
+    --prefill "127.0.0.1:8083" \
+    --decode "127.0.0.1:8088"
+```
+
 Send client requests to `http://<HOST_IP>:8199`.
 
 **Key Parameter Descriptions:**
@@ -768,6 +784,23 @@ python load_balance_proxy_server_example.py \
     --prefiller-ports 9090 9092 9094 9096 \
     --decoder-hosts 127.0.0.1 \
     --decoder-ports 10000
+```
+
+Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+```shell
+unset ftp_proxy
+unset https_proxy
+unset http_proxy
+
+python3 -m coord \
+    --host 0.0.0.0 \
+    --port 8090 \
+    --prefill "127.0.0.1:9090" \
+    --prefill "127.0.0.1:9092" \
+    --prefill "127.0.0.1:9094" \
+    --prefill "127.0.0.1:9096" \
+    --decode "127.0.0.1:10000"
 ```
 
 Send client requests to `http://<HOST_IP>:8090`.

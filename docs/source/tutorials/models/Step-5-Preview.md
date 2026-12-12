@@ -550,6 +550,20 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
     --decoder-ports 7778
 ```
 
+Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+```bash
+P_IP="<P0_IP>"
+D_IP="<D0_IP>"
+PROXY_PORT="<PROXY_PORT>"
+
+python3 -m coord \
+    --host 0.0.0.0 \
+    --port "${PROXY_PORT}" \
+    --prefill "${P_IP}:7778" \
+    --decode "${D_IP}:7778"
+```
+
 Register only P0 as the Prefill backend and only D0 as the Decode backend; P1 and D1–D3 are headless and expose no HTTP API. Send client requests to the Proxy; it forwards Prefill work to P0 and generation work to the Decode group. The Proxy must forward `kv_transfer_params` unchanged, because the Decode role validates the KV lease duration from that field.
 
 #### 5.2.4 Key PD Settings {: #524-key-pd-settings }
