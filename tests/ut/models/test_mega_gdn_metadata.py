@@ -90,3 +90,46 @@ def test_decode_padding_and_mixed_batches_skip_fast_path(case):
         batch.query_start_loc_cpu = torch.tensor([0, 5, 5])
     Builder._mark_mega_decode_contiguous(meta, batch)
     assert not getattr(meta, "mega_decode_tokens_contiguous", False)
+
+
+@pytest.mark.parametrize("variant", ["exact", "padding", "mixed", "null_page", "duplicate_page", "uncaptured"])
+def test_prefill_graph_metadata_requires_exact_pure_batch(monkeypatch, variant):
+    from vllm_ascend.attention import gdn_recoverssm_metadata as metadata_module
+
+    monkeypatch.setattr(metadata_module, "get_ascend_config", lambda: NS(mega_gdn_prefill_graph_shapes=((8, 2),)))
+    slots = [7, 3]
+    builder = NS(
+        spec_state_indices_tensor=torch.empty(2, dtype=torch.int32),
+        _mega_prefill_graph_buffers={},
+    )
+    meta = NS(
+        num_prefills=2,
+        num_prefill_tokens=8,
+        num_decodes=int(variant == "mixed"),
+        num_spec_decodes=0,
+        checkpoint=None,
+        non_spec_token_indx=None,
+        prefill_has_initial_state=torch.zeros(2, dtype=torch.bool),
+        mega_prefill_graph=None,
+    )
+    batch = NS(num_actual_tokens=8, num_reqs=3 if variant == "padding" else 2)
+    if variant == "null_page":
+        slots[1] = 0
+    elif variant == "duplicate_page":
+        slots[1] = slots[0]
+    elif variant == "uncaptured":
+        meta.num_prefill_tokens = batch.num_actual_tokens = 7
+    meta.mega_prefill_pages = prepare_mega_prefill_pages(torch.tensor(slots), torch.tensor([0, 3, 8]))
+
+    Builder._prepare_mega_prefill_graph_metadata(builder, meta, batch, 2)
+    if variant == "exact":
+        first = meta.mega_prefill_graph
+        assert first.max_slot == 7
+        assert first.uploaded is False
+        meta.mega_prefill_pages = prepare_mega_prefill_pages(torch.tensor([5, 9]), torch.tensor([0, 4, 8]))
+        Builder._prepare_mega_prefill_graph_metadata(builder, meta, batch, 2)
+        assert meta.mega_prefill_graph.max_slot == 9
+        assert meta.mega_prefill_graph.buffers is first.buffers
+    else:
+        assert meta.mega_prefill_graph is None
+        assert not builder._mega_prefill_graph_buffers

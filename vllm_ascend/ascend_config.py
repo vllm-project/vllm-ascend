@@ -845,6 +845,8 @@ class AscendConfig:
     # numerical equivalence and performance are qualified on supported NPUs.
     enable_mega_gdn: bool = False
     """Enable the A3 Qwen3.6-35B FlashInfer Mega GDN operators."""
+    mega_gdn_prefill_graph_shapes: tuple[tuple[int, int], ...] = ()
+    """Exact (tokens, requests) shapes for capturing the pure Prefill operator."""
 
     gdn_internal_prefill_checkpoints: bool = False
     enable_shared_expert_dp: bool = False

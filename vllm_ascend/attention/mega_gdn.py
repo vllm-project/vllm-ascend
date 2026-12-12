@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Eager prefill and graph-capable speculative Qwen GDN decode for the A3 FlashInfer mega operators."""
+"""Qwen GDN prefill and speculative decode for the A3 FlashInfer mega operators."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 import torch_npu
 from flashinfer import mega_gdn_prefill
 from flashinfer.attention import mega_gdn_decode
+from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
+from vllm_ascend.attention.gdn_recoverssm_metadata import MegaPrefillGraphMetadata
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
 
 
@@ -56,12 +61,64 @@ def prepare_weights(layer):
     return params
 
 
+@dataclass
+class MegaPrefillGraph:
+    graph: torch.npu.NPUGraph
+    inputs: tuple[torch.Tensor, ...]
+    addresses: tuple[int, ...]
+
+
+def _run_prefill_graph(
+    layer,
+    hidden_states: torch.Tensor,
+    output: torch.Tensor,
+    meta,
+    prefill: Callable,
+) -> bool:
+    batch = meta.mega_prefill_graph
+    buffers = batch.buffers
+    caches = layer.kv_cache[:2]
+    if not hidden_states.is_contiguous() or torch_npu.get_npu_format(hidden_states) != 2:
+        return False
+    if any(batch.max_slot >= cache.shape[0] for cache in caches):
+        return False
+    key = (hidden_states.shape[0], meta.num_prefills)
+    if not hasattr(layer, "_mega_prefill_graphs"):
+        layer._mega_prefill_graphs = {}
+    graphs = layer._mega_prefill_graphs
+    inputs = (hidden_states, output, *caches, buffers.slots, buffers.starts, buffers.initial)
+    addresses = tuple(t.data_ptr() for t in inputs)
+    entry = graphs.get(key)
+    if entry is not None and entry.addresses != addresses:
+        # A different outer piecewise graph may own different activations.
+        return False
+    if not batch.uploaded:
+        buffers.slots.copy_(meta.mega_prefill_pages.slots, non_blocking=True)
+        buffers.starts.copy_(meta.mega_prefill_pages.starts, non_blocking=True)
+        buffers.initial.copy_(meta.prefill_has_initial_state)
+        batch.uploaded = True
+    if entry is None:
+        # Keep the outer split so the per-batch connector callbacks run outside
+        # capture. Only the tensor operation is in this subgraph.
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            prefill(hidden_states, buffers.initial, buffers, target=output)
+        entry = MegaPrefillGraph(graph, inputs, addresses)
+        graphs[key] = entry
+        logger.info_once("Captured pure Mega GDN Prefill ACL graphs.", scope="process")
+    else:
+        logger.info_once("Replayed a cached pure Mega GDN Prefill ACL graph.", scope="process")
+    entry.graph.replay()
+    return True
+
+
 def forward_mega_gdn(layer, hidden_states, output=None):
     capturing = torch.npu.is_current_stream_capturing()
     if capturing and not hasattr(layer, "_mega_gdn_weights"):
         raise RuntimeError("Mega GDN requires weight preparation before capture")
     params = prepare_weights(layer)
-    metadata = get_forward_context().attn_metadata
+    context = get_forward_context()
+    metadata = context.attn_metadata
     if metadata is None or layer.prefix not in metadata:
         if capturing:
             raise RuntimeError("Cannot capture Mega GDN without layer metadata")
@@ -92,8 +149,12 @@ def forward_mega_gdn(layer, hidden_states, output=None):
         if pages.slots.numel() == 0:
             return torch.zeros_like(x)
         original = x
-        if pages.token_indices is not None:
-            x = x.index_select(0, pages.token_indices)
+        if isinstance(pages, MegaPrefillGraphMetadata):
+            token_indices = None
+        else:
+            token_indices = pages.token_indices
+        if token_indices is not None:
+            x = x.index_select(0, token_indices)
             initial = initial.index_select(0, pages.request_indices)
         out = mega_gdn_prefill(
             _nd(x.contiguous()),
@@ -119,9 +180,9 @@ def forward_mega_gdn(layer, hidden_states, output=None):
             out=target,
             backend="ascendc",
         )
-        if pages.token_indices is None:
+        if token_indices is None:
             return out
-        return torch.zeros_like(original).index_copy_(0, pages.token_indices, out)
+        return torch.zeros_like(original).index_copy_(0, token_indices, out)
 
     def decode(x):
         # The metadata builder refreshes these shared global page IDs before replay.
@@ -184,6 +245,15 @@ def forward_mega_gdn(layer, hidden_states, output=None):
             and output.untyped_storage().data_ptr() != hidden_states.untyped_storage().data_ptr()
         ):
             target = output
+        if (
+            target is not None
+            and not capturing
+            and meta.mega_prefill_graph is not None
+            and context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+            and _run_prefill_graph(layer, hidden_states, target, meta, prefill)
+        ):
+            maybe_save_kv_layer_to_connector(layer.prefix, [])
+            return target
         result = prefill(hidden_states, meta.prefill_has_initial_state, pages, target=target)
         maybe_save_kv_layer_to_connector(layer.prefix, [])
         if output is not None and target is None:

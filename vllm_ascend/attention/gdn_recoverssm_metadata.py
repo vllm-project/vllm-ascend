@@ -81,10 +81,27 @@ def prepare_mega_prefill_pages(slots: torch.Tensor, starts: torch.Tensor) -> Meg
 
 
 @dataclass
+class MegaPrefillGraphMetadata:
+    """Fixed-address device metadata shared by the layers in one attention group."""
+
+    slots: torch.Tensor
+    starts: torch.Tensor
+    initial: torch.Tensor
+
+
+@dataclass
+class MegaPrefillGraphBatch:
+    buffers: MegaPrefillGraphMetadata
+    max_slot: int
+    uploaded: bool = False
+
+
+@dataclass
 class AscendGDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
     mega_decode_page_ids: torch.Tensor | None = None
     mega_decode_tokens_contiguous: bool = False
     mega_prefill_pages: MegaPrefillPages | None = None
+    mega_prefill_graph: MegaPrefillGraphBatch | None = None
     mega_non_spec_decode_pages: MegaPrefillPages | None = None
     recoverssm_commit: AscendGDNRecoverSSMCommitMetadata | None = None
     recoverssm_context: GDNRecoverSSMCommitContext | None = field(
@@ -150,6 +167,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._context: GDNRecoverSSMCommitContext | None = None
         self._mega_decode_graph_pages: torch.Tensor | None = None
         self._capturing = False
+        self._mega_prefill_graph_buffers: dict[tuple[int, int], MegaPrefillGraphMetadata] = {}
 
     def build(
         self,
@@ -227,6 +245,8 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._attach_ascend_metadata(result_meta, meta, base, common_attn_metadata)
         if get_ascend_config().enable_mega_gdn:
             self._prepare_mega_prefill_host_metadata(result_meta, m)
+            if not self._capturing:
+                self._prepare_mega_prefill_graph_metadata(result_meta, common_attn_metadata, num_actual_reqs)
             self._prepare_mega_decode_pages(result_meta)
             if not self._capturing:
                 self._mark_mega_decode_contiguous(result_meta, m)
@@ -252,6 +272,46 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
                 meta.mega_decode_page_ids = pages[: meta.num_spec_decodes]
                 return
         meta.mega_decode_page_ids = slots[: meta.num_spec_decodes, 0].contiguous()
+
+    def _prepare_mega_prefill_graph_metadata(self, meta, common, num_actual_reqs) -> None:
+        shapes = get_ascend_config().mega_gdn_prefill_graph_shapes
+        tokens, requests = meta.num_prefill_tokens, meta.num_prefills
+        if requests <= 0 or not any((tokens, requests) == tuple(shape) for shape in shapes):
+            return
+        if (
+            meta.num_decodes
+            or meta.num_spec_decodes
+            or meta.checkpoint is not None
+            or meta.non_spec_token_indx is not None
+            or tokens != common.num_actual_tokens
+            or requests != common.num_reqs
+            or (num_actual_reqs is not None and num_actual_reqs != requests)
+        ):
+            return
+        pages = meta.mega_prefill_pages
+        initial = meta.prefill_has_initial_state
+        if pages is None or pages.token_indices is not None or initial is None:
+            return
+        slots = pages.slots.tolist()
+        starts = pages.starts.tolist()
+        if (
+            len(slots) != requests
+            or len(set(slots)) != requests
+            or min(slots) <= 0
+            or len(starts) != requests + 1
+            or starts[-1] != tokens
+            or initial.numel() != requests
+        ):
+            return
+        key = (tokens, requests)
+        if key not in self._mega_prefill_graph_buffers:
+            device = self.spec_state_indices_tensor.device
+            self._mega_prefill_graph_buffers[key] = MegaPrefillGraphMetadata(
+                torch.empty_like(pages.slots, device=device),
+                torch.empty_like(pages.starts, device=device),
+                torch.empty(requests, dtype=torch.bool, device=device),
+            )
+        meta.mega_prefill_graph = MegaPrefillGraphBatch(self._mega_prefill_graph_buffers[key], max(slots))
 
     @staticmethod
     def _mark_mega_decode_contiguous(meta, common_attn_metadata) -> None:

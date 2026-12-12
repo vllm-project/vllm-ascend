@@ -18,9 +18,16 @@ in a full Decode graph. These dependencies are installed separately.
 The validated geometry is hidden size 2048, 16 key heads, 32 value heads,
 flat QKVZ, and TP1. Eager execution is supported. In a P/D deployment, the
 validated compiled modes are `PIECEWISE` on P and `FULL_DECODE_ONLY` on D.
-The P custom operator is a piecewise boundary. Its value-dependent Prefill
-work runs between graph segments. D captures the uniform speculative Decode
-path. Internal Prefill checkpoints, other geometries, and other TP sizes are
+The P custom operator remains a piecewise boundary so the KV connector's
+per-batch callbacks run on the host. With a graph-capable A3 Prefill package,
+set `mega_gdn_prefill_graph_shapes` to a list of exact `[tokens, requests]` pairs
+in additional config, for example `[[128, 1]]`. The list is empty by default
+because each captured shape retains graph resources. Select token counts also
+covered by the worker's Prefill capture sizes. The eligible operator captures
+a subgraph on first use and writes directly to the caller's output buffer.
+Matching batches with the same buffer addresses replay the subgraph. Padded,
+mixed, and unlisted batches use the existing paths. D captures uniform
+speculative Decode. Internal Prefill checkpoints, other geometries, and other TP sizes are
 outside this integration's supported configuration. A2/A5 and prefix caching
 were excluded from the current serving validation.
 
