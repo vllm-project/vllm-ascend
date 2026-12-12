@@ -308,7 +308,7 @@ def test_ascend_connector_worker_accepts_aligned_mamba_states(
     raw = torch.empty(1 + 4 * 2 + 4 * 3, dtype=torch.int8)
     first_state = raw[1:9].view(4, 2)
     second_state = raw[9:21].view(4, 3)
-    worker.register_kv_caches({layer_name: [first_state, second_state]})
+    worker.register_kv_caches({layer_name: (first_state, second_state)})
 
     assert len(captured) == 1
     canonical = captured[0]
@@ -356,3 +356,10 @@ def test_offloading_connector_is_registered_with_ascend_adapter(
         "CPUOffloadingSpec",
         "TieringOffloadingSpec",
     }
+
+
+def test_ascend_offloading_connector_layout_requirement() -> None:
+    standard_cfg = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
+    hisparse_cfg = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=object()))
+    assert AscendOffloadingConnector.get_required_kvcache_layout(standard_cfg) is None  # type: ignore[arg-type]
+    assert AscendOffloadingConnector.get_required_kvcache_layout(hisparse_cfg) == "BLHNC"  # type: ignore[arg-type]

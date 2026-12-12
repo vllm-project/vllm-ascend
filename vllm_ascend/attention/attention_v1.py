@@ -17,7 +17,7 @@
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, ClassVar
+from typing import Any
 
 import torch
 import torch_npu
@@ -25,7 +25,7 @@ import vllm.envs as envs_vllm
 from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (  # type: ignore
     AttentionBackend,
     AttentionCGSupport,
@@ -39,7 +39,8 @@ from vllm.v1.attention.backends.registry import (  # type: ignore
     register_backend,
 )
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
@@ -75,38 +76,49 @@ _FIA_V2_WORKSPACE_KEY = "npu_fused_infer_attention_score_v2.workspace"
 _PA_WORKSPACE_KEY = "npu_paged_attention.workspace"
 
 
+def _uses_hnd_kv_cache(vllm_config: VllmConfig) -> bool:
+    """Resolve whether dense GQA/MHA KV cache uses HND/BNSD ([B, H, N, D]) layout."""
+    layout = vllm_config.cache_config.kv_cache_layout or envs_vllm.VLLM_KV_CACHE_LAYOUT
+    return layout in ("LBHNC", "HND", "BLHNC")
+
+
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
 class AscendAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
-    # Standard GQA/MHA kernels (PA, FIA, DCP, and all PD connectors) consume
-    # contiguous K and V component planes within each layer's byte slice.
-    uses_contiguous_cache_components: ClassVar[bool] = True
-
-    @staticmethod
-    def wrap_kv_cache_views(components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
-        return tuple(components)
 
     @classmethod
-    def get_runtime_shapes(
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
         cls,
         spec: AttentionSpec,
         num_blocks: int,
-        layout: Any,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
-    ) -> KVCacheRuntimeShapes:
-        """Describe standard GQA/MHA K/V components as [kernel_blocks, heads, tokens, bytes]."""
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe standard GQA/MHA K/V components in physical [B, N, H, C] or [B, H, N, C] order."""
         if cls is not AscendAttentionBackend:
             raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
-        if envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND"):
-            raise ValueError(f"Unified runtime views do not support HND layout ({envs_vllm.VLLM_KV_CACHE_LAYOUT}).")
-        tokens = kernel_block_size or spec.num_states
-        blocks = num_blocks * (spec.num_states // tokens)
-        elem_size = get_dtype_size(spec.dtype)
-        head_size_v = getattr(spec, "head_size_v", spec.head_size)
-        return (
-            (blocks, spec.num_kv_heads, tokens, spec.head_size * elem_size),
-            (blocks, spec.num_kv_heads, tokens, head_size_v * elem_size),
-        )
+        if (
+            spec.tokens_per_state != 1
+            or spec.num_head_slots is not None
+            or spec.state_content_bytes is not None
+            or spec.kv_quant_mode not in (KVQuantMode.NONE, KVQuantMode.FP8_PER_TENSOR, KVQuantMode.CUSTOM)
+        ):
+            raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("Attention kernel block size must divide the manager block size.")
+        runtime_blocks = num_blocks * (spec.block_size // block_size)
+        if layout is KVCacheLayout.LBHNC:
+            prefix = (runtime_blocks, spec.num_kv_heads, block_size)
+        elif layout is KVCacheLayout.LBNHC:
+            prefix = (runtime_blocks, block_size, spec.num_kv_heads)
+        else:
+            raise ValueError(f"{cls.get_name()} does not support KV cache layout {layout.name}.")
+        return ((*prefix, spec.head_size), (*prefix, spec.head_size_v)), (spec.dtype, spec.dtype)
 
     @staticmethod
     def get_name() -> str:
@@ -150,7 +162,7 @@ class AscendAttentionBackend(AttentionBackend):
         head_size: int,
         cache_dtype_str: str = "",
     ) -> tuple[int, ...]:
-        if envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND"):
+        if _uses_hnd_kv_cache(get_current_vllm_config()):
             return (2, num_blocks, num_kv_heads, block_size, head_size)
         return (2, num_blocks, block_size, num_kv_heads, head_size)
 
@@ -619,8 +631,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.alibi_slopes = alibi_slopes
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
-        self.kv_cache_layout = envs_vllm.VLLM_KV_CACHE_LAYOUT
-        self.use_bnsd_kv_cache = self.kv_cache_layout in ("LBHNC", "HND")
 
         assert self.num_heads % self.num_kv_heads == 0
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
@@ -661,6 +671,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # attn_metadata during graph replay. Record the captured layer name only
         # for that path.
         self._layer_name: str | None = None
+
+    @property
+    def use_bnsd_kv_cache(self) -> bool:
+        return _uses_hnd_kv_cache(self.vllm_config)
 
     def _graph_metadata_layer_name(self, layer: AttentionLayer | None = None) -> str | None:
         layer_name = layer.layer_name if layer is not None else self._layer_name

@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
@@ -40,6 +41,7 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
     if independent is not None:
         extra["layerwise_independent_layers"] = independent
     runtime = SimpleNamespace(
+        additional_config={},
         attention_config=SimpleNamespace(hisparse_config=None),
         model_config=SimpleNamespace(
             hf_config=hf,
@@ -168,7 +170,7 @@ def allocate_test_views(monkeypatch, runtime, config, specs):
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(specs, layer))
     monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
     kernel_block_sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, kernel_block_sizes)
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_block_sizes)
     return caches, allocations
 
 
