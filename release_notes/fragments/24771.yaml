@@ -1,0 +1,8 @@
+pr: 24771
+entries:
+  - category: bugfix
+    text: >-
+      Fixed decode-side crashes during prefix-cache reuse for hybrid models
+      with sliding-window attention in P/D disaggregated serving on vLLM 0.34.
+      No configuration changes are required, and recurrent-state-only backfill
+      remains available.
