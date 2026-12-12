@@ -26,13 +26,13 @@ from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
     build_swa_rows,
     map_long_rows,
 )
-from vllm_ascend.models.deepseek_v41.flashmla_kv.prefill import build_plan, pack_indices
 from vllm_ascend.models.deepseek_v41.input_projections import (
     MX_GROUP_SIZE,
     load_deepgemm,
 )
 from vllm_ascend.models.deepseek_v41.mixed_quant_attention import _resolve_window_indices
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
+from vllm_ascend.ops.triton.dsv41_flashmla_prefill import build_prefill_plan, pack_prefill_indices
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
 from vllm_ascend.utils import (
@@ -718,7 +718,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             key = (plan_key, group_geometry)
             plan = shared.flashmla_prefill_plans.get(key)
             if plan is None:
-                plan = build_plan(
+                plan = build_prefill_plan(
                     swa.query_start_loc,
                     swa.seq_lens,
                     swa.block_table,
@@ -730,7 +730,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                     long_page_rows,
                 )
                 shared.flashmla_prefill_plans[key] = plan
-            pack_indices(
+            pack_prefill_indices(
                 swa_indices[start:stop],
                 swa_lengths[start:stop] if swa_lengths is not None else None,
                 long_indices[start:stop] if long_indices is not None else None,

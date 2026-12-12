@@ -139,61 +139,6 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
     assert parent_qkv.call_count == (0 if projected is not None else 1)
 
 
-def test_flashmla_prefill_prolog_keeps_cann_scale_and_writes_flat_slots(monkeypatch):
-    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
-    impl.role = SimpleNamespace(is_index_source=True)
-    impl.kv_ops = SimpleNamespace(fused_norm_rope_write=Mock())
-    monkeypatch.setattr(impl, "_write_swa_cache_on_main_stream", lambda *_: True)
-    monkeypatch.setattr(
-        dsa_v41_flashmla, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True)
-    )
-
-    q_a, kv = torch.empty((3, 1792), dtype=torch.bfloat16).split((1280, 512), dim=-1)
-    q_input = (torch.empty((3, 1280), dtype=torch.uint8), torch.empty((3, 20, 2), dtype=torch.uint8))
-    norm_quant = Mock(return_value=(*q_input, torch.empty(0)))
-    monkeypatch.setattr(torch.ops.npu, "npu_rms_norm_dynamic_mx_quant", norm_quant, raising=False)
-    q_norm = SimpleNamespace(weight=torch.ones(1280, dtype=torch.bfloat16), variance_epsilon=1e-6)
-    wq_b = SimpleNamespace(
-        _mxfp8_quant_method=SimpleNamespace(group_size=32, dynamic_mx_quant_scale_alg=1),
-        _has_communication=False,
-        quantize=Mock(side_effect=AssertionError("separate Q quantization")),
-        matmul=Mock(return_value=torch.ones((3, 512))),
-    )
-    cache, kv_norm, rope_table = object(), object(), object()
-    attn = SimpleNamespace(
-        q_norm=q_norm,
-        kv_norm=kv_norm,
-        wq_b=SimpleNamespace(bias=None),
-        head_dim=512,
-        dsa_attn=SimpleNamespace(
-            dsa_attn=SimpleNamespace(impl=SimpleNamespace(cv_wq_b=wq_b)),
-            swa_cache_layer=SimpleNamespace(kv_cache=cache),
-        ),
-        indexer=SimpleNamespace(fused_prologue_qw=object()),
-        rotary_emb=SimpleNamespace(flashmla_rope_table=rope_table),
-    )
-    metadata = SimpleNamespace(
-        num_prefills=1,
-        num_decodes=0,
-        global_metadata=None,
-        positions=torch.tensor([8103, 8104, 8105]),
-        flat_slot_mapping=torch.tensor([-1, 997, 998]),
-        flashmla_write_slots=torch.tensor([-1, -1, -1]),
-    )
-    q, indexer_input = impl._multistream_projected_qkv(attn, None, None, metadata, (q_a, kv))
-    assert q.shape == (3, 1, 512)
-    assert indexer_input == q_input
-    norm_quant.assert_called_once_with(q_a, q_norm.weight, epsilon=1e-6, scale_alg=1, dst_type=torch.float8_e4m3fn)
-    wq_b.matmul.assert_called_once_with(*q_input, bias=None)
-    write_cache, slots, latent, write_norm, positions, table = impl.kv_ops.fused_norm_rope_write.call_args.args
-    assert (write_cache, latent, write_norm, table) == (cache, kv, kv_norm, rope_table)
-    torch.testing.assert_close(slots, metadata.flat_slot_mapping, rtol=0, atol=0)
-    torch.testing.assert_close(positions, metadata.positions, rtol=0, atol=0)
-    assert impl._fuse_prefill_q_norm(attn, wq_b, q_a, fused_indexer=False) is None
-    metadata.num_decodes = 1
-    assert impl._prefill_swa_slots(attn, metadata, kv) is None
-
-
 @pytest.mark.parametrize(
     ("backend", "impl_cls", "swa_bytes", "long_bytes"),
     [

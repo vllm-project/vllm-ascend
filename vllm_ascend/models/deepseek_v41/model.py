@@ -150,8 +150,9 @@ from .engram_lifecycle import close_engram_on_init_failure
 from .indexer import DeepseekV41Indexer
 
 if TYPE_CHECKING:
+    from vllm_ascend.ops.triton.dsv41_flashmla_prefill import PrefillPlan
+
     from .engram.shared_rdma import RemoteReader, ShardedRemoteReader
-    from .flashmla_kv.prefill import PrefillPlan
 
 
 def _retain_local_engram_tables(model):
