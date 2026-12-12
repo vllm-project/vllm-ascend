@@ -17,10 +17,12 @@
 # mypy: ignore-errors
 
 
+import logging
 import os
 from functools import wraps
 
 import torch
+import torch_npu
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_pp_group
@@ -48,6 +50,8 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
 from vllm_ascend.utils import vllm_version_is
+
+logger = logging.getLogger(__name__)
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -190,6 +194,95 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
         return out
 
 
+MC2_FUSION_MIN_TOTAL_TOKENS = 128
+
+
+def _mc2_can_fuse(proj: torch.nn.Module, tp_size: int, shard_tokens: int) -> bool:
+    """Whether this quantized linear can take the MC2 fused comm+GEMM path."""
+    # Never fuse inside a Dynamo/compile trace: the fused ops' fake-tensor
+    # meta kernels reject dynamic shapes, and decode graphs are captured with
+    # small batches anyway. Traced code bakes the unfused SP path.
+    if torch.compiler.is_compiling():
+        return False
+    weight_nd = getattr(proj, "weight_nd", None)
+    if weight_nd is None or weight_nd.dtype != torch.int8:
+        return False
+    if tp_size not in (2, 4, 8):
+        return False
+    if getattr(proj, "bias", None) is not None:
+        return False
+    k = weight_nd.shape[0]
+    if not 256 <= k < 65535:
+        return False
+    return shard_tokens * tp_size >= MC2_FUSION_MIN_TOTAL_TOKENS
+
+
+_MC2_HCOM_CACHE: tuple[int, str, int] | None = None
+
+
+def _mc2_hcom_and_tp_size() -> tuple[str, int]:
+    """Resolve the TP-group HCCL communicator name and world size.
+
+    The cache is keyed on the TP group's process object so a group rebuild
+    (e.g. after a failed init or elastic rescale) invalidates the stale
+    handle instead of reusing it. ``get_hccl_comm_name`` is indexed by the
+    rank inside the group, not by the device ordinal.
+    """
+    global _MC2_HCOM_CACHE
+    from vllm.distributed import get_tp_group
+
+    group = get_tp_group()
+    if _MC2_HCOM_CACHE is None or _MC2_HCOM_CACHE[0] != id(group):
+        backend = group.device_group._get_backend(torch.device("npu"))
+        _MC2_HCOM_CACHE = (id(group), backend.get_hccl_comm_name(group.rank_in_group), group.world_size)
+    return _MC2_HCOM_CACHE[1], _MC2_HCOM_CACHE[2]
+
+
+def _mc2_fused_column_parallel_mm(
+    proj: torch.nn.Module, x_shard: torch.Tensor, hcom: str, tp_size: int
+) -> torch.Tensor:
+    """Fused AllGather + quant GEMM for a column-parallel linear."""
+    quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x_shard, dst_type=torch.int8)
+    out = torch_npu.npu_all_gather_quant_mm(
+        quantized_x,
+        proj.weight_nd,
+        hcom,
+        tp_size,
+        x1_scale=pertoken_scale.reshape(-1, 1).to(torch.float32),
+        x2_scale=proj.weight_scale_2d,
+        y_dtype=x_shard.dtype,
+        comm_mode="aiv",
+    )
+    # npu_all_gather_quant_mm returns (y, gather_out, amax_out)
+    return out[0] if isinstance(out, tuple) else out
+
+
+def _mc2_fused_row_parallel_mm_rs(
+    proj: torch.nn.Module,
+    x_full: torch.Tensor,
+    hcom: str,
+    tp_size: int,
+    out_rows: int,
+) -> torch.Tensor:
+    """Fused quant GEMM + ReduceScatter for a row-parallel linear."""
+    pad_rows = (-x_full.shape[0]) % tp_size
+    if pad_rows:
+        x_full = torch.nn.functional.pad(x_full, (0, 0, 0, pad_rows))
+    quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x_full, dst_type=torch.int8)
+    y = torch_npu.npu_mm_reduce_scatter_base(
+        quantized_x,
+        proj.weight_nd,
+        hcom,
+        tp_size,
+        reduce_op="sum",
+        x1_scale=pertoken_scale.reshape(-1, 1).to(torch.float32),
+        x2_scale=proj.weight_scale_2d,
+        output_dtype=x_full.dtype,
+        comm_mode="aiv",
+    )
+    return y[:out_rows]
+
+
 def _sequence_parallel_dense_mlp_forward(mlp: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
     """Run a TP-sharded dense MLP on the sequence-parallel token shard.
 
@@ -197,7 +290,29 @@ def _sequence_parallel_dense_mlp_forward(mlp: torch.nn.Module, hidden_states: to
     must see the same (padded) token rows: all-gather the shard, run the
     column-parallel / row-parallel GEMMs (``down_proj.reduce_results=False``
     leaves partial sums) and reduce-scatter back to the rank-local shard.
+
+    MC2 fusion path (validation): when both projections are W8A8-int8 and the
+    batch is large enough, the AllGather is folded into ``gate_up_proj`` via
+    ``npu_all_gather_quant_mm`` and the ReduceScatter into ``down_proj`` via
+    ``npu_mm_reduce_scatter_base`` (comm_mode="aiv"), replacing the separate
+    AI_CPU collectives.
     """
+    # Route selection must be rank-consistent: every rank decides with the
+    # same local facts (weight layout, shapes, TP size) before any collective
+    # is issued, so no rank can end up in the fused AllGather while its peers
+    # take the plain one. A fused-op runtime failure therefore propagates to
+    # the distributed error handling instead of a per-rank fallback, which
+    # would deadlock the TP group.
+    gate_up_proj = getattr(mlp, "gate_up_proj", None)
+    down_proj = getattr(mlp, "down_proj", None)
+    if gate_up_proj is not None and down_proj is not None:
+        hcom, tp_size = _mc2_hcom_and_tp_size()
+        if _mc2_can_fuse(gate_up_proj, tp_size, hidden_states.shape[0]) and _mc2_can_fuse(
+            down_proj, tp_size, hidden_states.shape[0]
+        ):
+            gate_up = _mc2_fused_column_parallel_mm(gate_up_proj, hidden_states, hcom, tp_size)
+            intermediate = mlp.act_fn(gate_up)
+            return _mc2_fused_row_parallel_mm_rs(down_proj, intermediate, hcom, tp_size, hidden_states.shape[0])
     hidden_states = sp_all_gather(hidden_states)
     gate_up, _ = mlp.gate_up_proj(hidden_states)
     hidden_states = mlp.act_fn(gate_up)
@@ -330,6 +445,12 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
         self.self_attn.o_proj.reduce_results = False
     if not isinstance(self.mlp, Qwen3NextSparseMoeBlock):
         self.mlp.down_proj.reduce_results = False
+    # Warm the MC2 hcom cache before any Dynamo fullgraph capture: the
+    # cached tuple keeps ProcessGroup._get_backend out of traced code.
+    try:
+        _mc2_hcom_and_tp_size()
+    except Exception:
+        logger.exception("MC2 hcom warmup failed")
 
 
 if Qwen3_5MultiTokenPredictor is not None:
