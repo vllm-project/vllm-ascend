@@ -518,25 +518,24 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
     layer = SimpleNamespace(
         layer_name="main",
         rotary_emb=SimpleNamespace(),
-        indexer=SimpleNamespace(raw_key_cache=raw_cache, compressed_key_cache=SimpleNamespace(prefix="indexer")),
+        topk_indices_buffer=torch.empty((len(indices), 7), dtype=torch.int32),
+        indexer=SimpleNamespace(
+            raw_key_cache=raw_cache,
+            compressed_key_cache=SimpleNamespace(prefix="indexer"),
+            compress_ratio=4,
+            token_topk=16,
+        ),
     )
     step_metadata = {"main": main_view, "raw": raw, "indexer": read}
     input_adapter.Qwen4ExpPreparedInputAdapter([layer]).prepare_attention_metadata(step_metadata, full_graph=False)
     assert not hasattr(read, "qsa_lightning_v2_metadata") and not hasattr(main_view, "qsa_gbsa_metadata")
     if prefill:
-        from vllm_ascend.ops.triton.qwen4_exp import prepare_qsa_visible_lengths_triton
-
-        def visible(positions, lengths, requests, output, rows):
-            assert rows == len(indices)
-            output[:rows].copy_(positions[:rows] + 1)
-
-        monkeypatch.setattr(prepare_qsa_visible_lengths_triton, "prepare_qsa_visible_lengths", visible)
         config.compilation_config.static_forward_context["main"] = layer
         main.prepare_step_metadata(step_metadata, ["main"], len(slots), set())
         _, _, view = main_view.qsa_dcp_batches[0].views[0]
         (prepared,) = view.qsa_request_plan.prepared_union_batches
         torch.testing.assert_close(prepared.block_table, view.block_table)
-        torch.testing.assert_close(prepared.visible_lengths, read.logical_positions + 1, check_dtype=False)
+        assert prepared.sparse_counts.tolist() == [[4, 4]]
         torch.testing.assert_close(prepared.seq_lens, read.seq_lens)
     else:
         assert not main_view.qsa_dcp_prefill_views
