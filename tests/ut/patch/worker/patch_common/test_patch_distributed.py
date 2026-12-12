@@ -611,6 +611,26 @@ def test_hccl_sleep_destroy_and_restore_shared_group(module_env):
     assert group.restore_hccl() is False
 
 
+def test_pp_broadcast_stays_separate_and_restores_without_device_communicator(module_env):
+    module_env.utils_module.create_hccl_pg_options.side_effect = lambda name: {
+        "hccl_config": {"group_name": name, "hccl_buffer_size": 200}
+    }
+    pp = _make_group(module_env, group_name="pp")
+    group = _make_group(module_env, group_name="pp_broadcast", use_device_communicator=False)
+    original = group.device_group
+    assert original is not pp.device_group
+    assert original.pg_options["hccl_config"] == {"group_name": "pp_broadcast", "hccl_buffer_size": 200}
+    assert group.device_communicator is None
+
+    assert group.destroy_hccl() is True
+    assert group.device_group is None
+    assert group.restore_hccl() is True
+    assert group.device_group is not original
+    assert group.device_group is not pp.device_group
+    assert group.device_group.pg_options == original.pg_options
+    assert group.device_communicator is None
+
+
 def test_non_hccl_destroy_path_destroys_device_group_directly(module_env):
     group = _make_group(
         module_env,
