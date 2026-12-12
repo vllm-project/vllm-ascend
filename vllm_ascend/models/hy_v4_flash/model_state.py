@@ -14,7 +14,12 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCu
 
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.models.hy_v4_flash.config import uses_decode_fusions, uses_eager_prefill_fusions, uses_prefill_ops
+from vllm_ascend.models.hy_v4_flash.config import (
+    is_hy4_packed_cache,
+    uses_decode_fusions,
+    uses_eager_prefill_fusions,
+    uses_prefill_ops,
+)
 from vllm_ascend.models.hy_v4_flash.rope import Hy4PrefillRopeState
 from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass import validate_backend as validate_catlass_backend
 from vllm_ascend.ops.cpu.hy4_engram_lookup import _lookup_library
@@ -491,6 +496,11 @@ class FlashModelState(AscendModelState):
     _prefill_vocab_embedding: Any
     _graph_hashes: Any
     aclgraph_manager_cls = FlashAclGraphManager
+
+    @staticmethod
+    def uses_shared_kv_cache_pool(specs) -> bool:
+        """Match the target backend's shared packed-page allocation contract."""
+        return all(is_hy4_packed_cache(spec) for spec in specs)
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)

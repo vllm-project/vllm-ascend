@@ -32,6 +32,21 @@ def make_state(**fields):
     return state
 
 
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
+def test_shared_cache_pool_requires_only_packed_target_specs(dtype):
+    from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MLAAttentionSpec
+
+    from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
+
+    geometry = dict(block_size=64, num_kv_heads=1, head_size=1000, dtype=dtype)
+    full = MLAAttentionSpec(**geometry, cache_dtype_str=flash_config.PACKED_CACHE_FORMAT)
+    sliding = SlidingWindowMLASpec(**geometry, cache_dtype_str=flash_config.PACKED_CACHE_FORMAT, sliding_window=512)
+    ordinary = MLAAttentionSpec(**geometry, cache_dtype_str="auto")
+    hidden = HiddenStateCacheSpec(**geometry)
+    for specs, expected in (((full, sliding), True), ((full, ordinary), False), ((hidden,), False)):
+        assert State.uses_shared_kv_cache_pool(specs) is expected
+
+
 def Graph(tasks=(), providers=None):
     return Mock(spec=UpdatableGraph, tasks=list(tasks), provider_sizes=providers or {})
 
