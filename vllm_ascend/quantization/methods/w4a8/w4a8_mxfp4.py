@@ -134,11 +134,10 @@ class AscendW4A8MXFPDynamicLinearMethod(AscendLinearScheme):
     def process_weights_after_loading(self, layer):
         """Cast the weight to NZ format and reshape its scale for NPU inference.
 
-        vLLM reload restores checkpoint-layout parameters and clears the
-        post-loading guard before calling this method again. Callers managing
-        loading themselves must call restore_weights_for_rl_loading() first.
+        Records the original shapes and marks the layer transformed so
+        ``restore_weights_for_rl_loading`` can reverse it before an RL reload.
         """
-        if getattr(layer, "_already_called_process_weights_after_loading", False):
+        if getattr(layer, "_mxfp4_transformed", False):
             return
         if not hasattr(layer, "_mxfp4_original_shapes"):
             layer._mxfp4_original_shapes = {
@@ -149,7 +148,7 @@ class AscendW4A8MXFPDynamicLinearMethod(AscendLinearScheme):
         layer.weight.data = layer.weight.data.transpose(-1, -2)
         n, k = layer.weight_scale.shape
         layer.weight_scale.data = layer.weight_scale.data.reshape(n, k // 2, 2).transpose(-3, -2)
-        layer._already_called_process_weights_after_loading = True
+        layer._mxfp4_transformed = True
 
     def restore_weights_for_rl_loading(self, layer):
         """Undo the NZ/scale transform so the weight loader can reload ND weights.
@@ -157,13 +156,13 @@ class AscendW4A8MXFPDynamicLinearMethod(AscendLinearScheme):
         Reverses the transpose, casts the weight back to ND (format 2), and
         restores the scale's original shape.
         """
-        if not getattr(layer, "_already_called_process_weights_after_loading", False):
+        if not getattr(layer, "_mxfp4_transformed", False):
             return
         layer.weight.data = layer.weight.data.transpose(-1, -2)
         layer.weight.data = torch_npu.npu_format_cast(layer.weight.data, 2)
         orig_scale_shape = layer._mxfp4_original_shapes["weight_scale"]
         layer.weight_scale.data = layer.weight_scale.data.transpose(-3, -2).reshape(orig_scale_shape)
-        layer._already_called_process_weights_after_loading = False
+        layer._mxfp4_transformed = False
 
 
 @register_scheme("W4A8_MXFP", "moe")
@@ -325,12 +324,11 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
     def process_weights_after_loading(self, layer):
         """Cast MoE weights to NZ format and reshape their scales for NPU inference.
 
-        vLLM reload restores checkpoint-layout parameters and clears the
-        post-loading guard before calling this method again. Callers managing
-        loading themselves must call restore_weights_for_rl_loading() first.
+        Records the original shapes and marks the layer transformed so
+        ``restore_weights_for_rl_loading`` can reverse it before an RL reload.
         Expert-list weights are intentionally not reversible for RL reload.
         """
-        if getattr(layer, "_already_called_process_weights_after_loading", False):
+        if getattr(layer, "_mxfp4_transformed", False):
             return
         moe_config = getattr(layer, "moe_config", None)
         if getattr(moe_config, "deepgemm_mega_moe", False) is True:
@@ -338,7 +336,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
 
             # The native packer consumes the original checkpoint weights and scales.
             layer._deepgemm_mega_moe = DeepGemmExperts(layer)
-            layer._already_called_process_weights_after_loading = True
+            layer._mxfp4_transformed = True
             return
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.
         # Evaluate after distributed initialization, when the EP group exists.
@@ -406,7 +404,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
             layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(-3, -2)
             layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(-3, -2)
-        layer._already_called_process_weights_after_loading = True
+        layer._mxfp4_transformed = True
 
     def restore_weights_for_rl_loading(self, layer):
         """Undo the NZ/scale transform so the weight loader can reload ND weights.
@@ -414,7 +412,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         Reverses the transpose, casts the expert weights back to ND (format 2),
         and restores the scales' original shapes.
         """
-        if not getattr(layer, "_already_called_process_weights_after_loading", False):
+        if not getattr(layer, "_mxfp4_transformed", False):
             return
         if hasattr(layer, "_deepgemm_mega_moe"):
             raise RuntimeError("RL weight reload cannot restore packed DeepGEMM MXFP4 weights.")
@@ -436,7 +434,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         # reach an even count (see the k % 2 != 0 branch above); drop it here so
         # the reloaded weight matches the checkpoint's real, possibly-odd shape.
         layer.w2_weight_scale.data = w2_scale[..., : orig_w2_scale_shape[-1]].contiguous()
-        layer._already_called_process_weights_after_loading = False
+        layer._mxfp4_transformed = False
 
     def _get_mlp_weights(self, layer):
         if self.use_expert_weight_list:

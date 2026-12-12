@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 import requests
 import torch
 from modelscope import snapshot_download  # type: ignore[import-untyped]
-from packaging.version import InvalidVersion, Version
 from prometheus_client.parser import text_string_to_metric_families
 from vllm import envs
 from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
@@ -47,18 +46,6 @@ SendUpdate: TypeAlias = Callable[[str, FixedRandomWeightSource], None]
 TransferContext: TypeAlias = Callable[["RemoteOpenAIServer", DraftUpdates], AbstractContextManager[SendUpdate]]
 
 UPDATE_TIMEOUT = 300
-
-
-def hdk_version_supported() -> bool:
-    """Check the HDK requirement shared by DeepSeek draft transfer tests."""
-    try:
-        for line in Path("/usr/local/Ascend/driver/version.info").read_text(encoding="utf-8").splitlines():
-            key, _, value = line.partition("=")
-            if key.strip() == "Version":
-                return Version(value.strip()) >= Version("26.0.rc3")
-    except (OSError, InvalidVersion):
-        return False
-    return False
 
 
 class WeightUpdateClient(HTTPVLLMWeightSyncClient):
