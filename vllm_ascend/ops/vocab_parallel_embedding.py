@@ -460,9 +460,13 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
 def _dp_bucket_embedding(input_ids: torch.Tensor, weight: torch.Tensor, layer_name: str) -> torch.Tensor:
     context = get_forward_context()
     embedding = context.no_compile_layers[layer_name]
-    return embedding._forward_with_token_exchange(
-        input_ids, use_dp_bucket=context.additional_kwargs.get(DP_EMBEDDING_CAPTURE_BUCKET, False)
+    use_dp_bucket = (
+        context.additional_kwargs.get(DP_EMBEDDING_CAPTURE_BUCKET) == layer_name
+        and context.dp_metadata is not None
+        # The capture descriptor must agree with the input rows on every DP rank.
+        and bool(torch.all(context.dp_metadata.num_tokens_across_dp_cpu == input_ids.shape[0]))
     )
+    return embedding._forward_with_token_exchange(input_ids, use_dp_bucket=use_dp_bucket)
 
 
 def _dp_bucket_embedding_fake(input_ids: torch.Tensor, weight: torch.Tensor, layer_name: str) -> torch.Tensor:

@@ -1568,6 +1568,8 @@ class TestNPUWorker(TestBase):
                 ):
                     worker = NPUWorker()
                     worker.model_runner = MagicMock()
+                    # Warmup would add one logger.info; this test counts them.
+                    worker.model_runner.supports_v2_triton_warmup.return_value = False
                     worker.vllm_config = MagicMock(attention_config=AttentionConfig())
                     worker.model_config = MagicMock()
                     worker.model_config.enforce_eager = enforce_eager
@@ -1624,6 +1626,7 @@ class TestNPUWorker(TestBase):
             patch("vllm_ascend.worker.worker.set_random_seed"),
             patch("vllm_ascend.worker.worker.torch.npu.memory_reserved", return_value=0),
             patch("vllm_ascend.worker.worker.torch.npu.memory_allocated", return_value=0),
+            patch("vllm_ascend.utils.lmhead_tp_enable", return_value=False),
         ):
             mock_get_ascend_config.return_value.enable_cpu_binding = False
             mock_get_hardware_profile.return_value.supports.return_value = False

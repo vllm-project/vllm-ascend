@@ -104,6 +104,8 @@ QWEN_FA3_TARGETS = frozenset(
         "Qwen3_5MoeForCausalLM",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
     }
 )
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
@@ -2151,7 +2153,7 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
         return (
             model_tag == "dflash_head"
             and target_text_config is not None
-            and target_text_config.model_type in ("glm_moe_dsa", "glm5_next_text")
+            and target_text_config.model_type in ("glm_moe_dsa", "glm5_next_text", "qwen4_exp", "qwen4_exp_text")
             and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
         )
     if spec.method == "dspark":

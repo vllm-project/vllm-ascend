@@ -377,8 +377,8 @@ def _exchange_embedding(monkeypatch, mode, tp_rank=0, tp_size=1, exchange_rank=0
     return layer, weight
 
 
-@pytest.mark.parametrize(("use_bucket", "span"), [(False, 8), (True, 3)])
-def test_embedding_dp_bucket(monkeypatch, use_bucket, span):
+@pytest.mark.parametrize(("dp_tokens", "span"), [(None, 8), ([3, 4], 8), ([3, 3], 3)])
+def test_embedding_dp_bucket(monkeypatch, dp_tokens, span):
     layer, weight = _exchange_embedding(monkeypatch, VocabParallelMode.FINE_GRAINED)
     ids = torch.tensor([1, 2, 0])
 
@@ -389,8 +389,9 @@ def test_embedding_dp_bucket(monkeypatch, use_bucket, span):
     layer.token_exchange_group.all_gather = all_gather
     layer.token_exchange_group.reduce_scatter = lambda rows, dim: rows.chunk(2)[0]
     context = ForwardContext({layer.prefix: layer}, {}, {})
-    if use_bucket:
-        context.additional_kwargs[DP_EMBEDDING_CAPTURE_BUCKET] = True
+    if dp_tokens is not None:
+        context.additional_kwargs[DP_EMBEDDING_CAPTURE_BUCKET] = layer.prefix
+        context.dp_metadata = SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor(dp_tokens))
     with override_forward_context(context):
         torch.testing.assert_close(_dp_bucket_embedding(ids, layer.weight, layer.prefix), weight[ids])
 

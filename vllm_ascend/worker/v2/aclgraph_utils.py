@@ -38,12 +38,14 @@ from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.compilation.acl_graph import (
     set_graph_params,
     update_full_graph_params,
 )
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
+from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
@@ -87,6 +89,14 @@ def _get_graph_update_backend(
 class AscendGraphManagerMixin:
     vllm_config: VllmConfig
     breakable_cg_runner: BreakableACLGraphWrapper | None
+
+    def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
+        config = get_ascend_config().ascend_compilation_config
+        if not config.enable_static_kernel or config.enable_npugraph_ex:
+            forward_fn(CUDAGraphMode.NONE)
+            return
+
+        prepare_static_kernels(forward_fn, config)
 
     def init_breakable_cg_runner(self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None) -> None:
         if self.breakable_cg_runner is None:
@@ -241,10 +251,12 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         model = ModelWithContext(
             model,
             device_metadata=metadata,
-            use_dp_embedding_bucket=(
-                getattr(model, "uses_dp_embedding_bucket", False)
-                and self.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            embedding_capture_layer=(
+                getattr(model, "dp_embedding_capture_layer", None)
+                if self.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
                 and not self.varlen_decode
+                and pcp_manager is None
+                else None
             ),
         )
         # vLLM main supplies a handler for layout-aware PP capture.
@@ -283,14 +295,14 @@ class ModelWithContext(nn.Module):
         is_draft_model_prefill=False,
         device_metadata=None,
         *,
-        use_dp_embedding_bucket: bool = False,
+        embedding_capture_layer: str | None = None,
     ):
         super().__init__()
         self.original_model = original_model
         self.is_draft_model = is_draft_model
         self.is_draft_model_prefill = is_draft_model_prefill
         self.device_metadata = device_metadata
-        self.use_dp_embedding_bucket = use_dp_embedding_bucket
+        self.embedding_capture_layer = embedding_capture_layer
 
     def forward(self, *args, **kwargs):
         forward_context = get_forward_context()
@@ -305,9 +317,8 @@ class ModelWithContext(nn.Module):
         if self.is_draft_model_prefill:
             _EXTRA_CTX.is_draft_model_prefill = True
 
-        if self.use_dp_embedding_bucket:
-            # Full graph capture gives every DP rank the same padded token count.
-            forward_context.additional_kwargs[DP_EMBEDDING_CAPTURE_BUCKET] = True
+        if self.embedding_capture_layer is not None:
+            forward_context.additional_kwargs[DP_EMBEDDING_CAPTURE_BUCKET] = self.embedding_capture_layer
         try:
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
