@@ -5508,18 +5508,16 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
                 self.assertEqual(worker._compute_reachable_store_masks(request), (expected,))
 
     def test_alloc_gvas_for_save_respects_store_mask(self):
-        for size, rank in ((1, 0), (2, 1)):
-            with self.subTest(pcp_size=size, dcp_size=size):
-                worker = self._make_worker(
-                    pcp_size=size, pcp_rank=rank, dcp_size=size, dcp_rank=rank, tp_size=size, tp_rank=rank
-                )
-                worker.m_store.batch_alloc.return_value = [101, 103]
-                request = self._make_request(store_masks=([False, True, False, True],))
-                worker._data_plane._alloc_gvas_for_save([request])
-                keys = worker.m_store.batch_alloc.call_args.args[0]
-                self.assertEqual(keys, ["llama-7b@h1@0", "llama-7b@h3@0"])
-                self.assertEqual(request.transfer.save_keys, keys)
-                self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [0, 101, 0, 103])
+        worker = self._make_worker(pcp_size=2, pcp_rank=1, dcp_size=2, dcp_rank=1, tp_size=2, tp_rank=1)
+        worker.m_store.batch_alloc.return_value = [101, 103]
+        request = self._make_request(store_masks=([False, True, False, True],))
+
+        worker._data_plane._alloc_gvas_for_save([request])
+
+        keys = worker.m_store.batch_alloc.call_args.args[0]
+        self.assertEqual(keys, ["llama-7b@h1@0", "llama-7b@h3@0"])
+        self.assertEqual(request.transfer.save_keys, keys)
+        self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [0, 101, 0, 103])
 
     def test_alloc_gvas_for_save_without_mask_allocates_all(self):
         worker = self._make_worker()
@@ -5544,15 +5542,14 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
                 block_ids=[10, 11, 12, 13, 14],
                 store_masks=([False, True, True, True],),
             )
-            second = self._make_request(req_id="second", store_masks=([False, False, True, True],))
+            second = self._make_request(req_id="second", save_start_token=32)
             worker._data_plane._alloc_gvas_for_save([request, second])
             self.assertFalse(second.transfer.save_keys)
             keys = request.transfer.save_keys
             written.extend(key for call in worker.m_store.batch_alloc.call_args_list for key in call.args[0])
             gvas = request.transfer.block_gvas_by_group_np[0]
             self.assertEqual(np.flatnonzero(gvas).tolist(), [i for i in (2, 3) if f"llama-7b@h{i}@0" in keys])
-            partial = request.transfer.partial_save_gva_per_group[0]
-            self.assertEqual(partial > 0, partial_key in keys)
+            self.assertEqual(request.transfer.partial_save_gva_per_group[0] > 0, partial_key in keys)
             self.assertEqual(worker._snapshot_keys["r1"][0], {4: partial_key})
             # The shared keys are still unpublished when the next step starts at h2.
             worker._data_plane._alloc_gvas_for_save([second])

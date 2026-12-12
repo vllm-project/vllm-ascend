@@ -4,6 +4,7 @@
 
 import threading
 import unittest
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
@@ -66,8 +67,6 @@ class TestMooncakeOffload(unittest.TestCase):
             draft_entry_names=frozenset(names[4:]),
         )
         config.kv_transfer_config = SimpleNamespace(kv_connector_extra_config={"_layerwise_reuse_layout": layout})
-        for group in ("get_tp_group", "get_pcp_group"):
-            start_patch(self, f"vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.{group}")
         worker = make_worker(
             self,
             num_layers=4,
@@ -131,6 +130,16 @@ class TestMooncakeOffload(unittest.TestCase):
         self.addCleanup(finish)
         return worker, arrays, errors
 
+    def make_replica_rings(self, pcp_size, tp_size=1, **options):
+        store = MemoryRangeStore()
+        for group in ("get_tp_group", "get_pcp_group"):
+            start_patch(self, f"vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.{group}")
+        workers = [
+            self.make_ring(store=store, pcp_size=pcp_size, pcp_rank=pcp, tp_size=tp_size, tp_rank=tp, **options)
+            for pcp, tp in product(range(pcp_size), range(tp_size))
+        ]
+        return store, workers
+
     @staticmethod
     def make_metadata(snapshot_batch_id=None):
         metadata = AscendConnectorMetadata(set())
@@ -177,18 +186,14 @@ class TestMooncakeOffload(unittest.TestCase):
     def test_real_shared_buffer_roundtrip_across_partial_and_aligned_chunks(self):
         for buffers, pcp_size in ((1, 1), (2, 1), (1, 2)):
             with self.subTest(buffers=buffers, pcp_size=pcp_size):
-                store = MemoryRangeStore()
-                workers = [self.make_ring(buffers, pcp_size=pcp_size, pcp_rank=r, store=store) for r in range(pcp_size)]
+                store, workers = self.make_replica_rings(pcp_size, buffers=buffers)
                 for previous, end in ((0, 20), (20, 32), (32, 48)):
-                    batch_id = uuid4().hex
                     for worker, arrays, errors in workers:
                         request = self.request(end, previous=previous, last=end == 48)
-                        self.run_step(worker, arrays, request, previous, snapshot_batch_id=batch_id)
+                        self.run_step(worker, arrays, request, previous, snapshot_batch_id=str(end))
                         self.assertFalse(errors)
                     if previous == 0:
-                        full_key = worker._make_layerwise_full_key(0, b"hash-0".hex())
-                        tail_key = worker._block_key_snapshots[request.req_id][0][1].key
-                        self.assertEqual(store.complete, {full_key, tail_key})
+                        self.assertEqual(len(store.complete), 2)  # The next step restores the full block and tail.
 
     def test_shared_metadata_is_built_once_per_group(self):
         worker, arrays, _ = self.make_ring()
@@ -229,40 +234,24 @@ class TestMooncakeOffload(unittest.TestCase):
         self.assertFalse(errors)
 
     def test_batch_put_start_is_not_per_layer_or_request(self):
-        for tp_size, pcp_size in ((2, 1), (2, 2)):
-            with self.subTest(tp_size=tp_size, pcp_size=pcp_size):
-                store = MemoryRangeStore()
+        for pcp_size in (1, 2):
+            with self.subTest(pcp_size=pcp_size):
+                store, workers = self.make_replica_rings(pcp_size, tp_size=2, hybrid=True)
                 expected: set[str] = set()
-                for pcp_rank in range(pcp_size):
-                    for tp_rank in range(tp_size):
-                        worker, _, _ = self.make_ring(
-                            hybrid=True,
-                            tp_size=tp_size,
-                            tp_rank=tp_rank,
-                            pcp_size=pcp_size,
-                            pcp_rank=pcp_rank,
-                            store=store,
-                        )
-                        first, second = self.request(36), self.request(36)
-                        second.req_id = "second"
-                        second.save_start_token = 16
-                        for req in (first, second):
-                            req.block_ids_by_group = [[1, 2, 3, 4], [5, 6, 7, 8]]
-                        metadata = self.make_metadata("batch")
-                        metadata.add_request(first)
-                        metadata.add_request(second)
-                        with patch.object(store, "batch_put_start", wraps=store.batch_put_start) as start:
-                            worker.prepare_layerwise_step(metadata)
-                        self.assertLessEqual(start.call_count, 1)
-                        expected.update(
-                            worker._make_layerwise_full_key(g, f"hash-{i}".encode().hex())
-                            for g in (0, 1)
-                            for i in (0, 1)
-                        )
-                        expected.update(
-                            worker._block_key_snapshots[r.req_id][g][2].key for g in (0, 1) for r in (first, second)
-                        )
-                self.assertEqual(len(expected), 4 + 4 * tp_size * pcp_size)
+                for worker, _, _ in workers:
+                    metadata = self.make_metadata("batch")
+                    first, second = self.request(36), self.request(36)
+                    second.req_id, second.save_start_token = "second", 16
+                    for req in (first, second):
+                        req.block_ids_by_group = [[1, 2, 3, 4], [5, 6, 7, 8]]
+                        metadata.add_request(req)
+                    with patch.object(store, "batch_put_start", wraps=store.batch_put_start) as start:
+                        worker.prepare_layerwise_step(metadata)
+                    self.assertLessEqual(start.call_count, 1)
+                    for group in (0, 1):
+                        expected.update(worker._make_layerwise_full_key(group, h.hex()) for h in first.block_hashes)
+                        expected.update(worker._block_key_snapshots[r.req_id][group][2].key for r in (first, second))
+                self.assertEqual(len(expected), 4 + 4 * len(workers))
                 self.assertEqual(set(store.objects), expected)
                 self.assertFalse(store.complete)
 

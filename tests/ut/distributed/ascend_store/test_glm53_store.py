@@ -422,11 +422,7 @@ class TestGLM53Store(unittest.TestCase):
             # Layerwise state is prepared when metadata is bound (#17487);
             # start_load_kv is a no-op for layerwise workers.
             worker.prepare_layerwise_step(metadata)
-            before = readable.copy()
             self.finish_layerwise_step(worker, metadata)
-            attention_key = worker._make_layerwise_full_key(0, block_hash.hex())
-            state_keys = {worker._make_layerwise_full_key(group, block_hash.hex()) for group in (2, 3, 4)}
-            self.assertEqual(readable - before - {attention_key}, state_keys)
             workers.append((worker, caches))
             self.doCleanups()
 

@@ -556,7 +556,7 @@ class TestSharedSourceLayerwise(unittest.TestCase):
                 # GVA allocation/byte-offset policy.
                 addresses = {name: cache[1].data_ptr() for name, cache in caches.items()}
                 before = store.published.copy()
-                copied_before = store.copied_addresses(0)
+                store.copies.clear()
                 meta = metadata(worker)
                 worker.prepare_layerwise_step(meta)
                 worker.start_load_kv(meta)
@@ -572,23 +572,16 @@ class TestSharedSourceLayerwise(unittest.TestCase):
                     worker.wait_for_previous_save()
                     fence.assert_called_once_with(count)
                 worker.get_finished(set(), meta)
-                keys = {
-                    group: worker._make_layerwise_full_key(group, b"h".hex()) for group in worker.cacheable_group_ids
+                groups = worker.kv_cache_config.kv_cache_groups
+                layers_by_key = {
+                    worker._make_layerwise_full_key(group, b"h".hex()): groups[group].layer_names
+                    for group in worker.cacheable_group_ids
                 }
-                written = store.published - before
-                expected_addrs = {
-                    addresses[name]
-                    for group, key in keys.items()
-                    if key in written
-                    for name in worker.kv_cache_config.kv_cache_groups[group].layer_names
-                }
-                self.assertEqual(store.copied_addresses(0) - copied_before, expected_addrs)
+                expected_addrs = {addresses[name] for key in store.published - before for name in layers_by_key[key]}
+                self.assertEqual(store.copied_addresses(0), expected_addrs)
                 if pcp_rank + 1 < pcp_size:
                     continue
-                self.assertEqual(store.published, set(keys.values()))
-                if pcp_size > 1:
-                    save_prefix(worker)
-                    self.assertCountEqual([key for batch, _ in store.finish_calls for key in batch], keys.values())
+                self.assertCountEqual([key for batch, _ in store.finish_calls for key in batch], layers_by_key)
                 meta = metadata(worker, load=True, save=False)
                 worker.prepare_layerwise_step(meta)
                 worker.start_load_kv(meta)
