@@ -6,6 +6,7 @@ import torch
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.lora.fused_moe import moe_lora_exchange_is_rank_local
 from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, lora_linear
 from vllm_ascend.lora.utils import refresh_all_lora_classes
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
@@ -546,6 +547,14 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         del sorted_token_ids, num_tokens_post_padded, max_lora_rank
         del shrink_config, expand_config, fully_sharded
         assert top_k_num == 1, "Ascend MoE LoRA v1 expects pre-expanded rows (top_k_num=1)."
+        # No adapter is selected in this batch (every row maps to the -1
+        # sentinel), so the accumulated delta is zero. Skip the fp32 shrink
+        # buffer and the per-slice bgmv launches, mirroring the `no_lora`
+        # short-circuits used by `add_lora_linear` and `_shrink_prefill`.
+        # Only valid while the MoE LoRA scope is this rank: rows received from an
+        # AlltoAll EP peer can carry an adapter even when the local batch does not.
+        if self.no_lora and moe_lora_exchange_is_rank_local():
+            return
         if token_lora_mapping is None:
             token_lora_mapping = self.token_lora_indices
 
