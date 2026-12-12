@@ -245,6 +245,128 @@ def test_add_model_snapshots_the_placement_on_every_profile(monkeypatch, device)
     assert snapshot is not physical
 
 
+@pytest.mark.parametrize(
+    "policy_name,is_async,is_elastic,ep_size,expected_width",
+    [
+        ("stair", True, False, 2, 3),
+        ("stair", True, True, 2, 6),
+        ("stair", True, False, 1, 6),
+        ("stair", False, False, 2, 6),
+        ("default", True, False, 2, 6),
+    ],
+)
+def test_add_model_limits_local_windows_to_multi_rank_async_stair(
+    monkeypatch, policy_name, is_async, is_elastic, ep_size, expected_width
+):
+    ep_rank = ep_size - 1
+    monkeypatch.setattr(eplb_state, "get_ep_group", lambda: SimpleNamespace(world_size=ep_size, rank_in_group=ep_rank))
+    monkeypatch.setattr(upstream_eplb_state.EplbState, "add_model", lambda *_, **__: None)
+    monkeypatch.setattr(eplb_state, "hash_config_cached", lambda _: "target")
+    physical_map = torch.tensor([[0, 1, 2, 0, 1, 2]], dtype=torch.int32)
+    load_pass = torch.zeros_like(physical_map)
+    full_window = load_pass.new_zeros((4, *load_pass.shape))
+    model = SimpleNamespace(num_moe_layers=1)
+    model_state = SimpleNamespace(
+        model=model,
+        physical_to_logical_map=physical_map,
+        expert_load_pass=load_pass,
+        expert_load_window=full_window,
+    )
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._hixl_session = None
+    state._configured_policy = None
+    state.policy = StairEplbPolicy(StairConfig()) if policy_name == "stair" else None
+    state.parallel_config = SimpleNamespace(
+        eplb_config=SimpleNamespace(policy=policy_name), enable_elastic_ep=is_elastic
+    )
+    state.is_async = is_async
+    state.expert_load_window_size = 4
+    state.model_states = {"target": model_state}
+
+    state.add_model(model, object())
+
+    assert model_state.expert_load_window.shape == (4, 1, expected_width)
+    assert model_state.expert_load_pass is load_pass
+    assert model_state.physical_to_logical_map is physical_map
+    if expected_width == 3:
+        assert model_state._local_load_window_slice == slice(3, 6)
+        window = model_state.expert_load_window
+        assert window.untyped_storage().nbytes() == 4 * expected_width * window.element_size()
+    else:
+        assert model_state.expert_load_window is full_window
+        assert not hasattr(model_state, "_local_load_window_slice")
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_profile_rearrange_restores_compact_history(monkeypatch, fails):
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._suspended = False
+    state.is_async = True
+    window = torch.tensor([[[2, 5]], [[7, 11]]], dtype=torch.int32)
+    model_state = SimpleNamespace(
+        physical_to_logical_map=torch.tensor([[0, 1, 0, -1]]),
+        expert_load_window=window,
+        _local_load_window_slice=slice(2, 4),
+    )
+    state.model_states = {"target": model_state}
+
+    def upstream_profile(self, *, is_profile, rank_mapping):
+        assert is_profile and rank_mapping is None
+        torch.testing.assert_close(
+            model_state.expert_load_window,
+            torch.tensor([[[0, 0, 2, 5]], [[0, 0, 7, 11]]], dtype=torch.int32),
+        )
+        if fails:
+            raise RuntimeError("profile failed")
+
+    monkeypatch.setattr(upstream_eplb_state.EplbState, "rearrange", upstream_profile)
+    if fails:
+        with pytest.raises(RuntimeError, match="profile failed"):
+            state.rearrange(is_profile=True)
+    else:
+        state.rearrange(is_profile=True)
+
+    assert model_state.expert_load_window is window
+
+
+def test_profile_rearrange_matches_full_window_logical_load(monkeypatch):
+    group = SimpleNamespace(rank=lambda: 1, size=lambda: 2)
+    monkeypatch.setattr(upstream_eplb_state, "get_ep_group", lambda: SimpleNamespace(device_group=group))
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._suspended = False
+    state.is_async = True
+    state.expert_load_window_size = 2
+    model = SimpleNamespace(num_moe_layers=1, num_logical_experts=4)
+    # Rank 1 owns slots 3..5, including two replicas of logical expert 1.
+    mapping = torch.tensor([[0, 1, 2, 1, 3, 1]])
+    full = torch.tensor([[[0, 0, 0, 2, 3, 5]], [[0, 0, 0, 7, 11, 13]]], dtype=torch.int32)
+    local = full[..., 3:].clone()
+    state.model_states = {
+        "baseline": SimpleNamespace(model=model, physical_to_logical_map=mapping, expert_load_window=full),
+        "compact": SimpleNamespace(
+            model=model,
+            physical_to_logical_map=mapping,
+            expert_load_window=local,
+            _local_load_window_slice=eplb_state._local_expert_slice(mapping.shape[-1], group.size(), group.rank()),
+        ),
+    }
+
+    class ReachedAllReduce(Exception):
+        pass
+
+    def check_logical_load(loads):
+        baseline, compact = loads
+        torch.testing.assert_close(baseline, torch.tensor([[0, 27, 0, 14]]))
+        torch.testing.assert_close(compact, baseline)
+        raise ReachedAllReduce
+
+    # Run upstream's real scatter and window sum, stopping before communication.
+    monkeypatch.setattr(state, "_allreduce_list", check_logical_load)
+    with pytest.raises(ReachedAllReduce):
+        state.rearrange(is_profile=True)
+    assert state.model_states["compact"].expert_load_window is local
+
+
 def test_first_commit_discards_load_history_on_a_non_allgather_profile():
     """The first commit must clear the history too, with no earlier refresh.
 
