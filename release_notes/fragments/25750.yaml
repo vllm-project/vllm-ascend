@@ -1,0 +1,8 @@
+pr: 25750
+entries:
+  - category: config
+    text: >-
+      Models on vLLM's Breakable ACLGraph default list, including DeepSeek V4 and
+      V4.1, now use Breakable ACLGraph on Ascend when
+      `VLLM_USE_BREAKABLE_CUDAGRAPH` is unset. Set
+      `VLLM_USE_BREAKABLE_CUDAGRAPH=0` to keep Breakable ACLGraph disabled.
