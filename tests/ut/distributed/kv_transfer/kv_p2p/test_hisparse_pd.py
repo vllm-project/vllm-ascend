@@ -273,15 +273,30 @@ def test_pull_reorders_split_page_before_bucket_completes(
         NS(batch_transfer_sync_read_arrays=read) if api_mode == "arrays" else NS(batch_transfer_sync_read=read)
     )
     blocks = [0, 1, 0] if duplicate_page else [0, 1]
-    thread._execute_tp_transfer_bucket(0, 0, 0, 1, thread.tp_size, 1, remote, {0: {(0, 0): [("req", blocks, blocks)]}})
+    remote_blocks = [1 - block for block in blocks]
+    thread._execute_tp_transfer_bucket(
+        0, 0, 0, 1, thread.tp_size, 1, remote, {0: {(0, 0): [("req", blocks, remote_blocks)]}}
+    )
     expected = bytearray()
-    for page in range(2):
+    for page in (1, 0):
         for token in range(tokens):
             for head in range(heads):
                 source_row = (page * heads + head) * tokens + token
                 expected.extend(first_data[source_row * first_head_bytes : (source_row + 1) * first_head_bytes])
                 expected.extend(second_data[source_row * second_head_bytes : (source_row + 1) * second_head_bytes])
     assert local_pages.raw[: 2 * page_bytes] == expected
+
+
+@pytest.mark.parametrize("host_stride,peer_strides", [(15, [8, 8]), (16, [7, 8]), (16, [8, 7])])
+def test_qsa_pull_rejects_overlapping_pages(host_stride, peer_strides):
+    thread, remote = pull_layout()
+    thread._qsa = True
+    spec = NS(block_size=2, num_kv_heads=1, head_size=2, dtype=torch.bfloat16)
+    thread.block_lens, thread.block_strides = [[16]], [[host_stride]]
+    remote.block_shapes = [[(1, 2, 2)] * 2]
+    remote.block_lens, remote.block_strides = [[8, 8]], [peer_strides]
+    with pytest.raises(ValueError, match="stride"):
+        thread._host_pull_components(spec, 0, 0, [1000, 2000], remote)
 
 
 def test_pull_reads_one_descriptor_per_packed_mla_page():

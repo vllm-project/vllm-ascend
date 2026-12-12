@@ -675,16 +675,19 @@ def test_qsa_hisparse_pull_compares_indexer_kernel_pages(decode_kernel_page):
     # P has two kernel pages per manager page. D can pull them only at the
     # same kernel page size, even though its manager page is smaller.
     remote = make_pp_metadata(
-        layer_names=["model.layers.0.self_attn.indexer.compressed_key_cache"],
-        layer_block_sizes=[1024],
-        block_size_scales=[[2]],
+        layer_names=[f"model.layers.{i}.self_attn.indexer.compressed_key_cache" for i in range(2)],
+        layer_block_sizes=[1024, 1024],
+        block_size_scales=[[2], [2]],
     )
     spec = MLAAttentionSpec(block_size=512, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4)
     thread = make_thread(
         tp_size=4,
         kv_cache_specs=[spec],
-        layer_block_sizes=[spec.block_size],
-        block_size_scales=[[spec.block_size // decode_kernel_page]],
+        # The two layers share a spec but may expose different local kernel pages.
+        spec_indices=[0, 0],
+        group_indices=[0, 0],
+        layer_block_sizes=[spec.block_size] * 2,
+        block_size_scales=[[1], [spec.block_size // decode_kernel_page]],
     )
     req = replace(
         make_req_meta(local=([0, 1],), remote=([1],)),
@@ -694,8 +697,8 @@ def test_qsa_hisparse_pull_compares_indexer_kernel_pages(decode_kernel_page):
     )
     transfer = dict(
         remote_metadata=remote,
-        layer_pairs=[(0, 0)],
-        tp_rank_groups_by_layer={(0, 0): [[0]]},
+        layer_pairs=[(0, 0), (1, 1)],
+        tp_rank_groups_by_layer={(0, 0): [[0]], (1, 1): [[0]]},
         remote_pcp_size=1,
         remote_dcp_size=1,
         requests={"request": req},
@@ -706,7 +709,7 @@ def test_qsa_hisparse_pull_compares_indexer_kernel_pages(decode_kernel_page):
             thread._build_transfer_block_buckets(**transfer)
         return
     buckets, _ = thread._build_transfer_block_buckets(**transfer)
-    assert buckets[(0, 0)][0][(0, 0)] == [("request", [0, 1], [2, 3])]
+    assert buckets[(0, 0)][0][(1, 1)] == [("request", [0, 1], [2, 3])]
 
 
 def test_unsharded_fa_uses_tp_transfer_with_global_dcp() -> None:

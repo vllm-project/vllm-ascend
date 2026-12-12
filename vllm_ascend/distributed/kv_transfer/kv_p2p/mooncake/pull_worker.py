@@ -793,10 +793,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     layer_remote_dcp_size,
                     tuple(tuple(group) for group in remote_tp_rank_groups),
                     remote_metadata.group_indices[remote_layer_index],
-                    # Request mappings can span PP ranks with different layouts.
+                    # Layers sharing a spec can have different kernel page sizes.
                     (
                         local_dcp_size,
-                        layer_remote_dcp_size,
+                        self.block_size_scales[local_layer_index][0],
                         remote_metadata.layer_block_sizes[remote_layer_index],
                         remote_metadata.block_size_scales[remote_layer_index][0],
                         remote_metadata.cp_kv_cache_interleave_size,

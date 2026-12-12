@@ -70,6 +70,9 @@ def test_qsa_hisparse_pd_preserves_original_indexer_pages(monkeypatch) -> None:
     config = _ordinary_config()
     config.model_config.hf_config.model_type = "qwen4_exp"
     config.attention_config.hisparse_config = object()
+    builder = kv_cache_config_builder.AscendKVCacheConfigBuilder()
+    assert builder.get_kv_cache_groups(config, configs, resolve_dcp_interleave=False) == [packed]
+
     consumer = {
         "kv_connector": "MooncakeConnectorV2",
         "kv_role": "kv_consumer",
@@ -78,10 +81,12 @@ def test_qsa_hisparse_pd_preserves_original_indexer_pages(monkeypatch) -> None:
     config.kv_transfer_config = KVTransferConfig(
         kv_connector="MultiConnector", kv_role="kv_consumer", kv_connector_extra_config={"connectors": [consumer]}
     )
-    (indexer,) = kv_cache_config_builder.AscendKVCacheConfigBuilder().get_kv_cache_groups(
-        config, configs, resolve_dcp_interleave=False
-    )
-    assert indexer == group
+    assert builder.get_kv_cache_groups(config, configs, resolve_dcp_interleave=False) == [group]
+
+    configs["other"] = replace(configs[name], spec=replace(original, block_size=256))
+    mixed = replace(packed, kv_cache_specs={**packed.kv_cache_specs, "other": packed.kv_cache_specs[name]})
+    with pytest.raises(ValueError, match="Indexer.*128.*256"):
+        kv_cache_config_builder.preserve_qsa_pd_indexer_pages(config, [mixed], configs)
 
 
 def test_non_qsa_config_uses_upstream_vllm_planner(monkeypatch) -> None:

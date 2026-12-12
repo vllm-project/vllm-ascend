@@ -948,8 +948,10 @@ def preserve_qsa_pd_indexer_pages(
         # Packing several Indexer pages into one pool block leaves gaps that
         # Mooncake cannot express in its transfer metadata.
         specs = {name: layer_configs[name].spec for name in group.layer_names}
-        (block_size,) = {spec.block_size for spec in specs.values()}
-        groups[index] = replace(group, block_size=block_size, kv_cache_specs=specs)
+        block_sizes = {spec.block_size for spec in specs.values()}
+        if len(block_sizes) != 1:
+            raise ValueError(f"QSA HiSparse P/D requires one Indexer block size per group, got {sorted(block_sizes)}")
+        groups[index] = replace(group, block_size=block_sizes.pop(), kv_cache_specs=specs)
     return groups
 
 

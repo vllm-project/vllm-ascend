@@ -7,7 +7,7 @@ import threading
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from functools import partial
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -44,6 +44,13 @@ from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 WriteAddresses = tuple[list[int], list[int], list[int]]
+
+
+class _HostPageLayout(NamedTuple):
+    page_bytes: int
+    tokens: int
+    kv_heads: int
+    first_head_bytes: int
 
 
 def _contiguous_page_ranges(
@@ -160,7 +167,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         if not host_layers:
             return None
 
-        pages_to_reorder: dict[int, tuple[int, int, int, int]] = {}
+        pages_to_reorder: dict[int, _HostPageLayout] = {}
         spec = self.kv_cache_specs[spec_index]
         peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         # The READ API takes local destinations before remote sources.
@@ -196,11 +203,15 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         row_bytes, components = self._host_pull_components(
             spec, local_index, remote_index, remote_bases, remote_metadata
         )
-        kv_heads = spec.num_kv_heads if self._qsa else 1
+        first_base, first_stride, first_row_bytes, _ = components[0]
         local_base = self.kv_caches_base_addr[local_index][0]
         local_stride = self.block_strides[local_index][0]
         page_bytes = spec.block_size * row_bytes
-        can_coalesce = len(components) == 1 and local_stride == components[0][1] == page_bytes
+        can_coalesce = len(components) == 1 and local_stride == first_stride == page_bytes
+        layout = None
+        if len(components) > 1:
+            kv_heads = spec.num_kv_heads if self._qsa else 1
+            layout = _HostPageLayout(page_bytes, spec.block_size, kv_heads, first_row_bytes // kv_heads)
         local_dsts: list[int] = []
         remote_srcs: list[int] = []
         lengths: list[int] = []
@@ -210,13 +221,12 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                     raise ValueError("HiSparse Pull requires matching local and remote block counts")
                 if not local_blocks:
                     continue
-                remote_base, remote_stride, _, _ = components[0]
                 self._append_block_transfer_addresses(
                     _contiguous_page_ranges(local_blocks, remote_blocks),
                     local_base,
-                    remote_base,
+                    first_base,
                     local_stride,
-                    remote_stride,
+                    first_stride,
                     page_bytes,
                     local_chunks,
                     remote_chunks,
@@ -226,33 +236,31 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             for local_block, remote_block in zip(local_blocks, remote_blocks, strict=True):
                 local_page = local_base + local_block * local_stride
                 local_dst = local_page
-                for remote_base, remote_stride, token_bytes, _ in components:
-                    component_bytes = spec.block_size * token_bytes
+                for remote_base, remote_stride, component_row_bytes, _ in components:
+                    component_bytes = spec.block_size * component_row_bytes
                     local_dsts.append(local_dst)
                     remote_srcs.append(remote_base + remote_block * remote_stride)
                     lengths.append(component_bytes)
                     local_dst += component_bytes
-                if len(components) > 1:
-                    pages_to_reorder[local_page] = (spec.block_size, row_bytes, components[0][2], kv_heads)
+                if layout is not None:
+                    pages_to_reorder[local_page] = layout
         if lengths:
             local_chunks.append(as_uint64_transfer_array(local_dsts))
             remote_chunks.append(as_uint64_transfer_array(remote_srcs))
             length_chunks.append(as_uint64_transfer_array(lengths))
 
     @staticmethod
-    def _reorder_host_pages(pages: dict[int, tuple[int, int, int, int]]) -> None:
+    def _reorder_host_pages(pages: dict[int, _HostPageLayout]) -> None:
         # Reorder once after the READ has written all components into each page.
         # A retry must refill the page before reordering it again.
-        scratch = np.empty(max(tokens * row_bytes for tokens, row_bytes, _, _ in pages.values()), dtype=np.uint8)
-        for local_page, (tokens, row_bytes, first_component_row_bytes, kv_heads) in pages.items():
-            page_bytes = tokens * row_bytes
+        scratch = np.empty(max(layout.page_bytes for layout in pages.values()), dtype=np.uint8)
+        for local_page, (page_bytes, tokens, kv_heads, first_head_bytes) in pages.items():
             page = np.frombuffer((ctypes.c_uint8 * page_bytes).from_address(local_page), dtype=np.uint8)
             source = scratch[:page_bytes]
             source[:] = page
             # The two READs leave head-major components. Host rows pack K and V within each head.
             rows = page.reshape(tokens, kv_heads, -1)
-            split = tokens * first_component_row_bytes
-            first_head_bytes = first_component_row_bytes // kv_heads
+            split = tokens * kv_heads * first_head_bytes
             rows[..., :first_head_bytes] = source[:split].reshape(kv_heads, tokens, -1).transpose(1, 0, 2)
             rows[..., first_head_bytes:] = source[split:].reshape(kv_heads, tokens, -1).transpose(1, 0, 2)
 
@@ -277,6 +285,10 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 or page_bytes != 2 * component_page_bytes
             ):
                 raise ValueError("QSA HiSparse Pull requires matching K and V pages")
+            if self.block_strides[local_index][0] < page_bytes or any(
+                stride < component_page_bytes for stride in strides
+            ):
+                raise ValueError("QSA HiSparse Pull requires each Host, K and V page stride to cover its payload")
             return 2 * row_bytes, [
                 (base, stride, row_bytes, i * row_bytes)
                 for i, (base, stride) in enumerate(zip(bases, strides, strict=True))
