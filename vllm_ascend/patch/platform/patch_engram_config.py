@@ -24,6 +24,24 @@ from functools import wraps
 if importlib.util.find_spec("vllm.config.engram") is not None:
     from vllm.config.engram import EngramConfig
 
+    _verify_model_config = EngramConfig.verify_model_config
+
+    def verify_model_config(self, model_config):
+        # HY4 owns same-node shared tables; upstream Flash only has private tables.
+        # Validate a copy to bypass only Flash's unsupported-sharing check:
+        # the actual config keeps sharing enabled and every other check still runs.
+        if (
+            getattr(model_config, "architecture", None)
+            in {"HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"}
+            and self.cpu_offload
+            and self.dp_shared_memory
+        ):
+            return _verify_model_config(replace(self, dp_shared_memory=False), model_config)
+        # Other architectures and private/device tables use upstream unchanged.
+        return _verify_model_config(self, model_config)
+
+    EngramConfig.verify_model_config = verify_model_config
+
     # TODO: Remove this override once all supported vLLM versions natively
     # support Engram PCP, including DP x PCP groups and parallel validation.
     def verify_parallel_config(self, parallel_config) -> None:

@@ -951,9 +951,12 @@ class NPUWorker(GPUWorker):
         layout = self.vllm_config.cache_config.get_resolved_kv_cache_layout()
         shares_attention_pool = False
         # V2 is the only model runner; its KV-cache helpers apply unconditionally.
-        from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache
+        from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache, can_use_unified_kv_cache
 
         shares_attention_pool = can_share_full_and_sliding_kv_cache(self.vllm_config, per_layer_specs)
+        # Use the allocator's backend declaration for overlaid group storage;
+        # model names alone do not establish that a shared pool is supported.
+        declared_shared_pool = can_use_unified_kv_cache(self.vllm_config, kv_cache_groups)
         # TODO: The Step-3.5/3.7 models will be sunset in the future. Once they
         # are, remove this is_step_model exemption: this line and the
         # `or is_step_model` budget gate below.
@@ -964,9 +967,11 @@ class NPUWorker(GPUWorker):
             "step5_vl",
             "step5_mtp",
         )
+        # A backend declaration does not bypass the common runner guards;
+        # sparse or compressed runners keep the existing per-layer budget calculation.
         if (
             has_attention
-            and (has_mamba or is_step_model or shares_attention_pool)
+            and (has_mamba or is_step_model or shares_attention_pool or declared_shared_pool)
             and layout.is_block_compact
             and getattr(model_runner, "supports_standardized_shared_kv_backing", False)
             and not getattr(model_runner, "use_sparse", False)

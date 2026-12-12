@@ -57,6 +57,9 @@ curated_tests:
     - tests/e2e/pull_request/one_card/test_hisparse_attention.py
     - tests/e2e/pull_request/one_card/test_hisparse_integration.py
     - tests/e2e/pull_request/one_card/test_hisparse_prefill_staging.py
+    # Explicitly select HY4's nightly operator files for the A5 curated suite.
+    - tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_ops.py
+    - tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_int8_engram.py
 
 # === Skipped Tests ===
 # Removed from any selection after directory scanning, so they are never
@@ -163,7 +166,8 @@ runner_mapping:
   tests/e2e/pull_request/two_card:
     default: a3-2
     310p: 310p-2
-  tests/e2e/pull_request/four_card/test_engram_registration_performance\.py$:
+  # Engram host registration and HY4 mapped lookup require Ascend 950.
+  tests/e2e/(pull_request/four_card/test_engram_registration_performance|nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_(ops|int8_engram))\.py$:
     default: a5-4
   tests/e2e/pull_request/four_card:
     default: a3-4
