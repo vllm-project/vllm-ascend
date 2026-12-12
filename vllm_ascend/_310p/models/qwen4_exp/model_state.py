@@ -27,20 +27,8 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             torch.zeros((capacity, budget), device=device, dtype=torch.int64),
             torch.ones((capacity, budget), device=device, dtype=torch.bool),
         )
-        max_len = vllm_config.model_config.max_model_len
         self._graph_long_qsa = None
-        if max_len > budget:
-            if capacity != 1:
-                raise ValueError("310P long QSA graph requires one request and one query")
-            self._graph_long_qsa = (
-                torch.zeros(1, device=device, dtype=torch.long),
-                torch.zeros(1, device=device, dtype=torch.long),
-                torch.zeros(1, device=device, dtype=torch.long),
-                torch.zeros(max_len, device=device, dtype=torch.long),
-                torch.zeros(max_len // 4, device=device, dtype=torch.long),
-            )
-            self._graph_main_columns = torch.arange(max_len, device=device, dtype=torch.long)
-            self._graph_group_columns = torch.arange(max_len // 4, device=device, dtype=torch.long)
+        self._qsa_compress_ratio = vllm_config.model_config.hf_text_config.indexer_compress_ratio
         self._graph_ple = (
             torch.zeros(max_requests, device=device, dtype=torch.int64),
             torch.zeros(max_requests, device=device, dtype=torch.bool),
@@ -58,6 +46,26 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                 embedding.init_310p_graph_rows(capacity, layer.ngram_heads, device)
                 self._graph_ple_layers.append(layer)
         self._ple_hash_constants_cpu = {}
+
+    def _init_long_qsa_graph_inputs(self) -> None:
+        # vLLM may reduce max_model_len after measuring KV cache capacity.
+        # Use that final value at graph capture and keep the buffers for replay.
+        max_len = self.vllm_config.model_config.max_model_len
+        if max_len <= self._graph_arange.numel():
+            return
+        if self._graph_qsa[0].numel() != 1:
+            raise ValueError("310P long QSA graph requires one request and one query")
+        group_count = max_len // self._qsa_compress_ratio
+        device = self._graph_arange.device
+        self._graph_long_qsa = (
+            torch.zeros(1, device=device, dtype=torch.long),
+            torch.zeros(1, device=device, dtype=torch.long),
+            torch.zeros(1, device=device, dtype=torch.long),
+            torch.zeros(max_len, device=device, dtype=torch.long),
+            torch.zeros(group_count, device=device, dtype=torch.long),
+        )
+        self._graph_main_columns = torch.arange(max_len, device=device, dtype=torch.long)
+        self._graph_group_columns = torch.arange(group_count, device=device, dtype=torch.long)
 
     def preprocess_state(self, input_batch, block_tables, kv_cache_config, num_computed_tokens):
         super().preprocess_state(input_batch, block_tables, kv_cache_config, num_computed_tokens)
@@ -123,6 +131,8 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             indices[live:].zero_()
             visible[live:].zero_()
             visible[live:, 0] = True
+        if self._graph_long_qsa is None:
+            self._init_long_qsa_graph_inputs()
         long_inputs = self._graph_long_qsa
         if long_inputs is not None and live and self._graph_qsa_layers:
             layer = self._graph_qsa_layers[0]
@@ -137,7 +147,9 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             group_cache = layer.indexer.compressed_key_cache.kv_cache
             group_page = group_cache.shape[2] if group_cache.shape[1] == 1 else group_cache.shape[1]
             main_columns = torch.minimum(self._graph_main_columns, pos)
-            group_columns = torch.minimum(self._graph_group_columns, ((pos + 1) // 4 - 1).clamp_min(0))
+            group_columns = torch.minimum(
+                self._graph_group_columns, ((pos + 1) // self._qsa_compress_ratio - 1).clamp_min(0)
+            )
             kv_rows.copy_(main.block_table[0].index_select(0, main_columns // page) * page + main_columns % page)
             group_rows.copy_(
                 compressed.block_table[0].index_select(0, group_columns // group_page) * group_page

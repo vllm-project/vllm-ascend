@@ -1190,21 +1190,16 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self._dense_qsa_budget = vllm_config.model_config.hf_text_config.indexer_budget
             speculative = vllm_config.speculative_config
             self._long_qsa_310 = vllm_config.model_config.max_model_len > self._dense_qsa_budget
-            tp_size = vllm_config.parallel_config.tensor_parallel_size
-            # Keep explicit context limits for the single-request sparse path.
-            max_long_context = {2: 4096, 4: 9216}.get(tp_size, 0)
+            # The upstream projections validate TP, and vLLM sizes the KV cache
+            # for the requested context. The Torch path uses the local head counts.
             if self._long_qsa_310 and (
-                vllm_config.model_config.max_model_len > max_long_context
-                or vllm_config.model_config.dtype != torch.float16
+                vllm_config.model_config.dtype != torch.float16
                 or speculative is not None
                 or vllm_config.scheduler_config.max_num_seqs != 1
                 or vllm_config.parallel_config.data_parallel_size != 1
                 or vllm_config.parallel_config.pipeline_parallel_size != 1
             ):
-                raise ValueError(
-                    "310P long QSA requires FP16, one sequence, DP1, PP1, and MTP disabled. "
-                    "The context limit is 4096 tokens for TP2 and 9216 tokens for TP4."
-                )
+                raise ValueError("310P long QSA requires FP16, one sequence, DP1, PP1, and MTP disabled.")
             from vllm.config.compilation import CUDAGraphMode
 
             compilation = vllm_config.compilation_config
