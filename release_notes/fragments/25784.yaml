@@ -11,3 +11,5 @@ entries:
       int64 slot indices across layers. With standard tensor parallelism,
       DFlash2 MLA converts only the selected token IDs back to int64 when
       scores and IDs fit in a single FP32 exchange.
+      On A3, sliding-window drafts using FA3 device tiling now reuse query
+      boundaries to prepare the slot and attention masks.

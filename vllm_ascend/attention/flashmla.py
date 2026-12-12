@@ -639,7 +639,8 @@ class FlashMLAMetadataBuilder:
         rope_shape = (tokens, 1, 1, FLASHMLA_QK_DIM - FLASHMLA_V_DIM)
         split_current = self.dcp_size > 1 and causal and self.use_spec_decode
         a3 = isinstance(adapter, A3MLAAdapter)
-        use_boundaries = not (a3 and split_current)
+        need_token_live = not (a3 and split_current)
+        use_boundaries = need_token_live and not self._split_window_queries
         flash = FlashMLADecode(
             adapter=adapter,
             query=torch.empty((tokens, adapter.config.num_heads, FLASHMLA_QK_DIM), dtype=self.dtype, device=self.device)
@@ -652,7 +653,7 @@ class FlashMLAMetadataBuilder:
             block_table=torch.zeros((rows, columns), **ints),
             slots=torch.full((tokens,), -1, dtype=torch.int64, device=self.device),
             positions=torch.zeros(tokens, dtype=torch.int64, device=self.device),
-            token_live=torch.zeros(tokens, dtype=torch.bool, device=self.device) if use_boundaries else None,
+            token_live=torch.zeros(tokens, dtype=torch.bool, device=self.device) if need_token_live else None,
             live_boundaries=torch.zeros(tokens + 1, **ints) if use_boundaries else None,
             attn_mask=self.attn_mask if adapter.config.mask_mode != FLASHMLA_NON_CAUSAL_MASK_MODE else None,
             cos=torch.empty(rope_shape, dtype=self.rope_dtype, device=self.device) if self.use_rope else None,
@@ -692,6 +693,30 @@ class FlashMLAMetadataBuilder:
                 attn_mask=self.attn_mask,
             )
         return flash
+
+    @staticmethod
+    def _refresh_a3_window_masks(flash: FlashMLADecode, num_decodes: int) -> torch.Tensor:
+        """Derive slot padding and causal visibility from the same split Q segments."""
+        assert flash.token_live is not None and flash.output_mask is not None
+        token = torch.arange(flash.slots.numel(), device=flash.slots.device, dtype=torch.int32)
+        if num_decodes == 1:
+            # Only [0, end) can be live. The clipped suffix and graph padding
+            # have zero KV, even when the captured batch has extra rows.
+            end = flash.cu[1:2]
+            torch.lt(token, end, out=flash.token_live)
+            padding = ~flash.token_live
+            torch.lt(token, end - flash.cache_lens[:1], out=flash.output_mask)
+            flash.output_mask.logical_or_(padding)
+            return padding
+
+        # Every segment is either fully live or has zero KV. A live token
+        # with short history still writes its slot but may see no causal KV.
+        ends = flash.cu[1:]
+        requests = torch.searchsorted(ends, token, right=True)
+        lengths = flash.cache_lens[requests]
+        torch.gt(lengths, 0, out=flash.token_live)
+        torch.lt(lengths, ends[requests] - token, out=flash.output_mask)
+        return ~flash.token_live
 
     def build(
         self, common, num_decodes: int, num_decode_tokens: int, has_prefill: bool, *, retain_for_graph: bool = False
@@ -779,7 +804,9 @@ class FlashMLAMetadataBuilder:
             slots = common.slot_mapping[:num_decode_tokens]
             flash.slots[: slots.numel()].copy_(slots)
             current = flash.current
-            if current is not None and current.output_mask is not None:
+            if self._split_window_queries:
+                padding = self._refresh_a3_window_masks(flash, num_decodes)
+            elif current is not None and current.output_mask is not None:
                 indices = torch.arange(tokens, device=self.device, dtype=torch.int32)
                 requests = torch.searchsorted(flash.cu[1:], indices, right=True)
                 # Empty local history and an empty replicated query are independent.
@@ -804,7 +831,7 @@ class FlashMLAMetadataBuilder:
                 flash.cos.copy_(cos)
                 flash.sin.copy_(sin)
             self._refresh_schedule(flash, flash.cache_lens, flash.cu, flash.used_q)
-            if flash.output_mask is not None and flash.current is None:
+            if flash.output_mask is not None and flash.current is None and not self._split_window_queries:
                 assert isinstance(flash.adapter, A3MLAAdapter)
                 flash.output_mask.copy_(flash.adapter.build_output_mask(flash.cache_lens, flash.cu, tokens))
             if flash.current is not None:
