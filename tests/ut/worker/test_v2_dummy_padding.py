@@ -26,7 +26,7 @@ def buffers():
 
 
 @pytest.fixture
-def runner(buffers):
+def runner(buffers, monkeypatch):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner._target_uses_flashmla = False
     runner.vllm_config = SimpleNamespace(kv_transfer_config=None)
@@ -41,7 +41,22 @@ def runner(buffers):
     runner.max_num_reqs = 16
     runner.max_num_tokens = 64
     runner.speculator = None
+    # Exercise the upstream dummy scheduler. Stub only the device execution below.
     runner.eplb = Mock()
+    runner.eplb.suppress.return_value = nullcontext()
+    runner.kv_connector = Mock()
+    runner.kvpp = Mock()
+    runner.model_state = SimpleNamespace(is_runtime_idle_dp_run=False)
+    runner.lora_config = None
+    runner.maybe_dummy_run_with_lora = Mock(return_value=nullcontext())
+    runner.num_speculative_steps = 0
+    runner.max_model_len = 64
+    runner.is_first_pp_rank = True
+    runner.is_last_pp_rank = False
+    module = "vllm_ascend.worker.v2.model_runner."
+    monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", lambda *a, **kw: False)
+    monkeypatch.setattr(module + "lmhead_tp_enable", lambda: False)
     runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
     return runner
 
@@ -155,7 +170,8 @@ def test_mixed_dp_dummy_keeps_graphs_and_reuses_sync(buffers, runner, draft_mode
         votes[3, 1:] = uniform
         votes[5, 1:] = torch.tensor([2, 3, 1])
 
-    def execute_dummy(num_tokens, **kwargs):
+    def execute_dummy(schedule, **kwargs):
+        assert schedule.total_num_scheduled_tokens == uniform
         desc, sync = dispatch_cg_and_sync_dp(target, 1, uniform, original_uniform, 4, 0, max_query_len=uniform)
         assert sync is not None
         assert sync.uniform_token_count == uniform
@@ -183,8 +199,7 @@ def test_mixed_dp_dummy_keeps_graphs_and_reuses_sync(buffers, runner, draft_mode
     extra_collective_patch = nullcontext()
 
     with (
-        patch.object(GPUModelRunner, "_dummy_run", side_effect=execute_dummy),
-        patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False),
+        patch.object(GPUModelRunner, "execute_model", side_effect=execute_dummy),
         patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
         patch("vllm.v1.worker.gpu.dp_utils.get_dp_group", return_value=dp_group),
         extra_collective_patch,
@@ -212,7 +227,6 @@ def test_dummy_scope_restores_state_on_exception(buffers, runner, kwargs, mode, 
     runner.compilation_config.cudagraph_mode = mode
     runner.pcp_manager = pcp
     runner.model_config.is_hybrid = is_hybrid
-    runner.model_state = SimpleNamespace(is_runtime_idle_dp_run=False)
     runner.eplb.idle_dummy_recording.return_value = nullcontext()
     idle = kwargs.get("is_idle_dp", False)
     buffers.dummy_num_tokens = 7
@@ -223,10 +237,10 @@ def test_dummy_scope_restores_state_on_exception(buffers, runner, kwargs, mode, 
         raise RuntimeError("test")
 
     with (
-        patch.object(GPUModelRunner, "_dummy_run", side_effect=execute_dummy),
+        patch.object(GPUModelRunner, "execute_model", side_effect=execute_dummy),
         pytest.raises(RuntimeError, match="test"),
     ):
-        runner._dummy_run(1, **kwargs)
+        runner._dummy_run(runner.decode_query_len if kwargs.get("uniform_decode") else 1, **kwargs)
     assert buffers.dummy_num_tokens == 7
     assert runner.model_state.is_runtime_idle_dp_run is False
     assert runner.eplb.idle_dummy_recording.call_count == int(idle)
@@ -236,8 +250,8 @@ def test_dummy_scope_restores_state_on_exception(buffers, runner, kwargs, mode, 
 def test_nested_dummy_runs_restore_outer_query_tokens(buffers, runner, inner_mode, expected):
     buffers.dummy_num_tokens = 7
 
-    def execute_dummy(num_tokens, **kwargs):
-        if num_tokens == 2:
+    def execute_dummy(schedule, **kwargs):
+        if schedule.total_num_scheduled_tokens == 2:
             assert buffers.dummy_num_tokens == 2
             with (
                 patch.object(runner.compilation_config, "cudagraph_mode", inner_mode),
@@ -249,19 +263,20 @@ def test_nested_dummy_runs_restore_outer_query_tokens(buffers, runner, inner_mod
         assert buffers.dummy_num_tokens == expected
         raise RuntimeError("inner dummy")
 
-    with patch.object(GPUModelRunner, "_dummy_run", side_effect=execute_dummy):
+    with patch.object(GPUModelRunner, "execute_model", side_effect=execute_dummy):
         runner._dummy_run(2)
     assert buffers.dummy_num_tokens == 7
 
 
-@pytest.mark.parametrize("num_tokens,uniform_decode", [(1, False), (1, True), (6, True), (16, False)])
+@pytest.mark.parametrize("num_tokens,uniform_decode", [(1, False), (2, True), (6, True), (16, False)])
 def test_profile_dummy_keeps_eager_layout(buffers, runner, num_tokens, uniform_decode):
     target = _make_graph_manager(buffers, CUDAGraphMode.PIECEWISE, runner.decode_query_len, 16)
 
-    def execute_dummy(num_tokens, **kwargs):
+    def execute_dummy(schedule, **kwargs):
         assert kwargs["is_profile"]
-        query_tokens = max(num_tokens, runner.decode_query_len) if uniform_decode else num_tokens
-        num_reqs = query_tokens // runner.decode_query_len if uniform_decode else min(query_tokens, runner.max_num_reqs)
+        query_tokens = schedule.total_num_scheduled_tokens
+        assert query_tokens == num_tokens
+        num_reqs = len(schedule.num_scheduled_tokens)
         desc, sync = dispatch_cg_and_sync_dp(
             target,
             num_reqs,
@@ -281,7 +296,7 @@ def test_profile_dummy_keeps_eager_layout(buffers, runner, num_tokens, uniform_d
         return None, None
 
     with (
-        patch.object(GPUModelRunner, "_dummy_run", side_effect=execute_dummy),
+        patch.object(GPUModelRunner, "execute_model", side_effect=execute_dummy),
         patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
     ):
         runner._dummy_run(num_tokens, uniform_decode=uniform_decode, is_profile=True)
@@ -293,9 +308,9 @@ def test_context_dummy_keeps_capture_and_tail_layouts(buffers, runner, num_token
     target = _make_graph_manager(buffers, CUDAGraphMode.PIECEWISE, runner.decode_query_len, 16)
     context_len = 8
 
-    def execute_dummy(num_tokens, **kwargs):
-        assert buffers.dummy_num_tokens == num_tokens
-        num_reqs = min(num_tokens, runner.max_num_reqs)
+    def execute_dummy(schedule, **kwargs):
+        assert buffers.dummy_num_tokens == schedule.total_num_scheduled_tokens == num_tokens
+        num_reqs = len(schedule.num_scheduled_tokens)
         desc, _ = dispatch_cg_and_sync_dp(target, num_reqs, num_tokens, None, 1, 0)
         assert desc.cg_mode == expected_mode
         batch = AscendInputBatch.make_dummy(num_reqs, desc.num_tokens, buffers, desc.max_query_len)
@@ -315,10 +330,43 @@ def test_context_dummy_keeps_capture_and_tail_layouts(buffers, runner, num_token
         return None, None
 
     with (
-        patch.object(GPUModelRunner, "_dummy_run", side_effect=execute_dummy),
+        patch.object(GPUModelRunner, "execute_model", side_effect=execute_dummy),
         patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
     ):
         runner._dummy_run(num_tokens, context_len=context_len)
+    assert buffers.dummy_num_tokens is None
+
+
+def test_uniform_dummy_keeps_upstream_width_check(buffers, runner):
+    with pytest.raises(AssertionError):
+        runner._dummy_run(1, uniform_decode=True)
+    assert buffers.dummy_num_tokens is None
+
+
+@pytest.mark.parametrize("with_draft", [False, True])
+@pytest.mark.parametrize("padded", [12, 16])
+def test_dummy_uses_post_budget_query_count(buffers, runner, with_draft, padded):
+    runner.max_num_reqs = 4
+    runner.max_num_tokens = 16
+    if with_draft:
+        runner.speculator = SimpleNamespace(num_query_per_req=1)
+        runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=1)
+        runner.num_speculative_steps = 1
+    else:
+        runner.max_model_len = 3
+
+    def execute_dummy(schedule, **kwargs):
+        assert schedule.total_num_scheduled_tokens == 12
+        batch = AscendInputBatch.make_dummy(len(schedule.num_scheduled_tokens), padded, buffers)
+        assert batch.num_tokens == 12
+        assert batch.num_tokens_after_padding == padded
+        assert batch.query_start_loc_np.tolist() == [0, 3, 6, 9, 12]
+
+    with (
+        patch.object(GPUModelRunner, "execute_model", side_effect=execute_dummy),
+        patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
+    ):
+        runner._dummy_run(16)
     assert buffers.dummy_num_tokens is None
 
 

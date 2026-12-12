@@ -965,6 +965,15 @@ class NPUModelRunner(GPUModelRunner):
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
+            if dummy_run:
+                # Upstream has already reserved draft slots and bounded the query count.
+                # Only PIECEWISE without PCP needs logical tokens before graph padding.
+                previous_tokens = self.input_buffers.dummy_num_tokens
+                self.input_buffers.dummy_num_tokens = (
+                    scheduler_output.total_num_scheduled_tokens
+                    if self.pcp_manager is None and self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+                    else None
+                )
             try:
                 output = super().execute_model(
                     scheduler_output,
@@ -978,6 +987,8 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                if dummy_run:
+                    self.input_buffers.dummy_num_tokens = previous_tokens
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
@@ -1514,30 +1525,15 @@ class NPUModelRunner(GPUModelRunner):
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
     @contextmanager
-    def _dummy_run_context(self, num_tokens: int, uniform_decode: bool, is_idle_dp: bool):
-        # TODO: Remove this workaround once upstream dummy-batch preparation
-        # preserves logical query lengths separately from graph padding.
-        dummy_query_tokens: int | None = None
-        if (
-            # FULL modes can also pad requests; only change token-only PIECEWISE padding.
-            self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
-            # PCP prepares and partitions its own dummy input layout.
-            and self.pcp_manager is None
-        ):
-            # Match the logical token count in the upstream dummy scheduler.
-            dummy_query_tokens = max(num_tokens, self.decode_query_len) if uniform_decode else num_tokens
-
-        previous_dummy_tokens = self.input_buffers.dummy_num_tokens
-        if is_idle_dp:
-            previous_idle = getattr(self.model_state, "is_runtime_idle_dp_run", False)
-            self.model_state.is_runtime_idle_dp_run = True
-        self.input_buffers.dummy_num_tokens = dummy_query_tokens
+    def _idle_dp_context(self):
+        # Keep recording expert load and propagate idle state through draft proposal.
+        previous_idle = getattr(self.model_state, "is_runtime_idle_dp_run", False)
+        self.model_state.is_runtime_idle_dp_run = True
         try:
-            yield
+            with self.eplb.idle_dummy_recording():
+                yield
         finally:
-            self.input_buffers.dummy_num_tokens = previous_dummy_tokens
-            if is_idle_dp:
-                self.model_state.is_runtime_idle_dp_run = previous_idle
+            self.model_state.is_runtime_idle_dp_run = previous_idle
 
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
@@ -1555,8 +1551,6 @@ class NPUModelRunner(GPUModelRunner):
         """Balanced dummy routing for adaptive-verification profiling; EPLB
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
-        # Idle ranks still execute expert tokens dispatched by busy ranks.
-        recording_ctx = self.eplb.idle_dummy_recording() if is_idle_dp else nullcontext()
         # Adaptive verification profiles eager tail sizes after graph capture.
         # Use balanced dummy routing, as the initial memory profile does, so a
         # synthetic router hotspot cannot exhaust one EP rank during startup.
@@ -1568,11 +1562,7 @@ class NPUModelRunner(GPUModelRunner):
                 "the profile-run marker, which makes XLite bypass its graph path."
             )
         load_balance_ctx = override_mrv2_in_profile_run(True) if profile_adaptive_tail else nullcontext()
-        with (
-            self._dummy_run_context(num_tokens, uniform_decode, is_idle_dp),
-            load_balance_ctx,
-            recording_ctx,
-        ):
+        with load_balance_ctx, self._idle_dp_context() if is_idle_dp else nullcontext():
             output = super()._dummy_run(
                 num_tokens,
                 *args,
