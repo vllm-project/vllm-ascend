@@ -55,6 +55,7 @@ from vllm.distributed.parallel_state import get_pp_group
 from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
+from vllm_ascend.worker.v2.spec_decode.pcp_utils import build_dspark_draft_config
 
 _original_dspark_init = speculator_module.DSparkSpeculator.__init__
 _original_get_draft_quant_config = model_utils.get_draft_quant_config
@@ -158,6 +159,7 @@ if not vllm_version_is("0.34.0"):
 
 @wraps(_original_dspark_init)
 def _dspark_init(self, vllm_config, device):
+    vllm_config = build_dspark_draft_config(vllm_config)
     with dspark_context_parallel_config(vllm_config):
         _original_dspark_init(self, vllm_config, device)
 
