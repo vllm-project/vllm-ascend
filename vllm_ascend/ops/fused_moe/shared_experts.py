@@ -1254,6 +1254,8 @@ class AscendSharedExperts:
         return self.part2(submitted_gate_up.hidden_states, (quantized_x, swiglu_out_scale))
 
     def _can_fuse_w8a8_mxfp_activation(self, gate_up: torch.Tensor) -> bool:
+        # Resolve the shared linears' recipe, not the routed experts' type:
+        # mixed checkpoints can use W4A8 routed experts with W8A8 shared linears.
         if self._select_mlp_path() is not SharedExpertMLPPath.W8A8_MXFP_LINEAR:
             return False
 
@@ -1385,14 +1387,18 @@ class AscendSharedExperts:
             and hasattr(self.layer.gate_up_proj, "weight_scale")
             and hasattr(self.layer.down_proj, "weight_scale")
         )
-        # Routed and shared experts can use different checkpoint recipes.
-        # Preserve the routed type for legacy schemes without a declaration.
+        # self.quant_type belongs to routed experts and also gates MegaMoe.
+        # HY4 checkpoints can use W4A8MXFP/W4A4MXFP routed experts but W8A8MXFP
+        # shared linears, so dispatch the shared MLP using its own recipe.
+        # Legacy schemes without a declaration retain the routed type.
         shared_types = []
         for linear in (self.layer.gate_up_proj, self.layer.down_proj):
             method = getattr(linear, "quant_method", None)
             scheme = getattr(method, "quant_method", method)
             declared = getattr(scheme, "quant_type", None)
             shared_types.append(declared if isinstance(declared, QuantType) else self.quant_type)
+        # A fused pipeline requires matching Gate-Up and Down recipes. If they
+        # differ, keep each registered linear's own quantization via its wrapper.
         quant_type = shared_types[0] if shared_types[0] == shared_types[1] else QuantType.NONE
         # W8A8 and W4A8 share an INT8-activation implementation; A8 names
         # the activation width and does not imply that weights are INT8.
