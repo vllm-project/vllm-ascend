@@ -1054,11 +1054,29 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         for rank, (local_ids, remote_ids) in block_ids_by_remote_dcp_rank.items()
                     )
                 return transfer_block_ids
-            local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
             remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
             kernel_block_size = local_block_size // local_block_size_scale
-            remote_start_block_idx = num_computed_tokens // kernel_block_size
-            remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
+            if len(local_group_block_ids) != len(local_full_group_block_ids):
+                # Groups can retain different pages beyond the common prefix.
+                available_pages = cdiv(remote_num_prompt_tokens, kernel_block_size)
+                remote_kernel_block_ids = remote_kernel_block_ids[:available_pages]
+                positions = {block: i for i, block in enumerate(local_full_group_block_ids)}
+                aligned_local_blocks: list[int] = []
+                aligned_remote_blocks: list[int] = []
+                for block in local_group_block_ids:
+                    start = positions[block] * local_block_size_scale
+                    remote_slice = remote_kernel_block_ids[start : start + local_block_size_scale]
+                    if not remote_slice:
+                        continue
+                    local_base = block * local_block_size_scale
+                    aligned_local_blocks.extend(range(local_base, local_base + len(remote_slice)))
+                    aligned_remote_blocks.extend(remote_slice)
+                local_kernel_block_ids = aligned_local_blocks
+                remote_kernel_block_ids = aligned_remote_blocks
+            else:
+                local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
+                remote_start_block_idx = num_computed_tokens // kernel_block_size
+                remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
         elif isinstance(spec, MambaSpec):
             local_kernel_block_ids = [local_group_block_ids[-spec.num_speculative_blocks - 1]]
             remote_kernel_block_ids = [remote_group_block_ids[-1]]
