@@ -1,0 +1,11 @@
+pr: 25729
+entries:
+  - category: performance
+    text: >-
+      Speculative decoding resampling in Model Runner V2 now skips fully masked
+      (-inf) vocabulary blocks when logits masking (such as top-k, top-p, or min-p)
+      is active, without changing sampled outputs. On single-card Ascend A3 (BF16,
+      V=151,936, batch 16–256), masked resampling wrapper latency drops by
+      15.2%–49.5% for full-draft and 8.9%–34.9% for one-hot drafts, with no
+      overhead on unmasked workloads.
+    hardware: [A2, A3, A5]
