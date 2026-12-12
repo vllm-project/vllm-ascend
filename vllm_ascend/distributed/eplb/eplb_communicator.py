@@ -25,7 +25,7 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip, get_open_port, join_host_port
 
 from vllm_ascend.quantization.nz import NzCastSpec
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, is_internal_npu_format
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, empty_like_preserving_npu_format, is_internal_npu_format
 
 _HIXL_MEMORY_ALIGNMENT = 2 * 1024 * 1024
 _HIXL_MAX_REGISTERED_REGIONS = 4000
@@ -138,7 +138,7 @@ def _allocate_receive_buffer(layer_views: Sequence[Any]) -> list[Any]:
     )
 
     buffer = [
-        _empty_like_preserving_npu_format(view) if hasattr(view, "data_ptr") else torch.empty_like(view)
+        empty_like_preserving_npu_format(view) if hasattr(view, "data_ptr") else torch.empty_like(view)
         for view in layer_views
     ]
     allocated = tuple(_view_layout(tensor) for tensor in buffer)
