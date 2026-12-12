@@ -1015,8 +1015,7 @@ class TestNPUWorker(TestBase):
                 mock_uniform_decode_query_len,
                 uniform_decode=True,
                 is_idle_dp=True,
-                keep_eplb_recording=True,
-                **({} if vllm_version_is("0.34.0") else {"allow_skip_drafts": True}),
+                allow_skip_drafts=True,
             )
 
     @patch("vllm_ascend.worker.worker.plan_sparse_kv_offload_memory")

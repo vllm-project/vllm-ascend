@@ -1599,8 +1599,7 @@ class NPUWorker(GPUWorker):
                 num_tokens,
                 uniform_decode=True,
                 is_idle_dp=True,
-                keep_eplb_recording=True,
-                **({} if vllm_version_is("0.34.0") else {"allow_skip_drafts": True}),
+                allow_skip_drafts=True,
             )
 
     def probe_forward(self) -> str | None:

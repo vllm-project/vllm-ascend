@@ -1449,22 +1449,7 @@ class NPUModelRunner(GPUModelRunner):
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         input_batch.valid_dummy_state_slots = valid_state_slots
-        block_tables, slot_mappings = super().prepare_dummy_attn(input_batch, valid_state_slots=valid_state_slots)
-        return block_tables, self._pad_dummy_slot_mappings(input_batch, slot_mappings)
-
-    def _pad_dummy_slot_mappings(self, input_batch: AscendInputBatch, slot_mappings: torch.Tensor) -> torch.Tensor:
-        padded_tokens = input_batch.num_tokens_after_padding
-        if padded_tokens <= input_batch.num_tokens:
-            return slot_mappings
-
-        pcp = self.pcp_manager
-        expected_width = padded_tokens * (pcp.pcp_world_size if pcp is not None else 1)
-        if slot_mappings.shape[-1] >= expected_width:
-            return slot_mappings
-
-        # Keep the selected provider's storage and layout when the parent returns only actual tokens.
-        provider = pcp if pcp is not None else self.block_tables
-        return provider.get_dummy_slot_mappings(padded_tokens)
+        return super().prepare_dummy_attn(input_batch, valid_state_slots=valid_state_slots)
 
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
@@ -1529,7 +1514,7 @@ class NPUModelRunner(GPUModelRunner):
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
     @contextmanager
-    def _preserve_dummy_query_tokens(self, num_tokens: int, uniform_decode: bool):
+    def _dummy_run_context(self, num_tokens: int, uniform_decode: bool, is_idle_dp: bool):
         # TODO: Remove this workaround once upstream dummy-batch preparation
         # preserves logical query lengths separately from graph padding.
         dummy_query_tokens: int | None = None
@@ -1543,24 +1528,16 @@ class NPUModelRunner(GPUModelRunner):
             dummy_query_tokens = max(num_tokens, self.decode_query_len) if uniform_decode else num_tokens
 
         previous_dummy_tokens = self.input_buffers.dummy_num_tokens
+        if is_idle_dp:
+            previous_idle = getattr(self.model_state, "is_runtime_idle_dp_run", False)
+            self.model_state.is_runtime_idle_dp_run = True
         self.input_buffers.dummy_num_tokens = dummy_query_tokens
         try:
             yield
         finally:
             self.input_buffers.dummy_num_tokens = previous_dummy_tokens
-
-    @contextmanager
-    def _runtime_idle_dp_context(self, enabled: bool):
-        model_state = getattr(self, "model_state", None)
-        if model_state is None or not enabled:
-            yield
-            return
-        previous = getattr(model_state, "is_runtime_idle_dp_run", False)
-        model_state.is_runtime_idle_dp_run = True
-        try:
-            yield
-        finally:
-            model_state.is_runtime_idle_dp_run = previous
+            if is_idle_dp:
+                self.model_state.is_runtime_idle_dp_run = previous_idle
 
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
@@ -1578,11 +1555,8 @@ class NPUModelRunner(GPUModelRunner):
         """Balanced dummy routing for adaptive-verification profiling; EPLB
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
-        # An idle DP lockstep forward must keep recording: its experts
-        # execute the tokens the other ranks dispatched, and gate-clearing
-        # the forward would drop exactly that load from the rearrangement.
-        keep_eplb_recording = bool(kwargs.pop("keep_eplb_recording", False))
-        recording_ctx = self.eplb.idle_dummy_recording() if keep_eplb_recording else nullcontext()
+        # Idle ranks still execute expert tokens dispatched by busy ranks.
+        recording_ctx = self.eplb.idle_dummy_recording() if is_idle_dp else nullcontext()
         # Adaptive verification profiles eager tail sizes after graph capture.
         # Use balanced dummy routing, as the initial memory profile does, so a
         # synthetic router hotspot cannot exhaust one EP rank during startup.
@@ -1595,9 +1569,7 @@ class NPUModelRunner(GPUModelRunner):
             )
         load_balance_ctx = override_mrv2_in_profile_run(True) if profile_adaptive_tail else nullcontext()
         with (
-            # Preserve scheduled query tokens before PIECEWISE graph padding.
-            self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
-            self._runtime_idle_dp_context(is_idle_dp),
+            self._dummy_run_context(num_tokens, uniform_decode, is_idle_dp),
             load_balance_ctx,
             recording_ctx,
         ):

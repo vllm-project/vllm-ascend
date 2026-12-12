@@ -199,6 +199,7 @@ def test_mixed_dp_dummy_keeps_graphs_and_reuses_sync(buffers, runner, draft_mode
     [
         ({}, CUDAGraphMode.PIECEWISE, None, False, 1),
         ({"uniform_decode": True}, CUDAGraphMode.PIECEWISE, None, False, 2),
+        ({"uniform_decode": True, "is_idle_dp": True}, CUDAGraphMode.PIECEWISE, None, False, 2),
         ({"context_len": 1}, CUDAGraphMode.PIECEWISE, None, False, 1),
         ({"is_profile": True}, CUDAGraphMode.PIECEWISE, None, False, 1),
         ({}, CUDAGraphMode.PIECEWISE, object(), False, None),
@@ -211,9 +212,13 @@ def test_dummy_scope_restores_state_on_exception(buffers, runner, kwargs, mode, 
     runner.compilation_config.cudagraph_mode = mode
     runner.pcp_manager = pcp
     runner.model_config.is_hybrid = is_hybrid
+    runner.model_state = SimpleNamespace(is_runtime_idle_dp_run=False)
+    runner.eplb.idle_dummy_recording.return_value = nullcontext()
+    idle = kwargs.get("is_idle_dp", False)
     buffers.dummy_num_tokens = 7
 
     def execute_dummy(*args, **kwargs):
+        assert runner.model_state.is_runtime_idle_dp_run is idle
         assert buffers.dummy_num_tokens == expected
         raise RuntimeError("test")
 
@@ -223,6 +228,8 @@ def test_dummy_scope_restores_state_on_exception(buffers, runner, kwargs, mode, 
     ):
         runner._dummy_run(1, **kwargs)
     assert buffers.dummy_num_tokens == 7
+    assert runner.model_state.is_runtime_idle_dp_run is False
+    assert runner.eplb.idle_dummy_recording.call_count == int(idle)
 
 
 @pytest.mark.parametrize("inner_mode,expected", [(CUDAGraphMode.PIECEWISE, 6), (CUDAGraphMode.NONE, None)])
@@ -333,8 +340,8 @@ def test_dummy_slot_mapping_uses_padded_persistent_buffer(buffers, runner):
     assert actual_slots.shape == (1, 16)
     assert actual_slots.data_ptr() == slots.data_ptr()
     assert torch.all(actual_slots == -1)
-    runner.block_tables.get_dummy_block_tables.assert_called_once_with(1 if vllm_version_is("0.34.0") else 2)
-    runner.block_tables.get_dummy_slot_mappings.assert_called_with(16)
+    runner.block_tables.get_dummy_block_tables.assert_called_once_with(2)
+    runner.block_tables.get_dummy_slot_mappings.assert_called_once_with(16)
 
 
 @pytest.mark.parametrize("state_type", [AscendModelState, AscendMambaHybridModelState])
