@@ -11,6 +11,7 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 
+from vllm_ascend import ascend_forward_context
 from vllm_ascend.attention.utils import uses_pcp_sharded_layout
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
 from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
@@ -609,7 +610,7 @@ def test_compacted_pcp_rank_uses_padded_dp_count(synchronized_dp, monkeypatch, a
 @pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("fail", [False, True])
 @pytest.mark.parametrize("sequence_parallel", [False, True])
-def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch, compact, fail, sequence_parallel):
+def test_replay_context_preserves_moe_cursor_and_isolates_mc2(state, monkeypatch, compact, fail, sequence_parallel):
     original_padding = torch.tensor([False, True, False, True])
     state.layers.sequence_parallel = sequence_parallel
     gather_padding = Mock(side_effect=lambda *args, **kwargs: original_padding.clone())
@@ -629,10 +630,10 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
     state.metadata = {"compacted": object()}
     mask = torch.tensor([False, True, False, True, True, False])
     saved_mask = mask.clone()
-    inner = SimpleNamespace(additional_kwargs={"mc2_mask": mask}, moe_layer_index=0)
+    inner = SimpleNamespace(additional_kwargs={}, moe_layer_index=0)
     current = [outer]
     monkeypatch.setattr(replay_mod, "get_forward_context", lambda: current[0])
-    monkeypatch.setattr(replay_mod, "get_mc2_mask", lambda: mask)
+    monkeypatch.setattr(ascend_forward_context, "_reserved_mc2_mask", mask)
 
     @contextmanager
     def forward(metadata, config, **kwargs):
@@ -641,7 +642,10 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
         assert kwargs["num_tokens_across_dp"].tolist() == [4, 2]
         expected = [False, False, True, True] if compact else original_padding.tolist()
         assert kwargs["is_padding"].tolist() == (expected[:2] if sequence_parallel else expected)
-        mask.fill_(True)  # Platform hook rewrites the shared MC2 buffer.
+        replay_mask = ascend_forward_context.get_mc2_mask()
+        assert replay_mask is not mask
+        replay_mask.fill_(True)  # The platform writes the nested context's mask.
+        inner.additional_kwargs["mc2_mask"] = replay_mask
         current[0] = inner
         try:
             yield
@@ -651,9 +655,10 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
     monkeypatch.setattr(replay_mod, "set_forward_context", forward)
     try:
         with state.forward_context():
-            assert mask.tolist() == (
+            assert inner.additional_kwargs["mc2_mask"].tolist() == (
                 [True, True, False, False, False, False] if compact else [True, False, True, False, False, False]
             )
+            assert torch.equal(mask, saved_mask)
             assert inner.moe_layer_index == 21
             inner.moe_layer_index += 19
             if fail:
@@ -662,8 +667,13 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
         assert fail
     assert current[0] is outer and outer.moe_layer_index == 21
     assert torch.equal(mask, saved_mask)
+    assert ascend_forward_context.get_mc2_mask() is mask
     assert torch.equal(original_padding, torch.tensor([False, True, False, True]))
-    assert gather_padding.call_count == int(sequence_parallel)
+    previous_replay_mask = inner.additional_kwargs["mc2_mask"]
+    with state.forward_context():
+        assert inner.additional_kwargs["mc2_mask"] is previous_replay_mask
+    assert ascend_forward_context.get_mc2_mask() is mask
+    assert gather_padding.call_count == 2 * int(sequence_parallel)
 
 
 @pytest.mark.parametrize(
