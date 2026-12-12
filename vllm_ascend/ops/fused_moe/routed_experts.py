@@ -38,7 +38,7 @@ from vllm_ascend.ascend_forward_context import (
     get_mrv2_draft_routing_config,
     use_cann_megamoe,
 )
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
 from vllm_ascend.lora.fused_moe import sync_lora_context
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -538,6 +538,14 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             router_logits=router_logits,
             input_ids=input_ids,
         )
+        return self._postprocess_experts(topk_weights, topk_ids, enable_force_load_balance)
+
+    def _postprocess_experts(
+        self,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        enable_force_load_balance: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         num_shared_experts = self.n_shared_experts
         if num_shared_experts is None:
             num_shared_experts = 0
@@ -575,6 +583,31 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             topk_ids = torch.argsort(random_matrix, dim=1)[:, : topk_ids.size(1)].to(topk_ids.dtype)
 
         return topk_weights, topk_ids
+
+    def _can_route_before_dp_gather(
+        self,
+        router: FusedMoERouter,
+        quant_type: QuantType,
+        router_logits: torch.Tensor,
+    ) -> bool:
+        """Limit packed routing to the A2 W4A8 DP AllGather path."""
+        # The producer must still populate the shared input-ID buffer for
+        # any layer that uses the original gather-then-route path.
+        return (
+            self.moe_config.dp_size > 1
+            and self.moe_config.ep_size > 1
+            and self.moe_config.pcp_size == 1
+            and not self.moe_config.is_sequence_parallel
+            and _EXTRA_CTX.max_tokens_across_dp > 0
+            and not _EXTRA_CTX.is_draft_model
+            and quant_type == QuantType.W4A8
+            and router_logits.dtype == torch.float32
+            and get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY
+            and type(router) is AscendFusedTopKRouter
+            and router.scoring_func == "sqrtsoftplus"
+            and router.eplb_state is None
+            and not router.is_routing_input_ids_producer
+        )
 
     def _select_experts_with_overlap(
         self,
@@ -717,7 +750,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             )
         ):
             prepare_quant_type = QuantType.NONE
-        if self.router is None:
+        router = self.router
+        if router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
         topk_done = None
         if (
@@ -725,25 +759,45 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and topk_after is None
             and self._can_route_on_owner(moe_comm_method, enable_force_load_balance)
         ):
-            assert isinstance(self.router, AscendFusedTopKRouter)
+            assert isinstance(router, AscendFusedTopKRouter)
             assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
             padding = _EXTRA_CTX.max_tokens_across_dp - hidden_states.shape[0]
             local_logits = torch.nn.functional.pad(router_logits, (0, 0, 0, padding)) if padding else router_logits
             local_ids = (
                 torch.nn.functional.pad(input_ids, (0, padding)) if padding and input_ids is not None else input_ids
             )
-            weights, ids = self.router._compute_native_routing(
+            weights, ids = router._compute_native_routing(
                 hidden_states, local_logits, torch.int32, input_ids=local_ids, input_ids_are_local=True
             )
             hidden_states, topk_weights, topk_ids, pertoken_scale = (
                 moe_comm_method.prepare_finalize.prepare_owner_routes(hidden_states, weights, ids)
             )
             # Ordinary hash layers in this segment still consume the shared IDs.
-            if self.router.is_routing_input_ids_producer and self.router.routing_input_ids_buffer is not None:
+            if router.is_routing_input_ids_producer and router.routing_input_ids_buffer is not None:
                 assert input_ids is not None
-                self.router._prepare_routing_input_ids(input_ids, hidden_states.shape[0])
+                router._prepare_routing_input_ids(input_ids, hidden_states.shape[0])
             mc2_mask = None
             padded_hidden_states_shape = None
+        elif (
+            mega_gate is None
+            and topk_after is None
+            and isinstance(moe_comm_method, AllGatherCommImpl)
+            and self._can_route_before_dp_gather(router, prepare_quant_type, router_logits)
+        ):
+            assert isinstance(router, AscendFusedTopKRouter)
+            prepare_finalize = moe_comm_method.prepare_finalize
+            assert isinstance(prepare_finalize, PrepareAndFinalizeWithAllGather)
+            hidden_states, router_logits = prepare_finalize.pad_dp_inputs(hidden_states, router_logits)
+            topk_weights, topk_ids = router.route_dp_local(
+                hidden_states, router_logits, input_ids=input_ids, dp_rank=self.moe_config.dp_group.rank_in_group
+            )
+            hidden_states, topk_weights, topk_ids = prepare_finalize.gather_dp_local_routes(
+                hidden_states, topk_weights, topk_ids
+            )
+            if router.capture_fn is not None:
+                router.capture_fn(topk_ids)
+            topk_weights, topk_ids = self._postprocess_experts(topk_weights, topk_ids, enable_force_load_balance)
+            mc2_mask = padded_hidden_states_shape = pertoken_scale = None
         else:
             prepare_output = moe_comm_method.prepare(
                 hidden_states=hidden_states,
@@ -804,7 +858,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             self.ascend_pertoken_scale = None
             self.ascend_mc2_mask = None
 
-        eplb_state = self.router.eplb_state
+        eplb_state = router.eplb_state
         if eplb_state is not None:
             # eplb_state imports vllm_ascend.ops.fused_moe at module scope, so a
             # top-level import here would close an import cycle.
