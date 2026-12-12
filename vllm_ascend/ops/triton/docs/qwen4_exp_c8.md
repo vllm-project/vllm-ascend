@@ -7,7 +7,7 @@ checkpoints store main QSA attention K/V in 128-token NHD INT8 kernel pages
 with dynamic FP32 K scales (`[P, H, 128, 1]`) and calibrated per-channel FP32 V
 scales (`[H, D]`), while `QuantLightningIndexerV2` (`quant_mode=2`) stores
 compressed 128-channel INT8 keys and FP16 scales in `[P, 32, 1, 132]` pages.
-The kernels in [c8.py](../qwen4_exp/c8.py) quantize GBSA and indexer queries,
+The kernels in [gbsa_int8_quantization.py](../qwen4_exp/gbsa_int8_quantization.py) and [lightning_indexer_int8_quantization.py](../qwen4_exp/lightning_indexer_int8_quantization.py) quantize GBSA and indexer queries,
 prepare TND metadata inputs when needed, and fuse paged INT8 cache writes.
 
 ## Parameters

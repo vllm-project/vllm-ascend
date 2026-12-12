@@ -17,7 +17,7 @@ from typing import Any
 import torch
 
 from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention_metadata
-from vllm_ascend.ops.triton.qwen4_exp.c8 import qli_padded_query_heads
+from vllm_ascend.ops.triton.qwen4_exp.lightning_indexer_int8_quantization import qli_padded_query_heads
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout

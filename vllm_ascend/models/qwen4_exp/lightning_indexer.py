@@ -15,7 +15,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.triton.qwen4_exp.c8 import (
+from vllm_ascend.ops.triton.qwen4_exp.lightning_indexer_int8_quantization import (
     prepare_qli_metadata_inputs,
     prepare_qli_query,
 )
