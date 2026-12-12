@@ -1,0 +1,16 @@
+pr: 25212
+entries:
+  - category: config
+    text: >-
+      Corrected the default of `kv_connector_extra_config.layerwise_prefetch_layers`
+      from `2` to `1` for non-GVA AscendStore layerwise paths and enforced strict
+      positive-integer parsing for both layerwise paths. Invalid configurations now
+      fail during initialization; users relying on the old default or permissive
+      string/float inputs must explicitly set a valid positive integer, such as `2`.
+  - category: bugfix
+    text: >-
+      Added startup validation for AscendStore `use_layerwise=true`, rejecting
+      unsupported parallelism, cache-key, cache-spec, reuse, and backend combinations
+      before creating backends or transfer threads instead of allowing silent misuse
+      or partially initialized failures. Aligned the user documentation and Chinese
+      translation with the supported configurations.

@@ -41,6 +41,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_b
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.config_contract import (
+    validate_layerwise_configuration,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     has_shared_kv_sources,
 )
@@ -210,6 +213,10 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
         self.supports_attention_prefetch_gate = self.use_layerwise and not self.shared_pool_enabled
         self.backend_name = extra_config.get("backend", "mooncake").lower()
+        # HiSparse must reach its dedicated compatibility aggregation first:
+        # it reports all incompatible options together as ValueError. The
+        # layerwise contract is still invoked for every other layout and
+        # rejects HiSparse + use_layerwise when called directly.
         if has_hisparse_cache_layout(kv_cache_config):
             incompatibilities = []
             if self.use_layerwise or self.kv_role != "kv_both":
@@ -235,6 +242,11 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 raise ValueError(
                     "HiSparse with AscendStore has incompatible configuration:\n- " + "\n- ".join(incompatibilities)
                 )
+        validate_layerwise_configuration(
+            vllm_config,
+            kv_cache_config,
+            use_layerwise=self.use_layerwise,
+        )
         self.backend_class = get_backend_class(self.backend_name) if self.use_layerwise else None
         self.layerwise_data_plane = self.backend_class.layerwise_data_plane if self.backend_class is not None else None
         self.use_block_key_layerwise = self.use_layerwise and self.layerwise_data_plane == "block_key"

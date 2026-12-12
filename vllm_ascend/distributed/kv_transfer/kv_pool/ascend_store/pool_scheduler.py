@@ -36,6 +36,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.config_contract import (
+    validate_layerwise_configuration,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyClient
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
@@ -79,6 +82,11 @@ class BaseKVPoolScheduler(ABC):
         use_layerwise: bool,
         kv_cache_config: KVCacheConfig | None = None,
     ):
+        validate_layerwise_configuration(
+            vllm_config,
+            kv_cache_config,
+            use_layerwise=use_layerwise,
+        )
         self.vllm_config = vllm_config
         if transfers_mtp_cache(vllm_config):
             self.shared_mtp_lookahead = vllm_config.num_prefill_lookahead_tokens
