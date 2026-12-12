@@ -1143,10 +1143,9 @@ class BaseKVPoolWorker(ABC):
                 hits.append(hit_end)
         except Exception as e:
             logger.error(
-                "Remote connection failed in get_common_prefix_length. type=%s, error=%s. "
+                "Remote connection failed in get_common_prefix_length. type=%s. "
                 "Check network and remote store.",
                 type(e).__name__,
-                e,
             )
             return 0
         return min(hits) if hits else 0
@@ -1337,12 +1336,11 @@ class BaseKVPoolWorker(ABC):
             present = [chunk_hashes[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)]
 
             logger.debug(
-                "KV pool coordinator lookup group=%d token_len=%d keys=%d exists_chunks=%d sample_keys=%s",
+                "KV pool coordinator lookup group=%d token_len=%d keys=%d exists_chunks=%d",
                 group_id,
                 token_len,
                 len(keys),
                 len(present),
-                keys[:3],
             )
             return present
 
@@ -1410,15 +1408,13 @@ class BaseKVPoolWorker(ABC):
                 ]
                 logger.debug(
                     "KV pool lookup request token_len=%d group=%d keys=%d multi_tp_keys=%d "
-                    "exists_count=%d/%d exists_sample=%s sample_keys=%s",
+                    "exists_count=%d/%d",
                     token_len,
                     group_id,
                     len(keys),
                     len(multi_tp_keys),
                     sum(1 for value in res if value == 1),  # type: ignore[union-attr]
                     len(res),
-                    list(res[: min(12, len(res))]),  # type: ignore[index]
-                    multi_tp_keys[:3],
                 )
                 if group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]:
                     group_hits = self.find_all_discontinuous_hit_positions(
@@ -1441,11 +1437,10 @@ class BaseKVPoolWorker(ABC):
                 )
         except Exception as e:
             logger.error(
-                "Remote connection failed in lookup. type=%s, error=%s. Check network and remote store.",
+                "Remote connection failed in lookup. type=%s. Check network and remote store.",
                 type(e).__name__,
-                e,
             )
-            return StoreLookupResult(0)
+            raise
         final_hits = self._max_intersection_hit_position(hits)
         logger.debug(
             "KV pool scheduler lookup final token_len=%d groups=%s hit=%d",
@@ -1729,12 +1724,11 @@ class KVPoolWorker(BaseKVPoolWorker):
             size_list_c = _circular_shift(size_list, self.tp_rank % len(size_list))
             block_id_list_c = _circular_shift(block_id_list, self.tp_rank % len(block_id_list))
             logger.debug(
-                "KV pool worker calls backend get request=%s token_len=%d groups=%s keys=%d sample_keys=%s",
+                "KV pool worker calls backend get request=%s token_len=%d groups=%s keys=%d",
                 request.req_id,
                 token_len,
                 load_group_ids,
                 len(key_list_c),
-                key_list_c[:3],
             )
             load_get_start = time.perf_counter()
             self._wait_for_block_zeroing_before_get()
@@ -1943,9 +1937,8 @@ class KVPoolWorker(BaseKVPoolWorker):
         sizes_c = sizes[offset:] + sizes[:offset]
         block_ids_c = key_block_ids[offset:] + key_block_ids[:offset]
         logger.debug(
-            "KV pool worker tp_mismatch get keys=%d sample_keys=%s",
+            "KV pool worker tp_mismatch get keys=%d",
             len(keys_c),
-            keys_c[:3],
         )
         load_get_start = time.perf_counter()
         self._wait_for_block_zeroing_before_get()
@@ -2029,10 +2022,9 @@ class KVPoolWorker(BaseKVPoolWorker):
         if req_meta.current_event is not None:
             req_meta.current_event.synchronize()
         logger.debug(
-            "KV pool worker tp_mismatch put req=%s keys=%d sample_keys=%s",
+            "KV pool worker tp_mismatch put req=%s keys=%d",
             req_id,
             len(missing_keys),
-            missing_keys[:3],
         )
         put_result = self.m_store.put(missing_keys, missing_addrs, missing_sizes)
         if isinstance(put_result, list):

@@ -2943,11 +2943,64 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         result = worker.lookup_scheduler(32, ["h0", "h1"], use_layerwise=False)
         self.assertEqual(result, StoreLookupResult(16))
 
-    def test_lookup_scheduler_exception(self):
+    def test_lookup_scheduler_exception_propagates_without_logging_keys(self):
         worker = self._make_worker()
-        worker.m_store.exists.side_effect = Exception("fail")
-        result = worker.lookup_scheduler(32, ["h0", "h1"], use_layerwise=False)
-        self.assertEqual(result, StoreLookupResult(0))
+        secret = "sensitive-lookup-key"
+        worker.m_store.exists.side_effect = Exception(f"backend failed for {secret}")
+
+        with (
+            self.assertLogs("vllm", level="DEBUG") as logs,
+            self.assertRaisesRegex(Exception, "backend failed"),
+        ):
+            worker.lookup_scheduler(32, ["h0", "h1"], use_layerwise=False)
+
+        self.assertNotIn(secret, "\n".join(logs.output))
+
+    def test_lookup_scheduler_debug_log_omits_key_material(self):
+        worker = self._make_worker()
+        secret = "sensitive-lookup-key"
+        worker.m_store.exists.return_value = [1]
+
+        with (
+            patch.object(worker, "_build_lookup_keys", return_value=([secret], [0], [16])),
+            patch.object(worker, "_expand_lookup_keys_by_rank", return_value=[secret]),
+            self.assertLogs("vllm", level="DEBUG") as logs,
+        ):
+            result = worker.lookup_scheduler(16, ["h0"], use_layerwise=False)
+
+        self.assertEqual(result, StoreLookupResult(16))
+        self.assertNotIn(secret, "\n".join(logs.output))
+
+    def test_lookup_coordinator_debug_log_omits_key_material(self):
+        worker = self._make_worker()
+        secret = "sensitive-lookup-key"
+
+        def find_reachable_hit_tokens(hashes, token_len, query_group_hits, **kwargs):
+            query_group_hits(0, hashes, None)
+            return 16
+
+        worker.cache_coordinator = SimpleNamespace(
+            enable_partial_hash_hits=False,
+            group_effective_block_sizes={0: 16},
+            cacheable_group_ids=[0],
+            find_reachable_hit_tokens=find_reachable_hit_tokens,
+        )
+        worker.num_kv_cache_groups = 1
+        worker._expand_lookup_key_variants = MagicMock(return_value=[secret])
+        worker._iter_present_lookup_candidates = MagicMock(return_value=[0])
+
+        with (
+            patch.object(
+                worker.token_database,
+                "process_token_key_strings",
+                return_value=[(0, 16, secret, "hash")],
+            ),
+            self.assertLogs("vllm", level="DEBUG") as logs,
+        ):
+            result = worker._lookup_with_coordinator(16, ["h0"], [0], include_all_ranks=True)
+
+        self.assertEqual(result, StoreLookupResult(16))
+        self.assertNotIn(secret, "\n".join(logs.output))
 
     def test_lookup_all_cached(self):
         worker = self._make_worker()
@@ -2961,11 +3014,16 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         result = worker.lookup(32, ["h0", "h1"], use_layerwise=False)
         self.assertEqual(result, 16)
 
-    def test_lookup_exception(self):
+    def test_lookup_exception_returns_zero_without_logging_keys(self):
         worker = self._make_worker()
-        worker.m_store.exists.side_effect = Exception("fail")
-        result = worker.lookup(32, ["h0", "h1"], use_layerwise=False)
+        secret = "sensitive-lookup-key"
+        worker.m_store.exists.side_effect = Exception(f"backend failed for {secret}")
+
+        with self.assertLogs("vllm", level="DEBUG") as logs:
+            result = worker.lookup(32, ["h0", "h1"], use_layerwise=False)
+
         self.assertEqual(result, 0)
+        self.assertNotIn(secret, "\n".join(logs.output))
 
     def test_lookup_layerwise(self):
         worker = self._make_worker(use_layerwise=True)
@@ -5846,6 +5904,54 @@ class TestLazyInitGate(unittest.TestCase):
             False, False, "auto", ["OtherArchitecture", "Qwen4ExpForConditionalGeneration"]
         )
         self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
+
+
+class TestWorkerLogsOmitKeyMaterial(unittest.TestCase):
+    """This task's contract is that block hashes never reach a log line. The
+    tp_mismatch get/put and backend-get debug lines used to echo `sample_keys`, so
+    each one is pinned here: the reachable path asserts it at the logger, the other
+    two sit behind so much transfer scaffolding that a behavioural probe would be a
+    mock maze -- those are pinned on the log format itself, which is exactly what a
+    regression would change."""
+
+    SECRET = "sensitive-tpmismatch-key-0123456789ab"
+
+    def _worker(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+
+        worker = KVPoolWorker.__new__(KVPoolWorker)
+        worker.tp_rank = 0
+        worker.backend_name = "mooncake"
+        worker.m_store = MagicMock()
+        worker._wait_for_block_zeroing_before_get = MagicMock()
+        worker._record_kv_connector_operation = MagicMock()
+        return worker
+
+    def test_tp_mismatch_get_log_carries_counts_only(self):
+        worker = self._worker()
+        worker._build_tp_mismatch_keys_and_addrs = MagicMock(return_value=([self.SECRET], [1], [64], [7]))
+        worker.m_store.get.return_value = [0]
+
+        with self.assertLogs("vllm", level="DEBUG") as logs:
+            self.assertIsNone(worker._load_kv_tp_mismatch([self.SECRET], [7], 64, 1))
+
+        text = "\n".join(logs.output)
+        self.assertIn("tp_mismatch get keys=1", text)
+        self.assertNotIn(self.SECRET, text)
+
+    def test_no_debug_line_in_worker_logs_key_samples(self):
+        import pathlib
+        import re
+
+        # tests/ut/distributed/ascend_store/<this file> -> repo root
+        repo = pathlib.Path(__file__).resolve().parents[4]
+        text = (repo / "vllm_ascend" / "distributed" / "kv_transfer" / "kv_pool" / "ascend_store" / "pool_worker.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("sample_keys", text)
+        self.assertNotIn("exists_sample", text)
+        # The count-only fields must still be there, or the guard above is vacuous.
+        self.assertGreaterEqual(len(re.findall(r"keys=%d", text)), 3)
 
 
 if __name__ == "__main__":
