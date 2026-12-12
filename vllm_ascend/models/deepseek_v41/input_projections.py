@@ -89,6 +89,61 @@ def prepare_flashmla_input_projections(layers):
             attn.register_buffer("packed_qkv_scale", packed_scale, persistent=False)
 
 
+def prepare_flashmla_draft_projections(layers):
+    """Prepare one CANN MXFP8 Q-A/SWA-KV linear per native DSpark layer."""
+    for layer in layers:
+        attn = layer.self_attn
+        if not attn.is_native_flashmla_draft or attn.wq_a.weight.device.type != "npu":
+            continue
+        projections = attn.dsa_attn.dsa_attn.impl
+        qa, kv = projections.cv_wq_a, projections.cv_wkv
+        qa_scheme, kv_scheme = qa._mxfp8_quant_method, kv._mxfp8_quant_method
+        if (
+            qa._has_communication
+            or kv._has_communication
+            or qa_scheme is None
+            or kv_scheme is None
+            or qa_scheme.group_size != MX_GROUP_SIZE
+            or kv_scheme.group_size != MX_GROUP_SIZE
+            or qa_scheme.dynamic_mx_quant_scale_alg != kv_scheme.dynamic_mx_quant_scale_alg
+        ):
+            continue
+        try:
+            weight, scale = pack_qkv_weights(attn.wq_a, attn.wkv)
+        except ValueError:
+            # Layouts outside the unsharded checkpoint contract retain the two linears.
+            continue
+        weight = weight.T.contiguous()
+        scale = scale.T.contiguous().view(torch.uint8).reshape(-1, Q_A_WIDTH + SWA_KV_WIDTH, 2)
+        if hasattr(attn, "packed_draft_qkv_weight"):
+            attn.packed_draft_qkv_weight.copy_(weight)
+            attn.packed_draft_qkv_scale.copy_(scale)
+        else:
+            attn.register_buffer("packed_draft_qkv_weight", weight, persistent=False)
+            attn.register_buffer("packed_draft_qkv_scale", scale, persistent=False)
+
+
+def project_flashmla_draft_qkv(attn, hidden_states):
+    import torch_npu
+
+    if not hidden_states.shape[0]:
+        return hidden_states.new_empty((0, Q_A_WIDTH)), hidden_states.new_empty((0, SWA_KV_WIDTH))
+    # Keep the original activation scale algorithm used by both separate MXFP8 linears.
+    projection = attn.dsa_attn.dsa_attn.impl.cv_wq_a
+    quantized, scale = projection.quantize(hidden_states.contiguous())
+    combined = torch_npu.npu_quant_matmul(
+        quantized,
+        attn.packed_draft_qkv_weight,
+        attn.packed_draft_qkv_scale,
+        scale_dtype=torch.float8_e8m0fnu,
+        pertoken_scale=scale,
+        pertoken_scale_dtype=torch.float8_e8m0fnu,
+        output_dtype=hidden_states.dtype,
+        group_sizes=[1, 1, MX_GROUP_SIZE],
+    )
+    return combined.split((Q_A_WIDTH, SWA_KV_WIDTH), dim=-1)
+
+
 def project_qkv(hidden_states, weight, weight_scale, *, prefill_quantize=None, packed_input=None):
     rows = hidden_states.shape[0]
     if packed_input is not None:

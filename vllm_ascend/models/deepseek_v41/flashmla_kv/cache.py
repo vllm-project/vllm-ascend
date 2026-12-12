@@ -47,11 +47,11 @@ def write(cache, slots, values):
 
 
 @memoize
-def _norm_rope_writer(fmt, page_rows, eps, positions_dtype, return_norm):
+def _norm_rope_writer(fmt, page_rows, eps, positions_dtype, return_norm, do_norm=True):
     return fused_store_tl(
         1,
         512,
-        do_norm=True,
+        do_norm=do_norm,
         norm_eps=eps,
         do_rope=True,
         rotary_dim=64,
@@ -91,6 +91,26 @@ def fused_norm_rope_write(cache, slots, values, norm, positions, rope_table, *, 
         slots.to(torch.int32).contiguous(),
     )
     return out
+
+
+def rope_write(cache, slots, values, positions, rope_table):
+    """Rotate already normalized rows and write the packed cache."""
+    if values.shape[0] == 0 or idle_dp_step():
+        return
+    fmt = layout(cache)
+    launch = _norm_rope_writer(fmt, cache.shape[1], 0.0, positions.dtype, False, do_norm=False)
+    launch(
+        values,
+        None,
+        positions.contiguous(),
+        rope_table,
+        None,
+        None,
+        None,
+        None,
+        cache[:, :, 0, :],
+        slots.to(torch.int32).contiguous(),
+    )
 
 
 def gather(cache, segments, output):
