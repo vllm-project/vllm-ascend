@@ -299,7 +299,7 @@ class TestMRv2Mtp310(TestBase):
             speculator._last_num_rejected_cpu = torch.tensor([1, 0], dtype=torch.int32)
             speculator.block_tables = SimpleNamespace(
                 num_kv_cache_groups=2,
-                kernel_block_sizes=[16, 16],
+                block_sizes=[32, 16],
                 block_tables_cpu=[np.array([[3], [5]]), np.array([[7], [9]])],
                 _slot_mapping_enabled=[True, False],
                 slot_mappings=torch.zeros((2, num_padded), dtype=torch.int64),
@@ -323,7 +323,7 @@ class TestMRv2Mtp310(TestBase):
                 self.assertEqual(meta.seq_lens.tolist(), [9 + step, 12 + step, 0, 0])
                 self.assertEqual(
                     speculator.block_tables.slot_mappings.tolist(),
-                    [[88 + step, 59 + step, -1, -1], [-1, -1, -1, -1]],
+                    [[168 + step, 107 + step, -1, -1], [-1, -1, -1, -1]],
                 )
             if step == 1:
                 # Model the padded IDs that could otherwise survive from an earlier step.
