@@ -184,6 +184,10 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         with (
             patch(f"{module}.get_pp_group", return_value=pp),
             patch("vllm.distributed.parallel_state.get_pp_group", return_value=pp),
+            patch(
+                "vllm.model_executor.model_loader.utils.get_model_cls",
+                return_value=SimpleNamespace(has_own_embed_tokens=False),
+            ),
             patch(f"{module}.make_layers", return_value=(3, 4, nn.ModuleList())),
             patch(f"{module}.VocabParallelEmbedding", return_value=nn.Embedding(4, 2)),
             patch(f"{module}.GemmaRMSNorm", return_value=nn.Identity()),

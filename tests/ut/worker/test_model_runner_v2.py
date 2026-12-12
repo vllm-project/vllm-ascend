@@ -3396,7 +3396,11 @@ def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, devic
 
 def test_adaptive_cost_diagnostics_reads_only_cpu_budget_inputs():
     manager = SimpleNamespace(
-        _batch_budget=({"a": 2, "b": 1}, {"a": 1, "b": 4}, 1),
+        _batch_budget=(
+            ({"a": 2, "b": 1}, {"a": 1, "b": 4}, 1)
+            if vllm_version_is("0.34.0")
+            else (np.array([2, 1]), np.array([1, 4]), 1)
+        ),
         req_states=SimpleNamespace(req_id_to_index={"a": 1, "b": 0}),
         _stale_confidences=[SimpleNamespace(np=np.array([[0.5, 0.01], [0.9, 0.8]]))],
         _stale_idx=0,
@@ -3407,7 +3411,7 @@ def test_adaptive_cost_diagnostics_reads_only_cpu_budget_inputs():
     )
     with patch("vllm_ascend.worker.v2.model_runner.logger") as log:
         log.isEnabledFor.return_value = True
-        NPUModelRunner._log_adaptive_verification_costs(manager)
+        NPUModelRunner._log_adaptive_verification_costs(manager, np.array([1, 0]))
 
     args = log.debug.call_args.args
     assert args[1:5] == (1, 3, 5, 1.0)

@@ -1127,7 +1127,19 @@ class NPUModelRunner(GPUModelRunner):
                 )
         if self._target_uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
+            req_ids = batch_state.req_ids
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
+            if (
+                not vllm_version_is("0.34.0")
+                and self.adaptive_verification is not None
+                and batch_state.num_draft_tokens_np is not None
+                and batch_state.req_ids != req_ids
+            ):
+                # Main's adaptive allocator keeps per-request arrays in batch order.
+                manager = self.adaptive_verification
+                _, _, budget = manager._batch_budget
+                drafts = batch_state.num_draft_tokens_np
+                manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
         expert_offload.prepare_batch(self, batch_state)
@@ -1265,13 +1277,12 @@ class NPUModelRunner(GPUModelRunner):
 
         if adaptive_verification_active:
             num_scheduled_draft_tokens = total_num_draft_tokens
-            self._log_adaptive_verification_costs(adaptive_verification_manager)
-            (
-                cu_num_logits,
-                query_start_loc,
-                total_num_draft_tokens,
-                num_admitted_draft_tokens,
-            ) = adaptive_verification_manager.reallocate_drafts(req_ids, idx_mapping)
+            self._log_adaptive_verification_costs(adaptive_verification_manager, idx_mapping_np)
+            if vllm_version_is("0.34.0"):
+                reallocated = adaptive_verification_manager.reallocate_drafts(req_ids, idx_mapping)
+            else:
+                reallocated = adaptive_verification_manager.reallocate_drafts(idx_mapping)
+            cu_num_logits, query_start_loc, total_num_draft_tokens, num_admitted_draft_tokens = reallocated
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
             logger.debug(
                 "Adaptive verification budget: requests=%d, scheduled_drafts=%d, admitted_drafts=%d, "
@@ -1912,19 +1923,23 @@ class NPUModelRunner(GPUModelRunner):
         self.debugger.step(**kwargs)
 
     @staticmethod
-    def _log_adaptive_verification_costs(manager: Any) -> None:
+    def _log_adaptive_verification_costs(manager: Any, slots: np.ndarray) -> None:
         if not logger.isEnabledFor(logging.DEBUG):
             return
         scheduled, non_draft, budget = manager._batch_budget
-        req_ids = list(scheduled)
-        slots = [manager.req_states.req_id_to_index[req_id] for req_id in req_ids]
+        if vllm_version_is("0.34.0"):
+            slots = np.array([manager.req_states.req_id_to_index[req_id] for req_id in scheduled])
+            capacities = np.array(list(scheduled.values()))
+            base_tokens = sum(non_draft.values())
+        else:
+            capacities = scheduled
+            base_tokens = int(non_draft.sum())
         confidence = manager._stale_confidences[manager._stale_idx].np[slots].astype(np.float64)
-        capacities = np.array(list(scheduled.values()))
+        num_reqs = len(capacities)
         valid = np.arange(manager.num_speculative_steps)[None, :] < capacities[:, None]
         scores = np.sort(np.cumprod(confidence, axis=1)[valid])[::-1]
-        max_budget = min(len(scores), max(0, manager._max_total_logits - len(req_ids) * manager.num_bonus_tokens))
+        max_budget = min(len(scores), max(0, manager._max_total_logits - num_reqs * manager.num_bonus_tokens))
         accepted = np.concatenate(([0.0], np.cumsum(scores[:max_budget])))
-        base_tokens = sum(non_draft.values())
         draft_cost, verify_cost = manager.cost_tables
         confidence_by_step = [
             float(confidence[valid[:, i], i].mean()) for i in range(confidence.shape[1]) if valid[:, i].any()
@@ -1936,7 +1951,7 @@ class NPUModelRunner(GPUModelRunner):
             budget,
             max_budget,
             base_tokens,
-            float(draft_cost[len(req_ids)]),
+            float(draft_cost[num_reqs]),
             [float(verify_cost[base_tokens + n]) for n in (0, budget, max_budget)],
             [float(accepted[n]) for n in (budget, max_budget)],
             confidence_by_step,

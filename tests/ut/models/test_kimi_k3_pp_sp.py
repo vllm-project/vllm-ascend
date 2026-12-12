@@ -645,10 +645,14 @@ def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, dra
 )
 def test_dflash_pp_aux_stream_and_embedding(runtime, monkeypatch, stage, stream, share_embed, materialized, owns_embed):
     from vllm.distributed import parallel_state
+    from vllm.model_executor.model_loader import utils as model_loader_utils
     from vllm.model_executor.models.utils import spec_decode_needs_target_embed
 
     namespace, context = runtime
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: context.pp)
+    monkeypatch.setattr(
+        model_loader_utils, "get_model_cls", lambda _: SimpleNamespace(has_own_embed_tokens=not share_embed)
+    )
     namespace["spec_decode_needs_target_embed"] = spec_decode_needs_target_embed
     draft_hf = SimpleNamespace()
     if stream is not None:

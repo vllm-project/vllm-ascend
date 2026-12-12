@@ -81,10 +81,17 @@ def test_runner_binds_materialized_kv_cache(monkeypatch) -> None:
     monkeypatch.setattr(model_runner_module, "ModelAclGraphManager310", Mock())
     monkeypatch.setattr(model_runner_module, "check_attention_cp_compatibility", Mock())
     monkeypatch.setattr(model_runner_module, "get_shared_kv_cache_layers", Mock(return_value={}))
-    monkeypatch.setattr(model_runner_module, "get_kv_connector", Mock())
+    connector_factory = Mock()
+    monkeypatch.setattr(model_runner_module, "get_kv_connector", connector_factory)
 
     NPUModelRunner310V2.initialize_kv_cache(runner, kv_cache_config)
 
+    if model_runner_module.vllm_version_is("0.34.0"):
+        connector_factory.assert_called_once_with(runner.vllm_config, caches)
+    else:
+        connector_factory.assert_called_once_with(
+            runner.vllm_config, runner.kv_cache_config, caches, runner.output_copy_stream
+        )
     assert runner.kv_caches == [attn_cache, mamba_cache]
     assert runner.kv_caches[0] is attn_cache
     assert runner.kv_caches[1] is mamba_cache

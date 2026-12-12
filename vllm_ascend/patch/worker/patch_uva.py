@@ -25,6 +25,9 @@ import numpy as np
 import torch
 import vllm.v1.worker.gpu.buffer_utils
 from vllm.logger import logger
+from vllm.utils.torch_utils import async_tensor_h2d
+
+from vllm_ascend.utils import vllm_version_is
 
 
 def check_triton_ascend_version_valid() -> bool:
@@ -254,6 +257,18 @@ class UvaBufferWrapper:
 
 
 vllm.v1.worker.gpu.buffer_utils.UvaBuffer = UvaBufferWrapper
+
+
+def _prompt_embeds_device_readable(self, tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    # PromptEmbedsState writes raw data_ptr() values into its kernel's pointer
+    # table. A pinned CPU tensor may lack a valid NPU address.
+    return async_tensor_h2d(tensor, device=self.device, dtype=dtype).contiguous()
+
+
+if not vllm_version_is("0.34.0"):
+    from vllm.v1.worker.gpu.model_states.prompt_embeds import PromptEmbedsState
+
+    PromptEmbedsState._device_readable = _prompt_embeds_device_readable
 
 
 def _copy_chunks_to_uva(self, chunks: Sequence, n: int) -> torch.Tensor:

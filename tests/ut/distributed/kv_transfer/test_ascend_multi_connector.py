@@ -584,8 +584,13 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
     if not vllm_version_is("0.34.0"):
+        from vllm.v1.kv_offload.base import ReqContext
+
         offloading_scheduler._req_status = {
-            request.request_id: SimpleNamespace(num_locally_computed_tokens=0, req_context=object())
+            request.request_id: SimpleNamespace(
+                num_locally_computed_tokens=0,
+                make_req_context=lambda: ReqContext(req_id=request.request_id),
+            )
         }
         offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
         offloading_scheduler._group_configs_by_id = {
