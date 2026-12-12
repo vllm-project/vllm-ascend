@@ -45,6 +45,7 @@ curated_tests:
   a5:
     - tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py
     - tests/e2e/pull_request/one_card/test_tilelang_integration.py
+    - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc.py
     - tests/e2e/pull_request/one_card/test_expert_offload_a5.py
     - tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple.py
     - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
@@ -123,7 +124,7 @@ accuracy_tests:
 runner_mapping:
   # Step5's IndexerRegionScore implementation requires Ascend 950.
   # TP2 uses two devices on the smallest available A5 runner.
-  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_step5_ipc\.py$:
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc\.py$:
     default: a5-4
   # CANN V2 QLI selection and graph replay require A5.
   tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5\.py$:
