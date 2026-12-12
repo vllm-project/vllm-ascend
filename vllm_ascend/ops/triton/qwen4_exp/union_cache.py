@@ -267,6 +267,7 @@ def _restore_int8_pages(
     DIM: tl.constexpr,
     COL_BLOCK: tl.constexpr,
     EVEN_DIM: tl.constexpr,
+    HND: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     ROWS: tl.constexpr,
     USE_RESTORE_INDICES: tl.constexpr,
@@ -275,7 +276,8 @@ def _restore_int8_pages(
     col_tiles: tl.constexpr = (DIM + COL_BLOCK - 1) // COL_BLOCK
     row_offs = tl.arange(0, ROWS)
     col_arange = tl.arange(0, COL_BLOCK)
-    row_stride: tl.constexpr = HEADS * DIM
+    row_stride: tl.constexpr = DIM if HND else HEADS * DIM
+    head_stride: tl.constexpr = PAGE_SIZE * DIM if HND else DIM
 
     for tile in range(tl.program_id(0), total_tiles, tl.num_programs(0)):
         head = tile % HEADS
@@ -288,9 +290,10 @@ def _restore_int8_pages(
                 row_start = (page_tile % tiles_per_page) * ROWS
                 rows = row_start + row_offs
                 k_scale = tl.load(ks + src_page * ks_page_stride + head * ks_head_stride + rows)[:, None]
-                k_tile_base = src_page * k_page_stride + row_start * row_stride + head * DIM
-                v_tile_base = src_page * v_page_stride + row_start * row_stride + head * DIM
-                dest_base = (dest_page * PAGE_SIZE + row_start) * row_stride + head * DIM
+                offset = row_start * row_stride + head * head_stride
+                k_tile_base = src_page * k_page_stride + offset
+                v_tile_base = src_page * v_page_stride + offset
+                dest_base = dest_page * PAGE_SIZE * HEADS * DIM + offset
 
                 for ct in range(col_tiles):
                     cols = ct * COL_BLOCK + col_arange
@@ -565,18 +568,19 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
     if k_scales.ndim == 4 and k_scales.shape[-1] == 1:
         k_scales = k_scales.squeeze(-1)
     current_k, current_v = current_kv
-    _, page_size, heads, dim = k.shape
+    heads, layout = resolve_qsa_kv_layout(k)
+    hnd = layout == "PA_BNBD"
+    page_size, dim = GBSA_PAGE_SIZE, k.shape[-1]
     num_pages = pages.numel()
+    shape = (max(num_pages, 1), *k.shape[1:])
     if not num_pages:
-        shape = (1, page_size, heads, dim)
         return current_k.new_zeros(shape), current_v.new_zeros(shape)
 
-    shape = (num_pages, page_size, heads, dim)
     fresh_rows = min(destinations.numel(), current_k.shape[0], current_v.shape[0])
 
-    if k.stride(-1) != 1 or k.stride(1) != heads * dim:
+    if not k[0].is_contiguous():
         k = k.contiguous()
-    if v.stride(-1) != 1 or v.stride(1) != heads * dim:
+    if not v[0].is_contiguous():
         v = v.contiguous()
     if k_scales.stride(-1) != 1:
         k_scales = k_scales.contiguous()
@@ -615,6 +619,7 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
             EVEN_DIM=even_dim,
             PAGE_SIZE=page_size,
             ROWS=rows,
+            HND=hnd,
             USE_RESTORE_INDICES=restore_indices is not None,
         )
     if fresh_rows:
@@ -633,7 +638,7 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
             fresh_rows,
             num_pages * page_size,
             HEADS=heads,
-            HND=False,
+            HND=hnd,
             PAGE_SIZE=page_size,
             DIM=dim,
             COL_BLOCK=col_block,

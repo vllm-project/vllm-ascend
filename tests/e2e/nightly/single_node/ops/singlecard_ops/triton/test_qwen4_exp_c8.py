@@ -16,10 +16,12 @@ import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: E402,F
 enable_custom_op()
 
 from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
+    QSAInt8C8Spec,
     qsa_int8_c8_indexer_cache_views,
     quantize_qsa_rows,
     quantize_qsa_values,
 )
+from vllm_ascend.models.qwen4_exp.cache_config import make_qsa_int8_c8_kernel_page_cache  # noqa: E402
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_int8_c8_attention  # noqa: E402
 from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs  # noqa: E402
@@ -41,6 +43,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def _dense_ref(query, kc, vc, ks, table, lengths, v_scale):
+    group_size = query.shape[1] // kc.shape[2]
     cq, sq = quantize_qsa_rows(query.cpu())
     q = cq.float() * sq.unsqueeze(-1)
     kc_c, vc_c, ks_c = kc.cpu(), vc.cpu(), ks.squeeze(-1).cpu().transpose(1, 2)
@@ -48,8 +51,8 @@ def _dense_ref(query, kc, vc, ks, table, lengths, v_scale):
     for row, length in enumerate(lengths):
         tok = torch.arange(length)
         page = table[row, tok // 128].long().cpu()
-        keys = (kc_c[page, tok % 128].float() * ks_c[page, tok % 128].unsqueeze(-1)).repeat_interleave(4, 1)
-        vals = (vc_c[page, tok % 128].float() * v_scale.cpu()).repeat_interleave(4, 1)
+        keys = (kc_c[page, tok % 128].float() * ks_c[page, tok % 128].unsqueeze(-1)).repeat_interleave(group_size, 1)
+        vals = (vc_c[page, tok % 128].float() * v_scale.cpu()).repeat_interleave(group_size, 1)
         score = torch.einsum("hd,shd->hs", q[row], keys) / query.shape[-1] ** 0.5
         exp = (score - score.amax(-1, keepdim=True)).exp()
         out[row] = torch.einsum("hs,shd->hd", (exp * 127).round() / 127, vals) / exp.sum(-1, keepdim=True)
@@ -259,3 +262,75 @@ def test_qwen4_exp_c8_end_to_end():
     torch.testing.assert_close(part_k[0], exp_k0, rtol=0, atol=0)
     torch.testing.assert_close(part_k[1, 0], cur_k[0], rtol=0, atol=0)
     assert not part_k[1, 1:].any()
+
+
+@pytest.mark.parametrize("layout", ["BLNHC", "BLHNC"])
+@torch.inference_mode()
+def test_c8_two_head_page_layout(layout):
+    """Exercise the real interleaved C8 page pitch, including per-token K scales."""
+    init_device_properties_triton()
+    torch.manual_seed(41)
+    heads, dim = 2, 256
+    spec = QSAInt8C8Spec(block_size=128, num_kv_heads=heads, head_size=dim, head_size_v=dim, dtype=torch.int8)
+    pitch = 128 * heads * (2 * dim + 4)
+    kc, vc, ks = make_qsa_int8_c8_kernel_page_cache(
+        torch.zeros(4 * pitch, dtype=torch.uint8, device="npu"),
+        spec=spec,
+        num_blocks=4,
+        storage_offset=0,
+        block_stride=pitch,
+        kv_cache_layout=layout,
+    )
+    hnd = layout == "BLHNC"
+    assert kc.shape == ((4, heads, 128, dim) if hnd else (4, 128, heads, dim))
+    k = torch.randn(512, heads, dim, dtype=torch.bfloat16, device="npu")
+    v = torch.randn_like(k)
+    # Exact power-of-two scales isolate addressing from division rounding at INT8 ties.
+    k.clamp_(-3, 3)
+    k[..., 0] = 127.0 / 32
+    vs = torch.full((heads, dim), 1.0 / 32, device="npu")
+    vs[1] = 1.0 / 16
+    store_qsa_c8_kv_rows(kc, vc, ks, torch.arange(512, device="npu"), k, v, vs)
+    k_codes, scales = quantize_qsa_rows(k.cpu())
+    v_codes = quantize_qsa_values(v.cpu(), vs.cpu())
+
+    def token_major(x):
+        return x.transpose(1, 2) if hnd else x
+
+    for actual, expected in ((kc, k_codes), (vc, v_codes)):
+        torch.testing.assert_close(token_major(actual).cpu(), expected.view(4, 128, heads, dim), rtol=0, atol=0)
+    torch.testing.assert_close(ks.squeeze(-1).transpose(1, 2).cpu(), scales.view(4, 128, heads), rtol=0, atol=0)
+
+    pages = torch.tensor([3, 1], dtype=torch.int32, device="npu")
+    dest = torch.tensor([127, 128], dtype=torch.int32, device="npu")
+    restored = materialize_prepared_pages((kc, vc, ks), (k[:2], v[:2]), pages, dest, v_scale=vs)
+    for result, codes, scale, fresh in (
+        (restored[0], k_codes, scales.unsqueeze(-1), k),
+        (restored[1], v_codes, vs.cpu(), v),
+    ):
+        expected = (codes.float() * scale).bfloat16().view(4, 128, heads, dim)[pages.long().cpu()]
+        expected[0, 127], expected[1, 0] = fresh[0].cpu(), fresh[1].cpu()
+        torch.testing.assert_close(token_major(result).cpu(), expected, rtol=0, atol=0)
+
+    query = torch.randn(2, 16, dim, dtype=torch.bfloat16, device="npu")
+    compact = torch.full((2, 515), -1, dtype=torch.int32, device="npu")
+    compact[:, :32] = torch.arange(32, dtype=torch.int32, device="npu")
+    table = pages.view(2, 1)
+    reqs = torch.arange(2, dtype=torch.int32, device="npu")
+    lengths = torch.full_like(reqs, 128)
+    out = qsa_int8_c8_attention(
+        query,
+        kc,
+        vc,
+        compact,
+        table,
+        reqs,
+        lengths - 1,
+        lengths,
+        torch.empty_like(query),
+        vs,
+        torch.tensor([127.0], device="npu"),
+        key_scales=ks,
+    )
+    ref = _dense_ref(query, token_major(kc), token_major(vc), ks, table, [128, 128], vs)
+    torch.testing.assert_close(out.float().cpu(), ref, rtol=2e-2, atol=2e-2)

@@ -244,6 +244,7 @@ class Qwen4KVCacheLayout:
                 storage_offset=storage_offset,
                 block_stride=region.block_stride,
                 kernel_block_size=kernel_block_size,
+                kv_cache_layout=kv_cache_layout,
             )
         views = make_qsa_kernel_page_cache(
             backing,
@@ -690,6 +691,7 @@ def make_qsa_int8_c8_kernel_page_cache(
     storage_offset: int,
     block_stride: int,
     kernel_block_size: int = GBSA_PAGE_SIZE,
+    kv_cache_layout: Any = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pack INT8 K, INT8 V, and 4D HND FP32 K scales into each kernel page (A2/A3)."""
     if kernel_block_size <= 0:
@@ -704,12 +706,15 @@ def make_qsa_int8_c8_kernel_page_cache(
     scale_bytes = kernel_block_size * spec.num_kv_heads * INT8_C8_SCALE_BYTES
     if page_stride < 2 * key_bytes + scale_bytes or page_stride % row_bytes or page_stride % INT8_C8_SCALE_BYTES:
         raise ValueError("QSA INT8 C8 page stride must fit K, V and FP32 K scales and align to K/V row and FP32 widths")
+    use_hnd = use_hnd_kv_cache_layout(kv_cache_layout)
     key, value = (
         make_slab_view(
             backing,
             dtype=torch.int8,
             num_blocks=num_blocks * kernel_pages,
-            item_shape=(kernel_block_size, spec.num_kv_heads, width),
+            item_shape=(spec.num_kv_heads, kernel_block_size, width)
+            if use_hnd
+            else (kernel_block_size, spec.num_kv_heads, width),
             storage_offset=storage_offset + offset,
             block_stride=page_stride,
         )

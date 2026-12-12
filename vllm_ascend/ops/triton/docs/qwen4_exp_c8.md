@@ -3,7 +3,7 @@
 ## Description
 
 On Ascend A2 and A3, Qwen3.8-Flash-Next (`Qwen4Exp`) ModelSlim INT8 C8
-checkpoints store main QSA attention K/V in 128-token NHD INT8 kernel pages
+checkpoints store main QSA attention K/V in 128-token NHD or HND INT8 kernel pages
 with dynamic FP32 K scales (`[P, H, 128, 1]`) and calibrated per-channel FP32 V
 scales (`[H, D]`), while `QuantLightningIndexerV2` (`quant_mode=2`) stores
 compressed 128-channel INT8 keys and FP16 scales in `[P, 32, 1, 132]` pages.
@@ -40,7 +40,7 @@ per-token TND QLI fallback.
 
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
-| `key_cache`, `value_cache` | In-place output | INT8 `[P, 128, H, D]` each | Strided 128-token NHD K/V views |
+| `key_cache`, `value_cache` | In-place output | INT8 `[P, 128, H, D]` or `[P, H, 128, D]` | Strided 128-token NHD or HND K/V views |
 | `key_scales` | In-place output | FP32 `[P, H, 128, 1]` (or `[P, H, 128]`) | Head-major dynamic K scales |
 | `slots` | Input | Integer `[S]` | Physical token slots; slots outside `[0, 128 * P)` are skipped |
 | `keys`, `values` | Input | BF16 `[N, H, D]` each | Normalized/rotated K and projected V |
@@ -65,7 +65,7 @@ unit inner-dimension strides specialized for contiguous vector DMA and keeping
 | `_store_c8_kv_rows` | `PAGE`, `HEADS`, `DIM`, `BLOCK`, `EVEN_DIM`, `QUANT_MAX`, `SCALE_MIN` | `1` (`PAGE=128, HEADS=1, DIM=256`) |
 | `_store_c8_rows` | `PAGE`, `DIM`, `BLOCK`, `EVEN_DIM`, `QUANT_MAX`, `SCALE_MIN` | `0` when fused into `_compress_qsa_groups_kernel`, `1` (`PAGE=32, DIM=128`) otherwise |
 | `_compress_qsa_groups_kernel` (`qsa.py`, `FUSE_C8_STORE=True`) | `COMPRESSOR_STATE_SIZE`, `COMPRESS_RATIO`, `HEAD_DIM`, `BLOCK_D`, `LOAD_ROPE_POSITIONS`, `FUSE_NORM_STORE`, `FUSE_C8_STORE`, rotary/cache geometry | `<= 9` combined variants (`num_rows` and `num_requests` each independently specialize on `{1, %16, generic}`, i.e. up to `3 x 3` per pool geometry, plus BF16 variant if draft MTP layer is skipped) |
-| `_restore_int8_pages` (`union_cache.py`) | `HEADS`, `DIM`, `COL_BLOCK`, `EVEN_DIM`, `PAGE_SIZE`, `ROWS`, `USE_RESTORE_INDICES` | `<= 2` (`USE_RESTORE_INDICES` in `{False, True}` on prefill producer; `0` on decode) |
+| `_restore_int8_pages` (`union_cache.py`) | `HEADS`, `HND`, `DIM`, `COL_BLOCK`, `EVEN_DIM`, `PAGE_SIZE`, `ROWS`, `USE_RESTORE_INDICES` | `<= 2` (`USE_RESTORE_INDICES` in `{False, True}` on prefill producer; `0` on decode) |
 | `_scatter_current` (`union_cache.py`) | `HEADS`, `HND`, `PAGE_SIZE`, `DIM`, `COL_BLOCK`, `EVEN_DIM` | `1` on prefill producer (`0` on decode) |
 | `_prepare_qli_metadata_inputs_kernel` | `TABLE_BLOCK`, `COMPRESS_RATIO` | `0` on A3 (`mask_mode=3`); `1` on A2 (`TABLE_BLOCK = next_pow2(max_pages)`) |
 

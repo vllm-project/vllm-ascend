@@ -61,7 +61,7 @@ static scale at channel `d`. Multiplication uses FP32 before conversion to
 BF16. Four programs per KV head restore a page in tiles of 32 tokens.
 
 For INT8 C8, `_restore_int8_pages` restores K by multiplying the INT8 payload
-`[P, 128, H, D]` by the per-token FP32 K scale `[P, H, 128, 1]` and restores V
+`[P, 128, H, D]` or `[P, H, 128, D]` by the per-token FP32 K scale `[P, H, 128, 1]` and restores V
 by multiplying the INT8 payload by the calibrated per-channel FP32 `v_scale`
 `[H, D]` in FP32 before converting to BF16, processing 64-token tiles per KV
 head (`_RESTORE_INT8_ROWS = 64`).
@@ -75,8 +75,8 @@ can be consumed. An empty page list returns a single zero page for each output.
 
 - `H` is the local KV head count and `D = 256`. The table shows NHD.
   For MXFP8, HND swaps the two axes after the page axis for all four cache
-  tensors and both restored outputs. INT8 C8 K/V pages and restored outputs are
-  NHD-only (`[P, 128, H, D]`, with 4D HND FP32 K scales `[P, H, 128, 1]`).
+  tensors and both restored outputs. INT8 C8 K/V pages and restored outputs use
+  NHD or HND, with FP32 K scales always in `[P, H, 128, 1]`.
   Current rows stay token-major. K and V share the same page stride and each
   page is internally contiguous. Scale views are dense per page.
 - The planner can use request pages when `N * G >= 16384` and either the

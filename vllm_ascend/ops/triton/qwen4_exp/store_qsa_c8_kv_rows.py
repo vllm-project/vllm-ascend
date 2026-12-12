@@ -8,6 +8,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_QUANT_MAX,
     INT8_C8_SCALE_MIN,
 )
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import resolve_qsa_kv_layout
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 _INT8_VALUE_MIN = -128.0
@@ -130,6 +131,10 @@ def store_qsa_c8_kv_rows(
         return
     if key_scales.ndim == 4 and key_scales.shape[-1] == 1:
         key_scales = key_scales.squeeze(-1)
+    # Normalize strides only. The kernel addresses (page, token, head) directly.
+    if resolve_qsa_kv_layout(key_cache)[1] == "PA_BNBD":
+        key_cache = key_cache.transpose(1, 2)
+        value_cache = value_cache.transpose(1, 2)
     scales_view = key_scales.transpose(1, 2)
     dim = key_cache.shape[-1]
     block = triton.next_power_of_2(dim)
