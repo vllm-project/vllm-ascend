@@ -195,7 +195,7 @@ Every error belongs to a specific process and log file. Use the first table to l
 | **L2A: MemCache Local** | `vllm serve` worker (in-process) or standalone `LocalService` | `vllm serve` stdout/stderr and `/var/log/memcache_hybrid/` | `ock.mmc.log_level = debug` | `[MMC mmc.cpp]`, `[AccLink ...]`, `rc=-3000..-3110` |
 | **L3A: MemFabric Hybrid** | `vllm serve` worker / `LocalService` | `/var/log/memfabric_hybrid/` (includes `ptracer`) and worker stderr | `export MF_LOG_LEVEL=0` (`0`=DEBUG to `3`=ERROR) | `[HYBM]`, `[SMEM]`, `[HCOM]`, HAL return codes |
 | **L2B: Mooncake Master** | `mooncake_master` | `--log_dir` and stderr (`--alsologtostderr=true`) | `--v=1` | `master_service.cpp`, `master_admin_service.cpp`, `Master Admin Metrics` |
-| **L2B / L3B: Mooncake Client and TransferEngine** | `vllm serve` worker (embedded C++ library) | **`vllm serve` stderr** (glog) | `MC_LOG_LEVEL=DEBUG`, `MC_TE_METRIC=1`, `MOONCAKE_STORE_CHECKSUM=1` | `master_client.cpp`, `ascend_allocator.cpp`, `transfer_executor_base.cpp`, `SocketHandShakePlugin`, `FileStorage` |
+| **L2B / L3B: Mooncake Client and TransferEngine** | `vllm serve` worker (embedded C++ library) or standalone `mooncake_client` daemon | **`vllm serve` stderr** or standalone `mooncake_client` stderr (`--alsologtostderr=true`) | `MC_LOG_LEVEL=DEBUG`, `MC_TE_METRIC=1`, `MOONCAKE_STORE_CHECKSUM=1` | `master_client.cpp`, `ascend_allocator.cpp`, `transfer_executor_base.cpp`, `SocketHandShakePlugin`, `FileStorage` |
 | **L4: CANN Host Runtime and HIXL** | `vllm serve` worker / CANN runtime | `/root/ascend/log/{run,debug}/plog/` (override: `ASCEND_PROCESS_LOG_PATH`) | `ASCEND_GLOBAL_LOG_LEVEL=1` (`0`=DEBUG, `1`=INFO, `3`=ERROR) | `[HIXL]`, `AdxlInnerEngine`, `ErrorNo: 103900..503900`, `EL0018`, `EI0014`, `507018`, `507046`, `107020` |
 | **L4 / L5: NPU Device Firmware** | NPU device OS (not in host `plog`) | Exported directory from `msnpureport -f` (`device_fw.log`) | N/A | `sdma move COMPERR ERROR`, `error cqe` |
 | **L5: Linux Kernel** | Host OS kernel | `dmesg` | N/A | OOM killer, `alloc_contig_range`, NIC link status |
@@ -210,6 +210,7 @@ Every error belongs to a specific process and log file. Use the first table to l
 | `GET http://<meta_ip>:<metrics_port>/metrics` | MemCache | Pool capacity, keys, alloc failures, evictions | `memcache_total_capacity_bytes > 0`; `memcache_alloc_failures_total == 0` |
 | `mfcli` (`version`, `kernel info`, `mem scan`, `logs`, `benchmark`) | MemFabric | Check version, AICPU kernel, NUMA memory, logs, raw bandwidth | `state: installed`; per-NUMA free contiguous memory exceeds `dram.size` |
 | `GET http://<master_ip>:<admin_port>/health` and `/metrics/summary` | Mooncake | Master liveness, clients, mounted memory, evictions | HTTP `200`; `service_ready=true`; `Clients > 0`; `AllocFail=0` |
+| `GET http://<client_ip>:<http_port>/health` | Mooncake (standalone) | Standalone `mooncake_client` liveness (`--enable_http_server=true`) | HTTP `200`; `{"status":"healthy","code":0}` |
 | `npu-smi info` | HDK / Driver | Check NPU health, HBM usage, active PIDs | Health `OK`; HBM usage within limit |
 | `msnpureport -f` | CANN / HDK | Export device firmware logs (`device_fw.log`) | No `sdma move COMPERR ERROR` or `error cqe` |
 | `msprof` | CANN | Profile AICPU operators and ACL host API calls | Balanced transfer time; low `aclrtMallocWithCfg` overhead |

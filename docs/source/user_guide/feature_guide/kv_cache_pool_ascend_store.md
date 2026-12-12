@@ -36,7 +36,7 @@ KV Cache supports the following three external storage backends, choose the stor
     | Category | Constraints |
     | :--- | :--- |
     | Software Dependencies | • Mooncake >= 0.3.11.post1 (non-default tenant requires >= 0.3.12).<br>• Mooncake wheel requires glibc >= 2.35.<br>• Layerwise support requires Mooncake >= 0.3.14. |
-    | Deployment | Supports both the PD Disaggregation and PD-Mixed scenarios, Store/PD traffic separation applies to A3 and 950PR&950DT Products. |
+    | Deployment | Supports both the PD Disaggregation and PD-Mixed scenarios, as well as [MooncakeStore Standalone Deployment](#MooncakeStore-Standalone-Deployment). Store/PD traffic separation applies to A3 and 950PR&950DT Products. |
 
 === "Memcache backend"
 
@@ -154,6 +154,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     | `device_name` | str | "" (empty string) | No | Empty string | The ascend protocol does not use device names; leave empty. |
     | `master_server_address` | str | No default | Yes | <ip>:<port> | Master service IP and port. Can be overridden by the `MOONCAKE_MASTER` environment variable (takes precedence, useful for injecting the master address through Kubernetes). |
     | `global_segment_size` | str | No default | Yes | `"0"`, or a positive size aligned to 1GB (1024MB / 1048576KB / 1073741824B) | Registered KV Pool DRAM per worker. Use `"0"` when standalone clients provide the pool memory. Can be overridden by `MOONCAKE_GLOBAL_SEGMENT_SIZE` (takes precedence). |
+    | `local_buffer_size` | str | `"0"` when `global_segment_size` is `"0"`, else `"1GB"` | No | `"0"` or positive byte size (GB / MB / KB / B) | Host local buffer registered per worker. Keep `"0"` in standalone storage mode so vLLM workers do not allocate pinned host DRAM. |
     | `preferred_segment` | bool | false | No | true / false | Whether to prefer storing KV on the local segment. |
     | `prefer_alloc_in_same_node` | bool | true | No | true / false | Whether to prefer allocating KV on the same node. |
     | `enable_ssd_offload` | bool | false | No | true / false | Enable local SSD offload in vLLM workers. Keep false when standalone clients own the SSD tier. Environment variables are not supported. |
@@ -176,6 +177,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     ```json
     {
         "global_segment_size": "0",
+        "local_buffer_size": "0",
         "enable_ssd_offload": false,
         "enable_ssd_prefetch": true
     }
@@ -564,6 +566,204 @@ Note: `--max-num-batched-tokens` only chunks prefill compute; it does not reduce
 | `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` | int (bytes) | 2199023255552 (2TB) | Strongly recommended to set explicitly | Must match actual disk capacity | Per-rank maximum disk usage reported to Mooncake master, aggregated by master across clients (roughly 2TB x rank count). Default far exceeds real disk capacity; must be overridden. |
 
 </details>
+
+#### Step 6: MooncakeStore Standalone Deployment {: #MooncakeStore-Standalone-Deployment }
+
+In Standalone mode, dedicated `mooncake_master` and `mooncake_client` daemon processes own and manage the host DRAM and local SSD KV cache pools independently of vLLM inference processes. vLLM workers connect as zero-memory clients (`global_segment_size: "0"`, `local_buffer_size: "0"`, `enable_ssd_offload: false`) and transfer KV blocks directly between NPU HBM and the standalone pool over Ascend HIXL/RoCE.
+
+Key benefits over embedded mode:
+
+- **Resource decoupling**: Host DRAM and SSD pool capacity are managed solely by standalone `mooncake_client` processes rather than competing with vLLM worker memory.
+- **Restart resilience & cross-instance reuse**: KV cache entries survive vLLM inference restarts and can be reused immediately by newly launched vLLM instances with matching model, `PYTHONHASHSEED`, and parallel topology.
+
+##### 1. Start `mooncake_master`
+
+=== "DRAM Only"
+
+    ```shell
+    mooncake_master \
+        --port 50088 \
+        --metrics_port 9003 \
+        --eviction_high_watermark_ratio 0.9 \
+        --eviction_ratio 0.1 \
+        --default_kv_lease_ttl 11000 \
+        --enable_offload=false \
+        --client_ttl=120
+    ```
+
+=== "DRAM + SSD Tiering"
+
+    ```shell
+    mooncake_master \
+        --port 50088 \
+        --metrics_port 9003 \
+        --eviction_high_watermark_ratio 0.5 \
+        --eviction_ratio 0.1 \
+        --default_kv_lease_ttl 11000 \
+        --enable_offload=true \
+        --offload_on_evict=true \
+        --offload_force_evict=false \
+        --client_ttl=120
+    ```
+
+Verify master readiness:
+
+```shell
+curl -sS http://<master_ip>:9003/health
+```
+
+##### 2. Start Standalone `mooncake_client`
+
+When `mooncake_client` runs on the same host as vLLM workers, assign a non-default HIXL listen port via `ASCEND_GLOBAL_RESOURCE_CONFIG` (for example, `16667`) so it does not collide with vLLM's default HIXL port (`16666`).
+
+=== "DRAM Only"
+
+    ```shell
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh
+    source /usr/local/Ascend/nnal/atb/set_env.sh
+
+    export HCCL_IF_IP=<local_ip>
+    export HCCL_SOCKET_IFNAME=<nic_name>
+    export HCCL_INTRA_ROCE_ENABLE=1
+    export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.listen_port":16667}'
+
+    mooncake_client \
+        --host <local_ip> \
+        --port 50052 \
+        --master_server_address <master_ip>:50088 \
+        --metadata_server P2PHANDSHAKE \
+        --protocol ascend \
+        --device_names "" \
+        --global_segment_size 64GB \
+        --local_buffer_size 0 \
+        --enable_offload=false \
+        --enable_http_server=true \
+        --http_port=9300
+    ```
+
+=== "DRAM + SSD Tiering"
+
+    ```shell
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh
+    source /usr/local/Ascend/nnal/atb/set_env.sh
+
+    mkdir -p /nvme/mooncake_standalone_ssd
+
+    export HCCL_IF_IP=<local_ip>
+    export HCCL_SOCKET_IFNAME=<nic_name>
+    export HCCL_INTRA_ROCE_ENABLE=1
+    export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.listen_port":16667}'
+
+    export MOONCAKE_OFFLOAD_FILE_STORAGE_PATH=/nvme/mooncake_standalone_ssd
+    export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=1073741824
+    # Set bucket size explicitly (64 MiB); the 256 MiB default can silently fail to persist on A2.
+    export MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES=67108864
+    export MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE=$((100 * 1024 * 1024 * 1024))
+    export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=$((100 * 1024 * 1024 * 1024))
+    export MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=lru
+
+    mooncake_client \
+        --host <local_ip> \
+        --port 50052 \
+        --master_server_address <master_ip>:50088 \
+        --metadata_server P2PHANDSHAKE \
+        --protocol ascend \
+        --device_names "" \
+        --global_segment_size 64GB \
+        --local_buffer_size 0 \
+        --enable_offload=true \
+        --start_offload_rpc_server=true \
+        --enable_http_server=true \
+        --http_port=9300
+    ```
+
+Wait until both the standalone client health endpoint and master metrics confirm the segment is mounted before starting vLLM:
+
+```shell
+curl -sS http://<local_ip>:9300/health
+curl -sS http://<master_ip>:9003/metrics/summary
+# Expected: Clients: 1, Mem Storage: 0 B / 64.00 GB (and SSD Storage when offload is enabled)
+```
+
+##### 3. Configure Zero-Memory `mooncake.json` and Start vLLM
+
+Create `mooncake_vllm_standalone.json` so vLLM workers neither mount a DRAM segment nor allocate a local host buffer or SSD directory:
+
+```json
+{
+    "metadata_server": "P2PHANDSHAKE",
+    "protocol": "ascend",
+    "device_name": "",
+    "master_server_address": "<master_ip>:50088",
+    "global_segment_size": "0",
+    "local_buffer_size": "0",
+    "preferred_segment": false,
+    "prefer_alloc_in_same_node": true,
+    "enable_ssd_offload": false,
+    "tenant_id": "default"
+}
+```
+
+Start `vllm serve` with `MOONCAKE_CONFIG_PATH` pointing to `mooncake_vllm_standalone.json` and `--kv-transfer-config`:
+
+```shell
+export PYTHONHASHSEED=0
+export MOONCAKE_CONFIG_PATH=/path/to/mooncake_vllm_standalone.json
+
+KV_CONFIG='{
+  "kv_connector": "AscendStoreConnector",
+  "kv_role": "kv_both",
+  "kv_load_failure_policy": "recompute",
+  "kv_connector_extra_config": {
+    "backend": "mooncake",
+    "lookup_rpc_port": "0",
+    "use_layerwise": false,
+    "load_async": true
+  }
+}'
+
+vllm serve <model_path> \
+    --served-model-name qwen \
+    --trust-remote-code \
+    --enable-prefix-caching \
+    --tensor-parallel-size 2 \
+    --port 8100 \
+    --kv-transfer-config "$KV_CONFIG"
+```
+
+Notes for standalone operation:
+
+- **Resilient recompute fallback (`load_async: true`)**: When using `kv_load_failure_policy: "recompute"`, set `"load_async": true` in `kv_connector_extra_config` so failed KV reads (for example, if a standalone `mooncake_client` terminates before `client_ttl` expires) roll back cleanly before entering model execution. With synchronous loads (`load_async: false`), use `"kv_load_failure_policy": "fail"` if strict error isolation is preferred.
+- **Multi-TP isolation**: Whole-block `PoolKey` names do not encode `tensor_parallel_size`. If multiple vLLM deployments with different TP degrees share one standalone `mooncake_master`, isolate them via distinct `tenant_id` values (with strict multi-tenant mode enabled) or configure `store_tp_size` shared pool layout; otherwise, rank-0 keys collide with `Buffer too small` (`error_codes=[-600]`).
+- **Layerwise mode**: Both whole-block (`use_layerwise: false`) and layerwise (`use_layerwise: true`) modes work against standalone Mooncake Store.
+
+##### 4. Verify Standalone Pooling, Resource Ownership, and Fault Behavior
+
+1. **Verify zero-memory worker initialization**: Confirm the vLLM worker log reports:
+
+    ```text
+    Local buffer size is 0, skip registering local memory
+    Global segment size is 0, skip mounting segment
+    ```
+
+    Check `curl -sS http://<master_ip>:9003/metrics/summary` and verify `Clients: 1` (only the standalone `mooncake_client` mounts storage). In DRAM + SSD mode, verify `.bucket`/`.meta` files and `.mooncake_local_disk.lock` exist only under the standalone client's `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` and are held only by `mooncake_client` (`/proc/<mooncake_client_pid>/fd`).
+
+2. **Verify external KV write, read, and hit**: Start vLLM with `VLLM_SERVER_DEV_MODE=1`, send Turn 1 with a prompt longer than `block_size`, call `POST /reset_prefix_cache` to clear NPU HBM prefix cache, send Turn 2 sharing the same prefix, and check `GET /metrics`:
+
+    - `vllm:prefix_cache_hits_total == 0`
+    - `vllm:external_prefix_cache_hits_total > 0`
+    - `vllm:ascend_store_load_get_keys_total > 0` (whole-block mode)
+    - Master `/metrics/summary` reports `Keys > 0` and `AllocFail=0`.
+
+3. **Expected behavior under abnormal scenarios**:
+
+    | Scenario | Observed vLLM-Ascend Behavior |
+    | :--- | :--- |
+    | `mooncake_master` unreachable at vLLM startup | Fails fast during engine init with `Client not available` / `Initialize mooncake failed. ret=-600`. |
+    | `mooncake_master` up, no standalone `mooncake_client` mounted (0 B pool) | vLLM starts and serves normally; writes log `BatchPut failed ... due to insufficient space` (`error_codes=[-200]`, `AllocFail` increments on master). |
+    | Standalone `mooncake_client` killed (`SIGKILL`) before `client_ttl` expires | Master still reports keys until `client_ttl` elapses; worker GET fails with `SocketHandShakePlugin ... Connection refused [111]` (`error_codes=[-800]`). With `kv_load_failure_policy=recompute` + `load_async=true`, vLLM cleanly recomputes and returns exact output; with `policy=fail`, the affected request returns HTTP 500 while vLLM stays healthy. After `client_ttl` expires, master evicts stale entries (`Clients: 0`) and vLLM serves via local prefill. |
+    | Standalone `mooncake_client` restarted without restarting vLLM | Automatically remounts capacity on master; running vLLM automatically resumes external `PUT`/`GET` and cache hits with no vLLM restart required. |
+    | `mooncake_master` killed (`SIGKILL`) and restarted without restarting vLLM | While master is down, vLLM stays alive, logs `Client not available` / `error_codes=[-900]`, and serves via local prefill. After restarting master and standalone `mooncake_client`, running vLLM automatically reconnects and resumes external KV pooling. |
 
 ### Verification
 
