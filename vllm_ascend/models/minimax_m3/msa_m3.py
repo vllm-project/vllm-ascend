@@ -1422,10 +1422,18 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                 for tokens, part in splits or [(slice(None), p)]:
                     schedules = part.union_gbsa_metadata
                     table = part.block_table
+                    part_indices = prefill_topk[:, tokens] if splits else prefill_topk
                     cache = prefill_cache
                     if fp4_scales is not None:
                         cache = unpack_compact_prefill(
-                            prefill_cache, fp4_scales, table, part.seq_lens, part.max_kv_blocks
+                            prefill_cache,
+                            fp4_scales,
+                            table,
+                            part.seq_lens,
+                            part.max_kv_blocks,
+                            topk_idx=part_indices,
+                            cu_seqlens_q=part.cu_seqlens_q,
+                            max_query_len=part.max_query_len,
                         )
                         assert part.compact_block_table is not None
                         table = part.compact_block_table
@@ -1435,7 +1443,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     minimax_m3_sparse_attn_union(
                         prefill_q[tokens],
                         cache,
-                        prefill_topk[:, tokens] if splits else prefill_topk,
+                        part_indices,
                         table,
                         part.cu_seqlens_q_int64,
                         part.seq_lens,

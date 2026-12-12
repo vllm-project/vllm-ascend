@@ -771,6 +771,10 @@ def test_compact_union_prefill_workspace_boundary(monkeypatch, mock_union_ops, p
         assert unpack.call_count == union.call_count == 2
         for i, (length, pages) in enumerate(((9, 2), (17, 3))):
             args, kwargs = union.call_args_list[i]
+            unpack_kwargs = unpack.call_args_list[i].kwargs
+            assert unpack_kwargs["topk_idx"] is args[2]
+            assert unpack_kwargs["max_query_len"] == length
+            torch.testing.assert_close(unpack_kwargs["cu_seqlens_q"], torch.tensor([0, length], dtype=torch.int32))
             assert args[0].shape[0] == args[2].shape[1] == args[11].shape[0] == length
             torch.testing.assert_close(args[3], torch.arange(pages, dtype=torch.int32).view(1, pages))
             torch.testing.assert_close(args[4], torch.tensor([0, length], dtype=torch.int64))

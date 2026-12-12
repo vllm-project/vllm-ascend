@@ -79,6 +79,9 @@ def _unpack_compact_prefill_kernel(
     v_stride,
     ks_stride,
     vs_stride,
+    topk_idx,
+    cu_seqlens_q,
+    SELECTED_ONLY: tl.constexpr,
 ):
     # One program per K or V page. The physical planes can be interleaved.
     plane_page = tl.program_id(0)
@@ -88,6 +91,16 @@ def _unpack_compact_prefill_kernel(
     remaining = tl.load(lengths + batch) - block * 128
     if remaining <= 0:
         return
+    if SELECTED_ONLY:
+        # Union combines only these logical blocks. A short query has at
+        # most 64 * 16 indices, so one vector reduction covers the request.
+        first = tl.load(cu_seqlens_q + batch).to(tl.int32) * 16
+        end = tl.load(cu_seqlens_q + batch + 1).to(tl.int32) * 16
+        if end - first <= 1024:
+            positions = first + tl.arange(0, 1024)
+            ids = tl.load(topk_idx + positions, positions < end, other=-1)
+            if tl.max((ids == block).to(tl.int32), 0) == 0:
+                return
     page = tl.load(table + batch * table_stride + block).to(tl.int64)
     remaining = tl.where(page >= 0, remaining, 0)
     page = tl.maximum(page, 0)
@@ -122,8 +135,26 @@ def unpack_compact_prefill(
     block_table: torch.Tensor,
     seq_lens: torch.Tensor,
     width: int,
+    *,
+    topk_idx: torch.Tensor | None = None,
+    cu_seqlens_q: torch.Tensor | None = None,
+    max_query_len: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather one layer's compact pages into the bounded BF16 Union workspace."""
+    # Avoid expanding an entire long prefix for a few new tokens. Padded
+    # TopK entries may cause redundant loads but cannot hide a selected page.
+    selected_only = (
+        width >= 256
+        and 0 < max_query_len <= 64
+        and topk_idx is not None
+        and topk_idx.ndim == 3
+        and topk_idx.shape[0] == 1
+        and topk_idx.shape[-1] == 16
+        and topk_idx.dtype == torch.int32
+        and topk_idx.is_contiguous()
+        and cu_seqlens_q is not None
+        and cu_seqlens_q.is_contiguous()
+    )
     pages = seq_lens.shape[0] * width
     out = torch.empty((2, pages, 128, 1, 128), device=block_table.device, dtype=torch.bfloat16)
     if pages:
@@ -140,6 +171,9 @@ def unpack_compact_prefill(
             cache[1].stride(0),
             scales[0].stride(0),
             scales[1].stride(0),
+            topk_idx if selected_only else block_table,
+            cu_seqlens_q if selected_only else seq_lens,
+            selected_only,
         )
     return out[0], out[1]
 

@@ -46,6 +46,10 @@
   UnionSparseGen and BF16 GBSA (mode 0) with the exact per-query mask.
   One page pair costs 64 KiB. The temporary K/V allocation is capped at
   4096 pages (256 MiB per rank), counting padding to the longest request.
+  For groups at least 256 pages wide with at most 64 queries per
+  request and a single contiguous int32 TopK-16 index head, each page
+  checks the request's selected IDs before reading K/V. The original
+  logical page numbers and Union mask stay unchanged.
   Larger batches share one IndexScore call and split at request boundaries.
   Each group reuses its own Union schedule across layers and releases its
   workspace before the next group. If a single request exceeds the page
