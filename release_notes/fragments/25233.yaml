@@ -1,0 +1,8 @@
+pr: 25233
+entries:
+  - category: bugfix
+    text: >-
+      Fixed MoE model initialization failing on the pipeline-parallel path
+      with `TypeError: got multiple values for argument 'num_experts'`;
+      `num_experts` and `top_k` are now forwarded positionally to the
+      upstream factory so the remaining arguments keep their slots.
