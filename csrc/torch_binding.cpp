@@ -3050,7 +3050,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("gmm1_situ_quant_weight_nz.list", torch::kPrivateUse1,
              &ascend_kernel::gmm1_situ::gmm_situ_quant_v2_nz_list);
 
-#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+#if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) || defined(VLLM_ENABLE_LORA_DIRECT_KERNELS)
     // LoRA kernels update y in place. A void return lets AOTAutograd functionalize the write.
     ops.def("bgmv_shrink(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y, float scale) -> ()");
     ops.impl("bgmv_shrink", torch::kPrivateUse1, &vllm_ascend::bgmv_shrink);
@@ -3067,7 +3067,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "sgmv_expand(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y,"
         "            int slice_offset, int slice_size) -> ()");
     ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
+#endif
 
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);
 #endif

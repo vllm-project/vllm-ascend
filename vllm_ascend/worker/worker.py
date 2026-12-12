@@ -1597,15 +1597,14 @@ class NPUWorker(GPUWorker):
         num_tokens = self.model_runner.decode_query_len
         # Idle DP worker RPCs also need the current config for replay metadata.
         with set_current_vllm_config(self.vllm_config):
-            # The dummy forward still dispatches the tokens the busy ranks
-            # sent; its experts execute them and the operator counts them.
-            # Keeping the record gate alive feeds that load to the
-            # rearrangement instead of treating the idle replicas as empty.
+            # Idle ranks execute peer tokens. Record their expert load and keep
+            # resident adapters available by disabling warmup adapter creation.
             self.model_runner._dummy_run(
                 num_tokens,
                 uniform_decode=True,
                 skip_gdn_state_update=True,
                 keep_eplb_recording=True,
+                num_active_loras=0,
                 **({} if vllm_version_is("0.34.0") else {"allow_skip_drafts": True}),
             )
 
