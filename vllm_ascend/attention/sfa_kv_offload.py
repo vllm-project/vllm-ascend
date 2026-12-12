@@ -26,11 +26,8 @@ from typing import Any, NamedTuple, TypeVar, cast
 import numpy as np
 import torch
 import torch_npu
-from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
-from vllm.forward_context import (
-    get_forward_context,
-    is_forward_context_available,
-)
+from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import is_pin_memory_available
@@ -301,6 +298,13 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
         metadata.num_decodes = num_decodes
         metadata.num_prefills = num_prefills
         metadata.num_decode_tokens = num_decode_tokens
+        if num_decodes > 0 and num_prefills == 0:
+            # Draft prefill reuses the target metadata, including the SFA split.
+            metadata.attn_state = (
+                AscendAttentionState.SpecDecoding
+                if common_attn_metadata.max_query_len > 1
+                else AscendAttentionState.DecodeOnly
+            )
         metadata.req_ids_tensor = common_attn_metadata.req_ids_tensor
         metadata.token_to_req = common_attn_metadata.token_to_req
         metadata.fused_copy_sfa_enabled = (
@@ -635,21 +639,6 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         padded[: attn_output.shape[0]] = attn_output
         return padded
 
-    @staticmethod
-    def _in_graph_runtime() -> bool:
-        if not is_forward_context_available():
-            return False
-        forward_context = get_forward_context()
-        runtime_mode = getattr(
-            forward_context,
-            "cudagraph_runtime_mode",
-            CUDAGraphMode.NONE,
-        )
-        return bool(_EXTRA_CTX.capturing) or runtime_mode not in (
-            None,
-            CUDAGraphMode.NONE,
-        )
-
     def forward(
         self,
         layer_name,
@@ -940,7 +929,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 k=k_nope,
                 v=k_pe,
                 has_prefill=False,
-                capturing=self._in_graph_runtime(),
+                capturing=bool(_EXTRA_CTX.capturing),
             )
             return k_pe, k_nope
 
@@ -962,7 +951,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             k=None,
             v=None,
             has_prefill=True,
-            capturing=self._in_graph_runtime(),
+            capturing=bool(_EXTRA_CTX.capturing),
         )
         self._copy_prefill_kv_to_copy_sfa_row(kv_cache, attn_metadata, manager, layer_name)
         return result

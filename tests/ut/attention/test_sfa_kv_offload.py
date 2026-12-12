@@ -23,20 +23,24 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 
 
 @pytest.mark.parametrize("defer_wait", [False, True])
-def test_exec_kv_offload_always_completes_compute_and_cache_write(defer_wait):
+@pytest.mark.parametrize("capturing", [False, True])
+def test_exec_kv_offload_always_completes_compute_and_cache_write(defer_wait, capturing):
     impl = AscendSFAKVOffloadImpl.__new__(AscendSFAKVOffloadImpl)
     k_nope, k_pe = torch.ones(2, 4), torch.ones(2, 2)
-    impl._is_decode_only = MagicMock(return_value=True)
     impl._compute_kv_only = MagicMock(return_value=(k_nope, k_pe))
     impl._offload_layer_name = MagicMock(return_value="layer")
     impl._cpu_cache_pair = MagicMock(return_value=(torch.empty(1), torch.empty(1)))
-    impl._in_graph_runtime = MagicMock(return_value=False)
     # A bound layer name keeps the registry guard on the host-offload path
     # (the patched manager reports it registered).
     impl.layer_name = "layer"
     slots = torch.arange(2)
-    metadata = SimpleNamespace(fused_copy_sfa_enabled=False)
-    with patch("vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager") as get_manager:
+    metadata = SimpleNamespace(
+        fused_copy_sfa_enabled=False, attn_state=AscendAttentionState.SpecDecoding, num_decodes=1, num_prefills=0
+    )
+    with (
+        patch("vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager") as get_manager,
+        patch("vllm_ascend.attention.sfa_kv_offload._EXTRA_CTX", SimpleNamespace(capturing=capturing)),
+    ):
         manager = get_manager.return_value
         result = impl.exec_kv(k_nope, k_pe, k_pe, (), slots, metadata, defer_wait=defer_wait)
         assert isinstance(result, tuple)
@@ -46,6 +50,7 @@ def test_exec_kv_offload_always_completes_compute_and_cache_write(defer_wait):
         assert manager.offload_new_kv.call_args.kwargs["slot_mapping"] is slots
         assert manager.offload_new_kv.call_args.kwargs["k"] is k_nope
         assert manager.offload_new_kv.call_args.kwargs["v"] is k_pe
+        assert manager.offload_new_kv.call_args.kwargs["capturing"] is capturing
 
 
 def _make_boundary_decode_metadata():
@@ -93,48 +98,33 @@ def test_pd_decode_consumer_is_derived_from_kv_role(kv_transfer_config, expected
     assert "copy_sfa_seq_lens" not in AscendSFAMetadata.__dataclass_fields__
 
 
+@pytest.mark.parametrize(("decode_threshold", "query_len"), [(1, 1), (6, 1), (6, 6)])
 @pytest.mark.parametrize(
-    ("is_pd_decode_consumer", "expected_decodes", "expected_prefills"),
+    ("is_pd_decode_consumer", "is_prefilling", "expected_decodes"),
     [
-        (True, 1, 0),
-        (False, 0, 1),
+        (True, True, 1),
+        (False, True, 0),
+        (False, False, 1),
     ],
 )
 def test_boundary_token_classification_depends_on_pd_decode_role(
     is_pd_decode_consumer,
+    is_prefilling,
     expected_decodes,
-    expected_prefills,
+    decode_threshold,
+    query_len,
 ):
     builder = AscendSFAKVOffloadMetadataBuilder.__new__(AscendSFAKVOffloadMetadataBuilder)
     builder.use_fused_copy_sfa = False
-    builder.decode_threshold = 1
+    builder.decode_threshold = decode_threshold
     builder.is_pd_decode_consumer = is_pd_decode_consumer
-    metadata = SimpleNamespace(attn_state=AscendAttentionState.DecodeOnly)
-
-    with patch(
-        "vllm_ascend.attention.utils.is_pd_decode_recompute_scheduler_enabled",
-        return_value=False,
-    ):
-        builder._populate_offload_metadata(metadata, _make_boundary_decode_metadata())
-
-    assert metadata.num_decodes == expected_decodes
-    assert metadata.num_prefills == expected_prefills
-    assert metadata.num_decode_tokens == expected_decodes
-    assert metadata.req_ids_tensor.tolist() == [7]
-    assert metadata.token_to_req.tolist() == [0]
-    assert AscendSFAKVOffloadImpl._is_decode_only(metadata) is is_pd_decode_consumer
-
-
-def test_pd_decode_consumer_still_rejects_long_prefill_classification():
-    builder = AscendSFAKVOffloadMetadataBuilder.__new__(AscendSFAKVOffloadMetadataBuilder)
-    builder.use_fused_copy_sfa = False
-    builder.decode_threshold = 1
-    builder.is_pd_decode_consumer = True
-    metadata = SimpleNamespace()
+    metadata = SimpleNamespace(attn_state=AscendAttentionState.ChunkedPrefill)
     common_metadata = _make_boundary_decode_metadata()
-    common_metadata.max_query_len = 2
-    common_metadata.num_actual_tokens = 2
-    common_metadata.query_start_loc_cpu = torch.tensor([0, 2])
+    common_metadata.max_query_len = query_len
+    common_metadata.num_actual_tokens = query_len
+    common_metadata.query_start_loc_cpu = torch.tensor([0, query_len])
+    common_metadata.token_to_req = torch.zeros(query_len, dtype=torch.int32)
+    common_metadata.is_prefilling.fill_(is_prefilling)
 
     with patch(
         "vllm_ascend.attention.utils.is_pd_decode_recompute_scheduler_enabled",
@@ -142,9 +132,43 @@ def test_pd_decode_consumer_still_rejects_long_prefill_classification():
     ):
         builder._populate_offload_metadata(metadata, common_metadata)
 
-    assert metadata.num_decodes == 0
+    assert metadata.num_decodes == expected_decodes
+    assert metadata.num_prefills == 1 - expected_decodes
+    assert metadata.num_decode_tokens == expected_decodes * query_len
+    assert metadata.req_ids_tensor.tolist() == [7]
+    assert metadata.token_to_req.tolist() == [0] * query_len
+    if expected_decodes:
+        expected_state = AscendAttentionState.SpecDecoding if query_len > 1 else AscendAttentionState.DecodeOnly
+    else:
+        expected_state = AscendAttentionState.ChunkedPrefill
+    assert metadata.attn_state == expected_state
+    assert AscendSFAKVOffloadImpl._is_decode_only(metadata) is bool(expected_decodes)
+
+
+@pytest.mark.parametrize(("widths", "num_decodes"), [([7], 0), ([6, 7], 1)])
+def test_pd_decode_consumer_still_rejects_long_prefill_classification(widths, num_decodes):
+    builder = AscendSFAKVOffloadMetadataBuilder.__new__(AscendSFAKVOffloadMetadataBuilder)
+    builder.use_fused_copy_sfa = False
+    builder.decode_threshold = 6
+    builder.is_pd_decode_consumer = True
+    metadata = SimpleNamespace(attn_state=AscendAttentionState.ChunkedPrefill)
+    common_metadata = _make_boundary_decode_metadata()
+    common_metadata.num_reqs = len(widths)
+    common_metadata.max_query_len = max(widths)
+    common_metadata.num_actual_tokens = sum(widths)
+    common_metadata.query_start_loc_cpu = torch.tensor([0, *torch.tensor(widths).cumsum(0).tolist()])
+
+    with patch(
+        "vllm_ascend.attention.utils.is_pd_decode_recompute_scheduler_enabled",
+        return_value=False,
+    ):
+        builder._populate_offload_metadata(metadata, common_metadata)
+
+    assert metadata.num_decodes == num_decodes
     assert metadata.num_prefills == 1
-    assert metadata.num_decode_tokens == 0
+    assert metadata.num_decode_tokens == sum(widths[:num_decodes])
+    assert metadata.attn_state is AscendAttentionState.ChunkedPrefill
+    assert not AscendSFAKVOffloadImpl._is_decode_only(metadata)
 
 
 def _make_fused_overlap_impl() -> AscendSFAKVOffloadImpl:
