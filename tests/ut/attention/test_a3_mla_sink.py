@@ -478,6 +478,45 @@ def test_a3_window_masks_on_replay(monkeypatch, lengths, starts, available):
     torch.testing.assert_close(flash.output_mask, reference)
 
 
+@pytest.mark.parametrize("capacity", [1, 2])
+def test_a3_window_replay_matches_fresh_buffers_after_batch_changes(monkeypatch, capacity):
+    builder, _ = _a3_builder(monkeypatch, 1, window=1024)
+    fresh, _ = _a3_builder(monkeypatch, 1, window=1024)
+    builder.max_num_reqs = fresh.max_num_reqs = capacity
+    starts = (0, 8) if capacity == 1 else (0, 4, 8)
+    inputs = common((128,) * capacity, starts)
+    inputs.causal = True
+    captured = builder.build(inputs, capacity, 8, False, retain_for_graph=True)
+    indices = captured.window_token_indices
+
+    # Shrink the token count and then restore a full batch with a clipped
+    # first request. At capacity two the second row also goes away and returns.
+    for lengths, offsets in [((7,), (0, 3)), ((128, 0)[:capacity], starts), ((1, 9)[:capacity], starts)]:
+        inputs = common(lengths, offsets)
+        inputs.causal = True
+        inputs.positions.add_(100)
+        inputs.slot_mapping.add_(42)
+        inputs.block_table_tensor.add_(10)
+        first = torch.tensor([1022, 100])[: len(lengths)]
+        with fresh.limit_query_positions(first, 1024):
+            expected = fresh.build(inputs, len(lengths), offsets[-1], False)
+        with builder.limit_query_positions(first, 1024), patch.object(torch, "arange", side_effect=AssertionError):
+            actual = builder.build(inputs, len(lengths), offsets[-1], False)
+        assert actual is captured and actual.window_token_indices is indices
+        for name in (
+            "cu",
+            "used_q",
+            "cache_lens",
+            "block_table",
+            "slots",
+            "positions",
+            "token_live",
+            "output_mask",
+            "schedule",
+        ):
+            torch.testing.assert_close(getattr(actual, name), getattr(expected, name))
+
+
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("dcp_size", [1, 2])
 def test_a3_builder_normalizes_once_and_reuses_schedule_storage(monkeypatch, causal, dcp_size):

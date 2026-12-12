@@ -12,4 +12,6 @@ entries:
       DFlash2 MLA converts only the selected token IDs back to int64 when
       scores and IDs fit in a single FP32 exchange.
       On A3, sliding-window drafts using FA3 device tiling now reuse query
-      boundaries to prepare the slot and attention masks.
+      boundaries and token indices to prepare the slot and attention masks.
+      These drafts skip redundant buffer resets at full batch capacity
+      and skip cross-stream synchronization when no graph updates are needed.

@@ -510,6 +510,7 @@ class FlashMLADecode:
     sin: torch.Tensor | None
     current: FlashMLACurrent | None = None
     output_mask: torch.Tensor | None = None
+    window_token_indices: torch.Tensor | None = None
 
 
 class FlashMLAMetadataBuilder:
@@ -659,6 +660,7 @@ class FlashMLAMetadataBuilder:
             cos=torch.empty(rope_shape, dtype=self.rope_dtype, device=self.device) if self.use_rope else None,
             sin=torch.empty(rope_shape, dtype=self.rope_dtype, device=self.device) if self.use_rope else None,
             output_mask=torch.empty(tokens, dtype=torch.bool, device=self.device) if a3 else None,
+            window_token_indices=torch.arange(tokens, **ints) if self._split_window_queries else None,
         )
         if self.dcp_size > 1 and causal and self.use_spec_decode:
             # As in split DCP attention, each rank retains every current row.
@@ -698,7 +700,8 @@ class FlashMLAMetadataBuilder:
     def _refresh_a3_window_masks(flash: FlashMLADecode, num_decodes: int) -> torch.Tensor:
         """Derive slot padding and causal visibility from the same split Q segments."""
         assert flash.token_live is not None and flash.output_mask is not None
-        token = torch.arange(flash.slots.numel(), device=flash.slots.device, dtype=torch.int32)
+        token = flash.window_token_indices
+        assert token is not None
         if num_decodes == 1:
             # Only [0, end) can be live. The clipped suffix and graph padding
             # have zero KV, even when the captured batch has extra rows.
@@ -751,6 +754,11 @@ class FlashMLAMetadataBuilder:
         if has_prefill and retain_for_graph:
             raise ValueError("FlashMLA graph buffers require a decode-only batch")
         flash = None if has_prefill else self.buffers.get(key)
+        # At full A3 window capacity every real row is overwritten. The
+        # zero-KV suffix rows and final padding row stay zero, and cu[-1]
+        # stays at the token capacity in the buffer key. A smaller batch
+        # must clear rows that may have been live on the previous replay.
+        reuse_full_window = self._split_window_queries and flash is not None and num_decodes * stride + 1 == rows
         if flash is None:
             if not has_prefill and max_query_len is not None:
                 if retain_for_graph:
@@ -760,7 +768,8 @@ class FlashMLAMetadataBuilder:
             flash = self._allocate(tokens, rows, columns, common.causal)
 
         def refresh():
-            flash.cu.fill_(tokens)
+            if not reuse_full_window:
+                flash.cu.fill_(tokens)
             real_rows = slice(0, num_decodes * stride, stride)
             query_starts = flash.cu[::stride][: num_decodes + 1]
             query_starts.copy_(common.query_start_loc[: num_decodes + 1].clamp_max(num_decode_tokens))
@@ -773,7 +782,8 @@ class FlashMLAMetadataBuilder:
                     width,
                     out=flash.cu[num_decodes + 1 : num_decodes + padding_rows],
                 )
-            flash.used_q.zero_()
+            if not reuse_full_window:
+                flash.used_q.zero_()
             used_q = query_starts[1:] - query_starts[:-1]
             if flash.adapter.config.mask_mode == FLASHMLA_BAND_MASK_MODE and self._query_position_limit is not None:
                 first_positions, limit = self._query_position_limit
@@ -783,7 +793,8 @@ class FlashMLAMetadataBuilder:
             flash.used_q[real_rows].masked_fill_(common.seq_lens[:num_decodes] <= 0, 0)
             if self._split_window_queries:
                 flash.cu[1 : num_decodes * stride : stride].copy_(query_starts[:-1] + flash.used_q[real_rows])
-            flash.cache_lens.zero_()
+            if not reuse_full_window:
+                flash.cache_lens.zero_()
             lengths = common.seq_lens[:num_decodes]
             if flash.current is not None:
                 # Remove the query globally before interleave-aware sharding.
@@ -798,10 +809,12 @@ class FlashMLAMetadataBuilder:
                 )
             flash.cache_lens[real_rows].copy_(lengths)
             flash.cache_lens.masked_fill_(flash.used_q == 0, 0)
-            flash.block_table.zero_()
+            if not reuse_full_window:
+                flash.block_table.zero_()
             flash.block_table[real_rows].copy_(common.block_table_tensor[:num_decodes])
-            flash.slots.fill_(-1)
             slots = common.slot_mapping[:num_decode_tokens]
+            if not reuse_full_window or slots.numel() != tokens:
+                flash.slots.fill_(-1)
             flash.slots[: slots.numel()].copy_(slots)
             current = flash.current
             if self._split_window_queries:
@@ -822,8 +835,9 @@ class FlashMLAMetadataBuilder:
                 flash.token_live.copy_(flash.live_boundaries.cumsum(0)[:tokens] > 0)
                 padding = ~flash.token_live
             flash.slots.masked_fill_(padding, -1)
-            flash.positions.zero_()
             positions = common.positions[:num_decode_tokens]
+            if not reuse_full_window or positions.numel() != tokens:
+                flash.positions.zero_()
             flash.positions[: positions.numel()].copy_(positions)
             if self.use_rope:
                 assert flash.cos is not None and flash.sin is not None

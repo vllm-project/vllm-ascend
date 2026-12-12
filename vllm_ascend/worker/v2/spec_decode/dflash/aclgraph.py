@@ -109,6 +109,14 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
         resolved_tasks = graph.resolve_tasks(ContextSource(attn_metadata))
+        # Windowed A3 drafts read the refreshed buffers directly. This
+        # manager also serves DSpark and mixed graphs with host updates.
+        if (
+            not resolved_tasks
+            and getattr(self.speculator, "_windowed_flashmla_builders", ())
+            and self.speculator.use_a3_mla_sink
+        ):
+            return super().run_fullgraph(desc)
         self.update_stream.wait_stream(torch.npu.current_stream())
         ret = super().run_fullgraph(desc)
         graph.update(self.update_stream, resolved_tasks)
