@@ -171,6 +171,33 @@ def _register_dcp_warmup(worker: NPUWorker) -> None:
             )
 
 
+def _register_model_state_warmup(worker: NPUWorker) -> int:
+    """Invoke the model state's post-KV warmup registration hook, if present.
+
+    Activates the runner's ``JitWarmupRegistry`` and passes a generic
+    ``PostKVWarmupContext`` so each model state decides which post-KV layouts
+    and kernels to register. Returns the number of registrations reported.
+    """
+    runner = worker.model_runner
+    registry = getattr(runner, "jit_warmup_registry", None)
+    if registry is None:
+        return 0
+    model_state = getattr(runner, "model_state", None)
+    register = getattr(model_state, "register_post_kv_warmup", None)
+    if not callable(register):
+        return 0
+    from vllm_ascend.worker.v2.model_states.default import PostKVWarmupContext
+
+    context = PostKVWarmupContext(
+        kv_cache_config=getattr(runner, "kv_cache_config", None),
+        block_tables=getattr(runner, "block_tables", None),
+        input_buffers=getattr(runner, "input_buffers", None),
+    )
+    with registry.activate():
+        registered = register(context)
+    return int(registered or 0)
+
+
 def _prune_unlaunchable_registrations(registry) -> int:
     """Drop registrations whose kernels cannot compile on NPU.
 
@@ -220,11 +247,14 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
+    model_state_registered = _register_model_state_warmup(worker)
     pruned = _prune_unlaunchable_registrations(registry)
-    if dspark_registered or pruned:
+    if dspark_registered or model_state_registered or pruned:
         logger.info(
-            "JIT warmup registrations adjusted: %d dspark group(s) added, %d non-Ascend registration(s) pruned.",
+            "JIT warmup registrations adjusted: %d dspark group(s) added, "
+            "%d model-state registration(s) added, %d non-Ascend registration(s) pruned.",
             dspark_registered,
+            model_state_registered,
             pruned,
         )
 

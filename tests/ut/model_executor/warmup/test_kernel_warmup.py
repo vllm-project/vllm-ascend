@@ -157,6 +157,95 @@ def test_dspark_walker_skips_eager_builders(mock_register):
     mock_register.assert_not_called()
 
 
+@patch.object(kw, "HAS_TRITON", True)
+def test_model_state_post_kv_warmup_hook_activates_window():
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState, PostKVWarmupContext
+
+    worker, registry = _make_worker()
+    kv_cache_config = SimpleNamespace(kv_cache_groups=[])
+    block_tables = SimpleNamespace(slot_mappings=torch.zeros((2, 64), dtype=torch.int32))
+    input_buffers = SimpleNamespace(positions=torch.zeros(64, dtype=torch.int64))
+    recorded = {}
+
+    class CustomModelState:
+        def register_post_kv_warmup(self, context):
+            # Must execute inside an active JitWarmupRegistry window.
+            rms_norm._TRITON_Q_RMS_KERNEL.register_warmup(worker.vllm_config)
+            recorded["context"] = context
+            return 2
+
+    worker.model_runner.kv_cache_config = kv_cache_config
+    worker.model_runner.block_tables = block_tables
+    worker.model_runner.input_buffers = input_buffers
+    worker.model_runner.model_state = CustomModelState()
+
+    assert kw._register_model_state_warmup(worker) == 2
+    assert isinstance(recorded["context"], PostKVWarmupContext)
+    assert recorded["context"].kv_cache_config is kv_cache_config
+    assert recorded["context"].block_tables is block_tables
+    assert recorded["context"].input_buffers is input_buffers
+    assert rms_norm._TRITON_Q_RMS_KERNEL in registry._registrations
+
+    # Default AscendModelState cleanly returns 0 without registering anything.
+    default_worker, default_registry = _make_worker()
+    default_worker.model_runner.model_state = object.__new__(AscendModelState)
+    assert kw._register_model_state_warmup(default_worker) == 0
+    assert len(default_registry) == 0
+
+    # Runners without model_state, without the hook, or without a registry no-op.
+    plain_worker, _ = _make_worker()
+    assert kw._register_model_state_warmup(plain_worker) == 0
+    plain_worker.model_runner.model_state = SimpleNamespace()
+    assert kw._register_model_state_warmup(plain_worker) == 0
+    plain_worker.model_runner.jit_warmup_registry = None
+    plain_worker.model_runner.model_state = CustomModelState()
+    assert kw._register_model_state_warmup(plain_worker) == 0
+
+
+@pytest.mark.parametrize(
+    ("has_triton", "enabled"),
+    [(True, True), (False, True), (True, False), (False, False)],
+)
+def test_kernel_warmup_invokes_model_state_hook_respecting_gates(has_triton, enabled):
+    from vllm_ascend.worker.v2.model_states.default import PostKVWarmupContext
+
+    worker, registry = _make_worker(enable_jit_warmup=enabled)
+    kv_cache_config = SimpleNamespace(kv_cache_groups=[])
+    block_tables = SimpleNamespace()
+    input_buffers = SimpleNamespace()
+    contexts = []
+
+    def register_post_kv_warmup(context):
+        contexts.append(context)
+        rms_norm._TRITON_Q_RMS_KERNEL.register_warmup(worker.vllm_config)
+        return 1
+
+    worker.model_runner.kv_cache_config = kv_cache_config
+    worker.model_runner.block_tables = block_tables
+    worker.model_runner.input_buffers = input_buffers
+    worker.model_runner.model_state = SimpleNamespace(register_post_kv_warmup=register_post_kv_warmup)
+    registry.warmup = MagicMock(
+        side_effect=lambda: rms_norm._TRITON_Q_RMS_KERNEL in registry._registrations or pytest.fail()
+    )
+
+    with (
+        patch.object(kw, "HAS_TRITON", has_triton),
+        patch.object(kw, "_register_dspark_swa_indices_warmup", return_value=0),
+    ):
+        kw.kernel_warmup(worker)
+
+    # Generic model-state hook runs whenever enable_jit_warmup is True, even
+    # when Triton is unavailable (non-Triton backends gate themselves).
+    assert len(contexts) == int(enabled)
+    assert registry.warmup.call_count == int(has_triton and enabled)
+    if enabled:
+        assert contexts[0] == PostKVWarmupContext(
+            kv_cache_config=kv_cache_config,
+            block_tables=block_tables,
+            input_buffers=input_buffers,
+        )
+
+
 def test_v2_initialize_kv_cache_upstream_holds_registry_window():
     """Builder construction inside upstream initialize_kv_cache registers
     into the registry; a runner without one (tests, partial mocks) still
