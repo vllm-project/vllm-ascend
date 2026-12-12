@@ -1,0 +1,8 @@
+pr: 25323
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup crash (AttributeError) when running Qwen4 with
+      --language-model-only: the fused attention paths assumed a multimodal
+      rotary embedding, so text-only runs failed before generating anything.
+      Text-only Qwen4 runs now start normally; multimodal runs are unchanged.
