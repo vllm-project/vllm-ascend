@@ -33,6 +33,7 @@ from vllm_ascend.attention.dsa_attn_kv_plan import (
     is_a5_bf16_kv_enabled,
     write_dsa_cache,
 )
+from vllm_ascend.attention.dsa_indexer_layout import layout_from_indexer_spec
 from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_metadata_fp8,
     mixed_quant_sparse_flash_mla_metadata_turboquant,
@@ -101,6 +102,15 @@ else:
 
 SAS_METADATA_BUFFER_SIZE = 1024
 QLI_METADATA_BUFFER_SIZE = 1024
+# Metadata word counts belong to the operator ABI, not to the cache dtype. The
+# in-tree operator validates exactly 1024 words. The packaged pair has published
+# both 1024 (CANN 9.3.0.P253) and 2048 (earlier builds), so it accepts either and
+# the buffer is sized to the widest count seen.
+QLI_METADATA_ABI_SIZES = {
+    "in_tree": frozenset({QLI_METADATA_BUFFER_SIZE}),
+    "packaged": frozenset({1024, 2048}),
+}
+QLI_METADATA_BUFFER_SIZES = {abi: max(sizes) for abi, sizes in QLI_METADATA_ABI_SIZES.items()}
 
 
 class OProjBufferPool:
@@ -2007,6 +2017,50 @@ class AscendDSASWAMetadataBuilder(AscendDSAAttentionMetadataBuilder):
 class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
     """Indexer: QLI query/length metadata and compressor cache writes."""
 
+    def __init__(
+        self,
+        kv_cache_spec: AscendMLAAttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        metadata_cls: type[AscendDSAMetadata] | None = None,
+        supports_dcp_with_varlen: bool = False,
+    ) -> None:
+        super().__init__(
+            kv_cache_spec,
+            layer_names,
+            vllm_config,
+            device,
+            metadata_cls=metadata_cls,
+            supports_dcp_with_varlen=supports_dcp_with_varlen,
+        )
+        # The metadata producer must belong to the same operator family as the
+        # consumer. The buffer size follows that family's ABI (the in-tree
+        # operator validates exactly 1024 words, the packaged pair declares up
+        # to 2048); it is never derived from the cache dtype.
+        self.indexer_layout = layout_from_indexer_spec(kv_cache_spec)
+        if self.qli_metadata_buffer.numel() != self.qli_metadata_size:
+            # Allocated before any deferred task captures the buffer id.
+            self.qli_metadata_buffer = torch.zeros(self.qli_metadata_size, dtype=torch.int32, device=self.device)
+
+    def _get_indexer_layout(self):
+        return getattr(self, "indexer_layout", None) or layout_from_indexer_spec(self.kv_cache_spec)
+
+    @property
+    def qli_metadata_abi(self) -> str:
+        """Operator ABI that produces and consumes this builder's metadata."""
+        return self._get_indexer_layout().metadata_abi
+
+    @property
+    def qli_metadata_size(self) -> int:
+        """Buffer size for the bound operator ABI, independent of the dtype."""
+        return QLI_METADATA_BUFFER_SIZES[self.qli_metadata_abi]
+
+    @property
+    def qli_metadata_abi_sizes(self) -> frozenset[int]:
+        """Metadata word counts the bound operator ABI publishes or accepts."""
+        return QLI_METADATA_ABI_SIZES[self.qli_metadata_abi]
+
     def _build_qli_metadata(
         self,
         metadata_cache: dict,
@@ -2028,32 +2082,71 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
         torch.div(seq_lens_i32, 4, rounding_mode="floor", out=qli_seqused_k)
         torch.remainder(seq_lens_i32, 4, out=qli_cmp_residual_k)
 
+        layout = self._get_indexer_layout()
         qli_metadata = metadata_cache.get("qli")
         if qli_metadata is None:
-            qli_metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
-                num_heads_q=self.model_config.hf_config.index_n_heads,  # 64
-                num_heads_k=1,
-                head_dim=self.model_config.hf_config.index_head_dim,  # 128
-                topk=self.model_config.hf_config.index_topk,
-                quant_mode=DeviceOperator.get_dsa_indexer_quant_mode(),
-                cu_seqlens_q=query_start_loc,
-                seqused_k=qli_seqused_k,
-                cmp_residual_k=qli_cmp_residual_k,
-                batch_size=len(seq_lens),
-                max_seqlen_q=max_seqlen_q,
-                max_seqlen_k=max_seqlen_kv // 4,
-                layout_q="TND",
-                layout_k="PA_BBND",
-                mask_mode=3,
-                cmp_ratio=4,
-                device=str(self.seqused_q.device),
+            qli_metadata = self._produce_qli_metadata(
+                layout,
+                query_start_loc,
+                qli_seqused_k,
+                qli_cmp_residual_k,
+                seq_lens,
+                max_seqlen_q,
+                max_seqlen_kv,
             )
             metadata_cache["qli"] = qli_metadata
 
-        self.qli_metadata_buffer[:QLI_METADATA_BUFFER_SIZE] = qli_metadata
+        metadata_size = self.qli_metadata_size
+        if self.qli_metadata_buffer.numel() != metadata_size:
+            raise RuntimeError(
+                f"The {self.qli_metadata_abi!r} QLI metadata ABI needs a {metadata_size}-word buffer, "
+                f"but the builder holds {self.qli_metadata_buffer.numel()}"
+            )
+        accepted = self.qli_metadata_abi_sizes
+        if qli_metadata.numel() not in accepted:
+            raise RuntimeError(
+                f"QLI metadata for the {layout.name!r} indexer cache publishes {qli_metadata.numel()} int32 "
+                f"words; the {self.qli_metadata_abi!r} ABI accepts {sorted(accepted)}"
+            )
+        self.qli_metadata_buffer[: qli_metadata.numel()] = qli_metadata
         if use_specialized_metadata:
             metadata_cache["qli_output"] = (self.qli_metadata_buffer, qli_seqused_k, qli_cmp_residual_k)
         return self.qli_metadata_buffer
+
+    def _produce_qli_metadata(
+        self,
+        layout,
+        query_start_loc: torch.Tensor,
+        qli_seqused_k: torch.Tensor,
+        qli_cmp_residual_k: torch.Tensor,
+        seq_lens: torch.Tensor,
+        max_seqlen_q: int,
+        max_seqlen_kv: int,
+    ) -> torch.Tensor:
+        """Run the metadata operator paired with this layout's indexer."""
+        common = dict(
+            num_heads_q=self.model_config.hf_config.index_n_heads,
+            num_heads_k=1,
+            head_dim=self.model_config.hf_config.index_head_dim,
+            topk=self.model_config.hf_config.index_topk,
+            quant_mode=layout.quant_mode,
+            cu_seqlens_q=query_start_loc,
+            seqused_k=qli_seqused_k,
+            cmp_residual_k=qli_cmp_residual_k,
+            batch_size=len(seq_lens),
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_kv // 4,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=4,
+        )
+        if layout.mxfp4:
+            return DeviceOperator.get_packaged_indexer_metadata_op()(**common)
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+            **common,
+            device=str(self.seqused_q.device),
+        )
 
     def build_req_metadata(
         self,

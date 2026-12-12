@@ -242,6 +242,12 @@ def _make_kv_cache_spec(compressor_ratio: int) -> SimpleNamespace:
         block_size=physical_block_size * logical_compress_ratio,
         num_states=physical_block_size,
         tokens_per_state=compressor_ratio,
+        # Indexer cache geometry the QLI metadata builder resolves its
+        # quantization mode from (fp8 on A5 here).
+        dtype=torch.float8_e4m3fn,
+        scale_dtype=torch.float32,
+        scale_dim=1,
+        head_size=128,
     )
 
 
