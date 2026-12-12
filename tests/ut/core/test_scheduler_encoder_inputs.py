@@ -647,6 +647,81 @@ def test_ec_text_prefix_waits_for_all_workers_before_scheduling_image(scheduler_
     assert request.request_id not in resumed.scheduled_encoder_inputs
 
 
+@pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
+def test_ec_ready_prefix_waits_only_for_the_images_in_its_window(scheduler_cls):
+    scheduler = _make_scheduler(scheduler_cls)
+    chunk_tokens = 8
+    scheduler.scheduler_config.long_prefill_token_threshold = chunk_tokens
+    scheduler.max_num_scheduled_tokens = chunk_tokens
+    connector, consumer = _mooncake_consumer()
+    consumer._text_prefix_window = chunk_tokens + 1
+    scheduler.ec_connector = connector
+    request = _image_request([("first", 2), ("later", 2)])
+    request.mm_features[1].mm_position = PlaceholderRange(offset=chunk_tokens + 1, length=2)
+    _offer_from_encoder(consumer, request)
+    scheduler.add_request(request)
+
+    pending = scheduler.schedule()
+    assert not pending.num_scheduled_tokens
+    assert _loads(pending) == ["first", "later"]
+    loaded = AscendECMooncakeWorkerMetadata(loaded={"first"})
+    partial = create_model_runner_output([])
+    partial.ec_connector_output = ECConnectorOutput(
+        ec_connector_worker_meta=loaded.aggregate(AscendECMooncakeWorkerMetadata())
+    )
+    scheduler.update_from_output(pending, partial)
+    waiting = scheduler.schedule()
+    assert not waiting.num_scheduled_tokens
+    assert _loads(waiting) == []
+
+    complete = create_model_runner_output([])
+    complete.ec_connector_output = ECConnectorOutput(ec_connector_worker_meta=loaded.aggregate(loaded))
+    scheduler.update_from_output(waiting, complete)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {request.request_id: chunk_tokens}
+    assert request.request_id not in first.scheduled_encoder_inputs
+    assert _loads(first) == []
+    assert consumer._transfers.has_state("later", (SchedulerTransferState.LOADING,))
+    _finish_prefill_chunk(scheduler, request, first)
+
+    blocked = scheduler.schedule()
+    assert not blocked.num_scheduled_tokens
+    assert _loads(blocked) == []
+    consumer._transfers.complete_load("later")
+    resumed = scheduler.schedule()
+    assert resumed.num_scheduled_tokens == {request.request_id: chunk_tokens}
+    assert request.request_id not in resumed.scheduled_encoder_inputs
+
+
+@pytest.mark.parametrize("source", ["local", "ready"])
+def test_ec_ready_prefix_checks_lookahead_rewind_and_cache_eviction(source):
+    connector, consumer = _mooncake_consumer()
+    request = _image_request([("first", 2), ("later", 2)])
+    request.mm_features[1].mm_position = PlaceholderRange(offset=9, length=2)
+    _offer_from_encoder(consumer, request)
+    if source == "local":
+        consumer._local_cache.add("first")
+    assert not consumer.ensure_cache_available(request, 0)
+    consumer._transfers.take_loads_to_dispatch()
+    if source == "ready":
+        consumer._transfers.complete_load("first")
+    # With overlap disabled, the outstanding second image blocks both paths.
+    assert not consumer.ensure_cache_available(request, 0)
+    consumer._text_prefix_window = 9
+    assert consumer.ensure_cache_available(request, 0)
+    consumer._text_prefix_window = 10
+    assert not consumer.ensure_cache_available(request, 0)
+
+    # A running request can pass a rewound position for output placeholders.
+    consumer._text_prefix_window = 9
+    request.num_computed_tokens = 1
+    assert not consumer.ensure_cache_available(request, 0)
+    request.num_computed_tokens = 0
+    connector.build_connector_meta(SimpleNamespace(free_encoder_mm_hashes=["first"], preempted_req_ids=set()))
+    assert not consumer.ensure_cache_available(request, 0)
+    assert [r.mm_hash for r in consumer._transfers.take_loads_to_dispatch()] == ["first"]
+
+
 @pytest.mark.parametrize("failure_before_request", [False, True])
 def test_ec_pool_full_fails_the_waiting_request(failure_before_request):
     scheduler = _make_scheduler(DyntraLBScheduler)

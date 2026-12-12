@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import socket
+from struct import Struct
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -57,6 +59,38 @@ def test_early_ack_requires_all_distinct_receiving_ranks():
         mailbox.close()
         peer.close()
     send_load_acks(mailbox.address, 0, [generation])
+
+
+def test_batched_acks_cover_both_ranks_in_one_burst():
+    mailbox = LoadAckMailbox()
+    try:
+        for rank in range(2):
+            send_load_acks(mailbox.address, rank, (LoadGeneration(i, str(i), str(i)) for i in range(1, 66)))
+        assert list(mailbox.drain()) == [(i, rank) for rank in range(2) for i in range(1, 66)]
+    finally:
+        mailbox.close()
+
+
+def test_batched_acks_reject_malformed_packets_and_accept_single_records():
+    mailbox = LoadAckMailbox()
+    record = Struct("!QI").pack(7, 1)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+            sender.sendto(record + b"x", mailbox.address)
+            sender.sendto(record * 33, mailbox.address)
+            sender.sendto(record, mailbox.address)
+        assert list(mailbox.drain()) == [(7, 1)]
+    finally:
+        mailbox.close()
+
+
+def test_batched_acks_bound_each_poll_without_splitting_a_packet():
+    mailbox = LoadAckMailbox.__new__(LoadAckMailbox)
+    mailbox._receiver = MagicMock()
+    record = Struct("!QI").pack(7, 1)
+    mailbox._receiver.recv.side_effect = [record, *([record * 32] * 8), BlockingIOError()]
+    assert list(mailbox.drain()) == [(7, 1)] * 225
+    assert list(mailbox.drain()) == [(7, 1)] * 32
 
 
 @pytest.mark.parametrize("expired", [False, True])
