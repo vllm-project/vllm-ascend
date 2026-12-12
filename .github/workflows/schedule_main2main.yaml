@@ -562,7 +562,6 @@ jobs:
           SOC_VERSION: ascend910_9391
           MAX_JOBS: '184'
         run: |
-          pip install uc-manager
           uv pip install -r requirements-dev.txt
           uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
           # Reinstall triton-ascend last so its files win over upstream triton in the shared triton/ dir.
