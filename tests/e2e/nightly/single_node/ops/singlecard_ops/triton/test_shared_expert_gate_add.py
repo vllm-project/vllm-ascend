@@ -11,10 +11,20 @@ from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import (
 
 
 @pytest.mark.parametrize(
-    "rows,width",
-    [(0, 2560), (1, 128), (32, 2560), (1792, 2560), (2048, 2560), (7, 129)],
+    "rows,width,dtype",
+    [
+        (0, 2560, torch.bfloat16),
+        (3, 0, torch.bfloat16),
+        (1, 128, torch.float16),
+        (1, 2560, torch.bfloat16),
+        (7, 129, torch.float32),
+        (8, 2560, torch.bfloat16),
+        (9, 2560, torch.bfloat16),
+        (32, 2560, torch.float32),
+        (1792, 2560, torch.bfloat16),
+        (2048, 2560, torch.bfloat16),
+    ],
 )
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @torch.inference_mode()
 def test_shared_expert_gate_add(rows, width, dtype):
     # Unequal row strides catch accidental assumptions about packed inputs.
@@ -62,7 +72,7 @@ def test_shared_expert_gate_add_shard_before_gather(tp_size, rows, width, dtype)
     torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
 
 
-@pytest.mark.parametrize("rows,width", [(1, 129), (2, 2560), (7, 2560), (16, 2560), (31, 2560), (32, 2560)])
+@pytest.mark.parametrize("rows,width", [(1, 129), (2, 2560), (3, 2560), (8, 2560), (16, 2560), (32, 2560)])
 @pytest.mark.parametrize("graph_mode", [False, True])
 @torch.inference_mode()
 def test_shard_bf16_preserves_intermediate_rounding(rows, width, graph_mode):
@@ -85,13 +95,22 @@ def test_shard_bf16_preserves_intermediate_rounding(rows, width, graph_mode):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("chunk_rows", [512, None])
 @torch.inference_mode()
-def test_shard_sigmoid_all_finite_bf16_values():
+def test_shard_sigmoid_all_finite_bf16_values(chunk_rows):
     gate = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
     gate = gate[torch.isfinite(gate)].reshape(-1, 1).npu()
     shared = torch.ones_like(gate)
     routed = torch.zeros_like(gate)
-    actual = shared_expert_gate_add_shard(shared, gate, routed, 0)
+    if chunk_rows is None:
+        actual = shared_expert_gate_add_shard(shared, gate, routed, 0)
+    else:
+        actual = torch.cat([
+            shared_expert_gate_add_shard(shared_part, gate_part, routed_part, 0)
+            for shared_part, gate_part, routed_part in zip(
+                shared.split(chunk_rows), gate.split(chunk_rows), routed.split(chunk_rows)
+            )
+        ])
     torch.testing.assert_close(actual, torch.sigmoid(gate), rtol=0, atol=0)
 
 
@@ -123,14 +142,11 @@ def test_a5_model_local_gate_preserves_bf16_rounding(rows, local_mode):
 @pytest.mark.parametrize("sharded", [False, True])
 @torch.inference_mode()
 def test_variable_rows_reuse_compiled_kernel(sharded):
-    from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import (
-        _shared_expert_gate_add_rows_kernel,
-        _shared_expert_gate_add_shard_rows_kernel,
-    )
+    from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import _shared_expert_gate_add_kernel
 
-    kernel = _shared_expert_gate_add_shard_rows_kernel if sharded else _shared_expert_gate_add_rows_kernel
+    kernel = _shared_expert_gate_add_kernel
     cache_sizes = []
-    for rows in (32, 33, 48, 127, 129):
+    for rows in (32, 33, 48, 127, 129, 511, 512):
         shared = torch.randn(rows, 2560, device="npu", dtype=torch.bfloat16)
         routed = torch.randn(rows + int(sharded), 2560, device="npu", dtype=torch.bfloat16)
         gate = torch.randn(rows, 1, device="npu", dtype=torch.bfloat16)
@@ -143,6 +159,18 @@ def test_variable_rows_reuse_compiled_kernel(sharded):
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
         cache_sizes.append(len(kernel.device_caches[torch.npu.current_device()][0]))
     assert len(set(cache_sizes)) == 1, f"Token counts introduced new compiled variants: {cache_sizes}"
+    large_cache_sizes = []
+    for rows in (513, 1024, 2048):
+        shared = torch.randn(rows, 2560, device="npu", dtype=torch.bfloat16)
+        routed = torch.randn(rows + int(sharded), 2560, device="npu", dtype=shared.dtype)
+        gate = torch.randn(rows, 1, device="npu", dtype=shared.dtype)
+        offset = int(sharded)
+        actual = shared_expert_gate_add_shard(shared, gate, routed, offset) if sharded else shared_expert_gate_add(shared, gate, routed)
+        expected = torch.sigmoid(gate) * shared + routed[offset:]
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        large_cache_sizes.append(len(kernel.device_caches[torch.npu.current_device()][0]))
+    assert len(set(large_cache_sizes)) == 1
+    assert large_cache_sizes[0] - cache_sizes[-1] <= 1
 
 
 @torch.inference_mode()

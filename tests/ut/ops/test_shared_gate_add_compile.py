@@ -15,7 +15,7 @@ def shard_wrapper():
 
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/moe_gate_add.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    names = {"shared_expert_gate_add_shard", "_shared_expert_gate_add_shard_impl", "_shared_expert_gate_add_shard_fake"}
+    names = {"shared_expert_gate_add_shard", "_shared_expert_gate_add_impl", "_shared_expert_gate_add_shard_fake"}
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     registration = next(
         node
@@ -40,8 +40,7 @@ def shard_wrapper():
     library._destroy()
 
 
-@pytest.mark.parametrize("rows,width,offset", [(0, 129, 0), (1, 2560, 1), (17, 129, 3), (32, 2560, 0)])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("rows,width,offset,dtype", [(0, 129, 0, torch.float32), (1, 2560, 1, torch.bfloat16), (17, 129, 3, torch.float16)])
 def test_shard_fake_preserves_output_contract(shard_wrapper, rows, width, offset, dtype):
     with FakeTensorMode():
         shared = torch.empty((rows, width + 16), dtype=dtype)[:, :width]

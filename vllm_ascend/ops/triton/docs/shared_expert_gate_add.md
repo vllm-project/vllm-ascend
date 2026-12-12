@@ -19,9 +19,16 @@ the routed tensor before reading it. Other layouts retain their existing
 gate, communication and addition order. Model validation and NPU performance
 validation are pending.
 
-The grid partitions tokens and 1024-element feature tiles. The hidden size
-and strides are runtime scalar arguments. Dtype and compiler scalar alignment
-classes can create specializations. No warmup registration is added yet.
+Both public interfaces use one vector-valued two-dimensional Triton kernel.
+Ordinary token-local inputs are the offset-zero case; token shards provide the
+routed row offset and live row count. The launcher uses a 2-row/at-most-2048-feature tile for up to 512 rows and an
+8-row/at-most-512-feature tile for larger batches. Feature tiles are capped at
+the next power of two of the width. Masks handle feature tails and padding;
+there is no separate scalar fallback. Both geometries keep gates vector-valued.
+A3 graph timing motivated the two geometries; other-device performance remains
+subject to the validation results reported for the PR.
+Width, strides, dtype and tile geometry specialize; token counts and routed row
+offsets do not. No warmup registration is added yet.
 
 Correctness reference and test:
 `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_shared_expert_gate_add.py`.
@@ -50,8 +57,11 @@ first routed tensor read.
 
 `routed_rows` and `routed_row_offset` are runtime scalar arguments marked
 `do_not_specialize`; they do not introduce a new Triton variant per batch or TP
-rank. The A5 matrix kernel uses 8-row/512-feature tiles for every shard size, including
-short tails. Rows, width, strides and dtype still specialize at JIT/capture time.
+rank. The same matrix kernel serves ordinary and sharded inputs on all supported
+devices. Width, strides, dtype and tile geometry may still produce variants.
+Row offsets are widened before stride multiplication to avoid int32 overflow.
+Crossing the 512-row tiling boundary can compile one additional geometry variant;
+changing row counts inside either regime reuses its compiled kernel.
 
 Tests: `test_shared_expert_gate_add_shard_before_gather` covers TP2/TP4 token
 partitioning, odd row counts, masked final shards, independent row strides,
@@ -59,16 +69,15 @@ BF16/FP32 and 128/2560/10240 features. CPU runner tests cover every communicatio
 mode, reduction guard and rejected weight-sharded layouts. Operator timing and
 end-to-end profiling evidence are recorded separately in the experiment report.
 
-### A5 rollout boundary
+### Model rollout boundary
 
-Only A5 enables the new replicated-token-shard runner policy. A2/A3 keep their
-previous runner decision, and the original non-shard kernels and public wrapper
-remain byte-for-byte as before this experiment. Dedicated `_shard_` kernels
-serve the A5 path. The original non-shard implementations remain unchanged, but
-A5 local/SP/TP1 model calls now use the matrix implementation with row offset zero
-to preserve intermediate rounding. A2/A3 retain their original model dispatch. CPU tests
-cover A2/A3/A5 policy decisions across all communication modes. A5 numerical
-coverage includes FP16, BF16 and FP32; A2/A3 hardware is not claimed as tested.
+Only A5 enables the replicated-token-shard runner policy. A2/A3 retain their
+existing runner decisions; this refactor does not broaden model dispatch or
+move communication. The two public operator schemas are retained for existing
+callers, but both use the same backend validation and Triton implementation.
+A5 local/SP/TP1 calls remain the offset-zero case of the shard interface.
+Operator and model validation for the unified implementation is recorded in
+the PR evidence; earlier results apply only to their stated commit.
 
 ### Small-row intermediate-rounding regression
 
@@ -100,8 +109,8 @@ capture/replay across ALLGATHER and MC2 with fused and unfused controls.
 
 Token counts and shard offsets are runtime values excluded from JIT
 specialization. Width, strides, dtype and tile geometry remain specialized.
-Changing only the token count within the row-tiled path reuses its compiled
-variant; crossing a host dispatch boundary can select a different kernel.
+Changing only the token count with the same layout reuses its compiled
+variant. There is no shape-based switch between separate kernel implementations.
 
 Prepared shared-expert activation packets are sent to the quantization method
 without upstream Tensor-only flattening. Ordinary Tensor inputs and custom
