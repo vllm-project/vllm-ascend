@@ -57,6 +57,7 @@ else:
 
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
+    dsa_backend = None
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
@@ -617,7 +618,9 @@ class BaseDeviceAdaptor:
                 next_tokens=INT64_MAX,
             )
         else:
-            topk_indices, _ = torch_npu.npu_lightning_indexer(
+            backend = DeviceOperator.dsa_backend if q_li_scale is None else None
+            indexer_op = backend.npu_lightning_indexer if backend is not None else torch_npu.npu_lightning_indexer
+            topk_indices, _ = indexer_op(
                 query=q_li,
                 key=kv_cache[indexer_cache_idx],
                 weights=weights,
@@ -693,7 +696,18 @@ class BaseDeviceAdaptor:
                 ql_nope = F.pad(ql_nope.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
                 if q_pe is not None:
                     q_pe = F.pad(q_pe.unflatten(1, (num_kv_heads, query_group_size)), padding).flatten(1, 2)
-            result = torch.ops._C_ascend.npu_sparse_flash_attention(
+            backend = cls.dsa_backend
+            # Use BI only when the caller explicitly disables both specialized paths.
+            use_backend = (
+                backend is not None
+                and not pad_query_groups
+                and not nope
+                and getattr(sfa_impl, "enable_mlapo", None) is False
+                and getattr(sfa_impl, "enable_sparse_sfa_c8", None) is False
+            )
+            attention_op = (backend.npu_sparse_flash_attention if use_backend
+                            else torch.ops._C_ascend.npu_sparse_flash_attention)
+            result = attention_op(
                 query=ql_nope,
                 key=kv,
                 value=kv,
