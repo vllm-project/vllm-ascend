@@ -105,6 +105,8 @@ def get_model_file(
     model: str | Path,
     filename: str,
     revision: str | None = None,
+    *,
+    cache_dir: str | Path | None = None,
 ) -> Path | None:
     """Get a file from local model directory or download from remote repo.
 
@@ -116,6 +118,7 @@ def get_model_file(
         model: Local directory path or HuggingFace/ModelScope repo id.
         filename: Name of the file to retrieve (e.g., "config.json").
         revision: Optional revision (branch, tag, or commit hash) for remote repos.
+        cache_dir: Optional directory used to cache remote files.
 
     Returns:
         Path to the file if found, None otherwise.
@@ -135,6 +138,7 @@ def get_model_file(
                 model_id=str(model),
                 file_path=filename,
                 revision=revision,
+                cache_dir=cache_dir,
             )
             return Path(downloaded_path)
         else:
@@ -144,6 +148,7 @@ def get_model_file(
                 repo_id=str(model),
                 filename=filename,
                 revision=revision,
+                cache_dir=cache_dir,
             )
             return Path(downloaded_path)
     except Exception as e:
