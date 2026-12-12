@@ -552,8 +552,10 @@ def test_compile_and_apply_use_pd_mega_moe_mode(context, role, capacity, force_l
 
 @pytest.mark.parametrize(("experts", "topk"), [(384, 6), (128, 3)])
 @pytest.mark.parametrize("mx_source", ["dynamic", "native", "wrong_scale", "wrong_rows"])
-@pytest.mark.parametrize("force_eplb", [False, True])
-def test_mega_gate_writes_routing_directly_before_mega_moe(context, experts, topk, mx_source, force_eplb, monkeypatch):
+@pytest.mark.parametrize("peak_to_mean", [None, 1.0, 4.0])
+def test_mega_gate_writes_routing_directly_before_mega_moe(
+    context, experts, topk, mx_source, peak_to_mean, monkeypatch
+):
     from vllm_ascend.ops.fused_moe import force_eplb as balance
     from vllm_ascend.ops.fused_moe import routed_experts
 
@@ -573,7 +575,8 @@ def test_mega_gate_writes_routing_directly_before_mega_moe(context, experts, top
     )
     x = torch.ones((2, 256), dtype=torch.bfloat16)
     item.mix_placement = False
-    config.enable_force_eplb = force_eplb
+    config.enable_force_eplb = peak_to_mean is not None
+    config.force_eplb_peak_to_mean = peak_to_mean
     comm = SimpleNamespace(moe_config=SimpleNamespace(ep_size=8, ep_rank=0))
     monkeypatch.setattr(balance, "_EXTRA_CTX", SimpleNamespace(moe_comm_method=comm))
     item.layer_name = "mxfp8"
@@ -649,11 +652,14 @@ def test_mega_gate_writes_routing_directly_before_mega_moe(context, experts, top
     ids, weights = gate_call.kwargs["out"]
     assert ids.dtype == torch.int64 and ids.data_ptr() == adapter.buffer.topk_idx.data_ptr()
     assert weights.dtype == torch.float32 and weights.data_ptr() == adapter.buffer.topk_weights.data_ptr()
-    if force_eplb:
+    if peak_to_mean is None:
+        assert torch.all(ids == 1)
+    elif peak_to_mean == 1.0:
         slots = torch.arange(ids.numel()).reshape_as(ids)
         torch.testing.assert_close(ids, (slots % 8) * (experts // 8) + slots // 8)
     else:
-        assert torch.all(ids == 1)
+        assert (ids < experts // 8).sum().item() == round(ids.numel() * peak_to_mean / 8)
+        assert (ids.sort(dim=1).values.diff(dim=1) > 0).all()
     assert torch.all(weights == 0.5)
 
 

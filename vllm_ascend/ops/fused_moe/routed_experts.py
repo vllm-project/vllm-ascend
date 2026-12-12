@@ -564,8 +564,14 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             )
             topk_ids = torch.cat([topk_ids, shared_expert_ids], dim=1)
             topk_weights = torch.cat([topk_weights, shared_expert_weights], dim=1)
-        if get_ascend_config().enable_force_eplb:
-            topk_ids = get_force_eplb_topk(topk_ids, num_logical_experts)
+        ascend_config = get_ascend_config()
+        if ascend_config.enable_force_eplb:
+            topk_ids = get_force_eplb_topk(
+                topk_ids,
+                num_logical_experts,
+                peak_to_mean=ascend_config.force_eplb_peak_to_mean,
+                replicated_tokens=isinstance(_EXTRA_CTX.moe_comm_method, AllGatherCommImpl),
+            )
         elif enable_force_load_balance:
             random_matrix = torch.rand(
                 topk_ids.size(0),
