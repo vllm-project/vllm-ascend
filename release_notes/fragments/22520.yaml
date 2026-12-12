@@ -1,0 +1,13 @@
+pr: 22520
+entries:
+  - category: feature
+    text: >-
+      Added XPress speculative decoding on Ascend A3 for `Qwen/Qwen3-8B`
+      with the `UIUC-SSAIL/Qwen3-8B-XPress-b16` draft model.
+      To enable XPress (off by default), pass `--speculative-config
+      '{"method":"dflash","model":"/path/to/Qwen3-8B-XPress-b16","num_speculative_tokens":15,"draft_sample_method":"greedy"}'`
+      to `vllm serve`.
+      The b16 checkpoint requires greedy draft sampling and supports 1 to 15
+      draft tokens per step in eager mode and full decode graph mode (`FULL_DECODE_ONLY`).
+    model: Qwen3-8B
+    hardware: [A3]

@@ -20,7 +20,7 @@ vLLM Ascend follows upstream vLLM's **speculator-verifier** architecture for spe
 | [`eagle`](#eagle) | A matching EAGLE checkpoint |
 | [`eagle3`](#eagle-3) | A matching EAGLE-3 checkpoint |
 | [`mtp`](#mtp) | Multi-Token Prediction weights built into the target or supplied by a matching assistant checkpoint |
-| [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [LiLiCorr](#lilicorr), or [DSpine](#dspine) checkpoint |
+| [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [LiLiCorr](#lilicorr), [DSpine](#dspine), or [XPress](#xpress) checkpoint |
 | [`dspark`](#dspark) | A matching DSpark checkpoint |
 | [`draft_model`](#standalone-draft-model) | A compatible standalone draft LLM with the same vocabulary size |
 | [`extract_hidden_states`](#hidden-state-extraction) | Target hidden states for draft-model training |
@@ -417,6 +417,33 @@ refinement projections in ND format. Fine-grained LM head TP, PCP vocabulary
 weight sharding, QuaRot targets, FP64 Gumbel sampling and batch-sharded draft
 logits are unsupported. The DFlash restrictions on pipeline and context
 parallelism also apply.
+
+##### XPress
+
+To serve Qwen3-8B on Ascend A3, pass the target checkpoint to `vllm serve`
+and the matching Qwen3-8B-XPress-b16 draft checkpoint to `speculative_config.model`.
+Use `"method": "dflash"`. vLLM selects XPress from the draft checkpoint's architecture.
+
+```shell
+vllm serve /path/to/Qwen3-8B \
+  --dtype bfloat16 \
+  --max-model-len 8192 \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --speculative-config '{
+    "method": "dflash",
+    "model": "/path/to/Qwen3-8B-XPress-b16",
+    "num_speculative_tokens": 15,
+    "draft_sample_method": "greedy",
+    "enforce_eager": false,
+    "enable_adaptive_verification": true
+  }'
+```
+
+- **Draft length.** The b16 checkpoint supports 1 to 15 speculative tokens, including shorter settings such as 3 or 7. Slot 0 holds the verified anchor. Set `num_speculative_tokens` below both `block_size` and `xpress_block_size` in the draft checkpoint.
+- **Draft sampling.** Set `draft_sample_method` to `greedy`. Draft checkpoints must use the fill-in layout (`sample_from_anchor=false`).
+- **Parallelism.** Prefill context parallelism (PCP) requires upstream vLLM's replicated DFlash draft support, which is unavailable in vLLM 0.34.0. On supported revisions, enable PCP via `--prefill-context-parallel-size` with DCP set to 1 and adaptive verification disabled. Each PCP rank runs a replicated draft eagerly. Fine-grained LM head TP is unsupported. Keep `finegrained_tp_config.lmhead_tensor_parallel_size` at its default of `1`.
+- **Graph mode.** XPress supports full decode ACLGraphs as shown above. Draft capture requires a draft attention backend that supports full graph capture for uniform decode batches.
+- **Adaptive verification.** Set `enable_adaptive_verification` to `true` to let the verifier choose a draft length per request using the final refinement logits. `enable_adaptive_verification` and `use_local_argmax_reduction` cannot both be `true`.
 
 #### DSpark
 

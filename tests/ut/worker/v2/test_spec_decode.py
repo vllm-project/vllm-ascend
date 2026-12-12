@@ -364,50 +364,24 @@ def test_init_speculator_main_rejects_none_speculator_class():
         init_speculator(config, torch.device("cpu"))
 
 
-def test_init_speculator_main_actual_native_config_xpress_rejected_vs_dflash(monkeypatch):
-    """Real XPressSpeculatorConfig (method='dflash') rejects XPress explicitly instead of generic DFlash."""
-    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
-    from vllm.v1.worker.gpu.spec_decode.xpress.config import XPressSpeculatorConfig
-
-    assert issubclass(XPressSpeculatorConfig, DFlashSpeculatorConfig)
-    assert XPressSpeculatorConfig.base_method == "dflash"
-
-    dflash_ctor = _mock_speculator_module(
-        monkeypatch,
-        "vllm_ascend.worker.v2.spec_decode.dflash.speculator",
-        "AscendDFlashSpeculator",
-    )
+@pytest.mark.parametrize(
+    ("config_class", "module", "name"),
+    [
+        ("vllm.v1.worker.gpu.spec_decode.xpress.config.XPressSpeculatorConfig", "xpress", "AscendXPressSpeculator"),
+        (None, "dflash", "AscendDFlashSpeculator"),
+    ],
+)
+def test_init_speculator_main_native_dflash_dispatch(monkeypatch, config_class, module, name):
+    spec = object.__new__(SpeculativeConfig)
+    spec.method = "dflash"
+    spec.custom_method = None
+    spec.enforce_eager = False
+    spec.draft_model_config = cast(Any, SimpleNamespace(speculator_config_class=config_class))
+    config = SimpleNamespace(speculative_config=spec)
     device = torch.device("cpu")
-
-    xpress_spec = object.__new__(SpeculativeConfig)
-    xpress_spec.method = "dflash"
-    xpress_spec.custom_method = None
-    xpress_spec.enforce_eager = False
-    xpress_spec.draft_model_config = cast(
-        Any,
-        SimpleNamespace(speculator_config_class="vllm.v1.worker.gpu.spec_decode.xpress.config.XPressSpeculatorConfig"),
-    )
-    assert isinstance(xpress_spec.speculator_config, XPressSpeculatorConfig)
-    expected_xpress_cls = "vllm.v1.worker.gpu.spec_decode.xpress.speculator.XPressSpeculator"
-    assert xpress_spec.speculator_config.speculator_class == expected_xpress_cls
-
-    with pytest.raises(NotImplementedError) as exc_info:
-        init_speculator(SimpleNamespace(speculative_config=xpress_spec), device)
-
-    assert expected_xpress_cls in str(exc_info.value)
-    assert "dflash is not supported yet" not in str(exc_info.value)
-    dflash_ctor.assert_not_called()
-
-    dflash_spec = object.__new__(SpeculativeConfig)
-    dflash_spec.method = "dflash"
-    dflash_spec.custom_method = None
-    dflash_spec.enforce_eager = False
-    dflash_spec.draft_model_config = cast(Any, SimpleNamespace(speculator_config_class=None))
-    assert type(dflash_spec.speculator_config) is DFlashSpeculatorConfig
-
-    dflash_cfg = SimpleNamespace(speculative_config=dflash_spec)
-    assert init_speculator(dflash_cfg, device) is dflash_ctor.return_value
-    dflash_ctor.assert_called_once_with(dflash_cfg, device)
+    ctor = _mock_speculator_module(monkeypatch, f"vllm_ascend.worker.v2.spec_decode.{module}.speculator", name)
+    assert init_speculator(config, device) is ctor.return_value
+    ctor.assert_called_once_with(config, device)
 
 
 @pytest.fixture

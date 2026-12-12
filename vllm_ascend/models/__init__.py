@@ -92,6 +92,8 @@ def register_model():
         "Qwen3OmniDSparkModel",
         "vllm_ascend.models.qwen3_dspark:AscendQwen3DSparkForCausalLM",
     )
+    for architecture in ("Qwen3XPressModel", "DFlashQwen3XPressModel"):
+        ModelRegistry.register_model(architecture, "vllm_ascend.models.qwen3_xpress:AscendQwen3XPressForCausalLM")
     ModelRegistry.register_model(
         "DFlash2DraftModel",
         "vllm_ascend.models.qwen3_dflash2:DFlash2Qwen3ForCausalLM",

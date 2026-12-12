@@ -42,7 +42,8 @@ from vllm_ascend.utils import vllm_version_is
 # device-function swap that used to be a manual lane (device functions
 # register as raw kernels -- swapped in directly, never wrapped).
 # MRV2 suffix decoding adds four launch adapters.
-EXPECTED_OVERRIDE_COUNT = 27
+# XPress adds two host wrappers when the installed upstream provides the package.
+EXPECTED_NON_XPRESS_COUNT = 27
 
 
 def _resolve(key: str):
@@ -86,7 +87,23 @@ def test_impl_is_callable(key):
 
 
 def test_table_covers_the_retired_patch():
-    assert len(TRITON_KERNEL_OVERRIDES) == EXPECTED_OVERRIDE_COUNT
+    assert sum(".xpress." not in key for key in TRITON_KERNEL_OVERRIDES) == EXPECTED_NON_XPRESS_COUNT
+
+
+def test_xpress_overrides_target_both_wrappers():
+    kernels = pytest.importorskip("vllm.v1.worker.gpu.spec_decode.xpress.kernels")
+    from vllm_ascend.ops.triton.spec_decode.fused_add_argmax_to_blk import fused_add_argmax_to_blk
+    from vllm_ascend.ops.triton.spec_decode.xpress_latent_pass import xpress_latent_pass
+
+    for wrapper in (xpress_latent_pass, fused_add_argmax_to_blk):
+        assert TRITON_KERNEL_OVERRIDES[f"{kernels.__name__}.{wrapper.__name__}"] is wrapper
+
+
+def test_xpress_overrides_absent_on_older_vllm(monkeypatch):
+    import vllm_ascend.triton_kernel_overrides as overrides
+
+    monkeypatch.setattr(overrides, "find_spec", lambda name: None)
+    assert overrides._xpress_kernel_overrides() == {}
 
 
 def test_register_triton_kernels_hands_over_the_whole_table(monkeypatch):

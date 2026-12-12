@@ -74,6 +74,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from importlib.util import find_spec
 from typing import Any
 
 from vllm_ascend.logger import init_logger_ascend
@@ -96,10 +97,12 @@ from vllm_ascend.ops.triton.sample.thinking_budget import (
     _load_effective_token_ascend,
     _update_committed_marker_cache_kernel_ascend,
 )
+from vllm_ascend.ops.triton.spec_decode.fused_add_argmax_to_blk import fused_add_argmax_to_blk
 from vllm_ascend.ops.triton.spec_decode.suffix_corpus import launch_suffix_ingest
 from vllm_ascend.ops.triton.spec_decode.suffix_finalize import launch_suffix_finalize
 from vllm_ascend.ops.triton.spec_decode.suffix_local_scan import launch_suffix_local_scan
 from vllm_ascend.ops.triton.spec_decode.suffix_observe import launch_suffix_observe
+from vllm_ascend.ops.triton.spec_decode.xpress_latent_pass import xpress_latent_pass
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
 from vllm_ascend.worker.v2.sample.bad_words import apply_bad_words
@@ -120,7 +123,25 @@ from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import (
 # startup) attaches the console handler that makes these logs visible.
 logger = init_logger_ascend(__name__)
 
+
+def _xpress_kernel_overrides() -> dict[str, Callable[..., Any]]:
+    # Older vLLM releases lack the XPress package; their workers must not
+    # ask the dispatcher to resolve these names, even for unrelated models.
+    if find_spec("vllm.v1.worker.gpu.spec_decode.xpress") is None:
+        return {}
+    # Qwen3 XPressRefinerHead calls these wrappers through the kernels module.
+    # TODO: Remove the latent override when upstream fits Ascend on-chip memory
+    # and honors the checkpoint mixer stride for short speculative blocks.
+    # TODO: Remove the full-vocab override when upstream matches PyTorch
+    # rounding, first-NaN and first-index tie semantics on Ascend.
+    return {
+        "vllm.v1.worker.gpu.spec_decode.xpress.kernels.xpress_latent_pass": xpress_latent_pass,
+        "vllm.v1.worker.gpu.spec_decode.xpress.kernels.fused_add_argmax_to_blk": fused_add_argmax_to_blk,
+    }
+
+
 TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
+    **_xpress_kernel_overrides(),
     # ---- vllm.v1.worker.gpu.sample.* host wrappers ------------------------
     # gumbel_sample is defined in gumbel.py; the eagle / spec-decode base /
     # dspark speculators and the sampler only from-import it. The identity
