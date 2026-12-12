@@ -8,6 +8,10 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_QUANT_MAX,
     INT8_C8_SCALE_MIN,
 )
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
+    GBSA_PAGE_SIZE,
+    resolve_qsa_kv_layout,
+)
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 _INT8_VALUE_MIN = -128.0
@@ -123,34 +127,45 @@ def store_qsa_c8_kv_rows(
     values: torch.Tensor,
     v_scale: torch.Tensor,
 ) -> None:
-    """Fuse dynamic INT8 K (with FP32 scale) and static per-channel INT8 V cache writes."""
+    """Fuse dynamic INT8 K (with FP32 scale) and static per-channel INT8 V cache writes (NHD or HND)."""
     slots = slots.reshape(-1)
     updates = min(slots.shape[0], keys.shape[0])
     if not updates:
         return
-    if key_scales.ndim == 4 and key_scales.shape[-1] == 1:
-        key_scales = key_scales.squeeze(-1)
-    scales_view = key_scales.transpose(1, 2)
+    heads, layout_kv = resolve_qsa_kv_layout(key_cache)
+    if layout_kv == "PA_BNBD":
+        kc_page_stride, kc_head_stride, kc_token_stride = key_cache.stride()[:3]
+        vc_page_stride, vc_head_stride, vc_token_stride = value_cache.stride()[:3]
+    else:
+        kc_page_stride, kc_token_stride, kc_head_stride = key_cache.stride()[:3]
+        vc_page_stride, vc_token_stride, vc_head_stride = value_cache.stride()[:3]
+    ks_page_stride, ks_head_stride, ks_token_stride = key_scales.stride()[:3]
     dim = key_cache.shape[-1]
     block = triton.next_power_of_2(dim)
-    cores = min(updates * keys.shape[1], get_vectorcore_num())
+    cores = min(updates * heads, get_vectorcore_num())
     _store_c8_kv_rows[(cores,)](
         keys,
         values,
         slots,
         key_cache,
         value_cache,
-        scales_view,
+        key_scales,
         v_scale,
         *keys.stride(),
         *values.stride(),
-        *key_cache.stride()[:3],
-        *value_cache.stride()[:3],
-        *scales_view.stride(),
+        kc_page_stride,
+        kc_token_stride,
+        kc_head_stride,
+        vc_page_stride,
+        vc_token_stride,
+        vc_head_stride,
+        ks_page_stride,
+        ks_token_stride,
+        ks_head_stride,
         updates,
-        key_cache.shape[0] * key_cache.shape[1],
-        PAGE=key_cache.shape[1],
-        HEADS=key_cache.shape[2],
+        key_cache.shape[0] * GBSA_PAGE_SIZE,
+        PAGE=GBSA_PAGE_SIZE,
+        HEADS=heads,
         DIM=dim,
         BLOCK=block,
         EVEN_DIM=dim == block,

@@ -44,12 +44,15 @@ def _dense_ref(query, kc, vc, ks, table, lengths, v_scale):
     cq, sq = quantize_qsa_rows(query.cpu())
     q = cq.float() * sq.unsqueeze(-1)
     kc_c, vc_c, ks_c = kc.cpu(), vc.cpu(), ks.squeeze(-1).cpu().transpose(1, 2)
+    if kc_c.shape[2] == 128:
+        kc_c, vc_c = kc_c.transpose(1, 2), vc_c.transpose(1, 2)
+    repeat = query.shape[1] // kc_c.shape[2]
     out = torch.zeros_like(q)
     for row, length in enumerate(lengths):
         tok = torch.arange(length)
         page = table[row, tok // 128].long().cpu()
-        keys = (kc_c[page, tok % 128].float() * ks_c[page, tok % 128].unsqueeze(-1)).repeat_interleave(4, 1)
-        vals = (vc_c[page, tok % 128].float() * v_scale.cpu()).repeat_interleave(4, 1)
+        keys = (kc_c[page, tok % 128].float() * ks_c[page, tok % 128].unsqueeze(-1)).repeat_interleave(repeat, 1)
+        vals = (vc_c[page, tok % 128].float() * v_scale.cpu()).repeat_interleave(repeat, 1)
         score = torch.einsum("hd,shd->hs", q[row], keys) / query.shape[-1] ** 0.5
         exp = (score - score.amax(-1, keepdim=True)).exp()
         out[row] = torch.einsum("hs,shd->hd", (exp * 127).round() / 127, vals) / exp.sum(-1, keepdim=True)
@@ -122,14 +125,16 @@ def test_store_indexer_rows_across_pages():
     torch.testing.assert_close(actual.cpu(), cache, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("is_hnd", [False, True])
 @torch.inference_mode()
-def test_store_kv_rows_across_pages():
+def test_store_kv_rows_across_pages(is_hnd):
     init_device_properties_triton()
     keys = torch.randn(4, 2, 128, dtype=torch.bfloat16)
     values = torch.randn_like(keys)
     v_scale = torch.linspace(0.01, 0.04, 256).view(2, 128)
     slots = torch.tensor([-1, 127, 128, 256])
-    cache = torch.zeros(2, 2, 128, 2, 128, dtype=torch.int8)
+    page_shape = (2, 128, 128) if is_hnd else (128, 2, 128)
+    cache = torch.zeros(2, 2, *page_shape, dtype=torch.int8)
     scales = torch.zeros(2, 2, 128)
     actual, actual_scales = cache.npu(), scales.npu()
     store_qsa_c8_kv_rows(
@@ -138,29 +143,37 @@ def test_store_kv_rows_across_pages():
     k_codes, k_scales = quantize_qsa_rows(keys[1:3].npu())
     v_codes = quantize_qsa_values(values[1:3].npu(), v_scale.npu())
     for row, (page, offset) in enumerate(((0, 127), (1, 0))):
-        cache[page, 0, offset] = k_codes[row].cpu()
-        cache[page, 1, offset] = v_codes[row].cpu()
+        if is_hnd:
+            cache[page, 0, :, offset] = k_codes[row].cpu()
+            cache[page, 1, :, offset] = v_codes[row].cpu()
+        else:
+            cache[page, 0, offset] = k_codes[row].cpu()
+            cache[page, 1, offset] = v_codes[row].cpu()
         scales[page, :, offset] = k_scales[row].cpu()
     torch.testing.assert_close(actual.cpu(), cache, rtol=0, atol=0)
     torch.testing.assert_close(actual_scales.cpu(), scales, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(("kv_heads", "is_hnd"), [(1, False), (2, True)])
 @torch.inference_mode()
-def test_qwen4_exp_c8_end_to_end():
+def test_qwen4_exp_c8_end_to_end(kv_heads, is_hnd):
     init_device_properties_triton()
     torch.manual_seed(2)
     rows, dim = 2, 256
 
     # 1. Strided INT8 KV store + fused/unfused indexer C8 store
-    backing = torch.zeros(4, 2, 128, 1, dim, dtype=torch.int8, device="npu")
+    page_axes = (kv_heads, 128) if is_hnd else (128, kv_heads)
+    backing = torch.zeros(4, 2, *page_axes, dim, dtype=torch.int8, device="npu")
     kc, vc = backing[:, 0], backing[:, 1]
-    ks = torch.empty(4, 1, 128, 1, dtype=torch.float32, device="npu")
-    v_scale, p_scale = torch.rand(1, dim, device="npu") * 0.01 + 0.01, torch.tensor([127.0], device="npu")
-    k_in = torch.randn(512, 1, dim, dtype=torch.bfloat16, device="npu")
-    v_in = torch.randn(512, 1, dim, dtype=torch.bfloat16, device="npu")
+    ks = torch.empty(4, kv_heads, 128, 1, dtype=torch.float32, device="npu")
+    v_scale, p_scale = torch.rand(kv_heads, dim, device="npu") * 0.01 + 0.01, torch.tensor([127.0], device="npu")
+    k_in = torch.randn(512, kv_heads, dim, dtype=torch.bfloat16, device="npu")
+    v_in = torch.randn(512, kv_heads, dim, dtype=torch.bfloat16, device="npu")
     store_qsa_c8_kv_rows(kc, vc, ks, torch.arange(512, device="npu"), k_in, v_in, v_scale)
-    torch.testing.assert_close(kc[0, 0].cpu(), quantize_qsa_rows(k_in[:1])[0][0].cpu(), rtol=0, atol=0)
-    torch.testing.assert_close(vc[0, 0].cpu(), quantize_qsa_values(v_in[:1], v_scale)[0].cpu(), rtol=0, atol=0)
+    first_kc = kc[0, :, 0] if is_hnd else kc[0, 0]
+    first_vc = vc[0, :, 0] if is_hnd else vc[0, 0]
+    torch.testing.assert_close(first_kc.cpu(), quantize_qsa_rows(k_in[:1])[0][0].cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(first_vc.cpu(), quantize_qsa_values(v_in[:1], v_scale)[0].cpu(), rtol=0, atol=0)
 
     fused, unfused = (
         torch.zeros((1, 32, 1, 132), dtype=torch.int8, device="npu"),
@@ -232,6 +245,23 @@ def test_qwen4_exp_c8_end_to_end():
     torch.testing.assert_close(
         out.float().cpu(), _dense_ref(query, kc, vc, ks, table, init_lens, v_scale), rtol=2e-2, atol=2e-2
     )
+    if is_hnd:
+        nhd_out = torch.empty_like(output)
+        qsa_int8_c8_attention(
+            query,
+            kc.transpose(1, 2).contiguous(),
+            vc.transpose(1, 2).contiguous(),
+            compact,
+            table,
+            reqs,
+            positions,
+            lengths,
+            nhd_out,
+            v_scale,
+            p_scale,
+            key_scales=ks,
+        )
+        torch.testing.assert_close(out, nhd_out, rtol=0, atol=0)
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         qsa_int8_c8_attention(
@@ -255,7 +285,13 @@ def test_qwen4_exp_c8_end_to_end():
         v_scale=v_scale,
         restore_indices=torch.tensor([2, -1, 0], dtype=torch.int32, device="npu"),
     )
-    exp_k0 = (kc[3].float() * ks[3, :, :, 0].transpose(0, 1).unsqueeze(-1)).bfloat16()
-    torch.testing.assert_close(part_k[0], exp_k0, rtol=0, atol=0)
-    torch.testing.assert_close(part_k[1, 0], cur_k[0], rtol=0, atol=0)
-    assert not part_k[1, 1:].any()
+    if is_hnd:
+        exp_k0 = (kc[3].float() * ks[3]).bfloat16()
+        torch.testing.assert_close(part_k[0], exp_k0, rtol=0, atol=0)
+        torch.testing.assert_close(part_k[1, :, 0], cur_k[0], rtol=0, atol=0)
+        assert not part_k[1, :, 1:].any()
+    else:
+        exp_k0 = (kc[3].float() * ks[3, :, :, 0].transpose(0, 1).unsqueeze(-1)).bfloat16()
+        torch.testing.assert_close(part_k[0], exp_k0, rtol=0, atol=0)
+        torch.testing.assert_close(part_k[1, 0], cur_k[0], rtol=0, atol=0)
+        assert not part_k[1, 1:].any()

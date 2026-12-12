@@ -51,6 +51,37 @@ def test_mxfp8_operator_attributes(gbsa_ops, heads, hnd):
         assert op.call_args.kwargs["mask_mode"] == 1
 
 
+@pytest.mark.parametrize(("heads", "hnd"), [(1, False), (1, True), (2, False), (2, True)])
+def test_int8_operator_attributes(gbsa_ops, monkeypatch, heads, hnd):
+    monkeypatch.setattr(
+        gbsa,
+        "quantize_qsa_query",
+        lambda q: (torch.zeros_like(q, dtype=torch.int8), torch.ones(q.shape[:2], dtype=torch.float32)),
+    )
+    query = torch.zeros(1, 4, 256, dtype=torch.bfloat16)
+    axes = (heads, 128) if hnd else (128, heads)
+    keys = torch.zeros(2, *axes, 256, dtype=torch.int8)
+    gbsa.qsa_gbsa_attention(
+        query,
+        keys,
+        keys,
+        torch.tensor([[0, -1, -1, -1]], dtype=torch.int32),
+        torch.tensor([[0, 1]], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([3], dtype=torch.int32),
+        torch.tensor([4], dtype=torch.int32),
+        torch.empty_like(query),
+        k_scale=torch.ones(2, heads, 128, 1, dtype=torch.float32),
+        v_scale=torch.ones(heads, 256, dtype=torch.float32),
+        p_scale=torch.tensor([127.0], dtype=torch.float32),
+    )
+    for op in gbsa_ops:
+        op.assert_called_once()
+        assert op.call_args.kwargs["layout_kv"] == ("PA_BNBD" if hnd else "PA_BBND")
+        assert op.call_args.kwargs["quant_mode"] == 7
+        assert op.call_args.kwargs["mask_mode"] == 1
+
+
 @pytest.mark.parametrize("group_ids", [(0, 1), (31, 32), (95, 96)])
 @pytest.mark.parametrize("storage_page_size", [128, 384, 768])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

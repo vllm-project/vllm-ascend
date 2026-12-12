@@ -50,10 +50,10 @@ tokens. Let `P` count physical pages, `R` requests, `C` block-table columns,
 
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
-| `cache` | Input | Four MXFP8 tensors or three INT8 tensors | MXFP8: E4M3 K/V `[P, 128, H, D]`, uint8 K scales `[P, 128, H, D/32]` and V scales `[P, 2, H, 2D]`; INT8: INT8 K/V `[P, 128, H, D]` and FP32 K scales `[P, H, 128, 1]` (with `v_scale` `[H, D]` keyword argument) |
+| `cache` | Input | Four MXFP8 tensors or three INT8 tensors | MXFP8: E4M3 K/V `[P, 128, H, D]`, uint8 K scales `[P, 128, H, D/32]` and V scales `[P, 2, H, 2D]`; INT8: INT8 K/V `[P, 128, H, D]` (or `[P, H, 128, D]` under HND) and FP32 K scales `[P, H, 128, 1]` (with `v_scale` `[H, D]` keyword argument) |
 | `current_kv` | Input | Two BF16 tensors `[N, H, D]` | Current K/V before cache quantization. Row and channel strides may differ between tensors. |
 | `pages`, `destinations`, `restore_indices` | Input | Contiguous integer vectors | Mapping from the planner. The bounded single-request path also permits padded entries. |
-| Returned K/V | Output | Two contiguous BF16 tensors `[max(M, 1), 128, H, D]` | Temporary storage owned by this call |
+| Returned K/V | Output | Two contiguous BF16 tensors `[max(M, 1), 128, H, D]` (NHD) or `[max(M, 1), H, 128, D]` (HND) | Temporary storage owned by this call |
 
 For MXFP8, restore channel `d` of K by multiplying the E4M3 payload by the E8M0
 scale at `d // 32` for that token. Restore V using the first copy of the
@@ -61,10 +61,10 @@ static scale at channel `d`. Multiplication uses FP32 before conversion to
 BF16. Four programs per KV head restore a page in tiles of 32 tokens.
 
 For INT8 C8, `_restore_int8_pages` restores K by multiplying the INT8 payload
-`[P, 128, H, D]` by the per-token FP32 K scale `[P, H, 128, 1]` and restores V
-by multiplying the INT8 payload by the calibrated per-channel FP32 `v_scale`
-`[H, D]` in FP32 before converting to BF16, processing 64-token tiles per KV
-head (`_RESTORE_INT8_ROWS = 64`).
+(`[P, 128, H, D]` in NHD or `[P, H, 128, D]` in HND) by the per-token FP32 K
+scale `[P, H, 128, 1]` and restores V by multiplying the INT8 payload by the
+calibrated per-channel FP32 `v_scale` `[H, D]` in FP32 before converting to
+BF16, processing 64-token tiles per KV head (`_RESTORE_INT8_ROWS = 64`).
 
 In both formats, `_scatter_current` runs a vector-core-bounded persistent loop
 that copies each current BF16 row to its nonnegative destination within
@@ -75,10 +75,11 @@ can be consumed. An empty page list returns a single zero page for each output.
 
 - `H` is the local KV head count and `D = 256`. The table shows NHD.
   For MXFP8, HND swaps the two axes after the page axis for all four cache
-  tensors and both restored outputs. INT8 C8 K/V pages and restored outputs are
-  NHD-only (`[P, 128, H, D]`, with 4D HND FP32 K scales `[P, H, 128, 1]`).
-  Current rows stay token-major. K and V share the same page stride and each
-  page is internally contiguous. Scale views are dense per page.
+  tensors and both restored outputs. For INT8 C8, HND likewise swaps the two
+  axes after the page axis for K/V pages and both restored outputs
+  (`[P, H, 128, D]`), while 4D FP32 K scales stay head-major `[P, H, 128, 1]`
+  in both layouts. Current rows stay token-major. K and V share the same page
+  stride and each page is internally contiguous. Scale views are dense per page.
 - The planner can use request pages when `N * G >= 16384` and either the
   table has at most 4,096 entries or the CPU bound covers at most 32,768
   active logical pages. A dense request plan can also select this path

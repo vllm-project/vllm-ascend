@@ -163,23 +163,34 @@ def test_qsa_store_cache_rows_passes_1d_grid_and_strides(monkeypatch, is_hnd: bo
     assert launched["kwargs"]["WIDTH"] == 64
 
 
-def test_reshape_kv_cache_v2_uses_connector_resolved_hnd_without_env_override(monkeypatch) -> None:
+@pytest.mark.parametrize("use_int8_c8", [False, True])
+def test_reshape_kv_cache_v2_uses_connector_resolved_hnd_without_env_override(monkeypatch, use_int8_c8: bool) -> None:
     from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, KVCacheGroupSpec
-    from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
+    from vllm_ascend.models.qwen4_exp.cache_config import QSAInt8C8Spec, get_qwen4_exp_kv_cache_config
     from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
     # Ensure no environment override requests HND.
     monkeypatch.setattr(cache_config.envs_vllm, "VLLM_KV_CACHE_LAYOUT", "NHD")
 
-    main_spec = FullAttentionSpec(
-        block_size=256,
-        num_kv_heads=2,
-        head_size=64,
-        head_size_v=64,
-        dtype=torch.bfloat16,
+    main_spec = (
+        QSAInt8C8Spec(
+            block_size=256,
+            num_kv_heads=2,
+            head_size=64,
+            head_size_v=64,
+            dtype=torch.int8,
+        )
+        if use_int8_c8
+        else FullAttentionSpec(
+            block_size=256,
+            num_kv_heads=2,
+            head_size=64,
+            head_size_v=64,
+            dtype=torch.bfloat16,
+        )
     )
     raw_spec = CircularBufferSpec(
         block_size=8,
@@ -245,10 +256,13 @@ def test_reshape_kv_cache_v2_uses_connector_resolved_hnd_without_env_override(mo
     caches = attn_utils_v2._reshape_kv_cache_v2(groups, raw, "auto", block_sizes, {}, kv_cache_config)
 
     qsa_layer = "language_model.model.layers.3.self_attn.attn"
-    key_cache, value_cache = caches[qsa_layer]
+    bound = caches[qsa_layer]
     expected_pages = kv_cache_config.num_blocks * (main_spec.block_size // 128)
-    assert tuple(key_cache.shape) == (expected_pages, 2, 128, main_spec.head_size)
-    assert tuple(value_cache.shape) == (expected_pages, 2, 128, main_spec.head_size_v)
+    assert tuple(bound[0].shape) == (expected_pages, 2, 128, main_spec.head_size)
+    assert tuple(bound[1].shape) == (expected_pages, 2, 128, main_spec.head_size_v)
+    if use_int8_c8:
+        assert len(bound) == 3
+        assert tuple(bound[2].shape) == (expected_pages, 2, 128, 1)
 
 
 def test_use_hnd_kv_cache_layout_reads_resolved_vllm_config_without_env(monkeypatch) -> None:
@@ -263,3 +277,41 @@ def test_use_hnd_kv_cache_layout_reads_resolved_vllm_config_without_env(monkeypa
     )
     monkeypatch.setattr(cache_config, "get_current_vllm_config_or_none", lambda: resolved_cfg)
     assert cache_config.use_hnd_kv_cache_layout() is True
+
+
+@pytest.mark.parametrize(
+    ("layout", "expected_shape"),
+    [
+        ("NHD", (6, 128, 2, 256)),
+        ("HND", (6, 2, 128, 256)),
+        ("BLHNC", (6, 2, 128, 256)),
+    ],
+)
+def test_make_qsa_int8_c8_kernel_page_cache_respects_kv_layout(layout: str, expected_shape: tuple[int, ...]) -> None:
+    spec = cache_config.QSAInt8C8Spec(
+        block_size=256,
+        num_kv_heads=2,
+        head_size=256,
+        head_size_v=256,
+        dtype=torch.int8,
+    )
+    page_stride = 2 * 128 * 2 * 256 + 128 * 2 * 4
+    block_stride = 2 * page_stride
+    backing = torch.zeros(3 * block_stride, dtype=torch.int8)
+
+    key, value, key_scales = cache_config.make_qsa_int8_c8_kernel_page_cache(
+        backing,
+        spec=spec,
+        num_blocks=3,
+        storage_offset=0,
+        block_stride=block_stride,
+        kernel_block_size=128,
+        kv_cache_layout=layout,
+    )
+
+    assert tuple(key.shape) == expected_shape
+    assert tuple(value.shape) == expected_shape
+    assert tuple(key_scales.shape) == (6, 2, 128, 1)
+    assert key.stride(0) == page_stride
+    assert value.stride(0) == page_stride
+    assert key_scales.stride(0) == page_stride // 4
