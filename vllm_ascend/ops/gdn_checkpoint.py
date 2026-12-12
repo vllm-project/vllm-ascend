@@ -57,6 +57,12 @@ def initialize_gdn_checkpoints(layer) -> None:
     layer._checkpoint_exporter = MambaPrefillCheckpointExporter(state_len=layer.conv_kernel_size - 1)
 
 
+def uses_gdn_checkpoint_prefill(layer) -> bool:
+    # _exports_checkpoints is resolved once all layers are built. The scheduler
+    # may split prefills even when this individual layer advertises capability.
+    return getattr(layer, "_ascend_internal_checkpoint_enabled", False) and layer._exports_checkpoints
+
+
 def ensure_gdn_checkpoint_workspace(layer, tensor):
     if getattr(layer, "_exports_checkpoints", False) and layer._ascend_checkpoint_workspace is None:
         # Allocate during the profiling forward, including when its metadata is
