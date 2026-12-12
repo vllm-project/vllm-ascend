@@ -3,6 +3,7 @@
 """Optional CATLASS entry points over the shared HY4 attention implementation."""
 
 import torch
+from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention as TargetAttention
@@ -10,8 +11,24 @@ from vllm_ascend.models.hy_v4_flash.attention_backend import FlashAttentionBacke
 from vllm_ascend.models.hy_v4_flash.attention_backend import _SparsePrefillAttention
 from vllm_ascend.ops.catlass.hy_v4_flash import sparse_catlass
 from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass_decode import attend as attend_decode
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod, resolve_block_scales
+from vllm_ascend.utils import maybe_trans_nz
 
 logger = init_logger_ascend(__name__)
+
+
+class _DenseQueryProjection(AscendFp8BlockLinearMethod):
+    def process_weights_after_loading(self, layer):
+        # Preserve HY4 layer 1's BF16 query projection without changing the
+        # shared block-FP8 backend's MXFP8 conversion policy for other models.
+        weight = resolve_block_scales(
+            layer.weight.data, layer.weight_scale_inv.data, self.block_n, self.block_k, self.model_dtype
+        )
+        del layer.weight_scale_inv
+        self.use_mxfp8 = False
+        replace_parameter(layer, "weight", weight)
+        layer.weight.data = maybe_trans_nz(layer.weight.data)
 
 
 class CatlassPrefillAttention(_SparsePrefillAttention):
@@ -56,6 +73,11 @@ class AscendHYV4FlashAttention(TargetAttention):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._short_indexpool_capture = False
+        method = self.q_b_proj.quant_method
+        if getattr(self.q_b_proj, "keep_block_fp8_weight_dense", False) and isinstance(method, AscendLinearMethod):
+            scheme = method.quant_method
+            if isinstance(scheme, AscendFp8BlockLinearMethod):
+                method.quant_method = _DenseQueryProjection((scheme.block_n, scheme.block_k))
 
     def attend_paged_c8(self, query, cache, table, block_size, selected, seq_lens):
         return attend_decode(query, cache, table, block_size, selected, seq_lens, self.learnable_sink_param, self.scale)

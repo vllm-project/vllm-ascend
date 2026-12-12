@@ -48,8 +48,6 @@ from ..base import (
 )
 from ..registry import register_scheme
 
-MAX_SWIGLU_MX_QUANT_GROUPS = 256
-
 
 # Select checkpoint parameter names for packed compressed-tensors weights.
 def _use_compressed_tensors_mxfp4_weight_names() -> bool:
@@ -234,13 +232,6 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         require_mx_weight_format(WeightFormat.MXFP4)
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
-        self.fused_clamped_silu = False
-        model_config = getattr(vllm_config, "model_config", None)
-        text_config = getattr(model_config, "hf_text_config", None)
-        if self.group_size == 32 and getattr(text_config, "model_type", None) == "hy_v4_flash":
-            from vllm_ascend.models.hy_v4_flash.config import uses_prefill_ops
-
-            self.fused_clamped_silu = uses_prefill_ops(vllm_config)
         # Stored on scheme because supports_fused_activation(activation) does not receive layer.
         self._swiglu_oai_weight_ready = False
 
@@ -424,41 +415,7 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
             layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(1, 2)
 
-    def _apply_clamped_silu_quant(self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor):
-        if (
-            mlp_compute_input.group_list_type not in (0, 1)
-            or mlp_compute_input.group_list.shape[0] > MAX_SWIGLU_MX_QUANT_GROUPS
-        ):
-            from vllm_ascend.ops.fused_moe.moe_mlp import _unified_apply_activation
-
-            activated = _unified_apply_activation(mlp_compute_input, hidden_states, self)
-            return self.apply_act_quant(mlp_compute_input, activated)
-
-        # Mode 2 clamps the contiguous gate and up halves before SiLU.
-        # Group mode 0 expects token counts, matching vLLM's group list type 1.
-        hidden_states, out_scale = torch_npu.npu_swiglu_mx_quant(
-            hidden_states,
-            group_index=cumsum_group_list(mlp_compute_input.group_list, mlp_compute_input.group_list_type, 1),
-            group_mode=0,
-            activate_left=True,
-            dst_type=self.act_quant_type,
-            scale_alg=0,
-            swiglu_mode=2,
-            clamp_limit=mlp_compute_input.swiglu_limit,
-            glu_alpha=1.0,
-            glu_bias=0.0,
-        )
-        return hidden_states, maybe_normalize_mxfp_scale_layout(out_scale)
-
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
-        if (
-            self.fused_clamped_silu
-            and mlp_compute_input.activation == MoEActivation.SILU
-            and mlp_compute_input.swiglu_limit > 0
-        ):
-            hidden_states = self.apply_gmm1(mlp_compute_input)
-            return self._apply_clamped_silu_quant(mlp_compute_input, hidden_states)
-
         layer = mlp_compute_input.layer
         assert layer is not None
         if mlp_compute_input.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE and not self._swiglu_oai_weight_ready:
