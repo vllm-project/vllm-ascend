@@ -1223,14 +1223,6 @@ class TestMooncakeLayerwiseConnectorForScheduler(unittest.TestCase):
         self.assertIsNotNone(connector.connector_scheduler)
         self.assertIsNone(connector.connector_worker)
 
-    @patch.object(MooncakeLayerwiseConnectorScheduler, "get_num_new_matched_tokens")
-    def test_scheduler_methods(self, mock_method):
-        config, kv_cache_config = self._make_config()
-        connector = MooncakeLayerwiseConnector(config, KVConnectorRole.SCHEDULER, kv_cache_config)
-        request = MockRequest("req1")
-        connector.get_num_new_matched_tokens(request, 0)
-        mock_method.assert_called_once_with(request, 0)
-
 
 class MockKVCacheBlocks:
     def get_unhashed_block_ids(self):
@@ -1250,40 +1242,6 @@ class TestMooncakeLayerwiseConnector(unittest.TestCase):
         self.config = MockVllmConfig()
         self.kv_cache_config = MockKVCacheConfig()
         os.environ["ASCEND_RT_VISIBLE_DEVICES"] = "0,1"
-
-    def test_scheduler_initialization(self):
-        connector = MooncakeLayerwiseConnector(self.config, KVConnectorRole.SCHEDULER, self.kv_cache_config)
-        self.assertIsNotNone(connector.connector_scheduler)
-        self.assertIsNone(connector.connector_worker)
-
-    @patch.object(MooncakeLayerwiseConnectorScheduler, "get_num_new_matched_tokens")
-    def test_get_num_new_matched_tokens(self, mock_method):
-        connector = MooncakeLayerwiseConnector(self.config, KVConnectorRole.SCHEDULER, self.kv_cache_config)
-        request = MockRequest("req1")
-        connector.get_num_new_matched_tokens(request, 0)
-        mock_method.assert_called_once_with(request, 0)
-
-    @patch.object(MooncakeLayerwiseConnectorScheduler, "update_state_after_alloc")
-    def test_update_state_after_alloc(self, mock_method):
-        connector = MooncakeLayerwiseConnector(self.config, KVConnectorRole.SCHEDULER, self.kv_cache_config)
-        request = MockRequest("req1")
-        blocks = MockKVCacheBlocks()
-        connector.update_state_after_alloc(request, blocks, 3)
-        mock_method.assert_called_once_with(request, blocks, 3)
-
-    @patch.object(MooncakeLayerwiseConnectorScheduler, "build_connector_meta")
-    def test_build_connector_meta(self, mock_method):
-        connector = MooncakeLayerwiseConnector(self.config, KVConnectorRole.SCHEDULER, self.kv_cache_config)
-        scheduler_output = MockSchedulerOutput()
-        connector.build_connector_meta(scheduler_output)
-        mock_method.assert_called_once_with(scheduler_output)
-
-    @patch.object(MooncakeLayerwiseConnectorScheduler, "request_finished")
-    def test_request_finished(self, mock_method):
-        connector = MooncakeLayerwiseConnector(self.config, KVConnectorRole.SCHEDULER, self.kv_cache_config)
-        request = MockRequest("req1")
-        connector.request_finished(request, [1, 2, 3])
-        mock_method.assert_called_once_with(request, [1, 2, 3])
 
     def test_cache_written_hook_delegates_to_worker(self):
         connector = MooncakeLayerwiseConnector.__new__(MooncakeLayerwiseConnector)

@@ -368,52 +368,27 @@ def test_a_baseline_without_the_switch_replays_nothing():
     assert not resolve_bounded_replay(_vllm_config(), _cache_config(swa_bounded_replay=False))
 
 
-def test_the_upstream_switch_is_all_that_is_left():
-    """A V4.1 layer on the V1 runner replays without being asked twice: the
-    scheduler conditions above have already had their say, and there is no
-    capability left for this side to withhold."""
-    with patch("vllm.logger.logger.warning_once") as warning:
-        assert resolve_bounded_replay(_vllm_config(), _cache_config())
-
-    warning.assert_not_called()
-
-
-def test_the_v2_runner_keeps_supported_replay_enabled():
-    """Ascend V2 pads replayed writes in its model-state attention setup."""
-    assert resolve_bounded_replay(_vllm_config(), _cache_config())
-
-
-def test_the_v2_runner_does_not_warn():
-    """V2 has its own slot-padding implementation for supported replay."""
-    with patch("vllm.logger.logger.warning_once") as warning:
-        resolve_bounded_replay(_vllm_config(), _cache_config())
-
-    warning.assert_not_called()
-
-
-def test_prefill_context_parallelism_with_prefix_caching_keeps_replay_on():
-    assert resolve_bounded_replay(_vllm_config(pcp_size=2), _cache_config())
-
-
-def test_pcp_without_prefix_caching_keeps_replay_on():
-    with patch("vllm.logger.logger.warning_once") as warning:
-        assert resolve_bounded_replay(_vllm_config(pcp_size=4), _cache_config(enable_prefix_caching=False))
-    warning.assert_not_called()
-
-
-def test_pcp_with_dp_keeps_replay_on():
-    with patch("vllm.logger.logger.warning_once") as warning:
-        assert resolve_bounded_replay(_vllm_config(pcp_size=4, dp_size=2), _cache_config())
-
-    warning.assert_not_called()
-
-
-def test_a_layer_that_may_replay_warns_about_nothing():
+@pytest.mark.parametrize(
+    ("vllm_kwargs", "cache_kwargs"),
+    [
+        # A V4.1 layer on the V1 runner replays without being asked twice: the
+        # scheduler conditions above have already had their say, and there is no
+        # capability left for this side to withhold. V2 pads replayed writes in
+        # its model-state attention setup.
+        ({}, {}),
+        # Prefill-context parallelism never turns a supported replay off.
+        ({"pcp_size": 2}, {}),
+        ({"pcp_size": 4}, {"enable_prefix_caching": False}),
+        ({"pcp_size": 4, "dp_size": 2}, {}),
+    ],
+    ids=["default", "pcp", "pcp-no-prefix-caching", "pcp-dp"],
+)
+def test_allowed_replay_configurations_stay_enabled_and_silent(vllm_kwargs, cache_kwargs):
     """A layer that is allowed to replay is the quiet case: whatever is said here
     is said about a run that will not replay. Only the conditions that turn the
     switch off speak."""
     with patch("vllm.logger.logger.warning_once") as warning:
-        resolve_bounded_replay(_vllm_config(), _cache_config())
+        assert resolve_bounded_replay(_vllm_config(**vllm_kwargs), _cache_config(**cache_kwargs))
 
     warning.assert_not_called()
 

@@ -395,120 +395,53 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.assertIs(kwargs["expert_scales"], topk_weights)
         self.assertEqual(kwargs["expert_scales"].dtype, torch.float32)
 
-    def test_get_combine_mc_kwargs_combine_quant_mode_forces_quant_mode(self):
-        # When additional_config.combine_quant_mode is non-zero (here 4), the
-        # combine comm quant_mode is forced to that value even for a non-MXFP
-        # (NONE) quant_type, which would otherwise default to 0.
-        hidden_states = torch.randn(10, 128)
-        topk_ids = torch.randint(0, 8, (10, 1))
-        topk_weights = torch.randn(10, 1)
-        expert_map = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        ep_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        tp_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        assist_info_for_combine = torch.arange(10)
+    def test_get_combine_mc_kwargs_combine_quant_mode(self):
+        # combine_quant_mode is a force switch over the combine comm quant_mode:
+        # non-zero (4) forces that value for a non-MXFP quant_type even when a
+        # per-layer comm_quant_mode is set explicitly, while disabled (0) keeps
+        # the default 0.
+        cases = [
+            # (combine_quant_mode, explicit comm_quant_mode, expected)
+            (4, None, 4),
+            (0, None, 0),
+            (4, 2, 4),
+        ]
+        for combine_quant_mode, comm_quant_mode, expected in cases:
+            with self.subTest(combine_quant_mode=combine_quant_mode, comm_quant_mode=comm_quant_mode):
+                hidden_states = torch.randn(10, 128)
+                topk_ids = torch.randint(0, 8, (10, 1))
+                topk_weights = torch.randn(10, 1)
+                expert_map = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
+                ep_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
+                tp_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
+                assist_info_for_combine = torch.arange(10)
 
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
-            # default QuantType.NONE and comm_quant_mode=None
-        )
+                token_dispatch_input = build_token_dispatch_input_fixture(
+                    hidden_states=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    expert_map=expert_map,
+                    comm_quant_mode=comm_quant_mode,
+                )
 
-        combine_metadata = MoEMC2CombineMetadata(
-            topk_ids=topk_ids,
-            topk_weights=topk_weights,
-            expert_map=expert_map,
-            ep_recv_counts=ep_recv_counts,
-            tp_recv_counts=tp_recv_counts,
-            assist_info_for_combine=assist_info_for_combine,
-            expand_scales=None,
-            quant=token_dispatch_input.quant,
-        )
+                combine_metadata = MoEMC2CombineMetadata(
+                    topk_ids=topk_ids,
+                    topk_weights=topk_weights,
+                    expert_map=expert_map,
+                    ep_recv_counts=ep_recv_counts,
+                    tp_recv_counts=tp_recv_counts,
+                    assist_info_for_combine=assist_info_for_combine,
+                    expand_scales=None,
+                    quant=token_dispatch_input.quant,
+                )
 
-        self.dispatcher.moe_expert_num = len(expert_map)
-        # The setUp mock_ascend_config is a MagicMock; set the real int value.
-        self.mock_ascend_config.combine_quant_mode = 4
+                self.dispatcher.moe_expert_num = len(expert_map)
+                # The setUp mock_ascend_config is a MagicMock; set the real int value.
+                self.mock_ascend_config.combine_quant_mode = combine_quant_mode
 
-        kwargs = self.dispatcher.get_combine_mc_kwargs(hidden_states, combine_metadata)
+                kwargs = self.dispatcher.get_combine_mc_kwargs(hidden_states, combine_metadata)
 
-        self.assertEqual(kwargs["comm_quant_mode"], 4)
-
-    def test_get_combine_mc_kwargs_combine_quant_mode_zero_defaults_to_0(self):
-        # With combine_quant_mode disabled (0) and a non-MXFP quant_type, the
-        # combine comm quant_mode must keep its default 0 (no regression).
-        hidden_states = torch.randn(10, 128)
-        topk_ids = torch.randint(0, 8, (10, 1))
-        topk_weights = torch.randn(10, 1)
-        expert_map = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        ep_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        tp_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        assist_info_for_combine = torch.arange(10)
-
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
-        )
-
-        combine_metadata = MoEMC2CombineMetadata(
-            topk_ids=topk_ids,
-            topk_weights=topk_weights,
-            expert_map=expert_map,
-            ep_recv_counts=ep_recv_counts,
-            tp_recv_counts=tp_recv_counts,
-            assist_info_for_combine=assist_info_for_combine,
-            expand_scales=None,
-            quant=token_dispatch_input.quant,
-        )
-
-        self.dispatcher.moe_expert_num = len(expert_map)
-        self.mock_ascend_config.combine_quant_mode = 0
-
-        kwargs = self.dispatcher.get_combine_mc_kwargs(hidden_states, combine_metadata)
-
-        self.assertEqual(kwargs["comm_quant_mode"], 0)
-
-    def test_get_combine_mc_kwargs_combine_quant_mode_wins_over_explicit_comm_quant_mode(self):
-        # combine_quant_mode is documented as a force switch: when non-zero it
-        # overrides even an explicit per-layer comm_quant_mode (the opposite of
-        # the older test name, which assumed comm_quant_mode took precedence).
-        hidden_states = torch.randn(10, 128)
-        topk_ids = torch.randint(0, 8, (10, 1))
-        topk_weights = torch.randn(10, 1)
-        expert_map = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        ep_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        tp_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        assist_info_for_combine = torch.arange(10)
-
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
-            comm_quant_mode=2,
-        )
-
-        combine_metadata = MoEMC2CombineMetadata(
-            topk_ids=topk_ids,
-            topk_weights=topk_weights,
-            expert_map=expert_map,
-            ep_recv_counts=ep_recv_counts,
-            tp_recv_counts=tp_recv_counts,
-            assist_info_for_combine=assist_info_for_combine,
-            expand_scales=None,
-            quant=token_dispatch_input.quant,
-        )
-
-        self.dispatcher.moe_expert_num = len(expert_map)
-        self.mock_ascend_config.combine_quant_mode = 4
-
-        kwargs = self.dispatcher.get_combine_mc_kwargs(hidden_states, combine_metadata)
-
-        # combine_quant_mode (4) is non-zero and takes precedence over the
-        # explicit comm_quant_mode (2) in the current implementation.
-        self.assertEqual(kwargs["comm_quant_mode"], 4)
+                self.assertEqual(kwargs["comm_quant_mode"], expected)
 
     def test_get_dispatch_mc2_kwargs_with_mxfp8_quant(self):
         hidden_states = torch.randn(10, 128)
@@ -869,27 +802,6 @@ class TestTokenDispatcherWithAllGather(TestBase):
         self.assertIsInstance(results.combine_metadata, MoEAllGatherCombineMetadata)
 
     @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-    def test_token_dispatch_with_expert_map(self):
-        self.dispatcher.expert_map = torch.tensor([0, 1, 2, 3])
-        hidden_states = torch.randn(3, 128)
-        topk_weights = torch.tensor([[0.7, 0.3], [0.6, 0.4], [0.5, 0.5]])
-        topk_ids = torch.tensor([[0, 1], [1, 2], [2, 3]])
-
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-        )
-        results = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
-
-        # Verify npu_moe_init_routing is called
-        self.mock_npu_moe_init_routing_v2.assert_called_once()
-        args, kwargs = self.mock_npu_moe_init_routing_v2.call_args
-
-        self.assertEqual(results.group_list_type, 1)
-        self.assertIsInstance(results.combine_metadata, MoEAllGatherCombineMetadata)
-
-    @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
     def test_token_dispatch_without_quant(self):
         kwargs = {
             "apply_router_weight_on_input": False,
@@ -940,17 +852,6 @@ class TestTokenDispatcherWithAllGather(TestBase):
         self.assertIsNotNone(results.group_list)
         self.assertIsNotNone(results.dynamic_scale)
         self.assertEqual(results.group_list_type, 1)
-
-    @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-    def test_token_combine_with_expert_map(self):
-        hidden_states = torch.randn(6, 128)
-        combine_metadata = MoEAllGatherCombineMetadata(
-            expanded_row_idx=torch.tensor([0, 1, 1, 1, 1, 1]),
-            topk_weights=torch.tensor([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]),
-            restore_shape=torch.Size([6, 128]),
-        )
-        final_hidden_states = self.dispatcher.token_combine(hidden_states, combine_metadata)
-        self.assertEqual(final_hidden_states.shape, (6, 128))
 
     @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
     def test_token_combine_without_expert_map(self):

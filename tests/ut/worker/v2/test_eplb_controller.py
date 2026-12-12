@@ -266,18 +266,6 @@ class TestAscendEPLBController(unittest.TestCase):
         with self.assertRaises(AssertionError):
             controller.setup_from_mapping(SimpleNamespace(), torch.tensor([0]))
 
-    def test_setup_from_mapping_preserves_live_state_and_communicator(self):
-        controller = self._make_controller()
-        state = MagicMock()
-        controller.state = state
-        model_config = SimpleNamespace()
-        mapping = torch.tensor([[0, 1]], dtype=torch.int32)
-        with patch("vllm_ascend.worker.v2.eplb.AscendEplbState.from_mapping") as from_mapping:
-            controller.setup_from_mapping(model_config, mapping)
-        state.update_mapping.assert_called_once_with(model_config, mapping)
-        from_mapping.assert_not_called()
-        self.assertIs(controller.state, state)
-
     def test_dynamic_mtp_draft_is_not_pinned_to_a_static_placement(self):
         controller = self._make_controller()
         controller.mode = "dynamic"

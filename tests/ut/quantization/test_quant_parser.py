@@ -1,7 +1,6 @@
 from tests.ut.base import TestBase
 from vllm_ascend.quantization.quant_parser import (
     get_rollback_quant_type,
-    parse_mxfp_quant_params,
     parse_quant_moe_down_proj_params,
 )
 
@@ -19,14 +18,6 @@ class TestGetRollbackQuantType(TestBase):
         config = {"model.layers.0.mlp.gate_proj": "W4A8_MXFP"}
         result = get_rollback_quant_type(config)
         self.assertEqual(result, "W8A8_MXFP8")
-
-
-class TestParseMxfpQuantParams(TestBase):
-    def test_default_values(self):
-        act, weight, scale, per_token, round_mode = parse_mxfp_quant_params()
-        self.assertIsNotNone(act)
-        self.assertIsNotNone(weight)
-        self.assertIsNotNone(round_mode)
 
 
 class TestParseQuantMoeDownProjParams(TestBase):

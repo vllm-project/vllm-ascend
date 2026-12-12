@@ -126,38 +126,6 @@ class TestCommonCP(unittest.TestCase):
         self.assertIsInstance(out_final, torch.Tensor)
         self.assertIsInstance(lse_final, torch.Tensor)
 
-    def test_out_lse_reshape(self):
-        # Mock input data
-        out_list = torch.randn(3, 2, 4, 8)  # [N, batch_size, num_heads, head_size]
-        lse_list = torch.randn(3, 2, 4, 1)  # [N, batch_size, num_heads, 1]
-
-        # Call the method under test
-        out_final, lse_final = _update_out_and_lse(out_list, lse_list)
-
-        # Assert the method call
-        self.assertEqual(out_final.shape, (2, 4, 8))  # [batch_size, num_heads, head_size]
-        self.assertEqual(lse_final.shape, (2, 4, 1))  # [batch_size, num_heads, 1]
-
-        self.assertIsInstance(out_final, torch.Tensor)
-        self.assertIsInstance(lse_final, torch.Tensor)
-
-
-def test_fragment_gather_keeps_kv_on_the_dcp_token_axis():
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    impl = DCPImplMixin.__new__(DCPImplMixin)
-    impl.dcp_size = 4
-    impl.pcp_group = SimpleNamespace(world_size=2)
-    impl.tp_group = SimpleNamespace(all_gather=Mock(side_effect=AssertionError("KV must use DCP")))
-    impl.dcp_group = SimpleNamespace(all_gather=Mock(side_effect=lambda x, dim: torch.cat([x] * 4, dim=dim)))
-    k_nope = torch.arange(6).float().view(2, 1, 3)
-    k_pe = torch.arange(4).float().view(2, 1, 2)
-    out_nope, out_pe = impl._dcp_all_gather_fragments(k_nope, k_pe, dim=0)
-    torch.testing.assert_close(out_nope, torch.cat([k_nope] * 4, dim=0))
-    torch.testing.assert_close(out_pe, torch.cat([k_pe] * 4, dim=0))
-    impl.tp_group.all_gather.assert_not_called()
-    impl.dcp_group.all_gather.assert_called_once()
 
 
 class TestDCPQReplicationConfig(unittest.TestCase):

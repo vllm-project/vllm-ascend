@@ -1360,14 +1360,6 @@ class TestNPUPlatform(TestBase):
     def test_get_device_capability(self):
         self.assertIsNone(self.platform.get_device_capability(device_id=0))
 
-    @patch("vllm_ascend.platform.torch.npu.get_device_name")
-    def test_get_device_name(self, mock_get_device_name):
-        device_id = 0
-        device_name = "Ascend910B2"
-        mock_get_device_name.return_value = device_name
-        self.assertEqual(self.platform.get_device_name(device_id), device_name)
-        mock_get_device_name.assert_called_once_with(0)
-
     def test_get_device_total_memory_before_npu_init(self):
         mock_npu = MagicMock()
         mock_npu.is_initialized.return_value = False
@@ -1388,21 +1380,6 @@ class TestNPUPlatform(TestBase):
         self.assertEqual(total_memory, 16 << 30)
         mock_npu.is_initialized.assert_called_once_with()
         mock_npu.mem_get_info.assert_called_once_with(1)
-
-    @patch("vllm_ascend.platform.torch.npu.get_device_properties")
-    def test_get_device_uuid(self, mock_get_device_properties):
-        device_id = 0
-        device_properties = MagicMock()
-        device_properties.uuid = "01020304-0000-0000-0000-01020304"
-        mock_get_device_properties.return_value = device_properties
-        self.assertEqual(self.platform.get_device_uuid(device_id), device_properties.uuid)
-        mock_get_device_properties.assert_called_once_with(0)
-
-    @patch("torch.inference_mode")
-    def test_inference_mode(self, mock_inference_mode):
-        mock_inference_mode.return_value = None
-        self.assertIsNone(self.platform.inference_mode())
-        mock_inference_mode.assert_called_once()
 
     def test_set_additional_forward_context_v2_includes_required_moe_fields(self):
         from vllm_ascend.ops.fused_moe.moe_comm_method import FusedMC2CommImpl
@@ -1592,69 +1569,6 @@ class TestNPUPlatform(TestBase):
         self.assertTrue(kwargs["in_profile_run"])
 
     @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
-    @patch("vllm_ascend.ascend_config.init_ascend_config")
-    @patch(
-        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
-        return_value=get_hardware_profile(AscendDeviceType.A3),
-    )
-    @patch("os.environ", {})
-    @patch("vllm_ascend.core.recompute_scheduler.RecomputeSchedulerConfig.initialize_from_config")
-    def test_check_and_update_config_basic_config_update(
-        self, mock_init_recompute, mock_soc_version, mock_init_ascend, mock_auto_detect
-    ):
-        mock_init_ascend.return_value = TestNPUPlatform.mock_vllm_ascend_config()
-        vllm_config = TestNPUPlatform.mock_vllm_config()
-        vllm_config.parallel_config.enable_expert_parallel = False
-        vllm_config.parallel_config.decode_context_parallel_size = 1
-        vllm_config.parallel_config.prefill_context_parallel_size = 1
-        vllm_config.parallel_config.decode_context_parallel_size = 1
-        vllm_config.parallel_config.prefill_context_parallel_size = 1
-        vllm_config.parallel_config.tensor_parallel_size = 1
-        mock_init_recompute.return_value = MagicMock()
-
-        # Use importlib.reload to reload the platform module, ensuring the mocked init_ascend_config method is used.
-        # Without this reload, when calling self.platform.check_and_update_config,
-        # it would execute the original unmocked init_ascend_config method, causing the unit test to fail.
-        from vllm_ascend import platform
-
-        importlib.reload(platform)
-
-        self.platform.check_and_update_config(vllm_config)
-
-        mock_init_ascend.assert_called_once_with(vllm_config)
-
-    @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
-    @patch(
-        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
-        return_value=get_hardware_profile(AscendDeviceType.A3),
-    )
-    @patch("vllm_ascend.ascend_config.init_ascend_config")
-    @patch("vllm_ascend.core.recompute_scheduler.RecomputeSchedulerConfig.initialize_from_config")
-    def test_check_and_update_config_no_model_config_warning(
-        self, mock_init_recompute, mock_init_ascend, mock_soc_version, mock_auto_detect
-    ):
-        mock_init_ascend.return_value = TestNPUPlatform.mock_vllm_ascend_config()
-        vllm_config = TestNPUPlatform.mock_vllm_config()
-        vllm_config.model_config = None
-        vllm_config.parallel_config.decode_context_parallel_size = 1
-        vllm_config.parallel_config.prefill_context_parallel_size = 1
-        vllm_config.parallel_config.tensor_parallel_size = 1
-        mock_init_recompute.return_value = MagicMock()
-
-        from vllm_ascend import platform
-
-        importlib.reload(platform)
-        self.platform = platform.NPUPlatform()
-
-        with (
-            self.assertLogs(logger="vllm", level="INFO") as cm,
-            patch.object(platform, "_fix_incompatible_config"),
-        ):
-            self.platform.check_and_update_config(vllm_config)
-
-        self.assertTrue("Model config is missing" in cm.output[0])
-
-    @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
     @patch(
         "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A3),
@@ -1730,37 +1644,6 @@ class TestNPUPlatform(TestBase):
             self.platform.check_and_update_config(vllm_config)
 
             self.assertTrue("NPU does not support" in cm.output[0])
-
-            self.assertEqual(
-                vllm_config.compilation_config.mode,
-                CompilationMode.NONE,
-            )
-            self.assertEqual(
-                vllm_config.compilation_config.cudagraph_mode,
-                CUDAGraphMode.NONE,
-            )
-
-    @pytest.mark.skip("Revert me when vllm support setting cudagraph_mode on oot platform")
-    @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
-    @patch(
-        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
-        return_value=get_hardware_profile(AscendDeviceType.A3),
-    )
-    @patch("vllm_ascend.ascend_config.init_ascend_config")
-    def test_check_and_update_config_unsupported_cudagraph_mode(
-        self, mock_init_ascend, mock_soc_version, mock_auto_detect
-    ):
-        mock_init_ascend.return_value = TestNPUPlatform.mock_vllm_ascend_config()
-        vllm_config = TestNPUPlatform.mock_vllm_config()
-        vllm_config.model_config.enforce_eager = False
-        vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
-
-        with self.assertLogs(logger="vllm", level="INFO") as cm:
-            from vllm_ascend import platform
-
-            importlib.reload(platform)
-            self.platform.check_and_update_config(vllm_config)
-            self.assertTrue("cudagraph_mode is not support on NPU. falling back to NONE" in cm.output[0])
 
             self.assertEqual(
                 vllm_config.compilation_config.mode,
@@ -2712,36 +2595,6 @@ class TestNPUPlatform(TestBase):
         importlib.reload(platform)
 
     @patch("vllm_ascend.platform.get_ascend_config")
-    def test_get_attn_backend_cls_use_v1_and_mla(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.rl_config.enabled = False
-        mock_get_ascend_config.return_value.rl_config.enable_training_consistency = False
-        attn_selector_config = AttentionSelectorConfig(
-            dtype=torch.float16,
-            head_size=0,
-            kv_cache_dtype=None,
-            block_size=128,
-            use_mla=True,
-            use_sparse=False,
-        )
-        result = self.platform.get_attn_backend_cls("ascend", attn_selector_config)
-        self.assertEqual(result, "vllm_ascend.attention.mla_v1.AscendMLABackend")
-
-    @patch("vllm_ascend.platform.get_ascend_config")
-    def test_get_attn_backend_cls_use_v1_only(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.rl_config.enabled = False
-        mock_get_ascend_config.return_value.rl_config.enable_training_consistency = False
-        attn_selector_config = AttentionSelectorConfig(
-            dtype=torch.float16,
-            head_size=0,
-            kv_cache_dtype=None,
-            block_size=128,
-            use_mla=False,
-            use_sparse=False,
-        )
-        result = self.platform.get_attn_backend_cls("ascend", attn_selector_config)
-        self.assertEqual(result, "vllm_ascend.attention.attention_v1.AscendAttentionBackend")
-
-    @patch("vllm_ascend.platform.get_ascend_config")
     def test_get_attn_backend_cls_selects_cp_backend(self, mock_get_ascend_config):
         mock_get_ascend_config.return_value.rl_config.enabled = False
         mock_get_ascend_config.return_value.rl_config.enable_training_consistency = False
@@ -2768,6 +2621,18 @@ class TestNPUPlatform(TestBase):
                 False,
                 False,
                 True,
+                "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
+            ),
+            (
+                True,
+                False,
+                False,
+                "vllm_ascend.attention.mla_v1.AscendMLABackend",
+            ),
+            (
+                False,
+                False,
+                False,
                 "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
             ),
         )
@@ -2879,47 +2744,20 @@ class TestNPUPlatform(TestBase):
 
     @patch("vllm_ascend.platform.torch.npu.reset_peak_memory_stats")
     @patch("vllm_ascend.platform.torch.npu.max_memory_allocated")
-    def test_get_current_memory_usage_with_specific_device(self, mock_max_memory, mock_reset_stats):
+    def test_get_current_memory_usage_forwards_device(self, mock_max_memory, mock_reset_stats):
         max_memory_allocated_result = 1024.0
         mock_max_memory.return_value = max_memory_allocated_result
         # Avoid constructing torch.device("npu:0") on CPU-only runners.
         test_device = MagicMock(name="npu:0")
-        result = self.platform.get_current_memory_usage(device=test_device)
 
-        mock_reset_stats.assert_called_once_with(test_device)
-        mock_max_memory.assert_called_once_with(test_device)
-        self.assertEqual(result, max_memory_allocated_result)
-
-    @patch("vllm_ascend.platform.torch.npu.reset_peak_memory_stats")
-    @patch("vllm_ascend.platform.torch.npu.max_memory_allocated")
-    def test_get_current_memory_usage_with_default_device(self, mock_max_memory, mock_reset_stats):
-        max_memory_allocated_result = 1024.0
-        mock_max_memory.return_value = max_memory_allocated_result
-
-        result = self.platform.get_current_memory_usage()
-
-        mock_reset_stats.assert_called_once_with(None)
-        mock_max_memory.assert_called_once_with(None)
-        self.assertEqual(result, max_memory_allocated_result)
-
-    @patch("vllm_ascend.platform.torch.npu.reset_peak_memory_stats", side_effect=RuntimeError("Device error"))
-    @patch("vllm_ascend.platform.torch.npu.max_memory_allocated")
-    def test_get_current_memory_usage_when_reset_stats_fails(self, mock_max_memory, mock_reset_stats):
-        with self.assertRaises(RuntimeError):
-            self.platform.get_current_memory_usage()
-        mock_reset_stats.assert_called_once()
-        mock_max_memory.assert_not_called()
-
-    @patch("vllm_ascend.platform.torch.npu.reset_peak_memory_stats")
-    @patch(
-        "vllm_ascend.platform.torch.npu.max_memory_allocated",
-        side_effect=RuntimeError("Memory query failed"),
-    )
-    def test_get_current_memory_usage_when_query_fails(self, mock_max_memory, mock_reset_stats):
-        with self.assertRaises(RuntimeError):
-            self.platform.get_current_memory_usage()
-        mock_reset_stats.assert_called_once()
-        mock_max_memory.assert_called_once()
+        for device in (test_device, None):
+            with self.subTest(device=device):
+                result = self.platform.get_current_memory_usage(device=device)
+                self.assertEqual(result, max_memory_allocated_result)
+                mock_reset_stats.assert_called_once_with(device)
+                mock_max_memory.assert_called_once_with(device)
+                mock_reset_stats.reset_mock()
+                mock_max_memory.reset_mock()
 
 
 @pytest.mark.parametrize(

@@ -54,18 +54,19 @@ class TestEnableDenseSp:
         config.additional_config = {"enable_flashcomm1": "false"}
         assert not enable_dense_sp(config)
 
-    def test_disabled_for_tensor_parallel_size_one(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "config_kwargs",
+        [
+            dict(tensor_parallel_size=1),
+            dict(pipeline_parallel_size=2),
+            dict(model_type="qwen3_5_moe_text"),
+            dict(model_type="qwen3_next"),
+            dict(model_type="llama_text"),
+        ],
+    )
+    def test_disabled_when_preconditions_fail(self, monkeypatch, config_kwargs):
         monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
-        assert not enable_dense_sp(_make_vllm_config(tensor_parallel_size=1))
-
-    def test_disabled_for_pipeline_parallel(self, monkeypatch):
-        monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
-        assert not enable_dense_sp(_make_vllm_config(pipeline_parallel_size=2))
-
-    @pytest.mark.parametrize("model_type", ["qwen3_5_moe_text", "qwen3_next", "llama_text"])
-    def test_disabled_for_other_model_families(self, monkeypatch, model_type):
-        monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
-        assert not enable_dense_sp(_make_vllm_config(model_type=model_type))
+        assert not enable_dense_sp(_make_vllm_config(**config_kwargs))
 
     def test_disabled_without_model_config(self, monkeypatch):
         monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)

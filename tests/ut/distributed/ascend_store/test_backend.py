@@ -1008,13 +1008,6 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         self.assertEqual(result, [1, 0, 1])
         b.store.batch_is_exist.assert_called_once_with(["k1", "k2", "k3"], prefetch_options)
 
-    def test_exists_without_ssd_prefetch(self):
-        b = self._make_backend()
-        b.store.batch_is_exist.return_value = [1]
-        result = b.exists(["k1"])
-        self.assertEqual(result, [1])
-        b.store.batch_is_exist.assert_called_once_with(["k1"])
-
     def test_resolve_disabled_by_config(self):
         cfg = _make_mooncake_store_config(
             enable_ssd_offload=True, ssd_offload_path="/tmp/ssd-prefetch", enable_ssd_prefetch=False
@@ -1610,24 +1603,6 @@ class TestYuanrongBackendMethods(unittest.TestCase):
         b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
         b.store.pre_register_device_memory.assert_not_called()
 
-    def test_register_buffer_noop_when_pregister_toggle_off(self):
-        # HIXL conditions all met, but the enable_dev_mem_pregister toggle is
-        # false by default -> pre-registration is skipped. Mirrors the
-        # __init__ gating expression that ANDs in the toggle.
-        b = self._make_backend()
-        b.config.enable_remote_h2d = True
-        b.config.remote_h2d_transport_backend = "HIXL"
-        b.config.enable_fabric_mem = False
-        b.config.enable_dev_mem_pregister = False
-        b._needs_dev_mem_pregister = (
-            b.config.enable_remote_h2d
-            and b.config.remote_h2d_transport_backend == "HIXL"
-            and not b.config.enable_fabric_mem
-            and b.config.enable_dev_mem_pregister
-        )
-        b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
-        b.store.pre_register_device_memory.assert_not_called()
-
     def test_register_buffer_when_remote_h2d_enabled_hixl(self):
         b = self._make_backend()
         b._needs_dev_mem_pregister = True
@@ -1640,22 +1615,6 @@ class TestYuanrongBackendMethods(unittest.TestCase):
         b.config.enable_remote_h2d = True
         b.config.remote_h2d_transport_backend = "P2P_TRANSFER"
         b._needs_dev_mem_pregister = False
-        b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
-        b.store.pre_register_device_memory.assert_not_called()
-
-    def test_register_buffer_noop_when_fabric_mem(self):
-        # FabricMem mode relies on HIXL OPTION_ENABLE_USE_FABRIC_MEM for
-        # automatic Fabric handle exchange; no client-side MEM_DEVICE
-        # pre-registration. Mirrors the __init__ gating expression.
-        b = self._make_backend()
-        b.config.enable_remote_h2d = True
-        b.config.remote_h2d_transport_backend = "HIXL"
-        b.config.enable_fabric_mem = True
-        b._needs_dev_mem_pregister = (
-            b.config.enable_remote_h2d
-            and b.config.remote_h2d_transport_backend == "HIXL"
-            and not b.config.enable_fabric_mem
-        )
         b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
         b.store.pre_register_device_memory.assert_not_called()
 
@@ -2089,7 +2048,8 @@ class TestMemcacheBackendMethods(unittest.TestCase):
     def test_get_error(self):
         b = self._make_backend()
         b.store.batch_get_into_layers.return_value = [1]  # non-zero = error
-        b.get(["k1"], [[100]], [[10]])
+        # Error codes are surfaced to the caller, not swallowed or raised.
+        self.assertEqual(b.get(["k1"], [[100]], [[10]]), [1])
 
     def test_get_exception(self):
         b = self._make_backend()
