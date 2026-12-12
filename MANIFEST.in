@@ -1,0 +1,6 @@
+# package_data only feeds wheel builds; sdists need explicit patterns here.
+# token_repeat warmup fails closed without the frozen provenance JSON.
+include vllm_ascend/observability/runtime_guard/native_pattern/resources/pattern.json
+recursive-include vllm_ascend/observability/ms_metrics/config *.yaml
+# Include both native build inputs in source distributions even when extensions are disabled.
+include csrc/token_repeat/pattern_native.cpp csrc/token_repeat/position_queue.h

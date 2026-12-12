@@ -20,7 +20,8 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -373,6 +374,28 @@ class RequestGuardState:
     # In-flight KV dump arms (queued → drain/drop). Reap waits so finished
     # requests can still complete an already-armed dump_kv (+1 wave).
     dump_jobs: int = 0
+    # Stamped output ranges (zero-based start, exclusive end, sampling wave).
+    # Store._lock protects these alongside output_token_ids.
+    output_waves: deque[tuple[int, int, int]] | None = None
+
+    def record_output_wave(self, count: int, wave: int | None) -> None:
+        end = len(self.output_token_ids)
+        start = end - count
+        if self.output_waves and start < self.output_waves[-1][1]:
+            self.output_waves = None  # Output cache was reset.
+        if wave is None or self.detection_stopped:
+            return
+        if self.output_waves is None:
+            self.output_waves = deque()
+        self.output_waves.append((start, end, wave))
+
+    def wave_at_token(self, position: int) -> int | None:
+        # Native fired_at is one-based, including for a terminal partial block.
+        if self.output_waves:
+            for start, end, wave in self.output_waves:
+                if position <= end:
+                    return wave if start < position else None
+        return None
 
 
 class RequestGuardStore:
@@ -440,6 +463,16 @@ class RequestGuardStore:
         with self._lock:
             return self._by_req.get(str(req_id))
 
+    @contextmanager
+    def read_states(self) -> Iterator[Mapping[str, RequestGuardState]]:
+        """Borrow current rows to copy a CPU batch under one Store lock."""
+        with self._lock:
+            yield self._by_req
+
+    def has_finished(self) -> bool:
+        with self._lock:
+            return bool(self._finished)
+
     def get_or_create(self, req_id: str) -> RequestGuardState:
         """Return existing state, or create once for a live request.
 
@@ -478,7 +511,7 @@ class RequestGuardStore:
                 if state.finish_mark_wave is None:
                     state.finish_mark_wave = w
 
-    def add_cpu_jobs(self, req_ids: Iterable[str] | None) -> None:
+    def add_cpu_jobs(self, req_ids: Iterable[str] | None, *, expected_states=None) -> None:
         """Pin finished reqs until the after-sample CPU job runs (or is dropped)."""
         if not req_ids:
             return
@@ -488,13 +521,17 @@ class RequestGuardStore:
                     continue
                 rid = str(raw)
                 state = self._by_req.get(rid)
+                if expected_states is not None:
+                    expected = expected_states.get(rid)
+                    if expected is None or (owner := expected()) is None or state is not owner:
+                        continue
                 if state is None:
                     self._discard_reaped_locked(rid)
                     state = RequestGuardState(req_id=rid)
                     self._by_req[rid] = state
                 state.cpu_jobs += 1
 
-    def finish_cpu_jobs(self, req_ids: Iterable[str] | None) -> None:
+    def finish_cpu_jobs(self, req_ids: Iterable[str] | None, *, expected_states=None) -> None:
         if not req_ids:
             return
         with self._lock:
@@ -502,6 +539,10 @@ class RequestGuardStore:
                 if not raw:
                     continue
                 state = self._by_req.get(str(raw))
+                if expected_states is not None:
+                    expected = expected_states.get(str(raw))
+                    if expected is None or state is not expected():
+                        continue
                 if state is not None and state.cpu_jobs > 0:
                     state.cpu_jobs -= 1
 
@@ -557,7 +598,7 @@ class RequestGuardStore:
         with self._lock:
             return rid not in self._reaped_set
 
-    def _ready_to_reap_locked(self, state: RequestGuardState, *, current_wave: int) -> bool:
+    def _ready_to_reap_locked(self, state: RequestGuardState, *, current_wave: int, deferred: bool = False) -> bool:
         # Defer-cap first: a finished req must not linger past it even if the
         # drain probe is stuck (dropped AsyncOutput / dead consumer).
         mark = state.finish_mark_wave
@@ -569,11 +610,10 @@ class RequestGuardStore:
                 return True
             mark = int(current_wave)
             state.finish_mark_wave = mark
-        if state.cpu_jobs > 0 or state.dump_jobs > 0:
-            if int(current_wave) - mark < int(self.max_deferred_waves):
-                return False
         if int(current_wave) - mark >= int(self.max_deferred_waves):
             return True
+        if deferred or state.cpu_jobs > 0 or state.dump_jobs > 0:
+            return False
         probe = self._drain_probe
         if probe is not None:
             try:
@@ -588,7 +628,7 @@ class RequestGuardStore:
         with self._lock:
             return list(self._by_req)
 
-    def list_reapable(self, *, current_wave: int) -> list[str]:
+    def list_reapable(self, *, current_wave: int, deferred: set[str] | None = None) -> list[str]:
         """Finished reqs whose drain probe is clear (or past defer cap).
 
         Scans only the finished index (O(finished)), not every live request.
@@ -597,7 +637,9 @@ class RequestGuardStore:
         with self._lock:
             out: list[str] = []
             for rid in self._finished:
-                if self._ready_to_reap_locked(self._by_req[rid], current_wave=w):
+                if self._ready_to_reap_locked(
+                    self._by_req[rid], current_wave=w, deferred=bool(deferred and rid in deferred)
+                ):
                     out.append(rid)
             return out
 
@@ -611,14 +653,16 @@ class RequestGuardStore:
         if not req_id:
             return None
         rid = str(req_id)
-        if detectors is not None:
-            detectors.clear_finished(rid)
         with self._lock:
             state = self._by_req.pop(rid, None)
             if state is not None:
                 self._finished.discard(rid)
                 self._note_reaped_locked(rid)
             hooks = list(self._on_clear)
+        # Remove shared identity before releasing private detector state. A late
+        # CPU snapshot must not recreate private state in the removal gap.
+        if detectors is not None:
+            detectors.clear_finished(rid, expected_state=state)
         for hook in hooks:
             try:
                 hook(rid)
@@ -651,18 +695,23 @@ class RequestGuardStore:
             ids = list(self._by_req)
             for state in self._by_req.values():
                 state.output_token_ids.clear()
+                state.output_waves = None
                 state.detection_stopped = False
             return ids
 
     # ---- IO helpers -------------------------------------------------------
 
-    def append_output_ids(self, req_id: str, token_ids: list[int]) -> int | None:
+    def append_output_ids(
+        self, req_id: str, token_ids: list[int], *, expected_state=None, wave: int | None = None
+    ) -> int | None:
         """Return the cumulative length of this sample under the append lock."""
         if not req_id or not token_ids:
             return None
         rid = str(req_id)
         with self._lock:
             state = self._by_req.get(rid)
+            if expected_state is not None and (state is None or state is not expected_state()):
+                return None
             if state is None:
                 # New live request, or post-reap late async append (zombie).
                 state = RequestGuardState(req_id=rid)
@@ -674,7 +723,29 @@ class RequestGuardStore:
                     self._reaped_set.discard(rid)
                 self._by_req[rid] = state
             state.output_token_ids.extend(token_ids)
+            if wave is not None or state.output_waves:
+                state.record_output_wave(len(token_ids), wave)
             return len(state.output_token_ids)
+
+    def append_single_token_batch(
+        self,
+        rows: list[tuple[str, int]],
+        *,
+        output_ends: dict[str, int] | None = None,
+        wave_by_req: dict[str, int] | None = None,
+    ) -> dict[str, RequestGuardState] | None:
+        """Append to existing rows as one operation, or defer the entire batch."""
+        with self._lock:
+            owners = {rid: self._by_req[rid] for rid, _ in rows if rid in self._by_req}
+            if any(rid not in owners for rid, _ in rows):
+                return None
+            for rid, token in rows:
+                owner = owners[rid]
+                owner.output_token_ids.append(token)
+                owner.record_output_wave(1, wave_by_req.get(rid) if wave_by_req else None)
+                if output_ends is not None:
+                    output_ends[rid] = len(owner.output_token_ids)
+            return owners
 
     def new_output_ids_since(self, req_id: str, consumed: int, end: int | None = None) -> tuple[int, list[int]]:
         """Return the end offset and new tail, bounded by the sample's recorded end.
@@ -747,3 +818,4 @@ class RequestGuardStore:
             if state is None:
                 return
             state.detection_stopped = True
+            state.output_waves = None

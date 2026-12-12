@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from weakref import ReferenceType, ref
 
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.observability.runtime_guard.detector.base import (
@@ -32,11 +33,12 @@ from vllm_ascend.observability.runtime_guard.detector.logits_finite import Logit
 from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
 from vllm_ascend.observability.runtime_guard.detector.token_repeat import TokenRepeatDetector
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
-from vllm_ascend.observability.runtime_guard.rank_gate import runner_tp_rank
+from vllm_ascend.observability.runtime_guard.rank_gate import runner_tp_rank, should_run_anomaly_check_on_rank
 from vllm_ascend.observability.runtime_guard.state import Incident, RequestGuardStore
 
 if TYPE_CHECKING:
     from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardState
 
 logger = init_logger_ascend(__name__)
 
@@ -51,6 +53,9 @@ class AfterSampleCpuSnapshot:
     req_ids: list[str]
     output_ends: dict[str, int]
     skip_req_ids: set[str] | None
+    detector_epoch: int | None = None
+    # Identity checks must not retain token buffers after a forced reap.
+    request_states: dict[str, ReferenceType[Any] | None] | None = None
 
 
 class DetectorManager:
@@ -88,17 +93,23 @@ class DetectorManager:
         ):
             self._registry.register(det)
 
-    def rebind_runner(self, runner: Any) -> None:
+    def rebind_runner(self, runner: Any, *, defer_warmup: bool = False) -> None:
         """Point this manager and all detectors at a new runner."""
         self._runner = runner
+        self._runtime_config = runner.ascend_config.runtime_config
         for det in self._registry:
-            det._runner = runner
+            if det is self._token_repeat_det:
+                self._token_repeat_det.rebind_runner(
+                    runner, runtime_config=self._runtime_config, defer_warmup=defer_warmup
+                )
+            else:
+                det.rebind_runner(runner, runtime_config=self._runtime_config)
 
     def get(self, incident_type: str) -> AnomalyDetector | None:
         """Resolve a detector for alert routing (``RuntimeGuardProcessor._handle_alert`` only)."""
         return self._registry.get(incident_type)
 
-    def clear_finished(self, req_id: str) -> None:
+    def clear_finished(self, req_id: str, *, expected_state: RequestGuardState | None = None) -> None:
         """Drop per-request detector state when a request finishes.
 
         Shared fields (IO / waves) are cleared by
@@ -107,19 +118,25 @@ class DetectorManager:
         Prefer Store.clear from ``RuntimeGuardProcessor._reap_finished_requests``.
         """
         state = RequestGuardStore.get().get_state(req_id)
-        if state is not None:
+        if state is not None and (expected_state is None or state is expected_state):
             state.detection_stopped = False
         for det in self._registry:
-            det.clear_finished(req_id)
+            det.clear_finished(req_id, expected_state=expected_state)
 
-    def apply_runtime_config(self) -> None:
+    def apply_runtime_config(self, *, defer_warmup: bool = False) -> None:
         """All-rank hook after runtime_config JSON sync — refresh detector deps.
 
         ``ConfigBackedDetector`` calls :meth:`AnomalyDetector.on_disabled` when
         a section flips ``enabled`` True→False (private maps only; not Store).
         """
         for det in self._registry:
-            det.refresh_from_config()
+            if det is self._token_repeat_det:
+                self._token_repeat_det.refresh_from_config(defer_warmup=defer_warmup)
+            else:
+                det.refresh_from_config()
+
+    def warmup_token_repeat(self) -> bool:
+        return self._token_repeat_det.warmup()
 
     def disable_all(self) -> None:
         """Clear every detector's private maps (all-detectors-off soft purge)."""
@@ -161,11 +178,23 @@ class DetectorManager:
         return bool(self._spec_det.enabled)
 
     def token_repeat_enabled(self) -> bool:
-        """``token_repeat`` only. ``logits_finite`` does not use this path."""
+        """True when after-sample should enqueue token_repeat CPU work.
+
+        False when JSON ``enabled`` is off, after a process-local warmup/
+        native-init failure latch (cleared when config disables token_repeat),
+        or on a rank that must not run anomaly detection (last-PP TP0, the
+        same gate ``warmup`` uses — stage hooks already filter, this is a
+        defensive re-check paid only when token_repeat is on). Matches
+        ``rare_chars_enabled``.
+        """
         if self._runtime_config is not None and self._runtime_config.hot_reload_enabled:
             # Live flag only; full refresh happens in check_all → _precheck.
-            return bool(self._runtime_config.detector_get("token_repeat", "enabled", False))
-        return bool(self._token_repeat_det.enabled)
+            cfg_on = bool(self._runtime_config.detector_get("token_repeat", "enabled", False))
+        else:
+            cfg_on = bool(self._token_repeat_det.enabled)
+        if not cfg_on or self._token_repeat_det.warmup_failed:
+            return False
+        return self._runner is None or should_run_anomaly_check_on_rank(self._runner)
 
     def check_after_spec(
         self,
@@ -199,6 +228,8 @@ class DetectorManager:
         self,
         sampled_token_ids: Any,
         req_ids: list[str] | None = None,
+        *,
+        wave_by_req: dict[str, int] | None = None,
     ) -> tuple[list[Incident], AfterSampleCpuSnapshot | None]:
         """Append IO; drain logits_finite incidents; build CPU-detect gate snapshot.
 
@@ -216,9 +247,22 @@ class DetectorManager:
                 RequestIoSnapshotManager.get().append_batch(resolved_ids, sampled_token_ids)
             return [], None
 
-        output_ends: dict[str, int] | None = {} if self.token_repeat_enabled() else None
+        repeat_enabled = bool(resolved_ids) and self.token_repeat_enabled()
+        output_ends: dict[str, int] | None = {} if repeat_enabled else None
+        owners = None
         if need_io and io_owner:
-            RequestIoSnapshotManager.get().append_batch(resolved_ids, sampled_token_ids, output_ends=output_ends)
+            io = RequestIoSnapshotManager.get()
+            if output_ends is not None:
+                owners = io.append_single_token_batch(
+                    resolved_ids, sampled_token_ids, output_ends=output_ends, wave_by_req=wave_by_req
+                )
+            if owners is None:
+                io.append_batch(
+                    resolved_ids,
+                    sampled_token_ids,
+                    output_ends=output_ends,
+                    wave_by_req=wave_by_req if repeat_enabled else None,
+                )
 
         alerts: list[Incident] = []
         alerts.extend(self._logits_finite_det.check_deferred(skip_req_ids=skip))
@@ -230,6 +274,13 @@ class DetectorManager:
 
         snap = AfterSampleCpuSnapshot(
             req_ids=list(resolved_ids),
+            detector_epoch=self._token_repeat_det.epoch,
+            request_states={rid: ref(state) for rid, state in owners.items()}
+            if owners is not None
+            else {
+                rid: ref(state) if (state := RequestGuardStore.get().get_state(rid)) is not None else None
+                for rid in resolved_ids
+            },
             output_ends=output_ends,
             skip_req_ids=skip,
         )
@@ -242,13 +293,21 @@ class DetectorManager:
         :meth:`after_sample_hot_path`. Passing the sampled rows here would
         append them again.
         """
-        skip = snap.skip_req_ids if snap.skip_req_ids is not None else RequestGuardStore.get().stopped_req_ids()
-        return self._token_repeat_det.check_all(
+        skip = RequestGuardStore.get().stopped_req_ids() | (snap.skip_req_ids or set())
+        alerts = self._token_repeat_det.check_all(
             sampled_token_ids=None,
             req_ids=snap.req_ids,
             skip_req_ids=skip,
+            expected_epoch=snap.detector_epoch,
+            expected_states=snap.request_states,
             output_ends=snap.output_ends,
         )
+        for alert in alerts:
+            alert.detail["output_token_count"] = snap.output_ends[alert.req_id]
+        return alerts
+
+    def finish_requests(self, req_ids: list[str], *, deferred: set[str] | None = None) -> list[Incident]:
+        return self._token_repeat_det.finish_requests(req_ids, deferred=deferred)
 
     def _after_sample_setup(self, req_ids: list[str] | None) -> tuple[list[str], bool, bool, set[str]]:
         resolved_ids = resolve_batch_req_ids(self._runner, req_ids)

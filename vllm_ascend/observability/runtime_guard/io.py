@@ -23,7 +23,12 @@ from typing import Any
 
 import torch
 
-from vllm_ascend.observability.runtime_guard.state import RequestGuardStore, request_row_index, request_state_index
+from vllm_ascend.observability.runtime_guard.state import (
+    RequestGuardState,
+    RequestGuardStore,
+    request_row_index,
+    request_state_index,
+)
 
 # ---- token helpers ----
 
@@ -104,7 +109,9 @@ def _raw_output_token_ids(runner: Any, req_id: str, req_idx: int | None) -> Any:
     if req_output_token_ids is not None:
         row = request_row_index(input_batch, req_id, req_idx)
         if row is not None and row < len(req_output_token_ids):
-            return req_output_token_ids[row]
+            output = req_output_token_ids[row]
+            if request_row_index(input_batch, req_id, row) == row:
+                return output
     requests = getattr(runner, "requests", None)
     req_state = requests.get(req_id) if requests is not None else None
     if req_state is not None:
@@ -223,7 +230,7 @@ class RequestIoSnapshotManager:
         """
         return RequestGuardStore.get().new_output_ids_since(req_id, consumed, end)
 
-    def append_output(self, req_id: str, token_ids: Any) -> int | None:
+    def append_output(self, req_id: str, token_ids: Any, *, expected_state=None, wave: int | None = None) -> int | None:
         """Normalize accepted ids and append into :class:`RequestGuardStore`.
 
         Drops ``-1`` placeholders. MR v2 records each step once, in
@@ -234,7 +241,7 @@ class RequestIoSnapshotManager:
         new_ids = filter_valid_token_ids(token_ids)
         if not new_ids:
             return None
-        end = RequestGuardStore.get().append_output_ids(req_id, new_ids)
+        end = RequestGuardStore.get().append_output_ids(req_id, new_ids, expected_state=expected_state, wave=wave)
         # Same-wave ``include_token_ids`` snapshots must not keep pre-append ids.
         self.clear_req_cache(req_id)
         return end
@@ -244,7 +251,9 @@ class RequestIoSnapshotManager:
         req_ids: list[str] | None,
         sampled_rows: Any,
         *,
+        expected_states=None,
         output_ends: dict[str, int] | None = None,
+        wave_by_req: dict[str, int] | None = None,
     ) -> None:
         """Append one step of per-req sampled / accepted token rows."""
         if not req_ids or sampled_rows is None:
@@ -256,9 +265,40 @@ class RequestIoSnapshotManager:
                 row = sampled_rows[i]
             except (IndexError, TypeError, KeyError):
                 continue
-            end = self.append_output(req_id, row)
+            expected = expected_states.get(req_id) if expected_states is not None else None
+            if expected_states is not None and expected is None:
+                continue
+            end = self.append_output(
+                req_id, row, expected_state=expected, wave=wave_by_req.get(req_id) if wave_by_req else None
+            )
             if output_ends is not None and end is not None:
                 output_ends[req_id] = end
+
+    def append_single_token_batch(
+        self,
+        req_ids: list[str],
+        sampled_rows: Any,
+        *,
+        output_ends: dict[str, int] | None = None,
+        wave_by_req: dict[str, int] | None = None,
+    ) -> dict[str, RequestGuardState] | None:
+        if type(sampled_rows) is not list or len(sampled_rows) != len(req_ids):
+            return None
+        rows = []
+        for rid, row in zip(req_ids, sampled_rows):
+            if type(rid) is not str or not rid or type(row) is not list or len(row) != 1:
+                return None
+            token = row[0]
+            if type(token) is not int or token < 0:
+                return None
+            rows.append((rid, token))
+        owners = RequestGuardStore.get().append_single_token_batch(
+            rows, output_ends=output_ends, wave_by_req=wave_by_req
+        )
+        if owners is not None:
+            for rid in owners:
+                self.clear_req_cache(rid)
+        return owners
 
     def snapshot(
         self,
@@ -387,7 +427,8 @@ def _prompt_ids_from_req_states(
     all_token_ids = getattr(req_states, "all_token_ids", None)
     if all_token_ids is None:
         return None
-    return _read_staged_row(all_token_ids, idx, n)
+    row = _read_staged_row(all_token_ids, idx, n)
+    return row if request_state_index(req_states, req_id) == idx else None
 
 
 def _output_from_req_states(
@@ -430,6 +471,8 @@ def _output_from_req_states(
     if all_token_ids is None:
         return out_n, None
     ids = _read_staged_row(all_token_ids, idx, prompt_n + out_n)
+    if request_state_index(req_states, req_id) != idx:
+        return None
     if ids is None:
         return out_n, None
     return out_n, ids[prompt_n:]
@@ -485,9 +528,9 @@ def prompt_token_ids_for_request(
                 if n <= 0:
                     return []
                 row = token_ids_cpu[idx_i, :n]
-                if hasattr(row, "tolist"):
-                    return [int(x) for x in row.tolist()]
-                return [int(x) for x in row]
+                ids = [int(x) for x in (row.tolist() if hasattr(row, "tolist") else row)]
+                if request_row_index(input_batch, req_id, idx_i) == idx_i:
+                    return ids
 
     from_states = _prompt_ids_from_req_states(getattr(runner, "req_states", None), req_id)
     if from_states is not None:

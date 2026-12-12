@@ -95,7 +95,7 @@ Report JSON top-level includes `dump_attempted` (whether `dump_kv` was in `on_tr
 
 | Type | Stage | Typical use |
 |------|-------|-------------|
-| `token_repeat` | after sample | Stutter / repetition |
+| `token_repeat` | after sample | Pattern-based stutter / repetition (in-tree native CPU extension) |
 | `logits_finite` | before sample | NaN/Inf logits (`isfinite` + gate; default **async** `.item()` wait at after-sample — logits may be mutated by grammar before wait; set `item_sync: true` for sync pre-sample gate/kind). Hit resolves indices/kind then enqueues; after-sample drains. Unattributable rows: warning only (no guessed / null-req report). |
 | `spec_acceptance` | after spec | Spec-decode acceptance drift (via `run_sample_phase` → `check_after_spec`; v2 stashes accept stats in `postprocess_sampled`) |
 
@@ -119,7 +119,7 @@ Applies to all detectors:
 | `report.max_per_req` reached (default `1`) | Detection **stops for that request** — later anomalies of *any* incident type are missed by design. Raise the cap when more reports per request are needed |
 | Online KV / position meta detectors are **not** in this release | KV-side anomalies raise no online incident; use `dump_kv` for offline inspection |
 | Detector scan raises (`isfinite` / `.item()` / D2H failure) | A warning is logged and the step yields no incident — check `ascend_log` warnings before trusting a quiet report |
-| `token_repeat` alerts once per request | After the first alert, the same request is not re-alerted until it finishes or `window` is hot-reloaded (detector-side gate, independent of `report.max_per_req`) |
+| `token_repeat` alerts once per request | After the first alert, the detector suppresses further alerts for that request until detection restarts or the request finishes. The report limit still applies. |
 
 `logits_finite`:
 
@@ -134,11 +134,9 @@ Applies to all detectors:
 
 | Case | Effect |
 |------|--------|
-| Warmup (`min_tokens`, default `32`) | Repetition within the first 32 content tokens of a request is not alerted |
+| Check interval | Pattern rules run every 64 raw output tokens. At request completion, the detector checks the remaining tail. |
 | Intent blindness | The detector scores output token ids only (no logprobs, no prompt context): a prompt that legitimately requests repeated text (`print 'ha' 200 times`, lists, lyrics) is indistinguishable from fault-induced stutter — expect **false alerts** on such workloads |
-| Garbled output | Only local token re-reading is scored — garbled output that is not locally repetitive (random / mojibake tokens) raises no alert; there is no logprob / entropy detector in this release |
-| Heuristic thresholds (`window`, `repeat_sum_threshold`, `consecutive_hits`) | Slow or subtle drift can stay under the threshold and never alert — tune per workload; lowering the threshold to catch it increases false alerts on benign repetitive content |
-| `ignore_token_ids` | Excluded token ids are invisible to the detector |
+| Pattern coverage | Garbled output can pass undetected when it matches none of the packaged repetition rules. See the [rule list and tokenizer requirements](../configuration/runtime_config.md#token_repeat). |
 | Report truncation | A `token_repeat` report's output ends at the triggering sample, even if later samples arrived while detection was queued (see [Quick start](#quick-start)) |
 
 `spec_acceptance`:
@@ -164,6 +162,7 @@ Default `on_trigger` is `["report"]`. Per-detector overrides:
 ```json
 "token_repeat": {
   "enabled": true,
+  "think_end": -1,
   "on_trigger": ["report", "dump_kv"],
   "dump_kv": { "scope": "request" }
 }
@@ -213,3 +212,10 @@ Residual risks (PD cross-machine, DCP full-sequence stitch, offload-backed dump)
 - [runtime_config.md](../configuration/runtime_config.md) — JSON field reference
 - Compatibility epic: [vllm-ascend#21976](https://github.com/vllm-project/vllm-ascend/issues/21976)
 - Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/runtime_guard_{design,ops}.md`
+
+## Token repetition (pattern)
+
+Field reference, warmup, and alert `detail.reason` / `detail.rule` live under
+[runtime_config.md — token_repeat](../configuration/runtime_config.md#token_repeat).
+The native extension builds with vllm-ascend (`native_pattern`); no separate
+pip package.

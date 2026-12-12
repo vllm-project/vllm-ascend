@@ -85,6 +85,9 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
 
     _instance: ClassVar[RuntimeGuardProcessor | None] = None
     _lock: ClassVar[threading.Lock] = threading.Lock()
+    # Terminal-reap job in flight (see _reap_finished_requests). Class-level
+    # default keeps bare test stand-ins (no _init_from_runner) working.
+    _reap_job_inflight: bool = False
 
     def __new__(cls, runner: Any | None = None):
         # ``RuntimeGuardProcessor(runner)`` is an alias of :meth:`bind`.
@@ -137,6 +140,8 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         ascend = runner.ascend_config
         runtime_config: RuntimeConfig = ascend.runtime_config
 
+        self._reap_lock = threading.RLock()
+        self._reap_job_inflight = False
         self.runner = runner
         self.runtime_config = runtime_config
         # Leader materializes JSON once. Non-leaders no-op inside persist_bootstrap_config.
@@ -199,21 +204,24 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
 
     def _rebind_runner(self, runner: Any) -> None:
         """Point nested components at a new runner (same process, rare rebuild)."""
-        if runner is self.runner:
-            return
-        logger.info("[runtime_guard] rebinding processor singleton to a new runner")
-        ascend = runner.ascend_config
-        runtime_config: RuntimeConfig = ascend.runtime_config
-        self.runner = runner
-        self.runtime_config = runtime_config
-        self.action_executor.rebind_runner(runner, runtime_config=runtime_config)
-        self.detectors.rebind_runner(runner)
-        # Tokenizer may differ across runners; force lazy reload.
-        self._tokenizer = None
-        self._tokenizer_failed = False
-        self.action_executor.start()
-        if not self._bus_worker.started:
-            self._bus_worker.start()
+        with self._reap_lock:
+            if runner is self.runner:
+                return
+            logger.info("[runtime_guard] rebinding processor singleton to a new runner")
+            ascend = runner.ascend_config
+            runtime_config: RuntimeConfig = ascend.runtime_config
+            self.runner = runner
+            self.runtime_config = runtime_config
+            self.action_executor.rebind_runner(runner, runtime_config=runtime_config)
+            self.detectors.rebind_runner(runner, defer_warmup=True)
+            # Tokenizer may differ across runners; force lazy reload.
+            self._tokenizer = None
+            self._tokenizer_failed = False
+            self.action_executor.start()
+            if not self._bus_worker.started:
+                self._bus_worker.start()
+        self.detectors.warmup_token_repeat()
+        self._reap_finished_requests()
 
     def shutdown(self) -> None:
         """Stop async workers (process teardown / tests)."""
@@ -405,14 +413,94 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         return int(self.wave_tracker.current_wave())
 
     def _reap_finished_requests(self) -> None:
+        """Reap finished requests, off the engine thread whenever possible.
+
+        The terminal token_repeat flush plus Store cleanup runs native work
+        (tail folding over unread suffixes) and report IO (alert delivery).
+        Submit at most one reap to the worker using its reserved queue slot.
+        Only test doubles without the ActionQueue contract run inline.
+        """
+        if not RequestGuardStore.get().has_finished():
+            return
+        with self._reap_lock:
+            if self._reap_job_inflight:
+                return  # the queued job lists reapable state at run time
+            self._reap_job_inflight = True
+        try:
+            queue = self.action_executor.action_queue
+            ok = queue.submit(self._reap_job, reserve_reap_slot=True, on_discard=self._reap_discarded)
+        except Exception:
+            ok = None
+        if ok is True:
+            return  # queued; _reap_job clears the flag in its finally
+        self._reap_discarded()
+        if ok is not False:
+            self._run_reap_locked()
+
+    def _reap_discarded(self) -> None:
+        with self._reap_lock:
+            self._reap_job_inflight = False
+
+    def _reap_job(self) -> None:
+        retained: list[Any] = []
+        with self._reap_lock:
+            try:
+                waiting_for_warmup = self._reap_finished_requests_locked(retained)
+            finally:
+                self._reap_job_inflight = False
+        retained.clear()
+        # An epoch change on the final bounded build attempt may have left a
+        # pending build without an owner. Only its builder schedules another reap.
+        if waiting_for_warmup and self.detectors.warmup_token_repeat():
+            self._reap_finished_requests()
+
+    def _run_reap_locked(self) -> None:
+        retained: list[Any] = []
+        with self._reap_lock:
+            self._reap_finished_requests_locked(retained)
+        retained.clear()
+
+    def _reap_finished_requests_locked(self, retained: list[Any]) -> bool:
         """Clear reqs that are finished and drained."""
         store = RequestGuardStore.get()
         wave = self._current_wave()
         reapable = store.list_reapable(current_wave=wave)
         if not reapable:
-            return
+            return False
+        # Flush token_repeat's sub-64-token tail while IO/report context still exists.
+        # Forced reap may have outstanding jobs: Store identities invalidate
+        # late snapshots; never flush a state still being consumed.
+        drained = [rid for rid in reapable if (state := store.get_state(rid)) is not None and not state.cpu_jobs]
+        if len(drained) != len(reapable):
+            logger.warning(
+                "[runtime_guard] forced reap skips terminal token_repeat check for %d requests "
+                "with outstanding CPU jobs",
+                len(reapable) - len(drained),
+            )
+        deferred: set[str] = set()
+        try:
+            for alert in self.detectors.finish_requests(drained, deferred=deferred):
+                self._handle_alert(alert, detector=self.detectors.get(alert.incident_type))
+        except Exception:
+            # Invalid optional resources must not pin finished Store rows forever.
+            logger.exception("[runtime_guard] terminal token-repeat detect failed; cleaning finished requests")
+        # Tail alerts may arm dump jobs, which now pin the request as usual.
+        candidates = set(reapable)
+        reapable = [rid for rid in store.list_reapable(current_wave=wave, deferred=deferred) if rid in candidates]
+        if deferred and (forced := deferred.intersection(reapable)):
+            logger.warning(
+                "[runtime_guard] forced reap skips terminal token_repeat check for %d requests awaiting warmup",
+                len(forced),
+            )
+            deferred -= forced
+        from vllm_ascend.observability.runtime_guard.detector.token_repeat import TokenRepeatDetector
+
+        detector = self.detectors.get("token_repeat")
+        if isinstance(detector, TokenRepeatDetector):
+            retained.extend(detector.retain_native_states(reapable))
         store.clear_many(reapable, detectors=self.detectors)
         self.wave_tracker.discard_many(reapable)
+        return bool(deferred)
 
     def should_check_after_spec(self) -> bool:
         if not self.action_executor.is_action_leader():
@@ -641,6 +729,7 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             logits_alerts, snap = self.detectors.after_sample_hot_path(
                 sampled_token_ids,
                 req_ids=req_ids,
+                wave_by_req=wave_by_req,
             )
             log_sampling_meta_debug(self.runner, req_ids)
             for alert in logits_alerts:
@@ -651,49 +740,66 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
                     arm_wave=arm_wave,
                 )
             if snap is not None:
-                self._enqueue_after_sample_cpu(snap, wave_by_req)
-            self._reap_finished_requests()
+                self._enqueue_after_sample_cpu(snap)
 
-        self._soft_fail("check_after_sample", _run)
+        # Keep final output append and CPU pinning atomic against terminal reap.
+        with self._reap_lock:
+            self._soft_fail("check_after_sample", _run)
+        self._reap_finished_requests()
 
     def _enqueue_after_sample_cpu(
         self,
         snap: Any,
-        wave_by_req: dict[str, int],
     ) -> None:
         """Submit CPU after-sample detect; never run inline on get_output."""
         req_ids_job = [rid for rid in snap.req_ids if rid]
         store = RequestGuardStore.get()
-        store.add_cpu_jobs(req_ids_job)
+        store.add_cpu_jobs(req_ids_job, expected_states=snap.request_states)
 
-        def _cpu_job(
-            snap: Any = snap,
-            wave_by_req: dict[str, int] = wave_by_req,
-            req_ids_job: list[str] = req_ids_job,
-        ) -> None:
+        def release_cpu_jobs() -> None:
+            store.finish_cpu_jobs(req_ids_job, expected_states=snap.request_states)
+
+        def _cpu_job() -> None:
             try:
                 for alert in self.detectors.run_after_sample_cpu(snap):
-                    arm_wave = wave_by_req.get(alert.req_id) if alert.req_id else None
-                    self._handle_alert(
-                        alert,
-                        detector=self.detectors.get(alert.incident_type),
-                        arm_wave=arm_wave,
-                    )
+                    # Native work runs outside the reap lock. Recheck ownership
+                    # at delivery: the request may have been reaped/reused since
+                    # detection returned, or disabled while the result waited.
+                    with self._reap_lock:
+                        expected = snap.request_states.get(alert.req_id)
+                        owner = expected() if expected is not None else None
+                        detector = self.detectors.get(alert.incident_type)
+                        if (
+                            owner is None
+                            or store.get_state(alert.req_id) is not owner
+                            or owner.detection_stopped
+                            or getattr(detector, "epoch", None) != snap.detector_epoch
+                        ):
+                            continue
+                        self._handle_alert(
+                            alert,
+                            detector=detector,
+                            arm_wave=alert.wave,
+                        )
             except Exception:
                 logger.exception("[runtime_guard] after-sample CPU detect failed")
             finally:
-                RequestGuardStore.get().finish_cpu_jobs(req_ids_job)
+                release_cpu_jobs()
                 self._reap_finished_requests()
 
         queue = self.action_executor.action_queue
-        ok = bool(queue.submit(_cpu_job, heavy=True))
+        try:
+            ok = queue.submit(_cpu_job, heavy=True, on_discard=release_cpu_jobs)
+        except Exception:
+            release_cpu_jobs()
+            raise
         if not ok:
             logger.warning(
                 "[runtime_guard] after-sample CPU detect dropped (queue full or stopping); "
                 "token_repeat may miss this step req_ids=%s",
                 req_ids_job,
             )
-            store.finish_cpu_jobs(req_ids_job)
+            release_cpu_jobs()
 
 
 # ---- sampling meta debug ----

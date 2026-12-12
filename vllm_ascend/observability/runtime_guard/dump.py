@@ -290,12 +290,18 @@ def block_ids_for_request(
             input_batch = _runner_input_batch(runner)
         idx = request_row_index(input_batch, req_id, req_idx)
         state_idx = _state_idx_from_batch(input_batch, idx) if idx is not None else None
-    return _block_ids_from_v2_block_tables(
+    blocks = _block_ids_from_v2_block_tables(
         runner,
         state_idx=state_idx,
         manager_ids=manager_ids,
         kv_cache_group=kv_cache_group,
     )
+    if (
+        isinstance(getattr(req_states, "req_id_to_index", None), dict)
+        and request_state_index(req_states, req_id) != state_idx
+    ):
+        return []
+    return blocks
 
 
 def _runner_input_batch(runner: Any) -> Any | None:

@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import time
+from threading import RLock
 from typing import Any
 
 from vllm_ascend.logger import init_logger_ascend
@@ -52,6 +53,7 @@ class RuntimeGuardBusMixin:
     _kv_dump_jobs: list[dict[str, Any]]
     _deferred_kv_dump_jobs: list[dict[str, Any]]
     _bus_worker: Any
+    _reap_lock: RLock
     _merged_bus_inflight: bool
     _pending_merged_bus_dump_jobs: list[dict[str, Any]]
     _pending_merged_bus_can_dump: bool
@@ -66,6 +68,7 @@ class RuntimeGuardBusMixin:
     _drop_pending_dump_jobs: Any
     _refund_dropped_dump_arms: Any
     needs_sample_phase_hooks: Any
+    _reap_finished_requests: Any
 
     def _run_wave_head_bus(self) -> bool:
         # Wave-head: 1×due-broadcast([config_due, dump_due]) + per-lane bcasts.
@@ -84,17 +87,21 @@ class RuntimeGuardBusMixin:
         for the next sync reap. Deferred KV dump jobs already claimed for D2H
         are kept.
         """
-        self.action_executor.apply_runtime_config()
-        self.runtime_config.apply_ascend_log_level()
-        self.runtime_config.apply_metric_level()
-        self.detectors.apply_runtime_config()
-        self.report_writer.save_sensitive_info = self.runtime_config.report_save_sensitive_info()
-        self.report_writer.max_prompt_token_ids = self.runtime_config.report_max_prompt_token_ids()
-        self.report_writer.max_output_token_ids = self.runtime_config.report_max_output_token_ids()
-        self.report_writer.decode_token_ids = self.runtime_config.report_decode_token_ids()
-        self.report_writer.max_per_req = self.runtime_config.report_max_per_req()
-        if prev_needs_sample_hooks and not self.needs_sample_phase_hooks():
-            self._purge_guard_state_after_detectors_off()
+        # Serialize reset and IO purge with sampling and incident delivery.
+        with self._reap_lock:
+            self.action_executor.apply_runtime_config()
+            self.runtime_config.apply_ascend_log_level()
+            self.runtime_config.apply_metric_level()
+            self.detectors.apply_runtime_config(defer_warmup=True)
+            self.report_writer.save_sensitive_info = self.runtime_config.report_save_sensitive_info()
+            self.report_writer.max_prompt_token_ids = self.runtime_config.report_max_prompt_token_ids()
+            self.report_writer.max_output_token_ids = self.runtime_config.report_max_output_token_ids()
+            self.report_writer.decode_token_ids = self.runtime_config.report_decode_token_ids()
+            self.report_writer.max_per_req = self.runtime_config.report_max_per_req()
+            if prev_needs_sample_hooks and not self.needs_sample_phase_hooks():
+                self._purge_guard_state_after_detectors_off()
+        self.detectors.warmup_token_repeat()
+        self._reap_finished_requests()
 
     def _purge_guard_state_after_detectors_off(self) -> None:
         """Soft-purge detect-side state after all detectors are disabled.

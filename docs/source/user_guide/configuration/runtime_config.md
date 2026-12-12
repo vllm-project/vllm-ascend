@@ -103,13 +103,38 @@ Per-req INFO short-log throttle is a fixed internal interval (2s), not a JSON fi
 
 ### token_repeat
 
-| Key | Type | Default | Description |
+Enable `detector.token_repeat` to flag repetitive output, including looping token sequences,
+repeated words, and duplicate sentences. Merge this example into your runtime configuration.
+
+```json
+{
+  "detector": {
+    "token_repeat": {"enabled": true, "think_end": -1}
+  }
+}
+```
+
+| Parameter | Type | Default | Description |
 |-----|------|---------|-------------|
-| `window` | int | `32` | Sliding content window |
-| `repeat_sum_threshold` | int | `64` | Alert when sum of repeat scores exceeds this |
-| `min_tokens` | int | `32` | Minimum content tokens before alerting |
-| `consecutive_hits` | int | `1` | Required consecutive over-threshold steps |
-| `ignore_token_ids` | list[int] | `[]` | Token ids excluded from window scoring |
+| `enabled` | bool | `false` | Enable repetition detection. |
+| `think_end` | int | `-1` | Use `-1` for chat. For reasoning models, set the token ID of `</think>` to mark the start of the answer. Detection also runs during thinking. |
+
+**Requirements.** Use a build with `_pattern_native`. Source builds with `COMPILE_CUSTOM_KERNELS=0`
+omit it. The model needs a local ByteLevel BPE `tokenizer.json`. For Hugging Face model IDs, cache
+this file locally.
+
+**Hot reload and recovery.** Set `runtime_config_hot_reload=true` at startup to change `enabled` and
+`think_end` while serving. Rule thresholds are fixed. If warmup fails, inference continues with
+detection disabled. Check the warning, fix the cause, then disable and re-enable the detector.
+
+**Migrating an existing configuration.** Any of `window`, `repeat_sum_threshold`, `min_tokens`,
+`consecutive_hits`, `ignore_token_ids`, or `algorithm` in `detector.token_repeat` disables this
+detector. Remove these keys and set `enabled` to `true`.
+
+**Reading alerts.** In an incident report, `detail.reason` names the pattern and `detail.rule` gives
+the full rule ID. For example, `exact_x3` with `vllm[32,2000]x3` means a sequence of 32–2,000 raw
+tokens appeared three times in a row. The full rule list is in
+`native_pattern/resources/pattern.json`.
 
 ### logits_finite
 
@@ -152,8 +177,7 @@ Not a detector — control-plane for `dump.manual_dump`. Always runs `dump_kv` o
   "detector": {
     "token_repeat": {
       "enabled": true,
-      "window": 32,
-      "repeat_sum_threshold": 64,
+      "think_end": -1,
       "on_trigger": ["report", "dump_kv"],
       "dump_kv": { "scope": "request" }
     }

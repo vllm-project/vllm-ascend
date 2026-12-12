@@ -490,6 +490,8 @@ def test_tp0_drain_uses_pre_reload_hooks_for_soft_purge():
             wave_tracker=MagicMock(),
             _kv_dump_jobs=[],
             _deferred_kv_dump_jobs=[],
+            _reap_lock=threading.RLock(),
+            _reap_finished_requests=MagicMock(),
             needs_sample_phase_hooks=_hooks,
             _bus_worker=worker,
             _merged_bus_inflight=False,
@@ -541,6 +543,7 @@ def test_tp0_drain_uses_pre_reload_hooks_for_soft_purge():
             assert st.prompt_token_ids == [1, 2, 3]
             assert st.output_token_ids == []
             proc.detectors.disable_all.assert_called_once()
+            proc._reap_finished_requests.assert_called_once()
 
             # Re-enable: cumulative IO starts from empty suffix (mid-enable contract).
             hooks_on = True
