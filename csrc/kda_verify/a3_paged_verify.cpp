@@ -87,15 +87,24 @@ void verify(
     const auto probes = at::empty({kVectorLanes * blocks, 4 * kWindow, kDim}, checkpoint.options());
     const auto projection = at::empty_like(probes);
     const auto stream = c10_npu::getCurrentNPUStream(q.get_device()).stream();
+    // Keep tensor ownership on the submitting thread. The queued callback may
+    // be destroyed by the runtime while the graph allocator is locked.
+    const std::array<void *, 15> buffers{
+        checkpoint.data_ptr(), pages.data_ptr(), starts.data_ptr(), q.data_ptr(), k.data_ptr(),
+        v.data_ptr(), gate.data_ptr(), beta.data_ptr(), log_a.data_ptr(), bias.data_ptr(), out.data_ptr(),
+        correction.data_ptr(), key_gate.data_ptr(), probes.data_ptr(), projection.data_ptr()};
+    const auto qkv_stride = static_cast<uint32_t>(q.stride(1));
+    const auto beta_stride = static_cast<uint32_t>(beta.stride(1));
+    const auto page_stride = static_cast<uint32_t>(pages.stride(0));
+    const auto checkpoint_page_stride = static_cast<uint64_t>(checkpoint.stride(0));
     at_npu::native::OpCommand command;
     command.Name("A3KDAVerify");
     command.SetCustomHandler([=]() -> int {
         launch_paged_raw_verify_strided(
-            checkpoint.data_ptr(), pages.data_ptr(), starts.data_ptr(), q.data_ptr(), k.data_ptr(),
-            v.data_ptr(), gate.data_ptr(), beta.data_ptr(), log_a.data_ptr(), bias.data_ptr(), out.data_ptr(),
-            correction.data_ptr(), key_gate.data_ptr(), probes.data_ptr(), projection.data_ptr(), tasks, kHeads,
-            q.stride(1), beta.stride(1), pages.stride(0), checkpoint.stride(0),
-            static_cast<float>(lower_bound), blocks, stream);
+            buffers[0], buffers[1], buffers[2], buffers[3], buffers[4], buffers[5],
+            buffers[6], buffers[7], buffers[8], buffers[9], buffers[10], buffers[11],
+            buffers[12], buffers[13], buffers[14], tasks, kHeads, qkv_stride, beta_stride,
+            page_stride, checkpoint_page_stride, static_cast<float>(lower_bound), blocks, stream);
         return 0;
     });
     command.Run();
