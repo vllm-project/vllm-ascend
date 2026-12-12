@@ -73,6 +73,7 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     inject_qos,
     kv_alltoall_and_rearrange,
     parallel_info,
+    truncate_block_hashes_fallback,
     validate_register_region_count,
 )
 from vllm_ascend.distributed.utils import get_decode_context_model_parallel_rank
@@ -95,6 +96,7 @@ DONE_SENDING_MSG = b"done_sending_msg"
 FAILED_SENDING_MSG = b"failed_sending_msg"
 LAYERWISE_REUSE_WAIT_LOG_INTERVAL_SECONDS = 10.0
 LAYERWISE_THREAD_POLL_SECONDS = 0.1
+LAYERWISE_THREAD_STARTUP_TIMEOUT_SECONDS = 10.0
 
 
 @dataclass
@@ -152,6 +154,7 @@ class SendTask:
     layer_name: str = ""
     layer_names: list[str] = field(default_factory=list)
     failed_requests: dict[str, ReqMeta] = field(default_factory=dict)
+    completion_only: dict[str, ReqMeta] = field(default_factory=dict)
     # trans block info
     group_rearrange_block_ids: list[list[int]] | None = None
     group_num_blocks: list[int] | None = None
@@ -220,7 +223,44 @@ class SizedDict(OrderedDict):
             return value
 
 
-class KVCacheSendingLayerThread(threading.Thread):
+class _LayerwiseTransferThread(threading.Thread):
+    """Report startup failures to the worker that registered the cache."""
+
+    def __init__(self, ready_event: threading.Event):
+        super().__init__(daemon=True, name=type(self).__name__)
+        self.ready_event = ready_event
+        self._stop_requested = threading.Event()
+        self._startup_error: BaseException | None = None
+
+    def start_and_wait(self) -> None:
+        self.start()
+        if not self.ready_event.wait(timeout=LAYERWISE_THREAD_STARTUP_TIMEOUT_SECONDS):
+            self._stop_requested.set()
+            raise RuntimeError(f"Timed out starting Mooncake {self.name}")
+        if self._startup_error is not None:
+            raise RuntimeError(f"Failed to start Mooncake {self.name}: {self._startup_error}") from self._startup_error
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except BaseException as error:
+            if self.ready_event.is_set():
+                raise
+            self._startup_error = error
+            self.ready_event.set()
+
+    def _run(self) -> None:
+        raise NotImplementedError
+
+    def shutdown(self, timeout: float) -> None:
+        self._stop_requested.set()
+        if self.ident is not None:
+            self.join(timeout=timeout)
+        if self.is_alive():
+            raise RuntimeError(f"Mooncake {self.name} did not stop, retaining registered KV buffers")
+
+
+class KVCacheSendingLayerThread(_LayerwiseTransferThread):
     def __init__(
         self,
         engine: TransferEngine,
@@ -245,7 +285,7 @@ class KVCacheSendingLayerThread(threading.Thread):
         callback_func: Callable[..., None] = lambda x: None,
         reuse_completion_callback: Callable[[int, str | None], None] | None = None,
     ):
-        super().__init__(daemon=True, name="KVCacheSendingLayerThread")
+        super().__init__(ready_event)
         self.engine = engine
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
@@ -280,17 +320,11 @@ class KVCacheSendingLayerThread(threading.Thread):
         self.v_buffer = v_buffer
         self.enable_kv_quant = enable_kv_quant
         self.enable_c8_quant = enable_c8_quant
-        self.ready_event = ready_event
         self.callback_func = callback_func
         self.reuse_completion_callback = reuse_completion_callback
-        self._stop_requested = threading.Event()
 
     def shutdown(self, timeout: float) -> None:
-        self._stop_requested.set()
-        if self.ident is not None:
-            self.join(timeout=timeout)
-        if self.is_alive():
-            raise RuntimeError("Mooncake layerwise send thread did not stop; retaining registered KV buffers")
+        super().shutdown(timeout)
         # Queued tasks can retain cache views even after model-runner cleanup.
         while True:
             try:
@@ -299,7 +333,7 @@ class KVCacheSendingLayerThread(threading.Thread):
             except queue.Empty:
                 break
 
-    def run(self):
+    def _run(self):
         local_rank = get_world_group().local_rank
         device = torch.device(f"npu:{local_rank}")
         torch.npu.set_device(device)
@@ -333,6 +367,7 @@ class KVCacheSendingLayerThread(threading.Thread):
             self.failed_reqs.update(send_task.failed_requests)
             if send_task.layer_idx == (self.total_layers - 1):
                 completion_requests = {
+                    **send_task.completion_only,
                     **send_task.send_request,
                     **send_task.failed_requests,
                 }
@@ -622,7 +657,7 @@ class KVCacheSendingLayerThread(threading.Thread):
         return "; ".join(transfer_errors) if transfer_errors else None
 
 
-class KVCacheRecvingLayerThread(threading.Thread):
+class KVCacheRecvingLayerThread(_LayerwiseTransferThread):
     def __init__(
         self,
         tp_rank: int,
@@ -633,7 +668,7 @@ class KVCacheRecvingLayerThread(threading.Thread):
         metadata: MooncakeAgentMetadata,
         ready_event: threading.Event,
     ):
-        super().__init__(daemon=True, name="KVCacheRecvingLayerThread")
+        super().__init__(ready_event)
         self.tp_rank = tp_rank
         self.tp_size = tp_size
         self.pd_head_ratio = pd_head_ratio
@@ -644,16 +679,7 @@ class KVCacheRecvingLayerThread(threading.Thread):
         self.done_requests = set[str]()
         self.failed_requests = set[str]()
         self.task_tracker = dict[str, int]()
-        self.ready_event = ready_event
         self.metadata = metadata
-        self._stop_requested = threading.Event()
-
-    def shutdown(self, timeout: float) -> None:
-        self._stop_requested.set()
-        if self.ident is not None:
-            self.join(timeout=timeout)
-        if self.is_alive():
-            raise RuntimeError("Mooncake layerwise receive thread did not stop; retaining registered KV buffers")
 
     def get_and_clear_done_requests(self) -> set[str]:
         """
@@ -703,7 +729,7 @@ class KVCacheRecvingLayerThread(threading.Thread):
                 self.task_tracker.pop(req_id)
                 self.done_requests.add(req_id)
 
-    def run(self):
+    def _run(self):
         """Run the thread to handle KV cache transfer requests."""
         handshake_port = self.side_channel_port + self.tp_rank
         path = make_zmq_path("tcp", self.side_channel_host, handshake_port)
@@ -711,8 +737,8 @@ class KVCacheRecvingLayerThread(threading.Thread):
         encoder = msgspec.msgpack.Encoder()
         encoded_data = encoder.encode(self.metadata)
         with zmq_ctx(zmq.ROUTER, path) as sock:  # type: ignore
-            self.ready_event.set()
             decoder = msgspec.msgpack.Decoder(type=tuple)
+            self.ready_event.set()
             while not self._stop_requested.is_set():
                 try:
                     if not sock.poll(int(LAYERWISE_THREAD_POLL_SECONDS * 1000), zmq.POLLIN):
@@ -829,6 +855,10 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
+
+    def on_new_request(self, request: "Request") -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.on_new_request(request)
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         assert self.connector_scheduler is not None
@@ -966,7 +996,7 @@ class MooncakeLayerwiseConnectorScheduler:
         # Requests that need to start recv.
         # New requests are added by update_state_after_alloc in
         # the scheduler. Used to make metadata passed to Worker.
-        self._reqs_need_recv: dict[str, tuple[Request, list[int], list[list[int]]]] = {}
+        self._reqs_need_recv: dict[str, tuple[Request, int, tuple[list[int], ...]]] = {}
         self._reqs_need_send_layerwise: dict[str, SendReqInfo] = {}
         self.need_truncate = self._has_attn_mamba_hybrid_cache(kv_cache_config)
         self.kv_transfer_timeout_seconds = get_ascend_config().kv_transfer_timeout_seconds
@@ -1098,6 +1128,12 @@ class MooncakeLayerwiseConnectorScheduler:
             return num_prompt_tokens - 1
         return num_prompt_tokens
 
+    def on_new_request(self, request: "Request") -> None:
+        # P's local prefix lookup must leave at least one token of the
+        # truncated prompt for prefill, including at a full-block boundary.
+        if request.kv_transfer_params and request.kv_transfer_params.get("do_remote_decode"):
+            self._truncate_request_for_hybrid_prefill(request)
+
     def _truncate_request_for_hybrid_prefill(self, request: "Request") -> None:
         params = request.kv_transfer_params
         if (
@@ -1118,19 +1154,27 @@ class MooncakeLayerwiseConnectorScheduler:
         request._all_token_ids.pop()
         request.num_prompt_tokens -= 1
         request.max_tokens = 1
+        hash_block_size = self.kv_cache_config.hash_block_size
+        assert hash_block_size is not None
+        lookahead = self.vllm_config.num_hash_lookahead_tokens
+        truncate_hashes = getattr(request, "truncate_block_hashes", None)
+        if callable(truncate_hashes):
+            truncate_hashes(hash_block_size, lookahead)
+        else:
+            truncate_block_hashes_fallback(request, hash_block_size, lookahead)
         params["_p_side_truncated"] = True
 
     def _trim_hybrid_remote_block_ids(self, block_ids: tuple[list[int], ...], prompt_len: int) -> tuple[list[int], ...]:
         if not self.need_truncate or prompt_len <= 1:
             return block_ids
 
-        trimmed_block_ids: list[list[int]] = []
-        for group_block_ids, block_size in zip(block_ids, self.block_size):
-            if prompt_len % block_size == 1:
-                trimmed_block_ids.append(list(group_block_ids[:-1]))
-            else:
-                trimmed_block_ids.append(list(group_block_ids))
-        return tuple(trimmed_block_ids)
+        # Async admission may already have allocated just the prefill span.
+        # Mamba's state and speculative pages are indexed separately by the sender.
+        prefill_len = self._hybrid_prefill_token_count(prompt_len)
+        return tuple(
+            ids if isinstance(get_group_layout(group), MambaSpec) else ids[: math.ceil(prefill_len / block_size)]
+            for ids, block_size, group in zip(block_ids, self.block_size, self.kv_cache_config.kv_cache_groups)
+        )
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         """
@@ -1176,21 +1220,22 @@ class MooncakeLayerwiseConnectorScheduler:
         )
 
         if params is not None and params.get("do_remote_prefill"):
+            params["do_remote_prefill"] = False
+            # A local hit or prompt scoring can suppress the async load even
+            # when the scheduler supplies a nonempty block table.
+            if num_external_tokens == 0:
+                return
             do_virtual = params.get("do_virtual", False)
-            local_block_ids = (blocks.get_block_ids()) if num_external_tokens > 0 else []
-            remote_block_ids = self._trim_hybrid_remote_block_ids(local_block_ids, len(request.prompt_token_ids))
-            remote_cached_tokens = request.num_computed_tokens
-            # Get unhashed blocks to pull from remote.
+            local_block_ids = blocks.get_block_ids()
+            prompt_len = len(request.prompt_token_ids)
+            remote_block_ids = self._trim_hybrid_remote_block_ids(local_block_ids, prompt_len)
+            # vLLM updates request.num_computed_tokens after this hook. Exclude
+            # the locally shared prefix from P's writes into the full block table.
+            remote_cached_tokens = self._hybrid_prefill_token_count(prompt_len) - num_external_tokens
             logger.debug(
                 "MooncakeLayerwiseConnector update_state_after_alloc: add %s to need recv queue", request.request_id
             )
-            self._reqs_need_recv[request.request_id] = (
-                request,
-                [],  # request._all_token_ids,
-                local_block_ids,
-            )
-
-            params["do_remote_prefill"] = False
+            self._reqs_need_recv[request.request_id] = (request, remote_cached_tokens, local_block_ids)
 
             logger.info("Send request: %s to proxy metaserver: %s", request.request_id, params.get("metaserver", None))
             # All parameters here should appear in the returned dict of
@@ -1246,16 +1291,14 @@ class MooncakeLayerwiseConnectorScheduler:
 
         if self.vllm_config.kv_transfer_config.is_kv_consumer:
             # Loop through scheduled reqs and convert to ReqMeta.
-            for req_id, (req, token_ids, block_ids) in self._reqs_need_recv.items():
+            for req_id, (req, cached_tokens, block_ids) in self._reqs_need_recv.items():
                 assert req.kv_transfer_params is not None
-                # For the case where there are no remote blocks to pull
-                # (block_ids is empty), we don't need to schedule
-                # an async read on the worker side.
                 meta.add_new_req(
                     request_id=req_id,
-                    local_block_ids=block_ids,
+                    local_block_ids=list(block_ids),
                     kv_transfer_params=req.kv_transfer_params,
-                    token_ids=token_ids,
+                    prompt_len=self._hybrid_prefill_token_count(req.num_prompt_tokens),
+                    remote_cache_tokens=cached_tokens,
                 )
 
             # Clear the list once workers start the transfers
@@ -1760,8 +1803,7 @@ class MooncakeLayerwiseConnectorWorker:
                 callback_func=self.send_done_send_signal,
                 reuse_completion_callback=self._complete_layer_reuse,
             )
-            self.kv_send_layer_thread.start()
-            ready_event.wait()
+            self.kv_send_layer_thread.start_and_wait()
 
         if self.vllm_config.kv_transfer_config.is_kv_consumer:
             ready_event = threading.Event()
@@ -1774,8 +1816,7 @@ class MooncakeLayerwiseConnectorWorker:
                 metadata,
                 ready_event,
             )
-            self.kv_recv_layer_thread.start()
-            ready_event.wait()
+            self.kv_recv_layer_thread.start_and_wait()
 
     def get_finished(self) -> tuple[set[str], set[str]]:
         done_recving = (
@@ -1924,7 +1965,9 @@ class MooncakeLayerwiseConnectorWorker:
                 remote_port,
                 selected_p_cp_group,
                 selected_d_cp_group,
-                prompt_len,
+                # The mapping helper counts cached blocks separately when
+                # determining how many P ranks will signal completion.
+                prompt_len - round_down(req_meta.remote_cache_tokens, self.block_size[group_idx]),
                 self.block_size[group_idx],
                 req_meta,
                 self.total_num_kv_heads,
@@ -1999,11 +2042,28 @@ class MooncakeLayerwiseConnectorWorker:
                 ]
         return block_ids
 
+    def _uncached_cp_ranks(self, meta: ReqMeta, cp_size: int) -> set[int]:
+        # A sender issues one DONE across all cache groups, even when its
+        # last layer's group has no uncached block on this rank.
+        ranks = set[int]()
+        for spec in self.kv_cache_specs:
+            if isinstance(spec, MambaSpec):
+                return set(range(cp_size))
+            first = meta.remote_cache_tokens // spec.block_size
+            end = math.ceil(meta.prompt_len / spec.block_size)
+            ranks.update(idx % cp_size for idx in range(first, min(first + cp_size, end)))
+        return ranks
+
     def start_load_kv(self, metadata: MooncakeLayerwiseConnectorMetadata):
         """Track D-side receives without resetting forward/MTP send state."""
         if self.vllm_config.kv_transfer_config.is_kv_consumer:
             for req_id, meta in metadata.requests.items():
-                if meta.do_virtual:
+                if meta.do_virtual or (
+                    self.dcp_size > 1
+                    and 0 < meta.remote_cache_tokens < meta.prompt_len
+                    and any(meta.local_block_ids)
+                    and self.dcp_rank not in self._uncached_cp_ranks(meta, self.dcp_size)
+                ):
                     self.virtual_request.add(req_id)
                     continue
                 external_req_id = get_external_request_id(req_id)
@@ -2023,13 +2083,22 @@ class MooncakeLayerwiseConnectorWorker:
             for req_idx, (req_id, req_meta) in enumerate(metadata.requests.items()):
                 transfer_mappings: dict[tuple[str, int], dict[str, Any]] = {}
                 self._align_remote_block_ids(req_meta)
+                multiple_cp_groups = (
+                    self.num_kv_cache_groups > 1
+                    and req_meta.remote_cache_tokens > 0
+                    and self.pcp_size * self.dcp_size > 1
+                )
+                all_groups_finished = True
                 for i, kv_cache_spec in enumerate(self.kv_cache_specs):
+                    group_meta = copy.copy(req_meta) if multiple_cp_groups else req_meta
                     if isinstance(kv_cache_spec, MambaSpec):
                         single_group_transfer_mappings = self._get_kv_split_metadata_for_mamba(
-                            req_meta, req_idx, req_id, i
+                            group_meta, req_idx, req_id, i
                         )
                     else:
-                        single_group_transfer_mappings = self._get_kv_split_metadata(req_meta, req_idx, req_id, i)
+                        single_group_transfer_mappings = self._get_kv_split_metadata(group_meta, req_idx, req_id, i)
+                    if multiple_cp_groups:
+                        all_groups_finished &= group_meta.chunk_finish
                     for (host, port), block_dict in single_group_transfer_mappings.items():
                         if (host, port) not in transfer_mappings:
                             transfer_mappings[(host, port)] = {
@@ -2054,6 +2123,13 @@ class MooncakeLayerwiseConnectorWorker:
                     update_req_meta.local_block_ids = self._get_kernel_block_ids(block_dict["local_block_ids"])
                     update_req_meta.remote_block_ids = self._get_kernel_block_ids(block_dict["remote_block_ids"])
                     update_req_meta.trans_count = block_dict["trans_count"]
+                    if multiple_cp_groups:
+                        update_req_meta.chunk_finish = all_groups_finished
+                        senders = self._uncached_cp_ranks(req_meta, self.pcp_size * self.dcp_size)
+                        dcp_size = req_meta.remote_dcp_size
+                        dcp_rank = (port - req_meta.remote_port) % dcp_size
+                        count = sum(rank % dcp_size == dcp_rank for rank in senders) * self.pd_head_ratio
+                        update_req_meta.trans_count = [count] * self.num_kv_cache_groups
                     update_metadata[req_id] = update_req_meta
             metadata.requests = {}
             for req_id, req_meta in update_metadata.items():
@@ -2240,6 +2316,14 @@ class MooncakeLayerwiseConnectorWorker:
             )
             for req_id, req_meta in connector_metadata.requests.items():
                 if len(req_meta.local_block_ids) <= layer_group_idx or not req_meta.local_block_ids[layer_group_idx]:
+                    if (
+                        self.current_layer == self.total_layers - 1
+                        and req_meta.chunk_finish
+                        and req_meta.remote_cache_tokens
+                        and any(req_meta.local_block_ids)
+                        and self.pcp_size * self.dcp_size > 1
+                    ):
+                        layer_send_task.completion_only[req_id] = req_meta
                     continue
                 try:
                     req_meta_update = self.update_decoder_info(req_id, req_meta)
