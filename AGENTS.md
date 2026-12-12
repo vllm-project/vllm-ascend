@@ -83,6 +83,8 @@ For a **new environment variable**, the PR must show why it must be introduced. 
 
 ## Testing
 
+Before adding or modifying tests, read and follow [tests/AGENTS.md](tests/AGENTS.md) for test design principles.
+
 Run tests appropriate to the change and complete required checks. Broaden or repeat testing when new changes, failures, or unresolved risks justify it.
 
 When preparing or reviewing a PR, read the [Choose coverage for your change](docs/source/developer_guide/contribution/testing.md#choose-coverage-for-your-change) and [Write the PR description](docs/source/developer_guide/contribution/pull_requests.md#write-the-pr-description) for coverage, hardware evidence, and validation reporting. Use the other sections of the same guide for environment setup and test commands as needed.
