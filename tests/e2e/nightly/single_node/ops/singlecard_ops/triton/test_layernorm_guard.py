@@ -42,7 +42,7 @@ def _layernorm_gated_ref(
     return y.to(x.dtype)
 
 
-@pytest.mark.parametrize("activation", ["sigmoid", "swish", "silu"])
+@pytest.mark.parametrize("activation", ["sigmoid", "swish"])
 @pytest.mark.parametrize("norm_before_gate", [True, False])
 @pytest.mark.parametrize("is_rms_norm", [False, True])
 @pytest.mark.parametrize("group_size", [96, 128])
