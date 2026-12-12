@@ -1126,11 +1126,15 @@ class NPUWorker(GPUWorker):
         # vLLM 0.34.0's generic V2 warmup samples dummy batches without setting
         # up LoRA mappings; with LoRA enabled those steps fault on Ascend in the
         # sampler/post_update kernels. The warmup is only a compile-time
-        # optimization, so leave those kernels to compile lazily on first use.
-        if vllm_version_is("0.34.0") and isinstance(getattr(self.vllm_config, "lora_config", None), LoRAConfig):
-            kernel_config = getattr(self.vllm_config, "kernel_config", None)
-            if kernel_config is not None:
-                kernel_config.enable_jit_warmup = False
+        # optimization, so disable JIT warmup for those dummy batches only and
+        # restore it before the Ascend pre-capture JIT compile.
+        kernel_config = getattr(self.vllm_config, "kernel_config", None)
+        skip_lora_jit_warmup = (
+            vllm_version_is("0.34.0")
+            and isinstance(getattr(self.vllm_config, "lora_config", None), LoRAConfig)
+            and kernel_config is not None
+        )
+        jit_warmup_enabled = getattr(kernel_config, "enable_jit_warmup", True)
         # Note: need to adapt for graph mode.
         warmup_sizes = (self.vllm_config.compilation_config.compile_sizes or []).copy()
         if not self.model_config.enforce_eager:
@@ -1150,9 +1154,15 @@ class NPUWorker(GPUWorker):
                 if not any(x in compile_range for x in all_sizes):
                     warmup_sizes.append(compile_range.end)
 
-        for size in sorted(warmup_sizes, reverse=True):
-            logger.info("Compile and warming up model for size %d", size)
-            self.model_runner._dummy_run(size)
+        if skip_lora_jit_warmup:
+            kernel_config.enable_jit_warmup = False
+        try:
+            for size in sorted(warmup_sizes, reverse=True):
+                logger.info("Compile and warming up model for size %d", size)
+                self.model_runner._dummy_run(size)
+        finally:
+            if skip_lora_jit_warmup:
+                kernel_config.enable_jit_warmup = jit_warmup_enabled
 
         from vllm_ascend.model_executor.warmup.kernel_warmup import kernel_warmup
 

@@ -39,14 +39,13 @@ def _worker_port(port: int) -> int:
     base ports unchanged.
     """
     worker = os.environ.get("PYTEST_XDIST_WORKER", "")
+    offset = 0
     if worker.startswith("gw"):
-        try:
-            return port + int(worker[2:]) * 200
-        except ValueError:
-            pass
+        with contextlib.suppress(ValueError):
+            offset += int(worker[2:]) * 200
     if os.environ.get("VLLM_VERSION"):
-        return port + 10000
-    return port
+        offset += 10000
+    return port + offset
 
 
 # The 200-port step also separates the layerwise proxy's 191xx ports.

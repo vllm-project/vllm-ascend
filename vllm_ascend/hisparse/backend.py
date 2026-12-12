@@ -15,6 +15,8 @@ from vllm.v1.hisparse.backend import HiSparseBackend
 
 from vllm_ascend.utils import vllm_version_is
 
+from . import cache_ops
+
 if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -213,16 +215,12 @@ class AscendHiSparseBackend(HiSparseBackend):
     if vllm_version_is("0.34.0"):
 
         def gather_resident_rows(self, source: torch.Tensor, destination: torch.Tensor, row_ids: torch.Tensor) -> None:
-            from .cache_ops import gather_resident_rows
-
-            gather_resident_rows(source, destination, row_ids)
+            cache_ops.gather_resident_rows(source, destination, row_ids)
 
     else:
 
         def gather_device_rows(self, source: torch.Tensor, destination: torch.Tensor, row_ids: torch.Tensor) -> None:
-            from .cache_ops import gather_resident_rows
-
-            gather_resident_rows(source, destination, row_ids)
+            cache_ops.gather_resident_rows(source, destination, row_ids)
 
     def swap_blocks_batch(self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor) -> None:
         if self._failed_dma_batches:

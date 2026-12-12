@@ -690,6 +690,7 @@ def test_direct_target_mirror_survives_legal_draft_writes(
                 device=source.device,
                 max_num_reqs=max_num_reqs,
                 resident_source_index=group,
+                device_group_index=group,
                 request_state_indices=states,
                 hot_backing=source,
                 hot=view,
