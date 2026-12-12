@@ -1,0 +1,4 @@
+pr: 25163
+entries:
+  - category: bugfix
+    text: MooncakeConnectorV2 decode instances no longer crash at start with transformers 5.x for models whose layers have different KV head counts (for example Gemma 4), which raised AmbiguousGlobalPerLayerAttributeError.
