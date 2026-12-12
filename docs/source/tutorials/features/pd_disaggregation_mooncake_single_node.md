@@ -315,3 +315,22 @@ curl http://192.0.0.1:8080/v1/chat/completions \
         "temperature": 0
     }'
 ```
+
+### Decode health probe with MooncakeHybridConnector
+
+Send a completion request directly to a Decode instance configured with
+`MooncakeHybridConnector`. Include the following request-body field:
+
+```json
+{
+  "kv_transfer_params": {
+    "do_remote_prefill": true,
+    "do_virtual": true
+  }
+}
+```
+
+Decode reports the KV receive as complete without contacting Prefill. The
+probe exercises Decode scheduling and inference with synthetic cache hits.
+Use a dedicated Decode instance with prefix caching disabled and check
+request completion only, since the generated text has no valid prompt KV.
