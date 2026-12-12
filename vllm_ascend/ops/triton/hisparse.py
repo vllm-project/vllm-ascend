@@ -406,42 +406,15 @@ def _invalidate_recycled_range(
 _BLOCK_ARGS = [f"b{i}" for i in range(32)]
 
 
+# fmt: off
 @triton.jit(do_not_specialize=_BLOCK_ARGS, do_not_specialize_on_alignment=_BLOCK_ARGS)
 def _invalidate_recycled_groups(
     tables,
     state_indices,
-    b0,
-    b1,
-    b2,
-    b3,
-    b4,
-    b5,
-    b6,
-    b7,
-    b8,
-    b9,
-    b10,
-    b11,
-    b12,
-    b13,
-    b14,
-    b15,
-    b16,
-    b17,
-    b18,
-    b19,
-    b20,
-    b21,
-    b22,
-    b23,
-    b24,
-    b25,
-    b26,
-    b27,
-    b28,
-    b29,
-    b30,
-    b31,
+    b0, b1, b2, b3, b4, b5, b6, b7,
+    b8, b9, b10, b11, b12, b13, b14, b15,
+    b16, b17, b18, b19, b20, b21, b22, b23,
+    b24, b25, b26, b27, b28, b29, b30, b31,
     STATES: tl.constexpr,
     HOT: tl.constexpr,
     PAGE_ROWS: tl.constexpr,
@@ -450,38 +423,10 @@ def _invalidate_recycled_groups(
     ptr, mask, value = _load_recycled_tile(tables, state_indices, STATES, HOT, TILE)
     # Integer page starts stay exact at INT32_MAX on A3, unlike division.
     blocks = (
-        b0,
-        b1,
-        b2,
-        b3,
-        b4,
-        b5,
-        b6,
-        b7,
-        b8,
-        b9,
-        b10,
-        b11,
-        b12,
-        b13,
-        b14,
-        b15,
-        b16,
-        b17,
-        b18,
-        b19,
-        b20,
-        b21,
-        b22,
-        b23,
-        b24,
-        b25,
-        b26,
-        b27,
-        b28,
-        b29,
-        b30,
-        b31,
+        b0, b1, b2, b3, b4, b5, b6, b7,
+        b8, b9, b10, b11, b12, b13, b14, b15,
+        b16, b17, b18, b19, b20, b21, b22, b23,
+        b24, b25, b26, b27, b28, b29, b30, b31,
     )
     hit = tl.full((TILE,), False, tl.int1)
     if (PAGE_ROWS & (PAGE_ROWS - 1)) == 0:
@@ -493,3 +438,4 @@ def _invalidate_recycled_groups(
             first = blocks[i] * PAGE_ROWS
             hit = hit | ((value >= first) & (value <= first + (PAGE_ROWS - 1)))
     tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)
+# fmt: on
