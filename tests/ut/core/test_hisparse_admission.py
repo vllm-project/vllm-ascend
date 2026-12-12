@@ -165,7 +165,7 @@ def test_hybrid_ascendstore_admission_only_replaces_resident():
     assert not isinstance(get_group_layout(resident), AscendStoreHiSparseResidentSpec)
     assert isinstance(get_group_layout(store_resident), AscendStoreHiSparseResidentSpec)
     if not vllm_version_is("0.34.0"):
-        assert resident.manager_cls is HiSparseResidentManager
+        assert resident.manager_cls is HiSparseDeviceManager
         assert store_resident.manager_cls is AscendStoreHiSparseResidentManager
 
 
