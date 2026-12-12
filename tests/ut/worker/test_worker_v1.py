@@ -1723,6 +1723,7 @@ class TestNPUWorker(TestBase):
             )
             worker.model_runner._init_kv_zero_meta.assert_called_once_with()
 
+
 class TestNPUWorkerWeightUpdate(TestBase):
     def _make_worker(self, engine=None):
         from vllm_ascend.worker.worker import NPUWorker

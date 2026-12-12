@@ -127,7 +127,6 @@ class TestCommonCP(unittest.TestCase):
         self.assertIsInstance(lse_final, torch.Tensor)
 
 
-
 class TestDCPQReplicationConfig(unittest.TestCase):
     @staticmethod
     def _make_dcp_q_replicate_config(requested=True, **hf_config):

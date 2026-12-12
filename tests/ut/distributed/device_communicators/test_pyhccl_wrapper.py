@@ -95,7 +95,7 @@ class TestHCLLLibrary(TestBase):
 
     @patch.object(HCCLLibrary, "HCCL_CHECK")
     def test_lib_entry_points_forward_args_and_check_status(self, mock_hccl_check):
-        """Each wrapper calls its native symbol with the given args and HCCL_CHECKs the status.
+        """Each wrapper calls its native symbol with the given args and checks the status with HCCL_CHECK.
 
         Forwarded-argument fidelity is the contract here: these ctypes shims
         exist to translate Python calls into the raw HCCL ABI.

@@ -543,8 +543,8 @@ class TestNPUWorkerV2(TestBase):
             worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
             worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
             worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
-            mock_warmup_kernels.side_effect = lambda *args, **kwargs: (
-                seen_max_num_tokens.append(worker.model_runner.max_num_tokens)
+            mock_warmup_kernels.side_effect = lambda *args, **kwargs: seen_max_num_tokens.append(
+                worker.model_runner.max_num_tokens
             )
 
             worker.compile_or_warm_up_model()

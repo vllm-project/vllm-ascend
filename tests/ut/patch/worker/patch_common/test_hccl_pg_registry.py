@@ -304,8 +304,6 @@ def test_clear_removes_entries_without_destroying_handles():
     destroy_fn.assert_not_called()
 
 
-
-
 @pytest.mark.parametrize(
     "make_options",
     [
