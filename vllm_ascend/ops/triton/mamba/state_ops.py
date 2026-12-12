@@ -5,34 +5,11 @@
 import math
 
 import torch
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import triton
+
+from vllm_ascend.ops.triton._indexed_row_map import _indexed_row_map_kernel
 
 STATE_COPY_BLOCK_BYTES = 16384
-
-
-@triton.jit
-def _gather_initial_states_kernel(
-    state,
-    output,
-    indices,
-    has_initial_state,
-    stride_state_batch,
-    stride_indices,
-    stride_has_initial_state,
-    ROW_SIZE: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    row = tl.program_id(1)
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    has_state = tl.load(has_initial_state + row * stride_has_initial_state).to(tl.int1)
-    # Mask the index load too: fresh rows may carry invalid sentinel indices.
-    source_row = tl.load(indices + row * stride_indices, mask=has_state, other=0).to(tl.int64)
-    values = tl.load(
-        state + source_row * stride_state_batch + offsets,
-        mask=has_state & (offsets < ROW_SIZE),
-        other=0,
-    )
-    tl.store(output + row * ROW_SIZE + offsets, values, offsets < ROW_SIZE)
 
 
 def gather_initial_states(state: torch.Tensor, indices: torch.Tensor, has_initial_state: torch.Tensor) -> torch.Tensor:
@@ -51,15 +28,17 @@ def gather_initial_states(state: torch.Tensor, indices: torch.Tensor, has_initia
     assert indices.shape == has_initial_state.shape
     assert indices.device == has_initial_state.device == state.device
     block_size = min(triton.next_power_of_2(row_elements), STATE_COPY_BLOCK_BYTES // state.element_size())
-    _gather_initial_states_kernel[(triton.cdiv(row_elements, block_size), indices.numel())](
+    _indexed_row_map_kernel[(triton.cdiv(row_elements, block_size), indices.numel())](
         state,
         output,
         indices,
-        has_initial_state,
         state.stride(0),
         indices.stride(0),
+        0,
+        has_initial_state,
         has_initial_state.stride(0),
-        row_elements,
-        block_size,
+        ROW_SIZE=row_elements,
+        BLOCK_SIZE=block_size,
+        TO_CACHE=False,
     )
     return output
