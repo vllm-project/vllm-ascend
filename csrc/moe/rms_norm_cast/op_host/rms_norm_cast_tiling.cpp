@@ -5,6 +5,7 @@
 #include "rms_norm_cast_tiling.h"
 #include "log/ops_log.h"
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace optiling {
@@ -70,11 +71,15 @@ ge::graphStatus Tiling4RmsNormCast(gert::TilingContext* context)
 
     const auto* attrs = context->GetAttrs();
     OP_CHECK_NULL_WITH_CONTEXT(context, attrs);
-    const float* epsilon = attrs->GetFloat(0);
-    OP_CHECK_NULL_WITH_CONTEXT(context, epsilon);
-    OP_CHECK_IF(*epsilon < 0.0f, OP_LOGE(context, "epsilon must be non-negative"), return ge::GRAPH_FAILED);
+    const float* epsilon_ptr = attrs->GetFloat(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, epsilon_ptr);
+    const float epsilon = *epsilon_ptr;
+    OP_CHECK_IF(!std::isfinite(epsilon) || epsilon < 0.0f,
+                OP_LOGE(context, "epsilon must be finite and non-negative"), return ge::GRAPH_FAILED);
 
-    const auto dtype = context->GetInputDesc(0)->GetDataType();
+    const auto* input_desc = context->GetInputDesc(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, input_desc);
+    const auto dtype = input_desc->GetDataType();
     OP_CHECK_IF(dtype != ge::DT_FLOAT16 && dtype != ge::DT_BF16,
                 OP_LOGE(context, "x only supports float16 and bfloat16"), return ge::GRAPH_FAILED);
     const bool is_bf16 = (dtype == ge::DT_BF16);
@@ -136,10 +141,14 @@ ge::graphStatus Tiling4RmsNormCast(gert::TilingContext* context)
     tiling.set_tail_rows(tail_rows);
     tiling.set_rows_per_tile(rows_per_tile);
     tiling.set_inv_num_col(1.0f / static_cast<float>(num_col));
-    tiling.set_epsilon(*epsilon);
-    tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
-    context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
-    context->GetWorkspaceSizes(1)[0] = 0;
+    tiling.set_epsilon(epsilon);
+    auto* raw_tiling_data = context->GetRawTilingData();
+    OP_CHECK_NULL_WITH_CONTEXT(context, raw_tiling_data);
+    tiling.SaveToBuffer(raw_tiling_data->GetData(), raw_tiling_data->GetCapacity());
+    raw_tiling_data->SetDataSize(tiling.GetDataSize());
+    size_t* workspaces = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, workspaces);
+    workspaces[0] = 0;
     return ge::GRAPH_SUCCESS;
 }
 }  // namespace

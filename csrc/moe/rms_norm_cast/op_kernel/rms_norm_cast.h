@@ -101,6 +101,11 @@ public:
     }
 
 private:
+    // UB tile memory-layout contract shared by CopyInTile / ComputeTile / CopyOutTile:
+    // - is_aligned_ (num_col_ % 16 == 0): tightly packed [cur_rows, num_col_] layout with
+    //   row stride vec_stride = num_col_ (loaded/stored via a single contiguous DataCopy).
+    // - !is_aligned_ (num_col_ % 16 != 0): 32B-row-padded [cur_rows, num_col_aligned_] layout
+    //   with row stride vec_stride = num_col_aligned_ (each row transferred via DataCopyCustom).
     __aicore__ inline void CopyInTile(uint32_t tile_idx)
     {
         const uint32_t r0 = row_begin_ + tile_idx * rows_per_tile_;
@@ -345,7 +350,7 @@ public:
             if (use_small_reduce_) {
                 ReduceSumFast<2048>(work, work, reduce, static_cast<int32_t>(num_col_));
             } else {
-                ReduceSumFast<16384>(work, work, reduce, static_cast<int32_t>(num_col_));
+                ReduceSumFast<16320>(work, work, reduce, static_cast<int32_t>(num_col_));
             }
 
             Muls(work, work, inv_num_col_, 1);

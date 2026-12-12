@@ -38,7 +38,7 @@ struct IsSame<Tp, Tp> : public TrueType {};
 // dstRepStride=0 RAW stalls on every repeat. `MAX_FOLD_ELEMS` equals
 // (reduce_scratch_floats / 8) * 64:
 //   - 8192  (1024 floats = 4 KiB) for DoubleBuf up to H = 8192
-//   - 16384 (2048 floats = 8 KiB) for Compact up to H = 15360
+//   - 16320 (2040/2048 floats = 8 KiB, <= 255 repeats) for Compact up to H = 15360
 //   - 2048  (256  floats = 1 KiB) for Compact extreme H up to 16288
 // `src` may be modified in-place; the scalar sum lands in `dst[0]`.
 template <int32_t MAX_FOLD_ELEMS>
@@ -46,6 +46,9 @@ __aicore__ inline void ReduceSumFast(
     const LocalTensor<float>& dst, const LocalTensor<float>& src,
     const LocalTensor<float>& reduce, int32_t count)
 {
+    static_assert(MAX_FOLD_ELEMS <= 255 * NUM_PER_REP_FP32 &&
+                      (MAX_FOLD_ELEMS % NUM_PER_REP_FP32) == 0,
+                  "MAX_FOLD_ELEMS must fit 8-bit repeat count (<= 255) and be 64-aligned");
     if (count > MAX_FOLD_ELEMS) {
         for (int32_t off = MAX_FOLD_ELEMS; off < count; off += MAX_FOLD_ELEMS) {
             const int32_t len = Min(count - off, MAX_FOLD_ELEMS);
@@ -73,6 +76,8 @@ __aicore__ inline void ReduceSumFast(
     int32_t reduced_elems = repeat_times * NUM_PER_BLK_FP32;
 
     if (reduced_elems > NUM_PER_REP_FP32) {
+        // Dedicated multi-stage large-H reduction path (count > 512): `src` is reused as
+        // intermediate scratch and overwritten in-place by the second BlockReduceSum below.
         const int32_t r2 = reduced_elems / NUM_PER_REP_FP32;
         const int32_t t2 = reduced_elems % NUM_PER_REP_FP32;
         if (t2 > 0) {
