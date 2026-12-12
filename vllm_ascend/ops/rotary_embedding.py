@@ -152,6 +152,31 @@ def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
     return _cos_mla[:num_tokens, ...], _sin_mla[:num_tokens, ...]
 
 
+def try_gather_mla_rope_into(positions: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> bool:
+    """Gather nonnegative draft positions directly into matching graph buffers."""
+    # Index the contiguous base for interleaved caches. Gathering from a
+    # strided half can materialize the entire context table on the NPU.
+    flat = _cos_sin_flat
+    cos_table, sin_table = (_cos_cache, _sin_cache) if flat is None else (flat, flat)
+    if (
+        (_cos_mla is not None and _cos_mla.shape[-1] == 0)
+        or cos_table is None
+        or sin_table is None
+        or not (cos_table.dtype == sin_table.dtype == cos.dtype == sin.dtype)
+        or not (cos_table.device == sin_table.device == positions.device == cos.device == sin.device)
+        or not (cos_table.shape[1:] == sin_table.shape[1:] == (cos.shape[-1],))
+        or not (cos.shape == sin.shape == (positions.numel(), 1, 1, cos.shape[-1]))
+        or not cos_table.is_contiguous()
+        or not sin_table.is_contiguous()
+    ):
+        return False
+    cos_rows = positions if flat is None else positions * 2
+    sin_rows = positions if flat is None else cos_rows + 1
+    torch.index_select(cos_table, 0, cos_rows, out=cos.flatten(1))
+    torch.index_select(sin_table, 0, sin_rows, out=sin.flatten(1))
+    return True
+
+
 def _record_cos_sin_cache(cos_sin_cache):
     global _cos_sin_cache
     if _cos_sin_cache is not None:

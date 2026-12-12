@@ -17,3 +17,6 @@ entries:
       while refreshing KV lengths, page tables and the FA3 schedule.
       These drafts also skip redundant buffer resets at full batch capacity
       and cross-stream synchronization when no graph updates are needed.
+      Uniform replays gather rotary embeddings directly into graph buffers
+      when the cache layout and dtype match. Single-group graphs without
+      host update tasks also skip rebuilding per-layer attention metadata.

@@ -25,7 +25,7 @@ from vllm_ascend.attention.utils import (
     get_flashmla_ops,
     get_quant_flashmla_ops,
 )
-from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
+from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla, try_gather_mla_rope_into
 
 from .a3_mla_sink import A3MLAAdapter
 
@@ -872,9 +872,10 @@ class FlashMLAMetadataBuilder:
             flash.positions[: positions.numel()].copy_(positions)
             if self.use_rope:
                 assert flash.cos is not None and flash.sin is not None
-                cos, sin = get_cos_and_sin_mla(flash.positions)
-                flash.cos.copy_(cos)
-                flash.sin.copy_(sin)
+                if uniform_shape is None or not try_gather_mla_rope_into(flash.positions, flash.cos, flash.sin):
+                    cos, sin = get_cos_and_sin_mla(flash.positions)
+                    flash.cos.copy_(cos)
+                    flash.sin.copy_(sin)
             self._refresh_schedule(flash, flash.cache_lens, flash.cu, flash.used_q)
             if flash.output_mask is not None and flash.current is None and not self._split_window_queries:
                 assert isinstance(flash.adapter, A3MLAAdapter)

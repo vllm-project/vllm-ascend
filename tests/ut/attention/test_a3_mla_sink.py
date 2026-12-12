@@ -517,6 +517,37 @@ def test_a3_window_replay_matches_fresh_buffers_after_batch_changes(monkeypatch,
             torch.testing.assert_close(getattr(actual, name), getattr(expected, name))
 
 
+def test_a3_window_replay_refreshes_rope_and_falls_back_on_clipping(monkeypatch):
+    builder, _ = _a3_builder(monkeypatch, 1, window=1024)
+    builder.use_rope = True
+    inputs = common((128,), (0, 8))
+    inputs.causal = True
+    calls = []
+
+    def gather(positions):
+        calls.append("copy")
+        rows = positions[:, None, None, None].expand(-1, 1, 1, 64)
+        return rows, -rows
+
+    def direct(positions, cos, sin):
+        calls.append("direct")
+        cos.copy_(positions[:, None, None, None])
+        sin.copy_(-cos)
+        return True
+
+    scope = builder.build.__globals__
+    monkeypatch.setitem(scope, "get_cos_and_sin_mla", gather)
+    monkeypatch.setitem(scope, "try_gather_mla_rope_into", direct)
+    flash = builder.build(inputs, 1, 8, False, retain_for_graph=True)
+    for context in (builder.uniform_window_queries(1, 8), builder.limit_query_positions(torch.tensor([1021]), 1024)):
+        inputs.positions.add_(8)
+        with context:
+            assert builder.build(inputs, 1, 8, False) is flash
+        assert torch.equal(flash.cos[:, 0, 0, 0], inputs.positions)
+        assert torch.equal(flash.sin, -flash.cos)
+    assert calls == ["copy", "direct", "copy"]
+
+
 def test_a3_uniform_window_replay_refreshes_dynamic_inputs_and_invalidates_masks(monkeypatch):
     builder, _ = _a3_builder(monkeypatch, 1, window=1024)
     inputs = common((128,), (0, 8))
