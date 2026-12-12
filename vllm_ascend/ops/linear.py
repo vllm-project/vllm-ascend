@@ -199,6 +199,20 @@ class AscendLinearBase(LinearBase):
         self.disable_tp = disable_tp
 
 
+def _init_fused_gemm_comms(layer: nn.Module, fused_gemm_comms: bool) -> None:
+    """Opt the layer into the upstream fused collective+GEMM framework.
+
+    Binds a kernel from the upstream AGMM/MMRS factory (vllm#72382) through
+    `init_fused_gemm_comms`. Inert when the pinned vLLM predates the
+    framework, and disabled when a custom linear op owns the layer's
+    forward (the custom op keeps the communication).
+    """
+    layer.fused_gemm_comms = fused_gemm_comms and layer.custom_op is None
+    init_fused = getattr(layer, "init_fused_gemm_comms", None)
+    if init_fused is not None:
+        init_fused()
+
+
 class AscendQKVParallelLinear(QKVParallelLinear):
     """Linear layers for the attention's QKV transformation.
 
@@ -225,6 +239,7 @@ class AscendQKVParallelLinear(QKVParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         v_head_size: int | None = None,
+        fused_gemm_comms: bool = False,
     ):
         self.v_head_size = v_head_size if v_head_size is not None else head_size
         self.custom_op, _, tp_size = get_parallel_op(disable_tp, prefix, self, "column")
@@ -263,6 +278,7 @@ class AscendQKVParallelLinear(QKVParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            fused_gemm_comms=fused_gemm_comms,
         )
         # vLLM #63752: custom allocation bypasses the stacked initializer.
         self.loaded_shard_ids: dict[str, set[str | int]] = {}
@@ -302,6 +318,7 @@ class AscendMergedColumnParallelLinear(MergedColumnParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         padding_size: int = 0,
+        fused_gemm_comms: bool = False,
     ):
         if vllm_version_is("0.34.0") and padding_size:
             raise ValueError("Merged-linear output padding requires the verified vLLM main revision")
@@ -325,6 +342,7 @@ class AscendMergedColumnParallelLinear(MergedColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            fused_gemm_comms=fused_gemm_comms,
         )
         # vLLM #63752: custom allocation bypasses the stacked initializer.
         self.loaded_shard_ids: dict[str, set[str | int]] = {}
@@ -369,6 +387,7 @@ class AscendRowParallelLinear(RowParallelLinear):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        fused_gemm_comms: bool = False,
     ):
         self.custom_op, self.tp_rank, self.tp_size = get_parallel_op(disable_tp, prefix, self, "row")
         # TODO(realliujiaxu): Replace the initialization code below with super().__init__ after
@@ -425,6 +444,7 @@ class AscendRowParallelLinear(RowParallelLinear):
 
         if self.custom_op is not None:
             self.custom_op.update_attrs()
+        _init_fused_gemm_comms(self, fused_gemm_comms)
 
     def forward(
         self,
@@ -513,6 +533,7 @@ class AscendColumnParallelLinear(ColumnParallelLinear):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        fused_gemm_comms: bool = False,
     ):
         #
         self.custom_op, self.tp_rank, self.tp_size = get_parallel_op(disable_tp, prefix, self, "column")
@@ -582,6 +603,7 @@ class AscendColumnParallelLinear(ColumnParallelLinear):
             hf_config = get_current_vllm_config().model_config.hf_text_config
             self.n_local_groups = getattr(hf_config, "o_groups", 0) // self.tp_size
             self.o_lora_rank = getattr(hf_config, "o_lora_rank", 0)
+        _init_fused_gemm_comms(self, fused_gemm_comms)
 
     def forward(
         self,
