@@ -52,6 +52,9 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
 # to the plain MC2 dispatcher (prefill selects a different comm method anyway).
 MAX_DOMAIN_EP_LOCAL_ROWS = 96
 MAX_DOMAIN_EP_TOPK = 16
+# Debug aid (crash root-cause hunt): log once per distinct rows so the
+# rows sequence right before the aivec device abort is recoverable.
+_LAST_TRACE_ROWS = -1
 
 _DOMAIN_GROUPS: WeakKeyDictionary = WeakKeyDictionary()
 
@@ -167,6 +170,12 @@ class DomainEPTokenDispatcher(TokenDispatcherWithMC2):
             return super().token_dispatch(item)
 
         rows, width = x.shape
+        global _LAST_TRACE_ROWS
+        if rows != _LAST_TRACE_ROWS:
+            _LAST_TRACE_ROWS = rows
+            logger.info(
+                "DomainEP rows-trace: rows=%d width=%d topk=%d", rows, width, topk
+            )
         if not getattr(self, "_transport_logged", False):
             self._transport_logged = True
             logger.info(
