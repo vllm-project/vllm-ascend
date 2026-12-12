@@ -15,6 +15,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload import weight_update_active
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -331,6 +332,7 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         self.has_own_lm_head = own_head_weight in loaded_weights
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        is_update = weight_update_active()
         if (quant_config := getattr(self, "quant_config", None)) is not None:
             weights = quant_config.get_cache_scale_mapper().apply(weights)
 
@@ -358,10 +360,15 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
-        # Reordering loaders can split an FP8 indexer wk weight/scale pair
-        # across load_weights() calls; keep the pending buffer on the model.
-        _pending_wk_fp8 = getattr(self, "_pending_indexer_wk_fp8", {})
-        self._pending_indexer_wk_fp8 = _pending_wk_fp8
+        # Keep the checkpoint's draft embedding source across update batches.
+        use_layer_embedding = is_update and getattr(self, "_checkpoint_has_layer_embedding", False)
+        pending_wk_fp8: dict[str, dict[str, torch.Tensor]] = {}
+        if is_update:
+            # A reordering loader can deliver the weight and scale in different batches.
+            pending_wk_fp8 = getattr(self, "_pending_indexer_wk_fp8", pending_wk_fp8)
+            self._pending_indexer_wk_fp8 = pending_wk_fp8
+        elif hasattr(self, "_pending_indexer_wk_fp8"):
+            self._pending_indexer_wk_fp8.clear()
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
@@ -369,7 +376,9 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
             # Handle it before filtering out weights outside the MTP layers.
             if name == "rot.weight":
                 if self.is_rot_weight_used:
-                    default_weight_loader(self.rot.weight, loaded_weight)
+                    param = self.rot.weight
+                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                    weight_loader(param, loaded_weight)
                     loaded_params.add(name)
                 continue
             # Multimodal (Glm5NextForConditionalGeneration) checkpoints prefix
@@ -382,7 +391,7 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
             # local copy before filtering for MTP layers, while allowing an
             # MTP-specific embedding to take precedence in either file order.
             if name == "model.embed_tokens.weight":
-                if name not in loaded_params:
+                if not use_layer_embedding and name not in loaded_params:
                     param = params_dict[name]
                     weight_loader = getattr(param, "weight_loader", default_weight_loader)
                     weight_loader(param, loaded_weight)
@@ -392,11 +401,13 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
             if spec_layer is None:
                 continue
             name = self._rewrite_spec_layer_name(spec_layer, name)
+            if name == "model.embed_tokens.weight":
+                use_layer_embedding = True
 
             if _try_load_fp8_indexer_wk(
                 name,
                 loaded_weight,
-                _pending_wk_fp8,
+                pending_wk_fp8,
                 params_dict,
                 loaded_params,
             ):
@@ -454,6 +465,21 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
                     weight_loader(param, loaded_weight)
             loaded_params.add(name)
 
+        # An individual online batch may contain no MTP layer weights.
+        if not is_update:
+            if pending_wk_fp8:
+                missing = [
+                    f"{layer}.wk.{('weight_scale_inv' if 'weight' in pair else 'weight')}"
+                    for layer, pair in sorted(pending_wk_fp8.items())
+                ]
+                raise ValueError(f"GLM5-Next MTP is missing FP8 indexer checkpoint tensors: {missing}")
+            self._validate_checkpoint(loaded_params)
+            self._checkpoint_has_layer_embedding = use_layer_embedding
+            self.has_own_embed_tokens = "model.embed_tokens.weight" in loaded_params
+            self._maybe_set_own_lm_head(loaded_params)
+        return loaded_params
+
+    def _validate_checkpoint(self, loaded_params: set[str]) -> None:
         loaded_layers: set[int] = set()
         for param_name in loaded_params:
             spec_layer = get_spec_layer_idx_from_weight_name(self.config, param_name)
@@ -467,6 +493,3 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
                 raise ValueError(f"MTP speculative decoding layer {layer_idx} weights missing from checkpoint.")
         if self.is_rot_weight_used and "rot.weight" not in loaded_params:
             raise ValueError("GLM5-Next MTP requires rot.weight when the quantization config sets is_rot_used.")
-        self.has_own_embed_tokens = "model.embed_tokens.weight" in loaded_params
-        self._maybe_set_own_lm_head(loaded_params)
-        return loaded_params

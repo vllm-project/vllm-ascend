@@ -8,6 +8,9 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch import nn
+from vllm import envs
+from vllm.model_executor.model_loader.reload import direct, finish_reload, record_metadata_for_reloading, start_reload
+from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
@@ -90,3 +93,44 @@ def test_mtp_specific_embedding_takes_precedence(mtp, shared_first):
 def test_embedding_does_not_hide_missing_mtp_layer(mtp):
     with pytest.raises(ValueError, match="layer 45 weights missing"):
         mtp.load_weights([("model.embed_tokens.weight", torch.ones(8, 4))])
+
+
+@pytest.mark.parametrize(
+    ("reload_mode", "use_draft_embedding"),
+    [("direct", False), ("layerwise", False), ("direct", True)],
+    ids=["direct-shared", "layerwise-shared", "direct-draft-first"],
+)
+def test_reload_accepts_embedding_before_draft_layer(mtp, monkeypatch, reload_mode, use_draft_embedding):
+    monkeypatch.setattr(envs, "VLLM_RELOAD_MODE", reload_mode)
+    model_config = SimpleNamespace(word_embeddings_untied_by_checkpoint=False, quantization=None)
+    device = torch.device("cpu")
+    shared = "model.embed_tokens.weight"
+    embedding_name = "model.layers.45.embed_tokens.weight" if use_draft_embedding else shared
+    initial_embedding = torch.ones(8, 4)
+    layer_name, initial_layer = _mtp_weight()
+    record_metadata_for_reloading(mtp)
+    if reload_mode == "direct" and hasattr(direct, "track_loaded_params"):
+        direct.track_loaded_params(mtp)
+    mtp.load_weights([(embedding_name, initial_embedding), (layer_name, initial_layer)])
+    process_weights_after_loading(mtp, model_config, device)
+    embedding_ptr = mtp.model.embed_tokens.weight.data_ptr()
+
+    embedding = initial_embedding * 2
+    layer = initial_layer * 3
+    start_reload(mtp)
+    mtp.load_weights([(embedding_name, embedding)])
+    if use_draft_embedding:
+        mtp.load_weights([(shared, torch.zeros_like(embedding))])
+    mtp.load_weights([(layer_name, layer)])
+    finish_reload(mtp, model_config, device)
+
+    torch.testing.assert_close(mtp.model.embed_tokens.weight, embedding)
+    torch.testing.assert_close(mtp.model.layers["45"].enorm.weight, layer)
+    assert mtp.model.embed_tokens.weight.data_ptr() == embedding_ptr
+    assert mtp.has_own_embed_tokens
+
+
+def test_cold_load_rejects_unpaired_fp8_indexer_weight(mtp):
+    weight = "model.layers.45.self_attn.indexer.wk.weight", torch.empty(1, dtype=torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match=r"indexer\.wk\.weight_scale_inv"):
+        mtp.load_weights([_mtp_weight(), weight])

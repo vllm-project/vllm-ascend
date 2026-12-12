@@ -6,7 +6,10 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch import nn
+from vllm import envs
 from vllm.config import CompilationMode
+from vllm.model_executor.model_loader.reload import finish_reload, record_metadata_for_reloading, start_reload
+from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
 import vllm_ascend.models.glm5next.mtp as mtp_module
 import vllm_ascend.utils as ascend_utils
@@ -54,6 +57,29 @@ def test_mtp_rejects_missing_required_rotation():
         pytest.raises(ValueError, match="requires rot.weight"),
     ):
         model.load_weights(weights)
+
+
+def test_mtp_layerwise_reload_replaces_rotation(monkeypatch):
+    monkeypatch.setattr(envs, "VLLM_RELOAD_MODE", "layerwise")
+    model = make_mtp(True)
+    model_config = SimpleNamespace(word_embeddings_untied_by_checkpoint=False, quantization=None)
+    device = torch.device("cpu")
+    layer_weight = ("model.layers.45.enorm.weight", torch.ones(4))
+    old_rotation = torch.eye(4)
+    new_rotation = 2 * old_rotation
+    record_metadata_for_reloading(model)
+    with patch.object(mtp_module, "fused_moe_make_expert_params_mapping", return_value=[]):
+        model.load_weights([layer_weight, ("rot.weight", old_rotation)])
+        process_weights_after_loading(model, model_config, device)
+        rotation_ptr = model.rot.weight.data_ptr()
+        start_reload(model)
+
+        model.load_weights([layer_weight])
+        model.load_weights([("rot.weight", new_rotation)])
+        finish_reload(model, model_config, device)
+
+    torch.testing.assert_close(model.rot.weight, new_rotation)
+    assert model.rot.weight.data_ptr() == rotation_ptr
 
 
 @pytest.mark.parametrize("use_rotation", [False, True])
