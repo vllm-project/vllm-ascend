@@ -150,6 +150,8 @@ class ShortRequestFirstRequestQueue(RequestQueue):
     def _classify_queue(self, request: Request) -> RequestQueue:
         if self.immediate_predicate is not None and self.immediate_predicate(request):
             return self._immediate_queue
+        if request.num_prompt_tokens <= self.threshold:
+            return self._short_queue
         effective_prompt_tokens = (
             self.prompt_tokens_fn(request) if self.prompt_tokens_fn is not None else request.num_prompt_tokens
         )

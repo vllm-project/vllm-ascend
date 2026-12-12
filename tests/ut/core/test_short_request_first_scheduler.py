@@ -203,3 +203,32 @@ def test_classify_uses_prompt_tokens_fn_when_configured():
         "warm-boundary",
         "cold",
     ]
+
+
+def test_classify_skips_prompt_tokens_fn_at_or_below_threshold():
+    calls: list[str] = []
+    uncached_by_id = {"above-warm": 64, "above-cold": 300}
+
+    def counting_prompt_tokens_fn(req) -> int:
+        calls.append(req.request_id)
+        return uncached_by_id[req.request_id]
+
+    q = ShortRequestFirstRequestQueue(
+        policy=SchedulingPolicy.FCFS,
+        threshold=256,
+        long_max_wait_ms=0.0,
+        immediate_predicate=lambda req: req.request_id == "imm-short",
+        prompt_tokens_fn=counting_prompt_tokens_fn,
+    )
+
+    q.add_request(make_request("below", 128))
+    q.add_request(make_request("at-threshold", 256))
+    q.add_request(make_request("imm-short", 128))
+    assert calls == []
+
+    q.add_request(make_request("above-warm", 257))
+    q.add_request(make_request("above-cold", 512))
+    assert calls == ["above-warm", "above-cold"]
+    assert q.num_immediate_requests == 1
+    assert q.num_short_requests == 3
+    assert q.num_long_requests == 1

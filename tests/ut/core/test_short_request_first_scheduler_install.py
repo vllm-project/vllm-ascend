@@ -197,6 +197,8 @@ def test_installed_queue_prioritizes_prefix_cached_long_prompts_by_uncached_toke
             get_max_cache_hit_length=lambda: prompt_len - 1,
         )
 
+    queue.add_request(make_cached_req("short-128", 128, ("short-128-unprobed",)))
+    queue.add_request(make_cached_req("short-256", 256, ("short-256-unprobed",)))
     queue.add_request(make_cached_req("cold", 4096, ("cold",)))
     queue.add_request(make_cached_req("warm-257", 8192, ("warm-257",)))
     queue.add_request(make_cached_req("warm-192", 8192, ("warm-192",)))
@@ -206,9 +208,11 @@ def test_installed_queue_prioritizes_prefix_cached_long_prompts_by_uncached_toke
     assert len(find_calls) == 5
     get_computed_blocks.assert_not_called()
     emit_cached_block_events.assert_not_called()
-    assert queue.num_short_requests == 3
+    assert queue.num_short_requests == 5
     assert queue.num_long_requests == 2
-    assert [queue.pop_request().request_id for _ in range(5)] == [
+    assert [queue.pop_request().request_id for _ in range(7)] == [
+        "short-128",
+        "short-256",
         "warm-192",
         "warm-256",
         "warm-full",
