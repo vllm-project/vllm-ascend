@@ -180,7 +180,8 @@ class TestNPUWorkerV2(TestBase):
                 return_value=SimpleNamespace(
                     ascend_compilation_config=SimpleNamespace(
                         enable_static_kernel=False, enable_super_kernel=False, enable_npugraph_ex=False
-                    )
+                    ),
+                    enable_o_proj_allreduce_fusion=False,
                 ),
             ),
             patch("vllm_ascend.worker.worker.init_workspace_manager"),
@@ -206,6 +207,7 @@ class TestNPUWorkerV2(TestBase):
         self.assertIs(worker.model_runner, runner)
         report_usage_stats.assert_not_called()
 
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.get_ec_transfer")
     @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=True)
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
@@ -214,8 +216,10 @@ class TestNPUWorkerV2(TestBase):
         _mock_shared_tp,
         mock_has_ec_transfer,
         mock_get_ec_transfer,
+        mock_get_ascend_config,
     ):
         """Start MRV2 EC services only after model loading completes."""
+        mock_get_ascend_config.return_value.enable_o_proj_allreduce_fusion = False
         events = []
         connector = mock_get_ec_transfer.return_value
         connector.start_worker_services.side_effect = lambda: events.append("ec")
@@ -229,6 +233,7 @@ class TestNPUWorkerV2(TestBase):
         mock_get_ec_transfer.assert_called_once_with()
         connector.start_worker_services.assert_called_once_with()
 
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.get_ec_transfer")
     @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=False)
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
@@ -237,7 +242,9 @@ class TestNPUWorkerV2(TestBase):
         _mock_shared_tp,
         mock_has_ec_transfer,
         mock_get_ec_transfer,
+        mock_get_ascend_config,
     ):
+        mock_get_ascend_config.return_value.enable_o_proj_allreduce_fusion = False
         worker = self._make_worker_for_lifecycle_test()
 
         worker.load_model()
