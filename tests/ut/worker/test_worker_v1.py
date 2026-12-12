@@ -448,34 +448,46 @@ class TestNPUWorker(TestBase):
         # snapshot, one after the optional RL extra cleanup and before the unmap.
         self.assertEqual(mock_synchronize_device.call_count, 2)
 
-    @patch("vllm_ascend.worker.worker.logger.warning_once")
     @patch("vllm_ascend.worker.worker.NPUWorker.synchronize_device")
-    @patch("vllm_ascend.worker.worker.torch.npu.mem_get_info", side_effect=[(100, 200), (150, 200)])
+    @patch("vllm_ascend.worker.worker.torch.npu.mem_get_info", return_value=(100, 200))
     @patch("vllm_ascend.device_allocator.sleep_mode_backend.CaMemAllocator")
     @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_sleep_warns_when_graph_offload_takes_precedence(
-        self, mock_get_config, mock_allocator_class, _mem_get_info, _synchronize_device, warn
+    def test_sleep_skips_extra_cleanup_only_for_active_graph_offload(
+        self, mock_get_config, mock_allocator_class, _mem_get_info, _synchronize_device
     ):
         from vllm_ascend.worker.worker import CUDAGraphMode, NPUWorker
 
         mock_get_config.return_value = SimpleNamespace(
             rl_config=SimpleNamespace(enabled=True, sleep_mode_extra_cleanup=True)
         )
-        worker = NPUWorker.__new__(NPUWorker)
-        worker.model_runner = MagicMock()
-        _attach_sleep_backend(worker)
-        worker.model_config.sleep_mode_offload_cudagraph = True
-        worker.vllm_config.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+        for mode, spec, offload in (
+            (CUDAGraphMode.FULL_DECODE_ONLY, None, True),
+            (CUDAGraphMode.PIECEWISE, None, False),
+            (CUDAGraphMode.FULL_AND_PIECEWISE, None, False),
+            (CUDAGraphMode.FULL_DECODE_ONLY, SimpleNamespace(method="eagle"), False),
+        ):
+            with self.subTest(mode=mode, spec=spec):
+                worker = NPUWorker.__new__(NPUWorker)
+                worker.model_runner = MagicMock()
+                _attach_sleep_backend(worker)
+                worker.model_config.sleep_mode_offload_cudagraph = True
+                worker.vllm_config.compilation_config = SimpleNamespace(cudagraph_mode=mode)
+                worker.vllm_config.speculative_config = spec
 
-        worker.sleep()
+                with patch("vllm_ascend.worker.worker.logger.warning_once") as warn:
+                    worker.sleep()
 
-        warn.assert_called_once()
-        self.assertIn("rl_config.sleep_mode_extra_cleanup", warn.call_args.args[0])
-        worker.sleep_wakeup_manager.sleep.assert_not_called()
-        self.assertFalse(worker._extra_cleanup_pending)
-        mock_allocator_class.get_instance.return_value.sleep.assert_called_once_with(
-            ("weights", "runtime", "cudagraph"), set()
-        )
+                if offload:
+                    warn.assert_called_once()
+                    self.assertIn("rl_config.sleep_mode_extra_cleanup", warn.call_args.args[0])
+                    worker.sleep_wakeup_manager.sleep.assert_not_called()
+                else:
+                    worker.sleep_wakeup_manager.sleep.assert_called_once_with()
+                self.assertEqual(worker._extra_cleanup_pending, not offload)
+                mock_allocator_class.get_instance.return_value.sleep.assert_called_once_with(
+                    ("weights", "runtime", "cudagraph"), set()
+                )
+                mock_allocator_class.reset_mock()
 
     @patch("vllm_ascend.worker.worker.global_te")
     @patch("vllm_ascend.worker.worker.get_kv_transfer_group")

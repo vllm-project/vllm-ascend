@@ -563,6 +563,7 @@ def test_capture_uses_camem_only_for_graph_offload(monkeypatch, offload, profile
             enable_sleep_mode=True, sleep_mode_backend="camem", sleep_mode_offload_cudagraph=offload
         ),
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        speculative_config=None,
     )
     resident_pool, camem_pool = (0, 0), (0, 1)
     manager.pool = resident_pool

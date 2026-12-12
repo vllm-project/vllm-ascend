@@ -1129,13 +1129,25 @@ def graph_offload_requested(config: VllmConfig) -> bool:
     from vllm.config.compilation import CUDAGraphMode
 
     model = config.model_config
-    return bool(
-        model is not None
-        and model.enable_sleep_mode
-        and getattr(model, "sleep_mode_offload_cudagraph", False) is True
-        and model.sleep_mode_backend == "camem"
-        and config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-    )
+    if (
+        model is None
+        or not model.enable_sleep_mode
+        or getattr(model, "sleep_mode_offload_cudagraph", False) is not True
+        or model.sleep_mode_backend != "camem"
+    ):
+        return False
+
+    # TODO: Route piecewise wrappers and draft managers through CaMem before widening this gate.
+    mode = config.compilation_config.cudagraph_mode
+    if mode != CUDAGraphMode.FULL_DECODE_ONLY or config.speculative_config is not None:
+        logger.warning_once(
+            "Ignoring sleep_mode_offload_cudagraph: CaMem graph offload requires FULL_DECODE_ONLY "
+            "without speculative decoding (resolved mode: %s, speculative decoding: %s).",
+            mode,
+            config.speculative_config is not None,
+        )
+        return False
+    return True
 
 
 def _normalize_sleep_backend(model_config) -> None:

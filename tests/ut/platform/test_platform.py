@@ -2944,22 +2944,34 @@ def test_normalize_sleep_backend(enable_sleep_mode, backend, expected):
 
 
 @pytest.mark.parametrize(
-    "sleep_enabled,backend,graph_mode,expected",
+    "sleep_enabled,backend,graph_mode,speculative_config,expected",
     [
-        (True, "camem", CUDAGraphMode.FULL_DECODE_ONLY, True),
-        (False, "camem", CUDAGraphMode.FULL_DECODE_ONLY, False),
-        (True, "cumem", CUDAGraphMode.FULL_DECODE_ONLY, False),
-        (True, "camem", CUDAGraphMode.NONE, False),
+        (True, "camem", CUDAGraphMode.FULL_DECODE_ONLY, None, True),
+        (False, "camem", CUDAGraphMode.FULL_DECODE_ONLY, None, False),
+        (True, "cumem", CUDAGraphMode.FULL_DECODE_ONLY, None, False),
+        (True, "camem", CUDAGraphMode.NONE, None, False),
+        (True, "camem", CUDAGraphMode.FULL, None, False),
+        (True, "camem", CUDAGraphMode.PIECEWISE, None, False),
+        (True, "camem", CUDAGraphMode.FULL_AND_PIECEWISE, None, False),
+        (True, "camem", CUDAGraphMode.FULL_DECODE_ONLY, SimpleNamespace(method="mtp"), False),
     ],
 )
-def test_graph_offload_requested(sleep_enabled, backend, graph_mode, expected):
+def test_graph_offload_requested(sleep_enabled, backend, graph_mode, speculative_config, expected):
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             enable_sleep_mode=sleep_enabled, sleep_mode_backend=backend, sleep_mode_offload_cudagraph=True
         ),
         compilation_config=SimpleNamespace(cudagraph_mode=graph_mode),
+        speculative_config=speculative_config,
     )
-    assert graph_offload_requested(config) is expected
+    with patch("vllm_ascend.platform.logger.warning_once") as warn:
+        assert graph_offload_requested(config) is expected
+    if sleep_enabled and backend == "camem" and not expected:
+        warn.assert_called_once()
+        assert "FULL_DECODE_ONLY" in warn.call_args.args[0]
+        assert "speculative decoding" in warn.call_args.args[0]
+    else:
+        warn.assert_not_called()
 
 
 def test_normalize_sleep_backend_rejects_third_party():

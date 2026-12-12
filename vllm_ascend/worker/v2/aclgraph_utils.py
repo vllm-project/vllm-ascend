@@ -236,6 +236,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
 
     @contextmanager
     def _camem_capture_pool(self) -> Iterator[None]:
+        # TODO: Share this context with draft managers before enabling speculative decoding.
         if not graph_offload_requested(self.vllm_config) or _outside_cumem.get():
             yield
             return
