@@ -1221,7 +1221,14 @@ def test_stub_server_text_words_match_token_count(tmp_path):
         assert text.split() == tokens
     finally:
         process.terminate()
-        process.wait(timeout=20)
+        try:
+            status = process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+            raise
+        if os.name == "posix":
+            assert status == -parity.signal.SIGTERM
 
 
 def test_rehearse_four_tokens_is_inconclusive_and_keeps_its_reports(tmp_path):

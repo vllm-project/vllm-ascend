@@ -2037,7 +2037,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """Parse argv, install the termination handlers and dispatch to the subcommand."""
     args = build_parser().parse_args(argv)
-    install_signal_handlers()
+    # The stub owns no child processes. Keep the default SIGTERM action:
+    # socketserver can catch SignalAbort while dispatching a request and
+    # resume polling after the parent has requested shutdown.
+    if args.handler is not run_stub_server:
+        install_signal_handlers()
     try:
         return args.handler(args)
     except SignalAbort as exc:
