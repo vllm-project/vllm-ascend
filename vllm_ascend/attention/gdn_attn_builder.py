@@ -438,12 +438,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         context = getattr(vllm_config.compilation_config, "static_forward_context", {}) or {}
-        self._ascend_gdn_checkpoints = (
-            bool(layer_names)
-            and all(getattr(context.get(name), "_ascend_internal_checkpoint_enabled", False) for name in layer_names)
-            and bool(getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0))
+        has_checkpoints = getattr(self, "checkpoint_alignment", None) is not None or bool(
+            getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0)
         )
-        if getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0) and not self._ascend_gdn_checkpoints:
+        self._ascend_gdn_checkpoints = (
+            has_checkpoints
+            and bool(layer_names)
+            and all(getattr(context.get(name), "_ascend_internal_checkpoint_enabled", False) for name in layer_names)
+        )
+        if has_checkpoints and not self._ascend_gdn_checkpoints:
             raise ValueError("Internal GDN checkpoint specs require Ascend-owned checkpoint-capable layers")
         self.supports_update_block_table = (
             type(self) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
