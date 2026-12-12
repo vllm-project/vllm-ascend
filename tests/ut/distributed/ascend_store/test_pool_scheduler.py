@@ -1166,6 +1166,60 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         meta = self._build_connector_meta(scheduler, sched_output)
         self.assertTrue(len(meta.requests) >= 1)
 
+    def _make_async_load_output(self):
+        # r1 is waiting for an async remote load, so it is not part of this
+        # scheduler step and Core exposes no current block table for it.
+        sched_output = MagicMock()
+        sched_output.finished_req_ids = set()
+        sched_output.preempted_req_ids = set()
+        sched_output.scheduled_new_reqs = []
+        sched_output.num_scheduled_tokens = {}
+        sched_output.scheduled_cached_reqs.req_ids = []
+        sched_output.scheduled_cached_reqs.new_block_ids = []
+        sched_output.kv_connector_block_state = KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids=lambda req_id: None,
+            boundary_state_offloads={},
+        )
+        return sched_output
+
+    def _make_async_load_scheduler(self, can_load):
+        config = self._make_config(kv_role="kv_consumer")
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        request = MagicMock()
+        request.request_id = "r1"
+        request.prompt_token_ids = list(range(32))
+        request.num_prompt_tokens = 32
+        request.num_computed_tokens = 0
+        request.all_token_ids = list(range(32))
+        request.block_hashes = [b"h0", b"h1"]
+        scheduler._unfinished_requests["r1"] = (request, [[0, 1]])
+        scheduler.load_specs["r1"] = LoadSpec(0, 32, can_load=can_load)
+        return scheduler
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_async_load_without_loadable_spec_emits_no_save(self, mock_client_cls):
+        # MultiConnector forwards external tokens only to the selected loader, so
+        # a kv_consumer keeps a retained LoadSpec with can_load=False. That spec
+        # must never turn into a save job: #21167 asserts every can_save meta has
+        # a current Core block table, which an unscheduled request does not have.
+        scheduler = self._make_async_load_scheduler(can_load=False)
+
+        meta = scheduler.build_connector_meta(self._make_async_load_output())
+
+        self.assertFalse(any(req.can_save for req in meta.requests))
+        self.assertFalse(any(req.load_spec is not None for req in meta.requests))
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_async_load_with_loadable_spec_still_dispatches_load(self, mock_client_cls):
+        scheduler = self._make_async_load_scheduler(can_load=True)
+
+        meta = scheduler.build_connector_meta(self._make_async_load_output())
+
+        loads = [req for req in meta.requests if req.load_spec is not None]
+        self.assertEqual(len(loads), 1)
+        self.assertFalse(any(req.can_save for req in meta.requests))
+
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_build_connector_meta_same_step_preempt_and_resume(self, mock_client_cls):
         config = self._make_config()
