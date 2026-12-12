@@ -46,7 +46,11 @@ from vllm_ascend.worker.sentinel.eplb_redistribute import (
     validate_expert_checkpoint_layout,
     validate_expert_reload_methods,
 )
-from vllm_ascend.worker.sentinel.graph_recovery import recover_acl_graphs, validate_hbm_recovery
+from vllm_ascend.worker.sentinel.graph_recovery import (
+    graph_recovery_unsupported_reason,
+    recover_acl_graphs,
+    validate_hbm_recovery,
+)
 from vllm_ascend.worker.sentinel.uce_fault import (
     HbmUceNonKvFault,
     classify_uce_after_stop,
@@ -304,6 +308,19 @@ class WorkerSentinel(GPUWorkerSentinel):
         """Restore transfers before MC2/ACL graph recovery can issue dummy forwards."""
         mooncake_recovery.restore_kv_transfer_resources(self.worker.model_runner, *transfer_state)
         # Rebuild MC2 and recapture ACL graphs for all retries until MC2 registers a recovery callback.
+        # Non-UCE retries keep the previous no-recovery path for configurations that cannot recapture
+        # their graphs yet: failing here would leave the worker unusable after the device reset and
+        # transfer teardown, with no way to finish the retry.
+        if not hbm_detected:
+            reason = graph_recovery_unsupported_reason(self.worker, get_dp_group().dead_dp_ranks)
+            if reason is not None:
+                logger.warning(
+                    "[FT] Skipping MC2/ACL graph recovery after retry: request_id=%s rank=%s reason=%s",
+                    request_id,
+                    self.worker.rank,
+                    reason,
+                )
+                return
         recover_acl_graphs(self.worker, request_id)
 
     def _clean_worker_state(self):
