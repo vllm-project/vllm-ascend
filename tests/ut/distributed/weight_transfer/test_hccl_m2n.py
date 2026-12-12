@@ -305,6 +305,30 @@ def test_session_rejects_runtime_error_before_hccl(monkeypatch):
     native_group.assert_not_called()
 
 
+@requires_m2n_routes
+def test_communicator_failure_rejected_on_all_ranks(monkeypatch):
+    store = _MemoryStore()
+    comm = Mock(available=True, disabled=False)
+    fault = RuntimeError("warmup fault")
+
+    def create(group, device):
+        if group.rank == 1:
+            raise fault
+        return comm
+
+    def attempt(rank):
+        group = StatelessProcessGroup(rank=rank, world_size=2, store=store)
+        with pytest.raises(RuntimeError, match="communicator_init.*rank 1.*warmup fault") as error:
+            hccl_m2n_engine._open_session(group, torch.device("cpu"))
+        if rank == 1:
+            assert error.value.__cause__ is fault
+
+    monkeypatch.setattr(hccl_m2n_engine, "_check_hccl_runtime", Mock())
+    monkeypatch.setattr(hccl_m2n_engine, "_create_hccl_communicator", create)
+    _run_concurrent(lambda: attempt(0), lambda: attempt(1))
+    comm.close.assert_called_once()
+
+
 class _LocalSource(WeightSource):
     def __init__(self, shard):
         self.shard = shard
@@ -321,12 +345,14 @@ class _LocalSource(WeightSource):
 
 
 @requires_m2n_routes
-def test_two_update_rounds_reconstruct_latest_weight(monkeypatch):
+@pytest.mark.parametrize("failures", [0, 1, 2])
+def test_two_update_rounds_reconstruct_latest_weight(monkeypatch, failures):
     from vllm.model_executor.model_loader import reload
 
     _patch_fake_npu(monkeypatch)
     monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
-    start, finish = Mock(), Mock()
+    start = Mock()
+    finish = Mock(side_effect=[RuntimeError("reload fault")] * failures + [None, None])
     monkeypatch.setattr(reload, "start_reload", start)
     monkeypatch.setattr(reload, "finish_reload", finish)
     monkeypatch.setattr(hccl_m2n_engine, "HCCLLibrary", Mock())
@@ -366,12 +392,18 @@ def test_two_update_rounds_reconstruct_latest_weight(monkeypatch):
 
     loaded: dict[str, torch.Tensor] = {}
     worker.model.load_weights.side_effect = lambda weights: loaded.update(weights)
+    if failures == 2:
+        with pytest.raises(RuntimeError, match="reload fault"):
+            _run_concurrent(*[trainer.send_weights for trainer in trainers])
+        assert start.call_count == finish.call_count == 2
+        assert all(trainer._failed for trainer in trainers)
+        return
     for _ in range(2):
         _run_concurrent(*[trainer.send_weights for trainer in trainers])
         torch.testing.assert_close(loaded["weight"], tensor)
         tensor.add_(100)
-    assert start.call_args_list == [call(worker.model)] * 2
-    assert finish.call_args_list == [call(worker.model, worker.model_config, worker.device)] * 2
+    assert start.call_args_list == [call(worker.model)] * (2 + failures)
+    assert finish.call_args_list == [call(worker.model, worker.model_config, worker.device)] * (2 + failures)
 
 
 @requires_m2n_routes
@@ -609,6 +641,33 @@ def test_shared_load_plan_layerwise_falls_back_to_loader(monkeypatch):
     assert [d.kind for d in worker._parameter_destinations] == ["fallback"]
     assert t_session.plan_agreed is True
     assert w_session.plan_agreed is True
+
+
+@requires_m2n_routes
+def test_finish_drain_failure_blocks_replay(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+    worker = _make_worker_engine(metas=[], session=_TransferSession(Mock(), []))
+    monkeypatch.setattr("vllm.model_executor.model_loader.reload.finish_reload", Mock(side_effect=ValueError("reload")))
+    torch.npu.synchronize.side_effect = RuntimeError("sync failed")
+    with pytest.raises(RuntimeError, match="sync failed"):
+        worker.finish_weight_update()
+    with pytest.raises(RuntimeError, match="session is not ready"):
+        worker.start_weight_update()
+
+
+@requires_m2n_routes
+def test_last_fallback_must_be_consumed(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+    meta = M2NParamMeta("weight", torch.float32, (2, 2), M2NLayout(M2NMesh((1, 1), 0), None))
+    session = _TransferSession(Mock(), [])
+    monkeypatch.setattr(session, "transfer", Mock(return_value=(torch.ones(2, 2) for _ in range(1))))
+    worker = _make_worker_engine(
+        metas=[meta], session=session, destinations=[M2NDestination("fallback", None, shape=(2, 2))]
+    )
+    worker.model.load_weights.side_effect = next
+    with pytest.raises(RuntimeError, match="did not consume"):
+        worker.receive_weights(M2NWeightTransferUpdateInfo(names=["weight"]))
+    assert worker._next_parameter_index == 0
 
 
 @requires_m2n_routes
