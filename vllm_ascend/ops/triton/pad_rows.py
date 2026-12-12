@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import torch
+from vllm.triton_utils import tl, triton
+
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND
+
+_BLOCK_ELEMENTS = 4096
+
+
+@triton.jit(do_not_specialize=["live_elements", "output_elements"])
+def _pad_rows_kernel(input_ptr, output_ptr, live_elements, output_elements, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    values = tl.load(input_ptr + offsets, mask=offsets < live_elements, other=0)
+    tl.store(output_ptr + offsets, values, mask=offsets < output_elements)
+
+
+def pad_rows(x: torch.Tensor, num_pad_rows: int) -> torch.Tensor:
+    """Append zero rows to an NPU matrix, or crop rows for negative padding."""
+    x = torch.ops.npu._npu_format_cast(x, ACL_FORMAT_FRACTAL_ND).contiguous()
+    output = x.new_empty((x.shape[0] + num_pad_rows, x.shape[1]))
+    output_elements = output.numel()
+    if output_elements:
+        _pad_rows_kernel[(triton.cdiv(output_elements, _BLOCK_ELEMENTS),)](
+            x, output, x.numel(), output_elements, _BLOCK_ELEMENTS
+        )
+    return output

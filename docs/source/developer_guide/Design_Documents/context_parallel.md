@@ -1,5 +1,7 @@
 # Context Parallel
 
+This document describes how Prefill Context Parallel splits prefill tokens across ranks and how Decode Context Parallel shards the KV cache, covering KV-cache layout, PCP execution, attention execution, and integration with other features; it is intended for developers who extend or debug context parallel attention backends in vllm-ascend.
+
 ## Overview
 
 The context parallel features include Prefill Context Parallel (PCP) and Decode Context Parallel (DCP).
@@ -18,7 +20,7 @@ This document describes PCP execution and DCP cache sharding. See the [PCP/DCP R
 
 DCP stores tokens in an interleaved layout across ranks. The interleaving granularity is controlled by `cp_kv_cache_interleave_size`, whose declared default is `1`.
 
-SFA+DCP uses `block_size` as the effective interleave size; when KV transfer is enabled, set it explicitly to `block_size` to avoid a configuration error.
+SFA+DCP uses `block_size` as the effective interleave size. When KV transfer is enabled with DCP, omit `--cp-kv-cache-interleave-size` (and leave the legacy `--dcp-kv-cache-interleave-size` at its default) to resolve it automatically to the final KV cache block size, or set it explicitly to a supported value (see [KV-cache Transfer](../../user_guide/feature_guide/context_parallel.md#kv-cache-transfer)).
 
 For a DCP size of `dcp_size`, a virtual block contains `block_size * dcp_size` tokens. For token `x`:
 
@@ -29,7 +31,7 @@ For a DCP size of `dcp_size`, a virtual block contains `block_size * dcp_size` t
 
 The slot-mapping calculation uses this layout so each DCP rank stores only its local sequence shard. The current implementation requires `block_size % cp_kv_cache_interleave_size == 0`.
 
-![DCP block table](../../assets/cp/blocktable.png)
+![DCP interleaved layout mapping virtual block offsets to per-rank slots](../../assets/cp/blocktable.png)
 
 PCP adds compute ranks but does not multiply the virtual block size. With DCP=1, each PCP rank retains the full sequence for its TP-local KV heads. With DCP enabled, only the owner of a token position writes its slot; other ranks and padding entries receive `PAD_SLOT_ID` (`-1`) and are excluded from cache writes.
 
@@ -120,7 +122,7 @@ During chunked or cached prefill, the local query must attend to KV-cache shards
 
 - MLA gathers the context KV cache, restores request-contiguous order, and computes attention for the current query chunk.
 
-![DCP prefill](../../assets/cp/dcp-prefill.png)
+![DCP prefill: gather remote KV shards, then attend local query chunk](../../assets/cp/dcp-prefill.png)
 
 PCP-only GQA and MLA gather current K/V or latent KV for cache insertion while computing local queries. With PCP+DCP, MLA gathers history KV in bounded chunks; senders derive a shared plan from the global batch so differing local fragment lengths produce matching collective sizes.
 
@@ -128,7 +130,7 @@ PCP-only GQA and MLA gather current K/V or latent KV for cache insertion while c
 
 Decode gathers the query heads required by each DCP rank, computes attention against the local KV-cache shard, and combines partial outputs and LSE values across the DCP group.
 
-![DCP decode](../../assets/cp/dcp-decode.png)
+![DCP decode: query-head gather, local KV shard attention, then LSE merge](../../assets/cp/dcp-decode.png)
 
 Causal multi-token decode can evaluate history and current tokens separately, then combine their results with LSE. This preserves current-token causality while history remains DCP-sharded.
 
@@ -187,7 +189,6 @@ Extensions need consistent topology checks, query/cache mappings, and output lay
 
 ## Related Files
 
-- Slot mapping: `vllm_ascend/worker/block_table.py`
 - Input and attention metadata: `vllm_ascend/worker/v2/model_runner.py`
 - Shared DCP backend capabilities: `vllm_ascend/attention/context_parallel/common_cp.py`
 - MLA DCP backend: `vllm_ascend/attention/context_parallel/mla_cp.py`

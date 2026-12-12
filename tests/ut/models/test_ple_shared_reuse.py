@@ -466,7 +466,7 @@ def test_hixl_reader_attaches_with_qwen_metadata(checkpoint, monkeypatch):
     table = ple.PLECheckpoint(checkpoint[0])
     client, server = socket.socketpair()
     monkeypatch.setattr(shared_rdma.socket, "create_connection", lambda *args, **kwargs: client)
-    monkeypatch.setattr(shared_rdma, "_configure_socket", lambda _: None)
+    monkeypatch.setattr(shared_rdma, "_configure_socket", lambda wire, timeout=120: None)
     monkeypatch.setattr(shared_rdma, "_physical_device_id", lambda _: 7)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0), raising=False)
     received = []

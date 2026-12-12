@@ -60,6 +60,8 @@ For 950DT PD deployment, prepare the communication environment in [Prefill-Decod
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image for your hardware and start a container on each node. Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
 
 For PD deployment, use the same vLLM-Ascend release image and dependency versions on P and D.
@@ -1444,7 +1446,7 @@ This example adds a shared MemCache DRAM pool to the single-host A3 deployment i
 
 Use matching `memcache-hybrid` and `memfabric-hybrid` packages, each at least version 1.3.0. The A3 HCCS example uses `device_sdma`, which requires LingQu Computing Network 1.5 or later. See the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
 
-Start one MetaService using the `mmc-meta.conf` and startup command in [Section 5.8.1](#581-prepare-memcache). Set `<META_SERVICE_IP>` to an address reachable from both service groups. Use the following `mmc-local.conf` in both serving environments. The AscendStore workers initialize LocalService inside vLLM.
+Start one MetaService using the `mmc-meta.conf` and startup command in [Section 5.8.1](#581-prepare-memcache). Set `<META_SERVICE_IP>` to an address reachable from both service groups. Use the following `mmc-local.conf` in both vLLM environments.
 
 ```ini
 ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
@@ -1452,12 +1454,12 @@ ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
 ock.mmc.log_level = info
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
-ock.mmc.local_service.dram.size = 1GB
+ock.mmc.local_service.dram.size = 0GB
 ock.mmc.local_service.max.dram.size = 1024GB
 ock.mmc.local_service.storage.enabled = false
 ```
 
-The example contributes `1GB` of host DRAM per LocalService instance. Size this allocation for the available host memory and the desired cache capacity.
+Copy this file to `mmc-local-standalone.conf` on each serving host and set the copy's `dram.size` to the host DRAM budget for the pool. Start each provider using the [standalone deployment instructions](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment).
 
 #### 5.9.2 Configure Prefill and Decode
 
@@ -1554,7 +1556,7 @@ Replace each script's `--kv-transfer-config` JSON with the corresponding block b
 
 #### 5.9.3 Start and verify the pooled service
 
-After MetaService is ready, start the Prefill and Decode launchers. Check MemCache logs or the MetaService metrics endpoint for LocalService registration and DRAM capacity. Start the Pull proxy using [Section 5.4.3](#543-proxy).
+After the standalone providers register their DRAM capacity, start the Prefill and Decode launchers. Check registration and capacity in the MemCache logs or at the MetaService metrics endpoint. Start the Pull proxy using [Section 5.4.3](#543-proxy).
 
 Send a long prompt through the proxy. After Prefill saves its prefix to the pool, send another request with the same token prefix and a different suffix. Correlate the repeated request with Prefill's external-cache lookup and load logs or metrics, and confirm the proxy returns a valid response. A faster repeat can also result from local prefix caching, so use the external-cache logs or metrics to establish MemCache reuse.
 
@@ -1778,3 +1780,7 @@ Inspect predictions for empty responses, truncated outputs, and answer-extractio
 ### Q8: Why do HIXL/Mooncake connections time out after the HTTP service starts?
 
 HTTP readiness does not verify KV transfer. Check P/D service IPs, NICs, routes, physical NPU IDs, communication resource mounts, and KV ports using [Section 3.2](#32-verify-multi-node-communication) and the [Prefill-Decode Disaggregation](../features/pd_disaggregation_mooncake_multi_node.md). Ensure both nodes use matching runtime environments. After correcting the configuration, restart both services and send a request through the proxy as described in [Section 6](#6-functional-verification).
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
