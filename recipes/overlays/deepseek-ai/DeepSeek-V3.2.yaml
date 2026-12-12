@@ -1,0 +1,870 @@
+# Source: https://github.com/vllm-project/vllm/blob/b6078025b4e10508426ab784752d1de0c827b66c/recipes/models/deepseek-ai/DeepSeek-V3.2.yaml
+# Ascend overlay transcribed from the vLLM-Ascend DeepSeek-V3.2 tutorial
+# (v0.23.0 docs). The first-party evidence and the images it was measured on
+# are in the accuracy reference of the guide section below.
+# Rendering checked with vllm-project/recipes@8eaeb5ac6c8db00ee99ce8f2acb0cab4fb937472.
+variants:
+  # The base recipe's default (fp8) / nvfp4 / redhat_nvfp4 variants carry no Ascend
+  # image; without these blocks the renderer falls back to the NVIDIA default
+  # image and emits an unrunnable `vllm serve` for ascend_910c
+  # (DeepSeek-V3.1 overlay precedent) and, on the ascend_910b (Atlas 800 A2)
+  # profile opened by the two-node A2 preset below, for ascend_910b as well.
+  # They are pinned for installability only — these are GPU checkpoints that
+  # are not validated on Ascend; the Ascend deployments are the two variants
+  # below, and meta.default_variant selects ascend_w8a8 on both profiles.
+  default:
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+      # Atlas 800 A2 image (no -a3 suffix, 8 devices), per tutorial section 4.1.
+      ascend_910b:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+  nvfp4:
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+      ascend_910b:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+  redhat_nvfp4:
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+      ascend_910b:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+  ascend_w8a8:
+    hub: modelscope
+    model_id: vllm-ascend/DeepSeek-V3.2-W8A8
+    precision: int8
+    label: W8A8 MTP (ASCEND)
+    vram_minimum_gb: 834
+    supported_hardware:
+      - ascend_910c
+      - ascend_910b
+    # No feature switches are offered: the tutorial's commands carry no
+    # parser flags and the parsers were not exercised first-party. An empty
+    # list offers none; omitting the key would inherit the base recipe's
+    # default-on tool_calling / reasoning features.
+    supported_features: []
+    # The tutorial's commands run the Python frontend. The base recipe defaults
+    # to the Rust frontend, so every rendering of this variant is pinned to
+    # Python, with or without a preset (DeepSeek-V4-Pro overlay precedent).
+    supported_frontends:
+      - python
+    base_args:
+      # Replaces the base recipe's base args: the tutorial's only shared flag
+      # is --trust-remote-code, and the base recipe's FlashInfer autotune flag
+      # does not belong in an Ascend command.
+      - '--trust-remote-code'
+    min_vllm_version: '0.23.0'
+    tp: 8
+    extra_args:
+      - '--data-parallel-size'
+      - '2'
+      - '--enable-expert-parallel'
+      - '--seed'
+      - '1024'
+      - '--served-model-name'
+      - deepseek_v3_2
+      - '--max-model-len'
+      - '8192'
+      - '--max-num-batched-tokens'
+      - '4096'
+      - '--max-num-seqs'
+      - '16'
+      - '--quantization'
+      - ascend
+      - '--no-enable-prefix-caching'
+      - '--gpu-memory-utilization'
+      - '0.92'
+      - '--compilation-config'
+      - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+      - '--speculative-config'
+      - '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}'
+    extra_env:
+      HCCL_OP_EXPANSION_MODE: 'AIV'
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '10'
+      VLLM_USE_V1: '1'
+      HCCL_BUFFSIZE: '200'
+      VLLM_ASCEND_ENABLE_MLAPO: '1'
+      PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
+      VLLM_ASCEND_ENABLE_FLASHCOMM1: '1'
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        docker_shm_size: 1g
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+          docker: true
+      # Atlas 800 A2 image (no -a3 suffix, 8 devices) for the two-node A2
+      # preset below, per tutorial section 4.1.
+      ascend_910b:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1
+        docker_shm_size: 1g
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+          docker: true
+    description: >-
+      ModelSlim W8A8 quantized checkpoint (ModelScope:
+      vllm-ascend/DeepSeek-V3.2-W8A8) — one Atlas 800 A3 (64 GB x 16) node,
+      DP2 x TP8 with 3-token deepseek_mtp speculative decoding, per tutorial
+      section 5.1; the same checkpoint serves the two-node lanes (section
+      5.2) on either profile.
+  # QuaRot MTP checkpoint family carried for the PD disaggregation preset
+  # below (tutorial section 5.3 PD lane). The variant carries no static
+  # serving args or env of its own — the PD preset's roles carry the full
+  # per-role blocks from the tutorial.
+  ascend_w8a8_pd:
+    hub: modelscope
+    model_id: Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot
+    precision: int8
+    label: W8A8 MTP QuaRot (ASCEND PD)
+    vram_minimum_gb: 834   # checkpoint size 694.47 GB (172 files) x 1.2
+    supported_hardware:
+      - ascend_910c
+    # Same rationale as ascend_w8a8 above: no parser flags in the tutorial
+    # commands and none exercised first-party; an empty list keeps the base
+    # recipe's default-on tool_calling / reasoning features from leaking in.
+    supported_features: []
+    supported_frontends:
+      - python
+    base_args:
+      # Replaces the base recipe's base args for the same reason as
+      # ascend_w8a8 above; the roles add --trust-remote-code themselves.
+      - '--trust-remote-code'
+    min_vllm_version: '0.23.0'
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        docker_shm_size: 1g
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+          docker: true
+    description: >-
+      QuaRot MTP quantized checkpoint (ModelScope:
+      Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot) — carried for the W8A8 PD
+      (2P2D) preset; it is not a validated route outside that preset.
+
+strategy_hardware:
+  single_node_tp:
+    ascend_910c: supported
+    # A2 profile: the variant's static DP2 x TP8 needs 16 NPUs; an Atlas 800
+    # A2 node exposes 8, so the single-node lane is not offered there.
+    ascend_910b: unsupported
+    ascend_950dt: unsupported
+  single_node_tep:
+    # TEP pins TP to the full node (16 NPUs on one Atlas 800 A3); combined
+    # with the variant's static --data-parallel-size 2, the command would
+    # request 32 NPUs from a 16-NPU node, so the strategy is not offered.
+    # The tutorial's single-node lane is DP2 x TP8 under single_node_tp.
+    ascend_910c: unsupported
+    # A2 profile: TP pinned to the full A2 node (8 NPUs) plus the variant's
+    # static --data-parallel-size 2 would request 16 NPUs from an 8-NPU node.
+    ascend_910b: unsupported
+    ascend_950dt: unsupported
+  single_node_dep:
+    # The DEP emitter renders --data-parallel-size 16 with no
+    # --tensor-parallel-size, overriding the variant's static
+    # --data-parallel-size 2 — 16 full replicas of this ~694 GB checkpoint
+    # cannot fit on 64 GB devices. Not offered on ascend_910c.
+    ascend_910c: unsupported
+    # A2 profile: the DEP emitter renders --data-parallel-size 8 with no TP —
+    # 8 replicas of this ~694 GB checkpoint cannot fit 64 GB devices.
+    ascend_910b: unsupported
+    ascend_950dt: unsupported
+  multi_node_tp:
+    # The emitter sizes TP across the whole cluster and would stack that on
+    # top of the variant's static --data-parallel-size 2, so the strategy is
+    # not offered (DeepSeek-V3.1 overlay precedent). The tutorial's two-node
+    # lanes (section 5.2: TP spanning each node, DP2 with one local DP rank
+    # per node) are carried by the two_node presets under multi_node_tp_dp.
+    ascend_910c: unsupported
+    ascend_910b: unsupported
+    ascend_950dt: unsupported
+  multi_node_tp_pp:
+    # Same cluster-wide TP sizing as multi_node_tp, with pipeline stages
+    # added; conflicts with the variant's static --data-parallel-size 2.
+    ascend_910c: unsupported
+    ascend_910b: unsupported
+    ascend_950dt: unsupported
+  multi_node_tep:
+    # Same cluster-wide TP sizing as multi_node_tp, with expert parallelism
+    # added; conflicts with the variant's static --data-parallel-size 2.
+    ascend_910c: unsupported
+    ascend_910b: unsupported
+    ascend_950dt: unsupported
+  multi_node_dep:
+    # Not offered on either profile: the plain DEP pool renders
+    # --data-parallel-size 32 (two A3 nodes) / 16 (two A2 nodes) with no
+    # tensor parallelism — full-replica pools of this ~694 GB checkpoint. The
+    # tutorial's two-node lanes (section 5.2) are carried by the
+    # a3_w8a8_two_node and a2_w8a8_two_node presets under multi_node_tp_dp.
+    ascend_910c: unsupported
+    ascend_910b: unsupported
+    ascend_950dt: unsupported
+  multi_node_tp_dp:
+    # Offered via the a3_w8a8_two_node (ascend_910c) and a2_w8a8_two_node
+    # (ascend_910b) presets below (tutorial section 5.2: TP across each
+    # node, DP2 with one local DP rank per node), each applied by default on
+    # its profile. Picking Baseline still renders the plain tp_dp pool
+    # (without the tutorial's network-identity variables, ports and
+    # --headless worker), which the two-node note points out.
+    ascend_910c: supported
+    ascend_910b: supported
+    ascend_950dt: unsupported
+  pd_cluster:
+    # The supported PD route on ascend_910c is the a3_w8a8_pd preset below
+    # (tutorial section 5.3: 2P2D on four Atlas 800 A3 nodes with Mooncake),
+    # applied by default on the QuaRot variant. Marking the strategy
+    # unsupported would disable the preset as well, so the plain pd_cluster
+    # pool (the base recipe's generic topology) stays reachable via Baseline
+    # and with the W8A8 MTP (ASCEND) variant, which the PD notes point out.
+    ascend_910c: supported
+    # The PD lane is documented on Atlas 800 A3 nodes; no A2 PD lane exists.
+    ascend_910b: unsupported
+    ascend_950dt: unsupported
+
+strategy_min_gpus:
+  # GPU floors per offered strategy (DeepSeek-V3.1 overlay precedent): one
+  # 16-NPU Atlas 800 A3 node for the single-node preset, two such nodes for
+  # the A3 two-node preset, two 8-NPU Atlas 800 A2 nodes for the A2 two-node
+  # preset, and the full four-node 2P2D PD topology for pd_cluster; a pool
+  # below a strategy's floor drops out of the builder.
+  ascend_910c:
+    single_node_tp: 16
+    multi_node_tp_dp: 32
+    pd_cluster: 64
+  ascend_910b:
+    multi_node_tp_dp: 16
+
+presets:
+  a3_w8a8_single_node:
+    label: W8A8 single node (A3)
+    hardware: ascend_910c
+    strategy: single_node_tp
+    variants: [ascend_w8a8]
+    default: true
+    description: >-
+      DP2 x TP8 with 3-token deepseek_mtp speculative decoding on one Atlas
+      800 A3 node, per tutorial section 5.1.
+    select:
+      frontend: python
+    args:
+      # Bind address and port from the tutorial section 5.1 command; every
+      # other serving flag is the variant's own set.
+      - '--host'
+      - '0.0.0.0'
+      - '--port'
+      - '8000'
+  a3_w8a8_two_node:
+    label: W8A8 two-node data parallel (A3)
+    hardware: ascend_910c
+    strategy: multi_node_tp_dp
+    variants: [ascend_w8a8]
+    # Applied by default on ascend_910c x multi_node_tp_dp, where it is the
+    # only preset: selecting the hardware and the strategy renders this lane.
+    # Picking Baseline drops it and renders the plain pool.
+    default: true
+    select:
+      nodes: 2
+      frontend: python
+    # One HTTP endpoint on node 0, node 1 started with --headless — the
+    # tutorial's form (Step-5-Preview overlay precedent).
+    data_parallel_lb: internal
+    workload: 'Data-parallel serving (DP2 x TP16), 2 nodes x 16-die Atlas 800 A3'
+    source:
+      label: "DeepSeek-V3.2 tutorial, section 5.2 (v0.23.0 docs)"
+      href: https://docs.vllm.ai/projects/ascend/en/v0.23.0/tutorials/models/DeepSeek-V3.2.html
+      key: dsv32-a3-w8a8-two-node
+      revision: "2026-12-10"
+    image:
+      vllm: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+      model_revision: master
+    args:
+      # Serving flags from the tutorial section 5.2 node commands — identical
+      # to the variant's single-node set except the bind address, port 8077
+      # and the DP RPC port 12890; the multi_node_tp_dp emitter renders the
+      # topology flags (--tensor-parallel-size 16 per node,
+      # --data-parallel-size 2, --data-parallel-size-local 1 and the
+      # rendezvous address).
+      - '--host'
+      - '0.0.0.0'
+      - '--port'
+      - '8077'
+      - '--data-parallel-rpc-port'
+      - '12890'
+    env:
+      # Full export set from the tutorial section 5.2 node blocks; $NODE_IP is
+      # the current node's own communication IP and $IFACE_NAME the NIC that
+      # owns it (builder placeholders, same convention as the merged
+      # Step-5-Preview overlay preset).
+      HCCL_OP_EXPANSION_MODE: 'AIV'
+      HCCL_IF_IP: $NODE_IP
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '10'
+      VLLM_USE_V1: '1'
+      HCCL_BUFFSIZE: '200'
+      VLLM_ASCEND_ENABLE_MLAPO: '1'
+      PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
+      VLLM_ASCEND_ENABLE_FLASHCOMM1: '1'
+    runbook: |
+      ## Evidence and versions
+
+      - Source: tutorial section 5.2 (v0.23.0 docs), A3 lane, transcribed
+        value-by-value.
+      - First-party run 2026-12-07 on two Atlas 800 A3 nodes with this
+        topology and these serving flags (gsm8k 95.83, see the accuracy
+        reference); image quay.io/ascend/vllm-ascend:nightly-main-a3, a
+        different engine generation from the pinned image.
+      - Image pinned by this preset: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        (the tutorial's image). That exact tag was not run first-party.
+
+      ## Rendering notes
+
+      - Node 0 carries the rendezvous address and pool sizes; node 1 adds
+        --headless and --data-parallel-start-rank 1 (data_parallel_lb:
+        internal), so node 0 serves HTTP on --host 0.0.0.0 port 8077, as in
+        the tutorial.
+      - The builder adds NCCL_SOCKET_IFNAME=$IFACE_NAME, its default for every
+        multi-node strategy; the tutorial sets only the HCCL, GLOO and TP
+        socket variables.
+      - Placeholders: $NODE_IP is the current node's own communication IP
+        (HCCL_IF_IP), $HEAD_IP is node 0's IP (the rendezvous address, which
+        the tutorial writes as $node0_ip) and $IFACE_NAME is the NIC that owns
+        the local IP; set them per host before launching.
+  a2_w8a8_two_node:
+    label: W8A8 two-node data parallel (A2)
+    hardware: ascend_910b
+    strategy: multi_node_tp_dp
+    variants: [ascend_w8a8]
+    # The only lane offered on the ascend_910b profile: selecting that
+    # hardware alone renders this tutorial lane, not the plain tp_dp pool.
+    default: true
+    select:
+      nodes: 2
+      frontend: python
+    # One HTTP endpoint on node 0, node 1 started with --headless — the
+    # tutorial's form (Step-5-Preview overlay precedent).
+    data_parallel_lb: internal
+    workload: 'Data-parallel serving (DP2 x TP8), 2 nodes x 8-NPU Atlas 800 A2'
+    source:
+      label: "DeepSeek-V3.2 tutorial, section 5.2 (v0.23.0 docs)"
+      href: https://docs.vllm.ai/projects/ascend/en/v0.23.0/tutorials/models/DeepSeek-V3.2.html
+      key: dsv32-a2-w8a8-two-node
+      revision: "2026-12-10"
+    image:
+      vllm: quay.io/ascend/vllm-ascend:v0.23.0.post1
+      model_revision: master
+    args:
+      # Serving flags from the tutorial section 5.2 A2 node commands: the
+      # single-node set except the bind address, port 8077, the DP RPC port
+      # 13389 and the A2 lane's own cudagraph capture sizes; the
+      # multi_node_tp_dp emitter renders the topology flags
+      # (--tensor-parallel-size 8 per node, --data-parallel-size 2,
+      # --data-parallel-size-local 1 and the rendezvous address). Transcribed
+      # from the tutorial; not validated end-to-end on A2.
+      - '--host'
+      - '0.0.0.0'
+      - '--port'
+      - '8077'
+      - '--data-parallel-rpc-port'
+      - '13389'
+      - '--compilation-config'
+      - '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes":[8, 16, 24, 32, 40, 48]}'
+    env:
+      # Full export set from the tutorial section 5.2 A2 node blocks (it
+      # differs from the A3 lane: OMP_NUM_THREADS 100 instead of 10, plus
+      # three HCCL settings); $NODE_IP is the current node's own
+      # communication IP and $IFACE_NAME the NIC that owns it.
+      HCCL_OP_EXPANSION_MODE: 'AIV'
+      HCCL_IF_IP: $NODE_IP
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '100'
+      VLLM_USE_V1: '1'
+      HCCL_BUFFSIZE: '200'
+      VLLM_ASCEND_ENABLE_MLAPO: '1'
+      PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
+      VLLM_ASCEND_ENABLE_FLASHCOMM1: '1'
+      HCCL_CONNECT_TIMEOUT: '120'
+      HCCL_INTRA_PCIE_ENABLE: '1'
+      HCCL_INTRA_ROCE_ENABLE: '0'
+    runbook: |
+      ## Evidence and versions
+
+      - Source: tutorial section 5.2 (v0.23.0 docs), A2 lane, transcribed
+        value-by-value. Not validated first-party; rendering verified against
+        the official builder.
+      - Image pinned by this preset: quay.io/ascend/vllm-ascend:v0.23.0.post1
+        (the tutorial's Atlas 800 A2 image). It has not been run first-party.
+
+      ## Rendering notes
+
+      - Node 0 carries the rendezvous address and pool sizes; node 1 adds
+        --headless and --data-parallel-start-rank 1 (data_parallel_lb:
+        internal), so node 0 serves HTTP on --host 0.0.0.0 port 8077, as in
+        the tutorial.
+      - The builder adds NCCL_SOCKET_IFNAME=$IFACE_NAME, its default for every
+        multi-node strategy; the tutorial sets only the HCCL, GLOO and TP
+        socket variables.
+      - Placeholders: $NODE_IP is the current node's own communication IP
+        (HCCL_IF_IP), $HEAD_IP is node 0's IP (the rendezvous address, which
+        the tutorial writes as $node0_ip) and $IFACE_NAME is the NIC that owns
+        the local IP; set them per host before launching.
+  a3_w8a8_pd:
+    label: W8A8 PD (2P2D)
+    hardware: ascend_910c
+    strategy: pd_cluster
+    variants: [ascend_w8a8_pd]
+    # Applied by default on ascend_910c x pd_cluster once the QuaRot variant
+    # is selected. Picking Baseline drops it.
+    default: true
+    remove_args:
+      # Guard: drop --data-parallel-hybrid-lb; the builder emits it on
+      # multi-node DEP pools, and the tutorial lane does not use it.
+      - '--data-parallel-hybrid-lb'
+    select:
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      frontend: python
+    workload: 'Prefill/decode separation (2P2D), 4 nodes x 16-die Atlas 800 A3, Mooncake'
+    source:
+      label: "DeepSeek-V3.2 tutorial, section 5.3 (v0.23.0 docs)"
+      href: https://docs.vllm.ai/projects/ascend/en/v0.23.0/tutorials/models/DeepSeek-V3.2.html
+      key: dsv32-a3-w8a8-pd-2p2d
+      revision: "2026-12-10"
+    image:
+      vllm: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+      model_revision: master
+    runbook: |
+      ## Evidence and versions
+
+      - Source: tutorial section 5.3 (v0.23.0 docs), transcribed value-by-value.
+      - First-party run 2026-12-07 on four Atlas 800 A3 nodes (two prefill
+        and two decode nodes, 10 engines) started with the tutorial's
+        per-node launcher, using these serving flags and env values; image
+        quay.io/ascend/vllm-ascend:v0.23.0-a3. gsm8k 95.91 behind the
+        load-balance proxy (see the accuracy reference).
+      - Image pinned by this preset: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        (the tutorial's image). That exact tag was not run first-party.
+      - Checkpoint: Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot (ModelScope), per
+        the tutorial's PD weight table; the single/two-node tiers use a
+        different checkpoint family (see the hardware note).
+
+      ## Rendering notes
+
+      - Both pools carry --host 0.0.0.0 as in the tutorial, and the builder
+        adds pp_size: 1 (the default pipeline size) to both metadata blocks
+        of the KV transfer config, which the tutorial leaves implicit.
+      - The prefill pool renders as one DP2 pool with a per-node rank
+        (--data-parallel-size-local 1, --data-parallel-external-lb,
+        --data-parallel-rank 0 / 1), the tutorial's p0 / p1 form. The decode
+        pool renders in the builder's multi-port form
+        (--data-parallel-size-local 4, --data-parallel-multi-port-external-lb,
+        one command per node with --data-parallel-start-rank 0 / 4 in place
+        of the tutorial's per-engine --data-parallel-rank). Engine ports are
+        the builder's pool defaults (8001 prefill, 8002 decode) and the
+        rendezvous ports are left to the builder placeholders
+        $PREFILL_DP_RPC_PORT / $DECODE_DP_RPC_PORT; the tutorial's launcher
+        starts one engine per DP rank (ports from 9100, rendezvous ports
+        12890 / 12777). The serving flags and env values are the ones above;
+        the multi-port command form itself was not exercised first-party.
+      - The tutorial's DCP warning (enable on both sides or neither) is kept
+        as written: the tutorial's own prefill command sets enable_dsa_cp
+        while its decode command does not; transcribed verbatim, and the
+        first-party run used the same commands.
+      - The --profiler-config on both pools is transcribed from the
+        tutorial's PD commands verbatim. VLLM_USE_RUST_FRONTEND=0 is the
+        builder's pin for every Ascend PD pool; the tutorial does not set the
+        variable.
+      - The variant replaces the base recipe's base args with
+        --trust-remote-code, so the base recipe's FlashInfer autotune flag
+        does not reach these commands.
+      - Each pool carries the builder's per-pool ASCEND_RT_VISIBLE_DEVICES
+        list.
+      - Placeholders: $PREFILL_NODE_1 / $DECODE_NODE_1 are the pool rendezvous
+        IPs (also the HCCL_IF_IP of each pool's first node), $PREFILL_NODE_2 /
+        $DECODE_NODE_2 are the second nodes' own IPs (their HCCL_IF_IP), and
+        $IFACE_NAME is the NIC that owns the local IP. The Ascend router in
+        front of the pools is the same load-balance proxy script the tutorial
+        starts on the prefill master node.
+    roles:
+      prefill:
+        nodes: 2
+        parallelism: dep
+        tp: 16
+        args:
+          - '--host'
+          - '0.0.0.0'
+          - '--enable-expert-parallel'
+          - '--speculative-config'
+          - '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}'
+          - '--profiler-config'
+          - '{"profiler": "torch", "torch_profiler_dir": "./vllm_profile", "torch_profiler_with_stack": false}'
+          - '--seed'
+          - '1024'
+          - '--served-model-name'
+          - deepseek_v3.2
+          - '--max-model-len'
+          - '68000'
+          - '--max-num-batched-tokens'
+          - '32560'
+          - '--trust-remote-code'
+          - '--max-num-seqs'
+          - '64'
+          - '--gpu-memory-utilization'
+          - '0.82'
+          - '--quantization'
+          - ascend
+          - '--enforce-eager'
+          - '--no-enable-prefix-caching'
+          - '--additional-config'
+          - '{"layer_sharding": ["q_b_proj", "o_proj"], "enable_dsa_cp": true}'
+        env:
+          HCCL_OP_EXPANSION_MODE: 'AIV'
+          HCCL_IF_IP: $PREFILL_NODE_1
+          GLOO_SOCKET_IFNAME: $IFACE_NAME
+          TP_SOCKET_IFNAME: $IFACE_NAME
+          HCCL_SOCKET_IFNAME: $IFACE_NAME
+          OMP_PROC_BIND: 'false'
+          OMP_NUM_THREADS: '10'
+          PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
+          VLLM_USE_V1: '1'
+          HCCL_BUFFSIZE: '256'
+          ASCEND_AGGREGATE_ENABLE: '1'
+          ASCEND_TRANSPORT_PRINT: '1'
+          ACL_OP_INIT_MODE: '1'
+          ASCEND_A3_ENABLE: '1'
+          # Timeout (in seconds) for automatically releasing the prefiller's
+          # KV cache for a particular request.
+          VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: '480'
+          VLLM_ASCEND_ENABLE_FLASHCOMM1: '1'
+        json_args:
+          --kv-transfer-config:
+            kv_connector: MooncakeConnectorV1
+            kv_role: kv_producer
+            kv_port: '30000'
+            kv_connector_extra_config:
+              # Both roles declare the same prefill and decode metadata; the
+              # placeholders resolve to the rendered pool sizes (2 and 8,
+              # the tutorial's values).
+              prefill:
+                dp_size: '{prefill_dp_size}'
+                tp_size: 16
+              decode:
+                dp_size: '{decode_dp_size}'
+                tp_size: 4
+      decode:
+        nodes: 2
+        parallelism: dep
+        tp: 4
+        args:
+          - '--host'
+          - '0.0.0.0'
+          - '--enable-expert-parallel'
+          - '--speculative-config'
+          - '{"num_speculative_tokens": 2, "method":"deepseek_mtp"}'
+          - '--profiler-config'
+          - '{"profiler": "torch", "torch_profiler_dir": "./vllm_profile", "torch_profiler_with_stack": false}'
+          - '--seed'
+          - '1024'
+          - '--served-model-name'
+          - deepseek_v3.2
+          - '--max-model-len'
+          - '68000'
+          - '--max-num-batched-tokens'
+          - '12'
+          - '--compilation-config'
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY", "cudagraph_capture_sizes":[3, 6, 9, 12]}'
+          - '--trust-remote-code'
+          - '--max-num-seqs'
+          - '4'
+          - '--gpu-memory-utilization'
+          - '0.95'
+          - '--no-enable-prefix-caching'
+          - '--quantization'
+          - ascend
+          - '--additional-config'
+          - '{"recompute_scheduler_enable" : true}'
+        env:
+          HCCL_OP_EXPANSION_MODE: 'AIV'
+          HCCL_IF_IP: $DECODE_NODE_1
+          GLOO_SOCKET_IFNAME: $IFACE_NAME
+          TP_SOCKET_IFNAME: $IFACE_NAME
+          HCCL_SOCKET_IFNAME: $IFACE_NAME
+          OMP_PROC_BIND: 'false'
+          OMP_NUM_THREADS: '10'
+          PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
+          VLLM_USE_V1: '1'
+          HCCL_BUFFSIZE: '256'
+          ASCEND_AGGREGATE_ENABLE: '1'
+          ASCEND_TRANSPORT_PRINT: '1'
+          ACL_OP_INIT_MODE: '1'
+          ASCEND_A3_ENABLE: '1'
+          # Timeout (in seconds) for automatically releasing the prefiller's
+          # KV cache for a particular request.
+          VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: '480'
+          TASK_QUEUE_ENABLE: '1'
+        json_args:
+          --kv-transfer-config:
+            kv_connector: MooncakeConnectorV1
+            kv_role: kv_consumer
+            kv_port: '30100'
+            kv_connector_extra_config:
+              # Mirrors the prefill role's metadata; both sides must agree.
+              prefill:
+                dp_size: '{prefill_dp_size}'
+                tp_size: 16
+              decode:
+                dp_size: '{decode_dp_size}'
+                tp_size: 4
+
+hardware_notes:
+  ascend_910c:
+    title: Two checkpoint families across deployment tiers
+    body: >-
+      The single-node and two-node tiers use the ModelScope checkpoint
+      `vllm-ascend/DeepSeek-V3.2-W8A8`; the PD disaggregation tier (tutorial
+      section 5.3) uses a different quantized checkpoint,
+      `Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot` (different quantization
+      pipeline, ships MTP weights), on a different image generation. Accuracy
+      figures across topologies therefore reflect different
+      weight/image/shape combinations, not the deployment shape alone.
+
+meta:
+  date_updated: "2026-12-12"
+  # Ascend is the default variant on both profiles: selecting only the
+  # hardware lands on the tutorial's checkpoint, not on the GPU variants
+  # pinned above for installability only.
+  default_variant:
+    ascend_910c: ascend_w8a8
+    ascend_910b: ascend_w8a8
+  hardware:
+    # The first-party runs used nightly-main-a3 (single-node and two-node)
+    # and v0.23.0-a3 (PD), not the pinned v0.23.0.post1-a3 image; that image
+    # has not been re-validated end-to-end, so this profile is declared
+    # supported rather than verified (Qwen3.5-397B-A17B overlay precedent).
+    ascend_910c: supported
+    # The A2 lane (tutorial section 5.2, dual Atlas 800 A2 nodes) is
+    # transcribed from the tutorial and rendering-verified; it has not been
+    # validated end-to-end on A2 hardware.
+    ascend_910b: supported
+
+notes:
+  - title: Use the W8A8 MTP (ASCEND) variant
+    when: { hardware: [ascend_910c, ascend_910b] }
+    body: |
+      The default / nvfp4 / redhat_nvfp4 checkpoints above are GPU
+      checkpoints that are not validated on Ascend (they are pinned to an
+      Ascend image for installability only). The deployment to use on either
+      Ascend profile is the **W8A8 MTP (ASCEND)** variant (DP2 x TP8 +
+      deepseek_mtp), the default variant on both; the same checkpoint serves
+      the single-node and two-node presets, while the PD preset uses
+      the QuaRot checkpoint family (see the hardware note).
+  - title: Two-node data parallel on Ascend
+    when: { hardware: [ascend_910c, ascend_910b], strategies: [multi_node_tp_dp] }
+    body: |
+      The tutorial's two-node lanes (section 5.2; first-party run on A3
+      2026-12-07 — see the guide's accuracy reference) are the presets
+      **W8A8 two-node data parallel (A3)** on ascend_910c and **W8A8
+      two-node data parallel (A2)** on ascend_910b. Each renders TP across
+      every node and DP2 with one local DP rank per node, and is applied by
+      default on `multi_node_tp_dp`; picking **Baseline** drops it and
+      renders the plain pool, which lacks the tutorial's network-identity
+      variables (`HCCL_IF_IP`, the TP and HCCL socket bindings), the DP RPC
+      port and port 8077, and starts node 1 without `--headless`. The A2
+      lane is transcribed from the tutorial and has not been validated
+      first-party.
+  - title: PD on Ascend needs the QuaRot checkpoint variant
+    when: { hardware: [ascend_910c], strategies: [pd_cluster], variants: [ascend_w8a8] }
+    body: |
+      The tutorial's PD lane (section 5.3) runs a different checkpoint. With
+      the W8A8 MTP (ASCEND) variant, `pd_cluster` has no tutorial route and
+      renders the base recipe's generic topology (NixlConnector KV transfer
+      behind a vLLM router), which is not validated on Ascend. Switch to the
+      **W8A8 MTP QuaRot (ASCEND PD)** variant: its **W8A8 PD (2P2D)** preset
+      is applied by default.
+  - title: The W8A8 PD (2P2D) preset is applied by default
+    when: { hardware: [ascend_910c], strategies: [pd_cluster], variants: [ascend_w8a8_pd] }
+    body: |
+      Four Atlas 800 A3 nodes (one DP2 x TP16 prefill pool spanning two
+      nodes and one DP8 x TP4 decode pool spanning two nodes) with Mooncake,
+      per tutorial section 5.3, on the
+      `Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot` checkpoint. Picking
+      **Baseline** drops the preset and renders the base recipe's generic
+      topology, which is not the tutorial's route. The first-party run
+      followed the tutorial's per-node launcher scripts (launch_online_dp.py
+      / run_dp_template.sh) and its request proxy on the prefill master
+      node; the images it used are listed in the guide's accuracy reference.
+  - title: Use the W8A8 MTP (ASCEND) variant outside PD
+    when: { hardware: [ascend_910c], strategies: [single_node_tp, multi_node_tp_dp], variants: [ascend_w8a8_pd] }
+    body: |
+      The **W8A8 MTP QuaRot (ASCEND PD)** variant exists for the
+      `Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot` checkpoint that tutorial
+      section 5.3 uses for PD disaggregation; it has no serving
+      configuration of its own outside the PD preset. For single-node and
+      two-node serving switch to the **W8A8 MTP (ASCEND)** variant
+      (`vllm-ascend/DeepSeek-V3.2-W8A8`).
+
+guide_sections:
+  ascend: |
+    ### Huawei Ascend 910C (Atlas 800 A3)
+
+    The [official tutorial](https://docs.vllm.ai/projects/ascend/en/v0.23.0/tutorials/models/DeepSeek-V3.2.html)
+    deploys DeepSeek-V3.2 on one Atlas 800 A3 node (16 x 64 GB NPUs) with
+    DP2 x TP8 and 3-token deepseek_mtp speculative decoding, with two-node
+    data-parallel lanes (section 5.2, one per profile) and a four-node PD
+    disaggregation lane (section 5.3) in the same tutorial. The builder
+    carries them as four presets, each applied by default on its hardware
+    and strategy (picking Baseline drops it): **W8A8 single node (A3)**,
+    **W8A8 two-node data parallel (A3)** and **W8A8 PD (2P2D)** on the
+    ascend_910c profile, **W8A8 two-node data parallel (A2)** on the
+    ascend_910b profile. The W8A8 MTP (ASCEND) variant is the default
+    variant on both profiles; the PD preset belongs to the **W8A8 MTP
+    QuaRot (ASCEND PD)** variant. The inherited GPU variants are not
+    validated for Ascend.
+
+    - **Weights:** the single-node and two-node presets use
+      `vllm-ascend/DeepSeek-V3.2-W8A8` from ModelScope (175 files, about
+      694 GB); the PD preset uses
+      `Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot` per tutorial section 5.3
+      (see the note on the two checkpoint families).
+    - **Image:** `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3` on A3; the A2
+      lane uses the suffix-less `quay.io/ascend/vllm-ascend:v0.23.0.post1`.
+    - **Served name:** the single-node and two-node commands pin
+      `--served-model-name deepseek_v3_2`; the PD tier registers
+      `deepseek_v3.2` behind the load-balance proxy (the tutorial itself
+      uses both spellings).
+    - **V1 scheduler:** `VLLM_USE_V1=1` in the preset commands applies to
+      the pinned v0.23.0.post1 image; nightly images removed the V1 model
+      runner, where the variable is a no-op and is best omitted.
+
+    #### Launch command (single node)
+
+    ```bash
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=10
+    export VLLM_USE_V1=1
+    export HCCL_BUFFSIZE=200
+    export VLLM_ASCEND_ENABLE_MLAPO=1
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
+
+    vllm serve /path/to/DeepSeek-V3.2-W8A8 \
+        --host 0.0.0.0 \
+        --port 8000 \
+        --data-parallel-size 2 \
+        --tensor-parallel-size 8 \
+        --quantization ascend \
+        --seed 1024 \
+        --served-model-name deepseek_v3_2 \
+        --enable-expert-parallel \
+        --max-num-seqs 16 \
+        --max-model-len 8192 \
+        --max-num-batched-tokens 4096 \
+        --trust-remote-code \
+        --no-enable-prefix-caching \
+        --gpu-memory-utilization 0.92 \
+        --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+        --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}'
+    ```
+
+    #### Two-node data parallel (section 5.2 lanes)
+
+    Two nodes serve one DP2 pool: every node runs the node's full NPU count
+    as TP (TP16 on Atlas 800 A3, TP8 on Atlas 800 A2) and carries one of the
+    two DP ranks. Both nodes export the single-node environment above plus
+    the network-identity variables (`HCCL_IF_IP=<local ip>` and
+    `GLOO_SOCKET_IFNAME`/`TP_SOCKET_IFNAME`/`HCCL_SOCKET_IFNAME=<nic name>`
+    from `ifconfig`). The A3 lane adds nothing else; the A2 lane uses
+    `OMP_NUM_THREADS=100` instead of 10, adds `HCCL_CONNECT_TIMEOUT=120`,
+    `HCCL_INTRA_PCIE_ENABLE=1` and `HCCL_INTRA_ROCE_ENABLE=0`, and captures
+    cudagraph sizes [8, 16, 24, 32, 40, 48]. Node 0 (master) serves on port
+    8077 with the rendezvous address and RPC port (12890 on A3, 13389 on
+    A2); node 1 adds `--headless` and `--data-parallel-start-rank 1` while
+    pointing `--data-parallel-address` at node 0. All other serving flags
+    match the single-node command above. Send requests to node 0 on port
+    8077 with `"model": "deepseek_v3_2"`. The **W8A8 two-node data parallel
+    (A3)** and **W8A8 two-node data parallel (A2)** presets render both node
+    commands. The A3 lane was run first-party on 2026-12-07; the A2 lane is
+    transcribed from the tutorial and has not been validated first-party.
+
+    #### PD disaggregation (section 5.3 lane)
+
+    Four Atlas 800 A3 nodes in a 2P2D shape: one prefill pool of
+    DP2 x TP16 (one DP rank per node across two nodes) and one decode pool
+    of DP8 x TP4 (four DP ranks per node across two nodes), with
+    MooncakeConnectorV1 KV transfer. Mooncake is a prerequisite. The
+    **W8A8 PD (2P2D)** preset (on the **W8A8 MTP QuaRot (ASCEND PD)**
+    variant, applied by default on `pd_cluster`) renders the two pools;
+    note:
+
+    - **Placeholders:** the pool commands carry `$PREFILL_NODE_1` /
+      `$DECODE_NODE_1` (each pool's first node IP, the rendezvous address),
+      `$PREFILL_NODE_2` / `$DECODE_NODE_2` (the second node's own IP, its
+      `HCCL_IF_IP`), `$PREFILL_DP_RPC_PORT` / `$DECODE_DP_RPC_PORT` (the
+      rendezvous ports) and `$IFACE_NAME` (the NIC owning the local IP), to
+      be substituted with each host's own values, as in the preset runbook.
+    - **Pool shape:** the preset renders one command per node for each pool
+      (engine ports 8001 prefill / 8002 decode, the builder's external
+      load-balancing form); the tutorial's launcher starts one engine per DP
+      rank instead.
+    - **Weights:** the PD tier uses the QuaRot checkpoint
+      `Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot`, a different checkpoint
+      family from the single-node/two-node tiers.
+    - **KV transfer:** MooncakeConnectorV1; producer port 30000 on the
+      prefill pool, consumer port 30100 on the decode pool.
+    - **MTP:** the PD lane runs 1 speculative token on prefill (with
+      `--enforce-eager`) and 2 on decode (FULL_DECODE_ONLY cudagraph with
+      capture sizes [3, 6, 9, 12]).
+    - **Launcher scripts:** the tutorial orchestrates per-node DP ranks
+      with `launch_online_dp.py` / `run_dp_template.sh` (engines from
+      port 9100) and forwards requests through a load-balance proxy on the
+      prefill master node (port 8000); send requests with
+      `"model": "deepseek_v3.2"`.
+    - **DCP warning (tutorial section 5.3):** enable Decode Context
+      Parallelism on both the prefill and decode sides, or on neither —
+      one-sided DCP causes known accuracy issues.
+
+    #### Accuracy reference
+
+    First-party gsm8k (AISBench, 1319 items, 4-shot CoT chat template via the
+    chat endpoint, batch size 16, temperature 0.6, 2026-12-07): single-node
+    96.66% (1275/1319), two-node 95.83% (1264/1319), 4-node PD
+    disaggregation (2 prefill + 2 decode nodes behind the load-balance
+    proxy) 95.91% (1265/1319); zero empty responses in all three runs. The
+    PD leg uses the PD-tutorial quantized weights on
+    `quay.io/ascend/vllm-ascend:v0.23.0-a3`, while the single/two-node legs
+    use the `vllm-ascend/DeepSeek-V3.2-W8A8` checkpoint on
+    `quay.io/ascend/vllm-ascend:nightly-main-a3`, so the spread across
+    topologies is not attributable to the deployment shape alone. Both
+    images differ from the pinned `v0.23.0.post1-a3`, which has not been run
+    end-to-end first-party. The tutorial publishes no accuracy reference
+    numbers for this model.
