@@ -73,6 +73,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
+| `precision_config` | dict | `{}` | Optional arithmetic controls for comparisons across batch shapes. See <a href="#precision_config">precision_config</a>. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
@@ -81,6 +82,24 @@ The following table lists additional configuration options available in vLLM Asc
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
+
+<span id="precision_config"></span>**precision_config**
+
+These options target individual sources of batch-dependent rounding without
+enabling the wider `rl_config.enable_batch_invariant` mode. They are disabled by
+default and can add operator launches or sorting overhead. They do not guarantee
+bitwise equality for the complete model.
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `unfused_add_rms_norm` | bool | `False` | Split residual addition from RMSNorm, preserving loaded norm bias, instead of using the fused residual operator. Applies to `AscendRMSNorm` on supported devices. |
+| `canonical_sfa_indices` | bool | `False` | Sort selected KV positions before standard BF16 Sparse Flash Attention to stabilize accumulation order. Preserves duplicates and the first end marker. Applies only to the standard SFA implementation without prefill context parallelism; quantized, NoPE, and hardware-specific SFA implementations keep their existing paths. |
+
+Enable either option at startup, for example:
+
+```bash
+vllm serve MODEL --additional-config '{"precision_config":{"unfused_add_rms_norm":true,"canonical_sfa_indices":true}}'
+```
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 

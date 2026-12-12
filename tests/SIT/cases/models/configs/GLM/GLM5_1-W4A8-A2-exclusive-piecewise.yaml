@@ -1,0 +1,73 @@
+# GLM-5.1 W4A8 on 8 x Ascend 910B3, using the current MRV2 runtime.
+# See GLM5.md section 7.2. This is a completion smoke carrier, not a parity baseline.
+# Copy this template and replace model with the required local checkpoint snapshot.
+env_common: &env_common
+  HCCL_OP_EXPANSION_MODE: AIV
+  HCCL_BUFFSIZE: "200"
+  HCCL_DETERMINISTIC: "true"
+  LCCL_DETERMINISTIC: "1"
+  ATB_MATMUL_SHUFFLE_K_ENABLE: "0"
+  ATB_LLM_LCOC_ENABLE: "0"
+  TASK_QUEUE_ENABLE: "1"
+  OMP_NUM_THREADS: "1"
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+  VLLM_BATCH_INVARIANT: "0"
+  ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
+  TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+  PYTHONHASHSEED: "0"
+  VLLM_WORKER_MULTIPROC_METHOD: spawn
+  VLLM_USE_MODELSCOPE: "false"
+  VLLM_ENGINE_READY_TIMEOUT_S: "5400"
+  SERVER_PORT: DEFAULT_PORT
+
+test_cases:
+  - name: GLM-5.1-W4A8-A2-exclusive-piecewise
+    model: Eco-Tech/GLM-5.1-w4a8
+    envs:
+      <<: *env_common
+    server_cmd:
+      - --host
+      - 127.0.0.1
+      - --port
+      - $SERVER_PORT
+      - --revision
+      - 9e6baebede169f2daee1d1d73850c3cc479c75d4
+      - --tensor-parallel-size
+      - "8"
+      - --data-parallel-size
+      - "1"
+      - --enable-expert-parallel
+      - --seed
+      - "1024"
+      - --max-num-seqs
+      - "4"
+      - --max-model-len
+      - "8192"
+      - --max-num-batched-tokens
+      - "64"
+      - --scheduler-cls
+      - vllm_ascend.core.exclusive_scheduler.ExclusiveLongPrefillAsyncScheduler
+      - --async-scheduling
+      - --trust-remote-code
+      - --gpu-memory-utilization
+      - "0.95"
+      - --quantization
+      - ascend
+      - --reasoning-parser
+      - glm45
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - glm47
+      - --no-enable-prefix-caching
+      - --cudagraph-metrics
+      - --compilation-config
+      - '{"cudagraph_mode":"PIECEWISE","cudagraph_capture_sizes":[1,2,4,32,33,64]}'
+      - --additional-config
+      - '{"ascend_compilation_config":{"fuse_norm_quant":false},"precision_config":{"unfused_add_rms_norm":true,"canonical_sfa_indices":true}}'
+    test_content:
+      - completion
+    prompts:
+      - "Explain in one sentence what a sparse attention index selects."
+    api_keyword_args:
+      max_tokens: 24
+      temperature: 0

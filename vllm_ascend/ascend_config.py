@@ -382,6 +382,14 @@ class EplbConfig:
         return self
 
 
+@config(config=ConfigDict(frozen=True))
+class PrecisionConfig:
+    """Opt-in arithmetic choices for comparisons across batch shapes."""
+
+    unfused_add_rms_norm: bool = False
+    canonical_sfa_indices: bool = False
+
+
 @config
 class RejectionSamplerConfig:
     """Configuration for Block Verify and Entropy Verify in Rejection Sampler.
@@ -728,6 +736,10 @@ class AscendConfig:
                 "posterior_threshold": 0.95,
                 "posterior_alpha": 0.4
             },
+            "precision_config": {
+                "unfused_add_rms_norm": false,
+                "canonical_sfa_indices": false
+            },
             "rl_config": {
                 "enabled": false,
                 "sleep_mode_extra_cleanup": false,
@@ -884,6 +896,7 @@ class AscendConfig:
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
+    precision_config: PrecisionConfig = dataclasses.field(default_factory=PrecisionConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
 

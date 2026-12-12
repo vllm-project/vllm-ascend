@@ -183,6 +183,13 @@ def _view_cache_as_operator_pages(cache: torch.Tensor, block_size: int) -> torch
         raise ValueError("Sparse MLA oversized storage pages must support a zero-copy operator-page view.") from err
 
 
+def _canonical_sfa_indices(indices: torch.Tensor, sentinel: int) -> torch.Tensor:
+    """Order live positions, preserving duplicates and the first end marker."""
+    live = (indices < 0).to(torch.int32).cumsum(dim=-1, dtype=torch.int32) == 0
+    ordered = torch.sort(torch.where(live, indices, sentinel), dim=-1).values
+    return torch.where(live, ordered, -1)
+
+
 def sparse_mla(query, cache, indices, metadata, scale, *, hif8_scales=None):
     """Attend to original latent KV, using the platform's NoPE operator."""
     cache = _view_cache_as_operator_pages(cache, metadata.block_size)
@@ -882,6 +889,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     # SFA consumes top-k indices itself and has no native dense-MHA entrypoint.
     is_sparse: ClassVar[bool] = True
     supports_dense_mha_prefill: bool = False
+    _canonical_index_sentinel: int | None = None
 
     # ``W_UV``/``W_UK_T`` are injected during ``process_weights_after_loading``
     # through ``replace_parameter``, which is ``setattr``-based and therefore
@@ -955,6 +963,15 @@ class AscendSFAImpl(MLAAttentionImpl):
         ascend_config = get_ascend_config()
         self.vllm_config = get_current_vllm_config()
         self.pcp_enabled = self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+        if (
+            ascend_config.precision_config.canonical_sfa_indices
+            and type(self) is AscendSFAImpl
+            and not self.pcp_enabled
+            and get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.STANDARD
+        ):
+            self._canonical_index_sentinel = min(
+                self.vllm_config.model_config.max_model_len, torch.iinfo(torch.int32).max
+            )
         self.is_pcp_decode_sharded = self.vllm_config.parallel_config.pcp_shard_decode_requests
         # SFA absorbs kv_b_proj (and, for KV consumers on PROLOG_V3, the fused
         # qkv/q projections) and disposes the source parameters. A disposed
@@ -1838,6 +1855,12 @@ class AscendSFAImpl(MLAAttentionImpl):
             # Present packed NoPE cache with the logical page size used by its metadata.
             cache = kv_cache[0]
             kv_cache = (cache.view(-1, attn_metadata.block_size, *cache.shape[2:]), *kv_cache[1:])
+        elif (
+            self._canonical_index_sentinel is not None
+            and kv_cache[0].dtype == torch.bfloat16
+            and ql_nope.dtype == torch.bfloat16
+        ):
+            topk_indices = _canonical_sfa_indices(topk_indices, self._canonical_index_sentinel)
         output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,

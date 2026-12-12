@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
+from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
 from vllm_ascend.ascend_config import FinegrainedTPConfig
@@ -98,6 +99,62 @@ def _make_runner(*args, **kwargs):
     # these tests focus on buffer refresh / upstream passthrough only.
     runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
     return runner
+
+
+@pytest.mark.parametrize(
+    ("end_positions", "temperatures", "logprobs", "has_grammar", "has_processor", "has_prefill", "can_skip"),
+    [
+        ([64, 96], [0.0, 0.0], None, False, False, True, True),
+        ([64, 128], [0.0, 0.0], None, False, False, True, False),
+        ([64, 96], [0.0, 0.8], None, False, False, True, False),
+        ([64, 96], [0.0, 0.0], (1, 0), False, False, True, False),
+        ([64, 96], [0.0, 0.0], None, True, False, True, False),
+        ([64, 96], [0.0, 0.0], None, False, True, True, False),
+        ([128, 128], [0.0, 0.0], None, False, False, False, False),
+    ],
+)
+def test_incomplete_greedy_prefill_returns_no_sampled_tokens(
+    monkeypatch, end_positions, temperatures, logprobs, has_grammar, has_processor, has_prefill, can_skip
+):
+    runner = _make_runner()
+    runner._skip_incomplete_greedy_prefill = True
+    runner._empty_prefill_sample = None
+    runner.max_num_reqs = 4
+    runner.device = torch.device("cpu")
+    runner.sampler = Sampler.__new__(Sampler)
+    runner.sampler.compute_nans = False
+    runner.sampler.return_sampling_mask = False
+    runner.sampler.trace_replay_state = None
+    runner.sampler.needs_logits_processing = np.array([False, has_processor])
+    runner.sampler.get_logprobs_dims = Mock(return_value=logprobs)
+    runner.sampler.sampling_states = SimpleNamespace(temperature=SimpleNamespace(np=np.array(temperatures)))
+    batch = SimpleNamespace(
+        num_reqs=2,
+        has_prefill=has_prefill,
+        is_dummy=False,
+        num_draft_tokens=0,
+        seq_lens_cpu_upper_bound=torch.tensor(end_positions),
+        prefill_len_np=np.array([128, 128]),
+        idx_mapping_np=np.array([0, 1]),
+    )
+    parent = Mock()
+    monkeypatch.setattr(GPUModelRunner, "sample", parent)
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", lambda: False)
+    grammar = object() if has_grammar else None
+
+    result = runner.sample(None, batch, grammar)
+    if not can_skip:
+        parent.assert_called_once_with(None, batch, grammar)
+        assert result is parent.return_value
+        return
+
+    parent.assert_not_called()
+    output, sampled, rejected = result
+    assert output.sampled_token_ids.shape == (2, 1)
+    assert output.logprobs_tensors is None
+    assert sampled.tolist() == rejected.tolist() == [0, 0]
+    repeated, *_ = runner.sample(None, batch, None)
+    assert repeated.sampled_token_ids.data_ptr() == output.sampled_token_ids.data_ptr()
 
 
 # Original suite cross-multiplied the hand-enumerated (dummy, profile, fail)
@@ -2138,8 +2195,14 @@ def test_prepare_inputs_common_path():
     scheduler_output.mamba_prefill_checkpoints = {1: {"r1": (2, 7)}}
     batch_req_state.prefill_runs_as_decode_np = np.array([False, False])
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
-    out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
+    combine = Mock(return_value=torch.tensor([0, 1], dtype=torch.int32))
+    out, partitioned = _run_prepare_inputs(
+        runner, scheduler_output, batch_req_state, batch_desc, combine_tokens=combine
+    )
     assert out is partitioned
+    logit_offsets = combine.call_args.args[7]
+    assert logit_offsets.data_ptr() == runner.input_buffers.single_logit_offsets.data_ptr()
+    assert logit_offsets.tolist() == [0, 1, 2]
     if not vllm_version_is("0.34.0"):
         assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
     runner.eplb.set_batch_phase.assert_called_once_with(True)

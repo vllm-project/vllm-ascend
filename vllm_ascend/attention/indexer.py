@@ -13,6 +13,7 @@ from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.model_loader.utils import get_model_cls
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import round_up
@@ -59,7 +60,7 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
-from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
+from vllm_ascend.ops.triton.rope import rope_forward_triton, rope_forward_triton_siso
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.utils import (
@@ -315,6 +316,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     """
 
     accept_output_buffer: bool = True
+    _use_paired_rope: bool = False
     # Keep K and scale as contiguous component planes within each layer slice so
     # A3/A5 indexer ops and all symmetric/asymmetric PD connectors share one layout.
     uses_contiguous_cache_components: ClassVar[bool] = True
@@ -490,6 +492,17 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         parallel_config = get_current_vllm_config().parallel_config
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self._is_pcp_decode_sharded = parallel_config.pcp_shard_decode_requests
+        self._use_paired_rope = (
+            HAS_TRITON
+            and type(self) is AscendSFAIndexerBackend
+            and self.qk_rope_head_dim > 0
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and vllm_config.speculative_config is None
+            and not self.use_pcp
+            and parallel_config.decode_context_parallel_size == 1
+            and not self.enable_sparse_li_quant
+            and getattr(get_model_cls(vllm_config.model_config), "supports_paired_indexer_rope", False) is True
+        )
         self._use_fused_cache_store = (
             type(self) is AscendSFAIndexerBackend
             and not self.use_pcp  # Keep PCP cache gathering and slot remapping on the existing path.
@@ -799,6 +812,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         sin: torch.Tensor,
         *,
         projected_kw: torch.Tensor | None = None,
+        rotate: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project K/weights, then normalize and rotate K before its Hadamard."""
         assert self.wk_weights_proj is not None
@@ -812,13 +826,13 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         k_li = self.k_norm(k_li).unsqueeze(1)
         k_li = k_li.view(-1, 1, self.head_dim)
 
-        if self.qk_rope_head_dim and HAS_TRITON:
+        if rotate and self.qk_rope_head_dim and HAS_TRITON:
             cos = cos.view(-1, self.qk_rope_head_dim)
             sin = sin.view(-1, self.qk_rope_head_dim)
             k_li = rope_forward_triton_siso(
                 k_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
             )
-        elif self.qk_rope_head_dim:
+        elif rotate and self.qk_rope_head_dim:
             k_li_pe, k_li_nope = torch.split(
                 k_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
             )
@@ -1019,6 +1033,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         cos: torch.Tensor,
         sin: torch.Tensor,
+        *,
+        rotate: bool = True,
     ) -> torch.Tensor:
         """Project and rotate Q without reading the K cache."""
         if isinstance(q_c, tuple):
@@ -1048,11 +1064,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         else:
             q_li, _ = self.wq_b(q_c)
         q_li = q_li.view(-1, self.n_head, self.head_dim)
-        if self.qk_rope_head_dim and HAS_TRITON:
+        if rotate and self.qk_rope_head_dim and HAS_TRITON:
             q_li = rope_forward_triton_siso(
                 q_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
             )
-        elif self.qk_rope_head_dim:
+        elif rotate and self.qk_rope_head_dim:
             q_li_pe, q_li_nope = torch.split(
                 q_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
             )
@@ -1172,8 +1188,18 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         cos = indexer_metadata.cos
         sin = indexer_metadata.sin
         q_stream, fuse_cache, fuse_store = self._select_execution_paths(k_hidden_states, indexer_metadata, compute_topk)
-        q_result = None
-        if q_stream is not None:
+        q_result: tuple[torch.Tensor, torch.Tensor | None, torch.Size | None] | None = None
+        if self._use_paired_rope and compute_topk and indexer_metadata.num_actual_tokens > 0:
+            # The unquantized Q/K projections share a RoPE launch. Cache writes
+            # still finish before top-k selection reads the newly projected K.
+            k_li, indexer_weights = self._project_k(k_hidden_states, cos, sin, rotate=False)
+            q_li = self._project_q(hidden_states, q_c, cos, sin, rotate=False)
+            q_li, k_li = rope_forward_triton(
+                q_li, k_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
+            )
+            q_result = (q_li, None, None)
+            k_li_scale = None
+        elif q_stream is not None:
             q_result, k_li, k_li_scale, indexer_weights = self._forward_qk(
                 hidden_states, q_c, k_hidden_states, cos, sin, fuse_cache
             )
@@ -1277,6 +1303,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
             if not self.enable_sparse_li_c8 or self.enable_sparse_li_c4:
                 raise NotImplementedError("Sharded Kimi indexer requires the native C8 QLI path.")
+            assert q_li_shape_ori is not None
             cu_seqlens_q, seqused_k, qli_metadata = self._get_local_qli_inputs(indexer_metadata)
             pack_visible_lengths = indexer_metadata.local_visible_lengths
             if pack_visible_lengths is not None and (

@@ -26,6 +26,7 @@ from vllm_ascend.attention.indexer import (
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, LegacyMLAAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import A5DeviceAdaptor
+from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 
 _KERNEL_BLOCK_SIZE = 128
 
@@ -1063,3 +1064,178 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
 def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
     builder = _make_builder(pcp_size=2, hisparse_stride=3, capture_size=capture_size)
     assert builder._table_capacity[0] == expected_rows
+
+
+@pytest.mark.parametrize(
+    "dtype,scale_shape",
+    [
+        (torch.int8, (2, 1, 1)),
+        (torch.float8_e4m3fn, (2, 4)),
+        (torch.float8_e4m3fn, (2, 2, 2)),
+    ],
+)
+def test_glm_indexer_preserves_quantized_query_projection(monkeypatch, dtype, scale_shape):
+    indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    torch.nn.Module.__init__(indexer)
+    indexer.head_dim = 4
+    indexer.n_head = 2
+    weight = torch.empty(8, 4)
+    scale = torch.empty(8, 1)
+    quant_method = SimpleNamespace(quant_method=SimpleNamespace(group_size=64))
+    indexer.wq_b = SimpleNamespace(weight=weight, weight_scale=scale, quant_method=quant_method)
+    q_c, q_c_scale = torch.empty(2, 1, 4, dtype=dtype), torch.ones(scale_shape)
+    projected = torch.arange(16, dtype=torch.bfloat16).view(2, 8)
+    operation = Mock(return_value=projected)
+    monkeypatch.setattr(torch_npu, "npu_quant_matmul", operation)
+
+    actual = indexer._project_q(
+        torch.empty(2, 4, dtype=torch.bfloat16), (q_c, q_c_scale), torch.empty(2, 2), torch.empty(2, 2), rotate=False
+    )
+
+    q_arg, w_arg, s_arg = operation.call_args.args
+    assert q_arg.shape == (2, 4) and q_arg.data_ptr() == q_c.data_ptr()
+    assert w_arg is weight and s_arg is scale
+    kwargs = operation.call_args.kwargs
+    assert kwargs["output_dtype"] == torch.bfloat16
+    if dtype == torch.float8_e4m3fn:
+        assert kwargs["group_sizes"] == [1, 1, 64]
+        assert kwargs["pertoken_scale"].shape == (2, 2, 2)
+    else:
+        assert kwargs["pertoken_scale"].shape == (2, 1)
+    torch.testing.assert_close(actual, projected.view(2, 2, 4))
+
+
+@pytest.mark.parametrize("compute_topk,num_actual_tokens", [(True, 2), (True, 0), (False, 2)])
+def test_glm_indexer_rope_cache_write_precedes_selection(monkeypatch, compute_topk, num_actual_tokens):
+    indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    torch.nn.Module.__init__(indexer)
+    indexer.head_dim = 4
+    indexer.n_head = 2
+    indexer.qk_rope_head_dim = 2
+    indexer.is_rope_neox_style = False
+    indexer.enable_sparse_li_c4 = False
+    indexer.enable_sparse_li_c8 = False
+    indexer.use_pcp = False
+    indexer._use_fused_cache_store = False
+    indexer._use_paired_rope = True
+    monkeypatch.setattr(indexer, "_can_fuse_k_cache", Mock(return_value=False))
+    indexer.k_cache = SimpleNamespace(kv_cache=())
+    hidden_states = torch.zeros(2, 4, dtype=torch.bfloat16)
+    combined = torch.arange(12, dtype=torch.bfloat16).reshape(2, 6)
+    query = torch.arange(16, dtype=torch.bfloat16).reshape(2, 8)
+    indexer.wk_weights_proj = Mock(return_value=(combined, None))
+    indexer.wq_b = Mock(return_value=(query, None))
+    indexer.k_norm = torch.nn.Identity()
+    slots = torch.tensor([3, 7])
+    expected_topk = torch.tensor([[7], [3]])
+    calls = []
+
+    def paired(q, k, cos, sin, **kwargs):
+        calls.append("paired")
+        return q + 2, k + 2
+
+    def single(value, cos, sin, **kwargs):
+        calls.append("single")
+        return value + 2
+
+    def write_cache(key, scale, slot_mapping, cache_scatter_indices):
+        calls.append("write")
+        assert scale is None
+        torch.testing.assert_close(key, combined[:, :4].view(2, 1, 4) + 2)
+        torch.testing.assert_close(slot_mapping, slots)
+
+    def select(q, weights, owner, metadata, scale):
+        calls.append("select")
+        assert owner is indexer and scale is None
+        torch.testing.assert_close(q, query.view(2, 2, 4) + 2)
+        torch.testing.assert_close(weights, combined[:, 4:])
+        return expected_topk
+
+    monkeypatch.setattr("vllm_ascend.attention.indexer.HAS_TRITON", True)
+    monkeypatch.setattr("vllm_ascend.attention.indexer.rope_forward_triton", paired)
+    monkeypatch.setattr("vllm_ascend.attention.indexer.rope_forward_triton_siso", single)
+    monkeypatch.setattr(indexer, "write_cache", write_cache)
+    metadata = SimpleNamespace(
+        kv_gather_block_ids=None,
+        cache_scatter_indices=None,
+        cos=torch.ones(2, 2),
+        sin=torch.zeros(2, 2),
+        slot_mapping=slots,
+        num_actual_tokens=num_actual_tokens,
+        actual_seq_lengths_query=torch.tensor([2]),
+        actual_seq_lengths_key=torch.tensor([2]),
+        topk_selector=select,
+    )
+
+    result = indexer(hidden_states, hidden_states, hidden_states, metadata, compute_topk=compute_topk)
+
+    indexer.wk_weights_proj.assert_called_once_with(hidden_states)
+    if not compute_topk:
+        assert result is None
+        assert calls == ["single", "write"]
+        indexer.wq_b.assert_not_called()
+    elif num_actual_tokens > 0:
+        assert result is expected_topk
+        assert calls == ["paired", "write", "select"]
+    else:
+        assert result is None
+        assert calls == ["single", "write"]
+        indexer.wq_b.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "changes,expected",
+    [
+        ({}, True),
+        ({"pcp": 2}, False),
+        ({"dcp": 2}, False),
+        ({"dtype": torch.float16}, False),
+        ({"model": "kimi_k31", "adapter": torch.nn.Module}, False),
+        ({"adapter": torch.nn.Module}, False),
+        ({"model": "custom_dsa"}, True),
+        ({"triton": False}, False),
+        ({"spec": object()}, False),
+        ({"quantized": True}, False),
+        ({"rope_dim": 0}, False),
+    ],
+)
+def test_paired_rope_preserves_parallel_and_quantized_paths(monkeypatch, changes, expected):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type=changes.get("model", "glm_moe_dsa")),
+            dtype=changes.get("dtype", torch.bfloat16),
+        ),
+        attention_config=SimpleNamespace(indexer_kv_dtype="int8"),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=changes.get("pcp", 1),
+            decode_context_parallel_size=changes.get("dcp", 1),
+            pcp_shard_decode_requests=False,
+        ),
+        speculative_config=changes.get("spec"),
+    )
+    ascend = SimpleNamespace(
+        is_sparse_li_c8_layer=lambda _: changes.get("quantized", False),
+        is_sparse_li_c4_layer=lambda _: False,
+    )
+    cache = SimpleNamespace(prefix="model.layers.0.indexer.k_cache", get_kv_cache_spec=Mock())
+    cache.get_kv_cache_config = Mock(return_value=SimpleNamespace(spec=object()))
+    indexer = SimpleNamespace(
+        n_head=32,
+        head_dim=128,
+        topk_tokens=2048,
+        q_lora_rank=1536,
+        wq_b=Mock(),
+        wk_weights_proj=Mock(),
+        k_norm=Mock(),
+        softmax_scale=1.0,
+        k_cache=cache,
+    )
+    monkeypatch.setattr(indexer_module, "HAS_TRITON", changes.get("triton", True))
+    monkeypatch.setattr(indexer_module, "get_model_cls", lambda _: changes.get("adapter", AscendGlmMoeDsaForCausalLM))
+    monkeypatch.setattr(indexer_module, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(indexer_module, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(indexer_module, "enable_sfa_dcp_sharded_indexer", lambda: False)
+    monkeypatch.setattr(indexer_module, "kv_cache_dtype_str_to_dtype", lambda *_: torch.int8)
+    monkeypatch.setattr(AscendSFAIndexerBackend, "_build_cache_spec", lambda *_: object())
+    monkeypatch.setattr(indexer_module, "AscendSFAIndexerCache", lambda owner, *_args, **_kwargs: owner)
+    assert AscendSFAIndexerBackend(indexer, changes.get("rope_dim", 64))._use_paired_rope is expected

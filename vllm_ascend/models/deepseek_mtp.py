@@ -72,6 +72,8 @@ class AscendDeepSeekMTP(DeepSeekMTP):
 
 
 class AscendGlmMoeDsaForCausalLM(GlmMoeDsaForCausalLM):
+    supports_paired_indexer_rope = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if vllm_config.parallel_config.pipeline_parallel_size > 1:
