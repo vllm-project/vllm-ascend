@@ -1,6 +1,7 @@
 from typing import Any
 
 import torch
+from vllm import platforms
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 _NUM_AICORE = -1
@@ -35,6 +36,11 @@ if HAS_TRITON:
         import triton.language.extra.cann.extension as _extension_module  # type: ignore
     except ImportError:
         _extension_module = None
+
+
+def can_use_ascend_triton(tensor: torch.Tensor) -> bool:
+    """Keep CPU reference inputs off the active accelerator's Triton path."""
+    return HAS_TRITON and not tensor.is_cpu and tensor.device.type == platforms.current_platform.device_type
 
 
 def _resolve_triton_ascend_op(op_name: str):

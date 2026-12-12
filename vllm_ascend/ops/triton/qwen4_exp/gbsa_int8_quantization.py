@@ -2,14 +2,14 @@
 """INT8 C8 query preparation and strided cache writes for GBSA."""
 
 import torch
-from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import tl, triton
 
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_QUANT_MAX,
     INT8_C8_SCALE_MIN,
     quantize_qsa_rows,
 )
-from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+from vllm_ascend.ops.triton.triton_utils import can_use_ascend_triton, get_vectorcore_num
 
 
 @triton.jit(do_not_specialize=("num_rows", "num_blocks"))
@@ -47,14 +47,7 @@ def _quantize_c8_query(
 
 def quantize_qsa_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse INT8 C8 query quantization with the reference FP32 division and rounding."""
-    if (
-        query.device.type != "npu"
-        or not HAS_TRITON
-        or query.ndim != 3
-        or query.dtype != torch.bfloat16
-        or query.shape[-1] not in (128, 256)
-        or not query.numel()
-    ):
+    if not query.numel() or not can_use_ascend_triton(query):
         return quantize_qsa_rows(query)
     tokens, heads, dim = query.shape
     codes = torch.empty(query.shape, dtype=torch.int8, device=query.device)
@@ -191,7 +184,7 @@ def store_qsa_c8_kv_rows(
     updates = min(slots.shape[0], keys.shape[0])
     if not updates:
         return
-    if key_cache.device.type != "npu" or not HAS_TRITON:
+    if not can_use_ascend_triton(key_cache):
         raise RuntimeError("QSA INT8 C8 KV cache store requires NPU and Triton")
     if key_scales.ndim == 4 and key_scales.shape[-1] == 1:
         key_scales = key_scales.squeeze(-1)

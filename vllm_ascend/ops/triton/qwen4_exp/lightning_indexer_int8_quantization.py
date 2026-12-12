@@ -4,7 +4,7 @@
 import math
 
 import torch
-from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import tl, triton
 
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_QUANT_MAX,
@@ -12,7 +12,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     qsa_int8_c8_indexer_cache_views,
     quantize_qsa_rows,
 )
-from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+from vllm_ascend.ops.triton.triton_utils import can_use_ascend_triton, get_vectorcore_num
 
 QLI_V2_QUERY_HEADS = 32
 QLI_V2_MAX_QUERY_HEADS = 64
@@ -74,7 +74,7 @@ def prepare_qli_metadata_inputs(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build the independent query rows consumed by the INT8 QLI v2 TND ABI."""
     rows = query_positions.shape[0]
-    if query_positions.device.type != "npu" or not HAS_TRITON or not rows:
+    if not rows or not can_use_ascend_triton(query_positions):
         requests = token_to_req.long()
         visible = torch.minimum(
             (query_positions + 1).clamp_min(0).floor_divide(compress_ratio),
@@ -180,14 +180,7 @@ def prepare_qli_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, 
     shape = (tokens, padded_heads)
     weight = 1.0 / math.sqrt(dim)
     # Inactive heads receive zero weight so padding cannot change scores.
-    if (
-        query.device.type == "npu"
-        and HAS_TRITON
-        and query.dtype == torch.bfloat16
-        and dim == 128
-        and tokens > 0
-        and 0 < heads <= QLI_V2_MAX_QUERY_HEADS
-    ):
+    if tokens and 0 < heads <= QLI_V2_MAX_QUERY_HEADS and can_use_ascend_triton(query):
         padded_codes = torch.empty((*shape, dim), dtype=torch.int8, device=query.device)
         padded_scales = torch.empty(shape, dtype=torch.float16, device=query.device)
         weights = torch.empty_like(padded_scales)
@@ -291,7 +284,7 @@ def store_qsa_c8_rows(
     updates = min(slots.shape[0], rows.shape[0])
     if not updates:
         return
-    if compressed_cache.device.type != "npu" or not HAS_TRITON:
+    if not can_use_ascend_triton(compressed_cache):
         raise RuntimeError("QSA INT8 C8 indexer cache store requires NPU and Triton")
     dim = codes.shape[-1]
     block = triton.next_power_of_2(dim)
