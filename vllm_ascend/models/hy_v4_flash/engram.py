@@ -1348,6 +1348,22 @@ class FlashModelState(AscendModelState):
                 for embedding in self._engram_embeddings
             )
 
+    def initialize_kv_cache(self, kv_cache_config, block_tables):
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        from vllm_ascend.worker.v2.attn_utils import KV_CACHE_BUFFER_ALIGNMENT, _allocate_int8_cache_tensor
+
+        def allocate(size):
+            return _allocate_int8_cache_tensor(size, KV_CACHE_BUFFER_ALIGNMENT, self.device)
+
+        # The upstream hook runs after binding and before connector registration
+        # or graph capture, so draft scratch uses the final target cache geometry.
+        layers = self.vllm_config.compilation_config.static_forward_context
+        for tensor in kv_cache_config.kv_cache_tensors:
+            for name in tensor.layers:
+                layer = layers.get(name)
+                if (allocate_draft := getattr(layer, "allocate_dfly_c8_cache", None)) is not None:
+                    allocate_draft(layer.kv_cache, allocate)
+
     def can_skip_spec_cpu_length_sync(self) -> bool:
         """Use the common runner's global device-length policy for DFly."""
         return self._decode_optimizations and self._flash_model.uses_dfly

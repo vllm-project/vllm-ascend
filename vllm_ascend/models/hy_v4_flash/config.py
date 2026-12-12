@@ -16,7 +16,7 @@ from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
 from vllm_ascend.device.device_config import is_950
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig, KVCacheSpec
 
 
 @lru_cache
@@ -94,26 +94,3 @@ def group_hy4_packed_cache(configs: dict[str, KVCacheLayerConfig]) -> list[KVCac
                 raise ValueError("HY4 packed cache layers in a group must have identical specs.")
             groups.append(KVCacheGroup.from_layers(layers))
     return groups
-
-
-def validate_packed_cache_layout(config: KVCacheConfig, specs: dict[str, KVCacheSpec]) -> None:
-    """C8 kernels and Mooncake require one contiguous region per layer."""
-    sizes = {descriptor.size for descriptor in config.kv_cache_tensors}
-    if len(sizes) != 1:
-        raise ValueError("HY4 packed KV cache requires one shared backing allocation.")
-    seen: set[str] = set()
-    for tensor in config.kv_cache_tensors:
-        names = set(tensor.layers)
-        if not names or len(names) != len(tensor.layers) or names & seen or not names <= specs.keys():
-            raise ValueError("Unexpected or duplicate HY4 packed KV cache layer.")
-        pages = {specs[name].page_size_bytes for name in tensor.layers}
-        if (
-            pages != {tensor.block_stride}
-            or tensor.layer_stride != config.num_blocks * tensor.block_stride
-            or tensor.offset < 0
-            or tensor.offset + len(tensor.layers) * tensor.layer_stride > tensor.size
-        ):
-            raise ValueError("Invalid HY4 packed KV cache descriptor.")
-        seen.update(names)
-    if seen != specs.keys():
-        raise ValueError("HY4 packed KV cache descriptors must cover every layer.")
