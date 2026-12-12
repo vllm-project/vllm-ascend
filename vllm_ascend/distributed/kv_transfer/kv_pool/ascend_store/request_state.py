@@ -17,6 +17,7 @@ class SaveDecision(NamedTuple):
     should_save_partial_block: bool
     skip_save: bool
     publish_partial_tail: bool
+    max_offload_tokens: int | None = None
 
 
 def normalize_block_ids_by_group(block_ids: tuple[list[int], ...] | list[int] | list[list[int]]) -> list[list[int]]:
@@ -71,6 +72,7 @@ class RequestTracker:
 
     # Publish-once gate for partial-hash prefix hits (Qwen4Exp prefill offload).
     partial_tail_sent: bool = False
+    max_offload_tokens: int | None = None
 
     def __init__(
         self,
@@ -89,6 +91,7 @@ class RequestTracker:
         num_mamba_speculative_blocks_by_group: dict[int, int] | None = None,
         block_sizes: list[int] | None = None,
         partial_tail_sent: bool = False,
+        max_offload_tokens: int | None = None,
     ) -> None:
         self.req_id = req_id
         self.token_len = token_len
@@ -107,6 +110,7 @@ class RequestTracker:
         self.last_block_gva = last_block_gva
         self.block_sizes = block_sizes
         self.partial_tail_sent = partial_tail_sent
+        self.max_offload_tokens = max_offload_tokens
 
     @property
     def allocated_block_ids(self) -> list[int]:
@@ -178,12 +182,24 @@ class RequestTracker:
     ) -> SaveDecision:
         """Compute one step's save boundaries without advancing request state."""
         target_token_len = self.token_len
-        discard = discard_partial_chunks or enable_partial_hash_hits
+        effective_max_offload_tokens = None if save_partial_block else self.max_offload_tokens
+        save_token_len = (
+            target_token_len
+            if effective_max_offload_tokens is None
+            else min(target_token_len, effective_max_offload_tokens)
+        )
+        round_to_full_blocks = (
+            discard_partial_chunks or enable_partial_hash_hits or effective_max_offload_tokens is not None
+        )
         chunk_boundary = (
-            cdiv(self.num_saved_tokens + 1, cache_transfer_granularity) * cache_transfer_granularity if discard else 0
+            cdiv(self.num_saved_tokens + 1, cache_transfer_granularity) * cache_transfer_granularity
+            if round_to_full_blocks
+            else 0
         )
         num_tokens_to_save = (
-            target_token_len // cache_transfer_granularity * cache_transfer_granularity if discard else target_token_len
+            save_token_len // cache_transfer_granularity * cache_transfer_granularity
+            if round_to_full_blocks
+            else save_token_len
         )
         hash_block_size = hash_block_size or cache_transfer_granularity
         assert cache_transfer_granularity % hash_block_size == 0
@@ -197,9 +213,11 @@ class RequestTracker:
         )
         # Draft tokens may cross a page before its request hash is committed.
         if full_block_count > available_full_block_count:
-            num_tokens_to_save = available_full_block_count * cache_transfer_granularity
-        if self.last_block_gva is not None and (
-            target_token_len % cache_transfer_granularity != 0 or boundary_without_hash
+            num_tokens_to_save = min(num_tokens_to_save, available_full_block_count * cache_transfer_granularity)
+        if (
+            self.last_block_gva is not None
+            and effective_max_offload_tokens is None
+            and (target_token_len % cache_transfer_granularity != 0 or boundary_without_hash)
         ):
             partial_block_index = (
                 full_block_count if target_token_len % cache_transfer_granularity != 0 else full_block_count - 1
@@ -215,6 +233,10 @@ class RequestTracker:
             and not skip_save
             and not self.partial_tail_sent
             and target_token_len >= prefill_end
+            and (
+                effective_max_offload_tokens is None
+                or (effective_max_offload_tokens > 0 and prefill_end <= effective_max_offload_tokens)
+            )
         )
         skip_save = bool(skip_save) or (
             num_tokens_to_save < chunk_boundary
@@ -233,7 +255,8 @@ class RequestTracker:
             partial_block_index=partial_block_index,
             should_save_partial_block=should_save_partial_block,
             skip_save=skip_save,
-            publish_partial_tail=publish_partial_tail,
+            publish_partial_tail=publish_partial_tail and not skip_save,
+            max_offload_tokens=effective_max_offload_tokens,
         )
 
     def apply_save_decision(self, decision: SaveDecision) -> None:

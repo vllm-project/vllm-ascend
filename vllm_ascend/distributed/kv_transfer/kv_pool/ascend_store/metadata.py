@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
@@ -75,6 +76,16 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database imp
     ChunkedTokenDatabase as ChunkedTokenDatabase,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.transfer_metadata import RequestTransferState
+
+
+def get_max_offload_tokens(kv_transfer_params: Mapping[str, Any] | None) -> int | None:
+    """Parse the request's offload cap, preserving zero and rejecting booleans."""
+    raw = kv_transfer_params.get("max_offload_tokens") if isinstance(kv_transfer_params, Mapping) else None
+    if type(raw) is int and raw >= 0:
+        return raw
+    if raw is not None:
+        logger.warning("max_offload_tokens must be a non-negative int, got %r; ignoring", raw)
+    return None
 
 
 class TailKeyBoundary(NamedTuple):
@@ -203,6 +214,7 @@ class ReqMeta:
     boundary_puts: list[BoundaryPut] | None = None
     completed_token_len: int | None = None
     publish_partial_tail: bool = False
+    max_offload_tokens: int | None = None
     transfer: RequestTransferState = field(default_factory=RequestTransferState)
 
     def __init__(
@@ -232,6 +244,7 @@ class ReqMeta:
         completed_token_len: int | None = None,
         publish_partial_tail: bool = False,
         computed_prefix_tokens: int = 0,
+        max_offload_tokens: int | None = None,
         transfer: RequestTransferState | None = None,
         *,
         draft_key_suffixes: list[int | str] | None = None,
@@ -273,6 +286,7 @@ class ReqMeta:
         self.publish_partial_tail = publish_partial_tail
         self.last_block_gva = last_block_gva
         self.partial_block_index = partial_block_index
+        self.max_offload_tokens = max_offload_tokens
 
     def __copy__(self) -> ReqMeta:
         # Group views rebind prepared fields independently, while retaining the
@@ -379,6 +393,7 @@ class ReqMeta:
             kv_cache_group_ids=list(range(len(tracker.allocated_block_ids_by_group))),
             publish_partial_tail=decision.publish_partial_tail,
             completed_token_len=decision.target_token_len,
+            max_offload_tokens=decision.max_offload_tokens,
         )
 
 
