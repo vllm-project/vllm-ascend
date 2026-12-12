@@ -15,7 +15,9 @@ BEGIN_TILING_DATA_DEF(RmsNormCastTilingData)
 TILING_DATA_FIELD_DEF(uint32_t, num_row);
 TILING_DATA_FIELD_DEF(uint32_t, num_col);
 TILING_DATA_FIELD_DEF(uint32_t, num_col_aligned);
-TILING_DATA_FIELD_DEF(uint32_t, rows_per_core);
+TILING_DATA_FIELD_DEF(uint32_t, base_rows_per_core);
+TILING_DATA_FIELD_DEF(uint32_t, tail_rows);
+TILING_DATA_FIELD_DEF(uint32_t, rows_per_tile);
 TILING_DATA_FIELD_DEF(float, inv_num_col);
 TILING_DATA_FIELD_DEF(float, epsilon);
 END_TILING_DATA_DEF;
