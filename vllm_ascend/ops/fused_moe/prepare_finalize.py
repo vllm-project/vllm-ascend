@@ -41,10 +41,68 @@ from vllm_ascend.lora.fused_moe import prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
+from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 
 # ForwardContext.additional_kwargs key for the per-forward MC2 mask cache.
 _MC2_RUNNER_PADDING_MASK_KEY = "ascend_mc2_runner_padding_mask"
+
+# Activation quantization schemes whose per-token (INT8) or per-block (MXFP8)
+# quantization is row-local and can therefore run before the DP/PCP gathers.
+# W4A4-style schemes are excluded: their 4-bit payloads do not halve the
+# gathered activation bytes the way an 8-bit payload does.
+ACTIVATION_PREQUANT_QUANT_TYPES = (
+    QuantType.W8A8,
+    QuantType.W4A8,
+    QuantType.W8A8MXFP,
+)
+
+# Neutral dequant multiplier for padded INT8 rows. Padding payload rows are
+# zero, so 1.0 keeps the dequantised padding at zero without dividing by an
+# underflowing quant scale.
+_SCALE_PAD_VALUE = 1.0
+
+# MXFP8 scales are E8M0 exponents. ``npu_dynamic_mx_quant`` returns the
+# exponent bytes as uint8 (the logical dtype is float8_e8m0fnu), where 1.0 is
+# encoded as 127. Writing the byte 1 there would mean 2**-126.
+_E8M0_ONE_BYTES = 127
+
+
+def _is_e8m0_scale(pertoken_scale: torch.Tensor) -> bool:
+    """Whether ``pertoken_scale`` stores E8M0 values as one-byte exponents."""
+    if pertoken_scale.dtype == torch.uint8:
+        return True
+    e8m0_dtypes = (
+        getattr(torch, "float8_e8m0fnu", None),
+        getattr(torch_npu, "float8_e8m0fnu", None),
+    )
+    return any(isinstance(dtype, torch.dtype) and pertoken_scale.dtype == dtype for dtype in e8m0_dtypes)
+
+
+def _pad_scale_rows(pertoken_scale: torch.Tensor, target_rows: int) -> torch.Tensor:
+    """Append neutral scale rows so ``pertoken_scale`` reaches ``target_rows``."""
+    pad_rows = target_rows - pertoken_scale.shape[0]
+    if pad_rows <= 0:
+        return pertoken_scale
+    pad_spec = [0, 0] * (pertoken_scale.dim() - 1) + [0, pad_rows]
+    if _is_e8m0_scale(pertoken_scale):
+        padded_bytes = torch.nn.functional.pad(pertoken_scale.view(torch.uint8), pad_spec, value=_E8M0_ONE_BYTES)
+        return padded_bytes.view(pertoken_scale.dtype)
+    return torch.nn.functional.pad(pertoken_scale, pad_spec, value=_SCALE_PAD_VALUE)
+
+
+def _neutralize_scale_padding(pertoken_scale: torch.Tensor, num_real_tokens: int) -> torch.Tensor:
+    """Replace the scale rows produced for padding with the neutral value."""
+    if num_real_tokens >= pertoken_scale.shape[0]:
+        return pertoken_scale
+    # ``pertoken_scale`` is freshly allocated by the quantizer and has no
+    # other consumer at this point, so overwrite the padding tail in place
+    # instead of allocating and concatenating a replacement tensor.
+    padding = pertoken_scale[num_real_tokens:]
+    if _is_e8m0_scale(pertoken_scale):
+        padding.view(torch.uint8).fill_(_E8M0_ONE_BYTES)
+    else:
+        padding.fill_(_SCALE_PAD_VALUE)
+    return pertoken_scale
 
 
 class PrepareAndFinalize(ABC):
@@ -519,12 +577,34 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
 
         return self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
 
+    def _quantize_for_gather(
+        self, hidden_states: torch.Tensor, quant_type: QuantType
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize activations into the payload and scale the dispatch expects.
+
+        The returned tensors are row-aligned with ``hidden_states`` so they can
+        be gathered together and handed to the grouped matmul as
+        ``(hidden_states, pertoken_scale)``.
+        """
+        if quant_type == QuantType.W8A8:
+            return torch_npu.npu_dynamic_quant(hidden_states)
+        if quant_type == QuantType.W4A8:
+            return torch_npu.npu_dynamic_quant(hidden_states, dst_type=torch.int8)
+        if quant_type == QuantType.W8A8MXFP:
+            # Reuse the same parsed scale algorithm as the dispatch paths
+            # (CEIL for MiniMax M3, MAX_EXPONENT otherwise), so the gathered
+            # payload and scale match a gather-then-quantize run exactly.
+            return torch_npu.npu_dynamic_mx_quant(
+                hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=self.dynamic_mx_quant_scale_alg
+            )
+        raise ValueError(f"Activation pre-quantization is not defined for {quant_type}.")
+
     def _prepare_with_ep_group(
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, quant_type=QuantType.NONE
     ) -> MoEPrepareOutput:
         pertoken_scale = None
-        if quant_type == QuantType.W8A8:
-            hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
+        if quant_type in (QuantType.W8A8, QuantType.W4A8):
+            hidden_states, pertoken_scale = self._quantize_for_gather(hidden_states, quant_type)
         elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
             hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
                 hidden_states,
@@ -565,18 +645,32 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Preparation steps:
           1. Fetch max token count across DP group from forward context.
           2. Pad local tensors to that size.
-          3. All-gather across DP group to form global input tensor.
+          3. Optionally quantize activations for an eligible A8 scheme.
+          4. All-gather payload, router logits, and per-token scale across DP.
+          5. Repeat pad and gather for the PCP group.
 
         Returns:
             MoEPrepareOutput with global tensors.
         """
+        # Per-token INT8 and per-block MXFP8 quantization are row-local, so
+        # quantizing before the DP/PCP gathers is value-identical to
+        # quantizing the gathered tensor. It moves 8-bit payloads instead of
+        # bf16 and gathers the matching dequant scales alongside. LoRA needs
+        # the original floating-point activations.
+        prequantize_activations = (
+            self.lora_context is None
+            and quant_type in ACTIVATION_PREQUANT_QUANT_TYPES
+            and (self.moe_config.dp_size > 1 or self.moe_config.pcp_size > 1)
+        )
         # With TP=1, DP and PCP together partition the EP group. Gather in
         # EP rank order and reduce-scatter in that same order, avoiding two
         # serial collectives. IDs and masks must use this layout as well.
         # Keep the hierarchical path when PCP requires additional padding or
-        # LoRA owns metadata aligned with the hierarchical layout.
-        # Preserve PCP pre-gather quantization for the existing 8-bit paths.
-        self.flat_ep = self.can_use_flat_ep() and quant_type not in (QuantType.W8A8, QuantType.W8A8MXFP)
+        # LoRA owns metadata aligned with the hierarchical layout, and for
+        # prequantized schemes whose payload and scale are gathered together.
+        self.flat_ep = self.can_use_flat_ep() and not prequantize_activations
+
+        pertoken_scale = None
         if self.moe_config.dp_size > 1:
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
 
@@ -586,11 +680,19 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
                 hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
                 router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
 
+            # Quantize the padded local rows, then reset the scale rows that
+            # belong to padding to the neutral value.
+            if prequantize_activations and hidden_states.shape[0] > 0:
+                hidden_states, pertoken_scale = self._quantize_for_gather(hidden_states, quant_type)
+                if pad_size > 0:
+                    pertoken_scale = _neutralize_scale_padding(pertoken_scale, self.num_tokens)
+
             group = get_ep_group() if self.flat_ep else self.moe_config.dp_group
             hidden_states = group.all_gather(hidden_states, 0)
             router_logits = group.all_gather(router_logits, 0)
+            if pertoken_scale is not None:
+                pertoken_scale = group.all_gather(pertoken_scale, 0)
 
-        pertoken_scale = None
         if self.moe_config.pcp_size > 1 and not self.flat_ep:
             max_tokens_across_pcp = _EXTRA_CTX.max_tokens_across_pcp
 
@@ -600,18 +702,19 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
                 hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
                 router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
 
-            # Quantize each token on its owner before replicating it across
-            # PCP. Dispatch reuses the INT8 per-token or MXFP8 block scales.
-            # LoRA needs the original floating-point activations.
-            if self.lora_context is None and hidden_states.shape[0] > 0:
-                if quant_type == QuantType.W8A8:
-                    hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
-                elif quant_type == QuantType.W8A8MXFP:
-                    # Match both A5 dispatch paths: fused init_routing (quant_mode=3)
-                    # and the explicit CEIL quantizer used for MiniMax.
-                    hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
-                        hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=DynamicMXQuantScaleAlg.CEIL
-                    )
+            if pertoken_scale is not None:
+                # Already quantized before the DP gather; extend the gathered
+                # payload and scale with neutral padding rows.
+                if pad_size > 0:
+                    pertoken_scale = _pad_scale_rows(pertoken_scale, max_tokens_across_pcp)
+            elif prequantize_activations and hidden_states.shape[0] > 0:
+                # No DP group: quantize each token on its owner before
+                # replicating it across PCP. Dispatch reuses the INT8
+                # per-token or MXFP8 block scales.
+                hidden_states, pertoken_scale = self._quantize_for_gather(hidden_states, quant_type)
+                if pad_size > 0:
+                    pertoken_scale = _neutralize_scale_padding(pertoken_scale, self.num_tokens_pcp)
+
             hidden_states = get_pcp_group().all_gather(
                 hidden_states,
                 dim=0,

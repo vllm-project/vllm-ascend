@@ -18,6 +18,8 @@ from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalizeWithAll2All,
     PrepareAndFinalizeWithAllGather,
     PrepareAndFinalizeWithMC2,
+    _neutralize_scale_padding,
+    _pad_scale_rows,
 )
 from vllm_ascend.quantization.quant_type import QuantType
 
@@ -515,7 +517,7 @@ class TestSequenceParallelPCP(unittest.TestCase):
             pcp_group.assert_not_called()
 
 
-@pytest.mark.parametrize("quant_type", [QuantType.W8A8, QuantType.W8A8MXFP])
+@pytest.mark.parametrize("quant_type", [QuantType.W8A8, QuantType.W4A8, QuantType.W8A8MXFP])
 def test_flat_eligible_8bit_preserves_pcp_prequantization(monkeypatch, quant_type):
     monkeypatch.setattr(pf, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=3, max_tokens_across_pcp=6))
     monkeypatch.setattr(pf, "get_dynamic_mx_quant_scale_alg", lambda: 0)
@@ -528,7 +530,7 @@ def test_flat_eligible_8bit_preserves_pcp_prequantization(monkeypatch, quant_typ
 
     monkeypatch.setattr(pf, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
     monkeypatch.setattr(pf, "get_ep_group", lambda: pytest.fail("8-bit path must retain prequantization"))
-    dtype = torch.int8 if quant_type == QuantType.W8A8 else torch.float8_e4m3fn
+    dtype = torch.int8 if quant_type in (QuantType.W8A8, QuantType.W4A8) else torch.float8_e4m3fn
     quantize = MagicMock(side_effect=lambda x, **kwargs: (x.to(dtype), torch.ones(x.shape[0], 1)))
     monkeypatch.setattr(pf.torch_npu, "npu_dynamic_quant", quantize)
     monkeypatch.setattr(pf.torch_npu, "npu_dynamic_mx_quant", quantize)
@@ -542,3 +544,303 @@ def test_flat_eligible_8bit_preserves_pcp_prequantization(monkeypatch, quant_typ
     assert output.hidden_states.shape == (24, 64)
     assert output.pertoken_scale.shape == (24, 1)
     assert len(pcp_inputs) == 3
+
+
+def reference_dynamic_quant(x: torch.Tensor, dst_type=None):
+    """CPU stand-in for ``npu_dynamic_quant``: per-token symmetric int8 quant."""
+    max_abs = x.abs().float().amax(dim=-1, keepdim=True)
+    scale = (max_abs / 127.0).clamp_min(torch.finfo(torch.float32).tiny)
+    quantized = torch.round(x.float() / scale).clamp(-128, 127).to(torch.int8)
+    return quantized, scale
+
+
+def reference_dynamic_mx_quant(x: torch.Tensor, dst_type=None, scale_alg=0):
+    """CPU stand-in for ``npu_dynamic_mx_quant`` returning raw E8M0 bytes.
+
+    The real operator groups the last axis by 32 and returns float8_e4m3fn
+    payloads with uint8 scale bytes (1.0 is encoded as 127). These test inputs
+    are narrower than one group, so each row gets one scale.
+    """
+    amax = x.abs().float().amax(dim=-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
+    if scale_alg == 1:
+        # CEIL: map amax into the e4m3 range, then round the exponent up.
+        exponent = torch.ceil(torch.log2(amax / 448.0))
+    else:
+        # MAX_EXPONENT (OCP MX): e4m3 has an 8-bit exponent field.
+        exponent = torch.floor(torch.log2(amax)) - 8
+    scale = torch.pow(2.0, exponent)
+    quantized = (x.float() / scale).to(dst_type)
+    encoded = (exponent + 127).clamp(0, 255).to(torch.uint8)
+    return quantized, encoded.unsqueeze(-1).expand(-1, -1, 2).contiguous()
+
+
+def decode_e8m0(encoded: torch.Tensor) -> torch.Tensor:
+    return torch.pow(2.0, encoded.float() - 127)
+
+
+class TestAllGatherActivationPrequant(unittest.TestCase):
+    """Activation quantization must happen before the DP/PCP all-gathers."""
+
+    def setUp(self):
+        self.events = []
+        self.mx_scale_alg = 0
+        self.moe_config = MagicMock(spec=FusedMoEConfig)
+        self.moe_config.is_sequence_parallel = False
+        self.moe_config.tp_size = 1
+        self.moe_config.tp_group = MagicMock()
+        self.moe_config.ep_size = 1
+
+        self.dp_group = MagicMock()
+        self.dp_group.all_gather.side_effect = self._gather("dp")
+        self.pcp_group = MagicMock()
+        self.pcp_group.all_gather.side_effect = self._gather("pcp")
+        self.moe_config.dp_group = self.dp_group
+
+        self.mx_quant = MagicMock(side_effect=self._mx_quant)
+        self.int_quant = MagicMock(side_effect=self._int_quant)
+        patches = (
+            patch(
+                "vllm_ascend.ops.fused_moe.prepare_finalize.get_dynamic_mx_quant_scale_alg",
+                side_effect=lambda: self.mx_scale_alg,
+            ),
+            patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_pcp_group", return_value=self.pcp_group),
+            patch("vllm_ascend.ops.fused_moe.prepare_finalize.torch_npu.npu_dynamic_quant", new=self.int_quant),
+            patch("vllm_ascend.ops.fused_moe.prepare_finalize.torch_npu.npu_dynamic_mx_quant", new=self.mx_quant),
+        )
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _gather(self, group_name):
+        def gather(tensor, dim):
+            self.events.append(("gather", group_name, tensor.dtype))
+            return torch.cat((tensor, tensor), dim=dim)
+
+        return gather
+
+    def _int_quant(self, x, dst_type=None):
+        self.events.append(("quant", None, x.dtype))
+        return reference_dynamic_quant(x)
+
+    def _mx_quant(self, x, dst_type=None, scale_alg=None):
+        self.events.append(("mx_quant", None, x.dtype))
+        return reference_dynamic_mx_quant(x, dst_type=dst_type, scale_alg=scale_alg)
+
+    def _layer(self, dp_size, pcp_size, max_tokens_dp=0, max_tokens_pcp=0, lora_context=None):
+        self.moe_config.dp_size = dp_size
+        self.moe_config.pcp_size = pcp_size
+        forward_context = MagicMock()
+        forward_context.additional_kwargs = {
+            "max_tokens_across_dp": max_tokens_dp,
+            "max_tokens_across_pcp": max_tokens_pcp,
+        }
+        patcher = patch("vllm_ascend.ascend_forward_context.get_forward_context", return_value=forward_context)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        layer = PrepareAndFinalizeWithAllGather(self.moe_config)
+        layer.set_lora_context(lora_context)
+        return layer
+
+    def _inputs(self, num_tokens=3, hidden_size=8):
+        torch.manual_seed(0)
+        hidden_states = torch.randn(num_tokens, hidden_size)
+        router_logits = torch.randn(num_tokens, 2)
+        return hidden_states, router_logits
+
+    def test_dp_prequantizes_before_gather(self):
+        hidden_states, router_logits = self._inputs()
+        layer = self._layer(dp_size=2, pcp_size=1, max_tokens_dp=4)
+
+        out = layer.prepare(hidden_states, router_logits, quant_type=QuantType.W8A8)
+
+        # The quantizer runs on the local padded rows before any collective.
+        self.assertEqual(self.events[0], ("quant", None, torch.float32))
+        self.assertFalse(any(event[0] == "gather" for event in self.events[:1]))
+        self.assertEqual(out.hidden_states.dtype, torch.int8)
+        self.assertEqual(out.hidden_states.shape[0], 8)
+        self.assertIsNotNone(out.pertoken_scale)
+        self.assertEqual(out.pertoken_scale.shape[0], 8)
+
+        gathered_dtypes = [event[2] for event in self.events if event[0] == "gather"]
+        self.assertEqual(gathered_dtypes, [torch.int8, torch.float32, torch.float32])
+        self.assertEqual(self.moe_config.dp_group.all_gather.call_count, 3)
+
+        # Padding rows use the neutral scale and a zero payload.
+        self.assertTrue(torch.equal(out.pertoken_scale[3], torch.ones(1)))
+        self.assertTrue(torch.equal(out.hidden_states[3], torch.zeros(8, dtype=torch.int8)))
+        self.assertTrue(torch.equal(out.hidden_states[7], torch.zeros(8, dtype=torch.int8)))
+
+    def test_dp_pcp_prequant_gathers_payload_and_scale(self):
+        hidden_states, router_logits = self._inputs()
+        layer = self._layer(dp_size=2, pcp_size=2, max_tokens_dp=4, max_tokens_pcp=8)
+
+        out = layer.prepare(hidden_states, router_logits, quant_type=QuantType.W8A8)
+
+        self.assertEqual(out.hidden_states.dtype, torch.int8)
+        self.assertEqual(out.hidden_states.shape[0], 16)
+        self.assertEqual(out.pertoken_scale.shape[0], 16)
+        self.assertEqual(self.moe_config.dp_group.all_gather.call_count, 3)
+        self.assertEqual(self.pcp_group.all_gather.call_count, 3)
+        # Only one quantization: the DP pass covers the PCP gather input too.
+        self.assertEqual(self.int_quant.call_count, 1)
+        self.assertEqual(self.int_quant.call_args.args[0].shape[0], 4)
+
+    def test_pcp_only_covers_w4a8(self):
+        hidden_states, router_logits = self._inputs()
+        layer = self._layer(dp_size=1, pcp_size=2, max_tokens_pcp=8)
+
+        out = layer.prepare(hidden_states, router_logits, quant_type=QuantType.W4A8)
+
+        self.assertEqual(out.hidden_states.dtype, torch.int8)
+        self.assertEqual(out.hidden_states.shape[0], 16)
+        self.assertEqual(out.pertoken_scale.shape[0], 16)
+        self.assertEqual(self.pcp_group.all_gather.call_count, 3)
+        self.moe_config.dp_group.all_gather.assert_not_called()
+        self.assertEqual(self.int_quant.call_args.kwargs.get("dst_type"), torch.int8)
+        # 3 real rows, 5 padding rows per rank; padding scales are neutral.
+        self.assertTrue(torch.equal(out.pertoken_scale[3:8, 0], torch.ones(5)))
+
+    def test_pcp_only_w4a8_mxfp_keeps_gather_then_quantize(self):
+        # W4A8MXFP activation quantization stays in dispatch for now; the
+        # prepare path must leave the floating-point payload untouched.
+        hidden_states, router_logits = self._inputs()
+        layer = self._layer(dp_size=1, pcp_size=2, max_tokens_pcp=8)
+
+        out = layer.prepare(hidden_states, router_logits, quant_type=QuantType.W4A8MXFP)
+
+        self.assertEqual(out.hidden_states.dtype, torch.float32)
+        self.assertEqual(out.hidden_states.shape[0], 16)
+        self.assertIsNone(out.pertoken_scale)
+        self.assertEqual(self.mx_quant.call_count, 0)
+
+    def test_dp_prequant_equivalent_to_gather_then_quantize(self):
+        hidden_states, router_logits = self._inputs()
+        layer = self._layer(dp_size=2, pcp_size=1, max_tokens_dp=4)
+
+        out = layer.prepare(hidden_states, router_logits, quant_type=QuantType.W8A8)
+
+        legacy_input = torch.nn.functional.pad(hidden_states, (0, 0, 0, 1)).repeat(2, 1)
+        legacy_quant, legacy_scale = reference_dynamic_quant(legacy_input)
+        torch.testing.assert_close(out.hidden_states.float() * out.pertoken_scale, legacy_quant.float() * legacy_scale)
+
+    def test_dp_prequant_mxfp8_uses_parsed_scale_alg_and_e8m0_padding(self):
+        hidden_states, router_logits = self._inputs(num_tokens=3, hidden_size=8)
+        for scale_alg in (0, 1):
+            with self.subTest(scale_alg=scale_alg):
+                self.mx_scale_alg = scale_alg
+                self.mx_quant.reset_mock()
+                self.dp_group.all_gather.reset_mock()
+                layer = self._layer(dp_size=2, pcp_size=1, max_tokens_dp=4)
+
+                out = layer.prepare(hidden_states, router_logits, quant_type=QuantType.W8A8MXFP)
+
+                self.assertEqual(self.mx_quant.call_args.kwargs.get("scale_alg"), scale_alg)
+                self.assertEqual(out.hidden_states.dtype, torch.float8_e4m3fn)
+                self.assertEqual(out.pertoken_scale.dtype, torch.uint8)
+                # One padded row per rank: raw E8M0 byte 127 decodes to 1.0.
+                self.assertTrue(torch.equal(out.pertoken_scale[3], torch.full((1, 2), 127, dtype=torch.uint8)))
+                self.assertTrue(torch.equal(out.hidden_states[3], torch.zeros(8, dtype=torch.float8_e4m3fn)))
+
+                legacy_input = torch.nn.functional.pad(hidden_states, (0, 0, 0, 1)).repeat(2, 1)
+                legacy_quant, legacy_scale = reference_dynamic_mx_quant(
+                    legacy_input, dst_type=torch.float8_e4m3fn, scale_alg=scale_alg
+                )
+                torch.testing.assert_close(
+                    out.hidden_states.float() * decode_e8m0(out.pertoken_scale),
+                    legacy_quant.float() * decode_e8m0(legacy_scale),
+                )
+
+    def test_dp_prequant_keeps_real_scale_when_padding_is_zero(self):
+        hidden_states, router_logits = self._inputs(num_tokens=4, hidden_size=8)
+        layer = self._layer(dp_size=2, pcp_size=1, max_tokens_dp=4)
+
+        out = layer.prepare(hidden_states, router_logits, quant_type=QuantType.W8A8MXFP)
+
+        _, expected_scale = reference_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=0)
+        self.assertTrue(torch.equal(out.pertoken_scale[:4], expected_scale))
+
+    def test_zero_local_rows_quantizes_only_neutral_padding(self):
+        hidden_states, router_logits = self._inputs(num_tokens=0, hidden_size=8)
+        layer = self._layer(dp_size=2, pcp_size=1, max_tokens_dp=1)
+
+        out = layer.prepare(hidden_states, router_logits, quant_type=QuantType.W8A8)
+
+        # The empty local shard is padded to one row first; every gathered
+        # row is padding and therefore carries the neutral scale and zero payload.
+        self.assertEqual(self.int_quant.call_count, 1)
+        self.assertEqual(out.hidden_states.shape[0], 2)
+        self.assertTrue(torch.equal(out.pertoken_scale, torch.ones(2, 1)))
+        self.assertTrue(torch.equal(out.hidden_states, torch.zeros(2, 8, dtype=torch.int8)))
+
+    def test_lora_context_keeps_bf16_path(self):
+        hidden_states, router_logits = self._inputs()
+        layer = self._layer(dp_size=2, pcp_size=1, max_tokens_dp=4, lora_context=MagicMock())
+
+        out = layer.prepare(hidden_states, router_logits, quant_type=QuantType.W8A8)
+
+        self.assertEqual(out.hidden_states.dtype, torch.float32)
+        self.assertIsNone(out.pertoken_scale)
+        self.int_quant.assert_not_called()
+        # Hidden states and router logits only; no scale gather.
+        self.assertEqual(self.moe_config.dp_group.all_gather.call_count, 2)
+
+    def test_unsupported_quant_type_keeps_bf16_path(self):
+        hidden_states, router_logits = self._inputs()
+        for quant_type in (QuantType.NONE, QuantType.W4A16, QuantType.W4A4MXFP):
+            with self.subTest(quant_type=quant_type):
+                self.events.clear()
+                self.dp_group.all_gather.reset_mock()
+                layer = self._layer(dp_size=2, pcp_size=1, max_tokens_dp=4)
+
+                out = layer.prepare(hidden_states, router_logits, quant_type=quant_type)
+
+                self.assertEqual(out.hidden_states.dtype, torch.float32)
+                self.assertIsNone(out.pertoken_scale)
+                self.int_quant.assert_not_called()
+                self.mx_quant.assert_not_called()
+                self.assertEqual(self.moe_config.dp_group.all_gather.call_count, 2)
+
+
+class TestScalePaddingHelpers(unittest.TestCase):
+    def test_pad_scale_rows_uses_neutral_value(self):
+        scale_1d = torch.tensor([0.5, 0.25], dtype=torch.float32)
+        torch.testing.assert_close(_pad_scale_rows(scale_1d, 4), torch.tensor([0.5, 0.25, 1.0, 1.0]))
+
+        scale_2d = torch.tensor([[0.5], [0.25]], dtype=torch.float32)
+        torch.testing.assert_close(_pad_scale_rows(scale_2d, 3), torch.tensor([[0.5], [0.25], [1.0]]))
+
+        already_long_enough = torch.tensor([1.0])
+        self.assertIs(_pad_scale_rows(already_long_enough, 1), already_long_enough)
+
+    def test_pad_scale_rows_uses_e8m0_one_for_raw_bytes(self):
+        # npu_dynamic_mx_quant returns uint8 exponent bytes; 1.0 is byte 127.
+        scale = torch.tensor([[5], [6]], dtype=torch.uint8)
+        padded = _pad_scale_rows(scale, 4)
+        self.assertEqual(padded.dtype, torch.uint8)
+        self.assertTrue(torch.equal(padded, torch.tensor([[5], [6], [127], [127]], dtype=torch.uint8)))
+
+    def test_pad_scale_rows_uses_e8m0_one_for_float8_scales(self):
+        e8m0 = getattr(torch, "float8_e8m0fnu", None)
+        if not isinstance(e8m0, torch.dtype):
+            self.skipTest("torch has no float8_e8m0fnu dtype")
+        scale = torch.tensor([[5], [6]], dtype=torch.uint8).view(e8m0)
+        padded = _pad_scale_rows(scale, 4)
+        self.assertEqual(padded.dtype, e8m0)
+        self.assertTrue(
+            torch.equal(padded.view(torch.uint8), torch.tensor([[5], [6], [127], [127]], dtype=torch.uint8))
+        )
+
+    def test_neutralize_scale_padding_overwrites_tail_in_place(self):
+        scale = torch.tensor([0.5, 0.25, 0.0, 0.0], dtype=torch.float32)
+        neutralized = _neutralize_scale_padding(scale, 2)
+        torch.testing.assert_close(neutralized, torch.tensor([0.5, 0.25, 1.0, 1.0]))
+        self.assertIs(neutralized, scale)
+
+        no_padding = torch.tensor([0.5])
+        self.assertIs(_neutralize_scale_padding(no_padding, 1), no_padding)
+
+    def test_neutralize_scale_padding_uses_e8m0_one_for_raw_bytes(self):
+        scale = torch.tensor([[5], [6], [0], [0]], dtype=torch.uint8)
+        neutralized = _neutralize_scale_padding(scale, 2)
+        self.assertIs(neutralized, scale)
+        self.assertTrue(torch.equal(neutralized, torch.tensor([[5], [6], [127], [127]], dtype=torch.uint8)))
