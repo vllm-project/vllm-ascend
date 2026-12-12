@@ -12,20 +12,29 @@ pytestmark = pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3 or A5"
 )
 
-
-@pytest.mark.parametrize(
-    "ranks,tokens,gate_cap,out_cap,width",
-    [
-        (16, 4, 4, 4, 768),
-        (16, 3, 4, 4, 768),
-        (8, 48, 48, 48, 1536),
-        (1, 48, 48, 48, 1536),
-        (1, 15, 16, 17, 2050),
-        (4, 1, 8, 4, 126),
-        (16, 0, 0, 4, 768),
-        (1, 0, 0, 0, 1536),
-    ],
+a5_only = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="A5-only fusion coverage")
+SHARED_EAGER_SHAPES = (
+    (16, 4, 4, 4, 768),
+    (16, 3, 4, 4, 768),
+    (8, 48, 48, 48, 1536),
+    (1, 48, 48, 48, 1536),
+    (1, 15, 16, 17, 2050),
+    (4, 1, 8, 4, 126),
+    (16, 0, 0, 4, 768),
+    (1, 0, 0, 0, 1536),
 )
+SHARED_GRAPH_SHAPES = (
+    (16, 4, 4, 4, 768),
+    (16, 3, 4, 4, 768),
+    (1, 48, 48, 48, 1536),
+    (1, 48, 48, 48, 126),
+    (1, 48, 48, 48, 2050),
+)
+BS12_GRAPH_SHAPE = (8, 48, 48, 48, 1536)
+
+
+@a5_only
+@pytest.mark.parametrize("ranks,tokens,gate_cap,out_cap,width", SHARED_EAGER_SHAPES)
 def test_mega_post_sfa_gate(ranks, tokens, gate_cap, out_cap, width):
     generator = torch.Generator().manual_seed(117)
     x = (torch.randn((tokens, ranks, width), generator=generator) * 0.5).bfloat16()
@@ -41,24 +50,8 @@ def test_mega_post_sfa_gate(ranks, tokens, gate_cap, out_cap, width):
     assert op(x.to("meta"), gate.to("meta"), *params).shape == actual.shape
 
 
-@pytest.mark.parametrize(
-    "ranks,tokens,gate_cap,out_cap,width",
-    [
-        (16, 4, 4, 4, 768),
-        (16, 3, 4, 4, 768),
-        pytest.param(
-            8,
-            48,
-            48,
-            48,
-            1536,
-            marks=pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="A5 BS12 specialization"),
-        ),
-        (1, 48, 48, 48, 1536),
-        (1, 48, 48, 48, 126),
-        (1, 48, 48, 48, 2050),
-    ],
-)
+@a5_only
+@pytest.mark.parametrize("ranks,tokens,gate_cap,out_cap,width", (*SHARED_GRAPH_SHAPES, BS12_GRAPH_SHAPE))
 def test_mega_post_sfa_gate_graph(ranks, tokens, gate_cap, out_cap, width):
     op = torch.ops._C_ascend.mega_post_sfa_gate
     generator = torch.Generator().manual_seed(117)
@@ -83,6 +76,7 @@ def test_mega_post_sfa_gate_graph(ranks, tokens, gate_cap, out_cap, width):
         torch.testing.assert_close(result.cpu().view_as(expected), expected, rtol=2e-3, atol=2e-3)
 
 
+@a5_only
 def test_mega_post_sfa_gate_invalid_capacity():
     x = torch.ones((4, 128), device="npu", dtype=torch.bfloat16)
     gate = torch.zeros_like(x)
@@ -105,24 +99,17 @@ class TestMegaPostSfaGateA3:
         assert enable_custom_op(), "A3 custom operator library failed to load"
 
     @pytest.mark.parametrize(
-        "ranks,tokens,gate_cap,out_cap,width",
+        "ranks,tokens,gate_cap,out_cap,width,rtol",
         [
-            (16, 4, 4, 4, 768),
-            (16, 3, 4, 4, 768),
-            (8, 48, 48, 48, 1536),
-            (1, 48, 48, 48, 1536),
-            (1, 15, 16, 17, 2046),
-            (1, 15, 16, 17, 2048),
-            (1, 15, 16, 17, 2050),
-            (4, 1, 8, 4, 126),
-            (4, 1, 8, 4, 128),
-            (4, 1, 8, 4, 130),
-            (1, 63, 65, 65, 65),
-            (16, 0, 0, 4, 768),
-            (1, 0, 0, 0, 1536),
+            *((*shape, 2e-3) for shape in SHARED_EAGER_SHAPES),
+            (1, 15, 16, 17, 2046, 8e-3),
+            (1, 15, 16, 17, 2048, 8e-3),
+            (4, 1, 8, 4, 128, 8e-3),
+            (4, 1, 8, 4, 130, 8e-3),
+            (1, 63, 65, 65, 65, 8e-3),
         ],
     )
-    def test_mega_post_sfa_gate(self, ranks, tokens, gate_cap, out_cap, width):
+    def test_mega_post_sfa_gate(self, ranks, tokens, gate_cap, out_cap, width, rtol):
         generator = torch.Generator().manual_seed(117)
         x = (torch.randn((tokens, ranks, width), generator=generator) * 0.5).bfloat16()
         gate = (torch.randn((ranks, gate_cap, width), generator=generator) * 0.5).bfloat16()
@@ -132,7 +119,7 @@ class TestMegaPostSfaGateA3:
         params = (tokens, ranks, width, gate_cap, out_cap)
         x_npu, gate_npu = x.npu(), gate.npu()
         actual = op(x_npu, gate_npu, *params)
-        torch.testing.assert_close(actual.cpu().view_as(expected), expected, rtol=8e-3, atol=2e-3)
+        torch.testing.assert_close(actual.cpu().view_as(expected), expected, rtol=rtol, atol=2e-3)
         assert torch.count_nonzero(actual.view_as(expected)[:, tokens:]).item() == 0
         torch.testing.assert_close(x_npu.cpu(), x, rtol=0, atol=0)
         torch.testing.assert_close(gate_npu.cpu(), gate, rtol=0, atol=0, equal_nan=True)
@@ -140,17 +127,13 @@ class TestMegaPostSfaGateA3:
         assert meta.shape == actual.shape and meta.dtype == actual.dtype and meta.is_contiguous()
 
     @pytest.mark.parametrize(
-        "ranks,tokens,gate_cap,out_cap,width",
+        "ranks,tokens,gate_cap,out_cap,width,rtol",
         [
-            (16, 4, 4, 4, 768),
-            (16, 3, 4, 4, 768),
-            (8, 48, 48, 48, 1536),
-            (1, 48, 48, 48, 1536),
-            (1, 48, 48, 48, 126),
-            (1, 48, 48, 48, 2050),
+            *((*shape, 2e-3) for shape in SHARED_GRAPH_SHAPES),
+            (*BS12_GRAPH_SHAPE, 8e-3),
         ],
     )
-    def test_mega_post_sfa_gate_graph(self, ranks, tokens, gate_cap, out_cap, width):
+    def test_mega_post_sfa_gate_graph(self, ranks, tokens, gate_cap, out_cap, width, rtol):
         op = torch.ops._C_ascend.mega_post_sfa_gate
         generator = torch.Generator().manual_seed(117)
         x_cpu = torch.randn((tokens, ranks, width), generator=generator).bfloat16()
@@ -170,7 +153,7 @@ class TestMegaPostSfaGateA3:
             gate.copy_(updated_gate)
             graph.replay()
             expected = a3_reference(updated_x, updated_gate, tokens, out_cap)
-            torch.testing.assert_close(result.cpu().view_as(expected), expected, rtol=8e-3, atol=2e-3)
+            torch.testing.assert_close(result.cpu().view_as(expected), expected, rtol=rtol, atol=2e-3)
             assert torch.count_nonzero(result.view_as(expected)[:, tokens:]).item() == 0
 
     def test_mega_post_sfa_gate_invalid_capacity(self):
