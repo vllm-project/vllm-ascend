@@ -1217,6 +1217,12 @@ class TestPCPBatchLifecycle:
             output.copy_(kv)
             return output
 
+        def pack(kv, scores, indices, valid_mask, output):
+            output.zero_()
+            valid = valid_mask & (indices >= 0) & (indices < kv.shape[0])
+            output[valid] = torch.cat((kv[indices[valid]], scores[indices[valid]]), dim=-1)
+            return output
+
         def write_ring_rows(
             gathered_kv_scores, ring_state, ring_metadata, source_row_indices, request_indices, token_offsets
         ):
@@ -1260,6 +1266,7 @@ class TestPCPBatchLifecycle:
             attn.window_size = 4
 
         monkeypatch.setattr("vllm_ascend.ops.triton.compressor.compressor_triton.compressor_from_projected", pool)
+        monkeypatch.setattr("vllm_ascend.ops.triton.compressor.compressor_triton.pack_pcp_c2_rows", pack)
         monkeypatch.setattr("vllm_ascend.ops.triton.compressor.compressor_triton.write_pcp_ring_rows", write_ring_rows)
         monkeypatch.setattr(torch.ops._C_ascend, "npu_scatter_nd_update_sk", scatter)
         monkeypatch.setattr(
