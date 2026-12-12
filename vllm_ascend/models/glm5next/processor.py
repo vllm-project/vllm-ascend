@@ -90,7 +90,6 @@ def glm_sample_frame_indices(
     extract_t = min(extract_t, int(max_frame_count))
 
     duration_per_frame = 1 / fps
-    timestamps = [i * duration_per_frame for i in range(total_frames)]
     max_second = int(duration)
 
     if total_frames < extract_t:
@@ -100,10 +99,12 @@ def glm_sample_frame_indices(
         current_second = 0.0
         inv_fps = 1 / (temporal_patch_size * target_fps)
         for frame_index in range(total_frames):
-            if timestamps[frame_index] >= current_second:
+            if frame_index * duration_per_frame >= current_second:
                 current_second += inv_fps
                 frame_indices.append(frame_index)
-                if current_second >= max_second:
+                # Once the sample budget overflows, the reference rule below
+                # uses the whole clip's endpoints regardless of later picks.
+                if len(frame_indices) > extract_t or current_second >= max_second:
                     break
 
     if len(frame_indices) < extract_t:
