@@ -4,8 +4,12 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 from vllm.triton_utils import tl, triton
+
+_SLOT_BLOCK_SIZE = 256
 
 
 @triton.jit(
@@ -87,7 +91,7 @@ def build_packed_cache_slot_mapping(
     if compress_ratio not in (1, 2):
         raise ValueError("compress_ratio must be 1 or 2")
     if num_tokens:
-        block_size = 256
+        block_size = _SLOT_BLOCK_SIZE
         _build_packed_cache_slot_mapping_kernel[(triton.cdiv(num_tokens, block_size),)](
             slots,
             positions,
@@ -106,3 +110,157 @@ def build_packed_cache_slot_mapping(
             BLOCK_SIZE=block_size,
         )
     return coordinates_output, flat_output
+
+
+@triton.jit(do_not_specialize=["num_tokens", "num_actual_reqs", "num_actual_tokens", "skip_update"])
+def _build_packed_cache_slot_mapping_batch_kernel(
+    pointers_ptr,
+    positions_ptr,
+    query_start_loc_ptr,
+    num_tokens,
+    num_actual_reqs,
+    num_actual_tokens,
+    skip_update,
+    slot_stride,
+    position_stride,
+    query_start_stride,
+    PAGE_SIZE: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    SLOTS_ARE_INT32: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    # Each group owns its slot inputs and persistent output buffers. Request
+    # coordinates and compression policy are shared across this launch.
+    group = pointers_ptr + tl.program_id(1) * 3
+    if SLOTS_ARE_INT32:
+        slots = tl.load(group).to(tl.pointer_type(tl.int32))
+    else:
+        slots = tl.load(group).to(tl.pointer_type(tl.int64))
+    coordinates = tl.load(group + 1).to(tl.pointer_type(tl.int32))
+    flat_slots = tl.load(group + 2).to(tl.pointer_type(tl.int64))
+    _build_packed_cache_slot_mapping_kernel(
+        slots,
+        positions_ptr,
+        query_start_loc_ptr,
+        coordinates,
+        flat_slots,
+        num_tokens,
+        num_actual_reqs,
+        num_actual_tokens,
+        skip_update,
+        slot_stride,
+        position_stride,
+        query_start_stride,
+        PAGE_SIZE,
+        COMPRESS_RATIO,
+        BLOCK_SIZE,
+    )
+
+
+@dataclass(slots=True)
+class PackedCacheSlotMapping:
+    slots: torch.Tensor
+    positions: torch.Tensor
+    query_start_loc: torch.Tensor
+    num_tokens: int
+    num_actual_reqs: int
+    num_actual_tokens: int
+    page_size: int
+    compress_ratio: int
+    skip_update: bool
+    coordinates: torch.Tensor
+    flat_slots: torch.Tensor
+
+    def run(self) -> None:
+        build_packed_cache_slot_mapping(
+            self.slots,
+            self.positions,
+            self.query_start_loc,
+            self.num_tokens,
+            self.num_actual_reqs,
+            self.num_actual_tokens,
+            self.page_size,
+            self.compress_ratio,
+            skip_update=self.skip_update,
+            coordinates_output=self.coordinates,
+            flat_output=self.flat_slots,
+        )
+
+    def batch_key(self) -> tuple | None:
+        if not (
+            self.num_tokens
+            and self.compress_ratio in (1, 2)
+            and self.slots.dtype in (torch.int32, torch.int64)
+            and self.positions.dtype == self.flat_slots.dtype == torch.int64
+            and self.query_start_loc.dtype == self.coordinates.dtype == torch.int32
+            and self.coordinates.is_contiguous()
+            and self.flat_slots.is_contiguous()
+        ):
+            return None
+        return (
+            self.slots.device,
+            self.positions.data_ptr(),
+            self.query_start_loc.data_ptr(),
+            self.num_tokens,
+            self.num_actual_reqs,
+            self.num_actual_tokens,
+            self.page_size,
+            self.compress_ratio,
+            self.skip_update,
+            self.slots.stride(0),
+            self.positions.stride(0),
+            self.query_start_loc.stride(0),
+            self.slots.dtype,
+        )
+
+
+def flush_packed_cache_slot_mappings(entries: list[tuple[object, PackedCacheSlotMapping]]) -> None:
+    """Publish deferred cache addresses before the first dependent metadata kernel."""
+    # Preserve the ordered single-group path for graph capture and repeated
+    # outputs, such as two metadata variants sharing a builder.
+    outputs = [tensor.data_ptr() for _, job in entries for tensor in (job.coordinates, job.flat_slots)]
+    if len(entries) < 2 or len(outputs) != len(set(outputs)) or torch.npu.is_current_stream_capturing():
+        for _, job in entries:
+            job.run()
+        entries.clear()
+        return
+
+    batches: dict[tuple, list[tuple[object, PackedCacheSlotMapping]]] = {}
+    for owner, job in entries:
+        key = job.batch_key()
+        if key is None:
+            job.run()
+        else:
+            batches.setdefault(key, []).append((owner, job))
+
+    for batch in batches.values():
+        owner, first = batch[0]
+        if len(batch) == 1:
+            first.run()
+            continue
+        buffers = [(job.slots, job.coordinates, job.flat_slots) for _, job in batch]
+        addresses = tuple(tuple(tensor.data_ptr() for tensor in group) for group in buffers)
+        record = getattr(owner, "_packed_slot_pointer_record", None)
+        if record is None or record[0] != addresses:
+            pointers = torch.tensor(addresses, dtype=torch.int64, device=first.slots.device)
+            # Keep the addresses and pointed-to buffers alive across replays.
+            owner._packed_slot_pointer_record = (addresses, pointers, buffers)
+        else:
+            pointers = record[1]
+        _build_packed_cache_slot_mapping_batch_kernel[(triton.cdiv(first.num_tokens, _SLOT_BLOCK_SIZE), len(batch))](
+            pointers,
+            first.positions,
+            first.query_start_loc,
+            first.num_tokens,
+            first.num_actual_reqs,
+            first.num_actual_tokens,
+            int(first.skip_update),
+            first.slots.stride(0),
+            first.positions.stride(0),
+            first.query_start_loc.stride(0),
+            PAGE_SIZE=first.page_size,
+            COMPRESS_RATIO=first.compress_ratio,
+            SLOTS_ARE_INT32=first.slots.dtype == torch.int32,
+            BLOCK_SIZE=_SLOT_BLOCK_SIZE,
+        )
+    entries.clear()

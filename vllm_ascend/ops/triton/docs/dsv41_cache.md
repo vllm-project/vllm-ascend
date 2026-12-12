@@ -8,7 +8,7 @@ indices are different coordinate systems; callers must not interchange them.
 
 | Source / entry point | Inputs and outputs | Operation |
 | --- | --- | --- |
-| `packed_cache_slot_mapping.py`: `build_packed_cache_slot_mapping` | INT64 physical slots and positions, INT32 query boundaries; coordinate `[T,2]` and flat `[T]` output buffers | Convert physical slots to page/row coordinates. Ratio 2 writes only completed pairs. Mask negative slots, graph padding and skipped state updates to `-1`. |
+| `packed_cache_slot_mapping.py`: `build_packed_cache_slot_mapping` and `flush_packed_cache_slot_mappings` | INT32 or INT64 physical slots, INT64 positions, INT32 query boundaries, INT32 coordinates `[T,2]`, and INT64 flat slots `[T]` | Divide valid physical slots by the compression ratio, then compute the page and row by integer division and remainder. Ratio 2 writes only completed pairs. Mask negative slots, graph padding and skipped state updates to `-1`. |
 | `build_window_indices.py`: `build_window_indices_triton` | Positions `[T]`; INT32 indices `[T,1,W]` and lengths `[T,1]` | Enumerate visible positions within each query's sliding window; unused entries are `-1`. Optional output buffers retain their addresses for graph replay. |
 | `c2_ring_metadata.py`: `build_c2_ring_metadata` | Request boundaries, positions, block tables and ring controls | Derive compressor state addresses and request controls on device, avoiding per-request host synchronization. |
 | `compressor/compressor_triton.py`: [compressor_from_projected](#c2-pooling) | FP32 KV/gate projections and ring controls; token-aligned BF16 output | Pool C2 pairs, reading leading predecessors from gathered rows or the persistent ring. |
@@ -51,6 +51,23 @@ part of the contract, because stale rows can otherwise overwrite a live cache.
 The physical byte strides in cache writers and folding use 64-bit arithmetic.
 Compression ratio and page size are compile-time layout parameters; token counts
 and request lengths may change between steps.
+
+### Batched packed-cache slot mappings
+
+On the A5 packed-cache backend, MRV2 batches compatible causal decode groups
+before the FlashMLA SWA reader. Groups share the NPU, positions, query
+boundaries, token counts, layout, strides, and slot dtype. Each group has
+contiguous coordinate and flat outputs. The batch caches device address
+descriptors while those buffers retain their addresses. Page size, compression
+ratio and slot dtype specialize the kernel. Token counts and the skip-update
+flag remain runtime inputs.
+
+Prefill, PCP, graph capture, and custom mapping backends continue through the
+existing single-group path. Incompatible groups and repeated output addresses
+also use the single-group mapper. The nightly test
+`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_packed_cache_slot_mapping.py`
+compares outputs bit-for-bit against the single-group mapper and a PyTorch
+reference.
 
 ## Compressor ring address regression
 
