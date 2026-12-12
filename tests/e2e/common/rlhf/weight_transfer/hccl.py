@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """HCCL transactions with a TP1 rollout server and a separate trainer NPU.
 
-Target reload alternates two checkpoints and checks each round against cold loading.
+Direct reload alternates two checkpoints and checks each round against cold loading.
 Draft coverage updates D1 and restores the initial D0 weights.
 """
 
@@ -28,8 +28,10 @@ from tests.e2e.common.rlhf.weight_transfer.draft import (
     run_draft_weight_transfer,
 )
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
+    UPDATE_ROUNDS,
     capture_update_result,
-    hccl_weight_transfer_servers,
+    reference_signature,
+    weight_transfer_servers,
 )
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
     make_weight_source,
@@ -52,9 +54,7 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
 
     torch.npu.set_device(TRAINER_DEVICE_INDEX)
     device = torch.device("npu", TRAINER_DEVICE_INDEX)
-    source_a = make_weight_source(case, device, seed=0)
-    source_b = make_weight_source(case, device, seed=1)
-    updates = (("A", source_a), ("B", source_b), ("A", source_a))
+    source = make_weight_source(case, device)
     audit = case.weight_update_audit_factory() if case.weight_update_audit_factory is not None else None
     env_dict = {
         "VLLM_SERVER_DEV_MODE": "1",
@@ -63,8 +63,28 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         "ASCEND_RT_VISIBLE_DEVICES": server_visible_devices(INFERENCE_DEVICE_INDEX, INFERENCE_WORLD_SIZE),
     }
 
-    with hccl_weight_transfer_servers(
-        {"A": source_a, "B": source_b},
+    seed_a = source.seed
+    sources = {seed_a: source}
+    seeds = (seed_a,) * UPDATE_ROUNDS
+    references = {}
+    if reload_mode == "direct":
+        seed_b = seed_a + 1
+        seeds = (seed_a, seed_b, seed_a)
+        sources[seed_b] = make_weight_source(case, device, seed=seed_b)
+        references[seed_b] = reference_signature(
+            sources[seed_b],
+            case,
+            payload_seed=seed_b,
+            port=get_open_port(),
+            tensor_parallel_size=INFERENCE_WORLD_SIZE,
+            device_index=INFERENCE_DEVICE_INDEX,
+            gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
+            env_dict=env_dict,
+            audit=audit,
+        )
+
+    with weight_transfer_servers(
+        source,
         case,
         backend="hccl",
         tensor_parallel_size=INFERENCE_WORLD_SIZE,
@@ -72,23 +92,22 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
         env_dict=env_dict,
         audit=audit,
-    ) as (server, references, dummy_signature):
+    ) as (server, reference, dummy_signature):
+        references[seed_a] = reference
         initial_state = audit.capture_state(server) if audit is not None else None
         updated_states = []
         engine = create_hccl_trainer(
-            HTTPVLLMWeightSyncClient(base_url=server.url_root, timeout=UPDATE_TIMEOUT), source_a, packed
+            HTTPVLLMWeightSyncClient(base_url=server.url_root, timeout=UPDATE_TIMEOUT), source, packed
         )
         signatures = []
         try:
             if dummy_signature is not None:
-                assert dummy_signature != references["A"], f"{case.id}: initial payload is not observable"
-            for update_round, (reference_name, source) in enumerate(updates, start=1):
-                engine.source = source
-                print(
-                    f"[trainer] {case.id}: sending {('packed' if packed else 'unpacked')} "
-                    f"{reference_name} update round={update_round}",
-                    flush=True,
-                )
+                assert dummy_signature != reference, f"{case.id}: dummy and cold A produced identical signatures"
+            if reload_mode == "direct":
+                assert reference != references[seed_b], f"{case.id}: cold A and B produced identical signatures"
+            for update_round, seed in enumerate(seeds, start=1):
+                engine.source = sources[seed]
+                print(f"[trainer] {case.id}: {reload_mode} update round={update_round} seed={seed}", flush=True)
                 post_control(server, "pause")
                 # Match the draft runner: do not resume partially updated weights
                 # if a transfer fails.
@@ -97,20 +116,18 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
                 if audit is not None:
                     updated_states.append(audit.capture_state(server))
                 observation = capture_update_result(server, case, audit=audit)
-                assert observation == references[reference_name], (
-                    f"{case.id}: {reference_name} update {update_round} differs from fresh-load"
+                assert observation == references[seed], (
+                    f"{case.id}: {reload_mode} round {update_round} differs from cold loading seed {seed}"
                 )
                 signatures.append(observation)
         finally:
             engine.shutdown()
 
-    assert signatures[0] != signatures[1], f"{case.id}: A/B updates have identical observations"
-    assert signatures[2] == signatures[0], f"{case.id}: final A did not restore the first A"
     if audit is not None:
         audit.check_updates(
             initial_state=initial_state,
             updated_states=updated_states,
-            references=[references["A"], references["B"]],
+            references=[references[seed] for seed in dict.fromkeys(seeds)],
             updates=signatures,
             case=case,
         )

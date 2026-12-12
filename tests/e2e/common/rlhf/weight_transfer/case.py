@@ -242,22 +242,22 @@ QWEN38_CASE = WeightUpdateModelCase(
 
 def _mxfp8_weight_source(case: WeightUpdateModelCase, device: torch.device, *, seed: int) -> WeightSource:
     # Lazy imports avoid a cycle: weight_source imports the case descriptions.
-    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFP8_SCHEME, MXFPWeightSource
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import FIXED_WEIGHT_SEED, MXFP8_SCHEME, MXFPWeightSource
 
-    # The HCCL B source uses seed=1. Magnify and flip its quantized weights so
-    # both FP8 values and E8M0 scales change relative to A.
+    # HCCL increments the default seed for B. Magnify and flip its quantized
+    # weights so both FP8 values and E8M0 scales change relative to A.
     alternate_weight_multiplier = -8.0
     return MXFPWeightSource(
         case,
         device,
         seed=seed,
         scheme=MXFP8_SCHEME,
-        weight_multiplier=alternate_weight_multiplier if seed == 1 else 1.0,
+        weight_multiplier=alternate_weight_multiplier if seed == FIXED_WEIGHT_SEED + 1 else 1.0,
     )
 
 
 def _mxfp4_weight_source(case: WeightUpdateModelCase, device: torch.device, *, seed: int) -> WeightSource:
-    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFP4_SCHEME, MXFPWeightSource
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import FIXED_WEIGHT_SEED, MXFP4_SCHEME, MXFPWeightSource
 
     alternate_weight_multiplier = -8.0
     return MXFPWeightSource(
@@ -265,7 +265,7 @@ def _mxfp4_weight_source(case: WeightUpdateModelCase, device: torch.device, *, s
         device,
         seed=seed,
         scheme=MXFP4_SCHEME,
-        weight_multiplier=alternate_weight_multiplier if seed == 1 else 1.0,
+        weight_multiplier=alternate_weight_multiplier if seed == FIXED_WEIGHT_SEED + 1 else 1.0,
     )
 
 
