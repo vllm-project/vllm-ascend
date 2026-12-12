@@ -865,7 +865,6 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
     # FULL_DECODE_ONLY captures the standard GBSA path.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
-    vllm_config: VllmConfig | None = None
 
     def uses_c8_cache(self) -> bool:
         return isinstance(self.kv_cache_spec, QSAMXFP8Spec)
@@ -1184,8 +1183,6 @@ qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
 
 
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
-    vllm_config: VllmConfig | None = None
-
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         local_config = copy(vllm_config)
         local_config.scheduler_config = copy(vllm_config.scheduler_config)
@@ -1307,7 +1304,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
     supports_dcp = True
     hisparse_cache: "HiSparseCacheHandle | None" = None
-    vllm_config: VllmConfig | None = None
 
     def __init__(
         self,
