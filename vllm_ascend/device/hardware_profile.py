@@ -158,6 +158,11 @@ class HardwareCapability(Enum):
     INDEXER_QUANT_CACHE = auto()
     # Prepare per-token INT8 KDA projection inputs before the BFG stream wait.
     KDA_INT8_QUANT_OVERLAP = auto()
+    # ACLNN package includes the Kimi decode concat, gated RMSNorm and post-SFA gate.
+    KIMI_DECODE_FUSED_OPS = auto()
+    # fast_concat_qkv_beta accepts a logical beta width of 6 on A3.
+    # On A5, this width falls back to torch.cat.
+    FAST_CONCAT_QKV_BETA_SUPPORTS_WIDTH_6 = auto()
     # GLM RecoverSSM can use the Triton chunked verification path.
     KDA_CHUNKED_VERIFY = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
@@ -492,6 +497,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_A3_CAPABILITIES
             | {
+                HardwareCapability.KIMI_DECODE_FUSED_OPS,
+                HardwareCapability.FAST_CONCAT_QKV_BETA_SUPPORTS_WIDTH_6,
                 HardwareCapability.CANN_MEGAMOE,
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                 HardwareCapability.FLASH_ATTN_NPU_3,
@@ -566,6 +573,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.ENGRAM_UNROTATED_GATE,
                     HardwareCapability.ENGRAM_MXFP8,
                     HardwareCapability.DEEPGEMM_MEGA_MHC,
+                    HardwareCapability.KIMI_DECODE_FUSED_OPS,
                     HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
                     HardwareCapability.FLA_GDN_PREFILL,

@@ -15,6 +15,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
+    RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecisionConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -49,6 +50,7 @@ from vllm_ascend.ops.head_parallel import (
 )
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
+from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
@@ -80,6 +82,17 @@ def _kda_bfg_stream() -> torch.npu.Stream:
     if _KDA_BFG_STREAM is None:
         _KDA_BFG_STREAM = torch_npu.npu.Stream()
     return _KDA_BFG_STREAM
+
+
+def _pack_qkv_beta(qkv: torch.Tensor, beta: torch.Tensor) -> torch.Tensor:
+    profile = get_current_hardware_profile()
+    if profile.supports(HardwareCapability.KIMI_DECODE_FUSED_OPS):
+        beta_width = beta.shape[-1]
+        if beta_width != 6 or profile.supports(HardwareCapability.FAST_CONCAT_QKV_BETA_SUPPORTS_WIDTH_6):
+            fast_concat = getattr(torch.ops._C_ascend, "fast_concat_qkv_beta", None)
+            if fast_concat is not None and qkv.shape[-1] + beta_width <= 7680:
+                return fast_concat(qkv, beta)
+    return torch.cat((qkv, beta), dim=-1)
 
 
 class KimiKDAInputParallelLinear(_KimiGDNMergedColumnParallelLinear, HeadParallelMergedColumnLinear):
@@ -258,6 +271,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
     """Kimi K3 KDA using AscendC prefill and recurrent kernels."""
 
     conv1d: ColumnParallelLinear
+    o_proj: RowParallelLinear
     recoverssm_records: AscendKDARecords | None
 
     # Worker startup prepares this layer after KV-cache binding.
@@ -277,6 +291,14 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         super().__init__(config, vllm_config, prefix)
         parallel_config = getattr(vllm_config, "parallel_config", None)
         self.pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+        self._use_rank_local_fused_norm = (
+            uses_mixed_projection
+            and self.pcp_size == 1
+            and getattr(parallel_config, "tensor_parallel_size", 1) == 8
+            and getattr(parallel_config, "decode_context_parallel_size", 1) == 8
+            and self.head_dim == 128
+            and self.local_num_heads == 12
+        )
         self.pcp_group = get_pcp_group() if self.pcp_size > 1 else None
         self.pcp_rank = self.pcp_group.rank_in_group if self.pcp_group is not None else 0
         if self.pcp_size > 1:
@@ -356,6 +378,14 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )
             self.qkv_layout = KDAInputProjectionTPLayout(qkv_group, self.num_heads, self.head_dim)
             self.gate_layout = KDAInputProjectionTPLayout(gate_group, self.num_heads, self.head_dim)
+            o_proj = getattr(self.o_proj, "custom_op", None)
+            self._local_tp_fused_norm_layout_supported = (
+                isinstance(o_proj, OProjRowParallelOp)
+                and self.head_dim == 128
+                and 0 < self.gate_layout.heads <= 12
+                and o_proj.input_is_parallel
+                and o_proj.input_size_per_partition == self.gate_layout.width
+            )
             # The packed weight is made contiguous in the model dtype at load time.
             self._packed_conv_eligible = (
                 self.use_recoverssm
@@ -524,9 +554,27 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         quantized = self._quantize_fused_qkv(q_hidden)
         qkv = self._matmul_fused_qkv(quantized)
         beta = self.b_proj(q_hidden)[0]
-        core_out = hidden.new_zeros((1, capacity, self.local_num_heads, self.head_dim))
 
         gate_layout = self.gate_layout
+        fused_norm = None
+        if get_current_hardware_profile().supports(HardwareCapability.KIMI_DECODE_FUSED_OPS):
+            fused_norm = getattr(torch.ops._C_ascend, "fused_transpose_gated_rmsnorm", None)
+        o_proj = getattr(self.o_proj, "custom_op", None)
+        use_fused_norm = (
+            fused_norm is not None
+            and self._local_tp_fused_norm_layout_supported
+            and isinstance(o_proj, OProjRowParallelOp)
+            and o_proj.tp_size == gate_layout.size
+            and hidden.dtype == torch.bfloat16
+            and self.o_norm.weight.dtype in (torch.float32, torch.bfloat16)
+        )
+        core_shape = (1, capacity, self.local_num_heads, self.head_dim)
+        if use_fused_norm:
+            # The fused kernel writes zero padding into the packed send buffer.
+            core_out = hidden.new_empty(core_shape)
+        else:
+            core_out = hidden.new_zeros(core_shape)
+
         gate_hidden = owner
         if gate_layout.group is layout.group:
             gate_hidden = q_hidden
@@ -539,7 +587,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if layout.group is not None:
             if qkv.dtype != beta.dtype:
                 raise RuntimeError("Kimi QKV/beta exchange requires equal raw projection dtypes.")
-            packed_qkv_beta = torch.cat((qkv, beta), dim=-1)
+            packed_qkv_beta = _pack_qkv_beta(qkv, beta)
             if getenv("HCCL_OP_EXPANSION_MODE") not in ("AIV", "AIV_ONLY"):
                 # The exchange must wait for packing, and can start while G runs on main.
                 qkv_beta_ready = main.record_event()
@@ -589,6 +637,21 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             main.wait_stream(aux)
             assert received_gate is not None
             received_gate.record_stream(main)
+        if use_fused_norm:
+            assert fused_norm is not None and isinstance(o_proj, OProjRowParallelOp) and received_gate is not None
+            rank_major_gate = received_gate.view(gate_layout.size, capacity, gate_layout.heads, gate_layout.head_dim)
+            # Kimi KDA constructs its output norm with sigmoid gating.
+            send_buf = fused_norm(
+                norm_input.contiguous() if norm_input is not None else core_out,
+                rank_major_gate,
+                self.o_norm.weight,
+                norm_input.shape[1] if norm_input is not None else 0,
+                self.o_norm.eps,
+            )
+            if norm_input is not None:
+                maybe_save_kv_layer_to_connector("", [])
+            projected = o_proj.apply_from_send_buf(send_buf.view(-1), capacity)[0]
+            return projected[: hidden.shape[0]]
         if norm_input is not None:
             assert received_gate is not None
             owner_gate = gate_layout.restore_gate(received_gate, capacity)
@@ -893,8 +956,42 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             beta_is_preprocessed=beta_is_preprocessed,
         )
         if norm_input is not None:
-            self.o_norm.forward_oot(norm_input, g2[: norm_input.shape[1]], out=core_attn_out)
+            if not (
+                getattr(self, "_use_rank_local_fused_norm", False)
+                and self._try_rank_local_fused_norm(norm_input, g2, core_attn_out)
+            ):
+                self.o_norm.forward_oot(norm_input, g2[: norm_input.shape[1]], out=core_attn_out)
             maybe_save_kv_layer_to_connector("", [])
+
+    def _try_rank_local_fused_norm(self, norm_input: torch.Tensor, gate: torch.Tensor, output: torch.Tensor) -> bool:
+        if not get_current_hardware_profile().supports(HardwareCapability.KIMI_DECODE_FUSED_OPS):
+            return False
+        fused_norm = getattr(torch.ops._C_ascend, "fused_transpose_gated_rmsnorm", None)
+        if (
+            fused_norm is None
+            or not (norm_input.dtype == gate.dtype == torch.bfloat16)
+            or self.o_norm.weight.dtype not in (torch.float32, torch.bfloat16)
+        ):
+            return False
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict) or attn_metadata[self.prefix].num_prefills:
+            return False
+
+        # One layout segment on this rank. Breakable graph replay requires
+        # the caller's output allocation to keep the same address.
+        norm_args = (
+            norm_input,
+            gate.unsqueeze(0),
+            self.o_norm.weight,
+            norm_input.shape[1],
+            self.o_norm.eps,
+        )
+        fused_norm_out = getattr(fused_norm, "out", None)
+        if fused_norm_out is not None and output.is_contiguous():
+            fused_norm_out(*norm_args, False, output)
+        else:
+            output.copy_(fused_norm(*norm_args))
+        return True
 
     def _forward_core(
         self, mixed_qkv, g1, beta, core_attn_out, *, beta_is_preprocessed=False, launch_gate=None, packed_qkv_beta=None
