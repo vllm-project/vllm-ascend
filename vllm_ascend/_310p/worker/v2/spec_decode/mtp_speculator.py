@@ -442,7 +442,9 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
                 pos_s = base_pos_np
                 seq_s = np.minimum(seq_ub_np, self.max_model_len)
             seqs_np[s_idx, :num_reqs] = seq_s
-            for g, (btable, bsize) in enumerate(zip(bt.block_tables_cpu, bt.kernel_block_sizes)):
+            # Host block tables store manager block IDs. The flattened slot
+            # offset is unchanged when AttentionGroup splits those blocks.
+            for g, (btable, bsize) in enumerate(zip(bt.block_tables_cpu, bt.block_sizes)):
                 if not bt._slot_mapping_enabled[g]:
                     continue
                 bnums = btable[rows, pos_s // bsize]

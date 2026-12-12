@@ -22,6 +22,7 @@ import torch
 from tests.ut.base import TestBase
 from vllm_ascend._310p import kv_block_zeroer
 from vllm_ascend._310p.kv_block_zeroer import AscendKVBlockZeroer310
+from vllm_ascend._310p.worker.v2.kv_block_zeroer import AscendKVBlockZeroer310V2
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 
 
@@ -116,3 +117,86 @@ class TestAscendKVBlockZeroer310(TestBase):
         self.assertTrue(torch.all(kv[:2] == 1))
         self.assertTrue(torch.all(kv[2:4] == 0))
         self.assertTrue(torch.all(kv[4:] == 1))
+
+    def test_init_meta_prefers_attention_group_kernel_block_size(self):
+        k_cache = torch.ones(4, 2, 3)
+        v_cache = torch.ones(4, 2, 3)
+        layer_context = SimpleNamespace(kv_cache=(k_cache, v_cache))
+        spec = FullAttentionSpec(
+            block_size=128,
+            num_kv_heads=2,
+            head_size=256,
+            dtype=torch.float16,
+        )
+        group = SimpleNamespace(
+            kv_cache_spec=spec,
+            kv_cache_group_id=0,
+            kernel_block_size=64,
+            layer_names=["layer_0"],
+        )
+
+        zeroer = AscendKVBlockZeroer310V2(torch.device("cpu"), pin_memory=False)
+        zeroer.init_meta(
+            attn_groups_iter=[group],
+            kernel_block_sizes=[[128]],
+            cache_dtype="float16",
+            runner_only_attn_layers=set(),
+            static_forward_context={"layer_0": layer_context},
+        )
+
+        zeroer.zero_block_ids([1])
+        for kv in (k_cache, v_cache):
+            self.assertTrue(torch.all(kv[:2] == 1))
+            self.assertTrue(torch.all(kv[2:] == 0))
+
+    def test_zero_block_ids_uses_per_group_page_ratio(self):
+        k_group0 = torch.ones(16, 2, 3)
+        v_group0 = torch.ones(16, 2, 3)
+        k_group1 = torch.ones(20, 2, 3)
+        v_group1 = torch.ones(20, 2, 3)
+        spec_128 = FullAttentionSpec(
+            block_size=128,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.float16,
+        )
+        spec_256 = FullAttentionSpec(
+            block_size=128,
+            num_kv_heads=2,
+            head_size=256,
+            dtype=torch.float16,
+        )
+        group0 = SimpleNamespace(
+            kv_cache_spec=spec_128,
+            kv_cache_group_id=0,
+            kernel_block_size=None,
+            layer_names=["layer_0"],
+        )
+        group1 = SimpleNamespace(
+            kv_cache_spec=spec_256,
+            kv_cache_group_id=1,
+            kernel_block_size=64,
+            layer_names=["layer_1"],
+        )
+
+        zeroer = AscendKVBlockZeroer310V2(torch.device("cpu"), pin_memory=False)
+        zeroer.init_meta(
+            attn_groups_iter=[group0, group1],
+            kernel_block_sizes=[128, 128],
+            cache_dtype="float16",
+            runner_only_attn_layers=set(),
+            static_forward_context={
+                "layer_0": SimpleNamespace(kv_cache=(k_group0, v_group0)),
+                "layer_1": SimpleNamespace(kv_cache=(k_group1, v_group1)),
+            },
+        )
+        zeroer.zero_block_ids([7])
+
+        for kv in (k_group0, v_group0):
+            self.assertTrue(torch.all(kv[:7] == 1))
+            self.assertTrue(torch.all(kv[7:8] == 0))
+            self.assertTrue(torch.all(kv[8:] == 1))
+        for kv in (k_group1, v_group1):
+            self.assertTrue(torch.all(kv[:14] == 1))
+            self.assertTrue(torch.all(kv[14:16] == 0))
+            self.assertTrue(torch.all(kv[16:] == 1))

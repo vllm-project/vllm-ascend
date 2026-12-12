@@ -24,6 +24,12 @@ class AscendKVBlockZeroer310V2(AscendKVBlockZeroer310):
             return
         super().zero_block_ids(block_ids)
 
+    def _get_kernel_block_size(self, group: "AttentionGroup", kernel_block_sizes: list[list[int]]) -> int | None:
+        # V2 KV allocation and AttentionGroup table mapping use the same size.
+        if group.kernel_block_size is not None:
+            return group.kernel_block_size
+        return super()._get_kernel_block_size(group, kernel_block_sizes)
+
     def init_meta(
         self,
         attn_groups_iter: Iterable["AttentionGroup"],
