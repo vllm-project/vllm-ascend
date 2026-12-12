@@ -359,10 +359,16 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         # The upstream loop owns the lengths and slot mappings. Record one
         # scheduler update per distinct layout before FA3 reads this step's KV.
         for spec, buffer in metadata.scheduler_metadata.items():
-            buffer.copy_(self._compute_tiling(
-                spec, metadata.seq_lens, metadata.query_start_loc, metadata.block_tables,
-                metadata.max_query_len, metadata.causal,
-            ))
+            buffer.copy_(
+                self._compute_tiling(
+                    spec,
+                    metadata.seq_lens,
+                    metadata.query_start_loc,
+                    metadata.block_tables,
+                    metadata.max_query_len,
+                    metadata.causal,
+                )
+            )
 
     def build_for_cudagraph_capture(
         self,
