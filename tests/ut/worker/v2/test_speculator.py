@@ -448,26 +448,15 @@ def test_multi_step_decode_full_graph():
         assert entry["block_table"].shape[0] == 8
 
 
-def test_multi_step_decode_non_full_graph():
-    """Test multi-step decode without full graph execution."""
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    batch_desc = SimpleNamespace(cg_mode=CUDAGraphMode.NONE)
-    seq_lens_cpu_upper_bound = torch.tensor([10, 20], dtype=torch.int32)
-    with patch.object(TargetDependentARSpeculator, "_multi_step_decode") as parent_decode:
-        speculator._multi_step_decode(2, False, batch_desc, None, seq_lens_cpu_upper_bound, num_speculative_steps=3)
-    expected_args: tuple[Any, ...] = (2, False, batch_desc, None, seq_lens_cpu_upper_bound)
-    # vLLM #60335 added `num_speculative_steps` on main.
-    expected_args = (*expected_args, 3)
-    parent_decode.assert_called_once_with(*expected_args)
-
-
-def test_multi_step_decode_forwards_explicit_speculative_steps():
+@pytest.mark.parametrize("kwarg_form", [False, True], ids=["positional", "keyword"])
+def test_multi_step_decode_forwards_explicit_speculative_steps(kwarg_form):
     """main forwards the per-batch `num_speculative_steps` from `propose`."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     batch_desc = SimpleNamespace(cg_mode=CUDAGraphMode.NONE)
     seq_lens_cpu_upper_bound = torch.tensor([10, 20], dtype=torch.int32)
+    steps_kwargs = {"num_speculative_steps": 5} if kwarg_form else {}
     with patch.object(TargetDependentARSpeculator, "_multi_step_decode") as parent_decode:
-        speculator._multi_step_decode(2, False, batch_desc, None, seq_lens_cpu_upper_bound, 5)
+        speculator._multi_step_decode(2, False, batch_desc, None, seq_lens_cpu_upper_bound, 5, **steps_kwargs)
     parent_decode.assert_called_once_with(2, False, batch_desc, None, seq_lens_cpu_upper_bound, 5)
 
 

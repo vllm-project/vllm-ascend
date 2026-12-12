@@ -152,21 +152,14 @@ class TestSharedActivationOverlap(unittest.TestCase):
         self.assertIs(result.before_combine_evt, self.events[-1])
         self.assertIs(result.shared_activation_overlap_start_evt, result.before_gmm2_evt)
 
-    def test_fused_activations_and_quantizations_wait_until_gmm2(self):
-        for backend in ("MC2CommImpl", "AlltoAllCommImpl", "AllGatherCommImpl"):
-            for activation in self.activation:
-                for quant_type in self.quant_type:
-                    with self.subTest(backend=backend, activation=activation, quant_type=quant_type):
-                        result = self.run_routed(backend, activation=activation, quant_type=quant_type)
-                        self.assert_routed_schedule(result)
-
-    def test_nonfused_activations_and_quantizations_wait_until_gmm2(self):
-        for backend in ("MC2CommImpl", "AlltoAllCommImpl", "AllGatherCommImpl"):
-            for activation in self.activation:
-                for quant_type in self.quant_type:
-                    with self.subTest(backend=backend, activation=activation, quant_type=quant_type):
-                        result = self.run_routed(backend, activation=activation, quant_type=quant_type, fused=False)
-                        self.assert_routed_schedule(result, fused=False)
+    def test_fused_and_nonfused_activations_and_quantizations_wait_until_gmm2(self):
+        for fused in (False, True):
+            for backend in ("MC2CommImpl", "AlltoAllCommImpl", "AllGatherCommImpl"):
+                for activation in self.activation:
+                    for quant_type in self.quant_type:
+                        with self.subTest(fused=fused, backend=backend, activation=activation, quant_type=quant_type):
+                            result = self.run_routed(backend, activation=activation, quant_type=quant_type, fused=fused)
+                            self.assert_routed_schedule(result, fused=fused)
 
     def test_legacy_mlp_override_keeps_event_contract(self):
         for backend in ("MC2CommImpl", "AlltoAllCommImpl", "AllGatherCommImpl"):
@@ -221,9 +214,11 @@ class TestSharedActivationOverlap(unittest.TestCase):
             situ_mx_quant=self.cann_situ_mx_quant
         )
         self.addCleanup(
-            lambda: sys.modules.__setitem__("cann_ops_nn", previous_cann_ops_nn)
-            if previous_cann_ops_nn is not None
-            else sys.modules.pop("cann_ops_nn", None)
+            lambda: (
+                sys.modules.__setitem__("cann_ops_nn", previous_cann_ops_nn)
+                if previous_cann_ops_nn is not None
+                else sys.modules.pop("cann_ops_nn", None)
+            )
         )
         self.namespace["situ_mx_quant"] = Mock(
             side_effect=AssertionError("shared experts must import the CANN operator at the call site")

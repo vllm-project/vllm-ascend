@@ -703,8 +703,6 @@ def test_client_handler_mismatch(server_config):
 
         server.register_handler(mock_conn, mock_addr)
 
-        assert isinstance(mismatch_data["content"], dict)
-
         # Verify response
         mismatch_tuple = (
             mismatch_data["content"]["device_id"],

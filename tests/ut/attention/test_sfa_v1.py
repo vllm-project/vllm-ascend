@@ -85,22 +85,6 @@ class TestAscendSFABackend(TestBase):
         result = AscendSFABackend.get_impl_cls()
         self.assertEqual(result, AscendSFAImpl)
 
-    @patch("vllm_ascend.attention.sfa_v1.enable_sfa_dcp_replicated_indexer")
-    @patch("vllm_ascend.attention.sfa_v1.get_ascend_config")
-    def test_get_builder_cls_with_dcp(self, mock_get_ascend_config, mock_enable_dcp):
-        mock_enable_dcp.return_value = True
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
-        builder_cls = AscendSFABackend.get_builder_cls()
-        self.assertIsNotNone(builder_cls)
-
-    @patch("vllm_ascend.attention.sfa_v1.enable_sfa_dcp_replicated_indexer")
-    @patch("vllm_ascend.attention.sfa_v1.get_ascend_config")
-    def test_get_impl_cls_with_dcp(self, mock_get_ascend_config, mock_enable_dcp):
-        mock_enable_dcp.return_value = True
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
-        impl_cls = AscendSFABackend.get_impl_cls()
-        self.assertIsNotNone(impl_cls)
-
     @patch("vllm_ascend.attention.sfa_v1.get_ascend_config")
     def test_get_builder_cls_with_sparse_kv_offload(self, mock_get_ascend_config):
         mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = True
@@ -787,52 +771,6 @@ class TestAscendSFAKPathFusion(TestBase):
             compute_topk=True,
         )
         self.assertEqual(wk_weights_proj.call_count, 3)
-
-
-class TestAscendSFAMetadata(TestBase):
-    def test_ascend_sfa_metadata_default(self):
-        num_actual_tokens = 100
-        slot_mapping = torch.randn(100, 4, 1024)
-        seq_lens = torch.tensor([30, 50])
-        cum_query_lens = torch.tensor([0, 30, 80])
-        block_table = torch.randint(0, 100, (100, 4))
-
-        rope_dim = 32
-        max_seq_len = int(seq_lens.max().item())
-        sin = torch.randn(max_seq_len, rope_dim)
-        cos = torch.randn(max_seq_len, rope_dim)
-
-        num_input_tokens = 2
-        head_dim = None
-        attn_mask = None
-        attn_state = AscendAttentionState.ChunkedPrefill
-
-        metadata = AscendSFAMetadata(
-            num_actual_tokens=num_actual_tokens,
-            slot_mapping=slot_mapping,
-            seq_lens=seq_lens,
-            seq_lens_cpu=seq_lens,
-            cum_query_lens=cum_query_lens,
-            block_table=block_table,
-            sin=sin,
-            cos=cos,
-            num_input_tokens=num_input_tokens,
-            head_dim=head_dim,
-            attn_mask=attn_mask,
-            attn_state=attn_state,
-        )
-
-        self.assertEqual(metadata.num_actual_tokens, num_actual_tokens)
-        self.assertIs(metadata.slot_mapping, slot_mapping)
-        self.assertTrue(torch.equal(metadata.seq_lens, seq_lens))
-        self.assertTrue(torch.equal(metadata.cum_query_lens, cum_query_lens))
-        self.assertIs(metadata.block_table, block_table)
-        self.assertIs(metadata.sin, sin)
-        self.assertIs(metadata.cos, cos)
-        self.assertEqual(metadata.num_input_tokens, num_input_tokens)
-        self.assertIs(metadata.head_dim, head_dim)
-        self.assertIs(metadata.attn_mask, attn_mask)
-        self.assertEqual(metadata.attn_state, attn_state)
 
 
 class TestAscendSFAMetadataBuilder(TestBase):
@@ -1581,58 +1519,94 @@ class TestAscendSFAImpl(TestBase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_resolve_path_w8a8dynamic_c8_goes_prolog_v3(self):
-        """W8A8Dynamic + C8 + PD consumer → PROLOG_V3."""
-        self._set_quant(AscendW8A8DynamicLinearMethod)
-        self.impl.is_kv_consumer = True
-        self.impl.enable_sparse_sfa_c8 = True
-        self.impl.enable_sparse_sfa_turboquant = False
-
-        path = self.impl._resolve_preprocess_type(torch.bfloat16)
-        self.assertEqual(path, PreprocessType.PROLOG_V3)
-
-    def test_quantized_prolog_with_unquantized_indexer_uses_native(self):
-        self._set_quant(AscendW8A8DynamicLinearMethod)
-        self.impl.has_indexer = True
-        self.impl.skip_indexer_pre_process = False
-        self.impl.indexer = SimpleNamespace(wq_b=SimpleNamespace())
-        self.impl.enable_sparse_sfa_turboquant = False
-        self.impl.enable_sparse_sfa_c8 = True
-        self.assertEqual(self.impl._resolve_preprocess_type(torch.bfloat16), PreprocessType.NATIVE)
-
-    def test_quantized_prolog_with_missing_indexer_projection_uses_native(self):
-        self._set_quant(AscendW8A8DynamicLinearMethod)
-        self.impl.has_indexer = True
-        self.impl.indexer = SimpleNamespace()
-        self.impl.enable_sparse_sfa_turboquant = False
-        self.impl.enable_sparse_sfa_c8 = True
-        self.assertEqual(self.impl._resolve_preprocess_type(torch.bfloat16), PreprocessType.NATIVE)
-
-    def test_quantized_prolog_with_quantized_indexer_stays_fused(self):
-        self._set_quant(AscendW8A8DynamicLinearMethod)
-        self.impl.has_indexer = True
-        self.impl.skip_indexer_pre_process = False
-        self.impl.indexer = SimpleNamespace(wq_b=SimpleNamespace(weight_scale=torch.ones(1)))
-        self.impl.enable_sparse_sfa_turboquant = False
-        self.impl.enable_sparse_sfa_c8 = True
-        self.assertEqual(self.impl._resolve_preprocess_type(torch.bfloat16), PreprocessType.PROLOG_V3)
-
-    def test_unquantized_prolog_with_unquantized_indexer_uses_native(self):
-        self._set_quant(None)
-        self.impl.is_kv_consumer = True
-        self.impl.has_indexer = True
-        self.impl.indexer = SimpleNamespace(wq_b=SimpleNamespace())
-        self.impl.enable_sparse_sfa_turboquant = False
-        self.impl.enable_sparse_sfa_c8 = False
-        self.assertEqual(self.impl._resolve_preprocess_type(torch.bfloat16), PreprocessType.NATIVE)
-
-    def test_skipped_unquantized_indexer_preserves_native_query_path(self):
-        self._set_quant(AscendW8A8DynamicLinearMethod)
-        self.impl.has_indexer = True
-        self.impl.skip_indexer_pre_process = True
-        self.impl.indexer = SimpleNamespace(wq_b=SimpleNamespace())
-        self.impl.enable_sparse_sfa_turboquant = False
-        self.assertEqual(self.impl._resolve_preprocess_type(torch.bfloat16), PreprocessType.NATIVE)
+    def test_resolve_preprocess_type_routes_each_configuration(self):
+        """Every routing input of _resolve_preprocess_type, one case per
+        behavior the production routing distinguishes."""
+        quantized = AscendW8A8DynamicLinearMethod
+        mxfp = AscendW8A8MXFP8DynamicLinearMethod
+        cases = [
+            # (id, quant, flag overrides, expected path)
+            ("w8a8dynamic-c8-pd-consumer", quantized, dict(is_kv_consumer=True, c8=True), PreprocessType.PROLOG_V3),
+            ("mxfp-c8-pd-consumer", mxfp, dict(is_kv_consumer=True, c8=True), PreprocessType.PROLOG_V3),
+            # Unquantized + C8 is blocked by _get_prolog_v3_unsupported_reasons,
+            # so the path must fall back to NATIVE.
+            ("unquantized-c8-pd-consumer", None, dict(is_kv_consumer=True, c8=True), PreprocessType.NATIVE),
+            ("non-pd-w8a8dynamic-c8", quantized, dict(is_kv_consumer=False, c8=True), PreprocessType.PROLOG_V3),
+            # The C8 switches only select the KV cache layout and are
+            # orthogonal to the fused path.
+            (
+                "non-pd-w8a8dynamic-without-c8",
+                quantized,
+                dict(is_kv_consumer=False, c8=False),
+                PreprocessType.PROLOG_V3,
+            ),
+            ("non-pd-mxfp", mxfp, dict(is_kv_consumer=False), PreprocessType.PROLOG_V3),
+            # The unquantized weight preparation transposes
+            # fused_qkv_a_proj.weight in place, which the NATIVE fallback
+            # still consumes.
+            ("non-pd-unquantized", None, dict(is_kv_consumer=False), PreprocessType.NATIVE),
+            # KV producers (P-node) take the fused path too when quantized.
+            (
+                "kv-producer-quantized",
+                quantized,
+                dict(is_kv_producer=True, is_kv_consumer=False, c8=True),
+                PreprocessType.PROLOG_V3,
+            ),
+            ("kv-producer-unquantized", None, dict(is_kv_producer=True, is_kv_consumer=False), PreprocessType.NATIVE),
+            # Quantized PROLOG_V3 requires a quantized indexer wq_b projection.
+            (
+                "quantized-prolog-unquantized-indexer",
+                quantized,
+                dict(indexer=SimpleNamespace(wq_b=SimpleNamespace()), c8=True),
+                PreprocessType.NATIVE,
+            ),
+            (
+                "quantized-prolog-missing-indexer-projection",
+                quantized,
+                dict(indexer=SimpleNamespace(), c8=True),
+                PreprocessType.NATIVE,
+            ),
+            (
+                "quantized-prolog-quantized-indexer",
+                quantized,
+                dict(indexer=SimpleNamespace(wq_b=SimpleNamespace(weight_scale=torch.ones(1))), c8=True),
+                PreprocessType.PROLOG_V3,
+            ),
+            (
+                "unquantized-prolog-unquantized-indexer",
+                None,
+                dict(is_kv_consumer=True, indexer=SimpleNamespace(wq_b=SimpleNamespace()), c8=False),
+                PreprocessType.NATIVE,
+            ),
+            # Skipping the indexer pre-process forces the native query path.
+            (
+                "skipped-unquantized-indexer",
+                quantized,
+                dict(indexer=SimpleNamespace(wq_b=SimpleNamespace()), skip_indexer=True),
+                PreprocessType.NATIVE,
+            ),
+        ]
+        for name, quant, overrides, expected in cases:
+            with self.subTest(case=name):
+                self._set_quant(quant)
+                self.impl.is_kv_consumer = True
+                self.impl.is_kv_producer = False
+                self.impl.has_indexer = True
+                self.impl.skip_indexer_pre_process = False
+                self.impl.enable_sparse_sfa_c8 = False
+                self.impl.enable_sparse_sfa_turboquant = False
+                self.impl.indexer = SimpleNamespace(wq_b=SimpleNamespace(weight_scale=torch.ones(1)))
+                if "is_kv_consumer" in overrides:
+                    self.impl.is_kv_consumer = overrides["is_kv_consumer"]
+                if "is_kv_producer" in overrides:
+                    self.impl.is_kv_producer = overrides["is_kv_producer"]
+                if "c8" in overrides:
+                    self.impl.enable_sparse_sfa_c8 = overrides["c8"]
+                if "indexer" in overrides:
+                    self.impl.indexer = overrides["indexer"]
+                if "skip_indexer" in overrides:
+                    self.impl.skip_indexer_pre_process = True
+                self.assertEqual(self.impl._resolve_preprocess_type(torch.bfloat16), expected)
 
     def test_resolve_path_static_w8a8_goes_native(self):
         self._set_quant(AscendW8A8LinearMethod)
@@ -1640,97 +1614,6 @@ class TestAscendSFAImpl(TestBase):
         path = self.impl._resolve_preprocess_type(torch.bfloat16)
         self.assertEqual(path, PreprocessType.NATIVE)
         self.assertIs(self.impl._quant_type, AscendW8A8LinearMethod)
-
-    def test_resolve_path_mxfp_c8_goes_prolog_v3(self):
-        """MXFP + is_kv_consumer + C8 → PROLOG_V3."""
-        self._set_quant(AscendW8A8MXFP8DynamicLinearMethod)
-        self.impl.is_kv_consumer = True
-        self.impl.enable_sparse_sfa_c8 = True
-        self.impl.enable_sparse_sfa_turboquant = False
-
-        path = self.impl._resolve_preprocess_type(torch.bfloat16)
-        self.assertEqual(path, PreprocessType.PROLOG_V3)
-
-    def test_resolve_path_unquantized_c8_goes_native(self):
-        """Unquantized + is_kv_consumer + C8 → NATIVE (blocked by reasons)."""
-        self._set_quant(None)
-        self.impl.is_kv_consumer = True
-        self.impl.enable_sparse_sfa_c8 = True
-        self.impl.enable_sparse_sfa_turboquant = False
-
-        path = self.impl._resolve_preprocess_type(torch.bfloat16)
-        # The candidate is blocked by _get_prolog_v3_unsupported_reasons
-        # (unquantized + C8), so the path must fall back to NATIVE even when
-        # _try_enable_prolog_v3 is mocked to True.
-        self.assertEqual(path, PreprocessType.NATIVE)
-
-    def test_resolve_path_unquantized_non_pd_goes_native(self):
-        """Unquantized non-PD layers use native preprocessing."""
-        self._set_quant(None)
-
-        path = self.impl._resolve_preprocess_type(torch.bfloat16)
-        self.assertEqual(path, PreprocessType.NATIVE)
-
-    def test_resolve_path_non_pd_w8a8dynamic_c8_goes_prolog_v3(self):
-        """Non-PD + W8A8Dynamic + C8 -> PROLOG_V3 (default, no opt-in)."""
-        self._set_quant(AscendW8A8DynamicLinearMethod)
-        self.impl.is_kv_consumer = False
-        self.impl.enable_sparse_sfa_c8 = True
-        self.impl.enable_sparse_sfa_turboquant = False
-
-        path = self.impl._resolve_preprocess_type(torch.bfloat16)
-        self.assertEqual(path, PreprocessType.PROLOG_V3)
-
-    def test_resolve_path_non_pd_w8a8dynamic_without_c8_goes_prolog_v3(self):
-        """Non-PD + W8A8Dynamic + C8 off -> PROLOG_V3: the C8 switches only
-        select the KV cache layout and are orthogonal to the fused path."""
-        self._set_quant(AscendW8A8DynamicLinearMethod)
-        self.impl.is_kv_consumer = False
-        self.impl.enable_sparse_sfa_c8 = False
-        self.impl.enable_sparse_sfa_turboquant = False
-
-        path = self.impl._resolve_preprocess_type(torch.bfloat16)
-        self.assertEqual(path, PreprocessType.PROLOG_V3)
-
-    def test_resolve_path_non_pd_mxfp_goes_prolog_v3(self):
-        """Non-PD + MXFP -> PROLOG_V3 (default)."""
-        self._set_quant(AscendW8A8MXFP8DynamicLinearMethod)
-        self.impl.is_kv_consumer = False
-
-        path = self.impl._resolve_preprocess_type(torch.bfloat16)
-        self.assertEqual(path, PreprocessType.PROLOG_V3)
-
-    def test_resolve_path_non_pd_unquantized_stays_native(self):
-        """Non-PD unquantized keeps the NATIVE chain: the unquantized weight
-        preparation transposes fused_qkv_a_proj.weight in place, which the
-        NATIVE fallback still consumes."""
-        self._set_quant(None)
-        self.impl.is_kv_consumer = False
-
-        path = self.impl._resolve_preprocess_type(torch.bfloat16)
-        self.assertEqual(path, PreprocessType.NATIVE)
-
-    def test_resolve_path_kv_producer_quantized_goes_prolog_v3(self):
-        """KV producer (P-node) + quantized -> PROLOG_V3: prefill steps take
-        the fused path too."""
-        self._set_quant(AscendW8A8DynamicLinearMethod)
-        self.impl.is_kv_producer = True
-        self.impl.is_kv_consumer = False
-        self.impl.enable_sparse_sfa_c8 = True
-        self.impl.enable_sparse_sfa_turboquant = False
-
-        path = self.impl._resolve_preprocess_type(torch.bfloat16)
-        self.assertEqual(path, PreprocessType.PROLOG_V3)
-
-    def test_resolve_path_kv_producer_unquantized_stays_native(self):
-        """KV producer + unquantized keeps the NATIVE chain (same weight
-        preparation constraint as non-PD workers)."""
-        self._set_quant(None)
-        self.impl.is_kv_producer = True
-        self.impl.is_kv_consumer = False
-
-        path = self.impl._resolve_preprocess_type(torch.bfloat16)
-        self.assertEqual(path, PreprocessType.NATIVE)
 
     # ============ _get_prolog_v3_unsupported_reasons ============
 

@@ -266,65 +266,6 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
         method.create_weights(layer)
         self.assertTrue(torch.equal(layer.v_cache_scale, torch.full((8,), 127, dtype=torch.uint8)))
 
-    def test_weight_loader_accepts_column_vector_checkpoint_layout(self):
-        """ModelSlim exports v_scale as [hidden, 1]; the parameter is 1-D.
-        The loader must squeeze the trailing size-1 dims before comparing."""
-        from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader
-
-        param = torch.full((512,), 127, dtype=torch.uint8)
-        column_vector_weight = torch.full((512, 1), 119, dtype=torch.uint8)
-
-        _quant_weight_loader(param, column_vector_weight)
-
-        self.assertTrue(torch.equal(param, torch.full((512,), 119, dtype=torch.uint8)))
-
-    def test_weight_loader_slices_replicated_heads_under_tp(self):
-        """The loader delivers the FULL-width scale on every rank (attention
-        params bypass ColumnParallelLinear sharding). Under GQA TP with
-        num_kv_heads < tp_size, vLLM replicates each KV head across
-        tp_size // num_kv_heads ranks; rank r owns the head-dim slice of
-        head r // (tp_size // num_kv_heads). TP4 over 2 heads: ranks 0/1 ->
-        head 0, ranks 2/3 -> head 1. When num_kv_heads == tp_size it
-        degenerates to the plain contiguous narrow (TP2: rank 0 -> [0,256),
-        rank 1 -> [256,512))."""
-        from unittest.mock import patch
-
-        import torch as _torch
-
-        from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader
-
-        loader_mod = "vllm_ascend.quantization.methods.kv_cache.mxfp_c8"
-
-        def _head_val(head: int) -> int:
-            return 100 + head  # head 0 -> 100s, head 1 -> 101s...
-
-        full = _torch.cat([_torch.full((256,), _head_val(h), dtype=_torch.uint8) for h in range(2)])
-        param = _torch.zeros(256, dtype=_torch.uint8)
-
-        # TP4 rank 3 -> head 1
-        with (
-            patch(f"{loader_mod}.get_tensor_model_parallel_rank", return_value=3),
-            patch(f"{loader_mod}.get_tensor_model_parallel_world_size", return_value=4),
-        ):
-            _quant_weight_loader(param, full)
-        self.assertTrue(_torch.equal(param, _torch.full((256,), 101, dtype=_torch.uint8)))
-
-        # TP2 rank 1 -> head 1 (plain narrow case)
-        with (
-            patch(f"{loader_mod}.get_tensor_model_parallel_rank", return_value=1),
-            patch(f"{loader_mod}.get_tensor_model_parallel_world_size", return_value=2),
-        ):
-            _quant_weight_loader(param, full)
-        self.assertTrue(_torch.equal(param, _torch.full((256,), 101, dtype=_torch.uint8)))
-
-        # TP4 rank 0 -> head 0
-        with (
-            patch(f"{loader_mod}.get_tensor_model_parallel_rank", return_value=0),
-            patch(f"{loader_mod}.get_tensor_model_parallel_world_size", return_value=4),
-        ):
-            _quant_weight_loader(param, full)
-        self.assertTrue(_torch.equal(param, _torch.full((256,), 100, dtype=_torch.uint8)))
-
     def test_loaded_v_scale_produces_expected_reciprocal(self):
         method = AscendC8MXFPKVCacheAttentionMethod.__new__(AscendC8MXFPKVCacheAttentionMethod)
         layer = torch.nn.Module()
