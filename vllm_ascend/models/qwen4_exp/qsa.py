@@ -54,14 +54,14 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.triton.linearnorm import qsa_rmsnorm_mrope as _qsa_rmsnorm_mrope  # noqa: F401
-from vllm_ascend.ops.triton.qwen4_exp.gbsa_int8_quantization import store_qsa_c8_kv_rows
-from vllm_ascend.ops.triton.qwen4_exp.lightning_indexer_int8_quantization import store_qsa_c8_rows
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     can_fuse_qsa_compress_norm_store,
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
     store_qsa_mxfp8_kv,
 )
+from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows
+from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
 from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader, normalize_mxfp_v_scale
 
@@ -154,7 +154,7 @@ def int8_c8_prefill_kv_length(
         or lengths_cpu.numel() < 1
     ):
         return None
-    kv_len = int(lengths_cpu[0].item())
+    kv_len = int(lengths_cpu[0])
     return kv_len if tokens <= kv_len <= _INT8_C8_GROUPED_PREFILL_MAX_KV_LEN else None
 
 

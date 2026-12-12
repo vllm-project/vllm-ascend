@@ -15,11 +15,9 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.triton.qwen4_exp.lightning_indexer_int8_quantization import (
-    prepare_qli_metadata_inputs,
-    prepare_qli_query,
-)
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
+from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs
+from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
 
 from .c8_formats import QSAIndexerFormat, qsa_int8_c8_indexer_cache_views

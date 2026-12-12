@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""INT8 C8 query preparation and strided cache writes for GBSA."""
+"""Fused dynamic INT8 K and static per-channel INT8 V paged cache writes for Qwen4Exp GBSA."""
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -7,67 +7,10 @@ from vllm.triton_utils import tl, triton
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_QUANT_MAX,
     INT8_C8_SCALE_MIN,
-    quantize_qsa_rows,
 )
-from vllm_ascend.ops.triton.triton_utils import can_use_ascend_triton, get_vectorcore_num
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
-
-@triton.jit(do_not_specialize=("num_rows", "num_blocks"))
-def _quantize_c8_query(
-    query,
-    codes,
-    scales,
-    num_rows,
-    num_blocks,
-    DIM: tl.constexpr,
-    BLOCK_ROWS: tl.constexpr,
-    QUANT_MAX: tl.constexpr,
-    SCALE_MIN: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    num_progs = tl.num_programs(0)
-    base_blocks = num_blocks // num_progs
-    extra_blocks = num_blocks % num_progs
-    start_block = pid * base_blocks + tl.where(pid < extra_blocks, pid, extra_blocks)
-    count = base_blocks + tl.where(pid < extra_blocks, 1, 0)
-    channels = tl.arange(0, DIM)
-    for block in range(start_block, start_block + count):
-        rows = block * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
-        valid = rows < num_rows
-        offsets = rows[:, None] * DIM + channels[None, :]
-        values = tl.load(query + offsets, valid[:, None], other=0).to(tl.float32)
-        # Match the PyTorch FP32 scale and division so halfway values reach
-        # nearbyint with the same round-to-nearest-even semantics.
-        scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values), axis=1), QUANT_MAX), SCALE_MIN)
-        rounded = tl.extra.cann.libdevice.nearbyint(tl.div_rn(values, scale[:, None]))
-        codes_i8 = tl.minimum(tl.maximum(rounded, -QUANT_MAX), QUANT_MAX).to(tl.int8)
-        tl.store(codes + offsets, codes_i8, valid[:, None])
-        tl.store(scales + rows, scale, valid)
-
-
-def quantize_qsa_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fuse INT8 C8 query quantization with the reference FP32 division and rounding."""
-    if not query.numel() or not can_use_ascend_triton(query):
-        return quantize_qsa_rows(query)
-    tokens, heads, dim = query.shape
-    codes = torch.empty(query.shape, dtype=torch.int8, device=query.device)
-    scales = torch.empty((tokens, heads), dtype=torch.float32, device=query.device)
-    rows = tokens * heads
-    block_rows = 16
-    blocks = triton.cdiv(rows, block_rows)
-    cores = min(blocks, get_vectorcore_num())
-    _quantize_c8_query[(cores,)](
-        query.contiguous(),
-        codes,
-        scales,
-        rows,
-        blocks,
-        DIM=dim,
-        BLOCK_ROWS=block_rows,
-        QUANT_MAX=float(INT8_C8_QUANT_MAX),
-        SCALE_MIN=INT8_C8_SCALE_MIN,
-    )
-    return codes, scales
+_INT8_VALUE_MIN = -128.0
 
 
 @triton.jit(
@@ -120,6 +63,7 @@ def _store_c8_kv_rows(
     BLOCK: tl.constexpr,
     EVEN_DIM: tl.constexpr,
     QUANT_MAX: tl.constexpr,
+    VALUE_MIN: tl.constexpr,
     SCALE_MIN: tl.constexpr,
 ):
     dim = tl.arange(0, BLOCK)
@@ -151,7 +95,7 @@ def _store_c8_kv_rows(
                 v_val = tl.load(values + v_src + dim * v_dim_stride).to(tl.float32)
                 vs_row = vs_cached if HEADS == 1 else tl.load(v_scale + head * DIM + dim)
                 v_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(v_val, vs_row))
-                v_q = tl.minimum(tl.maximum(v_q, -128.0), QUANT_MAX).to(tl.int8)
+                v_q = tl.minimum(tl.maximum(v_q, VALUE_MIN), QUANT_MAX).to(tl.int8)
                 tl.store(value_codes + vc_dst + dim, v_q)
             else:
                 k_val = tl.load(keys + k_src + dim * k_dim_stride, dmask, other=0).to(tl.float32)
@@ -166,7 +110,7 @@ def _store_c8_kv_rows(
                 v_val = tl.load(values + v_src + dim * v_dim_stride, dmask, other=0).to(tl.float32)
                 vs_row = vs_cached if HEADS == 1 else tl.load(v_scale + head * DIM + dim, dmask, other=1)
                 v_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(v_val, vs_row))
-                v_q = tl.minimum(tl.maximum(v_q, -128.0), QUANT_MAX).to(tl.int8)
+                v_q = tl.minimum(tl.maximum(v_q, VALUE_MIN), QUANT_MAX).to(tl.int8)
                 tl.store(value_codes + vc_dst + dim, v_q, dmask)
 
 
@@ -184,8 +128,6 @@ def store_qsa_c8_kv_rows(
     updates = min(slots.shape[0], keys.shape[0])
     if not updates:
         return
-    if not can_use_ascend_triton(key_cache):
-        raise RuntimeError("QSA INT8 C8 KV cache store requires NPU and Triton")
     if key_scales.ndim == 4 and key_scales.shape[-1] == 1:
         key_scales = key_scales.squeeze(-1)
     scales_view = key_scales.transpose(1, 2)
@@ -213,6 +155,7 @@ def store_qsa_c8_kv_rows(
         BLOCK=block,
         EVEN_DIM=dim == block,
         QUANT_MAX=float(INT8_C8_QUANT_MAX),
+        VALUE_MIN=_INT8_VALUE_MIN,
         SCALE_MIN=INT8_C8_SCALE_MIN,
         num_warps=4,
     )

@@ -7,7 +7,11 @@ checkpoints store main QSA attention K/V in 128-token NHD INT8 kernel pages
 with dynamic FP32 K scales (`[P, H, 128, 1]`) and calibrated per-channel FP32 V
 scales (`[H, D]`), while `QuantLightningIndexerV2` (`quant_mode=2`) stores
 compressed 128-channel INT8 keys and FP16 scales in `[P, 32, 1, 132]` pages.
-The kernels in [gbsa_int8_quantization.py](../qwen4_exp/gbsa_int8_quantization.py) and [lightning_indexer_int8_quantization.py](../qwen4_exp/lightning_indexer_int8_quantization.py) quantize GBSA and indexer queries,
+The single-operator modules [quantize_qsa_query.py](../qwen4_exp/quantize_qsa_query.py),
+[prepare_qli_query.py](../qwen4_exp/prepare_qli_query.py),
+[prepare_qli_metadata_inputs.py](../qwen4_exp/prepare_qli_metadata_inputs.py),
+[store_qsa_c8_kv_rows.py](../qwen4_exp/store_qsa_c8_kv_rows.py), and
+[store_qsa_c8_rows.py](../qwen4_exp/store_qsa_c8_rows.py) quantize GBSA and indexer queries,
 prepare TND metadata inputs when needed, and fuse paged INT8 cache writes.
 
 ## Parameters
@@ -67,9 +71,7 @@ unit inner-dimension strides specialized for contiguous vector DMA and keeping
 
 ## Constraints
 
-- Supported on Ascend A2 and A3 (`910B` / `910C`); query quantization helpers
-  retain a deterministic PyTorch fallback when `device.type != "npu"` or Triton
-  is unavailable, while strided cache-store kernels require NPU and Triton.
+- Supported on Ascend A2 and A3 (`910B` / `910C`) with Triton Ascend.
 - Runtime INT8 C8 execution requires CANN >= 9.3.0 with a `cann_ops_transformer`
   operator package supporting GBSA `quant_mode=7` (`INT8_QK_DYNAMIC_V_STATIC`)
   and `quant_lightning_indexer` / `quant_lightning_indexer_metadata`

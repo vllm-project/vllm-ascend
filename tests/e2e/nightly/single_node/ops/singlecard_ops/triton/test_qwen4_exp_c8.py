@@ -22,14 +22,15 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
 )
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_int8_c8_attention  # noqa: E402
 from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2  # noqa: E402
-from vllm_ascend.ops.triton.qwen4_exp.gbsa_int8_quantization import quantize_qsa_query, store_qsa_c8_kv_rows  # noqa: E402
-from vllm_ascend.ops.triton.qwen4_exp.lightning_indexer_int8_quantization import (  # noqa: E402
-    prepare_qli_metadata_inputs,
+from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs  # noqa: E402
+from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import (  # noqa: E402
     prepare_qli_query,
     qli_padded_query_heads,
-    store_qsa_c8_rows,
 )
 from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_compress_groups_with_ratio  # noqa: E402
+from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query  # noqa: E402
+from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows  # noqa: E402
+from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages  # noqa: E402
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
 

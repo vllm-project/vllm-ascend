@@ -12,7 +12,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     MXFP8_GROUP_SIZE,
     resolve_qsa_kv_layout,
 )
-from vllm_ascend.ops.triton.triton_utils import can_use_ascend_triton, get_vectorcore_num, init_device_properties_triton
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 _RESTORE_INT8_ROWS = 64
 # Marking a bounded request table avoids scanning every selected group on large batches.
@@ -573,8 +573,6 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
 
     shape = (num_pages, page_size, heads, dim)
     fresh_rows = min(destinations.numel(), current_k.shape[0], current_v.shape[0])
-    if not can_use_ascend_triton(k):
-        raise RuntimeError("QSA INT8 Union page materialization requires NPU and Triton")
 
     if k.stride(-1) != 1 or k.stride(1) != heads * dim:
         k = k.contiguous()
