@@ -222,11 +222,12 @@ class TestChunkLocalCumsumBlockT(unittest.TestCase):
     def test_block_t_is_exactly_chunk_size_when_heuristic_collapses(self):
         # H = 125 is the smallest v-head count whose raw heuristic value (32) is below the
         # GDN chunk_size of 64; before the clamp that meant N_CHUNKS == 0 and a crash.
-        # The last two cases push H * chunk_size past the element budget, where the raw
-        # division round-trips through a non-positive value (0 or 1).
+        # The last two cases push H * chunk_size up to the element budget, where the raw
+        # quotient round-trips through 2 or 1; the division-to-zero case is covered by
+        # test_element_budget_underflow_is_clamped below.
         for relative_path in CUMSUM_MODULES:
             launcher, kernel, _, _ = self._load(relative_path)
-            cases = ((125, 64), (128, 64), (256, 64), (128, 128), (2048, 64), (4096, 64), (8192, 64))
+            cases = ((125, 64), (128, 64), (256, 64), (128, 128), (2048, 64), (4096, 64))
             for num_heads, chunk_size in cases:
                 with self.subTest(module=relative_path, num_heads=num_heads, chunk_size=chunk_size):
                     launch = _launch(launcher, kernel, num_heads, chunk_size)
