@@ -55,6 +55,11 @@
   workspace before the next group. If a single request exceeds the page
   limit or Union is unsupported, the streaming kernel processes selected
   FP4 pages in 32-token tiles.
+- Native FP8 fallback layers keep their non-Union GBSA precision. When fused
+  IndexScore returns ordered int32 block IDs and matching counts, reuse both
+  and the batch's int64 query offsets. Uniform prefills can share a schedule
+  within that batch because the causal counts are layer-independent. Other
+  producers and incompatible layouts keep the original normalization path.
 - The supported serving profile uses TP4/DP2, `FULL_DECODE_ONLY`, chunked
   prefill, cached prefixes and mixed prefill/decode. Mooncake V2 can pull KV on the decode side
   or push each layer from prefill with `use_layerwise=true`. The push runs after both

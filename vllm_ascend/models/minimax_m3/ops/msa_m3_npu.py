@@ -322,10 +322,9 @@ def _run_generic_block_sparse_attention(
     block_shape = [1, block_size]
     from cann_ops_transformer.ops import generic_block_sparse_attention
 
-    # Opt-in only from the model's supported uniform-decode metadata builder. Direct
-    # callers and prefill must not assume that layer-dependent counts match.
-    # The cache belongs to one decode metadata object, so its sequence/prefix
-    # tensors are shared by all entries. Include all other scheduling inputs.
+    # Only model paths with layer-independent counts opt in: uniform decode
+    # and native FP8 prefill with fused IndexScore. Each cache belongs to one
+    # batch with fixed sequence lengths and query offsets.
     reuse_metadata = (
         gbsa_metadata_cache is not None
         and (
@@ -741,6 +740,8 @@ def _minimax_m3_sparse_attn_gbsa(
     int8_k_scale: torch.Tensor | None = None,
     int8_v_scale: torch.Tensor | None = None,
     int8_p_scale: torch.Tensor | None = None,
+    ordered_counts: torch.Tensor | None = None,
+    gbsa_metadata_cache: dict[tuple[Any, ...], torch.Tensor] | None = None,
 ) -> None:
     key, value = _split_main_kv_cache(kv_cache)
     out = _run_generic_block_sparse_attention(
@@ -749,7 +750,7 @@ def _minimax_m3_sparse_attn_gbsa(
         value,
         topk_idx,
         block_table,
-        _select_num_idx_from_topk(topk_idx),
+        ordered_counts if ordered_counts is not None else _select_num_idx_from_topk(topk_idx),
         cu_seqlens_q,
         seq_lens,
         num_kv_heads=num_kv_heads,
@@ -759,6 +760,8 @@ def _minimax_m3_sparse_attn_gbsa(
         int8_k_scale=int8_k_scale,
         int8_v_scale=int8_v_scale,
         int8_p_scale=int8_p_scale,
+        indices_are_sorted=ordered_counts is not None,
+        gbsa_metadata_cache=gbsa_metadata_cache,
     )
     output.copy_(out)
 

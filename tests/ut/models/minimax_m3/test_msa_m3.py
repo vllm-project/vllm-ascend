@@ -731,6 +731,58 @@ def test_a3_int8_prefill_keeps_native_dispatch(monkeypatch, mock_union_ops):
         extension.load.assert_not_called()
 
 
+def test_fp8_fallback_prefill_reuses_only_fused_topk(monkeypatch, mock_union_ops):
+    monkeypatch.setattr(
+        msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
+    monkeypatch.setattr(msa_m3_module, "_can_use_index_score_topk_fusion", lambda topk: topk == 16)
+    impl = AscendMiniMaxM3SparseImpl(
+        16, 128, 0.5, 1, "fp8", topk_blocks=16, sparse_block_size=128, main_kv_cache_format="fp8_fallback"
+    )
+    builder = _make_sparse_builder(torch.device("cpu"), torch.float8_e4m3fn, impl=impl)
+    common = _create_common_attn_metadata(BatchSpec([4096], [50]), 128, torch.device("cpu"))
+    md = builder.build(0, common)
+    monkeypatch.setattr(msa_m3_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"attn": md}))
+    native = MagicMock()
+    run = MagicMock(side_effect=lambda q, *args, **kwargs: torch.zeros_like(q))
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn", native)
+    monkeypatch.setattr(msa_m3_npu_module, "_run_generic_block_sparse_attention", run)
+    query = torch.empty(50, 16 * 128, dtype=torch.bfloat16)
+    cache = torch.empty(2, 32, 128, 1, 128, dtype=torch.float8_e4m3fn)
+    indices = torch.arange(16, dtype=torch.int32).repeat(1, 50, 1)
+    counts = torch.full((1, 50), 16, dtype=torch.int32)
+
+    def forward(selected):
+        return impl.forward(
+            SimpleNamespace(layer_name="attn"), query, cache, (None, selected, None), torch.empty_like(query)
+        )
+
+    forward((indices, counts))
+    args, kwargs = run.call_args
+    assert args[3] is indices and args[5] is counts
+    assert args[6].dtype == torch.int64 and kwargs["indices_are_sorted"]
+    schedule = kwargs["gbsa_metadata_cache"]
+    assert schedule is not None
+    forward((indices + 1, counts))
+    assert run.call_args.args[6] is args[6]
+    assert run.call_args.kwargs["gbsa_metadata_cache"] is schedule
+    native.assert_not_called()
+    md = builder.build(0, common)
+    forward((indices, counts))
+    assert run.call_args.kwargs["gbsa_metadata_cache"] is not schedule
+
+    # No count, incompatible count layout, strided IDs and an unfused producer
+    # must continue to use the ordinary normalization path.
+    forward(indices)
+    forward((indices, counts.long()))
+    forward((indices, counts[:, :-1]))
+    forward((indices.repeat_interleave(2, dim=-1)[..., ::2], counts))
+    monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", False)
+    forward((indices, counts))
+    assert native.call_count == 5 and run.call_count == 3
+
+
 @pytest.mark.parametrize("page_limit", [2, 5, 6])
 def test_compact_union_prefill_workspace_boundary(monkeypatch, mock_union_ops, page_limit):
     monkeypatch.setattr(
