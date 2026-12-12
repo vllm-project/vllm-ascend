@@ -21,6 +21,66 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import mla_context
 from vllm_ascend.ops.triton.hy_v4_flash.cache import PackedC8KV, compact_kv_rows
 
 
+@pytest.mark.parametrize("scratch_pages", [0, 8])
+def test_draft_c8_mirror_is_zeroed_and_uses_the_target_writer(scratch_pages):
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    torch.nn.Module.__init__(layer)
+    layer.dfly_c8_scratch_pages = scratch_pages
+    layer.kv_storage_width = C8_ROW_BYTES
+    # Reinitialization must discard a previous mirror when the plan is disabled.
+    layer.dfly_c8_cache = torch.ones(1)
+    allocations = []
+
+    def allocate(size):
+        allocations.append(size)
+        return torch.zeros(size, dtype=torch.int8)
+
+    layer.allocate_dfly_c8_cache(torch.empty(3, 1, 64, 688), allocate)
+    if not scratch_pages:
+        assert layer.dfly_c8_cache is None and not allocations
+        return
+    assert allocations == [(3 + 8) * 64 * C8_ROW_BYTES]
+    mirror = layer.dfly_c8_cache
+    assert mirror.shape == ((3 + 8) * 64, C8_ROW_BYTES)
+    assert mirror.dtype == torch.uint8 and not mirror.any()
+    history = mirror[: 3 * 64].clone()
+
+    def write(cache, slots, payload, rope, scales):
+        assert cache is mirror
+        cache.index_copy_(0, slots, payload)
+
+    layer.ops = SimpleNamespace(write_c8_rows=write)
+    slots = torch.tensor([3 * 64, 4 * 64 + 1])
+    payload = torch.full((2, C8_ROW_BYTES), 7, dtype=torch.uint8)
+    layer.write_dfly_c8_cache(slots, payload, None, None)
+    assert torch.equal(mirror[slots], payload)
+    torch.testing.assert_close(mirror[: 3 * 64], history, rtol=0, atol=0)
+
+
+def test_target_writes_populate_identical_c8_history_in_the_mirror(monkeypatch):
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    torch.nn.Module.__init__(layer)
+    layer.fuse_c8_write = False
+    layer.indexer = None
+    layer.dfly_c8_cache = torch.zeros(8, C8_ROW_BYTES, dtype=torch.uint8)
+    packed = torch.arange(2 * C8_ROW_BYTES).remainder(256).to(torch.uint8).view(2, C8_ROW_BYTES)
+    monkeypatch.setattr(layer, "_pack_kv", lambda *_: packed)
+    cache = torch.zeros(8, 688, dtype=torch.uint8)
+    slots = torch.tensor([1, 5])
+    layer._write_cache_rows(
+        cache,
+        SimpleNamespace(slot_mapping=slots),
+        None,
+        torch.empty(2, 512),
+        torch.empty(2, 64),
+        torch.arange(2),
+        2,
+        full_graph=False,
+    )
+    torch.testing.assert_close(layer.dfly_c8_cache[slots], packed, rtol=0, atol=0)
+    torch.testing.assert_close(cache[:, :C8_ROW_BYTES], layer.dfly_c8_cache, rtol=0, atol=0)
+
+
 def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypatch):
     queries, heads, window = 6, 64, 512
     seq_lens = torch.tensor([0, 3, 2000])

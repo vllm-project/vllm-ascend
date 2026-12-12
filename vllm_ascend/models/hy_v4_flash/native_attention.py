@@ -3,6 +3,7 @@
 """Ascend MLA and IndexPool with cache pages owned by the vLLM scheduler."""
 
 import os
+from collections.abc import Callable
 from functools import lru_cache
 from typing import Any, cast
 
@@ -209,6 +210,8 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         if self.incremental_index_pool:
             self.cache_width += INDEX_DIM // ratio * index_element_width
         self.kv_cache = torch.empty(0)
+        self.dfly_c8_scratch_pages = 0
+        self.dfly_c8_cache: torch.Tensor | None = None
         self.topk_snapshot = None
         if not reuse_target:
             cache_layers = vllm_config.compilation_config.static_forward_context
@@ -352,6 +355,19 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 spec, sliding_window=spec.sliding_window, extra_retained_tokens=spec.extra_retained_tokens
             )
         return FullAttentionManager.layer_config(spec)
+
+    def allocate_dfly_c8_cache(self, cache: torch.Tensor, allocate: Callable[[int], torch.Tensor]) -> None:
+        self.dfly_c8_cache = None
+        if self.dfly_c8_scratch_pages:
+            pages, _, block_size, _ = cache.shape
+            rows = (pages + self.dfly_c8_scratch_pages) * block_size
+            backing = allocate(rows * self.kv_storage_width)
+            self.dfly_c8_cache = backing.view(torch.uint8).view(rows, self.kv_storage_width)
+
+    def write_dfly_c8_cache(self, slots, payload, rope, scales) -> None:
+        """Reuse the target C8 packer for the draft's private scratch rows."""
+        assert self.dfly_c8_cache is not None
+        self.ops.write_c8_rows(self.dfly_c8_cache, slots, payload, rope, scales)
 
     def _project_query(self, hidden_states, q_a=None):
         if q_a is None:
@@ -618,6 +634,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
 
     def _write_cache_rows(self, cache, meta, hidden, kv_c, k_pe, positions, num_tokens, *, full_graph):
         slots = meta.slot_mapping[:num_tokens]
+        draft_cache = self.dfly_c8_cache
         use_fused_write = (
             self.fuse_c8_write
             and cache.device.type == "npu"
@@ -652,6 +669,10 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 keys = (native_rms_norm(keys, norm) if is_decode_batch(meta) else norm(keys)).bfloat16()
         if use_fused_write:
             payload, scales = self._quantize_c8(kv_c[:num_tokens])
+            if draft_cache is not None:
+                for start in range(0, num_tokens, MAX_FUSED_C8_WRITE_TOKENS):
+                    rows = slice(start, start + MAX_FUSED_C8_WRITE_TOKENS)
+                    self.write_dfly_c8_cache(slots[rows], payload[rows], k_pe[rows], scales[rows])
             if index_norm is not None:
                 return self.ops.write_c8_rows(
                     cache,
@@ -679,6 +700,8 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         else:
             kv = self._pack_kv(kv_c[:num_tokens], k_pe[:num_tokens])
             write_packed_cache_rows(cache, slots, kv, keys, positions)
+            if draft_cache is not None:
+                write_packed_cache_rows(draft_cache, slots, kv, None, None)
         return keys
 
     def _gather_attention_rows(self, cache, block_table, block_size, positions, *, mask_padding=False):

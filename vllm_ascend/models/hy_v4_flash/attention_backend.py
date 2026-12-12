@@ -132,7 +132,13 @@ class FlashAttentionBackend(CacheOnlyAttentionBackend):
             name: spec for group in config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
         }
         validate_packed_cache_layout(config, specs)
-        return allocate_kv_cache(config, device, KVCacheLayout.LBHNC, allocate=allocate)
+        caches = allocate_kv_cache(config, device, KVCacheLayout.LBHNC, allocate=allocate)
+        compilation = getattr(vllm_config, "compilation_config", None)
+        layers = getattr(compilation, "static_forward_context", {})
+        for name, cache in caches.items():
+            if (allocate_draft_cache := getattr(layers.get(name), "allocate_dfly_c8_cache", None)) is not None:
+                allocate_draft_cache(cache, allocate)
+        return caches
 
     @staticmethod
     def reshape_kv_cache(raw_cache, spec, num_blocks):
