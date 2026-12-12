@@ -464,6 +464,11 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         rows = PREFILL_ROWS[world]
         lengths, computed, flags = [8, 8], [4, 8], [True, True]
         local_lengths = [8 // (2 * world)] * 4
+    elif scenario == "compact_prefix_hit":
+        # Four cached tokens, then eight scheduled. Replay retains positions 8..11.
+        rows = [[0, 3], [1, 2]]
+        lengths, computed, flags = [4], [8], [True]
+        local_lengths = [1, 1]
     elif scenario == "mixed":
         decode_length = 1 if decode_sharded else 6
         rows = [
