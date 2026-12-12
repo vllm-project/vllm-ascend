@@ -1,0 +1,7 @@
+pr: 23851
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an EZ1001 runtime crash in AscendDSAImpl._wo_a_bmm when a
+      single-group unquantized 3D wo_a weight is stored in internal FRACTAL_NZ
+      format (5D storage) by guarding the small-M 2D matmul fast path.
