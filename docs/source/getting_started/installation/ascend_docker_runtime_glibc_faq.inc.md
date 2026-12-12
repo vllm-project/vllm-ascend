@@ -1,0 +1,9 @@
+**Symptom:** The container exits during startup with a message that a required Glibc version is not found, for example `version 'GLIBC_2.xx' not found`.
+
+**Cause:** Ascend Docker Runtime mounts the host driver libraries into the container. On products with Unified Bus (UB), it also mounts the UB driver files listed in `ub_driver.list`, and those files depend on the host GLIBC version. When the host GLIBC is newer than the GLIBC in the container image, the mounted files need symbols that the image does not provide, so the container fails to start. `ASCEND_UB_DRV_MOUNT` defaults to `True` (or unset): on Atlas 850E, Atlas 850, Atlas 650E, Atlas 650, and Atlas 950 SuperPoD products, Ascend Docker Runtime mounts the UnifiedBus driver files.
+
+**Resolution:** Use one of the following workarounds when the mounted files require a newer GLIBC than the image provides:
+
+1. **Lower the host GLIBC version.** On the bare-metal host, use a GLIBC version that is no higher than the GLIBC version in the container image, then start the container again. This changes the host environment, so apply it only when the host OS can be selected or reinstalled accordingly.
+
+2. **Stop mounting the UB driver files and install them in the container.** Add `-e ASCEND_UB_DRV_MOUNT=False` to the `docker run` command. Ascend Docker Runtime then does not mount the UB driver files, so they no longer depend on the host GLIBC. Install the UnifiedBus driver user-space package (UMDK) inside the container as described in [Container base image UMDK installation guide](https://www.hiascend.com/document/detail/zh/mindcluster/latest/clustersched/dlug/docs/zh/scheduling/07_references/02_common_operations.md#%E5%AE%B9%E5%99%A8%E5%9F%BA%E7%A1%80%E9%95%9C%E5%83%8F%E9%9B%86%E6%88%90umdk%E5%AE%89%E8%A3%85%E6%8C%87%E5%AF%BC). The UMDK package is currently available for `aarch64` only.

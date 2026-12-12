@@ -14,6 +14,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
@@ -833,6 +834,23 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
 @pytest.mark.parametrize("override", [None, 7])
 def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
     groups = _groups()
+    layer = "model.layers.48.self_attn.attn"
+    attention = dict(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+    if vllm_version_is("0.34.0"):
+        sliding = SlidingWindowSpec(**attention, sliding_window=1024)
+        draft = KVCacheGroupSpec([layer], sliding, is_eagle_group=True)
+        target = KVCacheGroupSpec([layer], sliding)
+    else:
+        from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, SlidingWindowManager
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+        spec = AttentionSpec(**attention)
+        draft = KVCacheGroup.from_layers({layer: DFlashSlidingWindowManager.layer_config(spec, sliding_window=1024)})
+        target = KVCacheGroup.from_layers({layer: SlidingWindowManager.layer_config(spec, sliding_window=1024)})
+
+    with pytest.raises(ValueError, match="unsupported"):
+        build_qwen4_kv_cache_layout([*groups, target], num_blocks=3)
+    groups.append(draft)
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp")),
@@ -849,6 +867,7 @@ def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
     expected = get_qwen4_exp_kv_cache_config(config, groups, 3 * pool_bytes)
     assert result.num_blocks == expected_blocks
     assert result.kv_cache_tensors == expected.kv_cache_tensors
+    assert any(tensor.layers == [layer] for tensor in result.kv_cache_tensors)
 
 
 def test_layout_sizes_slots_for_pp_aggregated_state_owners() -> None:
@@ -911,7 +930,7 @@ def _qsa_page_test_config(manager_block_size, *, user_specified_block_size=False
             is_mm_prefix_lm=False,
             rswa_window=None,
         ),
-        attention_config=SimpleNamespace(),
+        attention_config=SimpleNamespace(hisparse_config=None),
         kernel_config=SimpleNamespace(enable_jit_warmup=False),
         compilation_config=SimpleNamespace(
             static_forward_context={},
@@ -1002,6 +1021,17 @@ def test_qsa_raw_cache_binds_keys_and_rope_positions(monkeypatch):
     positions = torch.tensor([2**40, 2**40 + 1, 2**40 + 2], dtype=torch.int64)
     raw_layer.rope_position_cache[2, 7, 0] = positions
     torch.testing.assert_close(raw_layer.rope_position_cache[2, 7, 0], positions)
+
+
+@pytest.mark.parametrize("manager_block_size", [512, 1024])
+def test_qsa_hisparse_can_negotiate_source_pages_with_large_indexer_pages(manager_block_size):
+    from vllm.v1.worker.utils import select_common_block_size
+
+    from vllm_ascend.models.qwen4_exp import hisparse, qsa
+
+    backends = [hisparse.AscendQSAHiSparseBackend, qsa.AscendQSACompressedKeyBackend]
+    assert select_common_block_size(manager_block_size, backends) == qsa.GBSA_PAGE_SIZE
+    assert select_common_block_size(manager_block_size, backends[1:]) == qsa.QSA_INDEXER_KERNEL_BLOCK_SIZE
 
 
 @pytest.mark.parametrize(

@@ -25,10 +25,12 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+    infer_cacheable_group_ids,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_bytes,
     get_block_hashes,
-    infer_cacheable_group_ids,
 )
 from vllm_ascend.utils import vllm_version_is
 
@@ -263,18 +265,25 @@ class AscendStoreCoordinator:
         cached_block_pool: ExternalCachedBlockPool,
         *,
         hbm_hit_tokens: int,
+        apply_eagle: bool = True,
     ) -> int:
         """Find a partial hit given the original prompt length."""
         core_hashes = _HBMPrefixBlockHashes(block_hashes, hbm_hit_tokens // self.hash_block_size)
         lookahead_tokens = self.num_hash_lookahead_tokens
         lookup_length = max(0, token_len - lookahead_tokens) if lookahead_tokens else token_len
-        _, hit = self.find_longest_cache_hit(core_hashes, self.align_lookup_length(lookup_length), cached_block_pool)
+        _, hit = self.find_longest_cache_hit(
+            core_hashes,
+            self.align_lookup_length(lookup_length),
+            cached_block_pool,
+            apply_eagle=apply_eagle,
+        )
         if not lookahead_tokens and hit >= token_len:
             # Leave the last token for recomputation at a recoverable boundary.
             _, hit = self.find_longest_cache_hit(
                 core_hashes,
                 self.align_lookup_length(token_len - 1),
                 cached_block_pool,
+                apply_eagle=apply_eagle,
             )
         return hit
 

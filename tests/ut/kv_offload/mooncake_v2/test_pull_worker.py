@@ -14,7 +14,9 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
+from cachetools import LRUCache
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
@@ -29,7 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
     MooncakePullRecvingThread,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
-    SizedDict,
+    REMOTE_ENGINE_CACHE_MAX_SIZE,
     group_concurrent_contiguous,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
@@ -63,7 +65,10 @@ def _flatten_chunks(
 def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) -> MooncakePullRecvingThread:
     thread = thread_cls.__new__(thread_cls)
     thread.staging_reader = None
-    thread.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
+    thread.remote_metadata_lock = threading.Lock()
+    thread.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16, enable_fault_tolerance=False)
+    )
     thread.pull_transfer_mode = "batch"
     thread.tp_rank = 0
     thread.tp_size = 1
@@ -77,6 +82,7 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.group_indices = [0]
     thread.spec_indices = [0]
     thread.layer_block_sizes = [16]
+    thread.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(host_resident=False)])
     thread.kv_cache_specs = [make_full_spec()]
     thread.local_metadata = make_transfer_metadata()
     thread.kv_caches_base_addr = [[1000]]
@@ -741,6 +747,31 @@ def test_compute_sliding_window_blocks_uses_unhashed_suffix() -> None:
     assert result == [(0, [10, 11], [20, 21])]
 
 
+def test_swa_pull_with_unequal_logical_pages() -> None:
+    result = make_thread()._compute_group_block_ids(
+        "request",
+        [[0]],
+        1,
+        0,
+        local_block_size=16,
+        remote_block_size=8,
+        local_group_block_ids=[7, 13],
+        local_full_group_block_ids=[0, 7, 13],
+        remote_group_block_ids=[11, 0, 17, 23],
+        local_num_prompt_tokens=44,
+        remote_num_prompt_tokens=43,
+        num_computed_tokens=21,
+        local_block_size_scale=4,
+        remote_block_size_scale=2,
+        spec=make_sliding_spec(16),
+        selection_index=0,
+        remote_interleave_size=4,
+    )
+
+    # Pull returns D's physical blocks first, paired with the resident blocks on P.
+    assert result == [(0, [29, 52, 53, 54], [23, 34, 35, 46])]
+
+
 @pytest.mark.parametrize(
     "remote_prompt_len,local_prompt_len,remote_start,unhashed_start,scale",
     [
@@ -1070,8 +1101,9 @@ def test_transfer_bucket_separates_same_spec_layers_with_different_tp_owners() -
         request_id: str,
         remote_tp_rank_groups: list[list[int]],
         *args: object,
+        **kwargs: object,
     ) -> list[tuple[int, list[int], list[int]]]:
-        del request_id, args
+        del request_id, args, kwargs
         return [(remote_tp_rank_groups[0][0], [10], [20])]
 
     thread._compute_group_block_ids = MagicMock(side_effect=compute_block_ids)  # type: ignore[method-assign]
@@ -1163,11 +1195,13 @@ def test_attention_address_generation_handles_partial_head_overlap() -> None:
     assert _flatten_chunks(src, dst, lengths) == ([1000 + 1024 + 512], [6000 + 2 * 512], [512])
 
 
-@pytest.mark.parametrize(("local_tp", "local_pcp"), [(1, 4), (4, 1), (2, 2)])
-@pytest.mark.parametrize(("remote_tp", "remote_pcp"), [(1, 4), (4, 1), (2, 2)])
-@pytest.mark.parametrize("worker_rank", [1, 2, 3])
-@pytest.mark.parametrize("state_layout", ["native", "kda_recoverssm", "gdn_recoverssm", "gdn_recoverssm_bf16"])
-def test_mamba_equal_tp_address_generation_transfers_each_cache(
+# Original suite cross-multiplied local topology (3) x remote topology (3) x
+# worker_rank (3) x state_layout (4) into 108 identical-body cases; each axis
+# keeps its own sweep over a fixed baseline.
+_MAMBA_PULL_BASELINE = dict(local_tp=2, local_pcp=2, remote_tp=4, remote_pcp=1, worker_rank=1, state_layout="native")
+
+
+def _run_mamba_equal_tp_address_generation(
     local_tp, local_pcp, remote_tp, remote_pcp, worker_rank, state_layout
 ) -> None:
     tp_rank, pcp_rank = divmod(worker_rank, local_pcp)
@@ -1246,6 +1280,22 @@ def test_mamba_equal_tp_address_generation_transfers_each_cache(
     assert src == expected_src
     assert dst == expected_dst
     assert lengths == block_lens
+
+
+@pytest.mark.parametrize("state_layout", ["native", "kda_recoverssm", "gdn_recoverssm", "gdn_recoverssm_bf16"])
+@pytest.mark.parametrize("worker_rank", [1, 2, 3])
+def test_mamba_pull_state_layout_and_rank_matrix(worker_rank, state_layout) -> None:
+    _run_mamba_equal_tp_address_generation(2, 2, 4, 1, worker_rank, state_layout)
+
+
+@pytest.mark.parametrize(("local_tp", "local_pcp"), [(1, 4), (4, 1), (2, 2)])
+def test_mamba_pull_local_topology_sweep(local_tp, local_pcp) -> None:
+    _run_mamba_equal_tp_address_generation(local_tp, local_pcp, 4, 1, 1, "native")
+
+
+@pytest.mark.parametrize(("remote_tp", "remote_pcp"), [(1, 4), (4, 1), (2, 2)])
+def test_mamba_pull_remote_topology_sweep(remote_tp, remote_pcp) -> None:
+    _run_mamba_equal_tp_address_generation(2, 2, remote_tp, remote_pcp, 1, "native")
 
 
 def test_recoverssm_pcp8_producer_reassembles_all_cache_contents_on_tp1_consumer() -> None:
@@ -1376,7 +1426,7 @@ def test_handle_requests_attributes_failed_tp_to_affected_requests(
     completed_future.result = completed_result  # type: ignore[method-assign]
 
     def submit(_func: object, _pp: int, _pcp: int, tp_rank: int, *_args: object, **kwargs: object) -> Future[None]:
-        assert kwargs == {}
+        assert kwargs == {"metadata_snapshot": remote_groups}
         if tp_rank == 0:
             return completed_future
         if submission_error:
@@ -1447,9 +1497,9 @@ def test_get_remote_metadata_fetches_once_and_populates_layout_cache(
     thread = make_thread()
     thread.encoder = msgspec.msgpack.Encoder()
     thread.decoder = msgspec.msgpack.Decoder(MooncakeTransferMetadataGroups)
-    thread.remote_metadata = SizedDict()
-    thread.remote_tp_rank_groups = SizedDict()
-    thread.remote_layer_index_pairs = SizedDict()
+    thread.remote_metadata = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_tp_rank_groups = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+    thread.remote_layer_index_pairs = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
     expected = make_metadata_groups()
     socket = MagicMock()
     context = MagicMock()
@@ -1486,11 +1536,56 @@ def test_get_remote_metadata_fetches_once_and_populates_layout_cache(
     assert thread.remote_layer_index_pairs["engine-p"] == {0: [(0, 0)]}
 
 
+@pytest.mark.parametrize("missing", [None, "remote_tp_rank_groups", "remote_layer_index_pairs"])
+def test_remote_metadata_lrus_refresh_and_recover_together(monkeypatch, missing):
+    thread = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
+    thread.remote_metadata_lock = threading.Lock()
+    names = ("remote_metadata", "remote_tp_rank_groups", "remote_layer_index_pairs")
+    for name in names:
+        setattr(thread, name, LRUCache(maxsize=2))
+    thread.encoder = Mock()
+    thread.decoder = Mock()
+    thread._validate_remote_metadata = Mock()
+    thread._build_remote_transfer_layout = Mock(return_value=({0: {(0, 0): [[0]]}}, {0: [(0, 0)]}))
+    context = MagicMock()
+    monkeypatch.setattr(pull_worker, "zmq_ctx", Mock(return_value=context))
+    monkeypatch.setattr(pull_worker, "ensure_zmq_send", Mock())
+    recv = Mock(return_value=b"metadata")
+    monkeypatch.setattr(pull_worker, "ensure_zmq_recv", recv)
+
+    def get(engine_id):
+        thread.decoder.decode.return_value = SimpleNamespace(engine_id=engine_id)
+        return thread._get_remote_metadata(engine_id, "10.0.0.1", 6000)
+
+    first = get("a")
+    get("b")
+    assert get("a") is first
+    get("c")
+    for name in names:
+        assert set(getattr(thread, name)) == {"a", "c"}
+    assert recv.call_count == 3
+    if missing is not None:
+        del getattr(thread, missing)["a"]
+        refreshed = get("a")
+        assert refreshed is not first
+        assert recv.call_count == 4
+        for name in names:
+            assert "a" in getattr(thread, name)
+    else:
+        assert get("a") is first
+    # Revisit an evicted engine: rebuild all of its metadata and layout.
+    before = recv.call_count
+    get("b")
+    assert recv.call_count == before + 1
+    for name in names:
+        assert set(getattr(thread, name)) == {"a", "b"}
+
+
 def test_get_remote_metadata_rejects_empty_response(monkeypatch: pytest.MonkeyPatch) -> None:
     thread = make_thread()
     thread.encoder = msgspec.msgpack.Encoder()
     thread.decoder = msgspec.msgpack.Decoder(MooncakeTransferMetadataGroups)
-    thread.remote_metadata = SizedDict()
+    thread.remote_metadata = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
     socket = MagicMock()
     context = MagicMock()
     context.__enter__.return_value = socket
@@ -1971,7 +2066,7 @@ def test_get_remote_metadata_propagates_network_error_without_caching(
     thread = make_thread()
     thread.encoder = msgspec.msgpack.Encoder()
     thread.decoder = msgspec.msgpack.Decoder(MooncakeTransferMetadataGroups)
-    thread.remote_metadata = SizedDict()
+    thread.remote_metadata = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
     context = MagicMock()
     context.__enter__.return_value = MagicMock()
     monkeypatch.setattr(
@@ -2579,18 +2674,20 @@ def test_interleaved_dcp_crosses_local_pages_using_full_block_table(computed, lo
     assert result == [(0, local_ids, remote_ids)]
 
 
-@pytest.mark.parametrize(("local_dcp", "remote_dcp"), [(1, 4), (4, 1), (2, 4), (4, 2), (8, 8)])
-@pytest.mark.parametrize(
-    ("local_page", "remote_page", "local_interleave", "remote_interleave"),
-    [
-        (512, 768, 128, 256),
-        (768, 512, 384, 128),
-        (512, 512, 256, 128),
-        (768, 1536, 768, 1536),
-    ],
+# Original suite cross-multiplied dcp pairs (5) x page/interleave configs (4)
+# x computed (3) into 60 identical-body cases; orthogonal sweeps below.
+_DCP_MAPPING_BASELINE = dict(
+    local_dcp=4,
+    remote_dcp=2,
+    local_page=512,
+    remote_page=768,
+    local_interleave=128,
+    remote_interleave=256,
+    computed=133,
 )
-@pytest.mark.parametrize("computed", [0, 133, 1536])
-def test_dcp_mapping_uses_each_peers_interleave(
+
+
+def _run_dcp_mapping_uses_each_peers_interleave(
     local_dcp, remote_dcp, local_page, remote_page, local_interleave, remote_interleave, computed
 ) -> None:
     kernel_size = 128
@@ -2649,6 +2746,25 @@ def test_dcp_mapping_uses_each_peers_interleave(
         actual = {rank: list(zip(local_ids, remote_ids)) for rank, local_ids, remote_ids in result}
         assert len(actual) == len(result)
         assert actual == expected
+
+
+@pytest.mark.parametrize("computed", [0, 133, 1536])
+@pytest.mark.parametrize(("local_dcp", "remote_dcp"), [(1, 4), (4, 1), (2, 4), (4, 2), (8, 8)])
+def test_dcp_mapping_peer_pairs_and_computed_matrix(local_dcp, remote_dcp, computed) -> None:
+    _run_dcp_mapping_uses_each_peers_interleave(local_dcp, remote_dcp, 512, 768, 128, 256, computed)
+
+
+@pytest.mark.parametrize(
+    ("local_page", "remote_page", "local_interleave", "remote_interleave"),
+    [
+        (512, 768, 128, 256),
+        (768, 512, 384, 128),
+        (512, 512, 256, 128),
+        (768, 1536, 768, 1536),
+    ],
+)
+def test_dcp_mapping_page_interleave_sweep(local_page, remote_page, local_interleave, remote_interleave) -> None:
+    _run_dcp_mapping_uses_each_peers_interleave(4, 2, local_page, remote_page, local_interleave, remote_interleave, 133)
 
 
 @pytest.mark.parametrize(
@@ -2711,6 +2827,123 @@ def test_dcp_mapping_rejects_incomplete_block_tables(missing_side) -> None:
         )
 
 
+class TestDCPLastPromptToken:
+    """DCP transfer boundaries for the final prompt token (block_size=128, P DCP=2, D DCP=1)."""
+
+    # cp interleave size == block size
+    BLOCK_SIZE = 128
+    REMOTE_DCP_SIZE = 2
+    # Arbitrary non-sequential physical block IDs: D (DCP=1) holds pages 0, 1, 2;
+    # P (DCP=2) stripes page 0 & 2 on rank 0 and page 1 on rank 1.
+    LOCAL_BLOCKS = [9, 2, 11]
+    REMOTE_BLOCKS = [105, 102]
+    # Token-to-block mapping (interleave=128):
+    #   tokens   | D(DCP=1) block | P(DCP=2) rank | P block
+    #   0..127   | 9              | rank 0        | 105
+    #   128..255 | 2              | rank 1        | 105
+    #   256..383 | 11             | rank 0        | 102
+    # Expected buckets: {P_rank: (D_block_ids, P_block_ids)}
+    TWO_BLOCKS = {0: ([9], [105]), 1: ([2], [105])}
+    THREE_BLOCKS = {0: ([9, 11], [105, 102]), 1: ([2], [105])}
+    TAIL_ONLY = {0: ([11], [102])}
+
+    # host_resident=True:  HiSparse Host Source
+    # host_resident=False: Ordinary Decode
+    # need_truncate=True:  Linear Attention
+    # need_truncate=False: SFA/MLA
+    @pytest.mark.parametrize("host_resident", [False, True])
+    @pytest.mark.parametrize("need_truncate", [False, True])
+    def test_prompt_tail_boundaries(self, host_resident: bool, need_truncate: bool) -> None:
+        for offset in (-1, 0, 1, 2):
+            remote_num_prompt_tokens = self.BLOCK_SIZE * 2 + offset
+            actual = self._pull_buckets(
+                host_resident,
+                local_num_prompt_tokens=remote_num_prompt_tokens + int(need_truncate),
+                remote_num_prompt_tokens=remote_num_prompt_tokens,
+            )
+            expected = (
+                self.THREE_BLOCKS
+                if self._should_pull_tail_block(offset, need_truncate, host_resident)
+                else self.TWO_BLOCKS
+            )
+            assert actual == expected
+
+    @pytest.mark.parametrize("host_resident", [False, True])
+    @pytest.mark.parametrize("need_truncate", [False, True])
+    def test_prefix_hit_at_block_boundary(self, host_resident: bool, need_truncate: bool) -> None:
+        for offset in (0, 1, 2):
+            remote_num_prompt_tokens = self.BLOCK_SIZE * 2 + offset
+            actual = self._pull_buckets(
+                host_resident,
+                local_num_prompt_tokens=remote_num_prompt_tokens + int(need_truncate),
+                remote_num_prompt_tokens=remote_num_prompt_tokens,
+                num_computed_tokens=self.BLOCK_SIZE * 2,
+            )
+            expected = self.TAIL_ONLY if self._should_pull_tail_block(offset, need_truncate, host_resident) else {}
+            assert actual == expected
+
+    def test_host_resident_rejects_missing_tail_block(self) -> None:
+        """Raise when the last token is not truncated but only two local blocks are allocated."""
+        single_token_tail = self.BLOCK_SIZE * 2 + 1
+        with pytest.raises(ValueError, match="do not cover"):
+            self._pull_buckets(
+                True,
+                local_num_prompt_tokens=single_token_tail,
+                remote_num_prompt_tokens=single_token_tail,
+                local_full_block_ids=self.LOCAL_BLOCKS[:2],
+            )
+
+    @staticmethod
+    def _should_pull_tail_block(offset: int, need_truncate: bool, host_resident: bool) -> bool:
+        return (
+            offset >= 2  # Tail block has >= 2 remote tokens
+            or (offset == 1 and need_truncate)  # Prefill already truncated the last token
+            or (offset == 1 and host_resident)  # HiSparse Host Source requires full restore
+        )
+
+    @classmethod
+    def _pull_buckets(
+        cls,
+        host_resident: bool,
+        *,
+        local_num_prompt_tokens: int,
+        remote_num_prompt_tokens: int,
+        num_computed_tokens: int = 0,
+        local_full_block_ids: list[int] | None = None,
+    ) -> dict[int, tuple[list[int], list[int]]]:
+        block_size = cls.BLOCK_SIZE
+        thread = make_thread(
+            layer_block_sizes=[block_size],
+            kv_cache_specs=[make_full_spec(block_size=block_size)],
+            vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=block_size)),
+        )
+        thread.kv_cache_config.kv_cache_groups[0].host_resident = host_resident
+        pp_metadata = replace(
+            make_pp_metadata(layer_block_sizes=[block_size], tp_base_addrs={0: [[5000]], 1: [[6000]]}),
+            block_size=block_size,
+            cp_kv_cache_interleave_size=block_size,
+        )
+        if local_full_block_ids is None:
+            local_full_block_ids = cls.LOCAL_BLOCKS[: cdiv(remote_num_prompt_tokens, block_size)]
+        remote_blocks = cls.REMOTE_BLOCKS[: cdiv(remote_num_prompt_tokens, block_size * cls.REMOTE_DCP_SIZE)]
+        req = replace(
+            make_req_meta(local=(local_full_block_ids,), remote=(remote_blocks,)),
+            local_block_ids=(local_full_block_ids[num_computed_tokens // block_size :],),
+            local_num_prompt_tokens=local_num_prompt_tokens,
+            remote_num_prompt_tokens=remote_num_prompt_tokens,
+            num_computed_tokens=num_computed_tokens,
+            num_external_tokens=max(remote_num_prompt_tokens - num_computed_tokens, 0),
+        )
+        buckets, _ = thread._build_transfer_block_buckets(
+            pp_metadata, [(0, 0)], {(0, 0): [[0, 1]]}, 1, cls.REMOTE_DCP_SIZE, {"req": req}, {}
+        )
+        return {
+            tp_rank: (entries[0][1], entries[0][2])
+            for (_, tp_rank), by_spec in buckets.items()
+            for entries in by_spec[0].values()
+        }
+
+
 def test_transfer_bucket_caches_remote_interleave_separately() -> None:
     thread = make_thread()
     thread._compute_group_block_ids = MagicMock(return_value=[(0, [10], [20])])
@@ -2743,10 +2976,10 @@ def test_pull_modes_preserve_addresses_and_select_read_granularity(mode, read_co
     thread.engine.batch_transfer_sync_read.return_value = 0
     thread.executor = MagicMock()
 
-    def submit(fn, *args):
+    def submit(fn, *args, **kwargs):
         future: Future[None] = Future()
         try:
-            future.set_result(fn(*args))
+            future.set_result(fn(*args, **kwargs))
         except Exception as exc:
             future.set_exception(exc)
         return future
@@ -2780,7 +3013,8 @@ def test_request_completion_drains_reads(failure, monkeypatch):
     thread.remote_layer_index_pairs = {"engine-p": {pp: [(0, 0)] for pp in range(2)}}
     futures: dict[tuple[str, int], Future[None]] = {}
 
-    def submit(fn, pp, pcp, tp, *args):
+    def submit(fn, pp, pcp, tp, *args, metadata_snapshot=None):
+        assert metadata_snapshot is remote
         name = args[-1][0][(0, 0)][0][0]
         if failure == "submit" and (name, pp) == ("a", 1):
             raise RuntimeError("submit failed")

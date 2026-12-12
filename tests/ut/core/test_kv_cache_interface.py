@@ -27,12 +27,19 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
     declared_kwarg,
     get_kv_cache_compression_ratio,
+    may_override_num_blocks,
     register_ascend_kv_cache_specs,
     resolve_bounded_replay,
     supports_bounded_replay,
     supports_component_major_mla_pd,
 )
 from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize("override,expected", [(None, 128), (32, 32)])
+def test_may_override_num_blocks(override, expected):
+    config = SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=override))
+    assert may_override_num_blocks(config, 128) == expected
 
 
 def _mla_spec():
