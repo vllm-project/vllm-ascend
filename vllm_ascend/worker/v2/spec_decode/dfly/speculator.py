@@ -19,7 +19,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_kv_cache_pool_bytes_per_block
+from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
@@ -31,6 +31,21 @@ from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSampl
 from .aclgraph import DFlyAclGraphManager
 
 logger = init_logger_ascend(__name__)
+
+
+def _get_kv_cache_pool_bytes_per_block(vllm_config, kv_cache_groups) -> int | None:
+    """Read the planner's block cost when the upstream builder API exposes it."""
+    try:
+        from vllm.v1.core import kv_cache_planning
+        from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
+    except ImportError:
+        return None
+
+    get_pool_bytes = getattr(kv_cache_planning, "_pool_bytes_per_block_from_builder", None)
+    if not callable(get_pool_bytes):
+        return None
+    builder = get_kv_cache_config_builder(vllm_config)
+    return get_pool_bytes(builder, vllm_config, kv_cache_groups)
 
 
 PREPARE_BLOCK = 256
@@ -296,7 +311,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
             )
             return available_memory, 0
 
-        bytes_per_block = get_kv_cache_pool_bytes_per_block(self.vllm_config, kv_cache_groups)
+        bytes_per_block = _get_kv_cache_pool_bytes_per_block(self.vllm_config, kv_cache_groups)
         extra_page_bytes = sum(specs[source.layer_name].block_size * source.kv_storage_width for source in sources)
         if bytes_per_block is None or bytes_per_block <= 0 or extra_page_bytes <= 0:
             logger.warning_once(
