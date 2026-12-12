@@ -7,6 +7,14 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
+# Reference accuracy criteria (docs/source/developer_guide/contribution/triton_operators.md)
+FP32_RTOL, FP32_ATOL = 2**-10, 2**-16
+BETA_TOLERANCES = {
+    torch.float32: (FP32_RTOL, FP32_ATOL),
+    torch.float16: (2**-9, 2**-9),
+    torch.bfloat16: (1e-2, 1e-2),
+}
+
 
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
@@ -81,20 +89,22 @@ def test_fused_gdn_gating_non_contiguous_and_shapes(num_tokens: int, num_heads: 
         ref_g, ref_beta = fused_gdn_gating_pytorch(
             A_log=A_log, a=a_nc.contiguous(), b=b_nc.contiguous(), dt_bias=dt_bias
         )
-        tol = 1e-2 if dtype in (torch.bfloat16, torch.float16) else 1e-4
-        torch.testing.assert_close(tri_g.cpu(), ref_g.cpu(), rtol=tol, atol=tol)
-        torch.testing.assert_close(tri_beta.float().cpu(), ref_beta.float().cpu(), rtol=tol, atol=tol)
+        beta_rtol, beta_atol = BETA_TOLERANCES[dtype]
+        torch.testing.assert_close(tri_g.cpu(), ref_g.cpu(), rtol=FP32_RTOL, atol=FP32_ATOL)
+        torch.testing.assert_close(tri_beta.float().cpu(), ref_beta.float().cpu(), rtol=beta_rtol, atol=beta_atol)
 
     # 2. Inner-strided transposed views (stride(-1) != 1 when num_tokens > 1 and num_heads > 1)
     if num_tokens > 0:
         a_t = torch.randn(num_heads, num_tokens, dtype=dtype, device=device).t()
         b_t = torch.randn(num_heads, num_tokens, dtype=dtype, device=device).t()
         tri_g_t, tri_beta_t = fused_gdn_gating_patch(A_log=A_log, a=a_t, b=b_t, dt_bias=dt_bias)
+        assert tri_g_t.dtype == torch.float32 and tri_beta_t.dtype == dtype
         ref_g_t, ref_beta_t = fused_gdn_gating_pytorch(
             A_log=A_log, a=a_t.contiguous(), b=b_t.contiguous(), dt_bias=dt_bias
         )
-        torch.testing.assert_close(tri_g_t.cpu(), ref_g_t.cpu(), rtol=tol, atol=tol)
-        torch.testing.assert_close(tri_beta_t.float().cpu(), ref_beta_t.float().cpu(), rtol=tol, atol=tol)
+        beta_rtol, beta_atol = BETA_TOLERANCES[dtype]
+        torch.testing.assert_close(tri_g_t.cpu(), ref_g_t.cpu(), rtol=FP32_RTOL, atol=FP32_ATOL)
+        torch.testing.assert_close(tri_beta_t.float().cpu(), ref_beta_t.float().cpu(), rtol=beta_rtol, atol=beta_atol)
 
 
 @pytest.mark.skipif(
@@ -125,8 +135,9 @@ def test_fused_gdn_gating_npu_graph_replay():
     torch.npu.synchronize()
 
     ref_g, ref_beta = fused_gdn_gating_pytorch(A_log=A_log, a=a_buf, b=b_buf, dt_bias=dt_bias)
-    torch.testing.assert_close(g_out.cpu(), ref_g.cpu(), rtol=1e-2, atol=1e-2)
-    torch.testing.assert_close(beta_out.float().cpu(), ref_beta.float().cpu(), rtol=1e-2, atol=1e-2)
+    beta_rtol, beta_atol = BETA_TOLERANCES[torch.bfloat16]
+    torch.testing.assert_close(g_out.cpu(), ref_g.cpu(), rtol=FP32_RTOL, atol=FP32_ATOL)
+    torch.testing.assert_close(beta_out.float().cpu(), ref_beta.float().cpu(), rtol=beta_rtol, atol=beta_atol)
 
 
 @pytest.mark.skipif(
