@@ -74,6 +74,7 @@ from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
+    StepMetadataFinalizers,
     requires_contiguous_pa_kv_cache,
     supports_strided_mla_cache,
     use_component_major_mla_pd_layout,
@@ -455,10 +456,9 @@ def build_attn_metadata(
             cp_kv_cache_interleave_size=parallel_config.cp_kv_cache_interleave_size,
         )
 
-    # Upstream speculative-decoding callers do not provide Ascend's separate
-    # scheduled-token and padded-input-token counts. Without these fields,
-    # ``num_tokens`` is the only available count and correctly serves as both
-    # the actual token count and the model input token count.
+    # Keep the caller's live count distinct from the row count used by builders.
+    # Upstream draft callers may only supply the latter.
+    num_mapped_tokens = num_actual_tokens
     if num_actual_tokens is None:
         num_actual_tokens = num_tokens
     if num_input_tokens is None:
@@ -472,6 +472,7 @@ def build_attn_metadata(
 
     attn_metadata: dict[str, Any] = {}
     step_metadata_builders: list[tuple[list[str], Any]] = []
+    step_finalizers = StepMetadataFinalizers()
     # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[Hashable, Any] = {}
@@ -532,6 +533,7 @@ def build_attn_metadata(
             is_prefilling,
         )
         common_attn_metadata = AscendCommonAttentionMetadata(
+            step_finalizers=step_finalizers,
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens_cpu=seq_lens_cpu,
@@ -540,6 +542,7 @@ def build_attn_metadata(
             num_reqs=num_reqs,
             num_computed_tokens_cpu=num_computed_tokens_cpu,
             num_actual_tokens=num_actual_tokens,
+            num_mapped_tokens=num_mapped_tokens,
             max_query_len=max_query_len,
             block_table_tensor=block_table,
             slot_mapping=slot_mapping,
@@ -578,8 +581,7 @@ def build_attn_metadata(
             layer_common = common_attn_metadata
             if is_qsa_indexer and num_reqs > num_actual_reqs:
                 # FULL graph padding appends dummy request boundaries to the
-                # shared query_start_loc, while QSA reads the CPU tail as its
-                # mapped-token count. Expose only the live request boundaries.
+                # device view. Keep only live boundaries in the indexer's CPU view.
                 layer_common = layer_common.replace(
                     query_start_loc_cpu=layer_common.query_start_loc_cpu[: num_actual_reqs + 1],
                 )
@@ -590,8 +592,7 @@ def build_attn_metadata(
                     layer_common = layer_common.replace(graph_pad_size=num_input_tokens)
                 elif full_graph_mode and num_input_tokens > num_actual_tokens:
                     # QSA sizes LI and GBSA tiling buffers from num_actual_tokens.
-                    # Replay needs the captured row count. The indexer's CPU
-                    # query boundary still marks the end of the live rows.
+                    # Replay needs the captured row count; the mapped count stays live.
                     layer_common = layer_common.replace(num_actual_tokens=num_input_tokens)
             metadata_variants = [(attn_group.layer_names, layer_common)]
             if is_sfa_builder and draft_layer_names:
@@ -679,6 +680,8 @@ def build_attn_metadata(
         flush_swa_groups(flashmla_swa_groups)
     if pre_step_metadata_callback is not None:
         pre_step_metadata_callback(attn_metadata)
+    # Step preparation can consume outputs queued by a different cache group.
+    step_finalizers.finalize()
     if step_metadata_builders:
         rows = min(num_actual_tokens, int(query_start_loc_cpu[num_actual_reqs]))
         prepared_metadata_ids: set[int] = set()
