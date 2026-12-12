@@ -73,6 +73,9 @@ class TestCaMem(PytestBase):
         gc.collect()
         torch.npu.synchronize()
         allocator.release_pools()
+        # All callbacks must finish before monkeypatch restores the previous map.
+        assert not allocator.pointer_to_data
+        assert not allocator._trimmed_handles
 
     @pytest.mark.parametrize(
         "handle",
@@ -228,17 +231,24 @@ class TestCaMem(PytestBase):
         assert kv_cache.numel() == 32 << 20
 
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
-    def test_trim_releases_idle_pool_segments(self, mock_unmap, _npu_camem_allocator):
-        allocator = _npu_camem_allocator
+    @patch("vllm_ascend.device_allocator.camem.torch.npu.synchronize")
+    def test_trim_releases_idle_pool_segments(self, mock_sync, mock_unmap, monkeypatch):
+        allocator = CaMemAllocator.get_instance()
         data = AllocationData((1, 10, 1000, 0), "weights")
-        allocator.pointer_to_data = {1000: data}
-        allocator._python_free_callback = Mock(return_value=data.handle)
+        monkeypatch.setattr(allocator, "pointer_to_data", {1000: data})
+        monkeypatch.setattr(allocator, "_trimmed_handles", {})
         pool = MagicMock()
         pool.snapshot.return_value = [{"address": 1000, "allocated_size": 0}]
 
         allocator._trim(pool)
+        allocator._trim(pool)
 
+        assert 1000 not in allocator.pointer_to_data
+        assert allocator.python_free_callback(1000) == data.handle
+        with pytest.raises(KeyError):
+            allocator.python_free_callback(1000)
         mock_unmap.assert_called_once_with(data.handle)
+        mock_sync.assert_called_once_with(data.handle[0])
 
     def test_trim_real_pool_release_after_idle_allocation(self, _npu_camem_allocator):
         allocator = _npu_camem_allocator
@@ -248,10 +258,11 @@ class TestCaMem(PytestBase):
             del tensor
             gc.collect()
 
-        # Exiting the context trims the now-idle segment. Dropping the pool
-        # must not invoke a second my_free callback for the trimmed handle.
+        # Trimming releases physical memory. The pool still owns the address.
         assert ptr not in allocator.pointer_to_data
+        assert ptr in allocator._trimmed_handles
         allocator.release_pools()
+        assert ptr not in allocator._trimmed_handles
 
     @patch("vllm_ascend.device_allocator.camem.torch.cuda.synchronize")
     @patch("vllm_ascend.device_allocator.camem.torch.npu.synchronize")
@@ -425,9 +436,14 @@ class TestCaMem(PytestBase):
         data.cpu_backup_tensor = None
 
     def test_cpu_backup_npu_pageable_fallback_sleep_wake_roundtrip(self, _npu_camem_allocator, monkeypatch):
+        # A mock holding an exception instance retains its traceback, including
+        # the test frame and NPU tensor, past the allocator fixture's teardown.
+        def fail_registration(_backup):
+            raise RuntimeError("forced pinning failure")
+
         unregister = Mock()
         fake_ops = SimpleNamespace(
-            register_pinned_host_mmap=Mock(side_effect=RuntimeError("forced pinning failure")),
+            register_pinned_host_mmap=fail_registration,
             unregister_pinned_host_mmap=unregister,
         )
         monkeypatch.setattr(camem_module.torch, "ops", SimpleNamespace(_C_ascend=fake_ops))

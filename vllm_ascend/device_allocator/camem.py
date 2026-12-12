@@ -144,6 +144,8 @@ class CaMemAllocator(CuMemAllocator):
         )
         super().__init__()
         self.current_tag: str = CaMemAllocator.default_tag
+        # A trimmed segment still owns its virtual address until MemPool frees it.
+        self._trimmed_handles: dict[int, HandleType] = {}
 
     @staticmethod
     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
@@ -173,7 +175,11 @@ class CaMemAllocator(CuMemAllocator):
         """Internal method to look up the allocation data
         when memory is freed in the memory pool.
         """
-        data = self.pointer_to_data.pop(ptr)
+        data = self.pointer_to_data.pop(ptr, None)
+        if data is None:
+            # _trim already released the backing memory and cleared the physical
+            # handle. my_free still needs the tuple to release the reserved address.
+            return self._trimmed_handles.pop(ptr)
         if data.cpu_backup_tensor is not None:
             self._release_cpu_backup(data.cpu_backup_tensor)
             data.cpu_backup_tensor = None
@@ -339,7 +345,10 @@ class CaMemAllocator(CuMemAllocator):
         for allocation in pool.snapshot():
             data = self.pointer_to_data.get(allocation["address"])
             if allocation["allocated_size"] == 0 and data and not data.is_asleep:
-                unmap_and_release(self._python_free_callback(allocation["address"]))
+                ptr = allocation["address"]
+                handle = self._python_free_callback(ptr)
+                self._trimmed_handles[ptr] = handle
+                unmap_and_release(handle)
 
     def cudagraph_pool(self):
         raise NotImplementedError("CaMemAllocator.cudagraph_pool is not supported on Ascend.")
