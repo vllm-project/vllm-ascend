@@ -1,0 +1,6 @@
+pr: 24814
+entries:
+  - category: performance
+    text: >-
+      Reduced first-token latency at new staging sizes when BF16 HiSparse
+      prefill uses physical KV packing.
