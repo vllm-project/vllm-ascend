@@ -13,9 +13,19 @@
  * \brief
  */
 
+#include <cstdlib>
 #include <sstream>
 #include "hc_pre_tiling.h"
 #include "hc_pre_tiling_arch35.h"
+
+namespace {
+bool BatchInvariantEnabled()
+{
+    const char *value = std::getenv("VLLM_BATCH_INVARIANT");
+    return value != nullptr && std::strtol(value, nullptr, 10) != 0;
+}
+}
+
 
 using namespace ge;
 namespace optiling {
@@ -59,6 +69,7 @@ constexpr int64_t MASK_PATTERN_DIM_SIZE = 16;
 constexpr int64_t PRE_POST_ROW_WORK_SCALE = 3;
 constexpr int64_t SINKHORN_ROW_WORK_SCALE = 64;
 constexpr int64_t SINKHORN_SETUP_ITER_EQUIVALENT = 4;
+constexpr int64_t BATCH_CONSISTENCY_LEVEL = 3;
 constexpr int64_t SMALL_BS_THRESHOLD = 32;
 constexpr uint64_t MPMD_TILING_KEY = 0;
 constexpr uint64_t ORIGINAL_TILING_KEY = 1;
@@ -175,7 +186,7 @@ void HcPreTiling::CalcVectorCoreNum()
     int64_t effectiveIterTimes = std::max(iterTimes_, static_cast<int64_t>(1));
 
     // Estimate the work per row and test each core split with rounded row counts.
-    uint64_t prePostRowWork = static_cast<uint64_t>(PRE_POST_ROW_WORK_SCALE) * d_;
+    uint64_t prePostRowWork = static_cast<uint64_t>(BatchInvariantEnabled() && context_->GetDeterministicLevel() == BATCH_CONSISTENCY_LEVEL ? 5 : PRE_POST_ROW_WORK_SCALE) * d_;
     uint64_t sinkhornRowWork = static_cast<uint64_t>(SINKHORN_ROW_WORK_SCALE) * hcMult_ *
         (effectiveIterTimes + SINKHORN_SETUP_ITER_EQUIVALENT);
     uint64_t bestLatency = 0;
@@ -352,10 +363,8 @@ ge::graphStatus HcPreTiling::CalcMKSplitCoreMembasePart2Tiling()
             }
             prePostRowFactor = candidateRow;
         }
-        // Cap the pre/post row batch at four after checking UB capacity.
-        if (prePostRowFactor > 4) {
-            prePostRowFactor = 4;
-        }
+        const int64_t maxRows = BatchInvariantEnabled() && context_->GetDeterministicLevel() == BATCH_CONSISTENCY_LEVEL ? 16 : 4;
+        prePostRowFactor = std::min(prePostRowFactor, maxRows);
     }
     int64_t prePostRowLoopOfFormerBlock = CeilDiv(rowOfFormerBlock_, prePostRowFactor);
     int64_t prePostRowLoopOfTailBlock = CeilDiv(rowOfTailBlock_, prePostRowFactor);
@@ -484,10 +493,19 @@ ge::graphStatus HcPreTiling::CalcOpTiling() {
             }
         }
     }
+    const bool batchInvariant = BatchInvariantEnabled() && context_->GetDeterministicLevel() == BATCH_CONSISTENCY_LEVEL;
     uint64_t singleCoreM = RoundUp(CeilDiv(bs_, static_cast<int64_t>(mDimNum)), AscendC::BLOCK_CUBE);
     kDimNum = aicCoreNum_ / mDimNum;
     uint64_t splitKSize = RoundUp(CeilDiv(kSize, kDimNum), K_MULIT_CORE_SPLIT_BASE_SIZE);
 
+    // Fixed K partitions define the reduction order. Dispatch independent M tiles
+    // across all cores, including cores left over after K alignment.
+    if (batchInvariant) {
+        splitKSize = RoundUp(CeilDiv(kSize, 6), K_MULIT_CORE_SPLIT_BASE_SIZE);
+        // Use small M tiles for decode, keeping the logical K reduction unchanged.
+        singleCoreM = std::min(static_cast<uint64_t>(RoundUp(bs_, AscendC::BLOCK_CUBE)), bs_ <= 128 ? uint64_t{16} : uint64_t{128});
+        mDimNum = CeilDiv(bs_, singleCoreM);
+    }
     tilingData_.set_cubeBlockDimM(mDimNum);
     tilingData_.set_cubeBlockDimK(CeilDiv(kSize, splitKSize));
     tilingData_.set_multCoreSplitMSize(singleCoreM);
@@ -539,7 +557,7 @@ ge::graphStatus HcPreTiling::GetWorkspaceSize()
     uint64_t xCastFp32BufSize = tilingData_.get_mL1Size() * RoundUp(tilingData_.get_cvLoopKSize(), 128);
     uint64_t workspaceSize1 = tilingData_.get_cubeCoreNum() * DOUBLE_BUFFER * xCastFp32BufSize * sizeof(float);
 
-    uint64_t mmLastAxisSize = RoundUp(tilingData_.get_hcMix(), 128);
+    uint64_t mmLastAxisSize = RoundUp(tilingData_.get_hcMix(), BatchInvariantEnabled() && context_->GetDeterministicLevel() == BATCH_CONSISTENCY_LEVEL ? 16 : 128);
     uint64_t workspaceSize2 = RoundUp(tilingData_.get_cubeBlockDimK() *
     tilingData_.get_bs() * mmLastAxisSize * sizeof(float), 512);
 
@@ -556,7 +574,8 @@ ge::graphStatus HcPreTiling::GetWorkspaceSize()
 
 ge::graphStatus HcPreTiling::PostTiling()
 {
-    context_->SetTilingKey(tilingKey_);
+    // Keys 2/3 use the compact workspace and batch-invariant reduction tree.
+    context_->SetTilingKey(tilingKey_ + (BatchInvariantEnabled() && context_->GetDeterministicLevel() == BATCH_CONSISTENCY_LEVEL ? 2 : 0));
     context_->SetBlockDim(aicCoreNum_);
     if (tilingKey_ == MPMD_TILING_KEY) {
         auto ret = context_->SetScheduleMode(1);
