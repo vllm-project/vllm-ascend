@@ -14,6 +14,7 @@ storage and lookup; upstream rank selection and hash gathering are reused:
 
 import json
 import math
+import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -29,6 +30,8 @@ from vllm.distributed import (
 )
 from vllm.distributed.parallel_state import get_tp_group, in_the_same_node_as
 from vllm.logger import logger
+from vllm.model_executor.model_loader.reload import weight_update_active
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 
 # Upstream #56741 normalized the V4.1 model package name.
@@ -157,6 +160,11 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         self._dummy = dummy
         self.cpu_offload = cpu_offload
         self.local_vmm = local_vmm
+        # A CPU-offloaded table lives in its host range; parking the parameter on
+        # the meta device and materializing it again would rebuild the whole
+        # per-rank table (upstream #68048). The base class derives this from
+        # ``cpu_offload and peer_rows == 0``; Ascend has no peer rows.
+        self._skip_layerwise_reload = bool(cpu_offload)
         if local_vmm and (not cpu_offload or not dp_shared_memory or storage_dtype != torch.int8):
             raise ValueError("Local Engram VMM requires shared CPU offload with INT8/FP32 storage")
         self.layer_hash_index = layer_hash_index
@@ -198,6 +206,9 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         self._engram_dp_group = group
         self._codes_uva: HostUvaBuffer | SharedUvaBuffer | HostTableSlice | LocalSharedVmmBuffer | None = None
         self._scales_uva: HostUvaBuffer | SharedUvaBuffer | HostTableSlice | LocalSharedVmmScaleView | None = None
+        # Tensors the online weight update installed; the layerwise replay hands the
+        # same objects back, which identifies it for device-resident tables too.
+        self._update_payloads: dict[int, weakref.ref] = {}
         # The upstream constructor queries CUDA properties; keep its parameter
         # contract with Ascend storage and device allocation.
         nn.Module.__init__(self)
@@ -501,10 +512,121 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         self._checkpoint_key = key
 
     def _weight_loader(self, param, loaded_weight) -> None:
+        """Install the tensor a load hands us, or stream the bound shard.
+
+        A weight update (``start_weight_update`` .. ``finish_weight_update``) owns
+        the model: the payload is in ``loaded_weight`` and the checkpoint on disk
+        is stale, so the rows have to be installed from it. Startup keeps
+        streaming from the bound shard, because the loader there either receives a
+        profiling dummy or would have to materialize a multi-GiB table first.
+
+        The reload that finishes the update replays the buffered loads *after*
+        ``finish_reload`` has already cleared the lifecycle flag, and the replay
+        hands back the same tensor object. Remembering the payloads the update
+        installed identifies that replay for every storage type - a device-resident
+        table has no host range to compare, and a parameter the reload rebuilt no
+        longer aliases anything.
+        """
+        update_payload = weight_update_active() or self._is_update_payload(loaded_weight)
+        if update_payload:
+            if (
+                getattr(self, "_remote_reader", None) is not None
+                or getattr(self, "_shared_pool_client", None) is not None
+            ):
+                raise NotImplementedError(
+                    "Engram weight updates are not supported with remote or shared-pool storage; "
+                    "the update would leave the model with dense weights from the trainer and Engram "
+                    "rows from the external store"
+                )
+            self._copy_loaded_rows(param, loaded_weight)
+            self._remember_update_payload(loaded_weight)
+            return
         if getattr(self, "_remote_reader", None) is not None:
+            return
+        if getattr(self, "_shared_pool_client", None) is not None:
+            return
+        if self._host_storage_was_replaced(param):
+            self._copy_loaded_rows(param, loaded_weight)
             return
         if param is self.weight:
             self.load_checkpoint(self._checkpoint_path, self._checkpoint_key)
+
+    def _remember_update_payload(self, loaded_weight) -> None:
+        """Keep a weak reference to a tensor an update installed.
+
+        The layerwise replay presents the same tensor object, so comparing by ``id``
+        (a tensor's ``__eq__`` is elementwise) identifies the replay for every
+        storage type, including a device-resident table where ``_codes_uva`` is None.
+        The callback drops the entry as soon as the payload dies, so an ``id`` cannot
+        be reused by a later tensor.
+        """
+        payloads = getattr(self, "_update_payloads", None)
+        if payloads is None:
+            payloads = self._update_payloads = {}
+        key = id(loaded_weight)
+        payloads[key] = weakref.ref(loaded_weight, lambda _ref, _key=key: payloads.pop(_key, None))
+
+    def _is_update_payload(self, loaded_weight) -> bool:
+        payloads = getattr(self, "_update_payloads", None)
+        ref = payloads.get(id(loaded_weight)) if payloads else None
+        return ref is not None and ref() is loaded_weight
+
+    def _host_storage_was_replaced(self, param) -> bool:
+        """Whether ``param`` no longer aliases the host range it was built on.
+
+        A layerwise reload rebuilds the parameters as fresh tensors, so this is
+        true during the replay that completes an update - and false for the
+        startup load, where the parameter still aliases the storage the lookup
+        kernel reads. Device-resident tables have no host range, so this is only a
+        host-table fallback on top of the payload tracking above.
+        """
+        holder = self._codes_uva if param is self.weight else self._scales_uva
+        storage = getattr(holder, "tensor", None)
+        return storage is not None and param.data_ptr() != storage.data_ptr()
+
+    def _copy_loaded_rows(self, param, loaded_weight) -> None:
+        """Install this rank's head bucket from a weight update's tensor.
+
+        Every rank writes its own rows, including when the table is shared across
+        DP replicas: the replicas hold the same values for the same head shard, so
+        the copies are idempotent, and a rank that wrote nothing would be counted
+        as not loading the layer. That count drives vLLM's layerwise reload
+        (``get_numel_loaded``), and a rank that skips the copy never reaches the
+        layer's total, so it would not materialise the layer while its peers replay
+        the loader. A collective in a weight loader is unsafe for the same reason:
+        the loader runs once for counting and again on the materialised tensors, so
+        ranks can enter it at different points.
+        """
+        # A torch build without the ue8m0 dtype (or a payload that never uses it)
+        # must not turn this into an AttributeError.
+        e8m0 = getattr(torch, "float8_e8m0fnu", None)
+        if e8m0 is not None and loaded_weight.dtype == e8m0:
+            # ue8m0 scales arrive in that dtype while the parameter stores bytes.
+            loaded_weight = loaded_weight.view(torch.uint8)
+        if loaded_weight.dtype != param.dtype:
+            raise ValueError(
+                f"Engram update payload is {loaded_weight.dtype} but the table stores {param.dtype}; "
+                "a checkpoint whose Engram rows are FP8/E8M0 needs the payload quantized to the "
+                "table's INT8/FP32 storage first (the startup path decodes and requantizes it), "
+                "or native MXFP8 storage so the bits can be copied."
+            )
+        part_rows = param.shape[0]
+        # The loader is bound with the attribute, but a parameter rebuilt outside
+        # `_bind_parameters` (a reload in a future engine) may not carry it.
+        vocab_start = getattr(param, "engram_vocab_start", None)
+        if vocab_start is None:
+            vocab_start = self.vocab_start_idx
+        if vocab_start + part_rows > loaded_weight.shape[0]:
+            raise ValueError(
+                f"Engram update payload has {loaded_weight.shape[0]} rows, but this rank loads rows "
+                f"[{vocab_start}, {vocab_start + part_rows}); the payload must be the full table, "
+                "not a per-rank shard"
+            )
+        shard = loaded_weight.narrow(0, vocab_start, part_rows)
+        assert shard.shape == param.shape, f"engram shard {tuple(shard.shape)} does not fit param {tuple(param.shape)}"
+        # Upstream performs the shape check and dispatches the copy; the Engram
+        # sharding above stays Ascend-specific.
+        default_weight_loader(param, shard)
 
     def load_checkpoint(self, model_path, key, chunk_rows=65536):
         """Stream assigned rows, preserving BF16 in non-quantized models.
