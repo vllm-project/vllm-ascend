@@ -144,6 +144,10 @@ runner_mapping:
   # A2 mooncake KV-pool cases run on the shared a2-1 pool (NUMA-cpuset bound).
   tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_pool_ab_a2\.py$:
     default: a2-1
+  # A5 mooncake pool A/B watch: TP/DP layout of the model it loads, on the
+  # runner that caches the A5 nightly checkpoints.
+  tests/e2e/pull_request/one_card/kv_pool/test_a5_mooncake_pool_ab\.py$:
+    default: a5-8
   # Native padded-head Q_B packing regressed on A3; keep its numerical test there.
   tests/e2e/pull_request/one_card/test_mla_prolog_head_padding\.py$:
     default: a3-2
@@ -176,6 +180,9 @@ runner_mapping:
 partition:
   a5-4:
     runner_label: linux-aarch64-a5-4
+    count: 1
+  a5-8:
+    runner_label: linux-aarch64-a5-8
     count: 1
   310p-1:
     runner_label: linux-aarch64-310p-1
