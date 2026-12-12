@@ -111,6 +111,48 @@ def test_mla_layer_attention_settings(
     assert dflash2.DFlash2Qwen3ForCausalLM.get_draft_attn_causal(draft) == [causal]
 
 
+@pytest.mark.parametrize("draft_dcp", [1, 16], ids=["windowed", "full_attention"])
+@pytest.mark.parametrize("rows", [(8, 8), (3, 5)], ids=["padded", "uneven"])
+def test_kimi_dcp_keeps_aux_projection_local(monkeypatch, draft_dcp, rows):
+    # The parent supplies a replicated FC. Exercise different features even
+    # when both ranks have identically shaped graph staging buffers.
+    tp = 16
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k31")),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp, decode_context_parallel_size=tp),
+        speculative_config=SimpleNamespace(draft_tensor_parallel_size=tp, draft_decode_context_parallel_size=draft_dcp),
+    )
+
+    def init_parent(self, **kwargs):
+        nn.Module.__init__(self)
+        self.use_aux_hidden_state = True
+        self.quant_config = None
+        self.fc = dflash2.ReplicatedLinear(96, 16, bias=False, params_dtype=torch.bfloat16, return_bias=False)
+
+    def unexpected_gather(*args, **kwargs):
+        pytest.fail("The DFlash2 FC must not gather channels across DCP ranks")
+
+    monkeypatch.setattr(dflash2.DFlash2Qwen3Model, "__init__", init_parent)
+    monkeypatch.setattr(dflash2, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr("vllm.model_executor.layers.linear.tensor_model_parallel_all_gather", unexpected_gather)
+    monkeypatch.setattr("vllm_ascend.ops.linear.get_replicated_op", lambda *args: (None, 0, 1))
+    weight = torch.arange(16 * 96).view(16, 96).remainder(7).bfloat16()
+    for rank, count in zip((0, tp - 1), rows):
+        monkeypatch.setattr("vllm_ascend.ops.linear.get_parallel_op", lambda *args, rank=rank: (None, rank, tp))
+        for module in ("vllm.model_executor.layers.linear", "vllm.model_executor.parameter"):
+            monkeypatch.setattr(f"{module}.get_tensor_model_parallel_world_size", lambda: tp)
+            monkeypatch.setattr(f"{module}.get_tensor_model_parallel_rank", lambda rank=rank: rank)
+        model = dflash2.DFlash2Qwen3MLAModel(vllm_config=config, prefix="model")
+        assert model.fc.weight.shape == weight.shape
+        model.fc.weight.weight_loader(model.fc.weight, weight)
+        monkeypatch.setattr(
+            model.fc.quant_method, "apply", lambda layer, x, bias: nn.functional.linear(x, layer.weight, bias)
+        )
+        features = torch.arange(count * 96, dtype=torch.float32).view(count, 96).remainder(13) + rank
+        actual = dflash2.DFlash2Qwen3ForCausalLM.combine_hidden_states(SimpleNamespace(model=model), features)
+        torch.testing.assert_close(actual, nn.functional.linear(features.bfloat16(), weight), rtol=0, atol=0)
+
+
 @pytest.fixture
 def mla_context_model(monkeypatch):
     class TupleLinear(nn.Linear):
