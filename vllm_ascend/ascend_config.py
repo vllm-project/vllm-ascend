@@ -162,6 +162,7 @@ class AscendCompilationConfig:
     enable_npugraph_ex: bool = True
     enable_static_kernel: bool = False
     enable_super_kernel: bool = False
+    enable_target_sampling_aclgraph: bool = False
     fuse_norm_quant: bool = True
     fuse_qknorm_rope: bool = True
     fuse_muls_add: bool = True
@@ -980,6 +981,12 @@ class AscendConfig:
             )
             if workers > offload_config.world_size:
                 raise ValueError("shared_engram engine worker count exceeds the pool world size")
+        if self.ascend_compilation_config.enable_target_sampling_aclgraph and getattr(
+            vc.model_config, "enable_sleep_mode", False
+        ):
+            raise ValueError(
+                "ascend_compilation_config.enable_target_sampling_aclgraph does not yet support enable_sleep_mode."
+            )
         if (
             engram_config is not None
             and getattr(engram_config, "cpu_offload", False)

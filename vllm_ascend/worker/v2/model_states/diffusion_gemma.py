@@ -10,6 +10,10 @@ from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 
 
 class AscendDiffusionGemmaModelState(DiffusionGemmaModelState):
+    # Block diffusion uses a custom canvas-based sampler and multi-token updates
+    # rather than the autoregressive target-sampling ACLGraph contract.
+    supports_target_sampling_aclgraph: bool = False
+
     def __init__(self, vllm_config, *args, **kwargs):
         super().__init__(vllm_config, *args, **kwargs)
         self._token_positions = torch.arange(self.max_num_tokens, device=self.device, dtype=torch.int32)

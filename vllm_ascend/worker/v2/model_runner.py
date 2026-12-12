@@ -155,6 +155,7 @@ from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
+from vllm_ascend.worker.v2.sample.aclgraph import TargetSamplingAclGraphRunner
 from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
@@ -187,6 +188,7 @@ class NPUModelRunner(GPUModelRunner):
     kv_connector: KVConnector
     max_num_reqs: int
     max_num_tokens: int
+    _target_sampling_graph_runner: TargetSamplingAclGraphRunner | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
@@ -388,6 +390,7 @@ class NPUModelRunner(GPUModelRunner):
 
                 self.debugger = AclGraphDumper(dump_cfg)
         self.runtime_guard = RuntimeGuardProcessor.bind(self)
+        self._target_sampling_graph_runner: TargetSamplingAclGraphRunner | None = None
 
     @property
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
@@ -631,6 +634,8 @@ class NPUModelRunner(GPUModelRunner):
         allocation_config = kv_cache_config
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
+        if self._target_sampling_graph_runner is not None:
+            self._target_sampling_graph_runner.destroy()
         with graph_manager_wrapper(self):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
             # PCP owns the local-row capacity; FIA may append one padding
@@ -841,6 +846,8 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(zeroer, C8KVBlockZeroer):
             zeroer.entries.clear()
             self.kv_block_zeroer = zeroer.delegate
+        if self._target_sampling_graph_runner is not None:
+            self._target_sampling_graph_runner.destroy()
         self._shared_engram_shutdown_pending = shared_embeddings
         if not getattr(self, "_shared_engram_parent_stopped", False):
             super().shutdown()
@@ -918,8 +925,34 @@ class NPUModelRunner(GPUModelRunner):
             if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
                 if profile_only:
                     raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
-                return super().capture_model()
-            return super().capture_model(profile_only=profile_only)
+                cuda_graph_size = super().capture_model()
+            else:
+                cuda_graph_size = super().capture_model(profile_only=profile_only)
+            cuda_graph_size += self._capture_target_sampling_graphs(profile_only=profile_only)
+            return cuda_graph_size
+
+    def _capture_target_sampling_graphs(self, *, profile_only: bool = False) -> int:
+        """Capture opt-in target sampling and verification ACLGraphs into the shared pool.
+
+        Necessity: capturing LM-head logits plus sampling/verification in ``capture_model``
+        shares the decoder graph pool and eliminates post-backbone host dispatch overhead.
+        Side effects: allocates persistent staging/output buffers outside the pool
+        (destroyed on ``initialize_kv_cache`` and ``shutdown``); no-op when disabled.
+        """
+        ascend_config = getattr(self, "ascend_config", None)
+        if (
+            ascend_config is None
+            or not ascend_config.ascend_compilation_config.enable_target_sampling_aclgraph
+            or self.model_config.enforce_eager
+            or not self.is_last_pp_rank
+            or not getattr(getattr(self, "model_state", None), "supports_target_sampling_aclgraph", True)
+            or self.cudagraph_manager is None
+            or not self.cudagraph_manager.needs_capture()
+        ):
+            return 0
+        if self._target_sampling_graph_runner is None:
+            self._target_sampling_graph_runner = TargetSamplingAclGraphRunner(self)
+        return self._target_sampling_graph_runner.capture(self, profile_only=profile_only)
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
     # wave sync keeps running inside the inference-mode context.
@@ -1478,10 +1511,20 @@ class NPUModelRunner(GPUModelRunner):
         return pad_size
 
     def sample(self, hidden_states, input_batch, grammar_output):
-        """Override GPUModelRunner.sample for lmhead TP: every rank must feed
-        compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
-        and trim back; prompt_logprobs stays unsupported (same as V1)."""
+        """Override GPUModelRunner.sample for opt-in ACLGraph sampling and lmhead TP.
+
+        When ``enable_target_sampling_aclgraph`` is enabled and the step uses
+        supported sampling/verification parameters, replay the captured
+        LM-head + sampling/verification graph; otherwise fall back cleanly to
+        the eager or lmhead-TP path.
+        """
         if not lmhead_tp_enable():
+            if self._target_sampling_graph_runner is not None:
+                graph_output = self._target_sampling_graph_runner.try_replay(
+                    self, hidden_states, input_batch, grammar_output
+                )
+                if graph_output is not None:
+                    return graph_output
             return super().sample(hidden_states, input_batch, grammar_output)
 
         num_logits = input_batch.logits_indices.shape[0]
