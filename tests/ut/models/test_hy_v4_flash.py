@@ -938,15 +938,15 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         ),
         kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
     )
-    configs = {
-        f"layer.{index}": attention.AscendHYV4FlashAttention.get_kv_cache_config(
-            SimpleNamespace(
-                cache_width=1000, use_fp8_cache=dtype == torch.uint8, is_window_layer=index >= 12, window=512
-            ),
-            runtime,
-        )
-        for index in range(42)
-    }
+    configs = {}
+    for index in range(42):
+        layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+        nn.Module.__init__(layer)
+        layer.cache_width = 1000
+        layer.use_fp8_cache = dtype == torch.uint8
+        layer.is_window_layer = index >= 12
+        layer.window = 512
+        configs[f"layer.{index}"] = layer.get_kv_cache_config(runtime)
     assert all(type(config.spec) is MLAAttentionSpec and config.spec.dtype == dtype for config in configs.values())
     full = configs["layer.0"].spec
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, configs, resolve_dcp_interleave=False)
