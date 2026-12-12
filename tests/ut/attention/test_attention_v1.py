@@ -151,14 +151,31 @@ class TestAscendAttentionBackend(TestBase):
 
         self.assertFalse(OtherAttentionBackend.supports_pcp())
 
+    def test_get_runtime_shapes_and_dtypes_rejects_subclasses(self):
+        class DerivedAttentionBackend(AscendAttentionBackend):
+            pass
+
+        spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
+        with self.assertRaisesRegex(NotImplementedError, "does not implement unified runtime shapes"):
+            DerivedAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3)
+
     def test_get_kv_cache_shape(self):
-        with patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", None):
+        config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout=None))
+        with (
+            patch("vllm_ascend.attention.attention_v1.get_current_vllm_config", return_value=config),
+            patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", None),
+        ):
             result = AscendAttentionBackend.get_kv_cache_shape(10, 20, 30, 40)
         self.assertEqual(result, (2, 10, 20, 30, 40))
 
     def test_get_kv_cache_shape_uses_bnsd_for_hnd_layouts(self):
+        config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout=None))
         for layout in ("LBHNC", "HND"):
-            with self.subTest(layout=layout), patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", layout):
+            with (
+                self.subTest(layout=layout),
+                patch("vllm_ascend.attention.attention_v1.get_current_vllm_config", return_value=config),
+                patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", layout),
+            ):
                 result = AscendAttentionBackend.get_kv_cache_shape(10, 20, 30, 40)
             self.assertEqual(result, (2, 10, 30, 20, 40))
 
@@ -297,7 +314,7 @@ def test_pcp_cache_write_uses_gathered_inputs_and_restores_metadata(cache_write_
     impl.value_cache = None
     impl.kv_sharing_target_layer_name = None
     impl.is_kv_producer = True
-    impl.use_bnsd_kv_cache = False
+    impl.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout="LBNHC"))
 
     query = torch.empty((4, 2, 1))
     output = torch.empty((4, 2, 1))
@@ -422,6 +439,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.mock_vllm_config = MagicMock()
         self.mock_vllm_config.parallel_config.prefill_context_parallel_size = 1
         self.mock_vllm_config.cache_config.cache_dtype = "float16"
+        self.mock_vllm_config.cache_config.kv_cache_layout = None
 
         self.config_patcher = patch(
             "vllm_ascend.attention.attention_v1.get_current_vllm_config", return_value=self.mock_vllm_config
@@ -580,7 +598,8 @@ class TestAscendAttentionBackendImpl(TestBase):
                 kv_sharing_target_layer_name=None,
             )
 
-    def test_hnd_layout_is_recorded_during_initialization(self):
+    def test_hnd_layout_falls_back_to_env_when_config_layout_unset(self):
+        self.mock_vllm_config.cache_config.kv_cache_layout = None
         with patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", "HND"):
             impl = AscendAttentionBackendImpl(
                 num_heads=8,
@@ -594,12 +613,44 @@ class TestAscendAttentionBackendImpl(TestBase):
                 attn_type=self.attention_type.DECODER,
                 kv_sharing_target_layer_name=None,
             )
+            self.assertTrue(impl.use_bnsd_kv_cache)
+            self.assertEqual(
+                AscendAttentionBackend.get_kv_cache_shape(10, 128, 8, 64),
+                (2, 10, 8, 128, 64),
+            )
 
-        self.assertEqual(impl.kv_cache_layout, "HND")
-        self.assertTrue(impl.use_bnsd_kv_cache)
+    def test_connector_resolved_hnd_layout_keeps_shape_and_impl_consistent(self):
+        with patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", None):
+            impl = AscendAttentionBackendImpl(
+                num_heads=8,
+                head_size=64,
+                scale=1.0,
+                num_kv_heads=4,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="float16",
+                logits_soft_cap=None,
+                attn_type=self.attention_type.DECODER,
+                kv_sharing_target_layer_name=None,
+            )
+            # Connector resolution sets cache_config.kv_cache_layout after model
+            # construction while VLLM_KV_CACHE_LAYOUT remains unset.
+            self.mock_vllm_config.cache_config.kv_cache_layout = "LBHNC"
+            self.assertTrue(impl.use_bnsd_kv_cache)
+            self.assertEqual(
+                AscendAttentionBackend.get_kv_cache_shape(10, 128, 4, 64),
+                (2, 10, 4, 128, 64),
+            )
+
+            self.mock_vllm_config.cache_config.kv_cache_layout = "LBNHC"
+            self.assertFalse(impl.use_bnsd_kv_cache)
+            self.assertEqual(
+                AscendAttentionBackend.get_kv_cache_shape(10, 128, 4, 64),
+                (2, 10, 128, 4, 64),
+            )
 
     def test_hnd_reshape_and_cache_passes_bnsd_to_device_operator(self):
-        self.impl.use_bnsd_kv_cache = True
+        self.mock_vllm_config.cache_config.kv_cache_layout = "LBHNC"
         query = torch.empty(2, 8, 64)
         key = torch.randn(2, 8, 64)
         value = torch.randn(2, 8, 64)
@@ -630,7 +681,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.assertTrue(call_kwargs["use_bnsd"])
 
     def test_hnd_do_kv_cache_update_passes_bnsd_to_device_operator(self):
-        self.impl.use_bnsd_kv_cache = True
+        self.mock_vllm_config.cache_config.kv_cache_layout = "LBHNC"
         self.impl.key_cache = None
         self.impl.value_cache = None
         key = torch.randn(2, 8, 64)
@@ -662,7 +713,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         current_key = torch.empty(1, 8, 64)
         current_value = torch.empty_like(current_key)
 
-        self.impl.use_bnsd_kv_cache = False
+        self.mock_vllm_config.cache_config.kv_cache_layout = "LBNHC"
         self.impl.key_cache = torch.empty(4, 128, 8, 64)
         self.impl.value_cache = torch.empty_like(self.impl.key_cache)
         key, value, block_size, _, _ = self.impl._get_fia_params(current_key, current_value, metadata)
@@ -670,7 +721,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.assertEqual(value.shape, (4, 128, 512))
         self.assertEqual(block_size, 128)
 
-        self.impl.use_bnsd_kv_cache = True
+        self.mock_vllm_config.cache_config.kv_cache_layout = "LBHNC"
         self.impl.key_cache = torch.empty(4, 8, 128, 64)
         self.impl.value_cache = torch.empty_like(self.impl.key_cache)
         key, value, block_size, _, _ = self.impl._get_fia_params(current_key, current_value, metadata)
@@ -921,7 +972,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         kv_cache = (torch.empty(4, 128, 8, 64), torch.empty(4, 128, 8, 64))
         mock_fia.return_value = (torch.ones(2, 8, 64), None)
 
-        self.impl_kv_share.use_bnsd_kv_cache = False
+        self.mock_vllm_config.cache_config.kv_cache_layout = "LBNHC"
         self.impl_kv_share.key_cache = None
         self.impl_kv_share.value_cache = None
 

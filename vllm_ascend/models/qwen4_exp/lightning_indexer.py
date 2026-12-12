@@ -75,6 +75,8 @@ def qsa_select_paged_tokens_lightning_v2(
     # CANN checks even singleton-axis strides strictly. Cache views may have
     # an arbitrary stride on the size-one head axis; normalize metadata only,
     # preserving storage, storage offset and the physical stride between pages.
+    if isinstance(compressed_key_cache, tuple) and len(compressed_key_cache) == 1:
+        compressed_key_cache = compressed_key_cache[0]
     if isinstance(compressed_key_cache, torch.Tensor):
         compressed_key_cache = canonicalize_singleton_dim_strides(compressed_key_cache)
     rows = query.shape[0]

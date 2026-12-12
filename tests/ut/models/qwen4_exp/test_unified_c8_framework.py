@@ -11,9 +11,13 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
+from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
+from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from tests.ut.models.test_qwen4_exp_cache_config import _allocate_mrv2_kv_cache, _groups
-from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
+from tests.ut.models.test_qwen4_exp_cache_config import _groups
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 from vllm_ascend.models.qwen4_exp import qsa, union_layout
@@ -25,7 +29,6 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     resolve_qsa_kv_cache_format,
 )
 from vllm_ascend.models.qwen4_exp.cache_config import (
-    build_qwen4_kv_cache_layout,
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_pool_bytes_per_block,
 )
@@ -129,13 +132,55 @@ def _three_block_config(groups):
     return config
 
 
+def _allocate_unified_qsa_kv_cache(
+    config,
+    monkeypatch,
+    *,
+    layout: KVCacheLayout = KVCacheLayout.LBNHC,
+):
+    from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
+
+    runtime = SimpleNamespace(
+        additional_config={},
+        kv_transfer_config=None,
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="qwen4_exp"),
+            hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
+        ),
+    )
+    layers = {}
+    for group in config.kv_cache_groups:
+        spec = group.kv_cache_spec
+        layer_specs = (
+            spec.kv_cache_specs
+            if isinstance(spec, UniformTypeKVCacheSpecs)
+            else {name: spec for name in group.layer_names}
+        )
+        for name, layer_spec in layer_specs.items():
+            if isinstance(layer_spec, HiddenStateCacheSpec):
+                backend = CacheOnlyAttentionBackend
+            elif isinstance(layer_spec, MambaSpec):
+                backend = PleShortConvAttentionBackend if layer_spec.tp_replicated else AscendGDNAttentionBackend
+            elif isinstance(layer_spec, (CircularBufferSpec, MLAAttentionSpec)):
+                backend = qsa.AscendQSAIndexerBackend
+            else:
+                backend = qsa.AscendQSAMXFP8Backend if isinstance(layer_spec, QSAMXFP8Spec) else qsa.AscendQSABackend
+            layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend, num_heads=1)
+    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
+    block_sizes = [128] * len(config.kv_cache_groups)
+    return attn_utils_v2.allocate_kv_cache_main(config, torch.device("cpu"), layout, block_sizes)
+
+
 def test_a5_mxfp8_scale_regions_and_mooncake_views(monkeypatch) -> None:
     groups = _groups()
     layer, config = _make_qsa(monkeypatch)
     groups[0].kv_cache_spec = layer.get_kv_cache_spec(config)
     groups[3].kv_cache_spec = replace(groups[3].kv_cache_spec, shapes=((64, 4), (384, 128)))
     config = _three_block_config(groups)
-    _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
+    caches = _allocate_unified_qsa_kv_cache(config, monkeypatch)
     for name in groups[0].layer_names:
         k, v, ks, vs = caches[name]
         assert k.dtype == v.dtype == torch.float8_e4m3fn
@@ -143,7 +188,7 @@ def test_a5_mxfp8_scale_regions_and_mooncake_views(monkeypatch) -> None:
         assert vs.shape == (6, 2, 1, 512)
         assert ks.is_contiguous() and vs.is_contiguous()
     name = groups[0].layer_names[0]
-    _, receiver, _ = _allocate_mrv2_kv_cache(config, monkeypatch)
+    receiver = _allocate_unified_qsa_kv_cache(config, monkeypatch)
     for tag, (src, dst) in enumerate(zip(caches[name], receiver[name], strict=True), start=1):
         shape = MooncakeBaseConnectorWorker._get_transfer_block_shape(groups[0].kv_cache_spec, src)
         page_bytes = src[0].numel() * src.element_size()
@@ -168,7 +213,6 @@ def test_a5_mxfp8_scale_regions_and_mooncake_views(monkeypatch) -> None:
             for dst_addr, src_addr, length in zip(destinations, sources, sizes, strict=True):
                 ctypes.memmove(int(dst_addr), int(src_addr), int(length))
         assert torch.all(dst[4:6].view(torch.uint8) == tag)
-    assert layout.region("qsa_k_scale").page_size_bytes == 256 * 8
 
 
 def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> None:
@@ -178,27 +222,26 @@ def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> 
     bf16 = replace(main.kv_cache_spec, head_size=256, head_size_v=256)
     specs = dict.fromkeys(main.layer_names, layer.get_kv_cache_spec(config))
     groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs.copy()))
-    all_c8 = build_qwen4_kv_cache_layout(groups, num_blocks=3)
-    assert all_c8 is not None
     for name in main.layer_names[1:]:
         specs[name] = bf16
     groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs))
     config = _three_block_config(groups)
-    monkeypatch.setattr(config, "kv_cache_layout", "HND", raising=False)
-    _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
+    caches = _allocate_unified_qsa_kv_cache(config, monkeypatch, layout=KVCacheLayout.LBHNC)
     k, v, ks, vs = caches[main.layer_names[0]]
     assert k.shape == v.shape == (6, 2, 128, 256)
     assert ks.shape == (6, 2, 128, 8)
     assert vs.shape == (6, 2, 2, 512)
-    assert layout.slot_backing_size == all_c8.slot_backing_size
+    tensors = {tensor.layers[0]: tensor for tensor in config.kv_cache_tensors}
+    assert tensors[main.layer_names[0]].block_stride == specs[main.layer_names[0]].page_size_bytes
     for name in main.layer_names[1:]:
         key, value = caches[name]
         assert key.shape[2] == value.shape[2] == 128
         assert key.dtype == value.dtype == torch.bfloat16
+        assert tensors[name].block_stride == bf16.page_size_bytes
 
     monkeypatch.setattr(attn_utils_v2, "get_layerwise_reuse_layout", lambda *_: object())
     with pytest.raises(ValueError, match="layerwise cache reuse"):
-        _allocate_mrv2_kv_cache(config, monkeypatch)
+        _allocate_unified_qsa_kv_cache(config, monkeypatch, layout=KVCacheLayout.LBHNC)
 
 
 @pytest.mark.parametrize("hnd", [False, True])
