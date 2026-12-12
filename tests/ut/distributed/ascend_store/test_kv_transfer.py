@@ -137,7 +137,7 @@ def make_projected_request(block_id, *, for_load=False):
 
 
 class TestLayerBatchBuilderOffsets(unittest.TestCase):
-    def test_uses_real_offsets_for_variable_cache_entries_per_layer(self):
+    def test_uses_pipeline_and_variable_layer_offsets(self):
         database = FakeTokenDatabase()
         database.set_group_buffers(
             {0: [1000, 2000, 3000]},
@@ -148,8 +148,9 @@ class TestLayerBatchBuilderOffsets(unittest.TestCase):
         )
         builder = LayerBatchBuilder(
             database,
-            page_size_bytes=60,
+            page_size_bytes=128,
             num_layers=2,
+            layer_byte_offset=64,
         )
 
         layer_0 = builder._build_transfer_arrays(
@@ -165,10 +166,10 @@ class TestLayerBatchBuilderOffsets(unittest.TestCase):
 
         np.testing.assert_array_equal(layer_0[0], [1200, 2400])
         np.testing.assert_array_equal(layer_0[1], [10, 20])
-        np.testing.assert_array_equal(layer_0[2], [500, 510])
+        np.testing.assert_array_equal(layer_0[2], [564, 574])
         np.testing.assert_array_equal(layer_1[0], [3600])
         np.testing.assert_array_equal(layer_1[1], [30])
-        np.testing.assert_array_equal(layer_1[2], [530])
+        np.testing.assert_array_equal(layer_1[2], [594])
 
 
 class TestKVTransferThread(unittest.TestCase):
