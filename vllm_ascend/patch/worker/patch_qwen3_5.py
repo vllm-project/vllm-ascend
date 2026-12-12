@@ -40,7 +40,14 @@ from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
-from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
+from vllm_ascend.models.common.ops.sequence_parallel import (
+    DenseSpAllGatherMmOp,
+    DenseSpMmReduceScatterOp,
+    install_dense_sp_fused_op,
+    owns_sequence_collective,
+    sp_all_gather,
+    sp_reduce_scatter,
+)
 from vllm_ascend.models.qwen_gdn_recoverssm import (
     _uses_gdn_recoverssm,
     gdn_mamba_state_dtype_from_config,
@@ -138,6 +145,12 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
         self, positions: torch.Tensor, hidden_states: torch.Tensor | QuantizedActivation, output: torch.Tensor = None
     ):
         qkv, _ = self.qkv_proj(hidden_states)
+        if owns_sequence_collective(self.qkv_proj, DenseSpAllGatherMmOp):
+            # The projection owns the sequence all-gather (fused into its
+            # GEMM, or the unfused fallback inside the same custom op), so
+            # it returns the padded full-token rows; trim back to the real
+            # token count that RoPE and the attention kernels expect.
+            qkv = qkv[: positions.shape[-1]]
         if _uses_multimodal_rope(self):
             # MRV2 MTP uses 1D text positions; the fused kernel reads three planes.
             if positions.ndim == 1:
@@ -197,7 +210,15 @@ def _sequence_parallel_dense_mlp_forward(mlp: torch.nn.Module, hidden_states: to
     must see the same (padded) token rows: all-gather the shard, run the
     column-parallel / row-parallel GEMMs (``down_proj.reduce_results=False``
     leaves partial sums) and reduce-scatter back to the rank-local shard.
+    When both projections carry fused matmul-collective custom ops, each
+    collective lives inside its projection and this helper reduces to the
+    plain GEMM chain on the padded full-token rows.
     """
+    if owns_sequence_collective(mlp.down_proj, DenseSpMmReduceScatterOp):
+        gate_up, _ = mlp.gate_up_proj(hidden_states)
+        hidden_states = mlp.act_fn(gate_up)
+        hidden_states, _ = mlp.down_proj(hidden_states)
+        return hidden_states
     hidden_states = sp_all_gather(hidden_states)
     gate_up, _ = mlp.gate_up_proj(hidden_states)
     hidden_states = mlp.act_fn(gate_up)
@@ -250,7 +271,16 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
             # Attention (full and GDN) needs the full token sequence; the
             # sequence-parallel output projection above it leaves partial
             # sums that the reduce-scatter below completes on the shard.
-            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+            # A qkv projection carrying the fused AllGather+Matmul op owns
+            # the gather, so the decoder skips its own collective (the
+            # patched attention trims the padded rows the op returns). The
+            # GDN in-projections consume the gathered activation in several
+            # places inside the mixer core, so GDN layers always gather here.
+            qkv_gathers = self.layer_type == "full_attention" and owns_sequence_collective(
+                self.self_attn.qkv_proj, DenseSpAllGatherMmOp
+            )
+            if not qkv_gathers:
+                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
         if self.layer_type == "linear_attention":
             hidden_states = self.linear_attn(hidden_states=hidden_states)
@@ -269,7 +299,12 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                 hidden_states = hidden_states * (self.attn_layer_scale.to(hidden_states.dtype) + 1)
 
         if use_sp:
-            hidden_states = sp_reduce_scatter(hidden_states)
+            # An output projection carrying the fused Matmul+ReduceScatter
+            # op completes the TP partial sums itself and returns the
+            # rank-local shard, so the decoder skips its reduce-scatter.
+            out_proj = self.linear_attn.out_proj if self.layer_type == "linear_attention" else self.self_attn.o_proj
+            if not owns_sequence_collective(out_proj, DenseSpMmReduceScatterOp):
+                hidden_states = sp_reduce_scatter(hidden_states)
 
         # Fully Connected
         if use_sp or isinstance(self.mlp, Qwen3NextSparseMoeBlock):
@@ -281,7 +316,6 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                 self.post_attention_layernorm,
                 self.mlp.gate_up_proj,
             )
-
         if use_sp:
             if isinstance(self.mlp, Qwen3NextSparseMoeBlock):
                 hidden_states = self.mlp(hidden_states, already_sequence_parallel=True)
@@ -330,6 +364,28 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
         self.self_attn.o_proj.reduce_results = False
     if not isinstance(self.mlp, Qwen3NextSparseMoeBlock):
         self.mlp.down_proj.reduce_results = False
+
+    # Fused matmul-collective ops for prefill-sized unquantized batches: the
+    # column side folds the sequence all-gather into the GEMM and the row
+    # side folds the reduce-scatter in, so the decoder-level collectives
+    # disappear for the layers whose boundary projections took them. The
+    # GDN in-projections are deliberately left stock (their gather feeds
+    # several consumers inside the mixer core).
+    if layer_type == "linear_attention":
+        install_dense_sp_fused_op(self.linear_attn.out_proj, DenseSpMmReduceScatterOp)
+    else:
+        install_dense_sp_fused_op(self.self_attn.qkv_proj, DenseSpAllGatherMmOp)
+        install_dense_sp_fused_op(self.self_attn.o_proj, DenseSpMmReduceScatterOp)
+    if not isinstance(self.mlp, Qwen3NextSparseMoeBlock):
+        gate_up_installed = install_dense_sp_fused_op(self.mlp.gate_up_proj, DenseSpAllGatherMmOp)
+        down_installed = install_dense_sp_fused_op(self.mlp.down_proj, DenseSpMmReduceScatterOp)
+        if gate_up_installed != down_installed:
+            # The dense-MLP helper assumes the pair either both own their
+            # collective or neither does; unwind a half-installed pair.
+            if gate_up_installed:
+                self.mlp.gate_up_proj.custom_op = None
+            if down_installed:
+                self.mlp.down_proj.custom_op = None
 
 
 if Qwen3_5MultiTokenPredictor is not None:
