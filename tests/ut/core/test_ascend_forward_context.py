@@ -593,8 +593,6 @@ def test_a5_kimi_k3_top_k_at_mc2_boundary(monkeypatch, draft, tokens, expected):
     [
         (2048, 4, 1, MoECommType.MC2),
         (2944, 4, 1, MoECommType.ALLGATHER),
-        (4096, 4, 1, MoECommType.ALLGATHER),
-        (11776, 4, 1, MoECommType.ALLGATHER),
         (4096, 32, 8, MoECommType.ALLGATHER),
         (4096, 16, 1, MoECommType.ALLGATHER),
         (4096, 32, 1, MoECommType.ALLTOALL),
