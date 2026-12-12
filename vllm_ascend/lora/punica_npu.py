@@ -3,12 +3,16 @@
 from collections.abc import Callable
 
 import torch
+from vllm.lora.ops import torch_ops as torch_lora_ops
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, lora_linear
 from vllm_ascend.lora.utils import refresh_all_lora_classes
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+_ASCEND_LORA_EXPAND_RANKS = frozenset({8, 16, 32, 64})
+_ASCEND_LORA_EXPAND_ALIGN = 16
 
 
 # The platforms that are compatible with the PyTorch-native implementation can
@@ -19,6 +23,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     kernel. The main function is to maintain the state information for
     Multi-LoRA, and to provide the interface for the pytorch punica ops.
     """
+
+    _uses_ascend_lora_ops: bool = False
 
     def __init__(self, max_num_batched_tokens: int, max_batches: int, device: torch.device | str, **kwargs):
         PunicaWrapperBase.__init__(self, max_num_batched_tokens, max_batches, device)
@@ -32,6 +38,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         if not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
             self.lora_config is not None and self.lora_config.max_lora_rank >= 128
         ):
+            self._uses_ascend_lora_ops = False
             from vllm.lora.ops.torch_ops import (
                 bgmv_expand,
                 bgmv_expand_slice,
@@ -41,6 +48,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 sgmv_shrink,
             )
         else:
+            self._uses_ascend_lora_ops = True
             from vllm_ascend.lora.lora_ops import (
                 bgmv_expand,
                 bgmv_expand_slice,
@@ -221,6 +229,25 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             return False
         return not (self.ascend_device_type == AscendDeviceType._310P and self._in_graph_mode())
 
+    @staticmethod
+    def _can_use_ascend_expand(
+        y: torch.Tensor,
+        x: torch.Tensor,
+        y_offset: int,
+        y_slice_size: int,
+        add_inputs: bool,
+    ) -> bool:
+        rank = x.size(1)
+        return (
+            add_inputs
+            and y.dtype in (torch.float16, torch.bfloat16)
+            and rank in _ASCEND_LORA_EXPAND_RANKS
+            and rank <= y_slice_size
+            and y_slice_size % _ASCEND_LORA_EXPAND_ALIGN == 0
+            and y_offset % _ASCEND_LORA_EXPAND_ALIGN == 0
+            and y.size(1) % _ASCEND_LORA_EXPAND_ALIGN == 0
+        )
+
     def _apply_expand(
         self,
         y: torch.Tensor,
@@ -235,6 +262,24 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         computation, which is suitable for the
         GEMM of lora'b.
         """
+        if self._uses_ascend_lora_ops and not self._can_use_ascend_expand(y, x, y_offset, y_slice_size, add_inputs):
+            if self._use_sgmv() and self.no_lora:
+                if not add_inputs:
+                    y[:, y_offset : y_offset + y_slice_size].zero_()
+                return
+            # Use bgmv_expand_slice for both prefill and decode: unlike
+            # torch_ops.sgmv_expand_slice, it avoids repeat_interleave and
+            # preserves static ACLGraph shapes.
+            torch_lora_ops.bgmv_expand_slice(
+                x,
+                w_t_all,
+                y,
+                self._get_token_lora_indices(x),
+                y_offset,
+                y_slice_size,
+                add_inputs,
+            )
+            return
 
         expand_slice_fun: Callable = self._expand_slice_prefill if self._use_sgmv() else self._expand_slice_decode
         expand_slice_fun(y, x, w_t_all, y_offset, y_slice_size, add_inputs)

@@ -5,6 +5,7 @@ from transformers import PretrainedConfig
 from vllm.config import LoRAConfig
 from vllm.lora.layers import (
     ColumnParallelLinearWithLoRA,
+    MergedColumnParallelLinearVariableSliceWithLoRA,
     MergedColumnParallelLinearWithLoRA,
     MergedQKVParallelLinearWithLoRA,
     RowParallelLinearWithLoRA,
@@ -118,6 +119,54 @@ class AscendMergedColumnParallelLinearWithLoRA(_PackedLoRAAWeightsMixin):
         )
 
 
+class AscendMergedColumnParallelLinearVariableSliceWithLoRA(
+    _PackedLoRAAWeightsMixin,
+    MergedColumnParallelLinearVariableSliceWithLoRA,
+):
+    @classmethod
+    @_not_fully_sharded_can_replace
+    def can_replace_layer(
+        cls,
+        source_layer: nn.Module,
+        lora_config: LoRAConfig,
+        packed_modules_list: list,
+        model_config: PretrainedConfig | None,
+    ) -> bool:
+        return (
+            lora_config.max_loras == 1
+            and type(source_layer) is maybe_get_oot_by_class(MergedColumnParallelLinear)
+            and MergedColumnParallelLinearVariableSliceWithLoRA.can_replace_layer(
+                source_layer,
+                lora_config,
+                packed_modules_list,
+                model_config,
+                decorate=False,
+            )
+        )
+
+
+class AscendReplicatedMergedVariableSliceWithLoRA(MergedColumnParallelLinearVariableSliceWithLoRA):
+    @classmethod
+    def can_replace_layer(
+        cls,
+        source_layer: nn.Module,
+        lora_config: LoRAConfig,
+        packed_modules_list: list,
+        model_config: PretrainedConfig | None,
+    ) -> bool:
+        return (
+            lora_config.fully_sharded_loras
+            and getattr(source_layer, "tp_size", 1) == 1
+            and MergedColumnParallelLinearVariableSliceWithLoRA.can_replace_layer(
+                source_layer,
+                lora_config,
+                packed_modules_list,
+                model_config,
+                decorate=False,
+            )
+        )
+
+
 class AscendMergedQKVParallelLinearWithLoRA(_PackedLoRAAWeightsMixin, MergedQKVParallelLinearWithLoRA):
     @classmethod
     @_not_fully_sharded_can_replace
@@ -205,6 +254,8 @@ def refresh_all_lora_classes():
         AscendRowParallelLinearWithLoRA,
         AscendColumnParallelLinearWithLoRA,
         AscendMergedColumnParallelLinearWithLoRA,
+        AscendMergedColumnParallelLinearVariableSliceWithLoRA,
+        AscendReplicatedMergedVariableSliceWithLoRA,
         AscendMergedQKVParallelLinearWithLoRA,
         AscendFusedMoEWithLoRA,
         AscendFusedMoE3DWithLoRA,
