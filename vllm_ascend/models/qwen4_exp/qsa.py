@@ -981,8 +981,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             if not for_capture and phases is not None and phases.device.type == "cpu":
                 offsets = common_attn_metadata.query_start_loc_cpu
                 metadata.qsa_dcp_prefill_views = []
-                for batch in metadata.qsa_dcp_batches:
-                    for reqs, tokens, view in batch.views:
+                for gather_batch in metadata.qsa_dcp_batches:
+                    for reqs, tokens, view in gather_batch.views:
                         local_phases = phases[reqs]
                         if any(local_phases.tolist()):
                             starts = offsets[reqs.start : reqs.stop + 1] - tokens.start
