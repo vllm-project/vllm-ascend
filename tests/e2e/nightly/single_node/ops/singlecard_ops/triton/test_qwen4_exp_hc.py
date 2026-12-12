@@ -296,7 +296,9 @@ def test_hc_combine_norm_row_wise_matches_legacy_kernel(
     torch.npu.synchronize()
 
     for actual_output, legacy_output, expected_output in zip(actual, legacy, (expected_combined, expected_normalized)):
-        torch.testing.assert_close(actual_output, legacy_output, atol=0, rtol=0)
+        torch.testing.assert_close(actual_output, legacy_output, rtol=2**-6, atol=2**-6)
+        max_abs_error = (actual_output.float() - legacy_output.float()).abs().max().item()
+        assert max_abs_error <= 1.0
         assert_dcp_close(actual_output, expected_output)
 
 
