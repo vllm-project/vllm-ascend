@@ -617,16 +617,12 @@ def _hc_combine_final_rowpair(
     block_output: torch.Tensor,
     injection: torch.Tensor | None,
     hc_count: int,
+    rows: int,
+    group_dim: int,
 ) -> torch.Tensor:
-    """Run the experimental two-row launcher independently of the stock op."""
-    if block_output.device != residual.device or (injection is not None and injection.device != residual.device):
-        raise ValueError("HC combine inputs must be on the same NPU device")
-    hc_count = int(hc_count)
-    rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
+    """Launch the row-pair path with metadata validated by the caller."""
     if group_dim == 0:
         return residual.new_empty(residual.shape)
-    if block_rows != rows or hc_count > 8 or group_dim > 4096:
-        return _hc_combine_final(residual, block_output, injection, hc_count)
     output = residual.new_empty(residual.shape)
     if rows:
         full = 1 << (group_dim.bit_length() - 1)
@@ -672,7 +668,7 @@ def _hc_combine_final(
         and block_output.is_contiguous()
         and (injection is None or injection.is_contiguous())
     ):
-        return _hc_combine_final_rowpair(residual, block_output, injection, hc_count)
+        return _hc_combine_final_rowpair(residual, block_output, injection, hc_count, rows, group_dim)
     output = residual.new_empty(residual.shape)
     if rows:
         _hc_combine_final_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](

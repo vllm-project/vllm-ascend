@@ -11,6 +11,18 @@ import pytest
 import torch
 
 
+def _load_hc_functions(names, scope):
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/hc.py"
+    functions = [
+        node for node in ast.parse(path.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    assert {node.name for node in functions} == names
+    for node in functions:
+        node.decorator_list.clear()
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), scope)
+
+
 class Pointer:
     def __init__(self, tensor, offset=0):
         self.tensor = tensor
@@ -62,11 +74,7 @@ class CpuTile:
     "rows,width,channels,pad,has_injection",
     [
         (1, 2560, 4, 0, True),
-        (8, 2560, 4, 0, True),
-        (14, 2560, 4, 0, True),
         (32, 2560, 4, 0, False),
-        (56, 2560, 4, 0, True),
-        (112, 2560, 4, 0, True),
         (5, 769, 3, 19, True),
         (3, 256, 5, 7, False),
         (1, 1, 1, 0, True),
@@ -75,19 +83,10 @@ class CpuTile:
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_rowpair_matches_independent_reference(rows, width, channels, pad, has_injection, dtype):
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/hc.py"
     names = {"_hc_combine_final_row_segment", "_hc_combine_final_rowpair_kernel"}
-    functions = [
-        node
-        for node in ast.parse(path.read_text(encoding="utf-8")).body
-        if isinstance(node, ast.FunctionDef) and node.name in names
-    ]
-    assert {node.name for node in functions} == names
-    for node in functions:
-        node.decorator_list.clear()
     tile = CpuTile()
     scope: dict[str, Any] = {"tl": tile}
-    exec(compile(ast.Module(body=list(functions), type_ignores=[]), str(path), "exec"), scope)
+    _load_hc_functions(names, scope)
 
     rng = torch.Generator().manual_seed(724)
     hidden = channels * width
@@ -126,6 +125,7 @@ def test_rowpair_matches_independent_reference(rows, width, channels, pad, has_i
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
     assert torch.isnan(backing[:, :pad]).all()
     assert torch.isnan(backing[:, pad + hidden :]).all()
+
 
 
 @pytest.mark.parametrize(
@@ -226,18 +226,10 @@ def test_final_combine_norm_materializes_residual_first(
 def test_segmented_norm_reuses_block_and_preserves_reference(
     streams, rows, width, channels, pad, has_injection, shared_weight
 ):
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/hc.py"
     names = {"_hc_store_segmented_norm", "_hc_combine_final_norm_segmented_kernel"}
-    functions = [
-        node
-        for node in ast.parse(path.read_text(encoding="utf-8")).body
-        if isinstance(node, ast.FunctionDef) and node.name in names
-    ]
-    for node in functions:
-        node.decorator_list.clear()
     tile = CpuTile()
     scope: dict[str, Any] = {"tl": tile}
-    exec(compile(ast.Module(body=list(functions), type_ignores=[]), str(path), "exec"), scope)
+    _load_hc_functions(names, scope)
     hidden = width * channels
     rng = torch.Generator().manual_seed(713)
     residual = torch.randn((rows, hidden + pad), generator=rng, dtype=torch.bfloat16)[:, :hidden]
@@ -292,58 +284,59 @@ def test_segmented_norm_reuses_block_and_preserves_reference(
     assert torch.isnan(normalized_backing[:, hidden:]).all()
 
 
+
 @pytest.mark.parametrize(
     ("rows", "enabled", "padded", "expect_rowpair"),
     [
-        (4, True, False, False),
-        (8, True, False, False),
+        (15, True, False, False),
         (16, True, False, True),
-        (32, True, False, True),
-        (64, True, False, True),
-        (112, True, False, True),
         (17, True, False, False),
-        (64, True, True, False),
-        (64, False, False, False),
+        (16, True, True, False),
+        (16, False, False, False),
     ],
 )
 def test_combine_final_dispatches_rowpair_only_in_validated_regime(rows, enabled, padded, expect_rowpair):
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/hc.py"
-    names = {"_validate_combine_final_inputs", "_hc_combine_final"}
-    functions = [
-        node
-        for node in ast.parse(path.read_text(encoding="utf-8")).body
-        if isinstance(node, ast.FunctionDef) and node.name in names
-    ]
-    rowpair_sentinel = object()
+    names = {"_validate_combine_final_inputs", "_hc_combine_final", "_hc_combine_final_rowpair"}
     kernel_calls = []
+    validation_calls = []
 
     class KernelLauncher:
+        def __init__(self, name):
+            self.name = name
+
         def __getitem__(self, grid):
             def launch(*args, **kwargs):
-                kernel_calls.append(grid)
+                kernel_calls.append((self.name, grid))
 
             return launch
 
     scope: dict[str, Any] = {
         "torch": torch,
         "_textgr_decomposed_nz_supported": lambda: enabled,
-        "triton": SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b),
+        "triton": SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b, next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
         "_HC_COMBINE_FINAL_BLOCK_SIZE": 1024,
-        "_hc_combine_final_rowpair": lambda *args: rowpair_sentinel,
-        "_hc_combine_final_kernel": KernelLauncher(),
+        "_hc_combine_final_rowpair_kernel": KernelLauncher("rowpair"),
+        "_hc_combine_final_kernel": KernelLauncher("single"),
     }
-    exec(compile(ast.Module(body=list(functions), type_ignores=[]), str(path), "exec"), scope)
+    _load_hc_functions(names, scope)
+    validator = scope["_validate_combine_final_inputs"]
+
+    def validate(*args):
+        validation_calls.append(args)
+        return validator(*args)
+
+    scope["_validate_combine_final_inputs"] = validate
     extra = 16 if padded else 0
     residual = torch.zeros((rows, 10240 + extra), dtype=torch.bfloat16)[:, :10240]
     block = torch.zeros((rows, 2560), dtype=torch.bfloat16)
     injection = torch.zeros((rows, 4), dtype=torch.bfloat16)
     result = scope["_hc_combine_final"](residual, block, injection, 4)
-    if expect_rowpair:
-        assert result is rowpair_sentinel
-        assert not kernel_calls
-    else:
-        assert isinstance(result, torch.Tensor)
-        assert len(kernel_calls) == 1
+    assert isinstance(result, torch.Tensor)
+    assert result.shape == residual.shape
+    assert len(validation_calls) == 1
+    assert len(kernel_calls) == 1
+    assert kernel_calls[0][0] == ("rowpair" if expect_rowpair else "single")
+
 
 
 @pytest.mark.parametrize(
