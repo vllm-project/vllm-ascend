@@ -55,7 +55,7 @@ Change a pin only together with the changes that make the branch work with the n
 
 The versions of torch, torch-npu, torchvision, torchaudio, and triton-ascend that the documentation shows for the development branch are read from `requirements.txt` at build time. They need no separate update.
 
-### Pin nightly builds with `==`
+### Pin nightly builds with ==
 
 A nightly build is published as `<version>+<commit>`, for example `1.0.0.dev20260101+abcdef`. Pin it with `==<version>`. PEP 440 ignores the local part after `+` for `==`, so pip selects the wheel for `<version>`. The `===` operator compares the whole string and would require the `+<commit>` part.
 

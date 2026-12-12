@@ -5,8 +5,8 @@ Where a test lives decides when CI runs it and on which hardware. Put a new test
 | Kind | Directory | Runs on | Runs when |
 | --- | --- | --- | --- |
 | Unit test | `tests/ut/` | CPU | On every pull request. The recommended tests, or the whole suite when build inputs change. |
-| PR E2E test | `tests/e2e/pull_request/<cards>/` | NPU runners: A2, A3, A5, 310P | When the pull request has a test label, or when you comment `/e2e` |
-| Nightly test | `tests/e2e/nightly/` and `tests/SIT/` | NPU machines and multi-node clusters | Nightly and weekly schedules, or when you comment `/nightly` |
+| PR E2E test | `tests/e2e/pull_request/<cards>/` | NPU runners: A2, A3, A5, 310P | When the pull request has a test label, or when you comment `/e2e`. |
+| Nightly test | `tests/e2e/nightly/` and `tests/SIT/` | NPU machines and multi-node clusters | Nightly and weekly schedules, or when you comment `/nightly`. |
 
 You cannot run an E2E test without an NPU. When you have no hardware, run the unit tests, state in the pull request which E2E tests should cover the change, and let CI produce the hardware evidence. A CPU mock does not establish NPU correctness.
 

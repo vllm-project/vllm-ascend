@@ -1,7 +1,7 @@
 # Operator contribution quality bar
 
 This page defines the quality bar for low-level operator contributions:
-Triton kernels and TileLang kernels. It states the requirements once, so the
+Triton kernels and TileLang kernels. This page states the requirements once, so the
 Triton and TileLang pages do not restate them and drift apart. Authors use it
 to prepare a PR, reviewers use it to judge one.
 
@@ -134,7 +134,7 @@ Both conditions must hold:
 1. At least 99% of elements satisfy the combined tolerance.
 2. The maximum absolute error across all elements does not exceed the corresponding limit.
 
-The maximum-error rule is $\max\left(\mathrm{fixed\_limit},\;32\cdot\mathrm{ULP}_{1.0}\right)$, where $\mathrm{ULP}_{1.0}$ is the unit in the last place at 1.0 for the output dtype; use the explicit limits in the table.
+The maximum-error rule is $\max\left(\mathrm{fixed\_limit},\;32\cdot\mathrm{ULP}_{1.0}\right)$, where $\mathrm{fixed\_limit}$ is the Maximum absolute error listed for the output dtype in the table and $\mathrm{ULP}_{1.0}$ is the unit in the last place at 1.0 for that dtype.
 
 ## Performance evidence
 

@@ -53,7 +53,7 @@ main.
 
 When a PR run is detected (`is_pr_test: true`), the workflow additionally:
 
-1. Uninstalls any existing vllm packages in the container.
+1. Uninstalls any existing vLLM packages in the container.
 2. Checks out the specific vllm version and your PR's vllm-ascend commit from source.
 3. Installs all dependencies from source.
 4. Installs the `aisbench` benchmark suite.
@@ -289,7 +289,7 @@ The workflow will:
 - In the dispatched `Nightly-*` run, check the `parse-trigger` job output for the
   resolved `filter` value.
 
-**The workflow ran with the scheduled image, not my PR code.**
+**The workflow ran with the pre-built nightly image, not my PR code.**
 
 - Confirm the run was dispatched by `pr_nightly_command.yml` and that
   `vllm_ascend_ref` points to your PR SHA. The command handler receives
@@ -346,7 +346,7 @@ starting vLLM or attaching an NPU:
 docker run --rm --entrypoint cat <image> /usr/share/vllm-ascend/build-info.json
 ```
 
-The snapshot includes CANN, PyTorch, TorchNPU (FrameworkPTAdapter), vLLM,
+The snapshot includes CANN, PyTorch, TorchNPU (`framework_pt_adapter`), vLLM,
 vLLM Ascend, Triton Ascend, Mooncake, memfabric, memcache, and FLA NPU. A2,
 A3, and A5 images also report the `flash_attn_npu` version. vLLM and vLLM
 Ascend include their source commit SHA alongside the installed version.

@@ -21,7 +21,7 @@ docker run --rm \
 -it $IMAGE bash
 ```
 
-### 2.Configure your environment
+### 2. Configure your environment
 
 ```bash
 # Configure the mirror
@@ -38,7 +38,7 @@ echo "deb-src https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ jammy-security 
 apt update && apt install wget gcc g++ libnuma-dev git vim -y
 ```
 
-### 3.Install vLLM and vLLM Ascend
+### 3. Install vLLM and vLLM Ascend
 
 ```bash
 # Install necessary dependencies
@@ -53,7 +53,7 @@ Please follow the [Installation Guide](https://docs.vllm.ai/projects/ascend/en/l
 
 !!! note
 
-    Make sure your vLLM and vLLM Ascend are installed after your Python configuration is completed, because these packages will build binary files using python in current environment. If you install vLLM and vLLM Ascend before completing [Configure your environment](#2configure-your-environment), the binary files will not use the optimized python.
+    Make sure your vLLM and vLLM Ascend are installed after your Python configuration is completed, because these packages will build binary files using Python in current environment. If you install vLLM and vLLM Ascend before completing [Configure your environment](#2-configure-your-environment), the binary files will not use the optimized Python.
 
 ## Optimizations
 
@@ -81,7 +81,7 @@ export LD_PRELOAD="$LD_PRELOAD:<path>"
 ldd `which python`
 ```
 
-### 2. torch_npu Optimization
+### 2. TorchNPU Optimization
 
 Some performance tuning features in `torch_npu` are controlled by environment variables. Some features and their related environment variables are shown below.
 
@@ -142,7 +142,7 @@ This section describes operating system-level optimizations applied on the host 
 
 #### 4.1 Set CPU Frequency Governor to performance
 
-```shell
+```bash
 echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
 ```
 
