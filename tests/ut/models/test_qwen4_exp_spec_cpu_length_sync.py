@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Key regressions for the initialization-time CPU length policy."""
 
+import sys
+from types import ModuleType
 from types import SimpleNamespace as NS
+from typing import cast
 from unittest.mock import Mock
 
 import pytest
@@ -79,10 +82,17 @@ def test_upstream_qsa_builder_remains_supported(runner):
     assert policy.can_skip_qwen_cpu_length_sync(runner) is True
 
 
-@pytest.mark.parametrize("multimodal", [False, True])
-def test_text_and_ordinary_multimodal_use_device_lengths(runner, multimodal):
+@pytest.mark.parametrize(
+    ("architecture", "multimodal"),
+    [
+        ("Qwen4ExpForCausalLM", False),
+        ("Qwen4ExpForConditionalGeneration", True),
+        ("Qwen4MoeForConditionalGeneration", True),
+    ],
+)
+def test_text_and_ordinary_multimodal_use_device_lengths(runner, architecture, multimodal):
+    runner.model_config.architecture = architecture
     if multimodal:
-        runner.model_config.architecture = "Qwen4ExpForConditionalGeneration"
         runner.supports_mm_inputs = True
         runner.model_state.encoder_runner = NS(is_realtime=False)
     assert policy.can_skip_qwen_cpu_length_sync(runner) is True
@@ -173,3 +183,76 @@ def test_failed_snapshot_drain_keeps_policy_disabled(runner):
     with pytest.raises(RuntimeError, match="D2H failed"):
         runner.model_state.initialize_spec_cpu_length_sync(runner)
     assert runner.model_state.can_skip_spec_cpu_length_sync() is False
+
+
+@pytest.fixture
+def recover_backend(monkeypatch, runner):
+    runner.cache_config = NS(use_replayssm=True)
+    module = ModuleType("vllm_ascend.attention.gdn_recoverssm_metadata")
+    RecoverBackend, RecoverBuilder = type("RecoverBackend", (), {}), type("RecoverBuilder", (), {})
+    monkeypatch.setattr(module, "AscendGDNRecoverSSMAttentionBackend", RecoverBackend, raising=False)
+    monkeypatch.setattr(module, "AscendGDNRecoverSSMMetadataBuilder", RecoverBuilder, raising=False)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return RecoverBackend, RecoverBuilder
+
+
+def test_recoverssm_skips_per_step_length_snapshot(runner, recover_backend):
+    backend, builder = recover_backend
+    group = NS(backend=backend, get_metadata_builder=lambda _: builder())
+    runner.attn_groups[0].append(group)
+    runner.speculator.attn_groups[0].append(group)
+    runner.model_state.initialize_spec_cpu_length_sync(runner)
+    assert runner.model_state.can_skip_spec_cpu_length_sync() is True
+    runner.num_computed_tokens_stream.synchronize.assert_called_once_with()
+
+    import numpy as np
+    import torch
+
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+    event = Mock()
+    event.synchronize.side_effect = AssertionError("per-step snapshot wait")
+    runtime = NS(
+        _can_skip_spec_cpu_length_sync=runner.model_state.can_skip_spec_cpu_length_sync,
+        num_computed_tokens_event=event,
+        speculator=runner.speculator,
+        sync_spec_pp_cpu_counts=False,
+        req_states=NS(req_id_to_index={}, num_computed_tokens_cpu=torch.zeros(1, dtype=torch.int32)),
+        input_buffers=NS(seq_lens_np=np.zeros(1, dtype=np.int32)),
+    )
+    NPUModelRunner._copy_num_computed_tokens_to_cpu(cast(NPUModelRunner, runtime))
+    NPUModelRunner._update_seq_lens_cpu(
+        cast(NPUModelRunner, runtime),
+        NS(num_scheduled_tokens={}, scheduled_cached_reqs=NS(req_ids=[])),
+        NS(req_ids=[], idx_mapping_np=np.zeros(0, dtype=np.int32), num_scheduled_tokens=np.zeros(0, dtype=np.int32)),
+    )
+    event.synchronize.assert_not_called()
+
+
+@pytest.mark.parametrize("constraint", ["pcp", "offload", "builder_subclass", "disabled"])
+def test_recoverssm_unsafe_or_disabled_keeps_snapshot(runner, recover_backend, constraint):
+    backend, builder_cls = recover_backend
+    builder = builder_cls()
+    if constraint == "pcp":
+        runner.parallel_config.prefill_context_parallel_size = 2
+    elif constraint == "offload":
+        runner.ascend_config.sparse_kv_offload_config.enabled = True
+    elif constraint == "builder_subclass":
+        builder = type("UnauditedBuilder", (builder_cls,), {})()
+    else:
+        runner.cache_config.use_replayssm = False
+    runner.attn_groups[0].append(NS(backend=backend, get_metadata_builder=lambda _: builder))
+    assert policy.can_skip_qwen_cpu_length_sync(runner) is False
+
+
+def test_ple_consumer_audit_with_recoverssm(runner):
+    from vllm_ascend.models.qwen4_exp.ple import AscendPLEBackend, AscendPLEMetadataBuilder
+
+    runner.cache_config = NS(use_replayssm=True)
+    runner.attn_groups[0].append(NS(backend=AscendPLEBackend, get_metadata_builder=lambda _: object.__new__(AscendPLEMetadataBuilder)))
+    assert policy.can_skip_qwen_cpu_length_sync(runner) is True
+    runner.attn_groups[0][-1] = NS(
+        backend=AscendPLEBackend,
+        get_metadata_builder=lambda _: object.__new__(type("UnauditedPLE", (AscendPLEMetadataBuilder,), {})),
+    )
+    assert policy.can_skip_qwen_cpu_length_sync(runner) is False

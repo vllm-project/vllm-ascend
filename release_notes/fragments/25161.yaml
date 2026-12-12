@@ -1,0 +1,5 @@
+- category: feature
+  description: >-
+    Add Qwen4Exp/Qwen4Moe GDN RecoverSSM TileLang operator binding and startup
+    JitWarmupRegistry integration on Ascend 950DT within the upstream
+    RecoverSSMState.commit_step execution path.

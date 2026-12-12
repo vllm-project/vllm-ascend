@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
@@ -44,6 +45,8 @@ def is_gdn_model(config: "VllmConfig") -> bool:
     validation remain untouched, so adding another GDN model type can not
     change the KDA RecoverSSM path.
     """
+    if is_qwen4_exp_gdn_model(config):
+        return True
     model = config.model_config
     hf = getattr(model, "hf_text_config", None) if model is not None else None
     if hf is None:

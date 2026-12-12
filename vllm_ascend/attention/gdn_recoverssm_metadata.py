@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GDN backend for the shared RecoverSSM metadata lifecycle."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 
 import torch
@@ -18,6 +19,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionBackend,
     AscendGDNAttentionMetadataBuilder,
 )
+from vllm_ascend.attention.gdn_recoverssm_backend import initialize_gdn_recoverssm_layers
 from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext
 from vllm_ascend.attention.recoverssm_metadata import (
     recoverssm_request_indices,
@@ -51,6 +53,30 @@ class AscendGDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
         repr=False,
         compare=False,
     )
+    _a3_verify_step_meta_cache: dict[tuple[int, int, int, int, int], torch.Tensor] = field(
+        default_factory=dict,
+        repr=False,
+        compare=False,
+    )
+
+    def get_a3_verify_step_meta(
+        self,
+        query_start_loc: torch.Tensor,
+        state_indices: torch.Tensor,
+        *,
+        pages: int,
+        state_stride: int,
+        tokens: int,
+        prepare_fn: Callable[..., torch.Tensor],
+    ) -> torch.Tensor:
+        # The metadata object lives for one step. Share only identical index views and state layouts.
+        key = (query_start_loc.data_ptr(), state_indices.data_ptr(), pages, state_stride, tokens)
+        cache = self._a3_verify_step_meta_cache
+        if key not in cache:
+            cache[key] = prepare_fn(
+                query_start_loc, state_indices, pages=pages, state_stride=state_stride, tokens=tokens
+            )
+        return cache[key]
 
     def commit_recoverssm_state(
         self,
@@ -106,7 +132,9 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             dtype=torch.int32,
             device=self.spec_state_indices_tensor.device,
         )
+        self._checkpoint_indices = torch.empty_like(self._ones)
         self._context: GDNRecoverSSMCommitContext | None = None
+        self._layers_initialized = False
         self._capturing = False
 
     def build(
@@ -151,7 +179,13 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             n = meta.num_spec_decodes
             assert meta.spec_state_indices_tensor is not None
             assert meta.spec_query_start_loc is not None
-            base["spec_state_indices_tensor"] = meta.spec_state_indices_tensor[:, :1]
+            count = meta.spec_state_indices_tensor.shape[0]
+            # Materialize a contiguous 1D checkpoint-index view once per step
+            # (before _get_context() binds layer ops on first build); this avoids
+            # per-layer .contiguous() copies on both TileLang and Triton paths.
+            checkpoint = self._checkpoint_indices[:count]
+            checkpoint.copy_(meta.spec_state_indices_tensor[:, 0])
+            base["spec_state_indices_tensor"] = checkpoint.view(-1, 1)
             # The checkpoint already holds the accepted state. Size the
             # one-token counts to the potentially graph-padded indices.
             base["num_accepted_tokens"] = self._ones[: base["spec_state_indices_tensor"].shape[0]]
@@ -177,6 +211,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
                 conv_metadata.cache_indices = base["spec_state_indices_tensor"][:num_rows, 0]
                 conv_metadata.num_accepted_tokens = base["num_accepted_tokens"][:num_rows]
 
+        self._ensure_layers_initialized()
         result_meta = AscendGDNRecoverSSMMetadata(
             **base,
             recoverssm_commit=commit,
@@ -209,16 +244,32 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         finally:
             self._capturing = False
 
+    def _ensure_layers_initialized(self) -> None:
+        compilation_config = getattr(self.vllm_config, "compilation_config", None)
+        layers = getattr(compilation_config, "static_forward_context", None)
+        if (
+            not layers
+            or self._layers_initialized
+            or not self.layer_names
+            or not all(name in layers for name in self.layer_names)
+        ):
+            return
+        gdn_layers = [layers[name] for name in self.layer_names]
+        initialize_gdn_recoverssm_layers(gdn_layers, self.vllm_config)
+        self._layers_initialized = True
+
     # TODO: Once the pinned vLLM revision includes #61309, reuse upstream context
     # creation and caching. Remove this override once the upstream path can
     # instantiate Ascend's GDNRecoverSSMCommitContext.
     def _get_context(self):
         if self._context is None:
             layers = self.vllm_config.compilation_config.static_forward_context
+            gdn_layers = [layers[name] for name in self.layer_names]
             self._context = GDNRecoverSSMCommitContext.create(
-                [layers[name] for name in self.layer_names],
+                gdn_layers,
                 spec_query_len=self.num_spec + 1,
                 max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
+                bind_commit=getattr(gdn_layers[0], "_gdn_recoverssm_bind_commit", None),
             )
         return self._context
 

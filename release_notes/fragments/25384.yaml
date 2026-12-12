@@ -1,0 +1,8 @@
+pr: 25384
+entries:
+  - category: feature
+    text: >-
+      On Atlas A3, Qwen GDN models using --use-replayssm with three speculative tokens and supported BF16
+      checkpoints now select AscendC automatically. Set VLLM_ASCEND_GDN_RECOVERSSM_BACKEND=triton to use
+      Triton or ascendc to require AscendC.
+    hardware: [A3]

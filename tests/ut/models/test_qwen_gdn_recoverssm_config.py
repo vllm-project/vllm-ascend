@@ -5,6 +5,7 @@
 import runpy
 from pathlib import Path
 from types import SimpleNamespace as NS
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
@@ -303,8 +304,8 @@ def test_registered_model_and_layer_descriptors_agree(tp, num_spec, enabled, ssm
     base_dtypes = MambaStateDtypeCalculator.gated_delta_net_state_dtype(torch.bfloat16, "auto", ssm_dtype)
     active = enabled and (num_spec or 0) > 0
     expected_dtypes = (*base_dtypes, torch.float32) if active else base_dtypes
-    expected_shapes = AscendGatedDeltaNetAttention.get_state_shape(layer)
-    assert AscendGatedDeltaNetAttention.get_state_dtype(layer) == expected_dtypes
+    expected_shapes = AscendGatedDeltaNetAttention.get_state_shape(cast(AscendGatedDeltaNetAttention, layer))
+    assert AscendGatedDeltaNetAttention.get_state_dtype(cast(AscendGatedDeltaNetAttention, layer)) == expected_dtypes
     assert len(expected_shapes) == len(expected_dtypes) == (3 if active else 2)
     if active:
         assert expected_shapes[2] == (32 // tp, num_spec + 1, 257)
@@ -342,3 +343,66 @@ def test_unsupported_architecture_keeps_base_descriptors():
     config.model_config.hf_config = NS(architectures=["CustomQwenForCausalLM"])
     assert helpers["gdn_mamba_state_shape_from_config"](config) == base_shapes(config)
     assert helpers["gdn_mamba_state_dtype_from_config"](config) == (torch.bfloat16, torch.bfloat16)
+
+
+@pytest.mark.parametrize(
+    ("architecture", "model_type", "enabled"),
+    [
+        ("Qwen4ExpForCausalLM", "qwen4_exp_text", True),
+        ("Qwen4ExpForConditionalGeneration", "qwen4_exp_text", False),
+        ("Qwen4MoeForConditionalGeneration", "qwen4_moe_text", True),
+    ],
+)
+def test_qwen4exp_descriptors_and_selector_boundaries(architecture, model_type, enabled):
+    from vllm_ascend.models.qwen4_exp.model import AscendQwen4ExpForCausalLM, AscendQwen4ExpForConditionalGeneration
+
+    config = make_config()
+    config.model_config.hf_config = NS(architectures=[architecture])
+    config.model_config.hf_text_config.model_type = model_type
+    config.cache_config.use_replayssm = enabled
+    cls: Any = AscendQwen4ExpForCausalLM if architecture.endswith("ForCausalLM") else AscendQwen4ExpForConditionalGeneration
+    expected = helpers["gdn_mamba_state_shape_from_config"](config)
+    assert helpers["is_qwen4_exp_gdn_model"](config) is True
+    assert cls.get_mamba_state_shape_from_config(config) == expected and len(expected) == (3 if enabled else 2)
+    assert cls.get_mamba_state_dtype_from_config(config) == helpers["gdn_mamba_state_dtype_from_config"](config)
+
+    # Non-Qwen4 and draft configs must not match Qwen4 GDN selector.
+    config.model_config.hf_config = NS(architectures=["Qwen3_5ForCausalLM"])
+    assert not helpers["is_qwen4_exp_gdn_model"](config)
+    config.model_config.hf_config = NS(architectures=[architecture])
+    config.speculative_config.draft_model_config = config.model_config
+    assert not helpers["is_qwen4_exp_gdn_model"](config)
+
+
+def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
+    from vllm.config import CacheConfig
+
+    from vllm_ascend.models.qwen4_exp import mtp as qwen4_mtp
+
+    cache = CacheConfig(use_replayssm=True)
+    cache.use_kda_recoverssm = True
+    draft_model = NS(architectures=["Qwen4ExpMTP"], hf_text_config=NS(model_type="qwen4_exp_mtp"), max_model_len=4096)
+    target_model = NS(
+        architectures=["Qwen4ExpForCausalLM"],
+        hf_text_config=NS(model_type="qwen4_exp_text", mtp_num_hidden_layers=1),
+        max_model_len=4096,
+    )
+    target_cfg = NS(
+        cache_config=cache,
+        model_config=target_model,
+        speculative_config=NS(draft_model_config=draft_model, target_model_config=target_model),
+        quant_config=None,
+    )
+    seen = []
+    monkeypatch.setattr(qwen4_mtp, "_align_draft_rope_with_target", lambda _: None)
+    monkeypatch.setattr(qwen4_mtp, "_align_qwen4_exp_mtp_position_cache", lambda _: None)
+    monkeypatch.setattr(qwen4_mtp, "_remap_modelslim_mtp_layer_ids", lambda *_: None)
+    monkeypatch.setattr(
+        qwen4_mtp,
+        "_upstream_make_draft_vllm_config",
+        lambda cfg, start, *rest: (seen.append(cfg), NS(cache_config=cfg.cache_config, quant_config=None))[1],
+    )
+    draft_cfg = qwen4_mtp._make_draft_vllm_config(target_cfg, 36)
+    assert len(seen) == 1 and draft_cfg.cache_config is not cache
+    assert not draft_cfg.cache_config.use_replayssm and not draft_cfg.cache_config.use_kda_recoverssm
+    assert target_cfg.cache_config is cache and cache.use_replayssm and cache.use_kda_recoverssm

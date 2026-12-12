@@ -192,8 +192,8 @@ class Qwen4KVCacheLayout:
             ]
         if owner.role == GDN:
             assert isinstance(kv_cache_spec, MambaSpec)
-            region_names = ("r1", "r2")
-            if len(region_names) != len(kv_cache_spec.shapes):
+            region_names = ("r1", "r2", "r3")[: len(kv_cache_spec.shapes)]
+            if len(kv_cache_spec.shapes) not in (2, 3):
                 raise RuntimeError(
                     f"Invalid Qwen4 hybrid Mamba role/shape for {layer_name}: "
                     f"role={owner.role}, shapes={kv_cache_spec.shapes}."
@@ -309,7 +309,7 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool) -> str | 
     if layer_name.endswith(".attn") and isinstance(spec, FullAttentionSpec):
         return QSA_MAIN
     if isinstance(spec, MambaSpec):
-        if len(spec.shapes) == 2:
+        if len(spec.shapes) in (2, 3):
             return GDN
         if len(spec.shapes) == 1:
             return PLE
@@ -435,6 +435,7 @@ def build_qwen4_kv_cache_layout(
     gdn_specs = [spec for _, spec in role_members[GDN] if isinstance(spec, MambaSpec)]
     max_ssm_bytes = max(_state_bytes(spec, 1) for spec in gdn_specs)
     conv_bytes = max(_state_bytes(spec, 0) for spec in gdn_specs)
+    replay_bytes = max((_state_bytes(spec, 2) if len(spec.shapes) == 3 else 0) for spec in gdn_specs)
     for layer_name, spec in role_members[QSA_MAIN]:
         assert isinstance(spec, FullAttentionSpec)
         kv_token_bytes = spec.num_kv_heads * (spec.head_size + spec.head_size_v) * get_dtype_size(spec.dtype)
@@ -485,12 +486,16 @@ def build_qwen4_kv_cache_layout(
         ),
         *(16 * (spec.block_size // 128) for spec in shared_specs),
     )
-    state_stride = round_up(max(conv_bytes + max_ssm_bytes, *(k + v for k, v in main_pages)), subpage_alignment)
+    state_stride = round_up(
+        max(conv_bytes + max_ssm_bytes + replay_bytes, *(k + v for k, v in main_pages)), subpage_alignment
+    )
     regions = [
         SlabRegion("r0", 0, state_stride, num_blocks),
         SlabRegion("r1", 0, conv_bytes, num_blocks, state_stride),
         SlabRegion("r2", conv_bytes, max_ssm_bytes, num_blocks, state_stride),
     ]
+    if replay_bytes:
+        regions.append(SlabRegion("r3", conv_bytes + max_ssm_bytes, replay_bytes, num_blocks, state_stride))
     cursor = state_stride * num_blocks
     for name, page_size in {
         "r4": max(_real_page_size_bytes(spec) for _, spec in role_members[QSA_RAW]),
@@ -558,6 +563,9 @@ def build_qwen4_kv_cache_layout(
     )
 
     assert layout.region("r1").offset + conv_bytes <= layout.region("r2").offset
+    if replay_bytes:
+        assert layout.region("r2").offset + max_ssm_bytes <= layout.region("r3").offset
+        assert layout.region("r3").offset + replay_bytes <= state_stride
     assert layout.region("r4").offset >= state_stride * num_blocks
     assert layout.region("r2").offset + max_ssm_bytes <= state_stride
     assert layout.region("r5").offset >= layout.region("r4").end
@@ -770,7 +778,7 @@ def _prepare_qsa_composite_groups(
         )
     main = {source: all_main[source] for source in raw}
     compressed = {source: all_compressed[source] for source in raw}
-    if not any(isinstance(spec, MambaSpec) and len(spec.shapes) == 2 for spec in kv_cache_spec.values()):
+    if not any(isinstance(spec, MambaSpec) and len(spec.shapes) in (2, 3) for spec in kv_cache_spec.values()):
         raise ValueError("Qwen4 QSA cache layout requires GDN state specs")
 
     main_names: set[str] = set()
@@ -784,6 +792,13 @@ def _prepare_qsa_composite_groups(
         assert isinstance(compressed_spec, MLAAttentionSpec)
         assert isinstance(raw_spec, CircularBufferSpec)
         ratio = get_kv_cache_compression_ratio(compressed_spec)
+        if main_spec.block_size != compressed_spec.block_size and (
+            main_name.startswith("mtp.") or ".mtp." in main_name
+        ):
+            # Detached MTP draft CacheConfig may keep the pre-unification block_size
+            # (e.g. 64) after target QSA/GDN unification raises block_size to 1024.
+            compressed_spec = replace(compressed_spec, block_size=main_spec.block_size)
+            kv_cache_spec[compressed_name] = compressed_spec
         if main_spec.block_size != compressed_spec.block_size:
             raise ValueError(
                 f"{main_name} block_size={main_spec.block_size} does not match "

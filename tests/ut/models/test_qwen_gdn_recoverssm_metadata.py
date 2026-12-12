@@ -63,11 +63,12 @@ def test_build_forces_active_decodes_onto_recoverssm_path(monkeypatch):
     builder.use_spec_decode = True
     builder._capturing = False
     builder._ones = torch.ones(3, dtype=torch.int32)
+    builder._checkpoint_indices = torch.empty_like(builder._ones)
     builder.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none")
     )
     builder.kv_cache_spec = SimpleNamespace(block_size=16)
-    builder._get_context = Mock(return_value=object())
+    monkeypatch.setattr(builder, "_get_context", Mock(return_value=object()))
 
     starts = torch.tensor([0, 1, 2, 2], dtype=torch.int32)
     common = SimpleNamespace(
@@ -117,6 +118,7 @@ def test_build_forces_active_decodes_onto_recoverssm_path(monkeypatch):
     assert result.num_accepted_tokens.tolist() == [1, 1]
     assert result.spec_decode_metadata.spec_causal_conv1d.cache_indices.tolist() == [10, 20]
     assert result.spec_decode_metadata.spec_causal_conv1d.num_accepted_tokens.tolist() == [1, 1]
+    assert result.recoverssm_commit is not None
     assert result.recoverssm_commit.request_indices is None
     assert result.pcp_context is common.pcp_context
 
@@ -159,6 +161,7 @@ def test_commit_uses_gdn_context_and_returns_align_postprocess_metadata():
     assert kwargs["block_table"] is block_table
     assert kwargs["num_computed_tokens"] is num_computed_tokens
     assert kwargs["mamba_block_size"] == 64
+    assert postprocess is not None
     assert postprocess.num_spec_decodes == 2
     assert postprocess.request_indices is request_indices
     assert postprocess.block_table is block_table
@@ -166,12 +169,15 @@ def test_commit_uses_gdn_context_and_returns_align_postprocess_metadata():
     assert postprocess.block_size == 64
 
 
-def test_context_factory_uses_gdn_pages_without_global_kda_patch(monkeypatch):
+@pytest.mark.parametrize("with_binder", [False, True])
+def test_context_factory_uses_gdn_pages_without_global_kda_patch(monkeypatch, with_binder):
+    custom_binder = object() if with_binder else None
     builder = AscendGDNRecoverSSMMetadataBuilder.__new__(AscendGDNRecoverSSMMetadataBuilder)
     builder._context = None
     builder.layer_names = ["gdn.1", "gdn.2"]
     builder.num_spec = 4
-    layers = [object(), object()]
+    first_layer = SimpleNamespace(_gdn_recoverssm_bind_commit=custom_binder) if with_binder else SimpleNamespace()
+    layers = [first_layer, SimpleNamespace()]
     builder.vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context=dict(zip(builder.layer_names, layers))),
         scheduler_config=SimpleNamespace(max_num_seqs=12),
@@ -180,4 +186,4 @@ def test_context_factory_uses_gdn_pages_without_global_kda_patch(monkeypatch):
     monkeypatch.setattr(metadata_module.GDNRecoverSSMCommitContext, "create", create)
     assert builder._get_context() is create.return_value
     assert builder._get_context() is create.return_value
-    create.assert_called_once_with(layers, spec_query_len=5, max_num_reqs=12)
+    create.assert_called_once_with(layers, spec_query_len=5, max_num_reqs=12, bind_commit=custom_binder)
