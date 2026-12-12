@@ -1,0 +1,88 @@
+# MiniMax-M3 compact A8C4 cache
+
+## Description
+
+- **Function**: `compact_cache_scatter` writes one persistent representation of
+  main K/V. `compact_a8c4_cache_views` exposes the packed data and BF16 scales
+  without allocating backing storage. The model's fused preparation wrapper
+  writes the same regions directly.
+- **Formula**: For logical D128, E2M1 packing takes 64 bytes and eight BF16
+  group-16 scales take 16 bytes per K or V token/head. Physical D80 holds exactly
+  these 80 bytes, compared with 128 for native FP8 and 256 for the former dual
+  layout. K and V each have their own plane.
+- **Algorithm flow**: Reserve D80 only for quantized layers; expose data and scale
+  regions within each page; quantize using the existing group-16 FP4 writer;
+  unpack FP4 pages for prefill and use GBSA mode 8
+  for decode. Native FP8 fallback layers
+  reserve D128 and use the existing writes and FP8 attention paths.
+- **Selection**: The model automatically selects compact pages for the supported
+  A5 60-layer BF16/FP8 profile. Global layers 0–3 and 56–59 retain native FP8;
+  draft layers and ordinary context-parallel configurations retain their native paths. No additional-config switch is needed.
+- **Supported modes**: 950/A5 with logical D128 and block size 128. The feature
+  supports colocated serving and disaggregated prefill with the built-in
+  `MooncakeConnectorV2`. Other connectors keep native pages.
+
+## Parameters
+
+| Parameter | Direction | Description | Type | Format |
+| --- | --- | --- | --- | --- |
+| `key`, `value` | Input | Normalized/rotated K and V | BF16 | `[T,H,128]`, contiguous last dimension |
+| `caches` | Output | Accounted physical K/V byte containers | FP8 tensor storage | Two `[B,128,H,80]` planes |
+| `slots` | Input | Paged token locations; negative means padding | int64 | Contiguous `[active_tokens]` |
+| Data views | Output alias | Packed low/even and high/odd FP4 nibbles | uint8 | `[B,128,H,64]` |
+| Scale views | Output alias | One BF16 scale per 16 values | BF16 | `[B,128,H,8]` |
+
+## Constraints
+
+- FP8 dtype on the physical allocation is an allocator byte-container contract;
+  its contents are not FP8 K/V values. Consumers must use the explicit views.
+- Block size is 128. Each block stores all packed data followed by all scales.
+  Block strides may exceed the payload when K/V planes are interleaved.
+- The input and cache devices must agree. There is no FP8 shadow cache or
+  persistent dequantized workspace. The scatter path accepts zero active tokens.
+- Quantized-layer prefill converts FP8 Q and FP4 K/V to BF16. CANN mode 8
+  limits query length to 16 and cannot consume the Union mask. For Union
+  prefill, gather the current layer's pages in request order, then run
+  UnionSparseGen and BF16 GBSA (mode 0) with the exact per-query mask.
+  One page pair costs 64 KiB. The temporary K/V allocation is capped at
+  4096 pages (256 MiB per rank), counting padding to the longest request.
+  Larger batches and unsupported Union configurations keep the streaming
+  kernel, which processes selected FP4 pages in 32-token tiles.
+- The supported serving profile uses TP4/DP2, `FULL_DECODE_ONLY`, chunked
+  prefill, cached prefixes and mixed prefill/decode. Mooncake V2 can pull KV on the decode side
+  or push each layer from prefill with `use_layerwise=true`. The push runs after both
+  the main and index cache writes for that layer.
+- Actual allocator descriptors must retain the smaller pages. D80 alone does
+  not prove service capacity improves: inspect page padding, total backing
+  allocations, graph/workspace memory and the startup token capacity.
+
+## Origin and Differences
+
+- **Origin**: The group-16 FP4 packing helper in `msa_m3_compact_a8c4_cache`, including its rounding
+  and BF16 group-scale rules. Numerical packing is reused unchanged. Prefill
+  extends the existing `msa_m3_triton` paged GQA kernel's K/V loads with E2M1
+  unpacking and group scales; the native dense/FP8 branch stays available.
+- **Differences**: No FP8 mirror, no dual writes, no padding to D256. The fused
+  wrapper has one boolean compile-time branch suppressing dense stores.
+  The public fallback selection remains internal. No new environment variable,
+  HF override, or additional-config switch is introduced.
+- **Specialization**: Existing shapes/strides and head counts remain kernel
+  specialization inputs; the compact flag has two values. The scatter launches
+  at most one program per vector core and strides over the active tokens.
+  The token count is a runtime loop bound. Normal model dummy execution
+  and graph capture compile the serving variants.
+  The Union unpack kernel has a fixed 4096-element tile and four programs
+  per page per plane. Page count comes from the launch grid. It reads
+  physical page strides and skips padding using each request's KV length.
+
+## Integration checks
+
+Run the MiniMax sparse attention and fused preparation integration tests.
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/models/minimax_m3/test_msa_m3.py \
+    tests/ut/models/minimax_m3/test_fused_sparse_prepare.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_prefill.py
+```
+
+The PR records the completed hardware checks and full-model evaluation.

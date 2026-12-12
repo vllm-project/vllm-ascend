@@ -15,6 +15,10 @@
   `index_key_out`, allowing both to be quantized in one native call without
   concatenating or quantizing the query a second time.
 - **Location**: `vllm_ascend/ops/triton/msa/minimax_qknorm_rope_cache.py` — `_minimax_qknorm_rope_cache_kernel`, wrapper `minimax_qknorm_rope_cache`.
+- **Compact A8C4 caches**: `compact_a8c4=True` suppresses
+  the dense FP8 K/V writes. `a8c4_cache` supplies packed data and scale views
+  in the same accounted D80 physical page. Both prefill and decode then
+  consume FP4. Ordinary FP8 fallback layers keep the existing dense writes.
 - **Algorithm flow**:
   1. The grid uses `min(num_tokens, vector_core_count)` programs. Each program handles tokens cyclically and vectorizes Q/K and index Q/K along contiguous head rows. The four normalization weights and Gemma scales are prepared before the token loop and reused across its iterations.
   2. Cos/sin is loaded from the RoPE cache by `positions`. No external gather, slice-contiguous, or cache-scatter kernel is launched.
@@ -33,6 +37,9 @@
 | `key_cache`, `value_cache` | Output | Main cache `[num_blocks, block_size, heads, head_dim]` | bfloat16 or float8_e4m3fn |
 | `index_cache` | Output | Index cache `[num_blocks, block_size, head_dim]` | bfloat16 or float8_e4m3fn |
 | `slot_mapping`, `index_slot_mapping` | Input | Independent main and index slots. Negative slots are not written | integer |
+| `a8c4_cache` | Output buffers | Optional views in the order packed K, packed V, K scales, V scales | uint8 data, bfloat16 scales |
+| `compact_a8c4` | Attribute | Write main K/V exclusively into the supplied compact views | bool |
+| `query_dtype` | Attribute | Optional explicit main Q dtype. With `query_fp8=True`, the explicit dtype must also be FP8 E4M3 | optional torch dtype |
 | `query_fp8` | Attribute | Saturate and store the main query as FP8; defaults to false | bool |
 | query, index query | Output | Main query follows `query_fp8`; index query follows its cache | bfloat16 or float8_e4m3fn / index cache dtype |
 
@@ -43,7 +50,7 @@
 - Cache writes use the actual tensor strides, including block padding.
 - Slots outside `num_actual_tokens`, and negative slots, do not update a cache. The caller must keep valid slots in range and must not write the same destination twice in one call.
 - Normalization accumulates in FP32 and rounds back to BF16 before RoPE. Main K is rounded to the model dtype before the cache store. FP8 E4M3 caches are clamped to ±448 before the store.
-- FP8 main-query output preserves the former post-RoPE BF16 rounding, then clamps to ±448 before the E4M3 store. With an actual FP8 main cache, the production caller enables it for pure decode and for batches whose prefill consumer is Union. Other prefill backends retain BF16 queries. Index-query dtype and all cache writes are independent of this option.
+- FP8 main-query output preserves the former post-RoPE BF16 rounding, then clamps to ±448 before the E4M3 store. Compact A8C4 layers enable it for decode-only batches. The eight FP8 fallback layers keep BF16 Q. Native FP8 layers enable it for decode-only batches and Union prefill. Other prefill backends retain BF16 queries. Index-query dtype and all cache writes are independent of this option.
 - The GBSA wrapper reuses an already-FP8 query without another clamp or cast. This is independent of the compiler `fuse_qknorm_rope` pass.
 - A forward without attention metadata only zeroes the attention output and does not touch the cache.
 - No new environment variable. MoE, FlashComm, and speculative-decoding policy are unchanged.

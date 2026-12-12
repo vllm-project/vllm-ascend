@@ -49,6 +49,61 @@ else:
 SPARSE_BLOCK_SIZE = 128
 SCORE_BLOCK_STRIDE_ALIGNMENT = 16
 
+
+@triton.jit
+def _unpack_e2m1(packed, dimension, scale):
+    code = (packed >> ((dimension % 2) * 4)) & 15
+    magnitude_code = code & 7
+    magnitude = tl.where(
+        magnitude_code < 4,
+        magnitude_code.to(tl.float32) * 0.5,
+        tl.where(magnitude_code < 6, magnitude_code - 2, (magnitude_code - 4) * 2).to(tl.float32),
+    )
+    signed = tl.where((code & 8) != 0, -magnitude, magnitude)
+    return (signed * scale.to(tl.float32)).to(tl.bfloat16)
+
+
+@triton.jit
+def _unpack_compact_prefill_kernel(
+    packed, scales, table, lengths, out, width, table_stride, packed_stride, scale_stride, TILE: tl.constexpr
+):
+    dest = tl.program_id(0)
+    batch = dest // width
+    block = dest % width
+    remaining = tl.load(lengths + batch) - block * 128
+    if remaining <= 0:
+        return
+    page = tl.load(table + batch * table_stride + block).to(tl.int64)
+    # Never dereference a negative padding slot in the source table.
+    remaining = tl.where(page >= 0, remaining, 0)
+    page = tl.maximum(page, 0)
+    # D128 compact pages have contiguous bytes and eight BF16 scales per token.
+    # Use the actual page strides for interleaved physical K and V planes.
+    offsets = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    data = tl.load(packed + page * packed_stride + offsets // 2)
+    scale = tl.load(scales + page * scale_stride + offsets // 16)
+    values = _unpack_e2m1(data, offsets, scale)
+    tl.store(out + dest * (128 * 128) + offsets, tl.where(offsets // 128 < remaining, values, 0.0))
+
+
+def unpack_compact_prefill(
+    cache: tuple[torch.Tensor, torch.Tensor],
+    scales: tuple[torch.Tensor, torch.Tensor],
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    width: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather one layer's compact pages into the bounded BF16 Union workspace."""
+    pages = seq_lens.shape[0] * width
+    out = torch.empty((2, pages, 128, 1, 128), device=block_table.device, dtype=torch.bfloat16)
+    tile = 4096
+    for data, scale, dst in zip(cache, scales, out.unbind()):
+        _unpack_compact_prefill_kernel[(pages, 128 * 128 // tile)](
+            data, scale, block_table, seq_lens, dst, width, block_table.stride(0), data.stride(0), scale.stride(0), tile
+        )
+    return out[0], out[1]
+
+
 # Index-score kernel configuration.
 PREFILL_SCORE_QUERY_TILE_SIZE = 96
 
@@ -740,12 +795,22 @@ def _gqa_sparse_fwd_kernel(
     stride_od,
     stride_bt_b,
     BLOCK_SIZE_Q: tl.constexpr,
-    BLOCK_SIZE_K: tl.constexpr,  # == SPARSE_BLOCK_SIZE (128)
+    BLOCK_SIZE_K: tl.constexpr,  # One page, or a bounded FP4 page sub_tile.
     BLOCK_SIZE_D: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr,
     BLOCK_SIZE_T: tl.constexpr,
     BLOCK_SIZE_QH: tl.constexpr,
     USE_FP8: tl.constexpr,  # fp8 KV cache: dequantize K/V to q.dtype on load
+    k_scale_ptr=None,
+    v_scale_ptr=None,
+    stride_ks_blk=0,
+    stride_ks_pos=0,
+    stride_ks_h=0,
+    stride_vs_blk=0,
+    stride_vs_pos=0,
+    stride_vs_h=0,
+    USE_A8C4: tl.constexpr = False,
+    CACHE_BLOCK_SIZE: tl.constexpr = 128,
 ):
     sm_scale_log2e = sm_scale * 1.4426950409
     pid_q = tl.program_id(0)
@@ -780,6 +845,8 @@ def _gqa_sparse_fwd_kernel(
             order=(2, 1, 0),
         )
         q = tl.load(q_ptrs, boundary_check=(0, 1, 2), padding_option="zero")
+        if USE_A8C4:
+            q = q.to(tl.bfloat16)
         off_q = (
             tl.arange(0, BLOCK_SIZE_Q)[:, None]
             + pid_q_j * BLOCK_SIZE_Q
@@ -795,51 +862,75 @@ def _gqa_sparse_fwd_kernel(
             t_ptr_j = t_ptr_j + stride_tk
             valid_blk = blk >= 0
             safe_blk = tl.maximum(blk, 0)
-            c = safe_blk * BLOCK_SIZE_K
+            c = safe_blk * CACHE_BLOCK_SIZE
             page = tl.load(bt_row + safe_blk, mask=valid_blk, other=-1).to(tl.int64)
             valid_page = valid_blk & (page >= 0)
-            safe_page = tl.maximum(page, 0)
-            pos = c + off_n
-            pos_mask = (pos < seq_len) & valid_page
-            k = tl.load(
-                k_cache_ptr
-                + safe_page * stride_k_blk
-                + off_n[None, :] * stride_k_pos
-                + pid_kh * stride_k_h
-                + off_d[:, None] * stride_k_d,
-                mask=d_mask[:, None],
-                other=0.0,
-            )
-            if USE_FP8:
-                k = k.to(q.dtype)
-            qk = tl.zeros((BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_K), dtype=tl.float32)
-            # causal: q_abs_pos - k_off >= block_start (c)
-            qk += tl.where(off_q[:, None, :] >= c, 0, float("-inf"))
-            qk = tl.reshape(qk, BLOCK_SIZE_QH, BLOCK_SIZE_K)
-            qk += tl.dot(q, k) * sm_scale_log2e
-            qk = tl.where(pos_mask[None, :], qk, float("-inf"))
-            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            active_i = m_ij > float("-inf")
-            p = tl.exp2(qk - m_ij[:, None])
-            p = tl.where(active_i[:, None], p, 0.0)
-            l_ij = tl.sum(p, axis=1)
-            acc_scale = tl.where(active_i, tl.exp2(m_i - m_ij), tl.zeros_like(m_i))
-            acc_o = acc_o * acc_scale[:, None]
-            v = tl.load(
-                v_cache_ptr
-                + safe_page * stride_v_blk
-                + off_n[:, None] * stride_v_pos
-                + pid_kh * stride_v_h
-                + off_d[None, :] * stride_v_d,
-                mask=d_mask[None, :],
-                other=0.0,
-            )
-            if USE_FP8:
-                v = v.to(q.dtype)
-            acc_o += tl.dot(p.to(v.dtype), v)
-            m_i = m_ij
-            lse_next = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
-            lse_i = tl.where(active_i, lse_next, lse_i)
+            tile_end = tl.where(valid_page, tl.minimum(CACHE_BLOCK_SIZE, seq_len - c), 0)
+            for tile_start in range(0, tile_end, BLOCK_SIZE_K):
+                pos = c + tile_start + off_n
+                pos_mask = pos < seq_len
+                cache_d = off_d // 2 if USE_A8C4 else off_d
+                k = tl.load(
+                    k_cache_ptr
+                    + page * stride_k_blk
+                    + (off_n[None, :] + tile_start) * stride_k_pos
+                    + pid_kh * stride_k_h
+                    + cache_d[:, None] * stride_k_d,
+                    mask=d_mask[:, None],
+                    other=0.0,
+                )
+                if USE_FP8:
+                    k = k.to(q.dtype)
+                if USE_A8C4:
+                    k_scale = tl.load(
+                        k_scale_ptr
+                        + page * stride_ks_blk
+                        + (off_n[None, :] + tile_start) * stride_ks_pos
+                        + pid_kh * stride_ks_h
+                        + (off_d[:, None] // 16),
+                        mask=d_mask[:, None],
+                        other=0.0,
+                    )
+                    k = _unpack_e2m1(k, off_d[:, None], k_scale)
+                qk = tl.zeros((BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_K), dtype=tl.float32)
+                # causal: q_abs_pos - k_off >= block_start (c)
+                qk += tl.where(off_q[:, None, :] >= c + tile_start, 0, float("-inf"))
+                qk = tl.reshape(qk, BLOCK_SIZE_QH, BLOCK_SIZE_K)
+                qk += tl.dot(q, k) * sm_scale_log2e
+                qk = tl.where(pos_mask[None, :], qk, float("-inf"))
+                m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+                active_i = m_ij > float("-inf")
+                p = tl.exp2(qk - m_ij[:, None])
+                p = tl.where(active_i[:, None], p, 0.0)
+                l_ij = tl.sum(p, axis=1)
+                acc_scale = tl.where(active_i, tl.exp2(m_i - m_ij), tl.zeros_like(m_i))
+                acc_o = acc_o * acc_scale[:, None]
+                v = tl.load(
+                    v_cache_ptr
+                    + page * stride_v_blk
+                    + (off_n[:, None] + tile_start) * stride_v_pos
+                    + pid_kh * stride_v_h
+                    + cache_d[None, :] * stride_v_d,
+                    mask=d_mask[None, :],
+                    other=0.0,
+                )
+                if USE_FP8:
+                    v = v.to(q.dtype)
+                if USE_A8C4:
+                    v_scale = tl.load(
+                        v_scale_ptr
+                        + page * stride_vs_blk
+                        + (off_n[:, None] + tile_start) * stride_vs_pos
+                        + pid_kh * stride_vs_h
+                        + (off_d[None, :] // 16),
+                        mask=d_mask[None, :],
+                        other=0.0,
+                    )
+                    v = _unpack_e2m1(v, off_d[None, :], v_scale)
+                acc_o += tl.dot(p.to(v.dtype), v)
+                m_i = m_ij
+                lse_next = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
+                lse_i = tl.where(active_i, lse_next, lse_i)
         has_lse = lse_i > float("-inf")
         acc_o = tl.where(
             has_lse[:, None],
@@ -916,7 +1007,7 @@ def _gqa_sparse_decode_kernel(
     stride_l_b,
     stride_l_h,
     stride_bt_b,
-    BLOCK_SIZE_K: tl.constexpr,  # == SPARSE_BLOCK_SIZE (128)
+    BLOCK_SIZE_K: tl.constexpr,  # One page, or a bounded FP4 page sub_tile.
     NUM_TOPK_CHUNKS: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr,
     BLOCK_SIZE_D: tl.constexpr,
@@ -1452,6 +1543,8 @@ def minimax_m3_sparse_attn(
     num_kv_heads: int,
     sm_scale: float,
     output: torch.Tensor,  # [total_q, num_heads, head_dim]
+    *,
+    dequant_scale: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """GQA block-sparse attention over the selected blocks. block_size_q == 1."""
     k_cache, v_cache = _split_triton_main_kv_cache(kv_cache)
@@ -1460,6 +1553,33 @@ def minimax_m3_sparse_attn(
     topk = topk_idx.shape[-1]
     gqa_group_size = num_heads // num_kv_heads
     use_fp8 = k_cache.dtype in _FP8_DTYPES or v_cache.dtype in _FP8_DTYPES
+    packed_kwargs = {}
+    if dequant_scale is not None:
+        k_scale, v_scale = dequant_scale
+        if (
+            k_cache.dtype != torch.uint8
+            or v_cache.dtype != torch.uint8
+            or head_dim != 128
+            or k_cache.shape[-1] != head_dim // 2
+            or k_scale.shape != (*k_cache.shape[:-1], head_dim // 16)
+            or v_scale.shape != k_scale.shape
+            or k_scale.dtype != torch.bfloat16
+            or v_scale.dtype != torch.bfloat16
+            or k_scale.stride(-1) != 1
+            or v_scale.stride(-1) != 1
+        ):
+            raise ValueError("Compact prefill requires D128 packed E2M1 K/V and BF16 group-16 scales")
+        packed_kwargs = dict(
+            k_scale_ptr=k_scale,
+            v_scale_ptr=v_scale,
+            stride_ks_blk=k_scale.stride(0),
+            stride_ks_pos=k_scale.stride(1),
+            stride_ks_h=k_scale.stride(2),
+            stride_vs_blk=v_scale.stride(0),
+            stride_vs_pos=v_scale.stride(1),
+            stride_vs_h=v_scale.stride(2),
+            USE_A8C4=True,
+        )
     grid = (max_query_len, num_kv_heads, batch)
     _gqa_sparse_fwd_kernel[grid](
         q,
@@ -1496,8 +1616,9 @@ def minimax_m3_sparse_attn(
         output.stride(2),
         block_table.stride(0),
         BLOCK_SIZE_Q=1,
-        BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
+        BLOCK_SIZE_K=32 if dequant_scale is not None else SPARSE_BLOCK_SIZE,
         USE_FP8=use_fp8,
+        **packed_kwargs,
         **_sparse_attn_num_stages_kwarg(),
     )
 

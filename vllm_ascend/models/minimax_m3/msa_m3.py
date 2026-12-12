@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import typing
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import import_module
@@ -80,6 +81,8 @@ if not vllm_version_is("0.34.0"):
 # Minimum used by heterogeneous-KV alignment; the final FP8 cache block is 128.
 _MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
 
+MainKVCacheFormat = typing.Literal["native", "fp8_fallback", "a8c4"]
+
 
 @lru_cache
 def _cann_index_score_available() -> bool:
@@ -128,6 +131,10 @@ else:
 
 # CANN GenericBlockSparseAttentionMetadata returns exactly 1024 int32 values.
 _GBSA_METADATA_SIZE = 1024
+
+# Each D128 BF16 K/V page pair costs 64 KiB. Bound temporary prefill
+# storage to 256 MiB per rank, including padding between requests.
+_MAX_COMPACT_UNION_PAGES = 4096
 
 
 @lru_cache
@@ -854,6 +861,8 @@ class AscendMiniMaxM3SparsePrefillMetadata:
     num_union_groups: int = 0
     cu_seqlens_q_int64: torch.Tensor | None = None
     union_gbsa_metadata: dict[tuple[int, int], torch.Tensor] | None = None
+    compact_union_gbsa_metadata: dict[tuple[int, int], torch.Tensor] | None = None
+    compact_block_table: torch.Tensor | None = None
     union_topk_counts: dict[int, torch.Tensor] | None = None
     union_topk_counts_cpu: dict[int, torch.Tensor] | None = None
     union_topk_count_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -925,16 +934,19 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         )
         self.prefill_cu_seqlens_q_buffer = torch.empty_like(self.context_len_buffer)
         self.prefill_cu_seqlens_q_int64_buffer = torch.empty_like(self.context_len_buffer, dtype=torch.int64)
-        union_configs: set[tuple[int, int]] = set()
+        union_configs: set[tuple[int, int, bool]] = set()
         context = vllm_config.compilation_config.static_forward_context
         for name in layer_names:
             layer = context[name]
-            if _can_use_union_attention(
+            cache_format = getattr(layer, "main_kv_cache_format", "native")
+            if cache_format != "fp8_fallback" and _can_use_union_attention(
                 kv_cache_spec.dtype, layer.num_heads, layer.num_kv_heads, layer.head_dim, self.block_size
             ):
-                union_configs.add((layer.num_heads, layer.topk_blocks))
+                union_configs.add((layer.num_heads, layer.topk_blocks, cache_format == "a8c4"))
+        self.has_compact_union = any(compact for _, _, compact in union_configs)
         # Like decode metadata, keep stable addresses for graph capture.
-        # All layers with matching head count/topk share a schedule per build.
+        # Native and unpacked BF16 pages can have the same head count and TopK
+        # but need different quantization modes in the GBSA schedule.
         self.union_gbsa_metadata_buffers = {
             config: torch.empty(_GBSA_METADATA_SIZE, dtype=torch.int32, device=device) for config in union_configs
         }
@@ -945,7 +957,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         # separate-TopK path. If the dtypes diverge, check the producer before skipping the sort.
         self.union_topk_count_buffers = {
             topk: torch.empty((1, self.context_len_buffer.numel()), dtype=torch.int32, device=device)
-            for topk in {topk for _, topk in union_configs}
+            for topk in {topk for _, topk, _ in union_configs}
             if _USE_ASCENDC_INDEX_SCORE_PREFILL and _can_use_index_score_topk_fusion(topk)
         }
         self.pin_union_topk_counts = device.type != "cpu" and is_pin_memory_available()
@@ -969,7 +981,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         hardware_profile = get_current_hardware_profile()
         self.reuse_decode_gbsa_metadata = hardware_profile.supports(HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE)
         self.decode_gbsa_kv_dtype = kv_cache_spec.dtype
-        self.decode_gbsa_configs: set[tuple[int, int, int, int]] = set()
+        self.decode_gbsa_configs: set[tuple[int, int, int, int, torch.dtype]] = set()
         if (
             self.reuse_decode_gbsa_metadata
             and self.block_size == _MSA_INDEX_BLOCK_SIZE
@@ -989,16 +1001,30 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             context = vllm_config.compilation_config.static_forward_context
             for name in layer_names:
                 layer = context[name]
-                self.decode_gbsa_configs.add((layer.num_heads, layer.num_kv_heads, layer.head_dim, layer.topk_blocks))
+                kv_dtype = (
+                    torch.uint8 if getattr(layer, "main_kv_cache_format", "native") == "a8c4" else kv_cache_spec.dtype
+                )
+                self.decode_gbsa_configs.add(
+                    (layer.num_heads, layer.num_kv_heads, layer.head_dim, layer.topk_blocks, kv_dtype)
+                )
         # CANN's fixed output layout is independent of batch size. Each layer
         # configuration/query length can share one persistent buffer across
         # graph sizes: build and forward use the same stream, so copy_ finishes
         # after the preceding forward and before this forward's consumers.
         self.decode_gbsa_metadata_buffers = {
-            (*config, query_len): torch.empty(_GBSA_METADATA_SIZE, dtype=torch.int32, device=device)
+            self._decode_gbsa_buffer_key(config, query_len): torch.empty(
+                _GBSA_METADATA_SIZE, dtype=torch.int32, device=device
+            )
             for config in self.decode_gbsa_configs
             for query_len in self.decode_gbsa_query_lengths
         }
+
+    def _decode_gbsa_buffer_key(
+        self, config: tuple[int, int, int, int, torch.dtype], query_len: int
+    ) -> tuple[Any, ...]:
+        key = (*config[:4], query_len)
+        # Preserve native keys; distinguish FP8 schedules from A8C4 schedules.
+        return key if config[4] == self.decode_gbsa_kv_dtype else (*key, config[4])
 
     def _get_decode_cu_seqlens_q(self, num_reqs: int, query_len: int) -> torch.Tensor:
         if (
@@ -1034,7 +1060,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             seq_lens = common_attn_metadata.seq_lens[:num_reqs]
             cu_seqlens_q = self._get_decode_cu_seqlens_q(num_reqs, metadata.decode_query_len)
         num_tokens = seq_lens.numel() * metadata.decode_query_len
-        for num_heads, num_kv_heads, head_size, topk in self.decode_gbsa_configs:
+        for num_heads, num_kv_heads, head_size, topk, kv_dtype in self.decode_gbsa_configs:
             key = _decode_gbsa_metadata_key(
                 num_tokens,
                 num_heads,
@@ -1042,7 +1068,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 head_size,
                 topk,
                 metadata.decode_query_len,
-                self.decode_gbsa_kv_dtype,
+                kv_dtype,
             )
             schedule = prepare_decode_gbsa_metadata(
                 seq_lens,
@@ -1053,10 +1079,12 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 head_size,
                 topk,
                 metadata.block_table.shape[-1],
-                self.decode_gbsa_kv_dtype,
+                kv_dtype,
             )
             buffer = self.decode_gbsa_metadata_buffers[
-                (num_heads, num_kv_heads, head_size, topk, metadata.decode_query_len)
+                self._decode_gbsa_buffer_key(
+                    (num_heads, num_kv_heads, head_size, topk, kv_dtype), metadata.decode_query_len
+                )
             ]
             buffer.copy_(schedule)
             metadata.gbsa_metadata_cache[key] = buffer
@@ -1123,7 +1151,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 cu_q_int64 = self.prefill_cu_seqlens_q_int64_buffer[: active_prefills + 1]
                 cu_q_int64.copy_(cu_seqlens_q)
                 prefill_metadata.cu_seqlens_q_int64 = cu_q_int64
-                prefill_metadata.union_gbsa_metadata = self.union_gbsa_metadata_buffers
+                prefill_metadata.union_gbsa_metadata = {}
                 prefill_metadata.union_topk_counts = {
                     topk: buffer[:, :num_prefill_tokens] for topk, buffer in self.union_topk_count_buffers.items()
                 }
@@ -1132,7 +1160,22 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 # layer requests fallback counts. Snapshot the batch inputs.
                 prefill_metadata.union_topk_count_inputs = (prefill_query_lens_cpu, prefill_kv_lens_cpu.clone())
                 prefill_metadata.pin_union_topk_counts = self.pin_union_topk_counts
-                for (num_heads, topk), buffer in self.union_gbsa_metadata_buffers.items():
+                pages = active_prefills * max_kv_blocks
+                if self.has_compact_union and 0 < pages <= _MAX_COMPACT_UNION_PAGES:
+                    prefill_metadata.compact_union_gbsa_metadata = {}
+                    # All compact layers reuse this logical-to-scratch mapping.
+                    prefill_metadata.compact_block_table = torch.arange(
+                        pages, device=block_table.device, dtype=torch.int32
+                    ).view(active_prefills, max_kv_blocks)
+                for (num_heads, topk, compact), buffer in self.union_gbsa_metadata_buffers.items():
+                    schedules = (
+                        prefill_metadata.compact_union_gbsa_metadata
+                        if compact
+                        else prefill_metadata.union_gbsa_metadata
+                    )
+                    if schedules is None:
+                        continue
+                    schedules[num_heads, topk] = buffer
                     buffer.copy_(
                         prepare_union_gbsa_metadata(
                             cu_q_int64,
@@ -1143,7 +1186,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                             prefill_metadata.max_seq_len,
                             num_heads,
                             topk,
-                            self.decode_gbsa_kv_dtype,
+                            torch.bfloat16 if compact else self.decode_gbsa_kv_dtype,
                         )
                     )
 
@@ -1194,6 +1237,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         *,
         topk_blocks: int,
         sparse_block_size: int,
+        main_kv_cache_format: MainKVCacheFormat = "native",
     ) -> None:
         if kv_cache_dtype.startswith("fp8") and not get_current_hardware_profile().supports(
             HardwareCapability.FP8_ATTENTION
@@ -1211,8 +1255,9 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         self.topk_blocks = topk_blocks
         self.block_size = sparse_block_size
         self._dequant_scale: torch.Tensor | None = None
-        # Load optional native backends before graph capture.
-        self.use_union_attention = _can_use_union_attention(
+        self.main_kv_cache_format = main_kv_cache_format
+        # Keep the eight FP8 fallback layers on their validated precision path.
+        self.use_union_attention = main_kv_cache_format != "fp8_fallback" and _can_use_union_attention(
             kv_cache_dtype, num_heads, self.num_kv_heads, head_size, sparse_block_size
         )
 
@@ -1238,6 +1283,17 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
 
         num_decode_tokens = main_md.num_decode_tokens
         num_tokens = main_md.num_actual_tokens
+        prefill_cache = kv_cache
+        decode_cache = kv_cache
+        fp4_scales = None
+        if self.main_kv_cache_format == "a8c4":
+            from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import cached_compact_a8c4_cache_views
+
+            (k4, ks), (v4, vs) = cached_compact_a8c4_cache_views(self, kv_cache)
+            # Compact pages have no FP8 mirror. Both phases must
+            # consume the same packed cache; fallback layers keep native FP8.
+            prefill_cache = decode_cache = (k4, v4)
+            fp4_scales = (ks, vs)
         hd = self.head_size
         q = query[:num_tokens].view(-1, self.num_heads, hd)
         out = output[:num_tokens].view(-1, self.num_heads, hd)
@@ -1269,7 +1325,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                 )
             minimax_m3_sparse_attn_decode(
                 q[:num_decode_tokens],
-                kv_cache,
+                decode_cache,
                 decode_topk,
                 d.block_table,
                 d.seq_lens,
@@ -1279,7 +1335,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                 d.decode_query_len,
                 block_size=self.block_size,
                 select_num_idx=decode_select_num_idx,
-                dequant_scale=self._dequant_scale,
+                dequant_scale=fp4_scales if fp4_scales is not None else self._dequant_scale,
                 cu_seqlens_q=d.cu_seqlens_q,
                 gbsa_metadata_cache=d.gbsa_metadata_cache,
                 indices_are_sorted=_USE_ASCENDC_INDEX_SCORE_DECODE or _TRITON_DECODE_SUPPORTS_SORTED_INDICES,
@@ -1292,9 +1348,23 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
             prefill_counts = None
             if isinstance(prefill_topk, tuple):
                 prefill_topk, prefill_counts = prefill_topk
-            # Prefill priority: Union -> native GBSA.
-            if self.use_union_attention:
-                assert p.union_gbsa_metadata is not None
+            if self.use_union_attention and (fp4_scales is None or p.compact_block_table is not None):
+                schedules = p.union_gbsa_metadata
+                prefill_q = q[num_decode_tokens:]
+                table = p.block_table
+                if fp4_scales is not None:
+                    from .ops.msa_m3_npu import _to_fp8_e4m3
+                    from .ops.msa_m3_triton import unpack_compact_prefill
+
+                    # Mode 8 has no Union mask. Match the original FP8 Q and BF16
+                    # dequantization, then use the native unquantized Union kernel.
+                    prefill_q = _to_fp8_e4m3(prefill_q).bfloat16()
+                    prefill_cache = unpack_compact_prefill(
+                        prefill_cache, fp4_scales, table, p.seq_lens, p.max_kv_blocks
+                    )
+                    table = p.compact_block_table
+                    schedules = p.compact_union_gbsa_metadata
+                assert schedules is not None
                 counts = prefill_counts
                 if counts is None:
                     counts = p.get_union_topk_counts(self.topk_blocks, prefill_topk)
@@ -1302,10 +1372,10 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     # Recount and sort the actual selections when CANN returns incompatible counts.
                     counts = None
                 minimax_m3_sparse_attn_union(
-                    q[num_decode_tokens:],
-                    kv_cache,
+                    prefill_q,
+                    prefill_cache,
                     prefill_topk,
-                    p.block_table,
+                    table,
                     p.cu_seqlens_q_int64,
                     p.seq_lens,
                     p.num_union_groups,
@@ -1314,14 +1384,14 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     p.max_seq_len,
                     self.scale,
                     out[num_decode_tokens:],
-                    p.union_gbsa_metadata[(self.num_heads, self.topk_blocks)],
+                    schedules[(self.num_heads, self.topk_blocks)],
                     select_num_idx=counts,
                     indices_are_sorted=counts is not None,
                 )
             else:
                 minimax_m3_sparse_attn(
                     q[num_decode_tokens:],
-                    kv_cache,
+                    prefill_cache,
                     prefill_topk,
                     p.block_table,
                     p.cu_seqlens_q,
@@ -1332,6 +1402,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     self.scale,
                     out[num_decode_tokens:],
                     block_size=self.block_size,
+                    dequant_scale=fp4_scales,
                     **int8_scales,
                 )
         return output
