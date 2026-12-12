@@ -10,10 +10,12 @@ from tests.e2e.common.rlhf.weight_transfer.case import (
     DEEPSEEK_V4_MTP_CASE,
     PACKED_LANE_SKIP_REASON,
 )
+from tests.e2e.common.rlhf.weight_transfer.draft import hdk_version_supported
 from tests.e2e.common.rlhf.weight_transfer.hccl import run_draft_hccl_weight_transfer
 
-pytestmark = pytest.mark.skip(
-    reason="Temporarily disabled due to CI failures after #20205; re-enable after the tests are fixed"
+pytestmark = pytest.mark.skipif(
+    not hdk_version_supported(),
+    reason="DeepSeek draft HCCL weight transfer requires NPU HDK >= 26.0.rc3 and a detectable HDK version",
 )
 
 
