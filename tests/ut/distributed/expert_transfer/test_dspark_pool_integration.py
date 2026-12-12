@@ -352,6 +352,8 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
         },
     )
     runner = runner_class()
+    # This isolated runner has no draft KV cache.
+    runner._draft_swa_null_cleanup_pending = False
     runner.model = torch.nn.Module()
     runner.model._expert_offload_manager = manager
     runner.model_state = SimpleNamespace(finish_execution=Mock())
