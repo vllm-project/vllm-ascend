@@ -15,6 +15,9 @@
 
 #include "quant_lightning_indexer_v2_tiling.h"
 
+#include <algorithm>
+#include <limits>
+
 #include "../op_kernel/quant_lightning_indexer_v2_template_tiling_key.h"
 
 using namespace ge;
@@ -1115,9 +1118,9 @@ ge::graphStatus QLIV2InfoParser::GetGSize()
                         "The value of (the head num of q divided by the head num of k) must <= 64"),
                     return ge::GRAPH_FAILED);
     } else {
-        // 910b/910_93: 支持 gSize=64/32 (32 参照 v1 quant_lightning_indexer, mBaseSize=4*gSize 推导)
-        OP_CHECK_IF((gSize_ != G_SIZE_LIMIT) && (gSize_ != G_SIZE_LIMIT_32_950),
-                    OP_LOGE(opName_, "N1 is %u, N2 is %u, N1 divided by N2 must equal 64 or 32.", n1Size_, n2Size_),
+        // 910b/910_93: 支持 gSize=64/32 (32 参照 v1 quant_lightning_indexer) 与 fast 模板的 24
+        OP_CHECK_IF((gSize_ != G_SIZE_LIMIT) && (gSize_ != G_SIZE_LIMIT_32_950) && (gSize_ != GSIZE_FAST_24),
+                    OP_LOGE(opName_, "N1 is %u, N2 is %u, N1 divided by N2 must equal 64, 32, or 24.", n1Size_, n2Size_),
                     return ge::GRAPH_FAILED);
     }
 
@@ -1240,7 +1243,7 @@ ge::graphStatus QLIV2InfoParser::GetS2SizeForPageAttention()
         return ge::GRAPH_FAILED);
 
     maxBlockNumPerBatch_ = opParamInfo_.blockTable.tensor->GetStorageShape().GetDim(1);
-    s2Size_ = maxBlockNumPerBatch_ * blockSize_;
+    s2Size_ = static_cast<int64_t>(maxBlockNumPerBatch_) * static_cast<int64_t>(blockSize_);
     OP_LOGI(context_->GetNodeName(), "maxBlockNumPerBatch_ is %d, blockSize_ is %d, s2Size_ is %d",
             maxBlockNumPerBatch_, blockSize_, s2Size_);
     return ge::GRAPH_SUCCESS;
@@ -1885,6 +1888,32 @@ static ge::graphStatus TilingPrepareForQuantLightningIndexerV2(gert::TilingParse
     return ge::GRAPH_SUCCESS;
 }
 
+namespace {
+constexpr uint64_t FAST_S1_TILE_ROWS = 384ULL;
+
+bool IsFastTemplateEligible(uint32_t gSize, DataLayout layoutQ, DataLayout layoutK, int32_t sparseMode,
+                            uint32_t cmpRatio, uint32_t returnValue, bool isArch22, bool isInt8)
+{
+    return isArch22 && isInt8 && ((gSize == GSIZE_FAST_24) || (gSize == GSIZE_FAST_32)) &&
+           (layoutQ == DataLayout::TND) && (layoutK == DataLayout::PA_BBND) && (sparseMode == SPARSE_MODE_LOWER) &&
+           ((cmpRatio == 1U) || (cmpRatio == 2U)) && (returnValue == 0U);
+}
+
+uint64_t FastS1Tile(uint32_t gSize)
+{
+    return gSize == 0U ? 0ULL : FAST_S1_TILE_ROWS / static_cast<uint64_t>(gSize);
+}
+
+uint64_t FastTileCountUpper(uint64_t t1Size, uint32_t bSize, uint32_t gSize)
+{
+    const uint64_t tile = FastS1Tile(gSize);
+    if ((tile == 0ULL) || (bSize == 0U)) {
+        return 0ULL;
+    }
+    return ((t1Size + tile - 1U) / tile) + static_cast<uint64_t>(bSize) - 1ULL;
+}
+} // namespace
+
 // --------------------------QuantLightningIndexerV2Tiling类成员函数定义-----------------------
 ge::graphStatus QuantLightningIndexerV2Tiling::DoTiling(QLIV2TilingInfo *tilingInfo)
 {
@@ -1892,7 +1921,46 @@ ge::graphStatus QuantLightningIndexerV2Tiling::DoTiling(QLIV2TilingInfo *tilingI
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(tilingInfo->platformInfo);
     uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
-    uint32_t blockDim = ascendcPlatform.CalcTschBlockDim(aivNum, aicNum, aivNum);
+
+    const bool isArch22 = ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201;
+    const bool candidateOff = (tilingInfo->candidateMode == CANDIDATE_MODE_OFF);
+    const bool fastTemplate =
+        isArch22 && candidateOff && !tilingInfo->dcpEnable && (tilingInfo->opParamInfo.sequsedQ.tensor == nullptr) &&
+        (tilingInfo->opParamInfo.outputIdxOffset.tensor == nullptr) && (tilingInfo->s2Size >= 0) &&
+        (tilingInfo->s2Size <= static_cast<int64_t>(std::numeric_limits<int32_t>::max() - 512)) &&
+        IsFastTemplateEligible(tilingInfo->gSize, tilingInfo->inputQLayout, tilingInfo->inputKLayout,
+                               tilingInfo->sparseMode, tilingInfo->cmpRatio, tilingInfo->returnValue, true,
+                               tilingInfo->inputQType == ge::DT_INT8);
+    if (isArch22 && (tilingInfo->gSize == GSIZE_FAST_24) && !fastTemplate) {
+        OP_LOGE(tilingInfo->opName,
+                "gSize=24 on arch22 requires fast template (candidate_mode=3, dcp disabled, seqused_q=None, "
+                "output_idx_offset=None, int8, layout_q=TND, layout_k=PA_BBND, mask_mode=3, cmp_ratio=1/2, "
+                "return_value=0).");
+        return ge::GRAPH_FAILED;
+    }
+
+    constexpr uint32_t FAST_AIV_PER_GROUP = 2U;
+    uint32_t blockDim = 0;
+    uint32_t fastTemplateAicNum = 0;
+    uint64_t fastS1Tile = 0;
+    uint64_t fastTileCountUpper = 0;
+    uint64_t fastWorkspaceGroupStride = 0;
+    if (fastTemplate) {
+        const uint64_t t1Size =
+            static_cast<uint64_t>(tilingInfo->opParamInfo.query.shape->GetStorageShape().GetDim(DIM_IDX_ZERO));
+        fastS1Tile = FastS1Tile(tilingInfo->gSize);
+        fastTileCountUpper = FastTileCountUpper(t1Size, tilingInfo->bSize, tilingInfo->gSize);
+        const uint64_t workGroupCount = fastTileCountUpper * tilingInfo->n2Size;
+        fastTemplateAicNum = static_cast<uint32_t>(std::min<uint64_t>(aicNum, workGroupCount));
+        if (fastTemplateAicNum == 0U) {
+            OP_LOGE(tilingInfo->opName, "Fast template has no executable S1 tile.");
+            return ge::GRAPH_FAILED;
+        }
+        blockDim = ascendcPlatform.CalcTschBlockDim(fastTemplateAicNum * FAST_AIV_PER_GROUP, fastTemplateAicNum,
+                                                    fastTemplateAicNum * FAST_AIV_PER_GROUP);
+    } else {
+        blockDim = ascendcPlatform.CalcTschBlockDim(aivNum, aicNum, aivNum);
+    }
     context_->SetBlockDim(blockDim);
 
     // -------------set workspacesize-----------------
@@ -1920,6 +1988,43 @@ ge::graphStatus QuantLightningIndexerV2Tiling::DoTiling(QLIV2TilingInfo *tilingI
             V1_DECODE_DATA_NUM * S1_BASE_SIZE * V1_RES_ELEM_TYPE * TOPK_MAX_SIZE_950 * V1_RES_ELEM_SIZE * aicNum;
         // 临时存储Decode中间参数信息大小: 2(头/尾)*8(s1Base)*16(paramNum)*sizeof(int64_t)*24=48k
         workspaceSize += V1_DECODE_DATA_NUM * S1_BASE_SIZE * V1_DECODE_PARAM_NUM * V1_DECODE_PARAM_ELEM_SIZE * aicNum;
+    } else if (fastTemplate) {
+        constexpr uint64_t SCORE_RING_DEPTH = 56;
+        constexpr uint64_t SCORE_ROWS = 512;
+        constexpr uint64_t SCORE_STORAGE_COLS = 16;
+        constexpr uint64_t TOPK_STATE_ELEM_NUM = 2;
+        constexpr uint64_t WEIGHT_ELEM_BYTES = sizeof(uint16_t);
+        constexpr uint64_t WORKSPACE_RESERVE = 64ULL * 1024ULL;
+        constexpr uint64_t GROUP_ALIGN = 512ULL * 1024ULL;
+        constexpr uint64_t FAST_WEIGHT_ROW_STRIDE_G24 = 40ULL;
+        constexpr uint64_t FAST_WEIGHT_ROW_STRIDE_G32 = 32ULL;
+
+        const uint64_t sequencePerAiv = fastS1Tile / FAST_AIV_PER_GROUP;
+        const uint64_t scoreRingBytes = SCORE_RING_DEPTH * SCORE_ROWS * SCORE_STORAGE_COLS * sizeof(float);
+        const uint64_t topkStateBytes =
+            FAST_AIV_PER_GROUP * sequencePerAiv * TOPK_MAX_SIZE * TOPK_STATE_ELEM_NUM * sizeof(float);
+        const uint64_t residentStateBytes = scoreRingBytes + topkStateBytes;
+
+        const uint64_t weightRowStride =
+            (tilingInfo->gSize == GSIZE_FAST_24) ? FAST_WEIGHT_ROW_STRIDE_G24 : FAST_WEIGHT_ROW_STRIDE_G32;
+        const uint64_t weightWorkspaceBytes = fastTileCountUpper * fastS1Tile * weightRowStride * WEIGHT_ELEM_BYTES;
+
+        if ((residentStateBytes > std::numeric_limits<uint64_t>::max() - weightWorkspaceBytes) ||
+            (residentStateBytes + weightWorkspaceBytes > std::numeric_limits<uint64_t>::max() - WORKSPACE_RESERVE)) {
+            OP_LOGE(tilingInfo->opName, "Fast template workspace size overflows uint64.");
+            return ge::GRAPH_FAILED;
+        }
+        const uint64_t groupBytes = residentStateBytes + weightWorkspaceBytes + WORKSPACE_RESERVE;
+        if (groupBytes > std::numeric_limits<uint64_t>::max() - (GROUP_ALIGN - 1ULL)) {
+            OP_LOGE(tilingInfo->opName, "Fast template workspace alignment overflows uint64.");
+            return ge::GRAPH_FAILED;
+        }
+        fastWorkspaceGroupStride = ((groupBytes + GROUP_ALIGN - 1ULL) / GROUP_ALIGN) * GROUP_ALIGN;
+        if (fastWorkspaceGroupStride > std::numeric_limits<uint64_t>::max() / fastTemplateAicNum) {
+            OP_LOGE(tilingInfo->opName, "Fast template total workspace size overflows uint64.");
+            return ge::GRAPH_FAILED;
+        }
+        workspaceSize += fastWorkspaceGroupStride * fastTemplateAicNum;
     } else {
         uint32_t mm1ResSize = M_BASE_SIZE * S2_BASE_SIZE;
         workspaceSize += mm1ResSize * MM1_RES_ELEM_SIZE * DOUBLE_BUFFER * aicNum;
@@ -1998,6 +2103,7 @@ ge::graphStatus QuantLightningIndexerV2Tiling::DoTiling(QLIV2TilingInfo *tilingI
                     return ge::GRAPH_FAILED);
     }
     tilingData_.set_bSize(tilingInfo->bSize);
+    tilingData_.set_n2Size(tilingInfo->n2Size);
     tilingData_.set_s2Size(tilingInfo->s2Size);
     tilingData_.set_s1Size(tilingInfo->s1Size);
     tilingData_.set_sparseCount(tilingInfo->sparseCount);
@@ -2021,6 +2127,8 @@ ge::graphStatus QuantLightningIndexerV2Tiling::DoTiling(QLIV2TilingInfo *tilingI
     tilingData_.set_cpWorld(tilingInfo->cpWorld);
     tilingData_.set_cpRank(tilingInfo->cpRank);
     tilingData_.set_cpInterleaveSize(tilingInfo->cpInterleaveSize);
+    tilingData_.set_fastUsedCoreNum(fastTemplateAicNum);
+    tilingData_.set_fastWorkspaceGroupStride(fastWorkspaceGroupStride);
     tilingData_.SaveToBuffer(context_->GetRawTilingData()->GetData(), context_->GetRawTilingData()->GetCapacity());
     context_->GetRawTilingData()->SetDataSize(tilingData_.GetDataSize());
 

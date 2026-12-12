@@ -99,6 +99,8 @@ constexpr uint32_t SPARSE_LIMIT = 2048;
 constexpr uint32_t SPARSE_LIMIT_8K = 8192;
 constexpr uint32_t G_SIZE_LIMIT = 64;
 constexpr uint32_t G_SIZE_LIMIT_32_950 = 32;
+constexpr uint32_t GSIZE_FAST_24 = 24;
+constexpr uint32_t GSIZE_FAST_32 = 32;
 constexpr uint32_t BLOCK_SIZE_LIMIT = 1024;
 constexpr uint32_t BLOCK_SIZE_FACTOR = 16;
 constexpr uint32_t SPARSE_MODE_LOWER = 3;
@@ -148,6 +150,9 @@ TILING_DATA_FIELD_DEF(uint32_t, dcpEnable)
 TILING_DATA_FIELD_DEF(uint32_t, cpWorld)
 TILING_DATA_FIELD_DEF(uint32_t, cpRank)
 TILING_DATA_FIELD_DEF(uint32_t, cpInterleaveSize)
+// fast 模板专用字段，追加在末尾以保持既有字段的二进制布局不变
+TILING_DATA_FIELD_DEF(uint32_t, fastUsedCoreNum)
+TILING_DATA_FIELD_DEF(uint64_t, fastWorkspaceGroupStride)
 END_TILING_DATA_DEF
 REGISTER_TILING_DATA_CLASS(VllmAscendQuantLightningIndexerV2, QLIV2TilingData)
 
