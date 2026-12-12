@@ -14,7 +14,8 @@ import torch
 def _load_hc_functions(names, scope):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/hc.py"
     functions = [
-        node for node in ast.parse(path.read_text(encoding="utf-8")).body
+        node
+        for node in ast.parse(path.read_text(encoding="utf-8")).body
         if isinstance(node, ast.FunctionDef) and node.name in names
     ]
     assert {node.name for node in functions} == names
@@ -125,7 +126,6 @@ def test_rowpair_matches_independent_reference(rows, width, channels, pad, has_i
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
     assert torch.isnan(backing[:, :pad]).all()
     assert torch.isnan(backing[:, pad + hidden :]).all()
-
 
 
 @pytest.mark.parametrize(
@@ -284,7 +284,6 @@ def test_segmented_norm_reuses_block_and_preserves_reference(
     assert torch.isnan(normalized_backing[:, hidden:]).all()
 
 
-
 @pytest.mark.parametrize(
     ("rows", "enabled", "padded", "expect_rowpair"),
     [
@@ -313,7 +312,9 @@ def test_combine_final_dispatches_rowpair_only_in_validated_regime(rows, enabled
     scope: dict[str, Any] = {
         "torch": torch,
         "_textgr_decomposed_nz_supported": lambda: enabled,
-        "triton": SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b, next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
+        "triton": SimpleNamespace(
+            cdiv=lambda a, b: (a + b - 1) // b, next_power_of_2=lambda n: 1 << (n - 1).bit_length()
+        ),
         "_HC_COMBINE_FINAL_BLOCK_SIZE": 1024,
         "_hc_combine_final_rowpair_kernel": KernelLauncher("rowpair"),
         "_hc_combine_final_kernel": KernelLauncher("single"),
@@ -336,7 +337,6 @@ def test_combine_final_dispatches_rowpair_only_in_validated_regime(rows, enabled
     assert len(validation_calls) == 1
     assert len(kernel_calls) == 1
     assert kernel_calls[0][0] == ("rowpair" if expect_rowpair else "single")
-
 
 
 @pytest.mark.parametrize(

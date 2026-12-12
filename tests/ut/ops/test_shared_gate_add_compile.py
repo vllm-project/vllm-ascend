@@ -40,7 +40,9 @@ def shard_wrapper():
     library._destroy()
 
 
-@pytest.mark.parametrize("rows,width,offset,dtype", [(0, 129, 0, torch.float32), (1, 2560, 1, torch.bfloat16), (17, 129, 3, torch.float16)])
+@pytest.mark.parametrize(
+    "rows,width,offset,dtype", [(0, 129, 0, torch.float32), (1, 2560, 1, torch.bfloat16), (17, 129, 3, torch.float16)]
+)
 def test_shard_fake_preserves_output_contract(shard_wrapper, rows, width, offset, dtype):
     with FakeTensorMode():
         shared = torch.empty((rows, width + 16), dtype=dtype)[:, :width]

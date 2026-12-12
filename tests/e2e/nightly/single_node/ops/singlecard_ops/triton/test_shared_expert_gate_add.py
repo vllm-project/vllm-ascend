@@ -105,12 +105,14 @@ def test_shard_sigmoid_all_finite_bf16_values(chunk_rows):
     if chunk_rows is None:
         actual = shared_expert_gate_add_shard(shared, gate, routed, 0)
     else:
-        actual = torch.cat([
-            shared_expert_gate_add_shard(shared_part, gate_part, routed_part, 0)
-            for shared_part, gate_part, routed_part in zip(
-                shared.split(chunk_rows), gate.split(chunk_rows), routed.split(chunk_rows)
-            )
-        ])
+        actual = torch.cat(
+            [
+                shared_expert_gate_add_shard(shared_part, gate_part, routed_part, 0)
+                for shared_part, gate_part, routed_part in zip(
+                    shared.split(chunk_rows), gate.split(chunk_rows), routed.split(chunk_rows)
+                )
+            ]
+        )
     torch.testing.assert_close(actual, torch.sigmoid(gate), rtol=0, atol=0)
 
 
@@ -165,7 +167,11 @@ def test_variable_rows_reuse_compiled_kernel(sharded):
         routed = torch.randn(rows + int(sharded), 2560, device="npu", dtype=shared.dtype)
         gate = torch.randn(rows, 1, device="npu", dtype=shared.dtype)
         offset = int(sharded)
-        actual = shared_expert_gate_add_shard(shared, gate, routed, offset) if sharded else shared_expert_gate_add(shared, gate, routed)
+        actual = (
+            shared_expert_gate_add_shard(shared, gate, routed, offset)
+            if sharded
+            else shared_expert_gate_add(shared, gate, routed)
+        )
         expected = torch.sigmoid(gate) * shared + routed[offset:]
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         large_cache_sizes.append(len(kernel.device_caches[torch.npu.current_device()][0]))
