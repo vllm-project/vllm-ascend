@@ -142,6 +142,7 @@ def build_fused_experts_input(
     w1_offset: torch.Tensor | None = None,
     w2_offset: torch.Tensor | None = None,
     lora_context=None,
+    allow_key_value_groups: bool = False,
 ) -> MoEFusedExpertsInput:
     return MoEFusedExpertsInput(
         hidden_states=hidden_states,
@@ -166,6 +167,7 @@ def build_fused_experts_input(
             mc2_mask=mc2_mask,
             apply_router_weight_on_input=apply_router_weight_on_input,
             pertoken_scale=pertoken_scale,
+            allow_key_value_groups=allow_key_value_groups,
         ),
         activation=activation,
         need_trans=need_trans,
