@@ -311,6 +311,19 @@ def test_qwen4exp_hc_gate_mix_row_block_threshold(device_type, expected_min_rows
 
 
 @pytest.mark.parametrize(
+    "device_type,expected_min_rows",
+    [
+        (AscendDeviceType.A2, 6145),
+        (AscendDeviceType.A3, None),
+        (AscendDeviceType.A5, None),
+        (AscendDeviceType._310P, None),
+    ],
+)
+def test_w4a8_gmm2_tuning_min_rows(device_type, expected_min_rows):
+    assert get_hardware_profile(device_type).w4a8_gmm2_tuning_min_rows == expected_min_rows
+
+
+@pytest.mark.parametrize(
     "device_type,expected_precision",
     [
         (AscendDeviceType.A2, 0),
