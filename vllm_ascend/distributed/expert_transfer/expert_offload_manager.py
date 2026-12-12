@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from itertools import takewhile
@@ -529,6 +531,7 @@ class ExpertOffloadManager:
         self.comm_methods = {}
         self.verify_graph_eligible = True
         self.has_prefill = True
+        self.observation_suppressed = False
         self.num_observed_tokens: int = 0
         self.observation_tokens: torch.Tensor | None = None
         self.graph_load_stream: torch.npu.Stream | None = None
@@ -678,8 +681,20 @@ class ExpertOffloadManager:
         self.full_pool.graph_residency_pending = True
         return capture_fn(*args, **kwargs)
 
+    @contextmanager
+    def suppress_cache_observation(self) -> Iterator[None]:
+        """Exclude synthetic warmup forwards from LRC routing history."""
+        was_suppressed = self.observation_suppressed
+        self.observation_suppressed = True
+        try:
+            yield
+        finally:
+            self.observation_suppressed = was_suppressed
+
     def prepare_cache_observation(self, num_observed_tokens: int, *, has_prefill: bool) -> None:
         self.has_prefill = has_prefill
+        if self.observation_suppressed:
+            num_observed_tokens = 0
         self.num_observed_tokens = num_observed_tokens
         if self.observation_tokens is not None:
             # Device fill is stream ordered and does not reuse asynchronous host inputs.
