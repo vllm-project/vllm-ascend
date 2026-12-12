@@ -18,12 +18,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     get_partial_block_index,
     sliding_window_pages,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import selected
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
     block_hash_to_str,
     get_block_hashes,
 )
+
+from .block_key import owned_save_entries, selected
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
@@ -179,12 +180,7 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     if partial is not None:
         snapshot = snapshots[partial] = _make_snapshot(worker, group, partial, tokens, snapshot_scope)
         entries.append((snapshot.key, None))
-    if not worker._is_layerwise_save_owner(group):
-        return []
-    save_mask = worker._layerwise_save_mask((key for key, _ in entries), group)
-    if save_mask is not None:
-        return [entry for entry, owned in zip(entries, save_mask, strict=True) if owned]
-    return entries
+    return owned_save_entries(worker, entries, group) if worker._is_layerwise_save_owner(group) else []
 
 
 def _open_puts(worker, slots):
