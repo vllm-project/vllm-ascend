@@ -91,6 +91,8 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
             "prefill": {31002: [0x4000, 0x5000, 0x6000]},
         }
         thread.remote_te_port = {"prefill": {31002: 7777}}
+        thread.remote_block_lens = {"prefill": {31002: [16, 8, 32]}}
+        thread.remote_block_strides = {"prefill": {31002: [48, 32, 96]}}
         # Two buffers share the first group's blocks; the state group has its own stride.
         thread.addr_group_idx = [[0], [0], [1]]
         thread.block_len_per_addr = [16, 8, 32]
@@ -109,8 +111,8 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
                 thread.add_request(
                     request_id=request_id,
                     remote_request_id=remote_request_id,
-                    local_block_ids=([], []) if outcome == "empty" else ([2, 3], [4]),
-                    remote_block_ids=([1, 2], [3]),
+                    local_block_ids=([], []) if outcome == "empty" else ([2, 3], [4, 5]),
+                    remote_block_ids=([1, 2], [0, 3]),
                     remote_engine_id="prefill",
                     remote_host="192.0.2.1",
                     remote_handshake_port=31002,
@@ -130,9 +132,9 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
                 else:
                     thread.engine.batch_transfer_sync_read.assert_called_once_with(
                         "192.0.2.1:7777",
-                        [0x1040, 0x2020, 0x3100],
-                        [0x4020, 0x5010, 0x60C0],
-                        [32, 16, 32],
+                        [0x1040, 0x1060, 0x2020, 0x2030, 0x3100],
+                        [0x4030, 0x4060, 0x5020, 0x5040, 0x6120],
+                        [16, 16, 8, 8, 32],
                     )
                 thread._send_done_recv_signal.assert_called_once_with(remote_request_id, "192.0.2.1", 31002, {})
                 self.assertEqual(thread.get_and_clear_finished_requests(), {request_id})
@@ -550,6 +552,22 @@ class TestMooncakeHybridConnectorWorker(unittest.TestCase):
 
 
 class TestMooncakeHybridConnectorRegistration(unittest.TestCase):
+    def test_mamba_interleaved_attention_and_aliased_state_ranges(self):
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import _mamba_transfer_regions
+
+        pages = torch.empty((4, 24), dtype=torch.uint8)
+        interleaved = pages.view(12, 2, 4)
+        attention = (interleaved[:, 0], interleaved[:, 1])
+        state = (pages[:, :2], pages[:, 4:20])
+        caches = {"attention": attention, "linear_a": state, "linear_b": state}
+        groups = {"attention": 0, "linear_a": 1, "linear_b": 2}
+        base = pages.data_ptr()
+
+        self.assertEqual(
+            _mamba_transfer_regions(list(caches), caches, groups, num_blocks=4),
+            {(base, 24, 24): [0], (base, 2, 24): [1, 2], (base + 4, 16, 24): [1, 2]},
+        )
+
     def test_dense_registration_preserves_logical_views_and_registers_storage_once(self):
         alignment = 2 * 1024 * 1024
         num_blocks = 4

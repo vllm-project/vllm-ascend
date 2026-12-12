@@ -1,0 +1,6 @@
+pr: 25572
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect decode output in hybrid Mamba model deployments that use Mooncake Hybrid
+      for disaggregated prefill and decode. No configuration change is required.
