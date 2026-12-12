@@ -21,7 +21,9 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
 )
 
 _ACK = Struct("!QI")
-_MAX_DATAGRAMS_PER_POLL = 256
+_MAX_ACKS_PER_DATAGRAM = 32
+_MAX_DATAGRAM_BYTES = _MAX_ACKS_PER_DATAGRAM * _ACK.size
+_MAX_ACKS_PER_POLL = 256
 _RECLAIMABLE = (SchedulerTransferState.READY, SchedulerTransferState.RESIDENT)
 
 
@@ -50,13 +52,19 @@ class LoadAckMailbox:
 
     def drain(self) -> Iterator[tuple[int, int]]:
         """Yield a bounded number of valid generation/rank messages."""
-        for _ in range(_MAX_DATAGRAMS_PER_POLL):
+        # Leave room for a whole datagram so the budget never splits a batch.
+        remaining = _MAX_ACKS_PER_POLL
+        while remaining >= _MAX_ACKS_PER_DATAGRAM:
             try:
-                data = self._receiver.recv(_ACK.size + 1)
+                # One extra byte detects truncation even at a record boundary.
+                data = self._receiver.recv(_MAX_DATAGRAM_BYTES + 1)
             except OSError:
                 return
-            if len(data) == _ACK.size:
-                yield _ACK.unpack(data)
+            if not data or len(data) % _ACK.size:
+                remaining -= 1
+                continue
+            remaining -= len(data) // _ACK.size
+            yield from _ACK.iter_unpack(data)
 
     def close(self) -> None:
         self._resources.close()
@@ -67,8 +75,16 @@ def send_load_acks(address: str, rank: int, generations: Iterable[LoadGeneration
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
             sender.setblocking(False)
+            # A large multimodal step can exhaust the datagram queue before
+            # other TP ranks send their ACKs. Batch only within this worker call.
+            packet = bytearray()
             for generation in generations:
-                sender.sendto(_ACK.pack(generation.number, rank), address)
+                packet.extend(_ACK.pack(generation.number, rank))
+                if len(packet) == _MAX_DATAGRAM_BYTES:
+                    sender.sendto(packet, address)
+                    packet = bytearray()
+            if packet:
+                sender.sendto(packet, address)
     except OSError:
         # The regular result carries the same generation even if a worker is
         # on another host or the local socket has no space.

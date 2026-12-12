@@ -93,7 +93,7 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
                     )
                     + lookahead
                 )
-                logger.info("Mooncake EC text-prefix overlap enabled with a %d-token window", self._text_prefix_window)
+                logger.info("Mooncake EC prefix overlap enabled with a %d-token window", self._text_prefix_window)
 
     def _initialize_load_acks(self, vllm_config: Any) -> None:
         config = MooncakeECConfig.from_vllm_config(vllm_config)
@@ -130,7 +130,7 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         if request.request_id in self._pool_full_requests:
             return False
         if not self._store_get_enabled or not self._is_producer:
-            return upstream_ready or self._can_prefill_text_prefix(request, num_computed_tokens)
+            return upstream_ready or self._can_prefill_ready_prefix(request, num_computed_tokens)
 
         store_ready = True
         for index, feature in enumerate(request.mm_features):
@@ -186,16 +186,20 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
         if record.state is SchedulerTransferState.UNAVAILABLE:
             self._pool_full_requests.add(request_id)
 
-    def _can_prefill_text_prefix(self, request: Any, num_computed_tokens: int) -> bool:
+    def _can_prefill_ready_prefix(self, request: Any, num_computed_tokens: int) -> bool:
         if not self._text_prefix_window or num_computed_tokens >= request.num_prompt_tokens:
             return False
-        # Upstream has already queued all available loads. A forward can
-        # carry them while computing text as long as no input position needs
-        # an embedding in this window. Crossing an image still requires ACK.
-        end = num_computed_tokens + self._text_prefix_window
+        # The caller may rewind the start for prefix replay or pending output
+        # placeholders. Cover that range and the furthest possible drafter read.
+        end = max(num_computed_tokens, request.num_computed_tokens) + self._text_prefix_window
+        # Upstream has queued loads for the entire request. Match its installed
+        # cache check for every overlapping position. AVAILABLE and RESIDENT
+        # still need a worker load, even when has_cache_item() returns true.
         return all(
             feature.mm_position.offset >= end
             or feature.mm_position.offset + feature.mm_position.length <= num_computed_tokens
+            or feature.identifier in self._local_cache
+            or self._transfers.has_state(feature.identifier, (SchedulerTransferState.READY,))
             for feature in request.mm_features
         )
 
