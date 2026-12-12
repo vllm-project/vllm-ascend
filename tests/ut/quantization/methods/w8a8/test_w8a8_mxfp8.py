@@ -196,6 +196,32 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.shape, (2, 64, 2))
         mock_cast.assert_not_called()
 
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8._should_trans_nz", return_value=True)
+    def test_restore_unaligned_tp_shard(self, _mock_should_trans_nz):
+        # Rank 3 starts 16 columns into a group. Only the 17-scale case also has a padded pair.
+        for width, groups in ((496, 16), (528, 17)):
+            for gmm_nz in (False, True):
+                with self.subTest(width=width, gmm_nz=gmm_nz):
+                    layer = RowParallelLinear.__new__(RowParallelLinear)
+                    nn.Module.__init__(layer)
+                    layer.tp_rank, layer.tp_size = 3, 4
+                    layer.input_size_per_partition = width
+                    layer._single_group_gmm_nz = gmm_nz
+                    layer.skip_weight_nz_conversion = not gmm_nz
+                    weight = (torch.arange(2 * width) % 7).view(2, width).to(torch.float8_e4m3fn)
+                    scale = torch.arange(1, 2 * groups + 1, dtype=torch.uint8).view(2, groups)
+                    layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
+                    layer.weight_scale = nn.Parameter(scale.clone(), requires_grad=False)
+
+                    self.scheme.process_weights_after_loading(layer)
+                    pointers = layer.weight.data_ptr(), layer.weight_scale.data_ptr()
+                    self.scheme.restore_weights_for_rl_loading(layer)
+
+                    torch.testing.assert_close(layer.weight.float(), weight.float(), rtol=0, atol=0)
+                    torch.testing.assert_close(layer.weight_scale, scale)
+                    self.scheme.process_weights_after_loading(layer)
+                    self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
+
     def test_restore_after_process_returns_original_shape(self):
         layer = nn.Module()
         layer.weight = nn.Parameter(torch.randn(128, 256).to(torch.float8_e4m3fn), requires_grad=False)

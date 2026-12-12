@@ -395,25 +395,23 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             raise RuntimeError(err_msg)
 
         orig_shapes = layer._mxfp8_original_shapes
-        orig_scale_shape = orig_shapes["weight_scale"]
+        weight = layer.weight.data
+        scale = layer.weight_scale.data
+        gmm_nz = getattr(layer, "_mxfp8_gmm_nz_layout", False)
+        if gmm_nz:
+            weight = torch_npu.npu_format_cast(weight, 2, customize_dtype=torch.float8_e4m3fn).squeeze(0)
+            scale = scale.squeeze(0)
 
-        if getattr(layer, "_mxfp8_gmm_nz_layout", False):
-            restored_weight = torch_npu.npu_format_cast(layer.weight.data, 2, customize_dtype=torch.float8_e4m3fn)
-            target_weight = restored_weight.squeeze(0).transpose(0, 1).contiguous()
-            layer.weight.data = target_weight
-            target_scale = layer.weight_scale.data.squeeze(0).transpose(0, 1).reshape(orig_scale_shape).contiguous()
-            layer.weight_scale.data = target_scale
-            # Retain the transformed buffers captured by ACL graphs.
-            # process_weights_after_loading copies reloaded data into them.
-            layer._mxfp8_gmm_nz_layout = False
-        else:
-            target_weight = layer.weight.data.transpose(0, 1).contiguous()
-            layer.weight.data = layer.weight.data.transpose(0, 1)
-            layer.weight.data.copy_(target_weight)
+        # Undo TP padding in logical columns. Scales already start at the
+        # first shared group, so only the dummy half of an odd pair is removed.
+        prefix, _ = layer.mxfp8_tp_padding
+        weight = weight.narrow(0, prefix, orig_shapes["weight"][1]).transpose(0, 1)
+        scale = scale.transpose(0, 1).flatten(1).narrow(1, 0, orig_shapes["weight_scale"][1])
 
-            target_scale = layer.weight_scale.data.transpose(0, 1).reshape(orig_scale_shape).contiguous()
-            layer.weight_scale.data = layer.weight_scale.data.transpose(0, 1).reshape(orig_scale_shape)
-            layer.weight_scale.data.copy_(target_scale)
+        # Preserve the ND view and keep both graph-captured buffers for the next load.
+        layer.weight.data = weight.contiguous() if gmm_nz else weight
+        layer.weight_scale.data = scale.contiguous()
+        layer._mxfp8_gmm_nz_layout = False
 
         # Mark as not transformed (ready for weight loading)
         layer._mxfp8_transformed = False
