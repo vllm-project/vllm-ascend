@@ -60,9 +60,7 @@ def _index_key_scale(index_kv_cache: torch.Tensor | tuple[torch.Tensor, ...] | l
     slice block 1 of the cache and feed it to the operator as key_scale.
     """
     if isinstance(index_kv_cache, torch.Tensor):
-        raise ValueError(
-            "INT8 index cache requires the (cache, scale) pair, got a bare tensor"
-        )
+        raise ValueError("INT8 index cache requires the (cache, scale) pair, got a bare tensor")
     return index_kv_cache[1]
 
 

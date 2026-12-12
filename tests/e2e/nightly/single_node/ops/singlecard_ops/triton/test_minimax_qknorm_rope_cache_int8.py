@@ -81,10 +81,27 @@ def _run(
     vc = torch.zeros(num_blocks, block_size, nkv, head_dim, dtype=kv_dtype, device="npu")
     ic = torch.zeros(num_blocks, block_size, head_dim, dtype=index_dtype, device="npu")
     q, iq = minimax_qknorm_rope_cache(
-        dev(packed), dev(cos_sin), dev(pos), dev(w), dev(w), dev(w), dev(w),
-        kc, vc, ic, dev(slots), dev(islots), num_tokens,
-        nq, nkv, nih, EPS, index_packed=dev(idx_packed),
-        index_scale=index_scale, k_scale=k_scale, v_scale=v_scale,
+        dev(packed),
+        dev(cos_sin),
+        dev(pos),
+        dev(w),
+        dev(w),
+        dev(w),
+        dev(w),
+        kc,
+        vc,
+        ic,
+        dev(slots),
+        dev(islots),
+        num_tokens,
+        nq,
+        nkv,
+        nih,
+        EPS,
+        index_packed=dev(idx_packed),
+        index_scale=index_scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
     )
     torch.npu.synchronize()
     return q, iq, kc, vc, ic, islots, slots, n_valid
@@ -98,7 +115,7 @@ def _assert_int8_near_tie(got_q, ref_q, rows, ref_s):
     if bool(bad.any()):
         r64 = rows.double() / ref_s.double()
         frac64 = r64 - torch.floor(r64)
-        near_tie = (frac64 - 0.5).abs() <= (2.0 ** -16)
+        near_tie = (frac64 - 0.5).abs() <= (2.0**-16)
         assert not bool((bad & ~near_tie).any()), "non-tie int8 mismatch"
 
 
@@ -117,9 +134,7 @@ def test_minimax_qknorm_rope_cache_int8_index(num_tokens, nq, nkv, nih):
     # INT8-mode call: int8 index cache plus a ones-initialized FP32 ledger,
     # matching the C8 cache-spec companion allocation.
     ledger = torch.ones(num_blocks * block_size, 1, dtype=torch.float32, device="npu")
-    q1, iq1, kc1, vc1, ic8, _, _, _ = _run(
-        num_tokens, nq, nkv, nih, torch.int8, index_scale=ledger
-    )
+    q1, iq1, kc1, vc1, ic8, _, _, _ = _run(num_tokens, nq, nkv, nih, torch.int8, index_scale=ledger)
 
     # 1) INT8 mode must not disturb any non-index output (constexpr pruning).
     assert torch.equal(q1, q0)
@@ -176,8 +191,14 @@ def test_minimax_qknorm_rope_cache_int8_main_kv(num_tokens, nq, nkv, nih):
     k_scale = torch.ones(num_blocks, nkv, block_size, dtype=torch.float32, device="npu")
     v_scale = (torch.rand(nkv, head_dim, generator=g2) * 0.01 + 0.001).to("npu")
     q1, iq1, kc8, vc8, ic1, _, _, _ = _run(
-        num_tokens, nq, nkv, nih, torch.bfloat16,
-        kv_dtype=torch.int8, k_scale=k_scale, v_scale=v_scale,
+        num_tokens,
+        nq,
+        nkv,
+        nih,
+        torch.bfloat16,
+        kv_dtype=torch.int8,
+        k_scale=k_scale,
+        v_scale=v_scale,
     )
 
     # 1) INT8 mode must not disturb any non-KV output (constexpr pruning).
@@ -267,10 +288,26 @@ def test_minimax_qknorm_rope_cache_int8_v_divides_in_fp32():
     v_scale = torch.full((nkv, head_dim), 0.046875, dtype=torch.float32, device="npu")
 
     minimax_qknorm_rope_cache(
-        dev(packed), dev(cos_sin), dev(pos), dev(w), dev(w), dev(w), dev(w),
-        kc, vc, ic, dev(slots), dev(slots), num_tokens,
-        nq, nkv, nih, EPS, index_packed=dev(idx_packed),
-        k_scale=k_scale, v_scale=v_scale,
+        dev(packed),
+        dev(cos_sin),
+        dev(pos),
+        dev(w),
+        dev(w),
+        dev(w),
+        dev(w),
+        kc,
+        vc,
+        ic,
+        dev(slots),
+        dev(slots),
+        num_tokens,
+        nq,
+        nkv,
+        nih,
+        EPS,
+        index_packed=dev(idx_packed),
+        k_scale=k_scale,
+        v_scale=v_scale,
     )
     torch.npu.synchronize()
 
@@ -278,9 +315,11 @@ def test_minimax_qknorm_rope_cache_int8_v_divides_in_fp32():
     # Eager reference: BF16 value / BF16-cast table, round in BF16.
     # FP32 reference: exact quotient 66.666... rounds to 67; a BF16 detour
     # would produce 66.
-    expected = torch.round(
-        torch.full_like(got, 3.125, dtype=torch.float32) / v_scale.to(torch.float32)
-    ).clamp_(min=-127, max=127).to(torch.int8)
+    expected = (
+        torch.round(torch.full_like(got, 3.125, dtype=torch.float32) / v_scale.to(torch.float32))
+        .clamp_(min=-127, max=127)
+        .to(torch.int8)
+    )
     assert torch.equal(got, expected), (
         "fused V quantization must divide in FP32 against the unrounded table "
         f"(expected all {expected.flatten()[0].item()}, got {got.flatten()[0].item()} for the review pair)"
