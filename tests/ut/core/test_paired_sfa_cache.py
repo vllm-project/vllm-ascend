@@ -381,12 +381,12 @@ def test_window_page_sizing_preserves_ownership_and_policy(target_block, overrid
 @pytest.mark.parametrize(
     "connector,nested,expected_blocks",
     [
-        ("MooncakeConnectorV2", False, [128, 128]),
-        ("MooncakeConnectorV2", True, [128, 128]),
+        ("MooncakeConnectorV2", False, [1536, 128]),
+        ("MooncakeConnectorV2", True, [1536, 128]),
         ("DecodeBenchConnector", True, [1536, 128]),
     ],
 )
-def test_window_transfer_peers_preserve_compatible_blocks(connector, nested, expected_blocks):
+def test_window_transfer_peers_keep_local_manager_blocks(connector, nested, expected_blocks):
     transfer = {"kv_connector": connector}
     if nested:
         transfer = {
@@ -430,6 +430,31 @@ def test_window_layers_use_dense_regions_in_one_shared_pool():
         assert (tensor.offset, tensor.block_stride, tensor.layer_stride) == (cursor, page, page * 65)
         cursor += tensor.layer_stride
     assert cursor == plan.kv_cache_tensors[0].size
+
+
+def test_mooncake_gqa_pool_covers_eight_128k_requests(record_property):
+    config, target, draft = _window_case()
+    config.model_config.max_model_len = 131072 + 1024
+    config.cache_config.mamba_cache_mode = "none"
+    # Prefix caching is off in this deployment: recurrent groups retain one
+    # live state, while their manager alignment follows the service's 140K cap.
+    target = {
+        name: replace(spec, block_size=143360, mamba_cache_mode="none") if isinstance(spec, MambaSpec) else spec
+        for name, spec in target.items()
+    }
+    config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
+    drafts = {f"model.layers.{layer}.attn": draft for layer in range(93, 98)}
+    groups = paired_sfa_cache_groups(config, target | drafts)
+    pool_blocks = int(37.2 * (1 << 30)) // paired_sfa_pool_bytes(groups)
+    request_blocks = sum(
+        (group.kv_cache_spec.max_memory_usage_bytes(config) + group.kv_cache_spec.page_size_bytes - 1)
+        // group.kv_cache_spec.page_size_bytes
+        for group in groups
+    )
+    record_property("pool_blocks", pool_blocks)
+    record_property("blocks_per_128k_request", request_blocks)
+    record_property("draft_manager_block_size", groups[-1].kv_cache_spec.block_size)
+    assert pool_blocks >= 8 * request_blocks
 
 
 @pytest.mark.parametrize("dcp,sharded,block_size", [(1, False, 128), (8, False, 128), (8, True, 1536)])

@@ -28,7 +28,6 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.cache_config import make_kimi_cache_groups
-from vllm_ascend.utils import uses_mooncake_connector
 
 
 def _draft_layer_specs(groups):
@@ -65,8 +64,8 @@ def _paired_sfa_sliding_draft_groups(target_groups, draft, *, resize_manager_blo
     block must divide every target block so prefix/scheduler alignment does
     not grow. Draft layers retain their own dense backing, without padding
     their K/V planes to the target's packed MLA geometry.
-    Mooncake peers must keep the native block quantum: their local target
-    pages can differ with PCP/DCP, but SWA transfer requires equal blocks.
+    Mooncake transfers the native kernel blocks, so peers can retain different
+    manager blocks when PCP/DCP changes their target page geometry.
     """
     _, _, _, _, target_page, _, _ = _layout(target_groups)
     target_alignment = gcd(*(group.kv_cache_spec.block_size for group in target_groups))
@@ -127,13 +126,7 @@ def paired_sfa_cache_groups(config, specs):
         else:
             shared_draft[name] = spec
     if windowed:
-        groups.extend(
-            _paired_sfa_sliding_draft_groups(
-                groups,
-                windowed,
-                resize_manager_blocks=not uses_mooncake_connector(getattr(config, "kv_transfer_config", None)),
-            )
-        )
+        groups.extend(_paired_sfa_sliding_draft_groups(groups, windowed))
     if separate:
         uniform_draft = UniformTypeKVCacheSpecs.from_specs(separate)
         if uniform_draft is None:
