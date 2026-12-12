@@ -493,6 +493,25 @@ class FlashMLACurrent:
 
 
 @dataclass
+class FlashMLAReplayState:
+    """Live input views and baked shapes for in-graph draft decode refresh.
+
+    The tensors are views of the draft's persistent input buffers, so a graph
+    replay rereads whatever the input preparation wrote; the ints are the
+    padded capture shape, which is identical for every replay of that graph.
+    """
+
+    query_start_loc: torch.Tensor
+    seq_lens: torch.Tensor
+    block_table_tensor: torch.Tensor
+    slot_mapping: torch.Tensor
+    positions: torch.Tensor
+    num_decodes: int
+    num_decode_tokens: int
+    padding_rows: int
+
+
+@dataclass
 class FlashMLADecode:
     adapter: FlashMLAImpl | QuantFlashMLAImpl | A3MLAAdapter
     query: torch.Tensor | None
@@ -510,6 +529,7 @@ class FlashMLADecode:
     sin: torch.Tensor | None
     current: FlashMLACurrent | None = None
     output_mask: torch.Tensor | None = None
+    replay_state: FlashMLAReplayState | None = None
 
 
 class FlashMLAMetadataBuilder:
@@ -549,6 +569,9 @@ class FlashMLAMetadataBuilder:
                 )
             )
         self._query_position_limit: tuple[torch.Tensor, int] | None = None
+        # (sample_pos, stride, max_model_len) wired by the DFlash speculator so
+        # FULL draft replay recomputes the band Q limit from live positions.
+        self._draft_band_source: tuple[torch.Tensor, int, int] | None = None
         self.current_adapter = adapter
         self.adapters = {True: adapter}
         self._split_window_queries = (
@@ -594,6 +617,48 @@ class FlashMLAMetadataBuilder:
             yield
         finally:
             self._query_position_limit = previous
+
+    def set_draft_band_source(self, sample_pos: torch.Tensor, stride: int, max_model_len: int) -> None:
+        """Wire the draft's live sample positions for in-graph band Q limiting."""
+        self._draft_band_source = (sample_pos, stride, max_model_len)
+
+    def _band_first_positions(self) -> tuple[torch.Tensor, int] | None:
+        """Positions of the first Q row per request for the band clamp.
+
+        The eager build takes the host-gated snapshot from
+        ``limit_query_positions``; in-graph draft replay recomputes it from
+        the live ``sample_pos`` buffer wired by the DFlash speculator. The
+        clamp is a no-op whenever every request still fits below the model
+        limit, so the replay path may apply it unconditionally.
+        """
+        if self._query_position_limit is not None:
+            return self._query_position_limit
+        source = self._draft_band_source
+        if source is None:
+            return None
+        sample_pos, stride, limit = source
+        return sample_pos[::stride] - 1, limit
+
+    def update_draft_decode_metadata(self, flash: FlashMLADecode) -> None:
+        """Recompute retained decode buffers from the live draft inputs.
+
+        Recorded into the FULL draft graph at capture time; every replay
+        reruns it against the persistent input buffers, so the per-propose
+        host metadata build is skipped.
+        """
+        state = flash.replay_state
+        assert state is not None, "FlashMLA replay refresh requires a graph-captured build"
+        self._refresh(
+            flash,
+            state.query_start_loc,
+            state.seq_lens,
+            state.block_table_tensor,
+            state.slot_mapping,
+            state.positions,
+            state.num_decodes,
+            state.num_decode_tokens,
+            state.padding_rows,
+        )
 
     def _metadata_bounds(self, *, current: bool = False) -> dict[str, int]:
         max_cache_len = self.quant_max_cache_len
@@ -734,102 +799,145 @@ class FlashMLAMetadataBuilder:
                 rows = min(FLASHMLA_MAX_BATCH_SIZE, max(rows, num_decodes + padding_rows))
             flash = self._allocate(tokens, rows, columns, common.causal)
 
-        def refresh():
-            flash.cu.fill_(tokens)
-            real_rows = slice(0, num_decodes * stride, stride)
-            query_starts = flash.cu[::stride][: num_decodes + 1]
-            query_starts.copy_(common.query_start_loc[: num_decodes + 1].clamp_max(num_decode_tokens))
-            if padding_rows > 1:
-                # QuantFlashMLA can inspect padded spans even when their used Q is zero.
-                width = ceil(padding_tokens / padding_rows)
-                torch.arange(
-                    num_decode_tokens + width,
-                    tokens,
-                    width,
-                    out=flash.cu[num_decodes + 1 : num_decodes + padding_rows],
-                )
-            flash.used_q.zero_()
-            used_q = query_starts[1:] - query_starts[:-1]
-            if flash.adapter.config.mask_mode == FLASHMLA_BAND_MASK_MODE and self._query_position_limit is not None:
-                first_positions, limit = self._query_position_limit
-                available = (limit - first_positions[:num_decodes]).clamp_min_(0)
-                used_q = torch.minimum(used_q, available)
-            flash.used_q[real_rows].copy_(used_q)
-            flash.used_q[real_rows].masked_fill_(common.seq_lens[:num_decodes] <= 0, 0)
-            if self._split_window_queries:
-                flash.cu[1 : num_decodes * stride : stride].copy_(query_starts[:-1] + flash.used_q[real_rows])
-            flash.cache_lens.zero_()
-            lengths = common.seq_lens[:num_decodes]
-            if flash.current is not None:
-                # Remove the query globally before interleave-aware sharding.
-                # Ordinary decode and noncausal draft see the entire local sequence.
-                lengths = (lengths - flash.used_q[:num_decodes]).clamp_min(0)
-            if self.dcp_size > 1:
-                lengths = get_dcp_local_seq_lens(
-                    lengths,
-                    dcp_size=self.dcp_size,
-                    dcp_rank=self.dcp_rank_tensor,
-                    cp_kv_cache_interleave_size=self.cp_interleave,
-                )
-            flash.cache_lens[real_rows].copy_(lengths)
-            flash.cache_lens.masked_fill_(flash.used_q == 0, 0)
-            flash.block_table.zero_()
-            flash.block_table[real_rows].copy_(common.block_table_tensor[:num_decodes])
-            flash.slots.fill_(-1)
-            slots = common.slot_mapping[:num_decode_tokens]
-            flash.slots[: slots.numel()].copy_(slots)
-            current = flash.current
-            if current is not None and current.output_mask is not None:
-                indices = torch.arange(tokens, device=self.device, dtype=torch.int32)
-                requests = torch.searchsorted(flash.cu[1:], indices, right=True)
-                # Empty local history and an empty replicated query are independent.
-                torch.le(flash.cache_lens[requests], 0, out=flash.output_mask)
-                padding = current.output_mask
-                torch.eq(flash.used_q[requests], 0, out=padding)
-            else:
-                assert flash.live_boundaries is not None and flash.token_live is not None
-                flash.live_boundaries.zero_()
-                live = (flash.used_q > 0).to(torch.int32)
-                flash.live_boundaries.scatter_add_(0, flash.cu[:-1].long(), live)
-                flash.live_boundaries.scatter_add_(0, (flash.cu[:-1] + flash.used_q).long(), -live)
-                flash.token_live.copy_(flash.live_boundaries.cumsum(0)[:tokens] > 0)
-                padding = ~flash.token_live
-            flash.slots.masked_fill_(padding, -1)
-            flash.positions.zero_()
-            positions = common.positions[:num_decode_tokens]
-            flash.positions[: positions.numel()].copy_(positions)
-            if self.use_rope:
-                assert flash.cos is not None and flash.sin is not None
-                cos, sin = get_cos_and_sin_mla(flash.positions)
-                flash.cos.copy_(cos)
-                flash.sin.copy_(sin)
-            self._refresh_schedule(flash, flash.cache_lens, flash.cu, flash.used_q)
-            if flash.output_mask is not None and flash.current is None:
-                assert isinstance(flash.adapter, A3MLAAdapter)
-                flash.output_mask.copy_(flash.adapter.build_output_mask(flash.cache_lens, flash.cu, tokens))
-            if flash.current is not None:
-                current = flash.current
-                page_counts = (flash.used_q + FLASHMLA_BLOCK_SIZE - 1) // FLASHMLA_BLOCK_SIZE
-                page_starts = page_counts.cumsum(0) - page_counts
-                columns = torch.arange(current.block_table.shape[1], device=self.device)
-                current.block_table.copy_(page_starts[:, None] + columns)
-                current.block_table.masked_fill_(columns >= page_counts[:, None], 0)
-                if current.output_mask is None:
-                    indices = torch.arange(tokens, device=self.device)
-                    requests = torch.searchsorted(flash.cu[1:], indices.to(torch.int32), right=True)
-                current.slots.copy_(page_starts[requests] * FLASHMLA_BLOCK_SIZE + indices - flash.cu[requests])
-                current.slots.masked_fill_(padding, -1)
-                schedule = current.adapter.build_metadata(
-                    flash.used_q, flash.cu, flash.used_q, **self._metadata_bounds(current=True)
-                )
-                if current.schedule is None:
-                    current.schedule = schedule
-                else:
-                    current.schedule.copy_(schedule)
-
         # Refresh on the caller's stream before return; captured buffer caching
         # preserves the addresses used by graph replay.
-        refresh()
+        self._refresh(
+            flash,
+            common.query_start_loc,
+            common.seq_lens,
+            common.block_table_tensor,
+            common.slot_mapping,
+            common.positions,
+            num_decodes,
+            num_decode_tokens,
+            padding_rows,
+        )
         if retain_for_graph:
+            flash.replay_state = FlashMLAReplayState(
+                query_start_loc=common.query_start_loc,
+                seq_lens=common.seq_lens,
+                block_table_tensor=common.block_table_tensor,
+                slot_mapping=common.slot_mapping,
+                positions=common.positions,
+                num_decodes=num_decodes,
+                num_decode_tokens=num_decode_tokens,
+                padding_rows=padding_rows,
+            )
             self.buffers[key] = flash
         return flash
+
+    def _refresh(
+        self,
+        flash: FlashMLADecode,
+        query_start_loc: torch.Tensor,
+        seq_lens: torch.Tensor,
+        block_table_tensor: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        positions: torch.Tensor,
+        num_decodes: int,
+        num_decode_tokens: int,
+        padding_rows: int,
+    ) -> None:
+        """(Re)fill the retained decode buffers from live input views.
+
+        Runs eagerly at build time and is recorded into the FULL draft graph
+        through ``update_draft_decode_metadata``, so every tensor argument
+        must be a persistent buffer view and every int a capture constant.
+        """
+        tokens = flash.slots.shape[0]
+        padding_tokens = tokens - num_decode_tokens
+        stride = 2 if self._split_window_queries else 1
+        flash.cu.fill_(tokens)
+        real_rows = slice(0, num_decodes * stride, stride)
+        query_starts = flash.cu[::stride][: num_decodes + 1]
+        query_starts.copy_(query_start_loc[: num_decodes + 1].clamp_max(num_decode_tokens))
+        if padding_rows > 1:
+            # QuantFlashMLA can inspect padded spans even when their used Q is zero.
+            width = ceil(padding_tokens / padding_rows)
+            torch.arange(
+                num_decode_tokens + width,
+                tokens,
+                width,
+                out=flash.cu[num_decodes + 1 : num_decodes + padding_rows],
+            )
+        flash.used_q.zero_()
+        used_q = query_starts[1:] - query_starts[:-1]
+        band_limit = None
+        if flash.adapter.config.mask_mode == FLASHMLA_BAND_MASK_MODE:
+            band_limit = self._band_first_positions()
+        if band_limit is not None:
+            first_positions, limit = band_limit
+            available = (limit - first_positions[:num_decodes]).clamp_min_(0)
+            used_q = torch.minimum(used_q, available)
+        flash.used_q[real_rows].copy_(used_q)
+        flash.used_q[real_rows].masked_fill_(seq_lens[:num_decodes] <= 0, 0)
+        if self._split_window_queries:
+            flash.cu[1 : num_decodes * stride : stride].copy_(query_starts[:-1] + flash.used_q[real_rows])
+        flash.cache_lens.zero_()
+        lengths = seq_lens[:num_decodes]
+        if flash.current is not None:
+            # Remove the query globally before interleave-aware sharding.
+            # Ordinary decode and noncausal draft see the entire local sequence.
+            lengths = (lengths - flash.used_q[:num_decodes]).clamp_min(0)
+        if self.dcp_size > 1:
+            lengths = get_dcp_local_seq_lens(
+                lengths,
+                dcp_size=self.dcp_size,
+                dcp_rank=self.dcp_rank_tensor,
+                cp_kv_cache_interleave_size=self.cp_interleave,
+            )
+        flash.cache_lens[real_rows].copy_(lengths)
+        flash.cache_lens.masked_fill_(flash.used_q == 0, 0)
+        flash.block_table.zero_()
+        flash.block_table[real_rows].copy_(block_table_tensor[:num_decodes])
+        flash.slots.fill_(-1)
+        slots = slot_mapping[:num_decode_tokens]
+        flash.slots[: slots.numel()].copy_(slots)
+        current = flash.current
+        if current is not None and current.output_mask is not None:
+            indices = torch.arange(tokens, device=self.device, dtype=torch.int32)
+            requests = torch.searchsorted(flash.cu[1:], indices, right=True)
+            # Empty local history and an empty replicated query are independent.
+            torch.le(flash.cache_lens[requests], 0, out=flash.output_mask)
+            padding = current.output_mask
+            torch.eq(flash.used_q[requests], 0, out=padding)
+        else:
+            assert flash.live_boundaries is not None and flash.token_live is not None
+            flash.live_boundaries.zero_()
+            live = (flash.used_q > 0).to(torch.int32)
+            flash.live_boundaries.scatter_add_(0, flash.cu[:-1].long(), live)
+            flash.live_boundaries.scatter_add_(0, (flash.cu[:-1] + flash.used_q).long(), -live)
+            flash.token_live.copy_(flash.live_boundaries.cumsum(0)[:tokens] > 0)
+            padding = ~flash.token_live
+        flash.slots.masked_fill_(padding, -1)
+        flash.positions.zero_()
+        positions = positions[:num_decode_tokens]
+        flash.positions[: positions.numel()].copy_(positions)
+        if self.use_rope:
+            assert flash.cos is not None and flash.sin is not None
+            cos, sin = get_cos_and_sin_mla(flash.positions)
+            flash.cos.copy_(cos)
+            flash.sin.copy_(sin)
+        self._refresh_schedule(flash, flash.cache_lens, flash.cu, flash.used_q)
+        if flash.output_mask is not None and flash.current is None:
+            assert isinstance(flash.adapter, A3MLAAdapter)
+            flash.output_mask.copy_(flash.adapter.build_output_mask(flash.cache_lens, flash.cu, tokens))
+        if flash.current is not None:
+            current = flash.current
+            page_counts = (flash.used_q + FLASHMLA_BLOCK_SIZE - 1) // FLASHMLA_BLOCK_SIZE
+            page_starts = page_counts.cumsum(0) - page_counts
+            columns = torch.arange(current.block_table.shape[1], device=self.device)
+            current.block_table.copy_(page_starts[:, None] + columns)
+            current.block_table.masked_fill_(columns >= page_counts[:, None], 0)
+            if current.output_mask is None:
+                indices = torch.arange(tokens, device=self.device)
+                requests = torch.searchsorted(flash.cu[1:], indices.to(torch.int32), right=True)
+            current.slots.copy_(page_starts[requests] * FLASHMLA_BLOCK_SIZE + indices - flash.cu[requests])
+            current.slots.masked_fill_(padding, -1)
+            schedule = current.adapter.build_metadata(
+                flash.used_q, flash.cu, flash.used_q, **self._metadata_bounds(current=True)
+            )
+            if current.schedule is None:
+                current.schedule = schedule
+            else:
+                current.schedule.copy_(schedule)
