@@ -16,6 +16,8 @@ TOLERANCES = {
     torch.bfloat16: (2e-2, 5e-2),
     torch.float32: (1e-4, 1e-4),
 }
+# FP32 accuracy criteria for normalization statistics (rstd) per triton_operators.md.
+FP32_STAT_TOLERANCE = (2**-10, 2**-16)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -189,6 +191,7 @@ def test_layer_norm_fwd_npu_strided_3d_z(num_tokens: int, num_heads: int, dtype:
     )
     assert actual_mean is None
     assert actual.shape == (num_tokens * num_heads, head_dim)
+    assert actual_rstd.dtype == torch.float32
     if num_tokens > 0:
         expected, _, expected_rstd = layer_norm_gated_ref(
             x.reshape(-1, head_dim),
@@ -201,8 +204,9 @@ def test_layer_norm_fwd_npu_strided_3d_z(num_tokens: int, num_heads: int, dtype:
             True,
         )
         rtol, atol = TOLERANCES[dtype]
+        rstd_rtol, rstd_atol = FP32_STAT_TOLERANCE
         torch.testing.assert_close(actual.float().cpu(), expected.float(), rtol=rtol, atol=atol)
-        torch.testing.assert_close(actual_rstd.cpu(), expected_rstd, rtol=rtol, atol=atol)
+        torch.testing.assert_close(actual_rstd.cpu(), expected_rstd, rtol=rstd_rtol, atol=rstd_atol)
 
 
 @pytest.mark.skipif(
@@ -293,9 +297,11 @@ def test_layer_norm_fwd_npu_strided_3d_z_non_dense_head_stride(layout: str, grou
         True,
         True,
     )
+    assert actual_rstd.dtype == torch.float32
     rtol, atol = TOLERANCES[torch.bfloat16]
+    rstd_rtol, rstd_atol = FP32_STAT_TOLERANCE
     torch.testing.assert_close(actual.float().cpu(), expected.float(), rtol=rtol, atol=atol)
-    torch.testing.assert_close(actual_rstd.cpu(), expected_rstd, rtol=rtol, atol=atol)
+    torch.testing.assert_close(actual_rstd.cpu(), expected_rstd, rtol=rstd_rtol, atol=rstd_atol)
 
 
 @pytest.mark.skipif(
