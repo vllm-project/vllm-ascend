@@ -10,6 +10,7 @@ from vllm.lora.layers import (
     RowParallelLinearWithLoRA,
 )
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
+from vllm.lora.layers.column_parallel_linear import MergedColumnParallelLinearVariableSliceWithLoRA
 from vllm.lora.layers.utils import _not_fully_sharded_can_replace
 from vllm.model_executor.custom_op import maybe_get_oot_by_class
 from vllm.model_executor.layers.linear import (
@@ -52,6 +53,10 @@ class _PackedLoRAAWeightsMixin(MergedColumnParallelLinearWithLoRA):
         model_config: PretrainedConfig | None = None,
     ) -> None:
         super().create_lora_weights(max_loras, lora_config, model_config)
+        self.lora_a_packed = None
+        self.lora_b_packed = None
+        if lora_config.max_loras != 1:
+            return
         rank = self.lora_a_stacked[0].size(2)
         self.lora_a_packed = torch.zeros(
             max_loras,
@@ -72,6 +77,8 @@ class _PackedLoRAAWeightsMixin(MergedColumnParallelLinearWithLoRA):
 
     def reset_lora(self, index: int) -> None:
         super().reset_lora(index)
+        if self.lora_a_packed is None:
+            return
         self.lora_a_packed[index].zero_()
         self.lora_b_packed[index].zero_()
 
@@ -82,6 +89,8 @@ class _PackedLoRAAWeightsMixin(MergedColumnParallelLinearWithLoRA):
         lora_b: torch.Tensor | list[torch.Tensor],
     ) -> None:
         super().set_lora(index, lora_a, lora_b)
+        if self.lora_a_packed is None:
+            return
         rank = self.lora_a_stacked[0].size(2)
         for slice_index, slice_weight in enumerate(self.lora_a_stacked):
             packed_slice = self.lora_a_packed[index, 0].narrow(0, slice_index * rank, rank)
@@ -200,8 +209,63 @@ class AscendColumnParallelLinearWithLoRA(_SingleLinearLoRAWrapper, ColumnParalle
     base_layer_cls = ColumnParallelLinear
 
 
+class AscendVariableSliceWithLoRA(MergedColumnParallelLinearVariableSliceWithLoRA):
+    """Slice TP-sharded KDA outputs while retaining replicated shards in full."""
+
+    def __init__(self, base_layer):
+        super().__init__(base_layer)
+        # Paired vLLM c410543d9 lacks upstream 4c1ddc6d9f38. Remove this
+        # subclass and register the upstream class once that fix is paired.
+        replicated = getattr(base_layer, "replicated_shard_ids", ())
+        self.output_ids = tuple(0 if i in replicated else self.tp_rank for i in range(self.n_slices))
+
+    @classmethod
+    @_not_fully_sharded_can_replace
+    def can_replace_layer(cls, source_layer, lora_config, packed_modules_list, model_config=None):
+        if super().can_replace_layer(
+            source_layer=source_layer,
+            lora_config=lora_config,
+            packed_modules_list=packed_modules_list,
+            model_config=model_config,
+        ):
+            return True
+        # GLM's loader-only subclass inherits the original linear class rather
+        # than the OOT replacement tested by upstream. Its explicit replicated
+        # slice metadata is handled by this wrapper; custom TP forwards are not.
+        return (
+            isinstance(source_layer, MergedColumnParallelLinear)
+            and getattr(source_layer, "replicated_shard_ids", None) is not None
+            and len(packed_modules_list) > 2
+            and len(packed_modules_list) == len(source_layer.output_sizes)
+            and type(source_layer).forward is MergedColumnParallelLinear.forward
+        )
+
+
+class AscendUnshardedMergedSubclassWithLoRA(MergedColumnParallelLinearWithLoRA):
+    """Reuse upstream execution for unsharded subclasses missed by OOT matching."""
+
+    @classmethod
+    @_not_fully_sharded_can_replace
+    def can_replace_layer(cls, source_layer, lora_config, packed_modules_list, model_config=None):
+        if MergedColumnParallelLinearWithLoRA.can_replace_layer(
+            source_layer=source_layer,
+            lora_config=lora_config,
+            packed_modules_list=packed_modules_list,
+            model_config=model_config,
+        ):
+            return False
+        return (
+            isinstance(source_layer, MergedColumnParallelLinear)
+            and type(source_layer) is not MergedColumnParallelLinear
+            and len(packed_modules_list) == 2
+            and source_layer.tp_size == 1
+        )
+
+
 def refresh_all_lora_classes():
     ascend_classes = (
+        AscendVariableSliceWithLoRA,
+        AscendUnshardedMergedSubclassWithLoRA,
         AscendRowParallelLinearWithLoRA,
         AscendColumnParallelLinearWithLoRA,
         AscendMergedColumnParallelLinearWithLoRA,
