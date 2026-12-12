@@ -664,7 +664,7 @@ def test_graph_fusion_pass_registration(monkeypatch, method, enabled):
     )
     fusion = Mock(return_value=object())
     monkeypatch.setitem(
-        sys.modules, "vllm_ascend.compilation.passes.qknorm_rope_fusion_pass", NS(QKNormRopeFusionPass=fusion)
+        sys.modules, "vllm_ascend.compilation.passes.qknorm_rope_fusion_pass", NS(QKVNormRopeFusionPass=fusion)
     )
     namespace: dict[str, Any] = {
         "__package__": "vllm_ascend.compilation",

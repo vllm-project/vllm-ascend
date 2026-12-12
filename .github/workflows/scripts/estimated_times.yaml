@@ -44,7 +44,6 @@ estimated_times:
   tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5.py: 50
   tests/e2e/pull_request/one_card/compile/test_aot_cache_restart.py: 600
   tests/e2e/pull_request/one_card/compile/test_graphex_norm_quant_fusion.py: 140
-  tests/e2e/pull_request/one_card/compile/test_graphex_qknorm_rope_fusion.py: 160
   tests/e2e/pull_request/one_card/compile/test_graphex_qkvnorm_rope_fusion.py: 160
   tests/e2e/pull_request/one_card/compile/test_norm_quant_fusion.py: 90
   tests/e2e/pull_request/one_card/test_expert_offload_a5.py: 110
