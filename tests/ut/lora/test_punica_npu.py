@@ -476,3 +476,38 @@ def test_lora_linear_raises_runtime_error_for_stale_wrapper_id() -> None:
     b = [torch.zeros(1, 1, 4, 2, dtype=torch.bfloat16)]
     with pytest.raises(RuntimeError, match=rf"wrapper id {wrapper_id} is no longer registered"):
         lora_ops.lora_linear(wrapper_id, y, x, a, b, 1.0, [4], None, None, True)
+
+
+
+def test_get_token_lora_indices_does_not_read_past_valid_region() -> None:
+    """Regression test for the bgmv-path index buffer overrun.
+
+    ``PunicaWrapperBase.__init__`` allocates ``_token_lora_indices`` with
+    ``torch.empty(max_num_batched_tokens)`` and ``_update_base_metadata()`` fills only the
+    first ``indices_len[0]`` entries.  ``_get_token_lora_indices`` sliced that buffer by
+    ``x.size(0)``, so whenever ``x`` had more rows than initialized indices the kernels were
+    handed uninitialized memory.  Every bgmv path (``bgmv_shrink`` / ``bgmv_expand`` /
+    ``bgmv_expand_slice``) routes through this helper.
+
+    The overrun is device independent (the wrapper is mocked), so this test runs on CPU.
+    """
+    wrapper = _make_wrapper()
+    sentinel = -2147483648  # the value observed in the field on an overrun
+    wrapper._token_lora_indices = torch.full((8,), sentinel, dtype=torch.long)
+    wrapper._token_lora_indices[:2] = torch.tensor([1, 0])
+    wrapper.indices_len = [2, 2, 2, 2]
+
+    # 4 rows requested, only 2 indices initialized -> the overrun window is open.
+    out = wrapper._get_token_lora_indices(torch.ones(4, 4))
+    assert sentinel not in out.tolist(), (
+        f"_get_token_lora_indices returned uninitialized indices: {out.tolist()}"
+    )
+
+    # It must also never hand the kernel MORE indices than rows in x: bgmv computes
+    # y[i] = x[i] @ w[indices[i]], so len(indices) > x.size(0) would over-index x.
+    wrapper.indices_len = [8, 8, 8, 8]
+    out2 = wrapper._get_token_lora_indices(torch.ones(3, 4))
+    assert len(out2) <= 3, (
+        f"_get_token_lora_indices returned {len(out2)} indices for 3 rows; "
+        "bgmv would over-index x"
+    )
