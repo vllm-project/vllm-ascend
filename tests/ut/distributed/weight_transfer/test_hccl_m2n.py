@@ -611,6 +611,17 @@ def test_shared_load_plan_layerwise_falls_back_to_loader(monkeypatch):
 
 
 @requires_m2n_routes
+def test_finish_rejects_incomplete_update(monkeypatch):
+    _patch_fake_npu(monkeypatch)
+    meta = M2NParamMeta("weight", torch.float32, (2, 2), M2NLayout(M2NMesh((1, 1), 0), None))
+    worker = _make_worker_engine(metas=[meta], session=_TransferSession(Mock(), []))
+    with pytest.raises(RuntimeError, match="did not load the complete"):
+        worker.finish_weight_update()
+    assert worker._failed
+    assert worker._next_parameter_index == 0
+
+
+@requires_m2n_routes
 def test_agreement_rejected_shuts_down_cleanly_for_reinit(monkeypatch):
     _patch_fake_npu(monkeypatch)
     group = Mock()
@@ -621,9 +632,6 @@ def test_agreement_rejected_shuts_down_cleanly_for_reinit(monkeypatch):
         metadata_group=Mock(rank=1),
         session=_TransferSession(group, [], plan_agreed=False),
     )
-    with pytest.raises(RuntimeError, match="has not been received"):
-        worker.finish_weight_update()
-
     monkeypatch.setattr(worker, "_agree_hccl_destination_plan", Mock(side_effect=M2NAgreementRejected("mismatch")))
     with pytest.raises(M2NAgreementRejected, match="mismatch"):
         worker.update_weights({"names": ["weight"]})
