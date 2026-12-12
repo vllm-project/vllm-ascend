@@ -111,6 +111,48 @@ def test_mla_layer_attention_settings(
     assert dflash2.DFlash2Qwen3ForCausalLM.get_draft_attn_causal(draft) == [causal]
 
 
+@pytest.mark.parametrize("draft_dcp", [1, 16], ids=["windowed", "full_attention"])
+@pytest.mark.parametrize("rows", [(8, 8), (3, 5)], ids=["padded", "uneven"])
+def test_kimi_dcp_keeps_aux_projection_local(monkeypatch, draft_dcp, rows):
+    # The parent supplies a replicated FC. Exercise different features even
+    # when both ranks have identically shaped graph staging buffers.
+    tp = 16
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k31")),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp, decode_context_parallel_size=tp),
+        speculative_config=SimpleNamespace(draft_tensor_parallel_size=tp, draft_decode_context_parallel_size=draft_dcp),
+    )
+
+    def init_parent(self, **kwargs):
+        nn.Module.__init__(self)
+        self.use_aux_hidden_state = True
+        self.quant_config = None
+        self.fc = dflash2.ReplicatedLinear(96, 16, bias=False, params_dtype=torch.bfloat16, return_bias=False)
+
+    def unexpected_gather(*args, **kwargs):
+        pytest.fail("The DFlash2 FC must not gather channels across DCP ranks")
+
+    monkeypatch.setattr(dflash2.DFlash2Qwen3Model, "__init__", init_parent)
+    monkeypatch.setattr(dflash2, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr("vllm.model_executor.layers.linear.tensor_model_parallel_all_gather", unexpected_gather)
+    monkeypatch.setattr("vllm_ascend.ops.linear.get_replicated_op", lambda *args: (None, 0, 1))
+    weight = torch.arange(16 * 96).view(16, 96).remainder(7).bfloat16()
+    for rank, count in zip((0, tp - 1), rows):
+        monkeypatch.setattr("vllm_ascend.ops.linear.get_parallel_op", lambda *args, rank=rank: (None, rank, tp))
+        for module in ("vllm.model_executor.layers.linear", "vllm.model_executor.parameter"):
+            monkeypatch.setattr(f"{module}.get_tensor_model_parallel_world_size", lambda: tp)
+            monkeypatch.setattr(f"{module}.get_tensor_model_parallel_rank", lambda rank=rank: rank)
+        model = dflash2.DFlash2Qwen3MLAModel(vllm_config=config, prefix="model")
+        assert model.fc.weight.shape == weight.shape
+        model.fc.weight.weight_loader(model.fc.weight, weight)
+        monkeypatch.setattr(
+            model.fc.quant_method, "apply", lambda layer, x, bias: nn.functional.linear(x, layer.weight, bias)
+        )
+        features = torch.arange(count * 96, dtype=torch.float32).view(count, 96).remainder(13) + rank
+        actual = dflash2.DFlash2Qwen3ForCausalLM.combine_hidden_states(SimpleNamespace(model=model), features)
+        torch.testing.assert_close(actual, nn.functional.linear(features.bfloat16(), weight), rtol=0, atol=0)
+
+
 @pytest.fixture
 def mla_context_model(monkeypatch):
     class TupleLinear(nn.Linear):
@@ -173,3 +215,128 @@ def test_mla_profiles_context_without_cache(mla_context_model):
         model.precompute_and_store_context_kv(states, torch.arange(4))
     project.assert_called_once()
     torch.testing.assert_close(project.call_args.args[0], model.hidden_norm(states))
+
+
+@pytest.fixture
+def kimi_context_draft(mla_context_model, monkeypatch):
+    for module in ("vllm.model_executor.layers.linear", "vllm.model_executor.parameter"):
+        monkeypatch.setattr(f"{module}.get_tensor_model_parallel_world_size", lambda: 1)
+        monkeypatch.setattr(f"{module}.get_tensor_model_parallel_rank", lambda: 0)
+    model = mla_context_model
+    model.hidden_norm = nn.Identity()
+    model.quant_config = None
+    attn = model.layers[0].self_attn
+    attn.hidden_size = 3
+    attn.kv_lora_rank = 2
+    attn.qk_rope_head_dim = 1
+    attn.use_output_gate = False
+    attn.fused_qkv_a_proj = dflash2.AscendMergedColumnParallelLinear(
+        3, [1, 3], bias=False, disable_tp=True, params_dtype=torch.bfloat16
+    )
+    attn.kv_cache = torch.zeros(4, 3, dtype=torch.bfloat16)
+    attn.impl.use_mla_rope = True
+    attn.impl.use_flashmla = False
+    attn.impl._uses_strided_kv_adapter = lambda: False
+    attn.impl._cache_requires_prolog_v3_writer = lambda _: False
+
+    def write(kv, cos, sin, cache, slots, *, return_bf16_kv):
+        assert not return_bf16_kv
+        assert kv.is_contiguous()
+        cache[0][slots], cache[1][slots] = kv.split([2, 1], dim=-1)
+
+    attn.impl.exec_kv_prefill = write
+    monkeypatch.setattr(dflash2, "get_rotation_path", lambda _: None)
+    monkeypatch.setattr(dflash2, "get_offloader", dflash2.NoopOffloader)
+    monkeypatch.setattr(torch.ops.vllm, "unquantized_gemm", nn.functional.linear, raising=False)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k31")), lora_config=None
+    )
+    draft = dflash2.DFlash2Qwen3ForCausalLM.__new__(dflash2.DFlash2Qwen3ForCausalLM)
+    nn.Module.__init__(draft)
+    draft.model = model
+    return draft, config, attn
+
+
+def test_kimi_context_projects_live_kv_rows_only(kimi_context_draft):
+    draft, config, attn = kimi_context_draft
+    draft.post_process(config)
+    states = torch.arange(6, dtype=torch.bfloat16).view(2, 3)
+    positions, slots = torch.arange(2), torch.tensor([3, 1])
+    weight = attn.fused_qkv_a_proj.weight
+    for sign in (1, -1):
+        weight.data.copy_(sign * torch.arange(12).view(4, 3))
+        with patch.object(torch.ops.vllm, "unquantized_gemm", wraps=nn.functional.linear) as gemm:
+            draft.model.precompute_and_store_context_kv(states, positions, [slots])
+        gemm.assert_called_once()
+        kv_weight = gemm.call_args.args[1]
+        assert kv_weight.shape == (3, 3)
+        assert kv_weight.data_ptr() == weight[1:].data_ptr()
+        torch.testing.assert_close(attn.kv_cache[slots], nn.functional.linear(states, weight)[:, 1:])
+
+    with patch.object(attn.fused_qkv_a_proj, "forward", wraps=attn.fused_qkv_a_proj.forward) as project:
+        draft.model.precompute_and_store_context_kv(states, positions)
+        # Shared writer defaults to the regular projection for DSpark.
+        dflash2.store_mla_draft_context_kv(draft.model.layers, states, None, None, slots)
+        assert project.call_count == 2
+
+
+@pytest.mark.parametrize("reason", ["quantized", "lora", "nz", "hook", "gate", "other_target"])
+def test_kimi_context_preserves_full_projection(kimi_context_draft, monkeypatch, reason):
+    draft, config, attn = kimi_context_draft
+    proj = attn.fused_qkv_a_proj
+    if reason == "quantized":
+        draft.model.quant_config = object()
+    elif reason == "lora":
+        config.lora_config = object()
+    elif reason == "nz":
+        monkeypatch.setattr(dflash2, "is_internal_npu_format", lambda _: True)
+    elif reason == "hook":
+        proj.register_forward_hook(lambda *args: None)
+    elif reason == "gate":
+        attn.use_output_gate = True
+    else:
+        config.model_config.hf_config.model_type = "other"
+    draft.post_process(config)
+    states = torch.ones(2, 3, dtype=torch.bfloat16)
+    with patch.object(proj, "forward", wraps=proj.forward) as project:
+        draft.model.precompute_and_store_context_kv(states, torch.arange(2), torch.arange(2))
+    project.assert_called_once()
+
+
+def test_kimi_context_preserves_prolog_and_skipped_layers(kimi_context_draft):
+    draft, config, attn = kimi_context_draft
+    draft.post_process(config)
+    attn.impl._cache_requires_prolog_v3_writer = lambda _: True
+    states = torch.ones(2, 3, dtype=torch.bfloat16)
+    positions, slots = torch.arange(2), torch.tensor([3, 1])
+    with (
+        patch.object(attn.impl, "exec_context_kv_prolog_v3", create=True) as prolog,
+        patch.object(torch.ops.vllm, "unquantized_gemm", side_effect=AssertionError("unexpected projection")),
+    ):
+        draft.model.precompute_and_store_context_kv(states, positions, [None])
+        draft.model.precompute_and_store_context_kv(states, positions, slots)
+    prolog.assert_called_once()
+    assert prolog.call_args.args[0] is states
+    assert prolog.call_args.args[-1] is slots
+
+
+@pytest.mark.parametrize("route", ["direct", "flashmla", "adapter", "other_target"])
+def test_kimi_only_uses_int64_context_slots_for_direct_writes(kimi_context_draft, route):
+    draft, config, attn = kimi_context_draft
+    attn.impl.use_flashmla = route == "flashmla"
+    attn.impl._uses_strided_kv_adapter = lambda: route == "adapter"
+    if route == "other_target":
+        config.model_config.hf_config.model_type = "other"
+    draft.post_process(config)
+    assert draft.context_slot_dtype == (torch.int64 if route == "direct" else torch.int32)
+
+
+@pytest.mark.parametrize("scale", [1.0, 0.5])
+def test_dflash2_embedding_scale(mla_context_model, scale):
+    model = mla_context_model
+    model.input_embedding_scale = scale
+    embeddings = torch.randn(8, 3, dtype=torch.bfloat16)
+    with patch.object(dflash2.DFlashQwen3Model, "embed_input_ids", return_value=embeddings):
+        output = model.embed_input_ids(torch.arange(8))
+    torch.testing.assert_close(output, embeddings * scale)
+    assert (output is embeddings) == (scale == 1.0)

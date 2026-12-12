@@ -316,6 +316,7 @@ def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeyp
     manager.speculator = SimpleNamespace(
         use_flashmla=flashmla,
         use_a3_mla_sink=a3_sink,
+        _windowed_flashmla_builders=(object(),) if a3_sink else (),
         attn_backends={f"draft.{i}": backend for i, backend in enumerate(backends)},
     )
     manager.graphs = {desc: graph}
@@ -344,6 +345,35 @@ def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeyp
         assert events == [("resolve", metadata), ("wait", stream), ("replay", desc), ("update", tasks)]
         context_source.assert_called_with(metadata)
         graph.update.assert_called_with(manager.update_stream, tasks)
+
+
+@pytest.mark.parametrize("a3_sink,windowed", [(True, True), (True, False), (False, True)])
+def test_empty_graph_update_skipped_only_for_a3_window_draft(monkeypatch, a3_sink, windowed):
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=8, num_reqs=1)
+    manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
+    manager.speculator = SimpleNamespace(
+        use_a3_mla_sink=a3_sink, attn_backends={"draft.0": AscendMLABackend}, draft_graph_replay_metadata={}
+    )
+    if windowed:
+        manager.speculator._windowed_flashmla_builders = (object(),)
+    graph = MagicMock(spec=UpdatableGraph)
+    graph.resolve_tasks.return_value = ()
+    manager.graphs = {desc: graph}
+    manager.update_stream = MagicMock()
+    stream = object()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
+    replay = MagicMock(return_value=object())
+    monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
+
+    assert manager.run_fullgraph(desc) is replay.return_value
+    replay.assert_called_once_with(desc)
+    graph.resolve_tasks.assert_called_once()
+    if a3_sink and windowed:
+        manager.update_stream.wait_stream.assert_not_called()
+        graph.update.assert_not_called()
+    else:
+        manager.update_stream.wait_stream.assert_called_once_with(stream)
+        graph.update.assert_called_once_with(manager.update_stream, ())
 
 
 def test_fia_replay_requires_built_metadata(monkeypatch):

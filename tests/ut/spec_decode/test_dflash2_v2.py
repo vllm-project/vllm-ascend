@@ -682,7 +682,8 @@ def test_dflash_profiling_does_not_reuse_target_dp_counts(monkeypatch, dummy_run
 
 
 @pytest.mark.parametrize("active_layers", [None, {"draft.1"}])
-def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, active_layers):
+@pytest.mark.parametrize("direct_mla", [False, True])
+def test_dflash_attention_uses_only_draft_layers_and_writer_slot_dtype(monkeypatch, active_layers, direct_mla):
     speculator = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
     speculator.context_kv_only = False
     speculator.device = torch.device("cpu")
@@ -691,6 +692,10 @@ def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, ac
     speculator.draft_attn_layer_names = active_layers
     speculator.attn_groups = [[SimpleNamespace(backend=AscendAttentionBackend, layer_names=["draft.0", "draft.1"])]]
     speculator.model = SimpleNamespace()
+    upstream_slots = torch.zeros(2, 16, dtype=torch.int64)[:, :8]
+    speculator._context_slot_mappings = upstream_slots
+    if direct_mla:
+        speculator.model.context_slot_dtype = torch.int64
     speculator.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=128))
     backends = {name: object() for name in ("draft.0", "draft.1")}
     layers = {name: SimpleNamespace(get_attn_backend=lambda name=name: backends[name]) for name in backends}
@@ -704,7 +709,9 @@ def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, ac
         name: backend for name, backend in backends.items() if active_layers is None or name in active_layers
     }
     assert speculator._context_slot_mappings.shape == (2, 8)
-    assert speculator._context_slot_mappings.dtype == torch.int32
+    assert speculator._context_slot_mappings.dtype == (torch.int64 if direct_mla else torch.int32)
+    if direct_mla:
+        assert speculator._context_slot_mappings is upstream_slots
     assert torch.count_nonzero(speculator._context_slot_mappings) == 0
 
 

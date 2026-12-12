@@ -1,0 +1,19 @@
+pr: 25784
+entries:
+  - category: performance
+    text: >-
+      Kimi K3.1 Pro on Ascend A3 and A5 now computes the attention residual
+      mixture only once per selected target layer in each DFlash2 decoding step.
+      This applies automatically to draft checkpoints with `aux_hidden_stream="attn_res"`.
+      For unquantized BF16 DFlash2 MLA drafts with dense ND weights, ordinary
+      context KV writes also skip the unused query projection. PROLOG_V3
+      continues to use the full projection. Direct MLA cache writes reuse
+      int64 slot indices across layers. With standard tensor parallelism,
+      DFlash2 MLA converts only the selected token IDs back to int64 when
+      scores and IDs fit in a single FP32 exchange.
+      On A3, sliding-window drafts using FA3 device tiling now reuse query
+      boundaries and token indices to prepare the slot and attention masks.
+      Unpadded graph replays below the model length limit reuse the masks
+      while refreshing KV lengths, page tables and the FA3 schedule.
+      These drafts also skip redundant buffer resets at full batch capacity
+      and cross-stream synchronization when no graph updates are needed.

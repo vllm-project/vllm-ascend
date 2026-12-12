@@ -383,9 +383,7 @@ def test_output_mask_matches_visible_kv_rows(causal, qlens, klens):
     assert actual.dtype == torch.bool and actual.tolist() == expected
 
 
-@pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("dcp_size", [1, 2])
-def test_a3_builder_normalizes_once_and_reuses_schedule_storage(monkeypatch, causal, dcp_size):
+def _a3_builder(monkeypatch, dcp_size, *, window=None):
     monkeypatch.setattr(sink.A3MLAAdapter, "_check_lengths", lambda self, lengths, cu, used: lengths.numel())
     calls = []
 
@@ -421,9 +419,10 @@ def test_a3_builder_normalizes_once_and_reuses_schedule_storage(monkeypatch, cau
     ast_symbols("vllm_ascend/attention/flashmla.py", names, scope)
     if dcp_size > 1 and not hasattr(scope["FlashMLACurrent"], "allocate_split"):
         pytest.skip("requires split-query DCP support")
+    config = sink.A3MLAConfig(8, 0.125, mask_mode=4 if window else 3, sliding_window=window)
     impl = SimpleNamespace(
         use_quant_flashmla=False,
-        a3_mla_adapter=sink.A3MLAAdapter(sink.A3MLAConfig(8, 0.125), None, metadata_op),
+        a3_mla_adapter=sink.A3MLAAdapter(config, None, metadata_op),
         num_heads=8,
         scale=0.125,
         dtype=torch.bfloat16,
@@ -436,7 +435,130 @@ def test_a3_builder_normalizes_once_and_reuses_schedule_storage(monkeypatch, cau
             parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1),
         ),
     )
-    builder = scope["FlashMLAMetadataBuilder"](impl, torch.device("cpu"), 4, torch.empty(0))
+    return scope["FlashMLAMetadataBuilder"](impl, torch.device("cpu"), 4, torch.empty(0)), calls
+
+
+@pytest.mark.parametrize(
+    "lengths,starts,available",
+    [
+        ((128,), (0, 8), (8,)),
+        ((2,), (0, 8), (5,)),
+        ((128,), (0, 8), (0,)),
+        ((0,), (0, 4), (4,)),
+        ((128, 1), (0, 3, 6), (2, 3)),
+        ((0, 8), (0, 0, 4), (0, 4)),
+        ((8, 9), (0, 4, 8), (4, 0)),
+    ],
+)
+def test_a3_window_masks_on_replay(monkeypatch, lengths, starts, available):
+    builder, calls = _a3_builder(monkeypatch, 1, window=1024)
+    inputs = common(lengths, starts)
+    inputs.causal = True
+    count = len(lengths)
+    captured = builder.build(inputs, count, starts[-1], False, retain_for_graph=True)
+    addresses = captured.slots.data_ptr(), captured.output_mask.data_ptr(), captured.schedule.data_ptr()
+    with (
+        builder.limit_query_positions(1024 - torch.tensor(available), 1024),
+        patch.object(torch, "searchsorted", wraps=torch.searchsorted) as lookup,
+    ):
+        flash = builder.build(inputs, count, starts[-1], False)
+    assert flash is captured and len(calls) == 2
+    assert addresses == (flash.slots.data_ptr(), flash.output_mask.data_ptr(), flash.schedule.data_ptr())
+    assert lookup.call_count == int(count > 1)
+    assert flash.live_boundaries is None
+    expected = torch.full((8,), -1, dtype=torch.int64)
+    for start, end, length, limit in zip(starts, starts[1:], lengths, available):
+        if length:
+            stop = min(end, start + limit)
+            expected[start:stop] = torch.arange(start, stop)
+    torch.testing.assert_close(flash.slots, expected)
+    torch.testing.assert_close(flash.token_live, expected >= 0)
+    # Short causal history can mask outputs whose KV slots are still live.
+    reference = flash.adapter.build_output_mask(flash.cache_lens, flash.cu, 8)
+    torch.testing.assert_close(flash.output_mask, reference)
+
+
+@pytest.mark.parametrize("capacity", [1, 2])
+def test_a3_window_replay_matches_fresh_buffers_after_batch_changes(monkeypatch, capacity):
+    builder, _ = _a3_builder(monkeypatch, 1, window=1024)
+    fresh, _ = _a3_builder(monkeypatch, 1, window=1024)
+    builder.max_num_reqs = fresh.max_num_reqs = capacity
+    starts = (0, 8) if capacity == 1 else (0, 4, 8)
+    inputs = common((128,) * capacity, starts)
+    inputs.causal = True
+    captured = builder.build(inputs, capacity, 8, False, retain_for_graph=True)
+    indices = captured.window_token_indices
+
+    # Shrink the token count and then restore a full batch with a clipped
+    # first request. At capacity two the second row also goes away and returns.
+    for lengths, offsets in [((7,), (0, 3)), ((128, 0)[:capacity], starts), ((1, 9)[:capacity], starts)]:
+        inputs = common(lengths, offsets)
+        inputs.causal = True
+        inputs.positions.add_(100)
+        inputs.slot_mapping.add_(42)
+        inputs.block_table_tensor.add_(10)
+        first = torch.tensor([1022, 100])[: len(lengths)]
+        with fresh.limit_query_positions(first, 1024):
+            expected = fresh.build(inputs, len(lengths), offsets[-1], False)
+        with builder.limit_query_positions(first, 1024), patch.object(torch, "arange", side_effect=AssertionError):
+            actual = builder.build(inputs, len(lengths), offsets[-1], False)
+        assert actual is captured and actual.window_token_indices is indices
+        for name in (
+            "cu",
+            "used_q",
+            "cache_lens",
+            "block_table",
+            "slots",
+            "positions",
+            "token_live",
+            "output_mask",
+            "schedule",
+        ):
+            torch.testing.assert_close(getattr(actual, name), getattr(expected, name))
+
+
+def test_a3_uniform_window_replay_refreshes_dynamic_inputs_and_invalidates_masks(monkeypatch):
+    builder, _ = _a3_builder(monkeypatch, 1, window=1024)
+    inputs = common((128,), (0, 8))
+    inputs.causal = True
+    flash = builder.build(inputs, 1, 8, False, retain_for_graph=True)
+    with patch.object(builder, "_refresh_a3_window_masks", wraps=builder._refresh_a3_window_masks) as masks:
+        with builder.uniform_window_queries(1, 8):
+            builder.build(inputs, 1, 8, False)
+            inputs.seq_lens.fill_(256)
+            inputs.block_table_tensor.fill_(37)
+            inputs.slot_mapping.add_(50)
+            inputs.positions.add_(248)
+            assert builder.build(inputs, 1, 8, False) is flash
+        assert masks.call_count == 1
+        assert flash.cache_lens.tolist() == [256] + [0] * 8
+        assert flash.block_table[:, 0].tolist() == [37] + [0] * 8
+        torch.testing.assert_close(flash.slots, inputs.slot_mapping)
+        torch.testing.assert_close(flash.positions, inputs.positions)
+        torch.testing.assert_close(flash.schedule, torch.cat((flash.cache_lens, flash.cu)).to(torch.uint8))
+
+        # One clipped proposal invalidates the full block even at the same graph size.
+        with builder.limit_query_positions(torch.tensor([1021]), 1024):
+            builder.build(inputs, 1, 8, False)
+        assert flash.output_mask.tolist() == [False] * 3 + [True] * 5
+        with builder.uniform_window_queries(1, 8):
+            builder.build(inputs, 1, 8, False)
+        assert not flash.output_mask.any() and flash.token_live.all()
+        assert masks.call_count == 3
+
+        # Two shorter blocks use the same retained storage and different boundaries.
+        pair = common((7, 23), (0, 4, 8))
+        pair.causal = True
+        with builder.uniform_window_queries(2, 8):
+            assert builder.build(pair, 2, 8, False) is flash
+        assert flash.cu[:5].tolist() == [0, 4, 4, 8, 8]
+        assert masks.call_count == 4
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("dcp_size", [1, 2])
+def test_a3_builder_normalizes_once_and_reuses_schedule_storage(monkeypatch, causal, dcp_size):
+    builder, calls = _a3_builder(monkeypatch, dcp_size)
     inputs = common()
     inputs.causal = causal
     first = builder.build(inputs, 2, 3, False, retain_for_graph=True)

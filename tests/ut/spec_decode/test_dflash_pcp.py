@@ -50,10 +50,13 @@ def test_global_draft_batch_negotiates_its_own_capacity(monkeypatch, pcp_enabled
     assert received == [None if pcp_enabled else sync]
 
 
-@pytest.mark.parametrize("pcp_size,tp_size", [(1, 1), (1, 2), (2, 1), (2, 2), (8, 1)])
+@pytest.mark.parametrize(
+    "pcp_size,tp_size,mla",
+    [(1, 1, False), (1, 2, False), (1, 16, True), (2, 1, False), (2, 2, False), (2, 2, True), (8, 1, False)],
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
 @pytest.mark.parametrize("vocab_range", ["small", "fp32_boundary", "above_fp32_boundary"])
-def test_candidate_topk_covers_all_resident_vocab_shards(monkeypatch, pcp_size, tp_size, dtype, vocab_range):
+def test_candidate_topk_covers_all_resident_vocab_shards(monkeypatch, pcp_size, tp_size, mla, dtype, vocab_range):
     top_k, shard_size = 2, 4
     world_size = pcp_size * tp_size
     id_offset = {
@@ -83,6 +86,11 @@ def test_candidate_topk_covers_all_resident_vocab_shards(monkeypatch, pcp_size, 
         output_multiplier=1.0,
         final_logit_softcapping=None,
     )
+    if mla:
+        draft = model_module.DFlash2Qwen3MLAModel.__new__(model_module.DFlash2Qwen3MLAModel)
+        torch.nn.Module.__init__(draft)
+        draft.candidate_selector = model.model.candidate_selector
+        model.model = draft
     logits[:, -1] = -float("inf")
     shard_values, shard_ids = [], []
     for rank in range(world_size):
@@ -93,12 +101,16 @@ def test_candidate_topk_covers_all_resident_vocab_shards(monkeypatch, pcp_size, 
     monkeypatch.setattr(model_module, "get_tensor_model_parallel_world_size", lambda: tp_size)
     calls = []
     packed = dtype != torch.float64 and vocab_range != "above_fp32_boundary"
+    stack_rows = packed and mla and pcp_size == 1
 
     def gather(tensor, dim, *, pcp):
-        assert dim == (-2 if packed else -1)
+        assert dim == (-2 if packed and not stack_rows else -1)
         assert tensor.is_contiguous()
         calls.append((pcp, tensor.dtype))
-        if packed:
+        if stack_rows:
+            assert tensor.dtype == torch.float32
+            candidates = [torch.cat((v.float(), i.float()), dim=0) for v, i in zip(shard_values, shard_ids)]
+        elif packed:
             assert tensor.dtype == torch.float32
             candidates = [torch.stack((v.float(), i.float()), dim=-1) for v, i in zip(shard_values, shard_ids)]
         else:
@@ -123,6 +135,31 @@ def test_candidate_topk_covers_all_resident_vocab_shards(monkeypatch, pcp_size, 
     torch.testing.assert_close(ids, expected_ids + id_offset)
     torch.testing.assert_close(values, expected_values.float())
     assert len(calls) == (1 if packed else 2) * (int(pcp_size > 1) + int(tp_size > 1))
+
+
+@pytest.mark.parametrize("num_rows", [0, 7])
+def test_mla_candidate_rows_preserve_tp_topk_ties(monkeypatch, num_rows):
+    world, k = 16, 32
+    values = torch.zeros(world, num_rows, k, dtype=torch.bfloat16)
+    values[0, :, 0] = torch.nan
+    values[-1, :, 1] = torch.inf
+    ids = torch.arange(world * k).view(world, 1, k).expand(-1, num_rows, -1)
+    head = SimpleNamespace(num_embeddings_padded=world * k, parallel_mode=VocabParallelMode.STANDARD)
+    monkeypatch.setattr(model_module, "get_tensor_model_parallel_world_size", lambda: world)
+
+    def gather(local, mode, group):
+        if local.ndim == 2:
+            shards = torch.cat((values.float(), ids.float()), dim=1)
+        else:
+            shards = torch.stack((values.float(), ids.float()), dim=-1)
+        torch.testing.assert_close(local, shards[0], equal_nan=True)
+        return torch.cat(shards.unbind(), dim=1)
+
+    monkeypatch.setattr(model_module, "gather_lm_head_outputs", gather)
+    args = (values[0], ids[0], head, num_rows)
+    original = model_module._gather_lm_head_candidates(*args)
+    stacked = model_module._gather_lm_head_candidates(*args, stack_rows=True)
+    torch.testing.assert_close(stacked, original, rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.mark.parametrize("rank", range(8))
