@@ -742,6 +742,28 @@ def test_c8_subpage_alignment_rules(indexer_spec):
     assert align_hisparse_indexer_specs({"sparse": base_mla}, packed_row_bytes=None)["sparse"] is base_mla
 
 
+def test_hybrid_sfa_layout_requires_all_three_cache_roles(indexer_spec):
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    from vllm_ascend.hisparse.layout import HiSparseLayout, HybridSFAHiSparseLayout, get_hisparse_layout
+
+    indexer = replace(indexer_spec, cache_role=SparseCacheRole.INDEXER)
+    sparse = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16, cache_role=SparseCacheRole.SPARSE
+    )
+    state = MambaSpec(block_size=128, shapes=((32,),), dtypes=(torch.float32,))
+    assert isinstance(get_hisparse_layout((sparse, state, indexer)), HybridSFAHiSparseLayout)
+
+    for specs in (
+        (sparse, indexer),
+        (sparse, state),
+        (indexer, state),
+        (replace(sparse, cache_role=SparseCacheRole.INDEXER), state, indexer),
+        (sparse, state, replace(indexer, cache_role=SparseCacheRole.SPARSE)),
+    ):
+        assert type(get_hisparse_layout(specs)) is HiSparseLayout
+
+
 def test_resolve_ascend_hisparse_specs_syncs_aligned_layer_configs(monkeypatch, indexer_spec):
     from dataclasses import dataclass
 
@@ -776,7 +798,7 @@ def test_resolve_ascend_hisparse_specs_syncs_aligned_layer_configs(monkeypatch, 
         "src": _LayerCfg(spec=c8_source, tag="src"),
         "idx": _LayerCfg(spec=c8_indexer, tag="idx"),
     }
-    monkeypatch.setattr(ascend_binding, "vllm_version_is", lambda _ver: False)
+    monkeypatch.setattr("vllm_ascend.hisparse.layout.vllm_version_is", lambda _ver: False)
     monkeypatch.setattr(
         core_hisparse_binding,
         "resolve_hisparse_specs",

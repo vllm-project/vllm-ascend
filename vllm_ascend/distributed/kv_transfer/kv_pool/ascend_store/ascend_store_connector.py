@@ -32,8 +32,12 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     get_backend_class,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
+    validate_standalone_memcache_worker_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
@@ -265,6 +269,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             assert kv_cache_config is not None
             self.connector_scheduler = create_kv_pool_scheduler(vllm_config, self.use_layerwise, kv_cache_config)
         else:
+            if self.backend_name.strip() == "memcache" and get_current_hardware_profile().memcache_requires_standalone:
+                validate_standalone_memcache_worker_config()
             self.connector_worker = create_kv_pool_worker(
                 vllm_config,
                 self.use_layerwise,

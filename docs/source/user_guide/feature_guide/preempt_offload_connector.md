@@ -1,5 +1,7 @@
 # Preempt Offload Guide
 
+This document introduces PreemptOffloadConnector, which preserves the KV cache of preempted Decode requests in CPU DRAM and restores it to HBM, covering configuration parameters, P/D disaggregation usage and limitations, for users deploying P/D-disaggregated Decode nodes in vLLM-Ascend.
+
 ## Overview
 
 `PreemptOffloadConnector` preserves the KV cache of requests that are
