@@ -36,6 +36,11 @@ Two performance collection solutions are provided below: Ascend PyTorch Profiler
     export PROFILING_MODE=dynamic
     # After the service is up, attach msprof to the service process.
     msprof --dynamic=on --pid=<service_pid> --output=./msprof_profile
+    ```
+
+    Then control the collection from the interactive prompt:
+
+    ```text
     (msprof) start
     (msprof) stop
     (msprof) quit
