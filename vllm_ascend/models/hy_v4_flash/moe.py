@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import replace
 from typing import Any
 
 import torch
@@ -28,7 +27,7 @@ from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockFusedM
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
 
 from .attention_backend import get_flash_attention_metadata
-from .config import uses_decode_fusions, uses_eager_prefill_fusions, uses_prefill_ops
+from .config import uses_eager_prefill_fusions, uses_prefill_ops
 
 ROUTER_TILE_ROWS = 64
 
@@ -36,38 +35,35 @@ ROUTER_TILE_ROWS = 64
 MAX_SWIGLU_MX_QUANT_GROUPS = 256
 
 
-class _ClampedMXFP4MoE(AscendMoEScheme):
-    """HY4 pre-SiLU clipping over the shared weight, GMM and quantization methods."""
+class _ClampedSiluMoE(AscendMoEScheme):
+    """Select HY4 clipping while retaining the public GMM and quantization methods."""
 
-    group_size: int
     act_quant_type: torch.dtype
+    _dynamic_mx_quant_scale_alg: int
 
-    def __init__(self):
-        super().__init__()
-        config = get_current_vllm_config()
-        self.fuse_clamp = self.group_size == 32 and (
-            uses_prefill_ops(config) or (self.act_quant_type == torch.float8_e4m3fn and uses_decode_fusions(config))
+    def __init__(self, method):
+        # Like Kimi's layout adapter, retain the already configured public scheme.
+        self.__dict__.update(vars(method))
+        self._fp4_weights = isinstance(
+            method, (AscendW4A4MXFP4DynamicFusedMoEMethod, AscendW4A8MXFPDynamicFusedMoEMethod)
         )
-
-    def supports_fused_activation(self, activation):
-        if activation == MoEActivation.SILU:
-            return self.fuse_clamp
-        return super().supports_fused_activation(activation)
+        self.clamp_scale_alg = 0 if self._fp4_weights else self._dynamic_mx_quant_scale_alg
 
     def apply_gmm1_act_quant(self, inputs):
         if inputs.activation != MoEActivation.SILU or inputs.swiglu_limit <= 0:
             return super().apply_gmm1_act_quant(inputs)
         hidden = self.apply_gmm1(inputs)
-        if inputs.group_list_type not in (0, 1) or inputs.group_list.shape[0] > MAX_SWIGLU_MX_QUANT_GROUPS:
+        if self._fp4_weights and (
+            inputs.group_list_type not in (0, 1) or inputs.group_list.shape[0] > MAX_SWIGLU_MX_QUANT_GROUPS
+        ):
             return self.apply_act_quant(inputs, _unified_apply_activation(inputs, hidden, self))
-        # CANN mode 2 consumes contiguous [gate | up], clipping both before SiLU.
         hidden, scale = torch_npu.npu_swiglu_mx_quant(
             hidden,
             group_index=cumsum_group_list(inputs.group_list, inputs.group_list_type, 1),
             group_mode=0,
             activate_left=True,
             dst_type=self.act_quant_type,
-            scale_alg=0,
+            scale_alg=self.clamp_scale_alg,
             swiglu_mode=2,
             clamp_limit=inputs.swiglu_limit,
             glu_alpha=1.0,
@@ -76,34 +72,30 @@ class _ClampedMXFP4MoE(AscendMoEScheme):
         return hidden, maybe_normalize_mxfp_scale_layout(scale)
 
 
-class _ClampedW4A4MoE(_ClampedMXFP4MoE, AscendW4A4MXFP4DynamicFusedMoEMethod):
+class _ClampedW4A4MoE(_ClampedSiluMoE, AscendW4A4MXFP4DynamicFusedMoEMethod):
     pass
 
 
-class _ClampedW4A8MoE(_ClampedMXFP4MoE, AscendW4A8MXFPDynamicFusedMoEMethod):
+class _ClampedW4A8MoE(_ClampedSiluMoE, AscendW4A8MXFPDynamicFusedMoEMethod):
     pass
 
 
-class _ClampedMXFP8MoE(AscendW8A8MXFP8DynamicFusedMoEMethod):
-    def apply_gmm1_act_quant(self, inputs):
-        if inputs.activation == MoEActivation.SILU and inputs.swiglu_limit > 0:
-            # The existing mode-2 path has the same gate/up layout and pre-SiLU
-            # clamp with alpha=1, beta=0. HY4 SILU weights are not OAI-repacked.
-            inputs = replace(inputs, activation=MoEActivation.SWIGLUOAI_UNINTERLEAVE, swiglu_alpha=1.0, swiglu_beta=0.0)
-        return super().apply_gmm1_act_quant(inputs)
+class _ClampedMXFP8MoE(_ClampedSiluMoE, AscendW8A8MXFP8DynamicFusedMoEMethod):
+    pass
 
 
 def _use_clamped_experts(routed):
+    # validate_runtime already admits only A5/group-32 W4 and producer-only W4A4.
     method = routed.quant_method
     scheme = getattr(method, "quant_method", None)
     if isinstance(scheme, AscendFp8BlockFusedMoEMethod):
-        scheme.mxfp8_method = _ClampedMXFP8MoE()
+        scheme.mxfp8_method = _ClampedMXFP8MoE(scheme.mxfp8_method)
     elif isinstance(scheme, AscendW4A8MXFPDynamicFusedMoEMethod):
-        method.quant_method = _ClampedW4A8MoE()
+        method.quant_method = _ClampedW4A8MoE(scheme)
     elif isinstance(scheme, AscendW4A4MXFP4DynamicFusedMoEMethod):
-        method.quant_method = _ClampedW4A4MoE()
+        method.quant_method = _ClampedW4A4MoE(scheme)
     elif isinstance(scheme, AscendW8A8MXFP8DynamicFusedMoEMethod):
-        method.quant_method = _ClampedMXFP8MoE()
+        method.quant_method = _ClampedMXFP8MoE(scheme)
 
 
 class _RouterWeightPreparation(UnquantizedLinearMethod):

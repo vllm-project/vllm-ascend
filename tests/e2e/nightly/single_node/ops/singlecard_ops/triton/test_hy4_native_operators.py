@@ -260,6 +260,8 @@ def test_model_owned_clamped_quantization(recipe, group_type, groups):
     method.group_size = 32
     method._swiglu_oai_weight_ready = False
     method._dynamic_mx_quant_scale_alg = 0
+    method._fp4_weights = recipe != "mxfp8"
+    method.clamp_scale_alg = 0
     torch.manual_seed(1024)
     hidden = (torch.randn(16, 256, dtype=torch.bfloat16) * 4).npu()
     # Isolate the moved activation adapter; the shared GMM still supplies the

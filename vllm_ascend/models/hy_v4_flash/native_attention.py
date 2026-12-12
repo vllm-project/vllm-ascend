@@ -19,6 +19,9 @@ logger = init_logger_ascend(__name__)
 
 
 class _DenseQueryProjection(AscendFp8BlockLinearMethod):
+    def __init__(self, method):
+        self.__dict__.update(vars(method))
+
     def process_weights_after_loading(self, layer):
         # Preserve HY4 layer 1's BF16 query projection without changing the
         # shared block-FP8 backend's MXFP8 conversion policy for other models.
@@ -77,7 +80,7 @@ class AscendHYV4FlashAttention(TargetAttention):
         if getattr(self.q_b_proj, "keep_block_fp8_weight_dense", False) and isinstance(method, AscendLinearMethod):
             scheme = method.quant_method
             if isinstance(scheme, AscendFp8BlockLinearMethod):
-                method.quant_method = _DenseQueryProjection((scheme.block_n, scheme.block_k))
+                method.quant_method = _DenseQueryProjection(scheme)
 
     def attend_paged_c8(self, query, cache, table, block_size, selected, seq_lens):
         return attend_decode(query, cache, table, block_size, selected, seq_lens, self.learnable_sink_param, self.scale)

@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from contextlib import ExitStack
-from dataclasses import replace
 from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest import TestCase
@@ -127,50 +125,37 @@ def test_prepared_mxfp_linear_input_preserves_scale_pair():
 
 
 class TestModelOwnedQuantization(TestCase):
-    def test_fusion_roles_and_public_schemes(self):
+    def test_adapters_retain_registered_scheme_state(self):
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
-        from vllm_ascend.models.hy_v4_flash import config, moe
-        from vllm_ascend.quantization.methods.w4a4 import w4a4_mxfp4 as w4a4
-        from vllm_ascend.quantization.methods.w4a8 import w4a8_mxfp4 as w4a8
+        from vllm_ascend.models.hy_v4_flash import moe
 
-        for role in ("kv_producer", "kv_consumer", None):
-            for group in (32, 64):
-                for hardware in (False, True):
-                    current = SimpleNamespace(
-                        quant_config=SimpleNamespace(quant_description={"group_size": group}),
-                        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="hy_v4_flash")),
-                        parallel_config=SimpleNamespace(enable_eplb=False),
-                        kv_transfer_config=SimpleNamespace(kv_role=role) if role else None,
-                    )
-                    with self.subTest(role=role, group=group, hardware=hardware), ExitStack() as stack:
-                        for module in (moe, w4a4, w4a8):
-                            stack.enter_context(patch.object(module, "get_current_vllm_config", return_value=current))
-                        for module in (w4a4, w4a8):
-                            stack.enter_context(patch.object(module, "require_mx_weight_format"))
-                        stack.enter_context(patch.object(config, "is_950", return_value=hardware))
-                        for cls in (moe._ClampedW4A4MoE, moe._ClampedW4A8MoE):
-                            base = (
-                                w4a4.AscendW4A4MXFP4DynamicFusedMoEMethod
-                                if cls is moe._ClampedW4A4MoE
-                                else w4a8.AscendW4A8MXFPDynamicFusedMoEMethod
-                            )
-                            routed = SimpleNamespace(quant_method=SimpleNamespace(quant_method=base()))
-                            moe._use_clamped_experts(routed)
-                            method = routed.quant_method.quant_method
-                            self.assertIsInstance(method, cls)
-                            expected = group == 32 and (
-                                role == "kv_producer" or (cls is moe._ClampedW4A8MoE and hardware)
-                            )
-                            self.assertEqual(method.supports_fused_activation(MoEActivation.SILU), expected)
-                        # HY4 role policy no longer leaks into the registered public schemes.
-                        for cls in (
-                            w4a4.AscendW4A4MXFP4DynamicFusedMoEMethod,
-                            w4a8.AscendW4A8MXFPDynamicFusedMoEMethod,
-                        ):
-                            method = cls()
-                            self.assertTrue(method.supports_fused_activation(MoEActivation.SILU))
-                            self.assertFalse(hasattr(method, "fused_clamped_silu"))
+        for public, adapter in (
+            (moe.AscendW4A4MXFP4DynamicFusedMoEMethod, moe._ClampedW4A4MoE),
+            (moe.AscendW4A8MXFPDynamicFusedMoEMethod, moe._ClampedW4A8MoE),
+            (moe.AscendW8A8MXFP8DynamicFusedMoEMethod, moe._ClampedMXFP8MoE),
+        ):
+            with self.subTest(scheme=public.__name__):
+                original = object.__new__(public)
+                original.group_size = 32
+                original.layout_state = object()
+                original.use_expert_weight_list = True
+                original._dynamic_mx_quant_scale_alg = 1
+                routed = SimpleNamespace(quant_method=SimpleNamespace(quant_method=original))
+                moe._use_clamped_experts(routed)
+                method = routed.quant_method.quant_method
+                self.assertIsInstance(method, adapter)
+                self.assertIs(method.layout_state, original.layout_state)
+                self.assertTrue(method.use_expert_weight_list)
+                self.assertEqual(method.group_size, 32)
+                self.assertEqual(method._dynamic_mx_quant_scale_alg, 1)
+                self.assertEqual(
+                    method.clamp_scale_alg,
+                    1 if public is moe.AscendW8A8MXFP8DynamicFusedMoEMethod else 0,
+                )
+                self.assertTrue(method.supports_fused_activation(MoEActivation.SILU))
+                self.assertIs(type(original), public)
+                self.assertFalse(hasattr(original, "clamp_scale_alg"))
 
     def test_mxfp4_fusion_and_group_limit_preserve_clipping(self):
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -184,6 +169,8 @@ class TestModelOwnedQuantization(TestCase):
             for group_type, groups in ((0, 3), (1, 256), (1, 257), (2, 3)):
                 with self.subTest(cls=cls.__name__, group_type=group_type, groups=groups):
                     method = object.__new__(cls)
+                    method._fp4_weights = True
+                    method.clamp_scale_alg = 0
                     inputs = SimpleNamespace(
                         activation=MoEActivation.SILU,
                         swiglu_limit=7.0,
@@ -208,7 +195,6 @@ class TestModelOwnedQuantization(TestCase):
                             side_effect=lambda x: torch.nn.functional.silu(x.chunk(2, -1)[0]) * x.chunk(2, -1)[1],
                         ),
                         patch.object(moe.torch_npu, "npu_swiglu_mx_quant", side_effect=fused, create=True) as fusion,
-                        patch.object(moe, "maybe_normalize_mxfp_scale_layout", side_effect=lambda x: x),
                     ):
                         actual, _ = method.apply_gmm1_act_quant(inputs)
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -216,37 +202,47 @@ class TestModelOwnedQuantization(TestCase):
                     self.assertEqual(quant.call_count, int(fallback))
                     self.assertEqual(fusion.call_count, int(not fallback))
 
-    def test_mxfp8_reuses_public_mode_two_without_repacking(self):
+    def test_mxfp8_preserves_public_scheme_state_without_repacking(self):
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
         from vllm_ascend.models.hy_v4_flash import moe
         from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 
-        method = object.__new__(moe._ClampedMXFP8MoE)
+        original = object.__new__(moe.AscendW8A8MXFP8DynamicFusedMoEMethod)
+        original.layout_state = object()
         inputs = MoEMlpComputeInput(
             torch.empty(2, 32), torch.tensor([2]), 1, None, None, None, None, True, swiglu_limit=7.0
         )
+        projection = torch.ones(2, 32)
         result = (torch.ones(2, 16), torch.ones(2))
-        with patch.object(
-            moe.AscendW8A8MXFP8DynamicFusedMoEMethod, "apply_gmm1_act_quant", return_value=result
-        ) as shared:
-            self.assertIs(method.apply_gmm1_act_quant(inputs), result)
-            forwarded = shared.call_args.args[0]
-            self.assertEqual(forwarded.activation, MoEActivation.SWIGLUOAI_UNINTERLEAVE)
-            self.assertEqual((forwarded.swiglu_alpha, forwarded.swiglu_beta), (1.0, 0.0))
-            self.assertIs(forwarded.hidden_states, inputs.hidden_states)
-            self.assertEqual(inputs.activation, MoEActivation.SILU)
-            unclamped = replace(inputs, swiglu_limit=0.0)
-            method.apply_gmm1_act_quant(unclamped)
-            self.assertIs(shared.call_args.args[0], unclamped)
+        for scale_alg in (0, 1):
+            with self.subTest(scale_alg=scale_alg):
+                original._dynamic_mx_quant_scale_alg = scale_alg
+                method = moe._ClampedMXFP8MoE(original)
+                self.assertIs(method.layout_state, original.layout_state)
+                with (
+                    patch.object(method, "apply_gmm1", return_value=projection),
+                    patch.object(moe.torch_npu, "npu_swiglu_mx_quant", return_value=result, create=True) as shared,
+                ):
+                    actual, actual_scale = method.apply_gmm1_act_quant(inputs)
+                    self.assertIs(actual, result[0])
+                    self.assertIs(actual_scale, result[1])
+                self.assertIs(shared.call_args.args[0], projection)
+                self.assertEqual(method.clamp_scale_alg, scale_alg)
+                self.assertEqual(shared.call_args.kwargs["swiglu_mode"], 2)
+                self.assertEqual(shared.call_args.kwargs["clamp_limit"], 7.0)
+                self.assertEqual(inputs.activation, MoEActivation.SILU)
 
     def test_dense_query_retains_resolved_block_weights(self):
         from vllm_ascend.models.hy_v4_flash import native_attention as attention
         from vllm_ascend.quantization.methods.w8a8.fp8_block import resolve_block_scales
 
-        method = object.__new__(attention._DenseQueryProjection)
-        method.block_n = method.block_k = 128
-        method.model_dtype = torch.bfloat16
+        original = object.__new__(attention.AscendFp8BlockLinearMethod)
+        original.block_n = original.block_k = 128
+        original.model_dtype = torch.bfloat16
+        original.layout_state = object()
+        method = attention._DenseQueryProjection(original)
+        self.assertIs(method.layout_state, original.layout_state)
         layer = torch.nn.Module()
         layer.weight = torch.nn.Parameter(torch.ones(128, 128, dtype=torch.float8_e4m3fn), requires_grad=False)
         layer.weight_scale_inv = torch.nn.Parameter(torch.full((1, 1), 1.5), requires_grad=False)
