@@ -491,37 +491,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         )
 
     @staticmethod
-    def _get_qsa_mxfp8_transfer_block_shape(
-        spec: QSAMXFP8Spec, cache: torch.Tensor, component_index: int, kv_cache_layout: Any
+    def _get_transfer_block_shape(
+        spec: KVCacheSpec, cache: torch.Tensor, kv_cache_layout: Any = None
     ) -> tuple[int, ...]:
-        """Validate one QSA MXFP8 component using the allocator's layout choice."""
-        from vllm_ascend.models.qwen4_exp.cache_config import use_hnd_kv_cache_layout
-        from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MXFP8_GROUP_SIZE
-
-        hnd = use_hnd_kv_cache_layout(kv_cache_layout)
-        rows, width, dtype = (
-            (GBSA_PAGE_SIZE, spec.head_size, spec.dtype),
-            (GBSA_PAGE_SIZE, spec.head_size, spec.dtype),
-            (GBSA_PAGE_SIZE, spec.head_size // MXFP8_GROUP_SIZE, torch.uint8),
-            (2, spec.head_size * 2, torch.uint8),
-        )[component_index]
-        expected_shape = (spec.num_kv_heads, rows, width) if hnd else (rows, spec.num_kv_heads, width)
-        shape = tuple(cache.shape[1:])
-        if shape != expected_shape or cache.dtype != dtype:
-            raise ValueError(
-                f"MooncakeConnector expected QSA MXFP8 component {component_index} "
-                f"with shape {expected_shape} and dtype {dtype}, got {shape} with dtype {cache.dtype}."
-            )
-        if not cache[0].is_contiguous() or cache.stride(0) < math.prod(shape):
-            raise ValueError("MooncakeConnector requires contiguous, non-overlapping KV pages.")
-        if hnd:
-            return shape
-        if spec.num_kv_heads != 1:
-            raise ValueError("MooncakeConnector NHD requires exactly one KV head per TP rank.")
-        return (1, rows, width)
-
-    @staticmethod
-    def _get_transfer_block_shape(spec: KVCacheSpec, cache: torch.Tensor) -> tuple[int, ...]:
         """Describe single-head NHD as byte-equivalent HND without changing the cache."""
         shape = tuple(cache.shape[1:])
         if (
@@ -532,7 +504,13 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             return shape
 
         heads = spec.num_kv_heads
-        if len(shape) > 3:
+        qsa_hnd = False
+        if isinstance(spec, QSAMXFP8Spec):
+            from vllm_ascend.models.qwen4_exp.cache_config import use_hnd_kv_cache_layout
+
+            # QSA scale pages can have equal head and scale-group dimensions.
+            qsa_hnd = use_hnd_kv_cache_layout(kv_cache_layout)
+        if len(shape) > 3 or qsa_hnd:
             # Packed/blocked HND caches (for example C8-MXFP PA_NZ K/V and
             # E8M0 scale caches) keep the KV-head axis first while splitting
             # the token or head-dimension axes into additional fragments.
@@ -694,16 +672,12 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     block_shapes.append(block_shape)
                     block_size_scales.append(block_size_scale)
                 else:
-                    qsa_spec = spec if isinstance(spec, QSAMXFP8Spec) else None
-                    for index, cache in enumerate(caches):
+                    for cache in caches:
                         tensor_num_blocks = cache.shape[0]
                         element_size = cache.element_size()
-                        if qsa_spec is not None:
-                            block_shape = self._get_qsa_mxfp8_transfer_block_shape(
-                                qsa_spec, cache, index, getattr(self.kv_cache_config, "kv_cache_layout", None)
-                            )
-                        else:
-                            block_shape = self._get_transfer_block_shape(spec, cache)
+                        block_shape = self._get_transfer_block_shape(
+                            spec, cache, getattr(self.kv_cache_config, "kv_cache_layout", None)
+                        )
                         base_addrs.append(cache.data_ptr())
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)
