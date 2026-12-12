@@ -171,6 +171,26 @@ def _register_dcp_warmup(worker: NPUWorker) -> None:
             )
 
 
+def _register_model_warmup(worker: NPUWorker) -> int:
+    """Let the model register the JIT warmup variants it owns.
+
+    The driver only owns the registry window, the pruning and the
+    compilation; the launch inputs of a model belong to the model.
+    """
+    from vllm_ascend.models import get_model_warmup_hook
+
+    model_config = worker.vllm_config.model_config
+    architecture = getattr(model_config, "architecture", None)
+    if architecture is None:
+        return 0
+    hook = get_model_warmup_hook(architecture)
+    if hook is None:
+        return 0
+
+    with worker.model_runner.jit_warmup_registry.activate():
+        return hook(worker.vllm_config)
+
+
 def _prune_unlaunchable_registrations(registry) -> int:
     """Drop registrations whose kernels cannot compile on NPU.
 
@@ -208,6 +228,7 @@ def kernel_warmup(worker: NPUWorker) -> None:
     registry = worker.model_runner.jit_warmup_registry
 
     dspark_registered = 0
+    model_registered = 0
     if HAS_TRITON:
         # Cache-dependent keys are unavailable during model construction.
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
@@ -220,11 +241,14 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
+        model_registered = _register_model_warmup(worker)
     pruned = _prune_unlaunchable_registrations(registry)
-    if dspark_registered or pruned:
+    if dspark_registered or pruned or model_registered:
         logger.info(
-            "JIT warmup registrations adjusted: %d dspark group(s) added, %d non-Ascend registration(s) pruned.",
+            "JIT warmup registrations adjusted: %d dspark group(s) added, "
+            "%d model variant(s) added, %d non-Ascend registration(s) pruned.",
             dspark_registered,
+            model_registered,
             pruned,
         )
 
