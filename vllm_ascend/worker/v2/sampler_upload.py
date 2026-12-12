@@ -69,7 +69,9 @@ def enable_sampler_upload_reuse(sampler: Sampler | None) -> bool:
     if any(type(buffer) is not UvaBackedTensor for _, _, buffer in buffers):
         return False
     sampling_states = sampler.sampling_states
-    draft_uses_temperature = sampling_states.draft_temperature is sampling_states.temperature
+    # Older vLLM releases have no draft temperature. Preserve an alias only
+    # when the upstream sampler actually installed one.
+    draft_uses_temperature = getattr(sampling_states, "draft_temperature", None) is sampling_states.temperature
     for owner, name, buffer in buffers:
         setattr(owner, name, _ReadOnlySamplerUpload(buffer))
     if draft_uses_temperature:

@@ -54,7 +54,8 @@ def test_sampler_upload_retries_a_failed_copy(sampler_upload):
     assert buffer.copy_to_uva.call_count == 2
 
 
-def test_sampler_upload_reuse_validates_all_buffers_before_installing(sampler_upload):
+@pytest.mark.parametrize("draft", ["absent", "alias", "separate"])
+def test_sampler_upload_reuse_validates_all_buffers_before_installing(sampler_upload, draft):
     sampler = sampler_upload.Sampler.__new__(sampler_upload.Sampler)
     sampler.trace_replay_state = None
     sampler.return_sampling_mask = False
@@ -70,8 +71,12 @@ def test_sampler_upload_reuse_validates_all_buffers_before_installing(sampler_up
         for cls in (sampler_upload.LogitBiasState, sampler_upload.PenaltiesState, sampler_upload.BadWordsState)
     ]
     sampler.logprob_token_ids_state = owners[sampler_upload.LogprobTokenIdsState]
-    sampler.sampling_states.draft_temperature = sampler.sampling_states.temperature
     original_temperature = sampler.sampling_states.temperature
+    if draft == "alias":
+        sampler.sampling_states.draft_temperature = original_temperature
+    elif draft == "separate":
+        separate = object()
+        sampler.sampling_states.draft_temperature = separate
     original_logprob_counts = sampler.logprob_token_ids_state.num_token_ids
     sampler.logprob_token_ids_state.num_token_ids = object()
     assert not sampler_upload.enable_sampler_upload_reuse(sampler)
@@ -81,6 +86,11 @@ def test_sampler_upload_reuse_validates_all_buffers_before_installing(sampler_up
     assert sampler_upload.enable_sampler_upload_reuse(sampler)
     installed = sampler.sampling_states.temperature
     assert isinstance(installed, sampler_upload._ReadOnlySamplerUpload)
-    assert sampler.sampling_states.draft_temperature is installed
+    if draft == "alias":
+        assert sampler.sampling_states.draft_temperature is installed
+    elif draft == "separate":
+        assert sampler.sampling_states.draft_temperature is separate
+    else:
+        assert not hasattr(sampler.sampling_states, "draft_temperature")
     assert not sampler_upload.enable_sampler_upload_reuse(sampler)
     assert sampler.sampling_states.temperature is installed
