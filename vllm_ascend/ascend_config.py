@@ -36,6 +36,7 @@ from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
+from vllm_ascend.gaad.gaad_config import SUPPORTED_GAAD_METHODS, GaadConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -683,6 +684,7 @@ class AscendConfig:
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
+            "gaad": null,
             "kv_pool_range_debug": false,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
@@ -818,6 +820,8 @@ class AscendConfig:
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
+    # Grammar-as-a-Drafter; on when set, e.g. {"draft_tokens": 3}. See GaadConfig.
+    gaad: GaadConfig | None = None
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
@@ -948,6 +952,8 @@ class AscendConfig:
 
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
+        if self.gaad is not None:
+            _validate_gaad_config(self.gaad, vc)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):
@@ -2215,6 +2221,54 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
     if config is None:
         return False
     return hasattr(config, "ascend_compilation_config") and hasattr(config, "eplb_config")
+
+
+def _validate_gaad_config(gaad: GaadConfig, vllm_config: VllmConfig) -> None:
+    if get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.COMPATIBILITY:
+        raise ValueError("additional_config.gaad is not supported on Atlas 300I DUO.")
+    speculative_config = vllm_config.speculative_config
+    if speculative_config is None or not speculative_config.num_speculative_tokens:
+        raise ValueError(
+            "additional_config.gaad needs speculative decoding: its draft rows are "
+            "num_speculative_tokens wide (e.g. MTP with num_speculative_tokens=8)."
+        )
+    custom_method = getattr(speculative_config, "custom_method", None)
+    method = getattr(speculative_config, "method", None)
+    if custom_method is not None or method not in SUPPORTED_GAAD_METHODS:
+        actual_method = custom_method or method
+        raise ValueError(
+            "additional_config.gaad only supports target-dependent AR speculative methods "
+            f"{SUPPORTED_GAAD_METHODS}, got {actual_method!r}."
+        )
+    if getattr(speculative_config, "draft_sample_method", "greedy") == "probabilistic":
+        raise ValueError(
+            "additional_config.gaad does not support draft_sample_method='probabilistic': "
+            "GaaD token substitution does not update cached draft_logits, which would "
+            "corrupt lossless probabilistic rejection and residual sampling."
+        )
+    if getattr(speculative_config, "rejection_sample_method", "standard") == "synthetic":
+        raise ValueError(
+            "additional_config.gaad does not support rejection_sample_method='synthetic': "
+            "GaaD pads short rows with non-negative EMPTY filler tokens that rely on target "
+            "verification and grammar masking (-inf) for rejection, whereas synthetic "
+            "rejection sampling ignores target_logits."
+        )
+    num_speculative_tokens = speculative_config.num_speculative_tokens
+    if gaad.draft_tokens is not None and gaad.draft_tokens > num_speculative_tokens:
+        raise ValueError(
+            f"gaad.draft_tokens ({gaad.draft_tokens}) must not exceed "
+            f"num_speculative_tokens ({num_speculative_tokens})."
+        )
+    if speculative_config.uses_dynamic_speculative_decoding():
+        raise ValueError(
+            "additional_config.gaad does not support num_speculative_tokens_per_batch_size: "
+            "GaaD keeps structured rows num_speculative_tokens wide. Use gaad.draft_tokens "
+            "to run the model drafter for fewer steps."
+        )
+    if vllm_config.scheduler_config.async_scheduling:
+        # The planner starts from the grammar state after the previous step.
+        logger.warning("additional_config.gaad plans draft rows after each step; turning async scheduling off.")
+        vllm_config.scheduler_config.async_scheduling = False
 
 
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:

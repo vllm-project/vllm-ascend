@@ -1,0 +1,11 @@
+pr: 24072
+entries:
+  - category: feature
+    text: >-
+      Added opt-in Grammar-as-a-Drafter (GaaD) for structured-output speculative
+      decoding on Ascend Model Runner V2 with xgrammar and mtp, deepseek_mtp,
+      eagle, or eagle3. Enable it (disabled by default) via
+      additional_config["gaad"] with optional draft_tokens (defaults to
+      num_speculative_tokens) and mode ("fast" default, or "lossless" for
+      token-identical verification). Enabling gaad automatically disables async
+      scheduling; Atlas 300I DUO is unsupported.
