@@ -1,282 +1,241 @@
-from concurrent.futures import Future
-from functools import reduce
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
-from weakref import ref
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event
+from unittest.mock import patch
 
 import pytest
 import torch
-from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
-    ECMooncakeConnectorMetadata,
-    ECMooncakeWorkerMetadata,
-    TensorSpec,
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import TensorSpec
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (
+    EncoderCacheAllocator,
+    StoreLoadSpec,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import EmbeddingStoreError
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+from vllm.sampling_params import SamplingParams
+from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
+from vllm.v1.request import Request
 
-from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import scheduler as module
-from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import (
-    AscendECMooncakeWorkerMetadata,
-    AsyncStoreGetExecutor,
-    _PendingStoreGet,
-    _StoreGetResult,
-)
-from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import (
-    AscendECMooncakeScheduler,
-)
-
-
-@pytest.fixture(autouse=True)
-def encoder_output_spec():
-    """Test GET state transitions independently of upstream model configuration."""
-    with patch.object(
-        module.ECMooncakeScheduler,
-        "_encoder_output_spec",
-        return_value=TensorSpec((8, 4), str(torch.float32), 128),
-    ):
-        yield
+from tests.ut.distributed.ec_transfer.test_mooncake_store_client import _client
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import store_client as client_module
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import AsyncStoreGetExecutor
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import _PoolStoreLoadScheduler
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import AscendDeferredStoreBackend
 
 
-def _scheduler(max_bytes: int = 1024) -> AscendECMooncakeScheduler:
-    scheduler = object.__new__(AscendECMooncakeScheduler)
-    scheduler._store_get_enabled = True
-    scheduler._store_get_max_bytes = max_bytes
-    scheduler._store_get_bytes = 0
-    scheduler._store_get_states = {}
-    scheduler._store_get_sizes = {}
-    scheduler._store_get_waiters = {}
-    scheduler._store_get_to_dispatch = {}
-    scheduler._store_get_to_consume = set()
-    scheduler._store_get_to_recompute = set()
-    scheduler._store_get_to_discard = set()
-    scheduler._is_producer = True
-    scheduler._local_cache = set()
-    return scheduler
+@pytest.fixture
+def pool_get():
+    import ctypes
+
+    client, pool, native = _client(512)
+    source = torch.arange(8, dtype=torch.float32).view(2, 4)
+    spec = TensorSpec(tuple(source.shape), str(source.dtype), source.nbytes)
+    blob = client_module._encode_mooncake_tensor_metadata(source) + source.numpy().tobytes()
+    native.batch_is_exist.side_effect = lambda keys: [1] * len(keys)
+    received = []
+
+    def get(keys, addresses, sizes):
+        received.extend(keys)
+        for address in addresses:
+            assert pool.tensor.data_ptr() <= address < pool.tensor.data_ptr() + pool.capacity
+            ctypes.memmove(address, blob, min(len(blob), sizes[0]))
+        return list(sizes)
+
+    native.batch_get_into.side_effect = get
+    backend = AscendDeferredStoreBackend(client, "namespace", max_pending_items=8, max_pending_bytes=4096)
+    executor = AsyncStoreGetExecutor(enabled=True, device="npu:0")
+    empty = torch.empty
+    with patch.object(torch, "empty", side_effect=lambda *a, **kw: empty(*a, **{**kw, "device": "cpu"})):
+        yield executor, backend, client, pool, native, source, spec, received
+    if client._poisoned:
+        with pytest.raises(EmbeddingStoreError):
+            executor.close()
+        with pytest.raises(EmbeddingStoreError):
+            backend.shutdown()
+    else:
+        executor.close()
+        backend.shutdown()
 
 
-def _request(identifier: str = "image") -> SimpleNamespace:
-    position = SimpleNamespace(offset=0, length=4)
-    feature = SimpleNamespace(
-        identifier=identifier,
-        modality="image",
-        mm_position=position,
-    )
-    request = SimpleNamespace(request_id="request", mm_features=[feature])
-    request.get_num_encoder_embeds = MagicMock(return_value=8)
-    return request
+def test_pool_get_publishes_once_after_copy_and_retains_direct_send_lease(pool_get):
+    executor, backend, client, pool, native, source, spec, received = pool_get
+    copy_started, copy_done = Event(), Event()
+    send: Future[None] = Future()
+    sent = []
+
+    def on_payloads(payloads):
+        sent.extend(payloads.values())
+        return [send]
+
+    def synchronize():
+        copy_started.set()
+        assert copy_done.wait(3)
+
+    stream = type("CopyStream", (), {"synchronize": staticmethod(synchronize)})()
+    with patch.object(client, "_copy_stream", stream):
+        executor.dispatch(backend, {"0": StoreLoadSpec("image", spec, 0)}, on_payloads=on_payloads)
+        try:
+            assert copy_started.wait(3)
+            cache, bound = {}, []
+            assert executor.poll(cache, lambda *args: bound.append(args)) == ({}, set())
+            assert cache == {} and bound == []
+            assert len(sent) == 1
+            assert pool.tensor.data_ptr() <= sent[0].data_ptr() < pool.tensor.data_ptr() + pool.capacity
+        finally:
+            copy_done.set()
+        executor._pending["0"][1].result(timeout=3)
+        assert executor.poll(cache, lambda *args: bound.append(args)) == ({}, {"0"})
+        assert torch.equal(cache["image"], source)
+        assert bound == [(cache["image"], "image")]
+        assert executor.poll(cache) == ({}, set())
+        assert pool._allocator._free != [(0, pool.capacity)]
+        send.set_result(None)
+        assert pool._allocator._free == [(0, pool.capacity)]
+        assert client._read_buffer is None
+        native.register_buffer.assert_not_called()
 
 
-def test_async_store_get_defers_until_worker_reports_terminal_hit():
-    scheduler = _scheduler()
-    request = _request()
-    with patch.object(
-        module.ECMooncakeScheduler,
-        "ensure_cache_available",
-        return_value=True,
-    ) as upstream:
-        assert not scheduler.ensure_cache_available(request, 0)
-        assert not scheduler.ensure_cache_available(request, 0)
-    # Upstream continues preparing the P2P side while Store GET is pending;
-    # the worker's late-hit binding reconnects its source afterward.
-    assert upstream.call_count == 2
+def test_fifo_pool_wait_does_not_block_put_lookup_or_allow_small_read_to_pass(pool_get):
+    executor, backend, client, pool, native, source, spec, received = pool_get
+    held = pool.reserve_bytes([512], torch.device("cpu"))
+    waiting = Event()
+    original_wait = pool._space_available.wait
 
-    assert list(scheduler._store_get_to_dispatch) == ["image"]
-    assert scheduler._store_get_bytes == 128
-    with patch.object(module.ECMooncakeScheduler, "build_connector_meta", return_value=ECMooncakeConnectorMetadata()):
-        scheduler.build_connector_meta(MagicMock())
+    def wait():
+        waiting.set()
+        return original_wait()
 
-    output = SimpleNamespace(ec_connector_worker_meta=AscendECMooncakeWorkerMetadata(store_get_hits={"image"}))
-    with patch.object(module.ECMooncakeScheduler, "update_connector_output"):
-        scheduler.update_connector_output(output)
-    with patch.object(
-        module.ECMooncakeScheduler,
-        "ensure_cache_available",
-        return_value=True,
-    ):
-        assert scheduler.ensure_cache_available(request, 0)
-
-    with patch.object(module.ECMooncakeScheduler, "update_state_after_alloc"):
-        scheduler.update_state_after_alloc(request, 0)
-    assert scheduler._store_get_bytes == 0
-    assert scheduler._store_get_to_consume == {"image"}
-    with (
-        patch.object(module.ECMooncakeScheduler, "has_pending_push_work", return_value=False),
-        patch.object(module.ECMooncakeScheduler, "build_connector_meta", return_value=ECMooncakeConnectorMetadata()),
-    ):
-        assert scheduler.has_pending_push_work()
-        scheduler.build_connector_meta(MagicMock())
-        assert not scheduler.has_pending_push_work()
+    small = TensorSpec((1, 4), "torch.float32", 16)
+    with patch.object(pool._space_available, "wait", side_effect=wait), ThreadPoolExecutor(1) as publisher:
+        executor.dispatch(backend, {"0": StoreLoadSpec("large", spec, 0), "1": StoreLoadSpec("small", small, 0)})
+        try:
+            assert waiting.wait(3)
+            assert received == []
+            assert publisher.submit(client.batch_exists, ["lookup-needed-by-put"]).result(timeout=3) == [True]
+            assert executor.poll({}) == ({}, set())
+        finally:
+            pool.release(held)
+        for _, future in executor._pending.values():
+            future.result(timeout=3)
+    assert received == ["namespace@id:large", "namespace@id:small"]
+    # The small object's header intentionally disagrees with the requested spec:
+    # a confirmed corrupt object is a miss, not a false successful copy.
+    cache = {}
+    assert executor.poll(cache) == ({"1": False}, {"0"})
+    assert torch.equal(cache["large"], source)
+    assert client._read_buffer is None
 
 
-def test_async_store_get_capacity_overflow_keeps_existing_synchronous_path():
-    scheduler = _scheduler(max_bytes=64)
-    request = _request()
-    with patch.object(module.ECMooncakeScheduler, "ensure_cache_available", return_value=True):
-        assert scheduler.ensure_cache_available(request, 0)
-    assert scheduler._store_get_states == {}
-    assert scheduler._store_get_to_dispatch == {}
+@pytest.mark.parametrize("cancel", [False, True])
+def test_pool_group_deduplicates_shared_reads_and_keeps_completed_siblings(cancel):
+    controller = _PoolStoreLoadScheduler(512, 16)
+    manager = EncoderCacheManager(6)
+    allocator = EncoderCacheAllocator(manager, 6)
+    spec = TensorSpec((2, 4), "torch.float32", 32)
+    requests = {}
 
-
-def test_async_store_get_dispatches_once_and_preserves_upstream_fields():
-    scheduler = _scheduler()
-    request = _request()
-    with patch.object(module.ECMooncakeScheduler, "ensure_cache_available", return_value=True):
-        assert not scheduler.ensure_cache_available(request, 0)
-    base = ECMooncakeConnectorMetadata(store_candidates={"existing": MagicMock()})
-    with patch.object(module.ECMooncakeScheduler, "build_connector_meta", return_value=base):
-        first = scheduler.build_connector_meta(MagicMock())
-        second = scheduler.build_connector_meta(MagicMock())
-    assert set(first.store_get_requests) == {"image"}
-    assert first.store_candidates == base.store_candidates
-    assert second.store_get_requests == {}
-
-
-def test_cancelled_async_store_get_is_discarded_after_worker_completion():
-    scheduler = _scheduler()
-    worker = AsyncStoreGetExecutor(enabled=False, device="cpu")
-    request = _request()
-    request.mm_features *= 2
-    with (
-        patch.object(module.ECMooncakeScheduler, "ensure_cache_available", return_value=True),
-        patch.object(module.ECMooncakeScheduler, "request_finished", return_value=(False, None)),
-        patch.object(module.ECMooncakeScheduler, "update_connector_output"),
-        patch.object(module.ECMooncakeScheduler, "build_connector_meta", return_value=ECMooncakeConnectorMetadata()),
-        patch.object(module.ECMooncakeScheduler, "has_pending_push_work", return_value=False),
-    ):
-        assert not scheduler.ensure_cache_available(request, 0)
-        dispatched = scheduler.build_connector_meta(MagicMock())
-        completion: Future[_StoreGetResult] = Future()
-        # Control native GET completion deterministically; keep real worker
-        # polling, outcome reporting, command delivery and result disposal.
-        worker._pending.append(_PendingStoreGet(set(dispatched.store_get_requests), completion))
-        scheduler.request_finished(request)
-        assert scheduler._store_get_states["image"] is module._StoreGetState.ABANDONED
-        assert scheduler._store_get_bytes == 128
-        assert scheduler._store_get_to_discard == set()
-        assert scheduler.has_pending_push_work()
-
-        target = torch.ones((8, 4))
-        target_ref = ref(target)
-        completion.set_result(_StoreGetResult({"image": target}, set()))
-        output = SimpleNamespace(ec_connector_worker_meta=worker.extend_worker_metadata(ECMooncakeWorkerMetadata()))
-        del target, completion
-        scheduler.update_connector_output(output)
-        assert scheduler._store_get_to_discard == {"image"}
-        assert scheduler._store_get_bytes == 0
-        assert scheduler._store_get_states == {}
-        assert "image" in worker._ready and target_ref() is not None
-        assert scheduler.has_pending_push_work()  # Discard is now the only work.
-
-        metadata = scheduler.build_connector_meta(MagicMock())
-        assert metadata.store_get_discard == {"image"}
-        cache: dict[str, torch.Tensor] = {}
-        assert worker.consume(metadata, cache) == set()
-        assert worker._ready == {} and cache == {}
-        assert target_ref() is None
-        assert not scheduler.has_pending_push_work()
-        assert scheduler.build_connector_meta(MagicMock()).store_get_discard == set()
-
-
-@pytest.mark.parametrize(
-    "cancel_new_waiter,outcome", [(False, "hits"), (False, "misses"), (False, "failures"), (True, "hits")]
-)
-def test_new_waiter_reuses_abandoned_get_until_terminal(cancel_new_waiter, outcome):
-    scheduler = _scheduler()
-    first, second = _request(), _request()
-    second.request_id = "second"
-    with (
-        patch.object(module.ECMooncakeScheduler, "ensure_cache_available", return_value=True),
-        patch.object(module.ECMooncakeScheduler, "request_finished", return_value=(False, None)),
-        patch.object(module.ECMooncakeScheduler, "update_connector_output"),
-        patch.object(module.ECMooncakeScheduler, "update_state_after_alloc"),
-    ):
-        assert not scheduler.ensure_cache_available(first, 0)
-        scheduler._store_get_to_dispatch = {}
-        scheduler.request_finished(first)
-        assert not scheduler.ensure_cache_available(second, 0)
-        assert scheduler._store_get_to_dispatch == {}
-        assert scheduler._store_get_bytes == 128
-        if cancel_new_waiter:
-            scheduler.request_finished(second)
-            assert scheduler._store_get_states["image"] is module._StoreGetState.ABANDONED
-            assert scheduler._store_get_bytes == 128
-            assert scheduler._store_get_to_discard == set()
-
-        metadata = AscendECMooncakeWorkerMetadata(**{f"store_get_{outcome}": {"image"}})
-        scheduler.update_connector_output(SimpleNamespace(ec_connector_worker_meta=metadata))
-        if cancel_new_waiter:
-            assert scheduler._store_get_to_discard == {"image"}
-        else:
-            assert scheduler.ensure_cache_available(second, 0)
-            scheduler.update_state_after_alloc(second, 0)
-            assert scheduler._store_get_to_consume == {"image"}
-        assert scheduler._store_get_bytes == 0
-        assert scheduler._store_get_states == {}
-
-
-@pytest.mark.parametrize(
-    "outcomes",
-    [
-        ("hit", "hit"),
-        ("miss", "hit"),
-        ("miss", "failure"),
-        ("hit", "hit", "hit"),
-        ("miss", "hit", "hit"),
-        ("hit", "failure", "miss"),
-    ],
-)
-@pytest.mark.parametrize("cancelled", [False, True])
-def test_rank_outcomes_persist_across_steps_until_all_terminal_and_acknowledged(outcomes, cancelled):
-    scheduler, request = _scheduler(), _request()
-    workers = [AsyncStoreGetExecutor(enabled=False, device="cpu") for _ in outcomes]
-    completions: list[Future[_StoreGetResult]] = [Future() for _ in outcomes]
-    with (
-        patch.object(module.ECMooncakeScheduler, "ensure_cache_available", return_value=True),
-        patch.object(module.ECMooncakeScheduler, "request_finished", return_value=(False, None)),
-        patch.object(module.ECMooncakeScheduler, "update_connector_output"),
-        patch.object(module.ECMooncakeScheduler, "update_state_after_alloc"),
-        patch.object(module.ECMooncakeScheduler, "build_connector_meta", return_value=ECMooncakeConnectorMetadata()),
-        patch.object(module.ECMooncakeScheduler, "has_pending_push_work", return_value=False),
-    ):
-        assert not scheduler.ensure_cache_available(request, 0)
-        scheduler.build_connector_meta(MagicMock())
-        for worker, completion in zip(workers, completions, strict=True):
-            worker._pending.append(_PendingStoreGet({"image"}, completion))
-        if cancelled:
-            scheduler.request_finished(request)
-        for step, (outcome, completion) in enumerate(zip(outcomes, completions, strict=True)):
-            tensor = torch.ones((8, 4)) if outcome == "hit" else None
-            completion.set_result(_StoreGetResult({"image": tensor}, {"image"} if outcome == "failure" else set()))
-            reports = [worker.extend_worker_metadata(ECMooncakeWorkerMetadata()) for worker in workers]
-            combined = reduce(lambda left, right: left.aggregate(right), reports)
-            scheduler.update_connector_output(SimpleNamespace(ec_connector_worker_meta=combined))
-            if step < len(outcomes) - 1:
-                assert not (combined.store_get_hits | combined.store_get_misses | combined.store_get_failures)
-                assert scheduler._store_get_states["image"] is (
-                    module._StoreGetState.ABANDONED if cancelled else module._StoreGetState.PENDING
+    def ensure(name, keys):
+        request = Request(
+            name,
+            [1] * (2 * len(keys)),
+            SamplingParams(max_tokens=1),
+            None,
+            mm_features=[
+                MultiModalFeatureSpec(
+                    data=None, modality="image", identifier=key, mm_position=PlaceholderRange(offset=2 * i, length=2)
                 )
-                assert scheduler._store_get_bytes == 128
-                assert scheduler._store_get_to_discard == set()
-        all_hit = all(outcome == "hit" for outcome in outcomes)
-        if not cancelled:
-            state = (
-                module._StoreGetState.HIT
-                if all_hit
-                else module._StoreGetState.FAILED
-                if "failure" in outcomes
-                else module._StoreGetState.MISS
-            )
-            assert scheduler._store_get_states["image"] is state
-            scheduler.update_state_after_alloc(request, 0)
-        command = scheduler.build_connector_meta(MagicMock())
-        assert command.store_get_discard == ({"image"} if cancelled else set())
-        assert command.store_get_recompute == ({"image"} if not cancelled and not all_hit else set())
-        for worker, report in zip(workers, reports, strict=True):
-            before = (set(report.store_get_hits), set(report.store_get_misses), set(report.store_get_failures))
-            cache: dict[str, torch.Tensor] = {}
-            worker.consume(command, cache)
-            assert set(cache) == ({"image"} if not cancelled and all_hit else set())
-            assert not worker._ready
-            cleared = worker.extend_worker_metadata(ECMooncakeWorkerMetadata())
-            assert not (cleared.store_get_hits | cleared.store_get_misses | cleared.store_get_failures)
-            assert before == (report.store_get_hits, report.store_get_misses, report.store_get_failures)
-        assert not scheduler.has_pending_push_work()
-        assert scheduler._store_get_bytes == 0
+                for i, key in enumerate(keys)
+            ],
+        )
+        requests[name] = request
+        indices = {key: i for i, key in enumerate(keys)}
+        return controller.ensure(
+            name, dict.fromkeys(keys, spec), lambda missing: allocator(request, [indices[key] for key in missing], 0)
+        )
+
+    assert not ensure("r1", ["a"])
+    assert not ensure("r2", ["b"])
+    assert not ensure("r3", ["a", "b"])
+    starts = controller.metadata()
+    assert [s.identifier for s in starts.values()] == ["a", "b"]
+    assert manager.num_free_slots == 2
+    a, b = starts
+    controller.complete({}, {a})
+    assert "a" not in manager.freeable
+    if cancel:
+        controller.request_finished("r3")
+        assert "a" in manager.freeable
+    controller.complete({}, {b})
+    assert manager.num_freeable_slots == 6
+    assert not controller.has_pending()
+    assert manager.get_cached_num_encoder_embeds(requests["r1"], 0) == 2
+
+
+def test_oversized_pool_group_rejects_whole_new_reservation():
+    controller = _PoolStoreLoadScheduler(512, 16)
+    manager = EncoderCacheManager(2)
+    allocator = EncoderCacheAllocator(manager, 4)
+    features = [
+        MultiModalFeatureSpec(
+            data=None, modality="image", identifier=key, mm_position=PlaceholderRange(offset=i * 2, length=2)
+        )
+        for i, key in enumerate(("a", "b"))
+    ]
+    request = Request("large", [1] * 4, SamplingParams(max_tokens=1), None, mm_features=features)
+    spec = TensorSpec((2, 4), "torch.float32", 32)
+    assert controller.ensure("large", dict.fromkeys(("a", "b"), spec), lambda keys: allocator(request, [0, 1], 0))
+    assert controller.metadata() == {}
+    assert manager.num_free_slots == manager.num_freeable_slots == 2
+
+
+@pytest.mark.parametrize("action", ["reset", "close"])
+def test_downstream_executor_drains_before_reset_or_close(pool_get, action):
+    executor, backend, client, pool, native, source, spec, received = pool_get
+    started, released, draining = Event(), Event(), Event()
+    original_get = native.batch_get_into.side_effect
+
+    def get(*args):
+        started.set()
+        assert released.wait(3)
+        return original_get(*args)
+
+    native.batch_get_into.side_effect = get
+    executor.dispatch(backend, {"0": StoreLoadSpec("image", spec, 0)})
+    assert started.wait(3)
+    with ThreadPoolExecutor(1) as resetter:
+
+        def drain():
+            draining.set()
+            getattr(executor, action)()
+
+        result = resetter.submit(drain)
+        try:
+            assert draining.wait(3)
+            assert not result.done()
+        finally:
+            released.set()
+        result.result(timeout=3)
+    assert executor._pending == {}
+    assert pool._allocator._free == [(0, pool.capacity)]
+    assert executor.poll({}) == ({}, set())
+
+
+@pytest.mark.parametrize("status", [-10, -704, -900])
+def test_pool_get_safe_rejection_releases_but_unknown_completion_retains(pool_get, status):
+    executor, backend, client, pool, native, source, spec, received = pool_get
+    native.batch_get_into.side_effect = lambda keys, addresses, sizes: [status] * len(keys)
+    executor.dispatch(backend, {"0": StoreLoadSpec("image", spec, 0)}, lookup_hints={"image": True})
+    future = executor._pending["0"][1]
+    if status == -900:
+        with pytest.raises(EmbeddingStoreError):
+            future.result(timeout=3)
+        with pytest.raises(EmbeddingStoreError):
+            executor.poll({})
+        assert client._poisoned and pool._poisoned
+        assert client._unsafe_owners
+        assert client.pending_get_leases() == 1
+    else:
+        future.result(timeout=3)
+        assert executor.poll({}) == ({"0": False}, set())
+        assert client.pending_get_leases() == 0
+        assert pool._allocator._free == [(0, pool.capacity)]
+    native.batch_is_exist.assert_not_called()

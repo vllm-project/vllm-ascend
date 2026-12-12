@@ -1,10 +1,9 @@
 import ctypes
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import replace
 from functools import partial
 from threading import Event, RLock
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, call, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
@@ -15,7 +14,6 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import (
     worker as worker_module,
 )
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import (
-    AscendECMooncakeConnectorMetadata,
     AsyncStoreGetExecutor,
 )
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import AscendProducerMemoryPool
@@ -57,7 +55,10 @@ def _make_writable_shard(
 def _make_lifecycle_worker() -> AscendECMooncakeWorker:
     worker = object.__new__(AscendECMooncakeWorker)
     worker.is_producer = True
-    worker._store_config = ("namespace", 4, 1024, 256)
+    worker._store_config = ("namespace", 4, 1024, 256, None)
+    worker._store_loader = None
+    worker._get_executor = MagicMock()
+    worker._producer_pushes = MagicMock()
     worker._output_store = None
     worker._producer_memory = MagicMock()
     worker._producer_memory.capacity = 1024
@@ -153,156 +154,133 @@ def test_resolve_ascend_config_maps_upstream_defaults():
     assert config.buffer_device == "npu"
 
 
-def test_consumed_async_hit_binds_an_earlier_push_without_repeating_spec():
-    worker = object.__new__(AscendECMooncakeWorker)
-    worker._async_store_get = MagicMock(enabled=True)
-    worker._async_store_get.consume.return_value = {
-        "deferred-hit",
-        "current-hit",
-        "miss",
-    }
-    worker._bind_push_source = MagicMock()
-    store = MagicMock(namespace="namespace")
-    encoder_cache = {
-        "deferred-hit": MagicMock(),
-        "current-hit": MagicMock(),
-    }
-    metadata = AscendECMooncakeConnectorMetadata(
-        pushes=[SimpleNamespace(mm_hash="current-hit")],
-    )
-
-    with patch.object(worker_module.ECMooncakeWorker, "start_save_caches"):
-        worker._start_save_caches_with_async_store_get(
-            store,
-            metadata,
-            encoder_cache,
-        )
-
-    worker._bind_push_source.assert_called_once_with(
-        encoder_cache["deferred-hit"],
-        "deferred-hit",
-    )
-    store.resolve_inputs.assert_not_called()
-    store.store_client.get_payload_callback.assert_not_called()
-    worker._async_store_get.dispatch.assert_called_once_with(
-        store,
-        metadata.store_get_requests,
-        on_payloads=ANY,
-    )
+@pytest.fixture(autouse=True)
+def host_backing_for_pool_worker_tests(request):
+    if not request.node.name.startswith("test_core_"):
+        yield
+        return
+    empty = torch.empty
+    with patch.object(torch, "empty", side_effect=lambda *a, **kw: empty(*a, **{**kw, "device": "cpu"})):
+        yield
 
 
-@pytest.mark.parametrize("candidate_state", ["absent", "cached", "consumed"])
-def test_async_step_without_sync_reads_progresses_while_get_lock_is_held(candidate_state):
+def _core_store_worker():
+    from tests.ut.distributed.ec_transfer.test_mooncake_store_client import _client
+
     worker = _make_lifecycle_worker()
-    worker._async_store_get = MagicMock(enabled=True)
-    worker._async_store_get.consume.return_value = {"image"} if candidate_state == "consumed" else set()
-    worker._bind_deferred_store_hits = MagicMock()
-    store = MagicMock(namespace="namespace")
+    client, _, native = _client(read_buffer_bytes=1024)
+    native.unregister_buffer.return_value = 0
+    native.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    store = AscendDeferredStoreBackend(client, "namespace", max_pending_items=4, max_pending_bytes=1024)
     worker._output_store = store
-    client = store.store_client
-    client._get_io_lock = RLock()
-    previous_callback = object()
-    client.on_get_payloads = previous_callback
-    client.get_payload_callback.side_effect = lambda callback: AscendMooncakeEmbeddingStoreClient.get_payload_callback(
-        client, callback
-    )
-    metadata = AscendECMooncakeConnectorMetadata(
-        store_candidates={} if candidate_state == "absent" else {"image": MagicMock()},
-        store_get_requests={"next-image": MagicMock()},
-    )
-    cache = {"image": MagicMock()} if candidate_state == "cached" else {}
+    worker._buffer_device = "cpu"
+    worker._async_store_get = AsyncStoreGetExecutor(enabled=True, device="npu:0")
+    worker._bind_push_source = MagicMock()
+    worker._send_loaded_payloads = lambda identifiers, payloads: []
+    return worker, store, client, native
 
-    with patch.object(worker_module.ECMooncakeWorker, "start_save_caches") as upstream, ThreadPoolExecutor(1) as model:
-        # Model work must complete before the lock held by the background GET is released.
-        # Always release on failure so a regression cannot strand the test thread.
+
+def test_core_loaded_hit_binds_an_earlier_push_without_repeating_spec():
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakeConnectorMetadata
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import TensorSpec
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import StoreLoadSpec
+
+    worker, store, client, native = _core_store_worker()
+    source = torch.arange(8, dtype=torch.float32).view(2, 4)
+    spec = TensorSpec(tuple(source.shape), str(source.dtype), source.nbytes)
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
+        _encode_mooncake_tensor_metadata,
+    )
+
+    blob = _encode_mooncake_tensor_metadata(source) + source.numpy().tobytes()
+
+    release = Event()
+
+    def receive(keys, addresses, sizes):
+        assert release.wait(3)
+        ctypes.memmove(addresses[0], blob, len(blob))
+        return [len(blob)]
+
+    native.batch_get_into.side_effect = receive
+    native.batch_is_exist.side_effect = lambda keys: [1] * len(keys)
+    cache = {}
+    try:
+        worker.start_save_caches(
+            ECMooncakeConnectorMetadata(
+                store_loads={"0": StoreLoadSpec("image", spec, 0)}, store_lookup_hints={"image": True}
+            ),
+            cache,
+        )
+        release.set()
+        if worker._async_store_get._pending:
+            worker._async_store_get._pending["0"][1].result(timeout=3)
+        worker.start_save_caches(ECMooncakeConnectorMetadata(), cache)
+        assert torch.equal(cache["image"], source)
+        worker._bind_push_source.assert_called_once_with(cache["image"], "image")
+        assert worker._store_copy_done == {"0"}
+        worker.start_save_caches(ECMooncakeConnectorMetadata(), cache)
+        assert worker._store_copy_done == set()
+    finally:
+        release.set()
+        worker._async_store_get.close()
+        store.shutdown()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_core_step_progresses_while_background_get_lock_is_held(cached):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakeConnectorMetadata
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import TensorSpec
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import StoreLoadSpec
+
+    worker, store, client, native = _core_store_worker()
+    cache = {"cached": torch.ones(2, 4)} if cached else {}
+    spec = TensorSpec((2, 4), "torch.float32", 32)
+    with ThreadPoolExecutor(1) as model:
         client._get_io_lock.acquire()
         try:
-            step = model.submit(worker._start_save_caches_with_async_store_get, store, metadata, cache)
-            step.result(timeout=3)
+            metadata = ECMooncakeConnectorMetadata(store_loads={"0": StoreLoadSpec("new", spec, 0)})
+            model.submit(worker.start_save_caches, metadata, cache).result(timeout=3)
+            assert worker._store_read_results == {} and worker._store_copy_done == set()
+            assert set(cache) == ({"cached"} if cached else set())
         finally:
             client._get_io_lock.release()
-
-    upstream.assert_called_once_with(replace(metadata, store_candidates={}), cache)
-    worker._bind_deferred_store_hits.assert_called_once()
-    client.get_payload_callback.assert_not_called()
-    store.resolve_inputs.assert_not_called()
-    assert client.on_get_payloads is previous_callback
-    store.set_step_candidates.assert_called_once_with(set(metadata.store_candidates))
-    worker._async_store_get.dispatch.assert_called_once_with(store, metadata.store_get_requests, on_payloads=ANY)
+    worker._async_store_get.close()
+    store.shutdown()
 
 
-def test_async_lookup_suppression_keeps_backend_visible_to_prepared_writer():
-    worker = _make_lifecycle_worker()
-    worker._async_store_get = MagicMock(enabled=True)
-    worker._async_store_get.consume.return_value = set()
-    worker._bind_deferred_store_hits = MagicMock()
-    worker._run_fanout = MagicMock()
-    store = MagicMock(namespace="namespace")
-    worker._output_store = store
-    metadata = AscendECMooncakeConnectorMetadata(store_candidates={"image": MagicMock()})
-    entered, written = Event(), Event()
+def test_core_step_keeps_backend_visible_to_prepared_writer():
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakeConnectorMetadata
 
-    def upstream_step(instance, current, encoder_cache, **kwargs):
-        assert instance._output_store is store
-        assert current.store_candidates == {}
-        assert current.pushes is metadata.pushes
-        entered.set()
-        assert written.wait(timeout=3)
-
-    with (
-        patch.object(worker_module.ECMooncakeWorker, "start_save_caches", new=upstream_step),
-        ThreadPoolExecutor(1) as model,
-    ):
-        step = model.submit(worker._start_save_caches_with_async_store_get, store, metadata, {})
-        try:
-            assert entered.wait(timeout=3)
-            puts = [MagicMock()]
-            assert worker._write_staged_sources([], [], SimpleNamespace(tensors=[]), puts, [])
-            store.submit_prepared_batch.assert_called_once_with(puts)
-        finally:
-            written.set()
-        step.result(timeout=3)
+    worker, store, client, native = _core_store_worker()
+    tensor = torch.ones(2, 4)
+    metadata = ECMooncakeConnectorMetadata(store_candidates={"image": object()})
+    worker.start_save_caches(metadata, {})
+    store.save_output("image", tensor)
     assert worker._output_store is store
-    assert "image" in metadata.store_candidates
+    assert set(store.claim_saves(["image"])) == {"image"}
+    worker._async_store_get.close()
+    store.shutdown()
 
 
-def test_async_step_sync_bypass_keeps_scoped_payload_callback():
-    worker = _make_lifecycle_worker()
-    worker._async_store_get = MagicMock(enabled=True)
-    worker._async_store_get.consume.return_value = set()
-    worker._bind_deferred_store_hits = MagicMock()
-    worker._bind_push_source = MagicMock()
-    worker._send_loaded_payloads = MagicMock(return_value=[])
-    store = MagicMock(namespace="namespace")
-    worker._output_store = store
-    client = store.store_client
-    client._get_io_lock = RLock()
-    previous_callback = object()
-    client.on_get_payloads = previous_callback
-    client.get_payload_callback.side_effect = lambda callback: AscendMooncakeEmbeddingStoreClient.get_payload_callback(
-        client, callback
-    )
-    spec, payload, target = MagicMock(), MagicMock(), MagicMock()
-    cache: dict[str, MagicMock] = {}
-    metadata = AscendECMooncakeConnectorMetadata(store_candidates={"bypass": spec})
-    pool_key = make_embedding_key(store.namespace, "bypass")
+def test_core_loader_miss_falls_back_without_synchronous_get():
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakeConnectorMetadata
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import TensorSpec
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import StoreLoadSpec
 
-    def resolve(expected, encoder_cache, device):
-        assert expected == {"bypass": spec}
-        assert device == worker._buffer_device
-        client.on_get_payloads({pool_key: payload})
-        encoder_cache["bypass"] = target
-        return {"bypass"}
-
-    store.resolve_inputs.side_effect = resolve
-    with patch.object(worker_module.ECMooncakeWorker, "start_save_caches"):
-        worker._start_save_caches_with_async_store_get(store, metadata, cache)
-
-    worker._send_loaded_payloads.assert_called_once_with({pool_key: "bypass"}, {pool_key: payload})
-    worker._bind_push_source.assert_called_once_with(target, "bypass")
-    assert client.on_get_payloads is previous_callback
-    store.resolve_inputs.assert_called_once()
-    worker._async_store_get.dispatch.assert_called_once_with(store, metadata.store_get_requests, on_payloads=ANY)
+    worker, store, client, native = _core_store_worker()
+    cache = {}
+    spec = TensorSpec((2, 4), "torch.float32", 32)
+    try:
+        worker.start_save_caches(ECMooncakeConnectorMetadata(store_loads={"0": StoreLoadSpec("image", spec, 0)}), cache)
+        if worker._async_store_get._pending:
+            worker._async_store_get._pending["0"][1].result(timeout=3)
+        worker.start_save_caches(ECMooncakeConnectorMetadata(), cache)
+        assert cache == {} and not worker._store_copy_done
+        native.batch_get_into.assert_not_called()
+        assert not worker._async_store_get._pending
+    finally:
+        worker._async_store_get.close()
+        store.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -844,7 +822,9 @@ def test_all_store_topologies_bind_fixed_pool_before_services(topology):
                 "fabric": ["prepare", "factory", "bind", "services"],
             }
             assert calls == expected[topology]
-            factory.assert_called_once_with(worker._producer_memory, worker._transfer, read_buffer_bytes=256)
+            factory.assert_called_once_with(
+                worker._producer_memory, worker._transfer, read_buffer_bytes=256, preferred_segment=None
+            )
             assert worker._output_store is backend
         finally:
             del worker_module._PROCESS_LIFETIME_EC_OWNERS[retained:]
@@ -889,7 +869,7 @@ def test_store_shutdown_joins_memory_reclamation_callbacks_before_close():
     tensor.untyped_storage.return_value.nbytes.return_value = 128
     backend._step_candidates = {"first"}
     backend.save_output("first", tensor)
-    ticket = backend.prepare_saves(["first"]).get("first")
+    ticket = backend.claim_saves(["first"]).get("first")
     store_put = PreparedStorePut(ticket, [500], [10], [tensor])
     future = backend.submit_prepared_batch([store_put])
     retained = worker_module._PROCESS_LIFETIME_EC_OWNERS
@@ -1041,9 +1021,12 @@ def test_async_get_scopes_payload_callback_and_restores_it(outcome):
     executor = AsyncStoreGetExecutor(enabled=False, device="npu:3")
     client = MagicMock()
     client._get_io_lock = RLock()
+    from threading import local
+
+    client._get_local = local()
     previous = object()
     client.on_get_payloads = previous
-    client.get_payload_callback.side_effect = lambda callback: AscendMooncakeEmbeddingStoreClient.get_payload_callback(
+    client.pool_get_scope.side_effect = lambda callback: AscendMooncakeEmbeddingStoreClient.pool_get_scope(
         client, callback
     )
     store = MagicMock(namespace="namespace", store_client=client)
@@ -1060,7 +1043,7 @@ def test_async_get_scopes_payload_callback_and_restores_it(outcome):
             raise OSError("confirmed safe failure")
         if outcome == "fatal_failure":
             raise RuntimeError("unknown completion")
-        client.on_get_payloads({key: payload})
+        client._get_local.on_payloads({key: payload})
         return {key: target}
 
     client.load_tensors_ready.side_effect = load

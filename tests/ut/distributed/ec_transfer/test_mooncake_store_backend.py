@@ -43,7 +43,7 @@ def test_deferred_store_budget_and_exists_rejection_do_not_submit_put():
     backend.save_output("second", _tensor(2000))
     assert list(backend._pending) == ["first"]
     client.batch_exists.side_effect = lambda keys: [True] * len(keys)
-    ticket = backend.prepare_saves(["first"])["first"]
+    ticket = backend.claim_saves(["first"])["first"]
     client.batch_exists.assert_not_called()
     backend.submit_prepared_batch([PreparedStorePut(ticket, [10], [128], [ticket.tensor])]).result(timeout=1)
     backend.reap()
@@ -67,7 +67,7 @@ def test_pending_views_charge_storage_until_last_save_is_reaped():
     assert len(backend._pending) == 2
 
     for identifier in ("first", "second"):
-        ticket = backend.prepare_saves([identifier]).get(identifier)
+        ticket = backend.claim_saves([identifier]).get(identifier)
         future = backend.submit_prepared_batch([PreparedStorePut(ticket, [10], [128], [ticket.tensor])])
         future.result(timeout=1)
         backend.reap()
@@ -84,7 +84,7 @@ def test_encoder_batch_uses_one_exists_and_at_most_one_put_call(exists):
     backend.save_output("first", first)
     backend.save_output("second", second)
 
-    prepared = backend.prepare_saves(["first", "second"])
+    prepared = backend.claim_saves(["first", "second"])
     assert list(prepared) == ["first", "second"]
     client.batch_exists.assert_not_called()
 
@@ -130,7 +130,7 @@ def test_shutdown_drains_unselected_deferred_save_through_original_path():
 def test_prepared_submission_failure_leaves_ticket_abortable(queued):
     backend, client = _backend()
     backend.save_output("first", _tensor())
-    ticket = backend.prepare_saves(["first"]).get("first")
+    ticket = backend.claim_saves(["first"]).get("first")
     put = PreparedStorePut(ticket, [10], [128], [ticket.tensor])
     orphaned = []
 
@@ -240,3 +240,33 @@ def test_explicit_store_protocol_is_preserved_without_global_overrides(protocol)
     with patch.dict(module.os.environ, {"ASCEND_GLOBAL_RESOURCE_CONFIG": config}, clear=True):
         assert module.use_store_independent_te()
         assert dict(module.os.environ) == {"ASCEND_GLOBAL_RESOURCE_CONFIG": config}
+
+
+def test_core_prepare_saves_selects_outputs_without_claiming_deferred_tickets():
+    import torch
+
+    backend, client = _backend()
+    tensor = torch.arange(8, dtype=torch.float32).view(2, 4)
+    backend.prepare_saves({"selected": object()})
+    backend.save_output("ignored", tensor)
+    backend.save_output("selected", tensor)
+    assert set(backend._pending) == {"selected"}
+    tickets = backend.claim_saves(["selected"])
+    assert set(tickets) == {"selected"}
+    assert backend.claim_saves(["selected"]) == {}
+    backend.abort_prepared(tickets["selected"])
+    assert backend._pending_bytes == 0
+    backend.shutdown()
+    client.put_tensor.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "mode,offload,expected", [("embedded", True, True), ("remote", True, False), ("embedded", False, False)]
+)
+def test_store_setup_passes_native_ssd_flag_only_to_embedded_owner(mode, offload, expected):
+    config = _make_store_config()
+    config.mode, config.enable_offload = mode, offload
+    store = MagicMock()
+    store.setup.return_value = 0
+    module._setup_store_engine(store, config, "host", "shared")
+    assert store.setup.call_args.kwargs.get("enable_ssd_offload", False) is expected

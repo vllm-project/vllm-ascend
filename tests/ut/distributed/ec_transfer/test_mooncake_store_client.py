@@ -296,6 +296,11 @@ def test_model_get_dispatches_while_normal_transfer_waits_for_pool():
     worker._output_store = backend
     worker._producer_memory = pool
     worker._buffer_device = "cpu"
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import StoreLoadSpec
+
+    from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import AsyncStoreGetExecutor
+
+    worker._async_store_get = AsyncStoreGetExecutor(enabled=True, device="npu:0")
     worker._producer_pushes = AscendProducerPushManager()
     worker._bind_push_source = lambda tensor, key: worker._producer_pushes.bind_source(key, tensor, None)
     worker._reserve_remote = lambda spec: [
@@ -325,6 +330,7 @@ def test_model_get_dispatches_while_normal_transfer_waits_for_pool():
     metadata = ECMooncakeConnectorMetadata(
         pushes=[ECMooncakePushSpec("hash", 32, (2, 4), "float32", "consumer", "transfer")],
         store_candidates={"hash": spec},
+        store_loads={"0": StoreLoadSpec("hash", spec, 0)},
     )
     get_started, normal_waiting, sent = Event(), Event(), Event()
     original_wait = pool._space_available.wait
@@ -371,6 +377,8 @@ def test_model_get_dispatches_while_normal_transfer_waits_for_pool():
         try:
             worker.start_save_caches(metadata, cache)
             assert sent.wait(3)  # GET send completes even while normal staging waits.
+            worker._async_store_get._pending["0"][1].result(timeout=3)
+            worker.start_save_caches(ECMooncakeConnectorMetadata(), cache)
             assert torch.equal(cache["hash"], source)
             record = worker._producer_pushes._records["transfer"]
             record.batch_future.result(timeout=3)
@@ -384,6 +392,7 @@ def test_model_get_dispatches_while_normal_transfer_waits_for_pool():
             get_started.set()
             if not normal_future.done():
                 pool.poison()
+    worker._async_store_get.close()
     backend.shutdown()
 
 

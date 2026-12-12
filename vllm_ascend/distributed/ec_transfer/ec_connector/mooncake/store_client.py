@@ -67,6 +67,9 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
         # contract is not exposed. Serialize foreground fallback and optional
         # background GETs while still overlapping them with model work.
         self._get_io_lock = threading.RLock()
+        self._get_local = threading.local()
+        self._get_lease_lock = threading.Lock()
+        self._active_get_leases: set[int] = set()
         # Completion waits must never run on the model thread.  Copies on the
         # private stream are ordered, so one worker can retire their leases in
         # submission order without serializing the copies themselves.
@@ -87,11 +90,17 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
         """Load expected tensors while serializing access to native GET state."""
         with self._get_io_lock:
             loaded = super().load_tensors(expected, device)
+            if torch.device(device).type == "npu" and self._copy_stream is not None:
+                torch.npu.set_device(device)
+                self._copy_stream.synchronize()
             return loaded
 
     def batch_exists(self, keys: list[str]) -> list[bool]:
         """Check object presence under the shared GET I/O lock."""
         with self._get_io_lock:
+            staging = self._staging_pool.tensor
+            if staging is not None and staging.device.type == "npu":
+                torch.npu.set_device(staging.device)
             return super().batch_exists(keys)
 
     @contextmanager
@@ -108,19 +117,37 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
             finally:
                 self.on_get_payloads = previous
 
+    @contextmanager
+    def pool_get_scope(self, callback: Callable[[dict[str, torch.Tensor]], list[Future[None]]] | None) -> Any:
+        """Bind one background job without holding the native lock while leasing."""
+        previous = getattr(self._get_local, "on_payloads", None)
+        self._get_local.on_payloads = callback
+        try:
+            yield
+        finally:
+            self._get_local.on_payloads = previous
+
     def load_tensors_ready(
         self,
         expected: Mapping[str, TensorSpec],
         device: torch.device | str,
     ) -> dict[str, torch.Tensor]:
-        """Load on a background thread and return only when targets are ready."""
-        with self._get_io_lock:
+        """Wait for FIFO pool space and target copies on the GET background thread."""
+        self._get_local.wait_for_pool = True
+        try:
             loaded = super().load_tensors(expected, device)
-            copy_stream = self._copy_stream
-            if copy_stream is not None:
-                torch.npu.set_device(device)
-                copy_stream.synchronize()
+            with self._get_io_lock:
+                copy_stream = self._copy_stream
+                if copy_stream is not None:
+                    torch.npu.set_device(device)
+                    try:
+                        copy_stream.synchronize()
+                    except BaseException as error:
+                        self._poison(list(loaded.values()))
+                        raise EmbeddingStoreError("Store GET copy completion is unconfirmed") from error
             return loaded
+        finally:
+            self._get_local.wait_for_pool = False
 
     def _check_healthy(self) -> None:
         """Reject operations on a poisoned or closed Store client."""
@@ -201,6 +228,9 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
         self._check_healthy()
         if not items:
             return []
+        staging = self._staging_pool.tensor
+        if staging is not None and staging.device.type == "npu":
+            torch.npu.set_device(staging.device)
         if not self._bound:
             raise EmbeddingStoreOperationError("Store staging pool is not bound")
         owners = [owner for _, _, _, item_owners in items for owner in item_owners]
@@ -236,11 +266,25 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
         torch.npu.set_device(device)
         header_size = _MOONCAKE_TENSOR_HEADER.size
         sizes = [header_size + spec.nbytes for spec in expected.values()]
-        # Neither model-thread fallback nor async GET may wait for staging
-        # work that the model still needs to bind; unavailable hits are computed.
-        lease = self._staging_pool.reserve_bytes(sizes, device, wait=False)
+        # Background GETs wait in FIFO order. Foreground compatibility reads
+        # remain best-effort so model work never waits for shared pool space.
+        lease = self._staging_pool.reserve_bytes(sizes, device, wait=getattr(self._get_local, "wait_for_pool", False))
         if lease is None:
             return {}
+        with self._get_lease_lock:
+            self._active_get_leases.add(id(lease))
+        with self._get_io_lock:
+            return self._read_pool_lease(expected, device, lease, sizes, header_size)
+
+    def _read_pool_lease(
+        self,
+        expected: dict[str, TensorSpec],
+        device: torch.device,
+        lease: AscendStagedSources,
+        sizes: list[int],
+        header_size: int,
+    ) -> dict[str, torch.Tensor]:
+        """Read and copy an already leased region under the native GET lock."""
         confirmed = False
         copying = False
         targets: list[torch.Tensor] = []
@@ -287,9 +331,10 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
                 targets.append(target)
                 payloads[key] = payload
                 loaded[key] = target
-            if payloads and self.on_get_payloads is not None:
+            callback = getattr(self._get_local, "on_payloads", None) or self.on_get_payloads
+            if payloads and callback is not None:
                 copying = True
-                sends.extend(self.on_get_payloads(payloads))
+                sends.extend(callback(payloads))
                 copying = False
             if loaded:
                 copying = True
@@ -412,6 +457,23 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
             retain=partial(self._poison, [lease]),
             safe_errors=(SafeP2PDeliveryError,),
         )
+        retired = False
+
+        def account_release(_: Future[None] | None = None) -> None:
+            nonlocal retired
+            with self._get_lease_lock:
+                if not retired and not lease.regions:
+                    self._active_get_leases.discard(id(lease))
+                    retired = True
+
+        for future in sends:
+            future.add_done_callback(account_release)
+        account_release()
+
+    def pending_get_leases(self) -> int:
+        """Include copies and direct P2P readers in the drained-reset check."""
+        with self._get_lease_lock:
+            return len(self._active_get_leases)
 
     def close(self) -> None:
         """Drain copy tracking and preserve native owners of bound EC storage."""
