@@ -109,6 +109,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
+from vllm_ascend.lora.prompt_logits_rows import sampled_logits_mode
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
@@ -1494,7 +1495,10 @@ class NPUModelRunner(GPUModelRunner):
             capacity,
             "max_num_reqs * decode_query_len",
         )
-        logits = self.model.compute_logits(hidden_states[sample_indices])
+        # Mark the call so the LoRA logits wrapper maps the real (unpadded)
+        # rows through the sampler mapping and skips the zero-padding tail.
+        with sampled_logits_mode():
+            logits = self.model.compute_logits(hidden_states[sample_indices])
         logits = logits[:num_logits]
         if not vllm_version_is("0.34.0") and self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))

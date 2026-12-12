@@ -60,6 +60,22 @@
 #   Related PR: No upstream context-factory extension point exists yet.
 #   Future plan: Remove when upstream allows the backend to select the context.
 # --------------------------------
+# * worker/patch_prompt_logprobs.py:
+#   Target: PromptLogprobsWorker.compute_prompt_logprobs and
+#           compute_prompt_token_id_logprobs in
+#           vllm.v1.worker.gpu.sample.prompt_logprob.
+#   Why: LogitsProcessorWithLoRA passes only the sliced hidden states to
+#        PunicaWrapperNPU.add_lora_logits, whose sampler mapping is indexed by
+#        request. Prompt-logit rows are batch token rows, so with mixed
+#        adapters the LoRA delta would take the wrong adapter (a short final
+#        chunk could even look like the sampled rows), or read the
+#        uninitialized sampler tail.
+#   How: Map every tensor handed to compute_logits back to the batch rows it
+#        slices and publish that range for the duration of the call;
+#        add_lora_logits then indexes the per-token mapping with it.
+#   Related PR: No upstream pass-through of the logits row mapping exists yet.
+#   Future plan: Remove once add_lora_logits receives the logits row mapping.
+# --------------------------------
 # * platform/patch_replayssm_config.py:
 #   Target: VllmConfig.validate_mamba_cached_kernel and its Pydantic validator.
 #   Why: Ascend's GLM and Kimi KDA RecoverSSM paths have platform-specific

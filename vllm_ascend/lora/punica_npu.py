@@ -7,6 +7,7 @@ from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, lora_linear
+from vllm_ascend.lora.prompt_logits_rows import in_prompt_logits, in_sampled_logits, prompt_logits_start
 from vllm_ascend.lora.utils import refresh_all_lora_classes
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
@@ -26,6 +27,15 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._max_num_batched_tokens = max_num_batched_tokens
         self._lora_shrink_buffers: dict[tuple[int, int], torch.Tensor] = {}
         self._lora_triton_workspaces: dict[int, torch.Tensor] = {}
+        # add_lora_logits maps the prompt-logit rows that fall outside the
+        # per-request sampler mapping; one reusable buffer keeps that path free
+        # of per-step allocations.
+        self._logits_indices_buffer = torch.full(
+            (max_num_batched_tokens,),
+            -1,
+            dtype=torch.long,
+            device=device,
+        )
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
         self.ascend_device_type = ascend_device_type
@@ -618,7 +628,28 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         x = x.view(-1, x.shape[-1])
         r = lora_b_stacked.size(-1)
 
-        indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
+        # _sampler_indices holds one entry per sampled row and only the first
+        # indices_len[1] entries are written; prompt logits instead hand us a
+        # slice of the batch's token rows. The prompt-logprobs patch publishes
+        # that slice's start row, so map it through the per-token buffer. An
+        # unpadded sampled call matches indices_len[1]; the sampled-path runner
+        # marks padded ones. Without a row mapping, skip the delta instead of
+        # reading the uninitialized sampler tail (bgmv 507057 / 507035).
+        prompt_start = prompt_logits_start()
+        if prompt_start is not None and prompt_start + x.size(0) <= (self.indices_len[0] or 0):
+            indices = self._token_lora_indices[prompt_start : prompt_start + x.size(0)]
+        elif in_sampled_logits():
+            # lmhead-TP zero-pads the sampled rows up to a group-agreed
+            # capacity; the real rows are a prefix of the sampler mapping.
+            rows = min(x.size(0), self.indices_len[1] or 0)
+            indices = self._logits_indices_buffer[: x.size(0)]
+            indices[:rows].copy_(self._sampler_indices[:rows])
+            indices[rows:].fill_(-1)
+        elif not in_prompt_logits() and x.size(0) == (self.indices_len[1] or 0):
+            indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
+        else:
+            indices = self._logits_indices_buffer[: x.size(0)]
+            indices.fill_(-1)
 
         if y.size(1) < r:
             # Ascend bgmv_expand requires hidden_out >= hidden_in (LoRA rank).
