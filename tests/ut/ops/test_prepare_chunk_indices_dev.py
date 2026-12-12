@@ -76,35 +76,36 @@ def test_phantom_rows_address_a_chunk_past_their_sequence(chunk_size, name, host
     assert bool((phantom[:, 1] >= chunks_per_seq[phantom[:, 0]]).all())
 
 
-@pytest.mark.parametrize("name,host_builder,device_builder", BUILDERS)
-def test_builder_row_count_is_the_documented_upper_bound(name, host_builder, device_builder):
-    """Aligned sequence lengths give ``total_tokens // chunk_size + num_seqs`` rows."""
+def test_builder_row_count_is_the_documented_upper_bound():
+    """Aligned sequence lengths give ``total_tokens // chunk_size + num_seqs`` rows.
+
+    Runs once: both trees re-export the same function object, which
+    ``test_device_builder_is_shared_between_fla_and_kda`` pins.
+    """
     seq_lens = [1024] * 32
     chunk_size = 64
     cu_seqlens = _cu_seqlens(seq_lens, torch.int64)
 
-    actual = device_builder(cu_seqlens, sum(seq_lens), chunk_size)
+    actual = prepare_chunk_indices_dev(cu_seqlens, sum(seq_lens), chunk_size)
 
     assert actual.shape[0] == sum(seq_lens) // chunk_size + len(seq_lens) == 544
 
 
-@pytest.mark.parametrize("name,host_builder,device_builder", BUILDERS)
-def test_builder_returns_an_empty_tensor_without_sequences(name, host_builder, device_builder):
+def test_builder_returns_an_empty_tensor_without_sequences():
     cu_seqlens = torch.tensor([0], dtype=torch.int64)
 
-    actual = device_builder(cu_seqlens, 0, 64)
+    actual = prepare_chunk_indices_dev(cu_seqlens, 0, 64)
 
     assert actual.shape == (0, 2)
     assert actual.dtype == cu_seqlens.dtype
 
 
-@pytest.mark.parametrize("name,host_builder,device_builder", BUILDERS)
-def test_device_builder_does_not_read_back_to_the_host(name, host_builder, device_builder):
+def test_device_builder_does_not_read_back_to_the_host():
     """The point of the helper: no ``.tolist()``/``.item()`` on the device->host path."""
     import inspect
 
     # Unwrap a possible @tensor_cache wrapper so the helper's own body is inspected.
-    source = inspect.getsource(getattr(device_builder, "__wrapped__", device_builder))
+    source = inspect.getsource(getattr(prepare_chunk_indices_dev, "__wrapped__", prepare_chunk_indices_dev))
 
     assert ".tolist()" not in source
     assert ".item()" not in source
