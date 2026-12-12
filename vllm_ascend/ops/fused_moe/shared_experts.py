@@ -1255,7 +1255,7 @@ class AscendSharedExperts:
         return self.part2(submitted_gate_up.hidden_states, (quantized_x, swiglu_out_scale))
 
     def _can_fuse_w8a8_mxfp_activation(self, gate_up: torch.Tensor) -> bool:
-        if self._select_mlp_path() is not SharedExpertMLPPath.W8A8_MXFP_LINEAR:
+        if self.quant_type != QuantType.W8A8MXFP or has_lora(self.lora_context):
             return False
 
         # Lazy import: the quantization module imports routed/shared MoE code.

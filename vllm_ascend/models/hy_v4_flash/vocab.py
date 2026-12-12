@@ -2,12 +2,17 @@
 """Prepare rank-local embedding indices for eager HY4 tensor parallelism."""
 
 import torch
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.hy_v4_flash.vocab import vocab_indices
-from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding, VocabParallelMode
+from vllm_ascend.ops.vocab_parallel_embedding import (
+    AscendLogitsProcessor,
+    AscendVocabParallelEmbedding,
+    VocabParallelMode,
+)
 
 from .config import uses_prefill_ops
 
@@ -80,3 +85,36 @@ class PrefillVocabLookup:
         output = layer.quant_method.embedding(layer, indices.long())
         output.masked_fill_(mask.unsqueeze(-1), 0)
         return layer._reduce_standard_embedding(output)
+
+
+class FlashLogitsProcessor(AscendLogitsProcessor):
+    """Keep HY4's BF16-to-FP32 head projection in its model adapter."""
+
+    def __init__(self, original):
+        # PluggableLayer dispatches through this subclass; retain all configured state.
+        self.__dict__.update(vars(original))
+
+    def _apply_head(self, lm_head, hidden_states, embedding_bias):
+        if (
+            self.head_dtype == torch.float32
+            and hidden_states.device.type == "npu"
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim >= 2
+            and hidden_states.numel() > 0
+            and isinstance(lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod))
+            and lm_head.weight.dtype == torch.bfloat16
+            and lm_head.weight.device == hidden_states.device
+            and lm_head.weight.is_contiguous()
+        ):
+            # Retain the public hook's precedence and its TP/bias contract.
+            hook = getattr(lm_head, "projection_hook", None)
+            if hook is not None and lm_head.tp_size == 1 and embedding_bias is None:
+                logits = hook(lm_head, hidden_states, self.head_dtype)
+                if logits is not None:
+                    return logits
+            flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+            logits = torch.mm(flat, lm_head.weight.t(), out_dtype=torch.float32)
+            if embedding_bias is not None:
+                logits = logits + embedding_bias.to(torch.float32)
+            return logits.reshape(*hidden_states.shape[:-1], -1)
+        return super()._apply_head(lm_head, hidden_states, embedding_bias)

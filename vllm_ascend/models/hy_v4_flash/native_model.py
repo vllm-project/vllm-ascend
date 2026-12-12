@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config.cache import CacheDType
 from vllm.distributed import get_pp_group
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context
@@ -37,7 +38,7 @@ from .ihc import FlashHCHeadLayer, FlashHCLayer
 from .model import AscendHYV4FlashForCausalLM as TargetForCausalLM
 from .moe import AscendFlashMoE
 from .native_attention import AscendHYV4FlashAttention, FlashAttentionBackend
-from .vocab import PrefillVocabLookup
+from .vocab import FlashLogitsProcessor, PrefillVocabLookup
 
 logger = init_logger_ascend(__name__)
 
@@ -90,7 +91,7 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         raise ValueError("HYV4 Flash Ascend supports eager or FULL_DECODE_ONLY ACL graphs")
     if model.dtype != torch.bfloat16:
         raise ValueError("HYV4 Flash Ascend requires BF16 compute")
-    if not FlashAttentionBackend.supports_kv_cache_dtype(vllm_config.cache_config.cache_dtype):
+    if not FlashAttentionBackend.supports_kv_cache_dtype(cast(CacheDType, vllm_config.cache_config.cache_dtype)):
         raise ValueError("HYV4 Flash Ascend requires BF16 or FP8 KV cache")
     if model.quantization == "fp8":
         block = getattr(vllm_config.quant_config, "weight_block_size", None)
@@ -593,7 +594,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
 
 class AscendHYV4FlashForCausalLM(TargetForCausalLM):
     supports_pp = True
-    model_cls = AscendHYV4FlashModel
+    model_cls: Any = AscendHYV4FlashModel
     # Ascend retains separate Q/KV projections; NVIDIA's stacked mapping
     # targets a fused module that does not exist in this implementation.
     hf_to_vllm_mapper = TargetForCausalLM.hf_to_vllm_mapper | WeightsMapper(
@@ -605,7 +606,8 @@ class AscendHYV4FlashForCausalLM(TargetForCausalLM):
         HYV4ForCausalLM.__init__(self, vllm_config=vllm_config, prefix=prefix)
         self.token_lookback_depth = self.model.token_lookback_depth
         self.init_weight_loading(vllm_config)
-        self.logits_processor.use_npu_fp32_head = is_950() and is_decode_consumer(vllm_config)
+        if is_950() and is_decode_consumer(vllm_config):
+            self.logits_processor = FlashLogitsProcessor(self.logits_processor)
 
     def forward(
         self,

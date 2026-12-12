@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HY4 Flash model state."""
 
-import ctypes
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -19,10 +18,6 @@ from vllm_ascend.models.hy_v4_flash.config import (
     uses_prefill_ops,
 )
 from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass import validate_backend as validate_catlass_backend
-from vllm_ascend.ops.cpu.hy4_engram_lookup import _lookup_library
-
-# Engram operators are supplied by the target prerequisite PR #25711.
-from vllm_ascend.ops.triton.hy_v4_flash import engram_kernels  # type: ignore[attr-defined]
 from vllm_ascend.ops.triton.hy_v4_flash.native_inputs import prepare_prefill_positions, prepare_target_embeddings
 from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding
 from vllm_ascend.utils import lmhead_tp_enable
@@ -31,11 +26,9 @@ from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from .engram import FlashModelState as TargetModelState
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
-
-
-pack_engram_row_hashes = engram_kernels.pack_engram_row_hashes
-scatter_engram_rows = engram_kernels.scatter_engram_rows
 
 
 def _embedding_eligible(embedding, ids, output):
@@ -203,150 +196,6 @@ class FlashAclGraphManager(ModelAclGraphManager):
 logger = init_logger_ascend(__name__)
 
 
-NUM_LAYERS = 4
-METADATA_FIELDS = 4
-
-
-class _RowWorkspace:
-    def __init__(self, hashes, rows, embeddings, capacity, signature):
-        self.signature = signature
-        self.capacity = capacity
-        layers, _, heads = hashes.shape
-        _, local_heads, dim = rows[0].shape
-        self.hash_host = torch.empty(layers * capacity * heads, dtype=torch.int32, pin_memory=True)
-        self.hash_device = torch.empty_like(self.hash_host, device=hashes.device)
-        size = layers * capacity * local_heads * dim
-        self.row_host = torch.empty(size, dtype=torch.bfloat16, pin_memory=True)
-        self.row_device = torch.empty(size, dtype=torch.bfloat16, device=hashes.device)
-        self.weights = tuple(e.embedding.weight for e in embeddings)
-        self.pointers = (ctypes.c_void_p * layers)(*(w.data_ptr() for w in self.weights))
-        self.metadata = (ctypes.c_int64 * (layers * METADATA_FIELDS))(
-            *(value for e in embeddings for value in (e.head_start, e.head_end, e.vocab_start, e.vocab_end))
-        )
-        self.download = torch.npu.Event()
-        self.consumed = torch.npu.Event()
-        self.pending = False
-
-
-def _lookup_engram_rows(fn, args):
-    """CPU-only task: CDLL releases the GIL; pointers are owned by the ticket."""
-    result = fn(*args)
-    if result:
-        raise RuntimeError(f"Engram native row lookup contract failed: {result}")
-
-
-def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None):
-    """Prepare native CPU lookup rows through the model input hook."""
-    embeddings = state._engram_embeddings
-    if (
-        len(rows) != NUM_LAYERS
-        or len(embeddings) != NUM_LAYERS
-        or hashes.ndim != 3
-        or hashes.shape[0] != NUM_LAYERS
-        or hashes.dtype != torch.int32
-        or hashes.device.type != "npu"
-    ):
-        return False
-    tokens, heads = hashes.shape[1:]
-    shape = tuple(rows[0].shape)
-    if len(shape) != 3 or shape[0] != tokens:
-        return False
-    for embedding, out in zip(embeddings, rows, strict=True):
-        weight = embedding.embedding.weight
-        if (
-            tuple(out.shape) != shape
-            or out.dtype != torch.float32
-            or out.device != hashes.device
-            or weight.device.type != "cpu"
-            or weight.dtype != torch.bfloat16
-            or not weight.is_contiguous()
-            or weight.ndim != 2
-            or embedding.fp8
-            or embedding.dim != shape[2]
-            or weight.shape[1] != shape[2]
-            or embedding.head_start < 0
-            or embedding.head_end > heads
-            or embedding.head_end - embedding.head_start != shape[1]
-            or embedding.vocab_end <= embedding.vocab_start
-            or weight.shape[0] < embedding.vocab_end - embedding.vocab_start
-        ):
-            return False
-    if packed_hashes is not None and (
-        packed_hashes.shape != hashes.shape
-        or packed_hashes.dtype != hashes.dtype
-        or packed_hashes.device != hashes.device
-        or not packed_hashes.is_contiguous()
-    ):
-        raise ValueError("Invalid packed Engram hash staging view")
-    library = _lookup_library()
-    if library is None:
-        return False
-    fn = library[1]
-    if tokens == 0:
-        return True
-    signature = (
-        heads,
-        shape[1:],
-        hashes.device,
-        tuple(
-            (
-                e.embedding.weight.data_ptr(),
-                tuple(e.embedding.weight.shape),
-                e.head_start,
-                e.head_end,
-                e.vocab_start,
-                e.vocab_end,
-                e.dim,
-            )
-            for e in embeddings
-        ),
-    )
-    workspace = getattr(state, "_engram_row_workspace", None)
-    if workspace is None or workspace.signature != signature or workspace.capacity < tokens:
-        if workspace is not None and workspace.pending:
-            workspace.consumed.synchronize()
-        capacity = max(tokens, state._graph_hashes.shape[1])
-        workspace = state._engram_row_workspace = _RowWorkspace(hashes, rows, embeddings, capacity, signature)
-    if workspace.pending:
-        # CPU pinned buffers cannot be overwritten while the previous H2D reads them.
-        workspace.consumed.synchronize()
-        workspace.pending = False
-    stream = torch.npu.current_stream(hashes.device)
-    count = hashes.numel()
-    host_hashes = workspace.hash_host[:count].view(hashes.shape)
-    source = packed_hashes
-    if source is None:
-        source = workspace.hash_device[:count].view(hashes.shape)
-        pack_engram_row_hashes(hashes, source)
-    host_hashes.copy_(source, non_blocking=True)
-    workspace.download.record(stream)
-    row_count = NUM_LAYERS * tokens * shape[1] * shape[2]
-    host_rows = workspace.row_host[:row_count]
-    args = (
-        host_hashes.data_ptr(),
-        workspace.pointers,
-        workspace.metadata,
-        host_rows.data_ptr(),
-        NUM_LAYERS,
-        tokens,
-        heads,
-        shape[1],
-        shape[2],
-    )
-    workspace.download.synchronize()  # Synchronous fallback retains its original dependency.
-    _lookup_engram_rows(fn, args)
-    device_rows = workspace.row_device[:row_count].view(NUM_LAYERS, *shape)
-    device_rows.copy_(host_rows.view(NUM_LAYERS, *shape), non_blocking=True)
-    if not scatter_engram_rows(device_rows, rows):
-        raise RuntimeError("Validated Engram row scatter unexpectedly declined")
-    workspace.consumed.record(stream)
-    workspace.pending = True
-    graph_logger.info_once(
-        "HYV4 Engram row preparation: pinned buffers, native CPU batch lookup and fused scatter enabled"
-    )
-    return True
-
-
 class Hy4PrefillRopeState:
     """Preserve the upstream RoPE buffers and omit position writes for text requests."""
 
@@ -407,6 +256,7 @@ class Hy4PrefillRopeState:
 
 
 class FlashModelState(TargetModelState):
+    model: Any
     rope_state: Any
     _prefill_vocab_embedding: Any
     _graph_hashes: Any
@@ -505,9 +355,7 @@ class FlashModelState(TargetModelState):
             hidden_states = self._flash_model.finish_hidden_states(hidden_states)
         return super().compute_sample_logits(hidden_states)
 
-    def prepare_inputs_embeds(
-        self, scheduled_encoder_inputs, input_batch: "AscendInputBatch", req_states
-    ) -> torch.Tensor:
+    def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch: "InputBatch", req_states) -> torch.Tensor:
         if self._decode_optimizations:
             result = try_prepare_target_embeddings(self, scheduled_encoder_inputs, input_batch, req_states)
             if result is not None:
@@ -542,8 +390,3 @@ class FlashModelState(TargetModelState):
         if self._reuse_eager_embeddings:
             return self._prepare_prefill_inputs(input_batch, req_states)
         return super().prepare_inputs(input_batch, req_states)
-
-    def _prepare_engram_rows(self, hashes, rows, *, use_uva, packed_hashes=None):
-        if not use_uva and self._decode_optimizations and try_prepare_engram_rows(self, hashes, rows, packed_hashes):
-            return
-        return super()._prepare_engram_rows(hashes, rows, use_uva=use_uva, packed_hashes=packed_hashes)

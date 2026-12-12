@@ -214,3 +214,78 @@ def test_batch_classification_requires_known_uniform_request_flags(flags, prefil
     batch = None if flags is None else SimpleNamespace(prefill_reqs=flags)
     assert attention.is_prefill_batch(batch) is prefill
     assert attention.is_decode_batch(batch) is decode
+
+
+def test_model_head_processor_preserves_options_and_dtype(monkeypatch):
+    from vllm.config import set_current_vllm_config
+
+    from vllm_ascend.models.hy_v4_flash.vocab import FlashLogitsProcessor
+    from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor
+
+    config = SimpleNamespace(model_config=SimpleNamespace(head_dtype=torch.bfloat16))
+    with set_current_vllm_config(config):
+        original = AscendLogitsProcessor(17, org_vocab_size=13, scale=0.75, soft_cap=7.0)
+        original.head_dtype, original.use_all_gather = torch.float32, True
+        original.custom_state = object()
+        processor = FlashLogitsProcessor(original)
+    assert type(processor) is FlashLogitsProcessor
+    assert processor.custom_state is original.custom_state
+    for field in (
+        "vocab_size",
+        "org_vocab_size",
+        "scale",
+        "soft_cap",
+        "logits_as_input",
+        "head_dtype",
+        "use_all_gather",
+    ):
+        assert getattr(processor, field) == getattr(original, field)
+    expected = object()
+    fallback = Mock(return_value=expected)
+    monkeypatch.setattr(AscendLogitsProcessor, "_apply_head", fallback)
+    hidden = torch.ones(2, 7, dtype=torch.bfloat16)
+    head = SimpleNamespace()
+    assert processor._apply_head(head, hidden, None) is expected
+    fallback.assert_called_once_with(head, hidden, None)
+
+
+@pytest.mark.parametrize(
+    "tp,bias,accept_hook", [(1, False, True), (1, False, False), (2, False, True), (1, True, True)]
+)
+def test_model_fp32_head_retains_hook_bias_and_shard_semantics(monkeypatch, tp, bias, accept_hook):
+    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+
+    from vllm_ascend.models.hy_v4_flash.vocab import FlashLogitsProcessor
+
+    class NpuTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("npu:0")
+
+    hidden = torch.arange(14, dtype=torch.bfloat16).reshape(2, 7).as_subclass(NpuTensor)
+    weight = torch.ones(5, 7, dtype=torch.bfloat16).as_subclass(NpuTensor)
+    embedding_bias = torch.arange(5, dtype=torch.float32) if bias else None
+    hooked = torch.full((2, 5), 123.0)
+    hook = Mock(return_value=hooked if accept_hook else None)
+    head = SimpleNamespace(
+        weight=weight, quant_method=object.__new__(UnquantizedEmbeddingMethod), tp_size=tp, projection_hook=hook
+    )
+    processor = object.__new__(FlashLogitsProcessor)
+    torch.nn.Module.__init__(processor)
+    processor.head_dtype = torch.float32
+    mm = Mock(
+        side_effect=lambda x, w, *, out_dtype: x.as_subclass(torch.Tensor).float() @ w.as_subclass(torch.Tensor).float()
+    )
+    monkeypatch.setattr(torch, "mm", mm)
+    actual = processor._apply_head(head, hidden, embedding_bias)
+    hook_selected = tp == 1 and not bias
+    assert hook.call_count == int(hook_selected)
+    if hook_selected and accept_hook:
+        assert actual is hooked
+        mm.assert_not_called()
+    else:
+        expected = hidden.as_subclass(torch.Tensor).float().sum(-1, keepdim=True).expand(2, 5)
+        if bias:
+            expected = expected + embedding_bias
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert mm.call_args.kwargs["out_dtype"] == torch.float32

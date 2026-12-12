@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Model-state graph selection, attention metadata and Engram input preparation."""
+"""Model-state graph selection and inherited runtime policy."""
 
 from importlib.util import find_spec
 from types import SimpleNamespace
 from types import SimpleNamespace as NS
 from typing import Any, cast
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 
@@ -17,7 +17,6 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.models.hy_v4_flash import config as flash_config
-from vllm_ascend.models.hy_v4_flash import model_state as runtime
 from vllm_ascend.models.hy_v4_flash.model_state import FlashAclGraphManager as Manager
 from vllm_ascend.models.hy_v4_flash.model_state import FlashModelState as State
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
@@ -65,98 +64,6 @@ def test_capture_selection_uses_metadata_and_restores_graph_on_failure(length, f
     else:
         assert manager.run_fullgraph(desc) is expected
     assert manager.selected is expected and manager.graphs[desc] is long_graph
-
-
-lookup = runtime._lookup_engram_rows
-
-
-def test_native_error_is_not_swallowed():
-    with pytest.raises(RuntimeError, match="contract failed: -2"):
-        lookup(lambda *args: -2, (1, 2))
-
-
-@pytest.mark.parametrize(
-    "mapped,tp,fusable,route,storage",
-    [
-        (4, 1, True, "fused", "bf16"),
-        (4, 2, True, "layer", "bf16"),
-        (4, 1, False, "layer", "bf16"),
-        (3, 1, True, "cpu", "bf16"),
-        (0, 1, True, "cpu", "bf16"),
-        (4, 1, True, "layer", "int8"),
-        (4, 1, True, "layer", "mixed"),
-        (3, 1, True, "cpu", "int8"),
-        (4, 1, True, "cpu", "int8_weight_only"),
-        (4, 1, True, "cpu", "int8_scale_only"),
-    ],
-)
-def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(monkeypatch, mapped, tp, fusable, route, storage):
-    torch = MagicMock()
-    fused = Mock(return_value=fusable)
-    cpu = Mock(return_value=True)
-    hash_kernel = Mock()
-    monkeypatch.setattr(runtime, "torch", torch)
-    from vllm_ascend.models.hy_v4_flash import engram as base_state
-
-    monkeypatch.setattr(base_state, "torch", torch)
-    monkeypatch.setattr(runtime, "try_prepare_engram_rows", cpu)
-    monkeypatch.setattr(base_state, "try_gather_decode_engram_rows", fused)
-    monkeypatch.setattr(base_state, "fused_engram_hashes", hash_kernel)
-    prepare = runtime.FlashModelState.prepare_engram_inputs
-    gather = runtime.FlashModelState._prepare_engram_rows
-    hashes = MagicMock(shape=(4, 48, 16))
-    hashes.__iter__.return_value = range(4)
-    rows = tuple(SimpleNamespace(shape=(48, 16 // tp, 96)) for _ in range(4))
-    int8_storage = storage.startswith("int8")
-    fields = {"int8_weight_only": ("weight",), "int8_scale_only": ("scale",)}.get(storage, ("weight", "scale"))
-    embeddings = tuple(
-        SimpleNamespace(
-            has_decode_bf16_mapping=i < mapped and not (int8_storage or (storage == "mixed" and i % 2)),
-            int8=int8_storage or (storage == "mixed" and bool(i % 2)),
-            map_decode_bf16=True,
-            _host_buffers={name: NS(ptrs=i) for name in fields} if i < mapped else {},
-            tp_size=tp,
-            head_start=0,
-            head_end=16 // tp,
-            vocab_start=0,
-            vocab_end=100 + i,
-            _host_weight_ptrs=i,
-            fp8=False,
-            embedding=SimpleNamespace(
-                weight=NS(device=NS(type="cpu"), dtype=torch.bfloat16 if storage == "bf16" else torch.int8)
-            ),
-            prefetch_rows=Mock(),
-        )
-        for i in range(4)
-    )
-    state = object.__new__(runtime.FlashModelState)
-    state.__dict__.update(
-        model=SimpleNamespace(token_lookback_depth=2),
-        _graph_decode=True,
-        _decode_optimizations=True,
-        _engram_embeddings=embeddings,
-        _flash_model=Mock(),
-        _graph_hashes=hashes,
-        prepare_engram_dummy_inputs=lambda *_: {"prepared_engram": (hashes, rows)},
-    )
-    state._prepare_engram_rows = gather.__get__(state)
-    batch = Mock(is_dummy=False)
-    prepare(state, batch, Mock(), rope_state=object())
-    packed = hash_kernel.call_args.kwargs["packed_output"]
-    assert (packed is not None) == (route == "cpu" and storage == "bf16")
-    assert hasattr(state, "_engram_packed_hash_storage") == (route == "cpu" and storage == "bf16")
-    assert cpu.call_count == (route == "cpu")
-    if route == "cpu":
-        assert cpu.call_args.args[3] is packed
-    if mapped == 4 and tp == 1 and storage == "bf16":
-        fused.assert_called_once_with(hashes, (0, 1, 2, 3), (100, 101, 102, 103), rows)
-    else:
-        fused.assert_not_called()
-    for i, embedding in enumerate(embeddings):
-        if route == "layer":
-            embedding.prefetch_rows.assert_called_once_with(i, out=rows[i])
-        else:
-            embedding.prefetch_rows.assert_not_called()
 
 
 @pytest.mark.parametrize("role", [None, "kv_producer", "kv_consumer", "kv_both"])

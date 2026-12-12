@@ -42,8 +42,7 @@ CODEOWNERS, DeepSeek model or common HiSparse C8 file is changed by this split.
 No Fastokens integration is included.
 
 The common runner change selects a model-provided graph manager when declared;
-all other models retain the default manager. Remaining vocabulary, prepared
-linear-input and MoE hooks are opt-in. Cache grouping, allocation and shared-pool
+all other models retain the default manager. Remaining vocabulary and MoE hooks are opt-in. Cache grouping, allocation and shared-pool
 admission belong to #25711 and are not reimplemented here.
 
 ## Deployment and qualification

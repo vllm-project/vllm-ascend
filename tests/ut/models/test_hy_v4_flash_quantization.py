@@ -114,16 +114,6 @@ def test_native_fp8_retains_its_block_scale_contract(runtime, block):
             model.validate_runtime(runtime)
 
 
-def test_prepared_mxfp_linear_input_preserves_scale_pair():
-    from vllm.model_executor.layers.linear import apply_flattened
-
-    from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
-
-    for shape in ((4, 32), (2, 2, 32)):
-        packed = PreparedLinearInput(torch.zeros(shape, dtype=torch.uint8), torch.ones(shape[:-1]), torch.bfloat16)
-        assert apply_flattened(lambda values: values, packed) is packed
-
-
 class TestModelOwnedQuantization(TestCase):
     def test_adapters_retain_registered_scheme_state(self):
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation

@@ -288,3 +288,30 @@ def test_model_owned_clamped_quantization(recipe, group_type, groups):
     assert torch.isfinite(actual).all()
     relative_error = torch.linalg.vector_norm(actual - expected) / torch.linalg.vector_norm(expected)
     assert relative_error < (0.3 if recipe == "w4a4" else 0.05)
+
+
+@pytest.mark.parametrize("tokens,axes,bias,tp", [(1, 2, False, 1), (48, 2, True, 1), (48, 3, False, 2)])
+@torch.inference_mode()
+def test_model_fp32_head_matches_original_projection(tokens, axes, bias, tp):
+    if find_spec("vllm_ascend.models.hy_v4_flash.engram") is None:
+        pytest.skip("requires the minimal target PR #25711")
+    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+
+    from vllm_ascend.models.hy_v4_flash.vocab import FlashLogitsProcessor
+
+    torch.manual_seed(1024)
+    shape = (tokens, 3072) if axes == 2 else (2, tokens // 2, 3072)
+    hidden = torch.randn(shape, dtype=torch.bfloat16, device="npu")
+    weight = torch.randn(120832, 3072, dtype=torch.bfloat16, device="npu") * 0.01
+    head = SimpleNamespace(weight=weight, quant_method=object.__new__(UnquantizedEmbeddingMethod), tp_size=tp)
+    embedding_bias = torch.randn(120832, device="npu") if bias else None
+    processor = object.__new__(FlashLogitsProcessor)
+    torch.nn.Module.__init__(processor)
+    processor.head_dtype = torch.float32
+    expected = torch.mm(hidden.reshape(-1, 3072), weight.t(), out_dtype=torch.float32)
+    if bias:
+        expected = expected + embedding_bias
+    expected = expected.reshape(*shape[:-1], -1)
+    actual = processor._apply_head(head, hidden, embedding_bias)
+    assert actual.dtype == torch.float32 and actual.shape == expected.shape
+    assert torch.equal(actual.cpu(), expected.cpu())
