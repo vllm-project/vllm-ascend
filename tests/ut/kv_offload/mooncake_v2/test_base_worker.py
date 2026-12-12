@@ -20,6 +20,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXFP8Spec
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
@@ -156,6 +157,43 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
     assert metadata.block_lens == [[256, 256]]
     assert tuple(k_cache.shape) == shape
     transfer_engine.register_buffer.assert_called_once()
+
+
+def test_register_qsa_mxfp8_two_head_hnd_v_scale(monkeypatch) -> None:
+    spec = QSAMXFP8Spec(block_size=256, num_kv_heads=2, head_size=256, head_size_v=256, dtype=torch.float8_e4m3fn)
+    # One manager block holds two kernel pages with interleaved K/V and separate scale banks.
+    kv_bytes = 2 * 2 * 2 * 128 * 256
+    scale_bytes = 2 * 2 * 128 * 8
+    slab = torch.empty(kv_bytes + 2 * scale_bytes, dtype=torch.uint8)
+    kv, k_scale, v_scale = slab.split([kv_bytes, scale_bytes, scale_bytes])
+    key, value = kv.view(spec.dtype).view(2, 2, 2, 128, 256).unbind(1)
+    caches = [key, value, k_scale.view(2, 2, 128, 8), v_scale.view(2, 2, 2, 512)]
+
+    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
+    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
+    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
+    worker.engine_id, worker.te_rpc_port = "engine-d", 9000
+    worker.block_size, worker.side_channel_host, worker.handshake_port = spec.block_size, "127.0.0.1", 5000
+    worker.kv_cache_config = SimpleNamespace(
+        num_blocks=1,
+        kv_cache_layout="BLHNC",
+        kv_cache_tensors=[
+            make_kv_cache_tensor(
+                size=slab.nbytes, layers=["layer.0"], layer_stride=slab.nbytes, block_stride=slab.nbytes
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
+    )
+    monkeypatch.setattr(base_worker, "global_te", MagicMock())
+
+    worker.register_kv_caches({"layer.0": caches})
+
+    # The two heads and the two V-scale groups have identical extents.
+    metadata = worker.xfer_handshake_metadata
+    assert metadata.block_shapes == [[(2, 128, 256), (2, 128, 256), (2, 128, 8), (2, 2, 512)]]
+    assert metadata.block_lens[0][3] == 2048
+    assert metadata.block_size_scales == [[2, 2, 2, 2]]
 
 
 @pytest.mark.parametrize("group_type", ["compat", "native"])
