@@ -23,13 +23,11 @@ def validate_hbm_recovery(worker, dead_dp_ranks) -> None:
     runner = worker.model_runner
     if runner.model_state.supports_mm_inputs and runner.model_state.encoder_runner.has_cudagraph():
         raise RuntimeError("HBM UCE recovery does not support encoder graphs yet")
-    if runner.compilation_config.cudagraph_mode != CUDAGraphMode.NONE and runner.speculator is not None:
-        raise RuntimeError("HBM UCE recovery does not support draft graphs yet")
 
 
 @torch.inference_mode()
 def recover_acl_graphs(worker, request_id: str) -> None:
-    """Rebuild MC2 and recapture ACL graphs only for HBM UCE retry."""
+    """Rebuild MC2 and recapture ACL graphs after a coordinated worker retry."""
     validate_hbm_recovery(worker, get_dp_group().dead_dp_ranks)
     runner = worker.model_runner
     if runner.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
@@ -62,6 +60,8 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
         manager = AclGraphSleepWakeupManager(runner.vllm_config, lambda: runner)
         # sleep() alone does not release breakable PIECEWISE graphs.
         graph_manager.release_graphs()
+        for spec_gm in _iter_speculator_graph_managers(runner):
+            spec_gm.release_graphs()
         manager.sleep()
         _rebuild_mc2_after_recovery(worker, request_id)
         _renew_graph_pool(runner)
@@ -69,6 +69,13 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
         graph_manager.hidden_states = None
         graph_manager.aux_hidden_states = []
         graph_manager.intermediate_tensors = None
+        for spec_gm in _iter_speculator_graph_managers(runner):
+            if hasattr(spec_gm, "hidden_states"):
+                spec_gm.hidden_states = None
+            if hasattr(spec_gm, "aux_hidden_states"):
+                spec_gm.aux_hidden_states = []
+            if hasattr(spec_gm, "intermediate_tensors"):
+                spec_gm.intermediate_tensors = None
         try:
             runner.capture_model()
             torch.npu.synchronize()
@@ -111,6 +118,26 @@ def _renew_graph_pool(runner) -> None:
     graph_manager = getattr(runner, "cudagraph_manager", None)
     if graph_manager is not None:
         graph_manager.pool = pool
+    for spec_gm in _iter_speculator_graph_managers(runner):
+        spec_gm.pool = pool
+
+
+def _iter_speculator_graph_managers(runner):
+    """Yield unique CUDA/ACL graph managers owned by runner.speculator (e.g. DSpark/DFlash)."""
+    speculator = getattr(runner, "speculator", None)
+    if speculator is None:
+        return []
+    managers = []
+    for attr in (
+        "query_cudagraph_manager",
+        "prefill_cudagraph_manager",
+        "decode_cudagraph_manager",
+        "cudagraph_manager",
+    ):
+        gm = getattr(speculator, attr, None)
+        if gm is not None and gm not in managers:
+            managers.append(gm)
+    return managers
 
 
 def _rebuild_mc2_after_recovery(worker, request_id: str) -> None:

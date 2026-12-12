@@ -39,7 +39,7 @@ def recovery():
     events: list[str | tuple[str, int]] = []
     ns = load_definitions(
         "vllm_ascend/worker/sentinel/graph_recovery.py",
-        ["recover_acl_graphs", "_recover_v2_graphs", "validate_hbm_recovery"],
+        ["recover_acl_graphs", "_recover_v2_graphs", "validate_hbm_recovery", "_iter_speculator_graph_managers"],
         torch=NS(inference_mode=lambda: lambda fn: fn, npu=NS(synchronize=lambda: events.append("sync"))),
         CUDAGraphMode=MODES,
         logger=Mock(),
@@ -163,9 +163,7 @@ def test_recovery_stage_order(retry_worker, mode):
         else WorkerRecoveryResult(reset_prefix_cache=mode == "hbm", kv_transfer_recovered=True)
     )
     assert events == (
-        ["reset", "groups"]
-        if mode == "scale_down"
-        else ["prepare", "reset", "groups", "transfers"] + (["graphs"] if mode in ("hbm", "peer_hbm") else [])
+        ["reset", "groups"] if mode == "scale_down" else ["prepare", "reset", "groups", "transfers", "graphs"]
     )
     if mode == "scale_down":
         sentinel._agree_retry_and_release_transfers.assert_not_called()
@@ -309,6 +307,48 @@ def test_unsupported_graph_recovery_rejected_before_teardown(recovery, unsupport
     with pytest.raises(RuntimeError):
         ns["recover_acl_graphs"](worker, "round")
     assert events == []
+
+
+def test_recapture_releases_and_renews_speculator_draft_graphs(recovery):
+    ns, worker, events = recovery
+    runner = worker.model_runner
+    old_pool = object()
+    new_pool = object()
+    draft_gm = NS(
+        pool=old_pool,
+        hidden_states=object(),
+        aux_hidden_states=[object()],
+        intermediate_tensors=object(),
+        release_graphs=Mock(side_effect=lambda: events.append("release_draft_graphs")),
+    )
+    runner.speculator = NS(query_cudagraph_manager=draft_gm)
+
+    pool_ns = load_definitions(
+        "vllm_ascend/worker/sentinel/graph_recovery.py",
+        ["_renew_graph_pool", "_iter_speculator_graph_managers"],
+        current_platform=NS(
+            reset_global_graph_pool=Mock(side_effect=lambda: events.append("reset_pool")),
+            get_global_graph_pool=Mock(return_value=new_pool),
+        ),
+        acl_graph=NS(_acl_graph_wrappers=[]),
+        BreakableACLGraphWrapper=NS(_all_instances=[]),
+    )
+    ns["_renew_graph_pool"] = pool_ns["_renew_graph_pool"]
+
+    ns["recover_acl_graphs"](worker, "round")
+
+    draft_gm.release_graphs.assert_called_once()
+    assert (
+        events.index("release_draft_graphs")
+        < events.index("mc2")
+        < events.index("reset_pool")
+        < events.index("capture")
+    )
+    assert draft_gm.pool is new_pool
+    assert runner.cudagraph_manager.pool is new_pool
+    assert draft_gm.hidden_states is None
+    assert draft_gm.aux_hidden_states == []
+    assert draft_gm.intermediate_tensors is None
 
 
 def test_graph_recovery_module_imports_with_current_vllm(monkeypatch):

@@ -302,11 +302,10 @@ class WorkerSentinel(GPUWorkerSentinel):
         return connectors, regions
 
     def _restore_after_retry(self, request_id: str, hbm_detected: bool, transfer_state) -> None:
-        """Restore transfers before HBM graph capture can issue dummy forwards."""
+        """Restore transfers before MC2/ACL graph recovery can issue dummy forwards."""
         mooncake_recovery.restore_kv_transfer_resources(self.worker.model_runner, *transfer_state)
-        # All participants use the agreed decision to preserve MC2 collective order.
-        if hbm_detected:
-            recover_acl_graphs(self.worker, request_id)
+        # Rebuild MC2 and recapture ACL graphs for all retries until MC2 registers a recovery callback.
+        recover_acl_graphs(self.worker, request_id)
 
     def _clean_worker_state(self):
         """Reset device metadata and delegate remaining worker cleanup to the existing FT implementation."""
