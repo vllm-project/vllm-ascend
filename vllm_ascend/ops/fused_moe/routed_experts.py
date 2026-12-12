@@ -650,7 +650,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         input_ids: torch.Tensor | None = None,
         topk_after: torch.npu.Event | None = None,
         mega_gate: torch.nn.Module | None = None,
-        prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prequantized_mx: tuple[torch.Tensor, ...] | None = None,
         image_token_mask: torch.Tensor | None = None,
     ):
         routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
@@ -683,7 +683,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         topk_after: torch.npu.Event | None,
         *,
         mega_gate: torch.nn.Module | None,
-        prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None,
+        prequantized_mx: tuple[torch.Tensor, ...] | None,
         image_token_mask: torch.Tensor | None = None,
     ):
         forward_context = get_forward_context()

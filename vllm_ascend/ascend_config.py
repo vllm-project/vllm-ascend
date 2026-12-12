@@ -821,6 +821,7 @@ class AscendConfig:
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
+    enable_optimized_deep_gemm: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     mix_placement: bool = False
@@ -1076,6 +1077,9 @@ class AscendConfig:
                 "Graph-only fine-grained TP requires recompute_scheduler_enable=true "
                 "to keep decode-node steps decode-shaped."
             )
+
+        if self.enable_optimized_deep_gemm and not is_deepgemm_mega_moe_requested(vc):
+            raise ValueError("enable_optimized_deep_gemm requires kernel_config.moe_backend=deep_gemm_mega_moe")
 
         # enable_fused_mc2 enum + MiniMax mutex + multistream auto-disable
         assert self.enable_fused_mc2 in (0, 1), f"enable_fused_mc2 must be 0 or 1, got {self.enable_fused_mc2}"

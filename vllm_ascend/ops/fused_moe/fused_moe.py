@@ -280,7 +280,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         input_ids: torch.Tensor | None = None,
         shared_experts_input: torch.Tensor | None = None,
         *,
-        prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prequantized_mx: tuple[torch.Tensor, ...] | None = None,
         image_token_mask: torch.Tensor | None = None,
         can_defer_add: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
@@ -796,7 +796,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         shared_experts_input: torch.Tensor | None,
         input_ids: torch.Tensor | None = None,
         *,
-        prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prequantized_mx: tuple[torch.Tensor, ...] | None = None,
         image_token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         multistream_overlap = getattr(self.ascend_shared_experts, "multistream_overlap", False)
