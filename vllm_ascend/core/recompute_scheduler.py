@@ -616,6 +616,8 @@ class RecomputeScheduler(Scheduler):
                     and get_ascend_config().scheduler_config.recompute_scheduler_enable
                     and not get_ascend_config().enable_prefill_mc2
                 ):
+                    if not hasattr(self, "_unprefilled_error_reqs"):
+                        self._unprefilled_error_reqs = {}
                     self._unprefilled_error_reqs[request_id] = RequestError(
                         code="validation_error",
                         message=(
