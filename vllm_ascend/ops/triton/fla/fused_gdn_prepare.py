@@ -40,6 +40,7 @@ def fused_gdn_prepare_kernel(
     BLOCK_COLS: tl.constexpr,
     BLOCK_CORE: tl.constexpr,
     BLOCK_HEADS: tl.constexpr,
+    ZERO_OUTPUT: tl.constexpr = True,
 ):
     MAX_INT32: tl.constexpr = 2**31 - 1
     row_start = tl.program_id(0).to(tl.int64) * BLOCK_ROWS
@@ -58,11 +59,12 @@ def fused_gdn_prepare_kernel(
     tl.store(mixed_qkv_ptr + row_start * QKV_WIDTH + local_rows[:, None] * QKV_WIDTH + cols[None, :], qkv, qkv_mask)
     core_cols = block * BLOCK_COLS + tl.arange(0, BLOCK_CORE)
     core_mask = valid_rows & (core_cols[None, :] < CORE_WIDTH)
-    tl.store(
-        core_attn_out_ptr + row_start * CORE_WIDTH + local_rows[:, None] * CORE_WIDTH + core_cols[None, :],
-        0.0,
-        core_mask,
-    )
+    if ZERO_OUTPUT:
+        tl.store(
+            core_attn_out_ptr + row_start * CORE_WIDTH + local_rows[:, None] * CORE_WIDTH + core_cols[None, :],
+            0.0,
+            core_mask,
+        )
     heads = tl.arange(0, BLOCK_HEADS)
     ba_mask = valid_rows & (heads[None, :] < BA_WIDTH) & (block == 0)
     b_data = tl.load(
@@ -117,6 +119,7 @@ class GdnPrepareKernel(AscendTritonJitKernel["GdnPrepareKernel.CompileKey"]):
         dtype: torch.dtype
         ba_dtype: torch.dtype
         tokens: int
+        zero_output: bool = True
 
     def get_warmup_keys(self, descriptor: GdnPrepareWarmupDescriptor) -> list["GdnPrepareKernel.CompileKey"]:
         # The model produces aligned dense projections. Generic strided inputs
@@ -140,7 +143,10 @@ class GdnPrepareKernel(AscendTritonJitKernel["GdnPrepareKernel.CompileKey"]):
             if tokens <= descriptor.max_tokens:
                 tile = _prepare_config(tokens, width, heads * dim, dtype)
                 configs.setdefault(tile, self.CompileKey(width, heads, dim, dtype, ba_dtype, tokens))
-        return list(configs.values())
+        # Both variants use the same tile geometry. The no-zero variant is
+        # selected only by an eager adapter that proves complete output writes.
+        keys = list(configs.values())
+        return keys + [self.CompileKey(k.width, k.heads, k.dim, k.dtype, k.ba_dtype, k.tokens, False) for k in keys]
 
     def warmup_inputs(self, key: "GdnPrepareKernel.CompileKey") -> dict[str, Any]:
         core_width = key.heads * key.dim
@@ -155,10 +161,22 @@ class GdnPrepareKernel(AscendTritonJitKernel["GdnPrepareKernel.CompileKey"]):
             qkv_width=key.width,
             num_v_heads=key.heads,
             core_width=core_width,
+            zero_output=key.zero_output,
         )
 
     def __call__(
-        self, mixed_qkv, b, a, core_attn_out, mixed_qkvz, mixed_ba, num_tokens, qkv_width, num_v_heads, core_width
+        self,
+        mixed_qkv,
+        b,
+        a,
+        core_attn_out,
+        mixed_qkvz,
+        mixed_ba,
+        num_tokens,
+        qkv_width,
+        num_v_heads,
+        core_width,
+        zero_output=True,
     ) -> None:
         rows, cols = _prepare_config(num_tokens, qkv_width, core_width, mixed_qkvz.dtype)
         grid = ((num_tokens + rows - 1) // rows, (max(qkv_width, core_width) + cols - 1) // cols)
@@ -188,6 +206,7 @@ class GdnPrepareKernel(AscendTritonJitKernel["GdnPrepareKernel.CompileKey"]):
             BLOCK_COLS=cols,
             BLOCK_CORE=min(cols, 1 << (core_width - 1).bit_length()),
             BLOCK_HEADS=1 << (num_v_heads - 1).bit_length(),
+            ZERO_OUTPUT=zero_output,
         )
 
 
@@ -217,7 +236,7 @@ def supports_gdn_prepare(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_di
     )
 
 
-def _prepare_fake(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim):
+def _prepare_fake(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim, zero_output=True):
     tokens = mixed_qkvz.shape[0]
     return (
         mixed_qkvz.new_empty((tokens, qkv_width)),
@@ -233,6 +252,7 @@ def _prepare(
     qkv_width: int,
     num_v_heads: int,
     head_v_dim: int,
+    zero_output: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     if not supports_gdn_prepare(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim):
         raise ValueError("Unsupported packed GDN projection shape, dtype or stride")
@@ -243,7 +263,17 @@ def _prepare(
     core_width = num_v_heads * head_v_dim
     if tokens > 0:
         _GDN_PREPARE_KERNEL(
-            mixed_qkv, b, a, core_attn_out, mixed_qkvz, mixed_ba, tokens, qkv_width, num_v_heads, core_width
+            mixed_qkv,
+            b,
+            a,
+            core_attn_out,
+            mixed_qkvz,
+            mixed_ba,
+            tokens,
+            qkv_width,
+            num_v_heads,
+            core_width,
+            zero_output,
         )
     return mixed_qkv, b, a, core_attn_out
 
@@ -257,14 +287,16 @@ direct_register_custom_op(
 )
 
 
-def fused_gdn_prepare(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim):
+def fused_gdn_prepare(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim, *, zero_output=True):
     """Copy QKV/B/A and zero the full output in one Triton launch.
 
+    zero_output=False leaves core uninitialized: callers must prove a complete
+    write before any read, including fallback and padding paths.
     Z remains a view. No normalization, gate activation or state update occurs.
     Callers must keep their existing path when the support predicate is false.
     """
     mixed_qkv, b, a, core = torch.ops.vllm.ascend_fused_gdn_prepare(
-        mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim
+        mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim, zero_output
     )
     z = mixed_qkvz[:, qkv_width:].reshape(mixed_qkvz.shape[0], num_v_heads, head_v_dim)
     return mixed_qkv, z, b, a, core

@@ -820,6 +820,9 @@ class NPUWorker(GPUWorker):
         # but skip the memory profiling calculation entirely.
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             with set_current_vllm_config(self.vllm_config):
+                from vllm_ascend.attention.gdn import prepare_gdn_prefill_workspaces
+
+                prepare_gdn_prefill_workspaces(self.vllm_config.compilation_config.static_forward_context, self.device)
                 self.model_runner.profile_run(randomize_inputs=randomize_inputs)
             logger.info(
                 "Initial free memory %.2f GiB, reserved %.2f GiB for KV Cache "
@@ -850,6 +853,9 @@ class NPUWorker(GPUWorker):
             ) as profile_result,
             set_current_vllm_config(self.vllm_config),
         ):
+            from vllm_ascend.attention.gdn import prepare_gdn_prefill_workspaces
+
+            prepare_gdn_prefill_workspaces(self.vllm_config.compilation_config.static_forward_context, self.device)
             self.model_runner.profile_run(randomize_inputs=randomize_inputs)
 
             if vllm_version_is("0.34.0"):

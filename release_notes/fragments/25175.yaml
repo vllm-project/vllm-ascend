@@ -1,0 +1,7 @@
+pr: 25175
+entries:
+  - category: feature
+    text: >-
+      Add an opt-in AscendC Chunk64 prefill backend for Qwen Next on A3,
+      with fused state update, output and optional gated RMSNorm. Enable
+      the backend by setting gdn_prefill_config.backend to ascendc.
