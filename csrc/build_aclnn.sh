@@ -85,6 +85,7 @@ if [[ "$SOC_VERSION" =~ ^ascend310 ]]; then
         "causal_conv1d_v310"
         "recurrent_gated_delta_rule_v310"
         "chunk_fwd_o_vllm"
+        "chunk_gated_delta_rule_compute_wy"
         "chunk_gated_delta_rule_fwd_h_vllm"
     )
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
@@ -171,6 +172,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "grouped_matmul_swiglu_quant"
         "grouped_matmul_swiglu_quant_v2"
         "attn_res_fwd"
+        "causal_conv1d_update_packed_qkv_beta"
+        "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
         "hisparse_resolve_residency"
         "fused_sparse_attention_overlap"
@@ -210,6 +213,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "grouped_matmul_situ_quant"
         "indexer_compress_epilog_v2"
         "attn_res_fwd"
+        "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
         "hisparse_resolve_residency"
     )

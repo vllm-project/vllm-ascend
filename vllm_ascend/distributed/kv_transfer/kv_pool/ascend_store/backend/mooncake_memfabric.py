@@ -71,6 +71,10 @@ class MooncakeMemFabricBackend(MooncakeBackend):
             if result != 0:
                 raise RuntimeError(f"Closing the MemFabric Store failed: {result}")
 
+    def release_for_recovery(self) -> None:
+        """Unregister MemFabric buffers and close the store before a rebuild."""
+        self.close()
+
     def _transfer(
         self,
         keys: list[str],

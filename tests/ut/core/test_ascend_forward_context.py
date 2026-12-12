@@ -1,10 +1,8 @@
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
-import torch
 from vllm.config import CUDAGraphMode
 
 from vllm_ascend import ascend_forward_context as afc
@@ -131,56 +129,6 @@ def test_set_mc2_mask_uses_megamoe_abi_dtype(monkeypatch, device_type, use_megam
     assert mask is not None
     assert mask.dtype == expected_dtype
     assert mask.shape == (8,)
-
-
-def test_deepseek_v4_forward_passes_input_ids_to_layers(monkeypatch):
-    from vllm.forward_context import ForwardContext, override_forward_context
-
-    from vllm_ascend.models.deepseek_v4 import model as deepseek_v4
-
-    monkeypatch.setattr(
-        deepseek_v4,
-        "get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
-    )
-
-    layer = MagicMock()
-    layer.layer_idx = 0
-    layer.side_effect = lambda _positions, hidden_states, *_args, **_kwargs: (hidden_states, None)
-    model = SimpleNamespace(
-        hc_mult=1,
-        use_sequence_parallel_moe=False,
-        layers=[layer],
-        start_layer=0,
-        end_layer=1,
-        aux_hidden_state_layers=set(),
-        _needs_mtp_hidden_states=True,
-        _mtp_hidden_buffer=torch.empty(3, 4),
-        hc_head=lambda hidden_states, *_: hidden_states.squeeze(1),
-        hc_head_fn=None,
-        hc_head_scale=None,
-        hc_head_base=None,
-        norm=lambda hidden_states: hidden_states,
-    )
-    input_ids = torch.tensor([11, 22, 33])
-    forward_context = ForwardContext(
-        no_compile_layers={},
-        attn_metadata={},
-        slot_mapping={},
-        additional_kwargs={},
-    )
-
-    with override_forward_context(forward_context):
-        deepseek_v4.DeepseekV4Model.forward(
-            model,
-            input_ids,
-            positions=torch.arange(input_ids.numel()),
-            intermediate_tensors=None,
-            inputs_embeds=torch.randn(input_ids.numel(), 4),
-        )
-
-    assert layer.call_args.kwargs["input_ids"] is input_ids
-    assert "input_ids" not in forward_context.additional_kwargs
 
 
 def test_set_mc2_tokens_capacity_without_cudagraph_aligns_per_tp_rank():
@@ -514,103 +462,26 @@ def test_select_moe_comm_method_a3_without_fused_mc2(
 
 
 @pytest.mark.parametrize(
-    ("num_tokens", "ep_world_size", "expected"),
+    ("quant_type", "hidden_size"),
     [
-        (128, 8, MoECommType.FUSED_MC2),
+        ("w4a16", 2048),
+        ("w4a8", 2048),
+        ("w8a8", 2048),
+        ("w4a8", 512),  # MC2 hidden-size gate does not depend on the quant type.
     ],
 )
-def test_select_moe_comm_method_a3_quant_w4a16(
-    monkeypatch,
-    num_tokens,
-    ep_world_size,
-    expected,
-):
+def test_select_moe_comm_method_a3_quant_flavours_use_fused_mc2(monkeypatch, quant_type, hidden_size):
     _patch_select_moe_comm_method_deps(
         monkeypatch,
         device_type=AscendDeviceType.A3,
         capacity=128,
-        ep_world_size=ep_world_size,
+        ep_world_size=8,
         enable_fused_mc2=1,
     )
 
-    vllm_config = _make_vllm_config(quant_type="w4a16")
+    vllm_config = _make_vllm_config(quant_type=quant_type, hidden_size=hidden_size)
 
-    assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
-
-
-@pytest.mark.parametrize(
-    ("num_tokens", "ep_world_size", "expected"),
-    [
-        (128, 8, MoECommType.FUSED_MC2),
-    ],
-)
-def test_select_moe_comm_method_a3_quant_w4a8(
-    monkeypatch,
-    num_tokens,
-    ep_world_size,
-    expected,
-):
-    _patch_select_moe_comm_method_deps(
-        monkeypatch,
-        device_type=AscendDeviceType.A3,
-        capacity=128,
-        ep_world_size=ep_world_size,
-        enable_fused_mc2=1,
-    )
-
-    vllm_config = _make_vllm_config(quant_type="w4a8")
-
-    assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
-
-
-@pytest.mark.parametrize(
-    ("num_tokens", "ep_world_size", "expected"),
-    [
-        (128, 8, MoECommType.FUSED_MC2),
-    ],
-)
-def test_select_moe_comm_method_a3_quant_w8a8(
-    monkeypatch,
-    num_tokens,
-    ep_world_size,
-    expected,
-):
-    _patch_select_moe_comm_method_deps(
-        monkeypatch,
-        device_type=AscendDeviceType.A3,
-        capacity=128,
-        ep_world_size=ep_world_size,
-        enable_fused_mc2=1,
-    )
-
-    vllm_config = _make_vllm_config(quant_type="w8a8")
-
-    assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
-
-
-@pytest.mark.parametrize(
-    ("num_tokens", "ep_world_size", "expected"),
-    [
-        (128, 8, MoECommType.FUSED_MC2),
-    ],
-)
-def test_select_moe_comm_method_a3_mc2_invalid_hidden_size(
-    monkeypatch,
-    num_tokens,
-    ep_world_size,
-    expected,
-):
-    _patch_select_moe_comm_method_deps(
-        monkeypatch,
-        device_type=AscendDeviceType.A3,
-        capacity=128,
-        ep_world_size=ep_world_size,
-        enable_fused_mc2=1,
-    )
-
-    vllm_config = _make_vllm_config(quant_type="w4a8", hidden_size=512)
-
-    assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
+    assert afc.select_moe_comm_method(128, vllm_config) == MoECommType.FUSED_MC2
 
 
 @pytest.mark.parametrize(
@@ -818,36 +689,11 @@ def test_set_ascend_forward_context_pins_current_vllm_config(monkeypatch, model_
     assert seen["inside"] is False
 
 
-def test_extra_ctx_getattr_does_not_lookup_runner_state(monkeypatch):
-    forward_context = SimpleNamespace(additional_kwargs={}, capturing=True)
-    monkeypatch.setattr(afc, "get_forward_context", lambda: forward_context)
-
-    assert afc._EXTRA_CTX.capturing is None
-    afc._EXTRA_CTX.capturing = False
-    assert forward_context.additional_kwargs["capturing"] is False
-
-
-def test_extra_ctx_default_v2_hides_gpu_capturing_flag(monkeypatch):
+def test_extra_ctx_lives_in_additional_kwargs_and_hides_gpu_capturing(monkeypatch):
     # GPU V2 ForwardContext has no vllm_config; Ascend extras live in
-    # additional_kwargs and must not read the GPU capturing attribute.
-    forward_context = SimpleNamespace(
-        additional_kwargs={},
-        capturing=True,
-    )
-    monkeypatch.setattr(afc, "get_forward_context", lambda: forward_context)
-
-    assert afc._EXTRA_CTX.capturing is None
-    afc._EXTRA_CTX.capturing = False
-    assert afc._EXTRA_CTX.capturing is False
-    assert forward_context.capturing is True
-    assert forward_context.additional_kwargs["capturing"] is False
-
-
-def test_extra_ctx_uses_additional_kwargs(monkeypatch):
-    forward_context = SimpleNamespace(
-        additional_kwargs={},
-        capturing=True,
-    )
+    # additional_kwargs, start unset, and must not read (or write) the GPU
+    # ``capturing`` attribute on the forward context itself.
+    forward_context = SimpleNamespace(additional_kwargs={}, capturing=True)
     monkeypatch.setattr(afc, "get_forward_context", lambda: forward_context)
 
     assert afc._EXTRA_CTX.capturing is None

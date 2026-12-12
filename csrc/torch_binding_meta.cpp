@@ -6,6 +6,8 @@
 #include <torch_npu/csrc/npu/Module.h>
 #include "acl/acl_base_rt.h"
 #include "utils.h"
+#include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_meta.h"
+#include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_meta.h"
 
 /*
  * How to write a meta implementation for a custom operator (meta kernel):
@@ -1398,6 +1400,32 @@ at::Tensor chunk_fwd_o_vllm_meta(
     return o;
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> chunk_gated_delta_rule_compute_wy_meta(
+    const at::Tensor & q,
+    const at::Tensor & k,
+    const at::Tensor & v,
+    const at::Tensor & g,
+    const at::Tensor & beta,
+    c10::optional<int64_t> chunk_size)
+{
+    (void)k;
+    (void)beta;
+    (void)chunk_size;
+    const c10::SymInt B = q.sym_size(0);
+    const c10::SymInt T = q.sym_size(1);
+    const c10::SymInt Hk = q.sym_size(2);
+    const c10::SymInt K = q.sym_size(3);
+    const c10::SymInt Hv = v.sym_size(2);
+    const c10::SymInt V = v.sym_size(3);
+
+    at::Tensor q_kernel = at::empty_symint(c10::SymDimVector{B, Hk, T, K}, q.options());
+    at::Tensor k_kernel = at::empty_symint(c10::SymDimVector{B, Hk, T, K}, q.options());
+    at::Tensor w_kernel = at::empty_symint(c10::SymDimVector{B, Hv, T, K}, q.options());
+    at::Tensor u_kernel = at::empty_symint(c10::SymDimVector{B, Hv, T, V}, v.options());
+    at::Tensor g_kernel = at::empty_symint(c10::SymDimVector{B, Hv, T}, g.options().dtype(at::kFloat));
+    return std::make_tuple(q_kernel, k_kernel, w_kernel, u_kernel, g_kernel);
+}
+
 std::tuple<at::Tensor, at::Tensor> dequant_situ_quant_meta(
     const at::Tensor& x,
     const c10::optional<at::Tensor>& weight_scale,
@@ -1638,6 +1666,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("chunk_gated_delta_rule_fwd_h_vllm", &vllm_ascend::meta::chunk_gated_delta_rule_fwd_h_vllm_meta);
     // chunk_fwd_o_vllm
     ops.impl("chunk_fwd_o_vllm", &vllm_ascend::meta::chunk_fwd_o_vllm_meta);
+    // chunk_gated_delta_rule_compute_wy
+    ops.impl("chunk_gated_delta_rule_compute_wy", &vllm_ascend::meta::chunk_gated_delta_rule_compute_wy_meta);
 #ifdef VLLM_ENABLE_LORA_DIRECT_KERNELS
     // Bgmv expand
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
@@ -1689,6 +1719,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("grouped_matmul_swiglu_quant_v2", &vllm_ascend::meta::grouped_matmul_swiglu_quant_v2_meta);
     // Kimi K3 attention residual
     ops.impl("attn_res_fwd", &vllm_ascend::meta::attn_res_fwd_meta);
+    ops.impl("causal_conv1d_update_packed_qkv_beta",
+             &vllm_ascend::meta::causal_conv1d_update_packed_qkv_beta_meta);
+    ops.impl("attn_res_fwd_with_expert_add", &vllm_ascend::meta::attn_res_fwd_with_expert_add_meta);
     // Sparse flash attention
     ops.impl("npu_sparse_flash_attention", &vllm_ascend::meta::npu_sparse_flash_attention_meta);
     ops.impl("npu_generic_block_sparse_attention_metadata",

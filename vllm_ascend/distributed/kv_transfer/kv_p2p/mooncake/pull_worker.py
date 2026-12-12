@@ -51,6 +51,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
+    align_swa_blocks,
     ensure_zmq_recv,
     ensure_zmq_send,
     worker_rank_to_dcp_rank,
@@ -838,6 +839,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         remote_metadata.cp_kv_cache_interleave_size,
                         local_dcp_size,
                         remote_metadata.indexer_replication_sizes[remote_layer_index],
+                        include_last_prompt_token=self.kv_cache_config.kv_cache_groups[group_index].host_resident,
                     )
                     request_block_ids_by_spec[cache_key] = transfer_block_ids
 
@@ -887,6 +889,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_interleave_size: int,
         local_dcp_size: int | None = None,
         remote_indexer_replication_size: int = 1,
+        *,
+        include_last_prompt_token: bool = False,
     ) -> list[tuple[int, list[int], list[int]]]:
         """Pair remote TP ranks with local and remote kernel block IDs."""
         if local_dcp_size is None:
@@ -921,19 +925,33 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     f"remote={len(remote_kernel_block_ids)}"
                 )
         elif isinstance(spec, SlidingWindowSpec):
-            assert local_block_size == remote_block_size, "Mooncake SWA requires the same P/D logical block size."
             local_unhashed_start_idx = len(local_full_group_block_ids) - len(local_group_block_ids)
             # P publishes a window-sized suffix. Recover its logical position
             # before intersecting it with D's unhashed suffix; prefix hits and
             # different windows in a uniform group need not start together.
             remote_start_idx = max(0, cdiv(remote_num_prompt_tokens, remote_block_size) - len(remote_group_block_ids))
-            start_idx = max(local_unhashed_start_idx, remote_start_idx)
-            local_kernel_block_ids = self._expand_block_ids(
-                local_group_block_ids[start_idx - local_unhashed_start_idx :], local_block_size_scale
-            )
-            remote_kernel_block_ids = self._expand_block_ids(
-                remote_group_block_ids[start_idx - remote_start_idx :], remote_block_size_scale
-            )
+            if local_block_size == remote_block_size:
+                start_idx = max(local_unhashed_start_idx, remote_start_idx)
+                local_kernel_block_ids = self._expand_block_ids(
+                    local_group_block_ids[start_idx - local_unhashed_start_idx :], local_block_size_scale
+                )
+                remote_kernel_block_ids = self._expand_block_ids(
+                    remote_group_block_ids[start_idx - remote_start_idx :], remote_block_size_scale
+                )
+            else:
+                local_ids, remote_ids = align_swa_blocks(
+                    local_group_block_ids,
+                    remote_group_block_ids,
+                    local_unhashed_start_idx,
+                    remote_start_idx,
+                    local_block_size,
+                    remote_block_size,
+                    local_block_size_scale,
+                    remote_block_size_scale,
+                    num_computed_tokens,
+                    remote_num_prompt_tokens,
+                )
+                local_kernel_block_ids, remote_kernel_block_ids = local_ids.tolist(), remote_ids.tolist()
         elif full_attention:
             if is_dcp_transfer:
                 local_kernel_block_size = local_block_size // local_block_size_scale
@@ -968,7 +986,19 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                             f"interleave={interleave}, page_size={page_size}"
                         )
 
-                end_token = min(local_num_prompt_tokens - 1, remote_num_prompt_tokens)
+                # A hacky optimization: skip the last prompt token by default
+                # since Decode replays it in disaggregated P/D, avoiding the
+                # tail block transfer when it holds only that token. However,
+                # this optimization is disallowed in two cases:
+                # 1) Prefill already truncated the last token (need_truncate=True,
+                #    remote_num_prompt_tokens < local_num_prompt_tokens), so
+                #    all remote tokens are required.
+                # 2) Decode consumers like HiSparse Host Source must restore all
+                #    blocks, including the tail block (include_last_prompt_token=True).
+                end_token = min(
+                    local_num_prompt_tokens if include_last_prompt_token else local_num_prompt_tokens - 1,
+                    remote_num_prompt_tokens,
+                )
                 if end_token <= num_computed_tokens:
                     return []
                 start_token = num_computed_tokens // kernel_block_size * kernel_block_size

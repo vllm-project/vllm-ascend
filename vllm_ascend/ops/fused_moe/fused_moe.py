@@ -30,6 +30,7 @@ from vllm.distributed import (
 from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
+from vllm.model_executor.layers.fused_moe.router.zero_expert_router import ZeroExpertRouter
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack, get_layer_from_name
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -139,6 +140,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # overrides it with the mode resolved from the compilation config.
     _plain_tail_add: bool = False
     _explicit_muls_add: bool = False
+    # The value the router's gating kernel was constructed with; ``None`` when
+    # the router does not take a routed_scaling_factor at all.
+    _router_routed_scaling_factor: float | None = None
 
     def __init__(
         self,
@@ -191,6 +195,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
 
         self.quant_type = routed_experts.quant_type
         self.routed_experts.router = router
+        # The gating kernel takes routed_scaling_factor as an argument, so a
+        # factor owned by the runner can be applied inside the kernel instead
+        # of by a separate multiply on topk_weights (see forward). Snapshot
+        # the construction-time value so the hand-off never accumulates.
+        self._router_routed_scaling_factor = getattr(router, "routed_scaling_factor", None)
 
         self.moe_config.tp_group = get_tp_group()
         self.moe_config.dp_group = get_dp_group()
@@ -276,7 +285,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         *,
         prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
         image_token_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        can_defer_add: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Mirror of upstream ``MoERunner.forward`` (this class is instantiated
         through the OOT PluggableLayer dispatch of ``MoERunner``).
 
@@ -287,10 +297,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         form; see that method for the details. Every other step, including the
         runtime-aware reduction hooks (#16550), is inherited unchanged.
 
-        Future plan: once the aclnnAdd_AddAiCore_Add kernel is available via
-        the superkernel integration, the graph modes can use the plain add too
-        and this override can be dropped entirely.
+        With ``can_defer_add``, a caller that can consume both outputs may
+        receive ``(shared, routed)`` instead. The pair must be ready to add
+        and match the original input's shape and dtype with contiguous layout.
+        Callers must also handle the combined tensor when deferral is unsafe.
         """
+        defer_add_input = hidden_states if can_defer_add else None
         # Apply transform for routed experts (e.g., latent projection for
         # latent MoE). When the caller pre-applies the routed input transform
         # outside the runner (e.g. to overlap it on a separate stream), it
@@ -300,16 +312,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         raw_latent_input = shared_experts_input is None and self._use_latent_moe_overlap()
         if shared_experts_input is None and not raw_latent_input:
             hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
-
-        if self._megamoe_shared_expert_fused:
-            # The runner owns the effective routed_scaling_factor (with
-            # apply_routed_scale_to_output=True the router and the
-            # routed-experts layer both hold 1.0). MegaMoe combines routed +
-            # shared inside the operator, so the factor must be folded into
-            # the topk weights by the comm implementation; plumb it down
-            # through the routed-experts layer, which is the only module the
-            # comm implementation sees.
-            self.routed_experts.ascend_megamoe_fold_scale = self.routed_scaling_factor
 
         if raw_latent_input:
             # Keep the projection and its stream events inside the same opaque
@@ -392,14 +394,37 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # See note above re: the two all-reduce points.
         shared_output = self._maybe_reduce_shared_expert_output(shared_output, fused_output_is_reduced)
 
-        result = self._maybe_fused_muls_add(shared_output, fused_output)
+        # The caller may replace the tail add only when there is no work
+        # that must consume the combined expert result here.
+        if defer_add_input is not None and (
+            not self._plain_tail_add
+            or self._needs_final_output_reduction()
+            or isinstance(self.router, ZeroExpertRouter)
+            or (og_hidden_dim_post_xform is not None and 0 < og_hidden_dim_post_xform < defer_add_input.shape[-1])
+        ):
+            defer_add_input = None
+
+        result = self._maybe_fused_muls_add(shared_output, fused_output, defer_add_input=defer_add_input)
+        if isinstance(result, tuple):
+            return result
 
         result = self._maybe_reduce_final_output(result, og_hidden_dim_post_xform, fused_output_is_reduced)
 
         return self._maybe_add_zero_expert_output(result)
 
-    def _maybe_fused_muls_add(self, shared_output: torch.Tensor | None, fused_output: torch.Tensor) -> torch.Tensor:
+    def _maybe_fused_muls_add(
+        self,
+        shared_output: torch.Tensor | None,
+        fused_output: torch.Tensor,
+        *,
+        defer_add_input: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Combine expert outputs, using fused scale/add where supported."""
+        # When MegaMoe fused the shared expert, the factor was already handed
+        # to the gating kernel by ``_sync_router_routed_scaling_factor`` and
+        # applied to the topk weights, so its output already is the final MoE
+        # result; scaling here would wrongly scale the shared-expert
+        # contribution too.
         if not self._megamoe_shared_expert_fused:
             # FP16 must use the existing overflow-safe scaling of the shared output.
             if (
@@ -416,6 +441,15 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             result = self.apply_routed_output_transform(fused_output, residual=shared_output)
         else:
             fused_output = self.apply_routed_output_transform(fused_output)
+            if (
+                defer_add_input is not None
+                and shared_output is not None
+                and shared_output.dtype == fused_output.dtype == defer_add_input.dtype
+                and shared_output.shape == fused_output.shape == defer_add_input.shape
+                and shared_output.is_contiguous()
+                and fused_output.is_contiguous()
+            ):
+                return shared_output, fused_output
             result = (
                 fused_output
                 if shared_output is None
@@ -423,6 +457,39 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             )
 
         return result
+
+    def _sync_router_routed_scaling_factor(self, megamoe_shared_fused: bool) -> None:
+        """Point the router at the routed_scaling_factor this step must apply.
+
+        The gating kernel accepts the factor as an argument, so a scale owned
+        by the runner can be applied inside the kernel instead of by a
+        standalone multiply on ``topk_weights``. That is what MegaMoe needs:
+        it combines routed and shared inside the operator, so the factor has
+        to be on the topk weights before the call and must not be applied to
+        the operator output.
+
+        Exactly one of the router and the runner holds the factor (the other
+        is 1.0), so the product below keeps the total scale unchanged for
+        every ``routed_scale_mode``. The value is recomputed from the
+        construction-time snapshot on every step, so a runtime fallback out of
+        shared fusion restores the router instead of double-scaling.
+        """
+        base = self._router_routed_scaling_factor
+        if base is None:
+            # The router has no gating-kernel scale; the comm-layer fold keeps
+            # handling the factor (see ``ascend_megamoe_fold_scale``).
+            if megamoe_shared_fused:
+                self.routed_experts.ascend_megamoe_fold_scale = self.routed_scaling_factor
+            return
+        if megamoe_shared_fused:
+            # The gating kernel now applies the factor, so there is nothing
+            # left for the comm layer to fold into the topk weights.
+            self.routed_experts.ascend_megamoe_fold_scale = 1.0
+            effective = base * self.routed_scaling_factor
+        else:
+            effective = base
+        if self.router.routed_scaling_factor != effective:
+            self.router.routed_scaling_factor = effective
 
     def _combine_shared_and_routed_output(
         self,
@@ -597,20 +664,21 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             return fused_output, True
         return fused_output, fused_output_is_reduced
 
+    def _needs_final_output_reduction(self) -> bool:
+        # Keep this policy static across graph capture and replay.
+        return (
+            not self.moe_config.is_sequence_parallel
+            and not self._should_reduce_routed_before_combine()
+            and self.moe_config.tp_group.world_size > 1
+        )
+
     def _maybe_reduce_final_output(  # type: ignore[misc]
         self,
         states: torch.Tensor,
         trunc_size: int | None,
         output_is_reduced: bool | None = None,
     ) -> torch.Tensor:
-        # Do not branch on output_is_reduced: it can describe the tracing
-        # batch rather than the batch replaying this graph. Early reduction
-        # and sequence parallelism are static properties of the layer.
-        if (
-            not self.moe_config.is_sequence_parallel
-            and not self._should_reduce_routed_before_combine()
-            and self.moe_config.tp_group.world_size > 1
-        ):
+        if self._needs_final_output_reduction():
             torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(states, self.layer_name)
         if trunc_size is not None and trunc_size > 0:
             return states[..., :trunc_size]
@@ -770,6 +838,13 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         image_token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         multistream_overlap = getattr(self.ascend_shared_experts, "multistream_overlap", False)
+        # Runs inside the ``moe_forward`` / ``ascend_moe_forward_shared_sp``
+        # custom op, i.e. at runtime outside the compiled graph. Hand the scale
+        # to the router here instead of in ``forward``: a write in ``forward``
+        # is a Dynamo side effect applied after the graph runs, while the
+        # router reads the value inside the op, so the first call after a
+        # state change would still route with the previous step's factor.
+        self._sync_router_routed_scaling_factor(self._megamoe_shared_expert_fused)
         with self._sequence_parallel_context(), super_kernel_scope(None, enabled=multistream_overlap):
             latent_width = None
             if shared_experts_input is None and self._use_latent_moe_overlap():
