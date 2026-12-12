@@ -1,0 +1,17 @@
+pr: 23771
+entries:
+  - category: performance
+    text: >-
+      Eliminated redundant `z` reshape-copy materialization in `AscendRMSNormGated`
+      (`vllm_ascend/attention/gdn.py` and `vllm_ascend/ops/triton/layernorm_gated.py`)
+      by consuming non-contiguous 3-D gating views `(T, H, D)` zero-copy via
+      `(stride_z_row, stride_z_head)` and adding wave-aware vector-core tiling for
+      single-group norms (1.1x–2.0x faster on packed-split GDN shapes and up to 5.1x
+      faster on transposed 3-D `z` views on Ascend 910B2C).
+    hardware: [A2, A3]
+  - category: bugfix
+    text: >-
+      Bounded `BLOCK_M` in `layer_norm_fwd_npu` to an 8192-element (32 KiB fp32 tile)
+      UB budget so wide normalization groups (`D >= 512`) compile cleanly on Atlas A2/A3
+      without Unified Buffer overflow errors.
+    hardware: [A2, A3]

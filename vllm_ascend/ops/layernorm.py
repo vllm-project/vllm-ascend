@@ -152,9 +152,23 @@ class LayerNormFn(torch.autograd.Function):
             x = x.contiguous()
         if z is not None:
             assert z.shape == x_shape_og
-            z = z.reshape(-1, z.shape[-1])
-            if z.stride(-1) != 1:
-                z = z.contiguous()
+            # Preserve non-contiguous 3-D gating views [T, H, D] with unit last
+            # stride and non-negative outer/head strides (e.g. packed qkvz split
+            # slices or [H, T, D].transpose(0, 1)) so layer_norm_fwd_npu indexes
+            # them via (stride_z_row, stride_z_head) without copying. All other
+            # ranks, contiguous views, negative strides, or stride(-1) != 1 fall
+            # back to 2-D flattening (and .contiguous() when stride(-1) != 1).
+            if not (
+                z.ndim == 3
+                and not z.is_contiguous()
+                and z.shape[1] > 0
+                and z.stride(-1) == 1
+                and z.stride(0) >= 0
+                and z.stride(1) >= 0
+            ):
+                z = z.reshape(-1, z.shape[-1])
+                if z.stride(-1) != 1:
+                    z = z.contiguous()
         weight = weight.contiguous()
         if bias is not None:
             bias = bias.contiguous()
