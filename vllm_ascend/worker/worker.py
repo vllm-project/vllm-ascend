@@ -835,7 +835,9 @@ class NPUWorker(GPUWorker):
             # Explicit and startup-plan budgets are physical bytes too. Apply
             # the same private multi-group allocation correction as profiling
             # before the offload and KVPP budget conversions.
-            kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(kv_cache_memory_bytes)
+            kv_cache_memory_bytes = self._reserve_kv_cache_memory(
+                self._scale_kv_cache_memory_for_multi_group(kv_cache_memory_bytes)
+            )
             return self._apply_kvpp_memory_budget(
                 self._apply_kv_offload_decode_memory_constraints(kv_cache_memory_bytes)
             )
@@ -884,8 +886,8 @@ class NPUWorker(GPUWorker):
             "isolate vLLM in its own container."
         )
         self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
-        self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
-            self.available_kv_cache_memory_bytes,
+        self.available_kv_cache_memory_bytes = self._reserve_kv_cache_memory(
+            self._scale_kv_cache_memory_for_multi_group(self.available_kv_cache_memory_bytes)
         )
 
         logger.debug(profile_result)
@@ -896,6 +898,20 @@ class NPUWorker(GPUWorker):
             self.available_kv_cache_memory_bytes
         )
         return self._apply_kvpp_memory_budget(self.available_kv_cache_memory_bytes)
+
+    def _reserve_kv_cache_memory(self, available_memory: int) -> int:
+        """Let a loaded speculator reserve its auxiliary KV storage before planning blocks."""
+        speculator = getattr(getattr(self, "model_runner", None), "speculator", None)
+        reserve = getattr(type(speculator), "reserve_kv_cache_memory", None)
+        if callable(reserve):
+
+            def get_groups():
+                get_configs = getattr(self, "get_kv_cache_layer_configs", self.get_kv_cache_spec)
+                configs = get_configs()
+                return get_kv_cache_groups(self.vllm_config, configs) if configs else []
+
+            return reserve(speculator, available_memory, get_groups)
+        return available_memory
 
     def _scale_kv_cache_memory_for_multi_group(self, available_memory: int) -> int:
         """Scale the KV cache budget for vllm main's multi-group layout.

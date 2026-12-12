@@ -37,6 +37,33 @@ def _config():
     )
 
 
+@pytest.mark.parametrize("speculator_kind", ["none", "ordinary", "reserving"])
+@pytest.mark.parametrize("layer_configs", [False, True])
+def test_auxiliary_kv_budget_hook_is_optional(monkeypatch, speculator_kind, layer_configs):
+    worker = SimpleNamespace(vllm_config=object(), get_kv_cache_spec=Mock(return_value={"layer": "legacy-spec"}))
+    seen = []
+
+    class Speculator:
+        def reserve_kv_cache_memory(self, available, get_groups):
+            seen.append((available, get_groups()))
+            return available - 16
+
+    variants = {"none": None, "ordinary": object(), "reserving": Speculator()}
+    worker.model_runner = SimpleNamespace(speculator=variants[speculator_kind])
+    getter = Mock(return_value={"layer": "config"}) if layer_configs else worker.get_kv_cache_spec
+    if layer_configs:
+        worker.get_kv_cache_layer_configs = getter
+    groups = Mock(return_value=["group"])
+    monkeypatch.setattr(worker_module, "get_kv_cache_groups", groups)
+    reserving = speculator_kind == "reserving"
+    assert worker_module.NPUWorker._reserve_kv_cache_memory(worker, 128) == (112 if reserving else 128)
+    assert seen == ([(128, ["group"])] if reserving else [])
+    assert getter.call_count == int(reserving)
+    assert groups.call_count == int(reserving)
+    if reserving:
+        assert groups.call_args.args[1] == {"layer": "config" if layer_configs else "legacy-spec"}
+
+
 def _cache_config(sliding_groups=5, dtype=torch.bfloat16):
     # Different head dimensions and block sizes, but equal physical pages.
     full = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=dtype)
@@ -105,7 +132,7 @@ def test_budget_tracks_physical_shared_allocation(monkeypatch, sliding_groups, s
 @pytest.mark.parametrize("budget_source", ["profiled", "explicit", "startup_plan"])
 @pytest.mark.parametrize(
     "model_type,sliding_groups",
-    [("gemma3_text", 5), ("gemma4_text", 5), ("step3p5", 5), ("step3p7", 5), ("gemma3_text", 0)],
+    [("gemma3_text", 5), ("gemma4_text", 5), ("step3p5", 5), ("step3p7", 5), ("gemma3_text", 0), ("hy4_flash", 0)],
 )
 def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_source, model_type, sliding_groups):
     config = _config()
@@ -130,6 +157,14 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
         use_sparse=False,
         use_compress=False,
     )
+    if model_type == "hy4_flash":
+
+        class ReservingSpeculator:
+            def reserve_kv_cache_memory(self, size, get_groups):
+                assert get_groups() == cache.kv_cache_groups
+                return size - 16
+
+        worker.model_runner.speculator = ReservingSpeculator()
     worker._kvpp_cache_allocation_plan = None
     worker._apply_kv_offload_decode_memory_constraints = Mock(side_effect=lambda size: size)
     profile = SimpleNamespace(
@@ -156,6 +191,8 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
 
     shares_pool = model_type in ("step3p5", "step3p7", "gemma4_text")
     expected = available if shares_pool else available // (sliding_groups + 1)
+    if model_type == "hy4_flash":
+        expected -= 16
     assert result == expected
     assert worker.available_kv_cache_memory_bytes == expected
     worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected)
