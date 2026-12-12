@@ -26,7 +26,6 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise as protocol
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVTransferThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import _LayerRevokeTask
@@ -166,8 +165,6 @@ class TestMooncakePipeline(unittest.TestCase):
         worker.start_load_kv(meta)
         for _ in range(worker.num_layers):
             worker.wait_for_layer_load()
-            with attention_transfer_window():
-                pass
             if request.can_save:
                 worker.save_kv_layer(meta)
         worker.wait_for_previous_save()

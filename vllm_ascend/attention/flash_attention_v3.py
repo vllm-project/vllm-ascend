@@ -26,9 +26,13 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, KVCacheRuntimeShapes, notify_kv_cache_written
+from vllm_ascend.attention.utils import (
+    AscendCommonAttentionMetadata,
+    KVCacheRuntimeShapes,
+    notify_kv_cache_written,
+    submit_early_tail_save,
+)
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
 
 def _get_window_size(sliding_window: int | None, causal: bool) -> tuple[int, int]:
@@ -474,21 +478,21 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         if self.use_hnd_kv_cache:
             k_cache = k_cache.transpose(1, 2)
             v_cache = v_cache.transpose(1, 2)
-        with attention_transfer_window():
-            result = flash_attn_with_kvcache(
-                query,
-                k_cache,
-                v_cache,
-                cache_seqlens=attn_metadata.seq_lens,
-                page_table=attn_metadata.block_tables,
-                cu_seqlens_q=attn_metadata.query_start_loc,
-                max_seqlen_q=attn_metadata.max_query_len,
-                softmax_scale=self.scale,
-                causal=attn_metadata.causal,
-                window_size=_get_window_size(self.sliding_window, attn_metadata.causal),
-                softcap=self.logits_soft_cap,
-                scheduler_metadata=attn_metadata.scheduler_metadata[scheduler_key],
-                num_splits=0,
-            )
-            output.copy_(result)
+        submit_early_tail_save()
+        result = flash_attn_with_kvcache(
+            query,
+            k_cache,
+            v_cache,
+            cache_seqlens=attn_metadata.seq_lens,
+            page_table=attn_metadata.block_tables,
+            cu_seqlens_q=attn_metadata.query_start_loc,
+            max_seqlen_q=attn_metadata.max_query_len,
+            softmax_scale=self.scale,
+            causal=attn_metadata.causal,
+            window_size=_get_window_size(self.sliding_window, attn_metadata.causal),
+            softcap=self.logits_soft_cap,
+            scheduler_metadata=attn_metadata.scheduler_metadata[scheduler_key],
+            num_splits=0,
+        )
+        output.copy_(result)
         return output

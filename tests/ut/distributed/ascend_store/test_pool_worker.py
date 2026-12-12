@@ -49,11 +49,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_conne
     create_kv_pool_scheduler,
     create_kv_pool_worker,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
-    attention_transfer_window,
-    record_attention_load_kv,
-    reset_attention_load_gate,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.draft_host_mirror import (
     HiSparseDraftHostMirrorSaveHook,
@@ -67,6 +62,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     KVCacheStoreLayerSendingThread,
     LayerBatchBuilder,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.load_completion import LayerLoadCompletion
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBatchReqMeta,
     LayerBlockRange,
@@ -245,7 +241,13 @@ def make_worker(
 
         with patch.object(torch.distributed, "all_gather_object", side_effect=gather_groups):
             return create_kv_pool_worker(config, use_layerwise=use_layerwise, kv_cache_config=kv_cache_config)
-    return create_kv_pool_worker(config, use_layerwise=use_layerwise, kv_cache_config=kv_cache_config)
+    worker = create_kv_pool_worker(config, use_layerwise=use_layerwise, kv_cache_config=kv_cache_config)
+    if use_layerwise:
+        load_done_stream = MagicMock()
+        worker._layer_load_completions = {
+            layer: LayerLoadCompletion(MagicMock(), load_done_stream) for layer in range(worker.num_layers)
+        }
+    return worker
 
 
 @pytest.mark.parametrize("retention_interval", [None, 0, 4096])
@@ -932,8 +934,6 @@ class TestDFlashLayerwiseKV(unittest.TestCase):
         self.assertEqual(worker.num_layers, 4)
         self.assertTrue(worker._dspark_draft_layer_names)
         self.assertEqual(worker.num_kv_cache_groups, 1)
-        worker.vllm_config.model_config.enforce_eager = True
-        self.assertTrue(worker._can_use_npu_load_wait())
 
 
 class TestLayerwiseAttentionSave(unittest.TestCase):
@@ -988,18 +988,12 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
                 with (
                     patch.object(torch.npu, "Event"),
                     patch.object(torch.npu, "current_stream"),
-                    patch(
-                        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.reset_attention_load_gate",
-                        reset_attention_load_gate,
-                    ),
                 ):
                     worker.wait_for_layer_load()
-                    record_attention_load_kv()
                     save_event.record.assert_not_called()
                     worker.kv_send_thread.add_request.assert_not_called()
                     if enters_window:
-                        with attention_transfer_window():
-                            worker.kv_send_thread.add_request.assert_not_called()
+                        worker.kv_send_thread.add_request.assert_not_called()
                     worker.save_kv_layer(AscendConnectorMetadata(set()))
 
                 save_event.record.assert_called_once()
@@ -1361,9 +1355,13 @@ class TestKVPPPoolWorker(unittest.TestCase):
         worker.layer_load_finished_events = [threading.Event(), threading.Event()]
         worker.layer_load_finished_events[0].set()
         worker.current_layer = 0
-        worker.kv_recv_thread = MagicMock()
+        worker.kv_recv_thread = MagicMock(
+            spec=KVCacheStoreLayerRecvingThread, request_queue=queue.Queue(), load_disabled=threading.Event()
+        )
         worker.external_slot_release_waiter = None
         worker._submit_ready_layer_loads = MagicMock()
+        worker._layer_load_completions[0].prepare()
+        worker._layer_load_completions[0].record()
         worker._data_plane.finish_sessions = MagicMock()
         worker.wait_for_layer_load()
         # Both observers can see the same completion, in either order.
@@ -1376,6 +1374,7 @@ class TestKVPPPoolWorker(unittest.TestCase):
         worker.current_layer = 1
         worker._current_layerwise_last_chunk_req_ids = {"loaded-request"}
         worker.wait_for_layer_load()
+        worker._finish_npu_layer_loads()
         worker.kv_recv_thread.set_finished_request.assert_called_once_with("loaded-request")
         worker.process_layer_data = MagicMock()
         worker.prepare_layerwise_step(AscendConnectorMetadata(preempted_req_ids=set()))
@@ -1713,7 +1712,7 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         worker.num_layers = 1
         worker.layer_load_tasks = [[]]
         worker.prefetch_layer_map = {}
-        worker.layer_load_finished_events = [threading.Event()]
+        worker._layer_load_completions = {0: LayerLoadCompletion(MagicMock(), MagicMock())}
         worker.kv_recv_thread = MagicMock()
         worker.external_slot_release_waiter = MagicMock()
         with patch.object(worker, "_submit_ready_layer_loads"):
@@ -3322,10 +3321,11 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         # forwards must not submit the same physical layer again.
         worker = make_worker(self, use_layerwise=True, num_layers=3)
         worker.layer_save_finished_events = [threading.Event() for _ in range(worker.num_layers)]
-        worker.layer_load_finished_events = [threading.Event() for _ in range(worker.num_layers)]
         worker.sync_save_events = [MagicMock() for _ in range(worker.num_layers)]
         worker.kv_send_thread = MagicMock(request_queue=queue.Queue())
-        worker.kv_recv_thread = MagicMock()
+        worker.kv_recv_thread = MagicMock(
+            spec=KVCacheStoreLayerRecvingThread, request_queue=queue.Queue(), load_disabled=threading.Event()
+        )
         worker.prefetch_layer_map = {}
         worker.use_block_key_layerwise = False
         worker.block_key_hybrid = False
@@ -3344,9 +3344,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             event.set()
 
         worker.kv_send_thread.add_request.side_effect = send
-        worker.kv_recv_thread.add_request.side_effect = lambda task: worker.layer_load_finished_events[
-            task.layer_id
-        ].set()
+        worker.kv_recv_thread.add_request.side_effect = lambda task: task.completion.record()
         connector = AscendStoreConnector.__new__(AscendStoreConnector)
         connector.use_layerwise = True
         connector.kv_role = "kv_producer"

@@ -974,9 +974,6 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             data.compute_boundary.synchronize()
         if not self._wait_for_reuse_saves(data):
             return False
-        if data.load_gate is not None and data.completion is None:
-            if not self._wait_for_event(data.load_gate):
-                return False
         if self.external_slot_release_waiter is not None:
             self.external_slot_release_waiter(data.layer_id)
         loaded = True
@@ -1020,18 +1017,17 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             self.request_queue.task_done()
 
     def _handle_npu_load_request(self, data: LayerLoadTask) -> None:
-        """Complete a layer load without a model-thread completion wait.
+        """Complete a layer load and notify the model thread.
 
-        Independent GVA GET failures use the invalid-block/recompute policy.
+        Independent single-group GVA GET failures use invalid-block/recompute.
         Unexpected GET exceptions are surfaced at the step fence, after
         releasing every queued consumer. Keep this thread alive to service
         their waits. Event protocol errors instead terminate the worker.
-        Range loads, reused buffers, shared sources, recurrent state and draft
-        KV terminate on PUT/GET failure before recording completion.
+        Multi-group and range loads, reused buffers, shared sources, recurrent
+        state and draft KV terminate on failure before recording completion.
         """
         try:
             assert data.completion is not None
-            assert data.load_gate is not None
             try:
                 if data.transfer_tasks and data.transfer_tasks[0].use_key_major_ranges:
                     loaded = self._copy_range_layers(data)
@@ -1065,17 +1061,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 logger.exception("Layerwise GET failed; releasing dense consumers before reporting the step error")
             data.completion.record()
             if self.layer_load_finished_events is not None:
-                # KVPP's prefetch thread observes this independently of the
-                # model stream's device wait and acknowledgement.
                 self.layer_load_finished_events[data.layer_id].set()
-            # ExternalEvent is a reusable signal, not a completion counter.
-            # Do not let the next record overtake this wait's automatic reset.
-            if not self._wait_for_event(data.load_gate):
-                abort_npu_load_protocol("interrupted producer acknowledgement wait")
         except Exception:
-            # In particular, record/acknowledgement failures cannot use the
-            # deferred GET-error path: consumers may already wait on the NPU.
-            abort_npu_load_protocol("producer record/acknowledgement wait")
+            abort_npu_load_protocol("producer record")
         finally:
             self.request_queue.task_done()
 
@@ -1088,7 +1076,6 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         # protocol gate is on; every store call below sits on the Backend ABC.
         transfer_tasks = data.transfer_tasks
         layer_id = data.layer_id
-        load_gate = data.load_gate
         if not self._wait_for_reuse_saves(data):
             return False
 
@@ -1128,12 +1115,6 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             assert self.layer_load_finished_events is None or not self.layer_load_finished_events[layer_id].is_set()
             logger.debug("Layer load event set: layer %d", layer_id)
             return True
-
-        # Completion tasks use their gate after GET, when the compute stream
-        # has consumed the signal. Waiting here would form a circular wait.
-        if load_gate is not None and data.completion is None:
-            if not self._wait_for_event(load_gate):
-                return False
 
         all_req_ids: set[str] = set()
         last_chunk_req_ids: set[str] = set()

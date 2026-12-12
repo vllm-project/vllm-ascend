@@ -6,7 +6,6 @@ import __future__
 
 import ast
 import sys
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -297,11 +296,6 @@ def fa3(monkeypatch):
         "notify_kv_cache_written": Mock(),
     }
 
-    @contextmanager
-    def transfer():
-        yield
-
-    namespace["attention_transfer_window"] = transfer
     names = {
         "_get_window_size",
         "_uses_hnd_kv_cache",
@@ -335,13 +329,6 @@ def test_cache_write_precedes_attention_and_transfer_completion(fa3):
     fa3.DeviceOperator.reshape_and_cache.side_effect = lambda **kw: events.append("cache")
     fa3.notify_kv_cache_written.side_effect = lambda *args: events.append("notify")
 
-    @contextmanager
-    def transfer():
-        events.append("begin")
-        yield
-        events.append("end")
-
-    fa3.attention_transfer_window = transfer
     query = torch.ones(2, 4, 128, dtype=torch.bfloat16)
 
     def record_attention(*args, **kwargs):
@@ -364,7 +351,7 @@ def test_cache_write_precedes_attention_and_transfer_completion(fa3):
     cache = torch.zeros(2, 1, 128, 1, 128, dtype=torch.bfloat16)
     out = torch.empty_like(query)
     assert impl.forward(layer, query, query[:, :1], query[:, :1], cache, metadata, out) is out
-    assert events == ["cache", "notify", "begin", "attention", "end"]
+    assert events == ["cache", "notify", "attention"]
     assert torch.equal(out, query * 2)
     assert fa3.flash_attn_with_kvcache.call_args.kwargs["window_size"] == (7, 7)
     events.clear()

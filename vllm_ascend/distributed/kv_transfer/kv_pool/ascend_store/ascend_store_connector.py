@@ -182,7 +182,6 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("consumer_is_to_load has been replaced by enable_lookup")
         self.use_layerwise = extra_config.get("use_layerwise", False)
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
-        self.supports_attention_prefetch_gate = bool(self.use_layerwise)
         self.backend_name = extra_config.get("backend", "mooncake").lower()
         if has_hisparse_cache_layout(kv_cache_config):
             incompatibilities = []
@@ -488,6 +487,11 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # and for layers whose copy already ran.
         if self._mamba_state is not None:
             self._mamba_state.do_mamba_copy_for_layer(layer_name)
+
+    def submit_early_tail_save(self) -> None:
+        if self.use_layerwise and self.has_connector_metadata():
+            assert self.connector_worker is not None
+            cast(LayerwiseKVPoolWorker, self.connector_worker).submit_early_tail_save()
 
     def prepare_mamba_state_copy(self, mamba_state_or_copy_bufs) -> bool:
         """Take over the mamba align pre-copy for this step.

@@ -1245,8 +1245,6 @@ def test_forward_attention_routes_unified_req_metadata(
     )
     plan.add_dsa_sparse_attn_extra_kwargs.side_effect = add_extra_kwargs
 
-    transfer_window = MagicMock()
-    transfer_window.return_value.__enter__.side_effect = lambda: events.append("record")
     with (
         patch.object(
             DeviceOperator,
@@ -1271,7 +1269,6 @@ def test_forward_attention_routes_unified_req_metadata(
             "vllm_ascend.attention.dsa_v1.wait_for_device_metadata",
             side_effect=lambda *_: events.append("wait"),
         ),
-        patch("vllm_ascend.attention.dsa_v1.attention_transfer_window", transfer_window),
     ):
         layer_metadata = impl._get_layer_metadata(
             "layer",
@@ -1285,7 +1282,7 @@ def test_forward_attention_routes_unified_req_metadata(
         )
 
     assert actual is attention_output
-    assert events == ["wait", "record", "attention"]
+    assert events == ["wait", "attention"]
     mla_call = mla_prolog.call_args
     assert torch.equal(mla_call.args[0], hidden_states)
     assert torch.equal(mla_call.args[1], cos[:3])
@@ -1545,7 +1542,6 @@ def test_forward_attention_sets_compressed_kv_args(
         ) as update_compressed_caches,
         patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan),
         patch("vllm_ascend.attention.dsa_v1.notify_kv_cache_written"),
-        patch("vllm_ascend.attention.dsa_v1.attention_transfer_window"),
     ):
         actual = impl._forward_attention(
             "layer",
@@ -2845,7 +2841,6 @@ def test_forward_empty_rank_still_participates_in_otp_collectives():
         patch("vllm_ascend.attention.dsa_v1.notify_kv_cache_written"),
         patch("vllm_ascend.attention.dsa_v1.get_swa_save_layer_name", return_value=swa_name) as save_name,
         patch("vllm_ascend.attention.dsa_v1.maybe_save_kv_layer_to_connector") as save,
-        patch("vllm_ascend.attention.dsa_v1.attention_transfer_window", return_value=MagicMock()),
     ):
         result = impl.forward(layer_name, torch.zeros((4, 2)), (), {swa_name: layer_metadata.swa}, output)
 

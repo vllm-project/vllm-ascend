@@ -12,7 +12,6 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 # isort: split
 import pytest
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import attention_fence
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import kv_transfer as layerwise_kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import load_completion
@@ -47,7 +46,399 @@ def make_receiver():
     )
 
 
-def make_range_load(receiver, layer_id=0, completion=None, gate=None):
+def make_completions(num_layers):
+    producer_stream = Mock()
+    return {layer: load_completion.LayerLoadCompletion(Mock(), producer_stream) for layer in range(num_layers)}
+
+
+@pytest.mark.parametrize(
+    "enabled,layer,recurrent,tasks,can_put",
+    [
+        (True, 1, False, True, True),
+        (False, 1, False, True, True),
+        (True, 0, False, True, True),
+        (True, 1, True, True, True),
+        (True, 1, False, False, True),
+        (True, 1, False, True, False),
+    ],
+)
+def test_early_tail_save_is_armed_only_for_eligible_layers(enabled, layer, recurrent, tasks, can_put):
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker.__dict__.update(
+        pp_size=1,
+        num_layers=2,
+        current_layer=layer,
+        _enable_early_tail_save=enabled,
+        _early_tail_save_layer=None,
+        can_put=can_put,
+        kv_role="kv_producer",
+        use_kvpp=False,
+        use_block_key_layerwise=False,
+        layerwise_offload=False,
+        _recurrent_layers={layer} if recurrent else set(),
+        layer_save_tasks=[[], [Mock()] if tasks else []],
+        layer_load_tasks=[[], []],
+        prefetch_layer_map={},
+        _layer_load_completions=make_completions(2),
+        kv_recv_thread=Mock(),
+        external_slot_release_waiter=None,
+        _submit_ready_layer_loads=Mock(),
+        _submit_layer_save=Mock(),
+    )
+    worker.wait_for_layer_load()
+    worker._submit_layer_save.assert_not_called()
+    worker.submit_early_tail_save()
+    worker.submit_early_tail_save()
+    expected = enabled and layer == 1 and not recurrent and tasks and can_put
+    assert worker._submit_layer_save.call_count == int(expected)
+    if expected:
+        worker._submit_layer_save.assert_called_once_with(layer)
+
+
+def test_early_tail_save_ignores_stale_layer():
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker._early_tail_save_layer = 1
+    worker.current_layer = 2
+    worker._submit_layer_save = Mock()
+    worker.submit_early_tail_save()
+    worker._submit_layer_save.assert_not_called()
+
+
+def test_early_tail_save_and_layer_end_submit_only_once():
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker.__dict__.update(
+        pp_size=1,
+        num_layers=1,
+        current_layer=0,
+        _early_tail_save_layer=0,
+        _attention_saved_layers=set(),
+        sync_save_events=[Mock()],
+        layer_save_finished_events=[threading.Event()],
+        layer_save_tasks=[[SimpleNamespace(block_ranges=[])]],
+        kv_send_thread=Mock(),
+        block_key_hybrid=False,
+        use_block_key_layerwise=False,
+        layerwise_offload=False,
+    )
+    worker.submit_early_tail_save()
+    worker.save_kv_layer(Mock())
+    worker.sync_save_events[0].record.assert_called_once_with()
+    worker.kv_send_thread.add_request.assert_called_once()
+    assert worker.current_layer == 1
+
+
+def test_completion_reuses_event_and_rearms_consumption_for_each_step():
+    done = Mock()
+    completion = load_completion.LayerLoadCompletion(done, Mock())
+    completion.wait()
+    done.wait.assert_not_called()
+
+    for step in range(3):
+        completion.prepare()
+        completion.record()
+        completion.wait()
+        completion.wait()
+        assert completion.done is done
+        assert done.wait.call_count == step + 1
+        assert done.record.call_count == step + 1
+        completion.mark_consumed()
+        completion.reset()
+        assert not completion.submitted
+        assert completion.consumer_stream is None
+        completion.wait()
+        assert done.wait.call_count == step + 1
+
+
+def test_completion_rejects_duplicate_submission_and_unconsumed_reset():
+    completion = load_completion.LayerLoadCompletion(Mock(), Mock())
+    completion.prepare()
+
+    with pytest.raises(RuntimeError, match="already submitted"):
+        completion.prepare()
+    with pytest.raises(RuntimeError, match="unconsumed"):
+        completion.reset()
+
+    assert completion.submitted
+    completion.record()
+    completion.wait()
+    with pytest.raises(RuntimeError, match="unconsumed"):
+        completion.reset()
+    completion.mark_consumed()
+    completion.reset()
+
+
+def test_reused_legacy_event_records_before_each_wait(monkeypatch):
+    class LegacyEvent:
+        def __init__(self):
+            self.waited = False
+            self.operations = []
+
+        def record(self, _stream):
+            self.waited = False
+            self.operations.append("record")
+
+        def wait(self, _stream):
+            assert not self.waited
+            self.waited = True
+            self.operations.append("wait")
+
+    done = LegacyEvent()
+    completion = load_completion.LayerLoadCompletion(done, "load")
+    monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: "compute")
+    for _ in range(3):
+        completion.prepare()
+        wait_started = threading.Event()
+        wait_finished = threading.Event()
+
+        def consume(wait_started=wait_started, wait_finished=wait_finished):
+            wait_started.set()
+            completion.wait()
+            wait_finished.set()
+
+        consumer = threading.Thread(target=consume, daemon=True)
+        consumer.start()
+        try:
+            assert wait_started.wait(timeout=5)
+            assert not wait_finished.wait(timeout=0.1)
+            completion.record()
+            assert wait_finished.wait(timeout=5)
+        finally:
+            consumer.join(timeout=5)
+        assert not consumer.is_alive()
+        completion.mark_consumed()
+        completion.reset()
+    assert done.operations == ["record", "wait"] * 3
+
+
+def test_step_fence_skips_registered_but_unsubmitted_layers():
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker._layer_load_completions = make_completions(3)
+    worker.layerwise_offload = True
+    worker._check_npu_reuse_forward_complete()
+    worker._finish_npu_layer_loads()
+
+    for completion in worker._layer_load_completions.values():
+        completion.done.wait.assert_not_called()
+
+
+def test_step_fence_waits_for_each_consumer_stream_before_reuse(monkeypatch):
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    receiver = make_receiver()
+    worker.kv_recv_thread = receiver
+    receiver.request_queue.put(object())
+    worker.layerwise_offload = False
+    worker.use_block_key_layerwise = False
+    worker._layer_load_completions = make_completions(3)
+    compute_stream_a, compute_stream_b, prefetch_stream = (Mock() for _ in range(3))
+    current_stream = Mock(side_effect=[compute_stream_a, compute_stream_b, prefetch_stream])
+    monkeypatch.setattr(load_completion.torch.npu, "current_stream", current_stream)
+    for completion in worker._layer_load_completions.values():
+        completion.prepare()
+        completion.record()
+    worker._layer_load_completions[0].wait()
+    worker._layer_load_completions[1].wait()
+
+    release = threading.Event()
+    fence_started = threading.Event()
+    fences_recorded = threading.Event()
+    recorded_streams = []
+    synchronized_streams = []
+
+    def make_event():
+        event = SimpleNamespace(stream=None)
+
+        def record(stream):
+            event.stream = stream
+            recorded_streams.append(stream)
+            if len(recorded_streams) == 3:
+                fences_recorded.set()
+
+        def synchronize():
+            fence_started.set()
+            assert release.wait(timeout=5)
+            synchronized_streams.append(event.stream)
+
+        event.record = record
+        event.synchronize = synchronize
+        return event
+
+    monkeypatch.setattr(layerwise_worker.torch.npu, "Event", make_event)
+    errors = []
+
+    def finish():
+        try:
+            worker._finish_npu_layer_loads()
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=finish, daemon=True)
+    thread.start()
+    try:
+        assert fences_recorded.wait(timeout=5)
+        assert not fence_started.is_set()
+        receiver.request_queue.get_nowait()
+        receiver.request_queue.task_done()
+        assert fence_started.wait(timeout=5)
+        assert set(recorded_streams) == {compute_stream_a, compute_stream_b, prefetch_stream}
+        for completion in worker._layer_load_completions.values():
+            completion.done.reset.assert_not_called()
+            with pytest.raises(RuntimeError, match="unconsumed"):
+                completion.reset()
+    finally:
+        if receiver.request_queue.unfinished_tasks:
+            receiver.request_queue.task_done()
+        release.set()
+        thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert not errors
+    assert set(synchronized_streams) == set(recorded_streams)
+    for stream in recorded_streams:
+        stream.synchronize.assert_called_once_with()
+    for completion in worker._layer_load_completions.values():
+        completion.done.reset.assert_called_once_with(completion.done.wait.call_args.args[0])
+        completion.reset()
+        assert not completion.submitted
+
+
+@pytest.mark.parametrize("failure", ["reset", "stream_synchronize"])
+def test_device_reset_failure_terminates_without_rearming(monkeypatch, failure):
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker.kv_recv_thread = make_receiver()
+    worker.layerwise_offload = False
+    stream = Mock()
+    completion = load_completion.LayerLoadCompletion(Mock(), Mock())
+    worker._layer_load_completions = {0: completion}
+    monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: stream)
+    monkeypatch.setattr(layerwise_worker.torch.npu, "Event", Mock())
+    completion.prepare()
+    completion.record()
+    completion.wait()
+    failing_call = completion.done.reset if failure == "reset" else stream.synchronize
+    failing_call.side_effect = RuntimeError("device reset failed")
+
+    with (
+        patch.object(layerwise_worker, "abort_npu_load_protocol", side_effect=SystemExit(1)) as abort,
+        pytest.raises(SystemExit),
+    ):
+        worker._finish_npu_layer_loads()
+
+    abort.assert_called_once_with("step load event reset")
+    assert completion.submitted
+    assert completion.consumer_stream is stream
+    with pytest.raises(RuntimeError, match="unconsumed"):
+        completion.reset()
+
+
+def test_repeated_step_fence_does_not_reset_event_twice(monkeypatch):
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker.kv_recv_thread = make_receiver()
+    worker.layerwise_offload = False
+    worker.use_block_key_layerwise = False
+    stream = Mock()
+    completion = load_completion.LayerLoadCompletion(Mock(), Mock())
+    worker._layer_load_completions = {0: completion}
+    monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: stream)
+    monkeypatch.setattr(layerwise_worker.torch.npu, "Event", Mock())
+    completion.prepare()
+    completion.record()
+    completion.wait()
+
+    worker._finish_npu_layer_loads()
+    worker._finish_npu_layer_loads()
+
+    completion.done.reset.assert_called_once_with(stream)
+    stream.synchronize.assert_called_once_with()
+
+
+def test_step_fence_does_not_rearm_until_device_reset_completes(monkeypatch):
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker.kv_recv_thread = make_receiver()
+    worker.layerwise_offload = False
+    worker.use_block_key_layerwise = False
+    reset_started = threading.Event()
+    finish_reset = threading.Event()
+    stream = Mock()
+    completion = load_completion.LayerLoadCompletion(Mock(), Mock())
+    worker._layer_load_completions = {0: completion}
+    monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: stream)
+    monkeypatch.setattr(layerwise_worker.torch.npu, "Event", Mock())
+
+    def synchronize():
+        reset_started.set()
+        assert finish_reset.wait(timeout=5)
+
+    stream.synchronize.side_effect = synchronize
+    completion.prepare()
+    completion.record()
+    completion.wait()
+    errors = []
+
+    def finish():
+        try:
+            worker._finish_npu_layer_loads()
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=finish, daemon=True)
+    thread.start()
+    try:
+        assert reset_started.wait(timeout=5)
+        completion.done.reset.assert_called_once_with(stream)
+        with pytest.raises(RuntimeError, match="unconsumed"):
+            completion.reset()
+    finally:
+        finish_reset.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert not errors
+    completion.reset()
+    assert not completion.submitted
+
+
+@pytest.mark.parametrize("kvpp", [False, True])
+def test_step_binding_preserves_completion_ownership_and_resets_after_drain(kvpp):
+    completions = make_completions(4)
+    original_completions = dict(completions)
+    host_events = [threading.Event() for _ in completions]
+    worker = SimpleNamespace(
+        use_layerwise=True,
+        layerwise_offload=False,
+        use_kvpp=kvpp,
+        _layer_load_completions=completions,
+        layer_load_finished_events=host_events if kvpp else None,
+        _save_disabled=threading.Event(),
+        kv_recv_thread=SimpleNamespace(load_disabled=threading.Event()),
+        process_layer_data=Mock(),
+    )
+
+    def drain():
+        for completion in completions.values():
+            completion.wait()
+            completion.mark_consumed()
+
+    worker.wait_for_previous_save = Mock(side_effect=drain)
+    for step, layer in enumerate((0, 2, 0)):
+        completions[layer].prepare()
+        completions[layer].record()
+        for event in host_events:
+            event.set()
+        LayerwiseKVPoolWorker.prepare_layerwise_step(worker, SimpleNamespace(requests=[], snapshot_batch_id=step))
+
+        assert worker._layer_load_completions is completions
+        assert all(completions[index] is original_completions[index] for index in completions)
+        assert not any(completion.submitted for completion in completions.values())
+        assert all(completion.consumer_stream is None for completion in completions.values())
+        if kvpp:
+            assert all(not event.is_set() for event in host_events)
+
+    assert completions[0].done.wait.call_count == 2
+    assert completions[2].done.wait.call_count == 1
+    completions[1].done.wait.assert_not_called()
+    completions[3].done.wait.assert_not_called()
+
+
+def make_range_load(receiver, layer_id=0, completion=None):
     shared = SharedBlockData(np.array([7, 8]), None, ["request"], [True])
     receiver.group_builders[0].build_addrs.return_value = LayerRangeReqMeta(
         req_ids=["request"],
@@ -59,12 +450,197 @@ def make_range_load(receiver, layer_id=0, completion=None, gate=None):
         all_offsets=[[0], [16]],
     )
     transfer = LayerTransferTask(layer_id, [], shared_block_data=shared, use_key_major_ranges=True)
-    return LayerLoadTask((), [transfer], layer_id, load_gate=gate, completion=completion)
+    return LayerLoadTask((), [transfer], layer_id, completion=completion)
+
+
+def make_multi_group_load(receiver, block_key, group_ids=(0, 1)):
+    receiver.group_builders = [Mock() for _ in range(max(group_ids) + 1)]
+    transfers = []
+    for group_id in group_ids:
+        shared = SharedBlockData(np.array([7 + group_id]), None, ["request"], [True])
+        if block_key:
+            metadata = LayerRangeReqMeta(
+                req_ids=["request"],
+                layer_id=0,
+                block_ids=[7 + group_id],
+                keys=[f"group{group_id}"],
+                all_buffers=[[100 + group_id]],
+                all_sizes=[[16]],
+                all_offsets=[[group_id * 16]],
+            )
+        else:
+            metadata = LayerBatchReqMeta(
+                req_ids=["request"],
+                layer_id=0,
+                is_last_chunks=[True],
+                gvas_array=np.array([1000 + group_id]),
+                addr_array=np.array([100 + group_id]),
+                size_array=np.array([16]),
+            )
+        receiver.group_builders[group_id].build_addrs.return_value = metadata
+        transfers.append(
+            LayerTransferTask(0, [], shared_block_data=shared, group_id=group_id, use_key_major_ranges=block_key)
+        )
+    return LayerLoadTask((), transfers, 0, completion=Mock())
+
+
+@pytest.mark.parametrize("block_key", [False, True])
+@pytest.mark.parametrize("group_ids", [(0, 1), (0, 2)])
+def test_multi_group_completion_waits_for_every_group(block_key, group_ids):
+    receiver = make_receiver()
+    receiver.abort_on_load_failure = True
+    receiver.layer_load_finished_events = [threading.Event() for _ in range(3)]
+    task = make_multi_group_load(receiver, block_key, group_ids)
+    second_group_entered, release_second_group, finished = (threading.Event() for _ in range(3))
+    order, errors = [], []
+
+    def get_range(keys, *_args):
+        order.append(keys[0])
+        if keys == [f"group{group_ids[-1]}"]:
+            second_group_entered.set()
+            assert release_second_group.wait(timeout=5)
+        return [16]
+
+    def get_gva(gvas, addrs, sizes, direction):
+        assert gvas.tolist() == [1000 + group_id for group_id in group_ids]
+        assert addrs.tolist() == [100 + group_id for group_id in group_ids]
+        assert sizes.tolist() == [16] * len(group_ids)
+        assert direction == 1
+        order.extend(f"group{group_id}" for group_id in group_ids)
+        second_group_entered.set()
+        assert release_second_group.wait(timeout=5)
+        return 0
+
+    receiver.m_store.batch_copy_get.side_effect = get_range
+    receiver._batch_copy = Mock(side_effect=get_gva)
+    task.completion.record.side_effect = lambda: order.append("record")
+    receiver.add_request(task)
+
+    def load():
+        try:
+            receiver._handle_request(receiver.request_queue.get())
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            finished.set()
+
+    thread = threading.Thread(target=load, daemon=True)
+    with patch.object(load_completion.os, "_exit", side_effect=SystemExit(1)):
+        thread.start()
+        try:
+            assert second_group_entered.wait(timeout=5)
+            task.completion.record.assert_not_called()
+            assert not receiver.layer_load_finished_events[0].is_set()
+            release_second_group.set()
+            assert finished.wait(timeout=5)
+            assert not errors
+            assert order == [f"group{group_id}" for group_id in group_ids] + ["record"]
+            task.completion.record.assert_called_once()
+            assert receiver.layer_load_finished_events[0].is_set()
+            assert receiver.request_queue.unfinished_tasks == 0
+        finally:
+            release_second_group.set()
+            thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("block_key", [False, True])
+@pytest.mark.parametrize("failure", ["status", "exception", "metadata_first", "metadata_second"])
+def test_multi_group_failure_never_signals_compute_or_kvpp(block_key, failure):
+    receiver = make_receiver()
+    receiver.abort_on_load_failure = True
+    receiver.layer_load_finished_events = [threading.Event() for _ in range(3)]
+    task = make_multi_group_load(receiver, block_key)
+
+    def get_range(keys, *_args):
+        if keys == ["group1"]:
+            if failure == "exception":
+                raise RuntimeError("second group GET failed")
+            if failure == "status":
+                return [-1]
+        return [16]
+
+    receiver.m_store.batch_copy_get.side_effect = get_range
+    receiver._batch_copy = Mock(return_value=-1 if failure == "status" else 0)
+    if failure == "exception":
+        receiver._batch_copy.side_effect = RuntimeError("multi-group GET failed")
+    elif failure.startswith("metadata"):
+        failed_group = 0 if failure == "metadata_first" else 1
+        receiver.group_builders[failed_group].build_addrs.side_effect = RuntimeError("group metadata failed")
+    receiver.add_request(task)
+
+    with (
+        patch.object(load_completion.os, "_exit", side_effect=SystemExit(1)) as terminate,
+        pytest.raises(SystemExit),
+    ):
+        receiver._handle_request(receiver.request_queue.get())
+
+    terminate.assert_called_once_with(1)
+    task.completion.record.assert_not_called()
+    assert not receiver.layer_load_finished_events[0].is_set()
+    assert receiver.load_disabled.is_set()
+    assert receiver.save_disabled.is_set()
+    assert receiver._load_abort_event.is_set()
+    assert receiver.request_queue.unfinished_tasks == 0
+    if block_key and failure == "status":
+        assert receiver._invalid_block_ids == {8}
+
+
+@pytest.mark.parametrize("failure", ["invalid_blocks", "failed_requests", "load_disabled", "save_disabled"])
+def test_multi_group_prepared_load_errors_are_checked_even_without_tasks(failure):
+    receiver = make_receiver()
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker.__dict__.update(
+        num_layers=1,
+        pp_size=1,
+        current_layer=0,
+        num_kv_cache_groups=2,
+        use_layerwise_transfer=True,
+        use_block_key_layerwise=False,
+        use_kvpp=False,
+        layerwise_offload=False,
+        layer_load_tasks=[[]],
+        prefetch_layer_map={},
+        _layer_load_completions=make_completions(1),
+        kv_recv_thread=receiver,
+        external_slot_release_waiter=None,
+        _submit_ready_layer_loads=Mock(),
+        _invalid_block_ids={7} if failure == "invalid_blocks" else set(),
+        _invalid_block_ids_lock=threading.Lock(),
+        _failed_requests={"request"} if failure == "failed_requests" else set(),
+        _layer_load_aborted=threading.Event(),
+        _save_disabled=threading.Event(),
+    )
+    if failure == "load_disabled":
+        receiver.load_disabled.set()
+    elif failure == "save_disabled":
+        worker._save_disabled.set()
+
+    with patch.object(load_completion.os, "_exit", side_effect=SystemExit(1)) as terminate:
+        with pytest.raises(SystemExit):
+            worker.wait_for_layer_load()
+        terminate.assert_called_once_with(1)
+        assert worker._layer_load_aborted.is_set()
+
+
+def test_save_window_failure_aborts_before_closing_sessions_with_pending_device_waits():
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker.__dict__.update(
+        _drain_attention_transfers=Mock(side_effect=RuntimeError("PUT failed")),
+        _layer_load_aborted=threading.Event(),
+        _data_plane=Mock(),
+    )
+
+    with patch.object(load_completion.os, "_exit", side_effect=SystemExit(1)) as terminate:
+        with pytest.raises(SystemExit):
+            worker._finish_attention_window()
+        terminate.assert_called_once_with(1)
+        worker._data_plane.finish_sessions.assert_not_called()
+    assert worker._layer_load_aborted.is_set()
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("kvpp", [False, True])
-def test_range_get_orders_completion_before_ack_and_kvpp_broadcast(asynchronous, kvpp):
+def test_range_get_orders_completion_before_kvpp_broadcast(asynchronous, kvpp):
     receiver = make_receiver()
     receiver.abort_on_load_failure = asynchronous
     receiver.layer_load_finished_events = [threading.Event() for _ in range(3)] if kvpp or not asynchronous else None
@@ -72,22 +648,21 @@ def test_range_get_orders_completion_before_ack_and_kvpp_broadcast(asynchronous,
     receiver._copy_gva_layers = Mock(side_effect=AssertionError("range GET must not use GVA"))
     receiver.external_slot_release_waiter = Mock(side_effect=lambda _layer: order.append("slot"))
     receiver.m_store.batch_copy_get.side_effect = lambda *_args: order.append("get") or [16, 16]
-    receiver._wait_for_event = Mock(side_effect=lambda _gate: order.append("gate") or True)
     completion = Mock() if asynchronous else None
     if completion is not None:
         completion.record.side_effect = lambda: order.append("record")
     if receiver.layer_load_finished_events is not None:
         receiver.layer_load_finished_events[0].set = Mock(side_effect=lambda: order.append("host"))
-    task = make_range_load(receiver, completion=completion, gate=Mock())
+    task = make_range_load(receiver, completion=completion)
     task.compute_boundary = Mock()
     task.compute_boundary.synchronize.side_effect = lambda: order.append("boundary")
     receiver.add_request(task)
 
     receiver._handle_request(receiver.request_queue.get())
 
-    expected = ["boundary"] + ([] if asynchronous else ["gate"]) + ["slot", "get"]
+    expected = ["boundary", "slot", "get"]
     if asynchronous:
-        expected += ["record"] + (["host"] if kvpp else []) + ["gate"]
+        expected += ["record"] + (["host"] if kvpp else [])
     else:
         expected += ["host"]
     assert order == expected
@@ -109,8 +684,8 @@ def test_range_get_failure_does_not_release_compute_or_kvpp(failure):
         receiver._load_abort_event.set()
     else:
         receiver._invalid_block_ids.add(8)
-    completion, gate = Mock(), Mock()
-    task = make_range_load(receiver, completion=completion, gate=gate)
+    completion = Mock()
+    task = make_range_load(receiver, completion=completion)
     receiver.add_request(task)
 
     with (
@@ -121,7 +696,6 @@ def test_range_get_failure_does_not_release_compute_or_kvpp(failure):
 
     terminate.assert_called_once_with(1)
     completion.record.assert_not_called()
-    gate.wait.assert_not_called()
     assert not receiver.layer_load_finished_events[0].is_set()
     assert receiver._load_abort_event.is_set()
     assert receiver.load_disabled.is_set()
@@ -140,7 +714,7 @@ def test_range_reuse_put_failure_prevents_get_and_completion():
     receiver.sync_save_events = [Mock()]
     receiver.save_disabled.set()
     completion = Mock()
-    task = make_range_load(receiver, layer_id=1, completion=completion, gate=Mock())
+    task = make_range_load(receiver, layer_id=1, completion=completion)
     task.wait_for_save_layers = (0,)
     receiver.add_request(task)
 
@@ -160,9 +734,9 @@ def test_range_sessions_stay_open_until_all_prefetched_gets_finish():
     for layer in range(2):
         gate = threading.Event()
         completion = Mock()
-        completion.wait.side_effect = gate.set
+        completion.wait.side_effect = lambda *_args, gate=gate: gate.set()
         completions[layer] = completion
-        receiver.add_request(make_range_load(receiver, layer, completion, gate))
+        receiver.add_request(make_range_load(receiver, layer, completion))
 
     def get(*_args):
         get_entered.set()
@@ -240,8 +814,7 @@ def test_empty_final_layer_defers_sessions_and_request_completion_until_step_fen
         layer_load_tasks=[[], [], []],
         prefetch_layer_map={},
         layer_load_finished_events=[threading.Event() for _ in range(3)],
-        _load_done_events=[Mock() for _ in range(3)],
-        _layer_load_completions={0: Mock()},
+        _layer_load_completions={**make_completions(3), 0: Mock()},
         kv_recv_thread=receiver,
         external_slot_release_waiter=None,
         _submit_ready_layer_loads=Mock(),
@@ -261,58 +834,106 @@ def test_empty_final_layer_defers_sessions_and_request_completion_until_step_fen
     assert receiver.get_and_clear_finished_requests() == {"request"}
 
 
-def test_compute_wait_precedes_ack_without_host_synchronization(monkeypatch):
+def test_compute_wait_tracks_consumer_after_record_submission(monkeypatch):
     calls = []
     done = Mock()
     done.wait.side_effect = lambda stream: calls.append(("wait", stream))
-    load_gate = Mock()
-    load_gate.record.side_effect = lambda stream: calls.append(("gate", stream))
     monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: "compute")
-    completion = load_completion.LayerLoadCompletion(done, "load", load_gate)
-
-    completion.wait()
-    completion.wait()
+    completion = load_completion.LayerLoadCompletion(done, "load")
+    completion.prepare()
     completion.record()
 
-    assert calls == [("wait", "compute"), ("gate", "compute")]
+    completion.wait()
+    completion.wait()
+
+    assert calls == [("wait", "compute")]
     done.record.assert_called_once_with("load")
     done.synchronize.assert_not_called()
-    load_gate.wait.assert_not_called()
-    assert completion.load_gate is load_gate
-    assert not hasattr(completion, "consumed")
+    assert completion.consumer_stream == "compute"
 
 
-def test_receiver_waits_for_consumption_before_reusing_signal():
+def test_wait_waits_until_record_call_returns(monkeypatch):
+    record_started = threading.Event()
+    finish_record = threading.Event()
+    wait_finished = threading.Event()
+    done = Mock()
+
+    def record(_stream):
+        record_started.set()
+        assert finish_record.wait(timeout=5)
+
+    done.record.side_effect = record
+    completion = load_completion.LayerLoadCompletion(done, "load")
+    completion.prepare()
+    monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: "compute")
+    producer = threading.Thread(target=completion.record, daemon=True)
+    consumer = threading.Thread(target=lambda: (completion.wait(), wait_finished.set()), daemon=True)
+    producer.start()
+    consumer.start()
+    try:
+        assert record_started.wait(timeout=5)
+        assert not wait_finished.wait(timeout=0.2)
+        done.wait.assert_not_called()
+    finally:
+        finish_record.set()
+        producer.join(timeout=5)
+        consumer.join(timeout=5)
+    assert not producer.is_alive()
+    assert not consumer.is_alive()
+    assert wait_finished.is_set()
+    done.wait.assert_called_once_with("compute")
+
+
+def test_wait_reports_receiver_failure_before_record():
+    completion = load_completion.LayerLoadCompletion(Mock(), Mock())
+    completion.prepare()
+    failure_checker = Mock(side_effect=RuntimeError("receiver failed"))
+
+    with pytest.raises(RuntimeError, match="receiver failed"):
+        completion.wait(failure_checker)
+
+    completion.done.wait.assert_not_called()
+
+
+def test_failed_record_does_not_release_consumer():
+    done = Mock()
+    done.record.side_effect = RuntimeError("record failed")
+    completion = load_completion.LayerLoadCompletion(done, Mock())
+    completion.prepare()
+
+    with pytest.raises(RuntimeError, match="record failed"):
+        completion.record()
+    with pytest.raises(RuntimeError, match="receiver failed"):
+        completion.wait(Mock(side_effect=RuntimeError("receiver failed")))
+
+    done.wait.assert_not_called()
+
+
+def test_receiver_proceeds_to_next_layer_without_consumer_acknowledgement():
     receiver = make_receiver()
     order = []
-    shared_done = Mock()
     tasks = []
     for layer in range(2):
         completion = Mock()
-        completion.done = shared_done
         completion.record.side_effect = lambda layer=layer: order.append(("record", layer))
-        load_gate = Mock()
-        load_gate.wait.side_effect = lambda layer=layer, **_kwargs: order.append(("gate", layer)) or True
-        completion.load_gate = load_gate
-        tasks.append(LayerLoadTask((), [], layer, load_gate=load_gate, completion=completion))
+        tasks.append(LayerLoadTask((), [], layer, completion=completion))
     receiver._copy_gva_layers = Mock(side_effect=lambda task: order.append(("get", task.layer_id)) or True)
     for task in tasks:
         receiver.request_queue.put(task)
     for _ in tasks:
         receiver._handle_request(receiver.request_queue.get())
 
-    assert order == [("get", 0), ("record", 0), ("gate", 0), ("get", 1), ("record", 1), ("gate", 1)]
+    assert order == [("get", 0), ("record", 0), ("get", 1), ("record", 1)]
     assert receiver.request_queue.unfinished_tasks == 0
 
 
-@pytest.mark.parametrize("operation", ["wait", "acknowledgement"])
-def test_consumer_event_failure_terminates_worker_without_retry(monkeypatch, operation):
+def test_consumer_event_failure_terminates_worker_without_retry(monkeypatch):
     done = Mock()
-    load_gate = Mock()
-    failing_call = done.wait if operation == "wait" else load_gate.record
-    failing_call.side_effect = RuntimeError("injected consumer Event failure")
+    done.wait.side_effect = RuntimeError("injected consumer Event failure")
     monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: "compute")
-    completion = load_completion.LayerLoadCompletion(done, "load", load_gate)
+    completion = load_completion.LayerLoadCompletion(done, "load")
+    completion.prepare()
+    completion.record()
 
     with (
         patch.object(load_completion.os, "_exit", side_effect=SystemExit(1)) as terminate,
@@ -323,25 +944,19 @@ def test_consumer_event_failure_terminates_worker_without_retry(monkeypatch, ope
     assert error.value.code == 1
     terminate.assert_called_once_with(1)
     done.wait.assert_called_once_with("compute")
-    done.record.assert_not_called()
-    if operation == "wait":
-        load_gate.record.assert_not_called()
+    done.record.assert_called_once_with("load")
 
 
-@pytest.mark.parametrize("operation", ["record", "acknowledgement"])
-def test_receiver_event_failure_terminates_instead_of_leaving_a_dead_consumer(operation):
+def test_receiver_event_failure_terminates_instead_of_leaving_a_dead_consumer():
     receiver = make_receiver()
     receiver._copy_gva_layers = Mock(return_value=True)
     completions = []
     for layer in range(2):
         completion = Mock()
-        load_gate = Mock()
-        load_gate.wait.return_value = True
         completions.append(completion)
-        receiver.add_request(LayerLoadTask((), [], layer, load_gate=load_gate, completion=completion))
+        receiver.add_request(LayerLoadTask((), [], layer, completion=completion))
         if layer == 0:
-            failing_call = completion.record if operation == "record" else load_gate.wait
-            failing_call.side_effect = RuntimeError("injected producer Event failure")
+            completion.record.side_effect = RuntimeError("injected producer Event failure")
 
     with (
         patch.object(load_completion.os, "_exit", side_effect=SystemExit(1)) as terminate,
@@ -375,14 +990,12 @@ def test_shutdown_consumes_prefetch_before_stopping_and_closes_after_get_error(g
         m_store=Mock(),
     )
     worker.m_store.batch_remove_lease.return_value = 0
-    # Neither prefetched layer reaches its forward hook. Shutdown must submit
-    # their waits/acknowledgements while the receiver can still record signals.
     for layer in range(2):
         gate = threading.Event()
         completion = Mock()
-        completion.wait.side_effect = gate.set
+        completion.wait.side_effect = lambda *_args, gate=gate: gate.set()
         worker._layer_load_completions[layer] = completion
-        receiver.add_request(LayerLoadTask((), [], layer, load_gate=gate, completion=completion))
+        receiver.add_request(LayerLoadTask((), [], layer, completion=completion))
     original_stop = receiver.stop
 
     def checked_stop():
@@ -423,8 +1036,6 @@ def test_shutdown_consumes_prefetch_before_stopping_and_closes_after_get_error(g
         worker.shutdown()
         worker.m_store.close.assert_called_once()
     finally:
-        # Keep a failed regression bounded, including the old discard-on-stop
-        # implementation. These are host-only stand-ins for NPU gate events.
         for completion in worker._layer_load_completions.values():
             completion.wait()
         original_stop()
@@ -432,23 +1043,22 @@ def test_shutdown_consumes_prefetch_before_stopping_and_closes_after_get_error(g
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_load_gate_orders_before_legacy_get_and_after_async_get(asynchronous):
+def test_legacy_and_completion_get_paths(asynchronous):
     receiver = make_receiver()
     receiver.layer_load_finished_events = None if asynchronous else [threading.Event() for _ in range(3)]
     receiver.group_builders[0].build.return_value = LayerBatchReqMeta(req_ids=[], layer_id=0)
     order = []
     receiver._batch_copy = Mock(side_effect=lambda *_args: order.append("get") or 0)
-    receiver._wait_for_event = Mock(side_effect=lambda _gate: order.append("gate") or True)
     completion = Mock() if asynchronous else None
     if completion is not None:
         completion.record.side_effect = lambda: order.append("record")
     transfer = SimpleNamespace(shared_block_data=None, group_id=0, block_ranges=[], use_key_major_ranges=False)
-    task = LayerLoadTask((), [transfer], 0, load_gate=Mock(), completion=completion)
+    task = LayerLoadTask((), [transfer], 0, completion=completion)
     receiver.request_queue.put(task)
 
     receiver._handle_request(receiver.request_queue.get())
 
-    assert order == (["get", "record", "gate"] if asynchronous else ["gate", "get"])
+    assert order == (["get", "record"] if asynchronous else ["get"])
     assert receiver.request_queue.unfinished_tasks == 0
 
 
@@ -456,12 +1066,10 @@ def test_load_gate_orders_before_legacy_get_and_after_async_get(asynchronous):
 def test_failed_get_releases_consumer_and_preserves_error(failure):
     receiver = make_receiver()
     completion = Mock()
-    load_gate = Mock()
-    load_gate.wait.return_value = True
     request = SimpleNamespace(req_id="failed", can_save=True, block_ids_by_group=[[1, 2]])
     block_range = SimpleNamespace(request=request, start_block=0, end_block=2, partial_block_index=None)
     transfer = SimpleNamespace(group_id=0, block_ranges=[block_range], use_key_major_ranges=False)
-    task = LayerLoadTask((), [transfer], 0, load_gate=load_gate, completion=completion)
+    task = LayerLoadTask((), [transfer], 0, completion=completion)
     receiver._copy_gva_layers = Mock(return_value=False)
     if failure:
         receiver._copy_gva_layers.side_effect = failure
@@ -469,7 +1077,6 @@ def test_failed_get_releases_consumer_and_preserves_error(failure):
     receiver._handle_request(receiver.request_queue.get())
 
     completion.record.assert_called_once()
-    load_gate.wait.assert_called_once()
     assert receiver.load_disabled.is_set()
     assert receiver.save_disabled.is_set()
     assert receiver._invalid_block_ids == {1, 2}
@@ -484,7 +1091,7 @@ def test_failed_get_releases_consumer_and_preserves_error(failure):
         receiver.raise_if_async_load_failed()
 
 
-def test_prefetched_layers_have_independent_signals_and_acknowledgements():
+def test_prefetched_layers_have_independent_signals_without_gates():
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     worker.current_layer = 0
     worker.next_layer_to_submit = 0
@@ -493,18 +1100,15 @@ def test_prefetched_layers_have_independent_signals_and_acknowledgements():
     worker.layer_load_tasks = [[Mock()] for _ in range(3)]
     worker.prefetch_layer_map = {}
     worker.has_shared_kv = False
-    worker._load_done_events = [Mock() for _ in range(3)]
-    worker._load_done_stream = Mock()
-    worker._layer_load_completions = {}
+    worker._layer_load_completions = make_completions(3)
     worker.kv_recv_thread = Mock()
 
     worker._submit_ready_layer_loads()
 
     submitted = [call.args[0] for call in worker.kv_recv_thread.add_request.call_args_list]
     assert [task.layer_id for task in submitted] == [0, 1, 2]
-    assert all(task.completion.done is worker._load_done_events[task.layer_id] for task in submitted)
-    assert len({id(task.load_gate) for task in submitted}) == 3
-    assert all(task.completion.load_gate is task.load_gate for task in submitted)
+    assert all(task.completion is worker._layer_load_completions[task.layer_id] for task in submitted)
+    assert len({id(task.completion.done) for task in submitted}) == 3
 
 
 def test_shared_sources_submit_only_registered_layers_with_device_completions():
@@ -519,9 +1123,7 @@ def test_shared_sources_submit_only_registered_layers_with_device_completions():
         _global_to_local_layer={10: 0, 11: 1, 12: 2, 13: 3, 14: 4},
         layer_load_tasks=[[], [], [Mock()], [], [Mock()]],
         prefetch_layer_map={},
-        _load_done_events=[Mock() for _ in range(5)],
-        _load_done_stream=Mock(),
-        _layer_load_completions={},
+        _layer_load_completions=make_completions(5),
         kv_recv_thread=Mock(),
         _data_plane=SimpleNamespace(_retain_running_prefix=False),
     )
@@ -532,24 +1134,24 @@ def test_shared_sources_submit_only_registered_layers_with_device_completions():
 
     submitted = [call.args[0] for call in worker.kv_recv_thread.add_request.call_args_list]
     assert [task.layer_id for task in submitted] == [2, 4]
-    assert all(task.completion.done is worker._load_done_events[task.layer_id] for task in submitted)
-    assert len({id(task.load_gate) for task in submitted}) == 2
+    assert all(task.completion is worker._layer_load_completions[task.layer_id] for task in submitted)
 
 
 @pytest.mark.parametrize("reuse", [False, True])
-def test_worker_layer_hook_only_submits_device_wait(reuse):
+@pytest.mark.parametrize("kvpp", [False, True])
+def test_worker_layer_hook_only_submits_device_wait(reuse, kvpp):
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     worker.pp_size = 1
     worker.num_layers = 1
     worker.current_layer = 0
     worker.use_block_key_layerwise = False
-    worker.use_kvpp = False
+    worker.use_kvpp = kvpp
     worker.layerwise_offload = reuse
     worker._check_hybrid_load_errors = Mock()
     worker.layer_load_tasks = [[Mock()]]
     worker.prefetch_layer_map = {}
-    worker.layer_load_finished_events = None
-    worker._load_done_events = [Mock()]
+    host_event = Mock()
+    worker.layer_load_finished_events = [host_event] if kvpp else None
     completion = Mock()
     worker._layer_load_completions = {0: completion}
     worker.kv_recv_thread = Mock()
@@ -558,11 +1160,13 @@ def test_worker_layer_hook_only_submits_device_wait(reuse):
     with patch.object(worker, "_submit_ready_layer_loads"):
         worker.wait_for_layer_load()
 
-    completion.wait.assert_called_once()
+    completion.wait.assert_called_once_with(worker.kv_recv_thread.raise_if_failed)
+    host_event.wait.assert_not_called()
+    host_event.clear.assert_not_called()
 
 
 @pytest.mark.parametrize("block_key", [False, True])
-def test_layer_hooks_rebind_prefetched_gates_without_duplicate_events(monkeypatch, block_key):
+def test_layer_hooks_do_not_create_acknowledgement_events(monkeypatch, block_key):
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     worker.__dict__.update(
         pp_size=1,
@@ -576,38 +1180,24 @@ def test_layer_hooks_rebind_prefetched_gates_without_duplicate_events(monkeypatc
         layer_load_tasks=[[Mock()] for _ in range(3)],
         prefetch_layer_map={},
         layer_load_finished_events=None,
-        _load_done_events=[Mock() for _ in range(3)],
-        _load_done_stream=Mock(),
-        _layer_load_completions={},
+        _layer_load_completions=make_completions(3),
         kv_recv_thread=Mock(),
         external_slot_release_waiter=None,
         _data_plane=Mock(),
         _check_hybrid_load_errors=Mock(),
     )
-    events = []
-
-    def make_event():
-        event = Mock()
-        events.append(event)
-        return event
-
-    monkeypatch.setattr(attention_fence.torch.npu, "Event", make_event)
-    monkeypatch.setattr(attention_fence.torch.npu, "current_stream", lambda: "compute")
-    monkeypatch.setattr(layerwise_worker, "get_attention_load_gate", attention_fence.get_attention_load_gate)
-    monkeypatch.setattr(layerwise_worker, "reset_attention_load_gate", attention_fence.reset_attention_load_gate)
+    make_event = Mock()
+    monkeypatch.setattr(load_completion.torch.npu, "Event", make_event)
+    monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: "compute")
+    worker.kv_recv_thread.add_request.side_effect = lambda task: task.completion.record()
 
     for layer in range(3):
         worker.current_layer = layer
         worker.wait_for_layer_load()
-        completion = worker._layer_load_completions[layer]
-        assert attention_fence.get_attention_load_gate() is completion.load_gate
-        attention_fence.record_attention_load_kv()
-        assert len(events) == layer + 1
-        events[layer].record.assert_called_once_with("compute")
+        assert worker._layer_load_completions[layer].consumer_stream == "compute"
+        make_event.assert_not_called()
 
-    submitted = [call.args[0] for call in worker.kv_recv_thread.add_request.call_args_list]
-    assert all(task.load_gate is worker._layer_load_completions[task.layer_id].load_gate for task in submitted)
-    assert sum(event.wait.call_count for event in worker._load_done_events) == 3
+    assert sum(completion.done.wait.call_count for completion in worker._layer_load_completions.values()) == 3
     worker._data_plane.finish_sessions.assert_not_called()
 
 
@@ -630,11 +1220,16 @@ def test_step_fence_consumes_prefetch_without_layer_hook():
 @pytest.mark.parametrize("recurrent", [False, True])
 @pytest.mark.parametrize("draft", [False, True])
 @pytest.mark.parametrize("kvpp", [False, True])
-@pytest.mark.parametrize("block_key", [False, True])
-def test_npu_wait_startup_keeps_host_events_only_for_kvpp(reuse, shared_source, recurrent, draft, kvpp, block_key):
+@pytest.mark.parametrize("use_layerwise_transfer,block_key", [(True, False), (False, True), (False, False)])
+@pytest.mark.parametrize("num_groups", [1, 2])
+@pytest.mark.parametrize("enforce_eager", [False, True])
+def test_npu_wait_startup_keeps_host_events_only_for_kvpp(
+    reuse, shared_source, recurrent, draft, kvpp, use_layerwise_transfer, block_key, num_groups, enforce_eager
+):
     worker = SimpleNamespace(
-        use_layerwise_transfer=not block_key,
+        use_layerwise_transfer=use_layerwise_transfer,
         use_block_key_layerwise=block_key,
+        num_kv_cache_groups=num_groups,
         layerwise_offload=reuse,
         has_shared_kv=shared_source,
         _recurrent_layers={0} if recurrent else set(),
@@ -645,8 +1240,8 @@ def test_npu_wait_startup_keeps_host_events_only_for_kvpp(reuse, shared_source, 
         layer_save_tasks=[[], []],
         num_layers=2,
         _transfer_threads_started=False,
-        _can_use_npu_load_wait=lambda: True,
-        _build_group_layer_builders=lambda: [Mock()],
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(enforce_eager=enforce_eager)),
+        _build_group_layer_builders=lambda: [Mock() for _ in range(num_groups)],
         kv_role="kv_consumer",
         save_decode_cache=False,
         kv_send_thread=None,
@@ -666,7 +1261,9 @@ def test_npu_wait_startup_keeps_host_events_only_for_kvpp(reuse, shared_source, 
 
     def ready_receiver(*args, **kwargs):
         assert (args[7] is not None) is kvpp
-        assert kwargs["abort_on_load_failure"] is (block_key or reuse or shared_source or recurrent or draft or kvpp)
+        assert kwargs["abort_on_load_failure"] is (
+            num_groups > 1 or block_key or reuse or shared_source or recurrent or draft or kvpp
+        )
         args[6].set()
         return Mock()
 
@@ -674,8 +1271,12 @@ def test_npu_wait_startup_keeps_host_events_only_for_kvpp(reuse, shared_source, 
         LayerwiseKVPoolWorker._start_kv_transfer_threads(worker)
 
     assert (worker.layer_load_finished_events is not None) is kvpp
-    assert len(worker._load_done_events) == worker.num_layers
-    assert worker._load_done_stream is not None
+    assert len(worker._layer_load_completions) == worker.num_layers
+    assert not any(completion.submitted for completion in worker._layer_load_completions.values())
+    streams = [completion.producer_stream for completion in worker._layer_load_completions.values()]
+    assert streams[0] is not None
+    assert all(stream is streams[0] for stream in streams)
+    assert not hasattr(worker, "_load_done_stream")
 
 
 def test_kvpp_host_observer_is_signaled_after_device_completion_record():
@@ -686,13 +1287,12 @@ def test_kvpp_host_observer_is_signaled_after_device_completion_record():
     completion = Mock()
     completion.record.side_effect = lambda: order.append("record")
     receiver.layer_load_finished_events[0].set = Mock(side_effect=lambda: order.append("kvpp"))
-    receiver._wait_for_event = Mock(side_effect=lambda _gate: order.append("ack") or True)
-    task = LayerLoadTask((), [], 0, load_gate=Mock(), completion=completion)
+    task = LayerLoadTask((), [], 0, completion=completion)
     receiver.request_queue.put(task)
 
     receiver._handle_request(receiver.request_queue.get())
 
-    assert order == ["get", "record", "kvpp", "ack"]
+    assert order == ["get", "record", "kvpp"]
 
 
 def test_kvpp_host_observer_is_not_signaled_after_failed_get():
@@ -700,7 +1300,7 @@ def test_kvpp_host_observer_is_not_signaled_after_failed_get():
     receiver.layer_load_finished_events = [threading.Event() for _ in range(3)]
     receiver.abort_on_load_failure = True
     receiver._copy_gva_layers = Mock(return_value=False)
-    task = LayerLoadTask((), [], 0, load_gate=Mock(), completion=Mock())
+    task = LayerLoadTask((), [], 0, completion=Mock())
     receiver.request_queue.put(task)
 
     with (
@@ -712,97 +1312,6 @@ def test_kvpp_host_observer_is_not_signaled_after_failed_get():
     assert not receiver.layer_load_finished_events[0].is_set()
 
 
-@pytest.mark.parametrize(
-    "override,expected_gva,expected_block_key",
-    [
-        ({}, True, True),
-        ({"use_layerwise_transfer": False}, False, True),
-        ({"num_kv_cache_groups": 2, "use_hybrid": True, "use_mamba": True}, False, False),
-        ({"vllm_config": SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False))}, False, False),
-    ],
-)
-@pytest.mark.parametrize("reuse", [False, True])
-@pytest.mark.parametrize("block_key", [False, True])
-def test_npu_wait_only_enabled_for_supported_layerwise_loads(
-    override, expected_gva, expected_block_key, reuse, block_key
-):
-    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
-    worker.__dict__.update(
-        use_layerwise_transfer=not block_key,
-        use_block_key_layerwise=block_key,
-        num_kv_cache_groups=1,
-        use_hybrid=False,
-        use_mamba=False,
-        layerwise_offload=reuse,
-        has_shared_kv=False,
-        use_kvpp=False,
-        _recurrent_layers=set(),
-        dflash_draft_layer_names=set(),
-        _dflash_draft_start_layer=None,
-        prefetch_layer_map={},
-        _dspark_draft_layer_names=set(),
-        vllm_config=SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True)),
-    )
-    worker.__dict__.update(override)
-    assert worker._can_use_npu_load_wait() is (expected_block_key if block_key else expected_gva)
-
-
-def test_npu_wait_enabled_for_single_group_recurrent_gva():
-    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
-    worker.__dict__.update(
-        use_layerwise_transfer=True,
-        num_kv_cache_groups=1,
-        use_kvpp=False,
-        _recurrent_layers={0},
-        dflash_draft_layer_names=set(),
-        _dspark_draft_layer_names=set(),
-        vllm_config=SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True)),
-    )
-
-    assert worker._can_use_npu_load_wait()
-
-
-def test_npu_wait_enabled_for_single_group_kvpp_gva():
-    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
-    worker.__dict__.update(
-        use_layerwise_transfer=True,
-        num_kv_cache_groups=1,
-        use_kvpp=True,
-        vllm_config=SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True)),
-    )
-
-    assert worker._can_use_npu_load_wait()
-
-
-def test_npu_wait_enabled_for_dflash_draft():
-    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
-    worker.__dict__.update(
-        use_layerwise_transfer=True,
-        num_kv_cache_groups=1,
-        use_kvpp=False,
-        _dflash_draft_start_layer=2,
-        dflash_draft_layer_names={"draft"},
-        _dspark_draft_layer_names=set(),
-        vllm_config=SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True)),
-    )
-
-    assert worker._can_use_npu_load_wait()
-
-
-def test_npu_wait_enabled_for_dspark_companion_draft_cache():
-    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
-    worker.__dict__.update(
-        use_layerwise_transfer=True,
-        num_kv_cache_groups=1,
-        use_kvpp=False,
-        _dflash_draft_start_layer=None,
-        _dspark_draft_layer_names={"draft"},
-        vllm_config=SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True)),
-    )
-
-    assert worker._can_use_npu_load_wait()
-
-
 @pytest.mark.parametrize("failure", [False, RuntimeError("GET failed")])
 def test_reuse_get_failure_terminates_before_releasing_compute(failure):
     receiver = make_receiver()
@@ -810,8 +1319,8 @@ def test_reuse_get_failure_terminates_before_releasing_compute(failure):
     receiver._copy_gva_layers = Mock(return_value=False)
     if failure:
         receiver._copy_gva_layers.side_effect = failure
-    completion, gate = Mock(), Mock()
-    task = LayerLoadTask((0,), [], 1, load_gate=gate, completion=completion)
+    completion = Mock()
+    task = LayerLoadTask((0,), [], 1, completion=completion)
     receiver.request_queue.put(task)
 
     with (
@@ -822,7 +1331,6 @@ def test_reuse_get_failure_terminates_before_releasing_compute(failure):
 
     terminate.assert_called_once_with(1)
     completion.record.assert_not_called()
-    gate.wait.assert_not_called()
     assert receiver._load_abort_event.is_set()
     assert receiver.load_disabled.is_set()
     assert receiver.save_disabled.is_set()
@@ -837,8 +1345,8 @@ def test_reuse_put_failure_terminates_before_get_or_completion():
     receiver.save_disabled.set()
     receiver.sync_save_events = [Mock()]
     receiver._batch_copy = Mock()
-    completion, gate = Mock(), Mock()
-    receiver.add_request(LayerLoadTask((0,), [], 1, load_gate=gate, completion=completion))
+    completion = Mock()
+    receiver.add_request(LayerLoadTask((0,), [], 1, completion=completion))
 
     with (
         patch.object(load_completion.os, "_exit", side_effect=SystemExit(1)) as terminate,
@@ -858,7 +1366,7 @@ def test_reuse_rechecks_failure_after_get_before_signaling(failure_flag):
     receiver.abort_on_load_failure = True
     receiver._copy_gva_layers = Mock(side_effect=lambda _task: getattr(receiver, failure_flag).set() or True)
     completion = Mock()
-    receiver.add_request(LayerLoadTask((), [], 0, load_gate=Mock(), completion=completion))
+    receiver.add_request(LayerLoadTask((), [], 0, completion=completion))
 
     with (
         patch.object(load_completion.os, "_exit", side_effect=SystemExit(1)),
@@ -879,8 +1387,7 @@ def test_reuse_receiver_waits_for_save_and_layer_end_before_signaling():
     receiver.sync_save_events = [Mock()]
     order = []
     receiver.sync_save_events[0].synchronize.side_effect = lambda: order.append("layer_end")
-    completion, gate = Mock(), Mock()
-    gate.wait.return_value = True
+    completion = Mock()
 
     def record():
         order.append("load_done")
@@ -897,7 +1404,7 @@ def test_reuse_receiver_waits_for_save_and_layer_end_before_signaling():
     receiver._wait_for_event = wait
     # Even an empty GET must wait for the prior owner before releasing writes
     # to a reused slot. The model thread only enqueues the task and may advance.
-    receiver.add_request(LayerLoadTask((0,), [], 1, load_gate=gate, completion=completion))
+    receiver.add_request(LayerLoadTask((0,), [], 1, completion=completion))
     receiver.start()
     try:
         assert waiting_for_save.wait(timeout=5)
@@ -963,7 +1470,6 @@ def test_dflash_npu_loads_finish_before_draft_consumption(has_forward):
         current_layer=2 if has_forward else 0,
         next_layer_to_submit=2 if has_forward else 0,
         num_layers=4,
-        _load_done_events=[Mock() for _ in range(4)],
         can_put=True,
     )
     order = []
@@ -981,8 +1487,11 @@ def test_dflash_npu_loads_finish_before_draft_consumption(has_forward):
         worker._finish_npu_layer_loads.assert_not_called()
 
 
-@pytest.mark.parametrize("reuse,recurrent,draft", [(True, False, False), (False, True, False), (False, False, True)])
-def test_npu_load_hook_failure_terminates_instead_of_teardown(reuse, recurrent, draft):
+@pytest.mark.parametrize(
+    "reuse,recurrent,draft,num_groups",
+    [(True, False, False, 1), (False, True, False, 1), (False, False, True, 1), (False, False, False, 2)],
+)
+def test_npu_load_hook_failure_terminates_instead_of_teardown(reuse, recurrent, draft, num_groups):
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     worker.__dict__.update(
         use_block_key_layerwise=False,
@@ -990,11 +1499,11 @@ def test_npu_load_hook_failure_terminates_instead_of_teardown(reuse, recurrent, 
         num_layers=1,
         current_layer=0,
         layerwise_offload=reuse,
+        num_kv_cache_groups=num_groups,
         _recurrent_layers={0} if recurrent else set(),
         dflash_draft_layer_names={"draft"} if draft else set(),
         layer_load_finished_events=None,
-        _load_done_events=[Mock()],
-        _layer_load_completions={},
+        _layer_load_completions=make_completions(1),
         kv_recv_thread=Mock(),
     )
     worker.kv_recv_thread.raise_if_failed.side_effect = RuntimeError("sender failed")
@@ -1008,15 +1517,16 @@ def test_npu_load_hook_failure_terminates_instead_of_teardown(reuse, recurrent, 
     terminate.assert_called_once_with(1)
 
 
-def test_reuse_save_hook_failure_terminates_before_leaving_unsent_sources():
+@pytest.mark.parametrize("reuse,num_groups", [(True, 1), (False, 2)])
+def test_save_hook_failure_terminates_before_leaving_pending_loads(reuse, num_groups):
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     worker.__dict__.update(
         use_block_key_layerwise=False,
         pp_size=1,
         num_layers=2,
         current_layer=0,
-        layerwise_offload=True,
-        _load_done_events=[Mock(), Mock()],
+        layerwise_offload=reuse,
+        num_kv_cache_groups=num_groups,
     )
     worker._submit_layer_save = Mock(side_effect=RuntimeError("sender failed"))
 

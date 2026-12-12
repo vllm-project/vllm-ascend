@@ -18,8 +18,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendMetadata,
 )
-from vllm_ascend.attention.utils import KVCacheRuntimeShapes
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+from vllm_ascend.attention.utils import KVCacheRuntimeShapes, submit_early_tail_save
 
 
 @dataclass
@@ -216,19 +215,19 @@ class AscendFlashAttentionImpl(AscendAttentionBackendImpl):
         assert metadata.flash_attn_plan is not None
         plan, attrs = metadata.flash_attn_plan
 
-        with attention_transfer_window():
-            result, _ = flash_attn(
-                query,
-                self.key_cache,
-                self.value_cache,
-                block_table=metadata.block_tables,
-                metadata=plan,
-                attn_mask=metadata.flash_attn_mask if attrs["mask_mode"] else None,
-                sinks=self.sinks,
-                softmax_scale=self.scale,
-                return_softmax_lse=False,
-                **attrs,
-            )
-            # CANN returns a new tensor; vLLM requires its supplied output buffer.
-            output[: query.shape[0]].copy_(result[..., :output_head_size])
-            return output
+        submit_early_tail_save()
+        result, _ = flash_attn(
+            query,
+            self.key_cache,
+            self.value_cache,
+            block_table=metadata.block_tables,
+            metadata=plan,
+            attn_mask=metadata.flash_attn_mask if attrs["mask_mode"] else None,
+            sinks=self.sinks,
+            softmax_scale=self.scale,
+            return_softmax_lse=False,
+            **attrs,
+        )
+        # CANN returns a new tensor; vLLM requires its supplied output buffer.
+        output[: query.shape[0]].copy_(result[..., :output_head_size])
+        return output

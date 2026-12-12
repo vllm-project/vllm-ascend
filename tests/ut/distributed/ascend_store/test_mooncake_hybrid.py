@@ -26,10 +26,6 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
-    attention_transfer_window,
-    reset_attention_load_gate,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_backend, mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import (
     hybrid_layout_id,
@@ -268,8 +264,6 @@ class TestMooncakeHybrid(unittest.TestCase):
             worker.start_load_kv(meta)
             for _ in range(4):
                 worker.wait_for_layer_load()
-                with attention_transfer_window():
-                    pass
             for name, array in arrays.items():
                 if "state" in name:
                     np.testing.assert_array_equal(array[4], 80 + rank)
@@ -348,8 +342,6 @@ class TestMooncakeHybrid(unittest.TestCase):
         self.assertEqual(sorted(len(value) for value in store.objects.values()), [16] * 4 + [32] + [36] * 2)
         for layer in range(4):
             worker.wait_for_layer_load()
-            with attention_transfer_window():
-                pass
             worker.save_kv_layer(meta)
             if layer < 2:
                 self.assertFalse(store.complete)
@@ -380,8 +372,6 @@ class TestMooncakeHybrid(unittest.TestCase):
         worker.start_load_kv(meta)
         for _ in range(4):
             worker.wait_for_layer_load()
-            with attention_transfer_window():
-                pass
         for name, actual in arrays.items():
             if "tail_cache" in name:
                 self.assertFalse(actual.any(), "Request-owned tail must never be loaded from another request")
@@ -500,8 +490,6 @@ class TestMooncakeHybrid(unittest.TestCase):
         worker.start_load_kv(meta)
         for _ in range(4):
             worker.wait_for_layer_load()
-            with attention_transfer_window():
-                pass
             worker.save_kv_layer(meta)
         worker.wait_for_previous_save()
         return request
@@ -522,8 +510,6 @@ class TestMooncakeHybrid(unittest.TestCase):
         worker.start_load_kv(meta)
         for _ in range(4):
             worker.wait_for_layer_load()
-            with attention_transfer_window():
-                pass
         for name, array in arrays.items():
             slots = [4] if "state" in name else [1, 2] if "c4" in name else [1, 2, 3, 4]
             np.testing.assert_array_equal(array[slots], saved[name][slots])
@@ -550,8 +536,6 @@ class TestMooncakeHybrid(unittest.TestCase):
         worker.start_load_kv(meta)
         for _ in range(4):
             worker.wait_for_layer_load()
-            with attention_transfer_window():
-                pass
         for name, array in arrays.items():
             src, dst = (
                 ([4], [5]) if "state" in name else ([1, 2], [3, 4]) if "c4" in name else ([1, 2, 3, 4], [2, 3, 4, 5])
@@ -637,8 +621,6 @@ class TestMooncakeHybrid(unittest.TestCase):
         with patch.object(worker.kv_send_thread, "raise_if_failed", side_effect=[None, failure]):
             try:
                 worker.wait_for_layer_load()
-                with attention_transfer_window():
-                    pass
                 self.assertTrue(copying.wait(timeout=2))
                 save_job.start()
                 self.assertTrue(worker._layer_load_aborted.wait(timeout=2))
@@ -756,33 +738,6 @@ class TestMooncakeHybrid(unittest.TestCase):
                 self.assertEqual(scheduler._get_layerwise_hit_tokens(request, 64, 0), expected)
             scheduler.store_scheduler.batch_is_exist.assert_not_called()
             scheduler.store_scheduler.batch_get_key_info.assert_not_called()
-
-    def test_prefetch_waits_for_device_attention_boundary(self):
-        device_ready = threading.Event()
-        synchronizing = threading.Event()
-        transfer_started = threading.Event()
-        device_event = MagicMock()
-
-        def synchronize():
-            synchronizing.set()
-            if not device_ready.wait(timeout=2):
-                raise TimeoutError("test device fence")
-
-        device_event.synchronize.side_effect = synchronize
-        gate = reset_attention_load_gate()
-        job = threading.Thread(target=lambda: transfer_started.set() if gate.wait(timeout=2) else None, daemon=True)
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence.torch.npu.Event",
-            return_value=device_event,
-        ):
-            job.start()
-            gate.record()
-            self.assertTrue(synchronizing.wait(timeout=1))
-            self.assertFalse(transfer_started.is_set())
-            device_ready.set()
-            job.join(timeout=2)
-        self.assertTrue(transfer_started.is_set())
-        self.assertFalse(job.is_alive())
 
     def test_mask_failure_does_not_fall_back_to_copying_all_state(self):
         worker, store, arrays, jobs, errors = self.make_hybrid()

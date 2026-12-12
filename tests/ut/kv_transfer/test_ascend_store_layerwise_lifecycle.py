@@ -41,10 +41,6 @@ from vllm_ascend.core.kv_cache_compat import (
     register_all_kvcache_specs,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
-    attention_transfer_window,
-    record_attention_load_kv,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
@@ -310,9 +306,6 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
                     spec = specs[name]
                     group_id = layer % 2
                     worker.wait_for_layer_load(name)
-                    # This test bypasses wait_for_kv_layer_from_connector, which
-                    # normally releases the next layer's prefetch after the load.
-                    record_attention_load_kv()
                     # Validate restored bytes BEFORE simulating the next model operation.
                     if load_meta is not None:
                         stored_prefix = load_meta.load_spec.kvpool_store_skip_tokens or start
@@ -329,8 +322,7 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
                     else:
                         # Full attention's cache scatter precedes the kernel.
                         compute(layer, blocks[group_id], start, end)
-                        with attention_transfer_window():
-                            assert layer not in pool._attention_saved_layers
+                        assert layer not in pool._attention_saved_layers
                     worker.save_kv_layer(name, caches[name], None)
                     assert layer in pool._attention_saved_layers
                 pool.wait_for_previous_save()

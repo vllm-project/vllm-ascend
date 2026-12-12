@@ -88,20 +88,17 @@ def test_load_hook_never_submits_save_before_layer_end(monkeypatch, reuse):
     worker, events = make_worker(monkeypatch)
     worker.layerwise_offload = reuse
     worker._check_hybrid_load_errors = Mock()
-    gate = SimpleNamespace(on_attention_enter=None)
-    monkeypatch.setattr(worker_module, "reset_attention_load_gate", lambda *_args: gate)
-    completion = Mock(load_gate=gate)
+    completion = Mock()
     worker.layer_load_tasks = [[Mock()]]
     worker._layer_load_completions[0] = completion
     order = []
-    completion.wait.side_effect = lambda: order.append("load_wait")
+    completion.wait.side_effect = lambda *_args: order.append("load_wait")
     worker.sync_save_events[0].record.side_effect = lambda: order.append("layer_end")
     worker.kv_send_thread.add_request.side_effect = lambda _tasks: order.append("submit")
 
     worker.wait_for_layer_load()
 
     assert order == ["load_wait"]
-    assert gate.on_attention_enter is None
     worker.sync_save_events[0].record.assert_not_called()
     worker.kv_send_thread.add_request.assert_not_called()
     assert worker.current_layer == 0

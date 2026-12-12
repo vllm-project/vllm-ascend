@@ -1270,7 +1270,6 @@ class TestAscendSFAImpl(TestBase):
                 output = torch.empty_like(hidden)
                 with (
                     patch.object(sfa_v1, "wait_for_kv_layer_from_connector"),
-                    patch.object(sfa_v1, "attention_transfer_window"),
                     patch.object(sfa_v1, "maybe_save_kv_layer_to_connector"),
                 ):
                     self.assertIs(self.impl.forward("layer", hidden, (hidden,), metadata, output), output)

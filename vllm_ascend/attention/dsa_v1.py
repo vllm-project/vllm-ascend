@@ -47,14 +47,12 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
     split_decodes_and_prefills,
+    submit_early_tail_save,
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
-    attention_transfer_window,
-)
 from vllm_ascend.distributed.parallel_state import get_otp_group
 from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
@@ -2511,8 +2509,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
                 # sequence using its already-zeroed projection input.
                 self._forward_o_proj(o_proj_input, output)
             notify_kv_cache_written(layer_name)
-            with attention_transfer_window():
-                pass
+            submit_early_tail_save()
             maybe_save_kv_layer_to_connector(save_layer_name, list(kv_cache))
             return output
 
@@ -2999,6 +2996,6 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
         if self.turboquant is not None:
             q = self.turboquant.forward(q)
-        with attention_transfer_window():
-            result = attn_op(q, **attn_kwargs)[0]
+        submit_early_tail_save()
+        result = attn_op(q, **attn_kwargs)[0]
         return self.turboquant.inverse(result) if self.turboquant is not None else result

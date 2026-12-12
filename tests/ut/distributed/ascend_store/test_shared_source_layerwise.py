@@ -29,6 +29,28 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_wor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendConnectorMetadata, LoadSpec, ReqMeta
 
 
+class CPULoadEvent:
+    """Block simulated compute until GET records its completion or aborts."""
+
+    WAIT_TIMEOUT_SECONDS = 3.0
+
+    def __init__(self, abort_event):
+        self.ready = threading.Event()
+        self.abort_event = abort_event
+
+    def record(self, stream):
+        self.ready.set()
+
+    def wait(self, stream):
+        if not self.ready.wait(timeout=self.WAIT_TIMEOUT_SECONDS):
+            self.abort_event.set()
+            raise SystemExit("CPU load completion timed out or aborted")
+        self.ready.clear()
+
+    def reset(self, stream):
+        self.ready.clear()
+
+
 class MemoryGVAStore:
     """Copy real CPU tensor descriptors to simulated GVA objects."""
 
@@ -155,6 +177,8 @@ def make_shared_worker(
     spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
     cache_config = SimpleNamespace(
         kv_cache_groups=[KVCacheGroupSpec(layer_names=group, kv_cache_spec=spec) for group in groups],
+        hash_block_size=spec.block_size,
+        cache_hit_alignment_tokens=spec.block_size,
         dspark_draft_layer_names=set(groups[-1]) if draft and mark_dspark_draft else set(),
         num_blocks=4,
         prefix_cache_retention_interval=0,
@@ -217,15 +241,19 @@ def make_shared_worker(
     def close():
         if isinstance(store, MemoryGVAStore):
             store.resume.set()
+        if worker._layer_load_aborted.is_set():
+            worker._layer_load_completions.clear()
         with suppress(RuntimeError):
             worker.shutdown()
+        worker._data_plane.finish_sessions()
 
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise"
+    test.enterContext(patch(f"{module}.kv_transfer.abort_npu_load_protocol", side_effect=RuntimeError("load aborted")))
+    test.enterContext(patch(f"{module}.pool_worker.abort_npu_load_protocol", side_effect=SystemExit(1)))
     test.addCleanup(close)
-    if single_group:
-        with patch.object(worker, "_can_use_npu_load_wait", return_value=False):
-            worker.register_kv_caches(caches)
-    else:
-        worker.register_kv_caches(caches)
+    worker.register_kv_caches(caches)
+    for completion in worker._layer_load_completions.values():
+        completion.done = CPULoadEvent(worker._layer_load_aborted)
     return worker, store, caches
 
 
@@ -327,21 +355,26 @@ class TestMooncakeSharedSourceLayerwise(unittest.TestCase):
 
                 submitted: list[tuple[int, int]] = []
                 enqueue = worker.kv_recv_thread.add_request
+                boundary_events = []
+
+                def make_event(boundary_events=boundary_events):
+                    event = Mock()
+                    boundary_events.append(event)
+                    return event
 
                 def record(task, submitted=submitted, worker=worker, enqueue=enqueue):
                     submitted.append((worker.current_layer, task.layer_id))
-                    # DS4.1 has no attention-start gate for lookahead transfers.
-                    self.assertIsNone(task.load_gate)
+                    self.assertIsNotNone(task.completion)
                     enqueue(task)
 
                 self.bind_step(connector, worker, load=True)
                 with (
                     patch.object(worker.kv_recv_thread, "add_request", side_effect=record),
-                    patch.object(torch.npu, "Event") as boundary_event,
+                    patch.object(torch.npu, "Event", side_effect=make_event),
                 ):
                     self.forward(connector, worker, replay_cut=bounded)
-                boundary_event.assert_called_once()
-                boundary_event.return_value.synchronize.assert_called_once()
+                boundary_events[0].record.assert_called_once_with()
+                boundary_events[0].synchronize.assert_called_once_with()
                 self.assertEqual(
                     submitted,
                     [(0, 2), (0, 8), (2, 14), (8, 20), (23, 24)]
@@ -356,18 +389,18 @@ class TestMooncakeSharedSourceLayerwise(unittest.TestCase):
                     torch.testing.assert_close(cache[1], expected[name])
                     self.assertEqual(int(cache[0].sum()), 0)
 
-    def test_failed_range_load_releases_sessions_before_attention(self):
+    def test_failed_range_load_aborts_before_attention(self):
         connector, worker, store, _ = self.make_connector(bounded=True, draft=False)
         self.bind_step(connector, worker)
         self.forward(connector, worker)
         self.bind_step(connector, worker, load=True)
         with (
             patch.object(store, "batch_copy_get", side_effect=lambda keys, *_: [-1] * len(keys)),
-            self.assertRaisesRegex(RuntimeError, "refusing incomplete"),
+            self.assertRaises(SystemExit),
         ):
             self.forward(connector, worker)
-        self.assertTrue(worker.get_block_ids_with_load_errors())
-        self.assertFalse(store.open_reads)
+        self.assertTrue(worker._invalid_block_ids)
+        self.assertTrue(worker._layer_load_aborted.is_set())
 
     def test_shared_read_ahead_waits_for_compute_boundary_on_receive_thread(self):
         connector, worker, store, _ = self.make_connector(bounded=True, draft=False)
@@ -386,7 +419,7 @@ class TestMooncakeSharedSourceLayerwise(unittest.TestCase):
         boundary = Mock()
         boundary.synchronize.side_effect = synchronize
         with (
-            patch.object(torch.npu, "Event", return_value=boundary),
+            patch.object(torch.npu, "Event", side_effect=[boundary] + [Mock() for _ in range(worker.num_layers)]),
             patch.object(worker.kv_recv_thread, "add_request", wraps=worker.kv_recv_thread.add_request) as submit,
             patch.object(store, "batch_copy_get", wraps=store.batch_copy_get) as copy_get,
         ):
@@ -402,8 +435,8 @@ class TestMooncakeSharedSourceLayerwise(unittest.TestCase):
                 release.set()
             self.forward(connector, worker)
 
-        boundary.record.assert_called_once()
-        boundary.synchronize.assert_called_once()
+        boundary.record.assert_called_once_with()
+        boundary.synchronize.assert_called_once_with()
         copy_get.assert_called()
         self.assertFalse(store.open_reads)
 
@@ -527,7 +560,6 @@ class TestSharedSourceLayerwise(unittest.TestCase):
         self.assertEqual(worker._groups_for_layerwise_transfer(2), [(0, 0)])
         self.assertEqual(worker._groups_for_layerwise_transfer(6), [(0, 1)])
         self.assertEqual(worker._groups_for_layerwise_transfer(3), [])
-        self.assertTrue(worker._can_use_npu_load_wait())
 
         save_prefix(worker)
         expected = {name: cache[1].clone() for name, cache in caches.items()}
@@ -708,7 +740,7 @@ class TestSharedSourceLayerwise(unittest.TestCase):
                         self.assertFalse(done.is_set())
                     else:
                         self.assertTrue(done.wait(3))
-                    self.assertFalse(worker.layer_load_finished_events[blocked_layer].is_set())
+                    self.assertFalse(worker._layer_load_completions[blocked_layer].done.ready.is_set())
                 finally:
                     store.resume.set()
                     thread.join(3)
@@ -723,7 +755,9 @@ class TestSharedSourceLayerwise(unittest.TestCase):
         worker.has_shared_kv = False
         worker.num_prefetch_layers = 2
         worker.layer_load_tasks = [[object()] for _ in range(worker.num_layers)]
-        with patch.object(worker.kv_recv_thread, "add_request") as enqueue:
+        with patch.object(
+            worker.kv_recv_thread, "add_request", side_effect=lambda task: task.completion.record()
+        ) as enqueue:
             worker._submit_ready_layer_loads()
             self.assertEqual([call.args[0].layer_id for call in enqueue.call_args_list], [0, 1, 2])
             worker.current_layer = 1
@@ -762,19 +796,19 @@ class TestSharedSourceLayerwise(unittest.TestCase):
         worker.wait_for_previous_save()
         self.assertTrue(store.published)
 
-    def test_failed_load_reports_request_and_disables_saves(self):
+    def test_failed_load_aborts_and_disables_saves(self):
         worker, store, _ = make_shared_worker(self, bounded=True)
         save_prefix(worker)
         meta = metadata(worker, load=True, save=False)
         worker.prepare_layerwise_step(meta)
         store.fail_copy = True
         worker.start_load_kv(meta)
-        for layer in range(12):
-            forward_layer(worker, meta)
-        self.assertEqual(worker.get_failed_requests(), {"r"})
+        with self.assertRaises(SystemExit):
+            for layer in range(12):
+                forward_layer(worker, meta)
+        self.assertTrue(worker._layer_load_aborted.is_set())
         self.assertTrue(worker.kv_recv_thread.load_disabled.is_set())
         self.assertTrue(worker._save_disabled.is_set())
-        self.assertFalse(meta.requests[0].can_save)
 
     def test_load_reuses_gva_hit_policy(self):
         for use_eagle in (False, True):

@@ -332,23 +332,3 @@ def _reset_stream_globals_before_test():
     if hasattr(utils_mod, "_SHARED_EXPERTS_CALCULATION_STREAM"):
         utils_mod._SHARED_EXPERTS_CALCULATION_STREAM = None
     moe_utils_mod.COMM_STREAM = None
-
-
-@pytest.fixture(autouse=True)
-def _mock_ascend_store_deps(request):
-    # ascend_store code imports vllm_ascend helpers (AttentionLoadGate,
-    # get_attention_load_gate, reset_attention_load_gate, ...) which _mock_deps.py no longer
-    # mocks globally (mutating the real modules leaked into other UTs). Mock them
-    # per-test, scoped to the ascend_store tests only.
-    if "distributed/ascend_store/" not in request.node.nodeid:
-        yield
-        return
-    from unittest.mock import MagicMock, patch
-
-    _pfx = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"
-    with (
-        patch(f"{_pfx}.layerwise.pool_worker.get_attention_load_gate"),
-        patch(f"{_pfx}.layerwise.pool_worker.reset_attention_load_gate", return_value=MagicMock()),
-        patch(f"{_pfx}.layerwise.metadata.AttentionLoadGate", type("AttentionLoadGate", (), {})),
-    ):
-        yield

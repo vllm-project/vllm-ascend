@@ -25,7 +25,6 @@ from tests.ut.models.test_glm5next_cache_config import make_config, make_specs
 from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
@@ -157,8 +156,6 @@ class TestGLM53Store(unittest.TestCase):
             worker.wait_for_layer_load()
             # Model attention opens the prefetch gate and drains its window.
             # The CPU fixture must drive that same hook, not bypass the fence.
-            with attention_transfer_window():
-                pass
             worker.save_kv_layer(metadata)
         thread = worker.kv_recv_thread if load else worker.kv_send_thread
         thread.request_queue.join()

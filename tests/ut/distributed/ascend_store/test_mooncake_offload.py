@@ -17,7 +17,6 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore, cpu_cache
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVTransferThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import _LayerRevokeTask
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -166,8 +165,7 @@ class TestMooncakeOffload(unittest.TestCase):
             rows = arrays[layer % len(arrays)][1:5].reshape(-1)
             if previous:
                 np.testing.assert_array_equal(rows[: previous * 2], layer + 11)
-            with attention_transfer_window():
-                rows[previous * 2 : request.target_token_len * 2] = layer + 11
+            rows[previous * 2 : request.target_token_len * 2] = layer + 11
             worker.save_kv_layer(metadata)
         self.assertFalse(worker.m_store.open_reads)
 
@@ -212,8 +210,7 @@ class TestMooncakeOffload(unittest.TestCase):
                 if previous:
                     check_ids = ids[: previous // 16] if group == 0 else [ids[previous // 16 - 1]]
                     np.testing.assert_array_equal(arrays[0][check_ids], layer + 11)
-                with attention_transfer_window():
-                    arrays[0][ids[end // 16 - 1]] = layer + 11
+                arrays[0][ids[end // 16 - 1]] = layer + 11
                 worker.save_kv_layer(meta)
             self.assertFalse(worker.m_store.open_reads)
         self.assertFalse(errors)
@@ -314,8 +311,7 @@ class TestMooncakeOffload(unittest.TestCase):
         for layer in range(4):
             worker.wait_for_layer_load()
             restored.append(int(arrays[0][5, 0]))
-            with attention_transfer_window():
-                arrays[0][2] = layer + 11
+            arrays[0][2] = layer + 11
             worker.save_kv_layer(metadata)
         self.assertEqual(restored, [11, 12, 13, 14])
         self.assertFalse(errors)
@@ -349,9 +345,8 @@ class TestMooncakeOffload(unittest.TestCase):
                 if previous:
                     selected = ids[: (previous + size - 1) // size] if group == 0 else [ids[(previous - 1) // size]]
                     np.testing.assert_array_equal(arrays[0][selected], layer + previous % 100 if group else layer + 11)
-                with attention_transfer_window():
-                    selected = ids[: (end + size - 1) // size] if group == 0 else [ids[(end - 1) // size]]
-                    arrays[0][selected] = layer + end % 100 if group else layer + 11
+                selected = ids[: (end + size - 1) // size] if group == 0 else [ids[(end - 1) // size]]
+                arrays[0][selected] = layer + end % 100 if group else layer + 11
                 worker.save_kv_layer(metadata)
             self.assertFalse(worker.m_store.open_reads)
             previous = end
@@ -383,12 +378,11 @@ class TestMooncakeOffload(unittest.TestCase):
                     else:
                         for index in range((previous + 15) // 16):
                             np.testing.assert_array_equal(arrays[0][ids[index]], attention_values[layer, index])
-                with attention_transfer_window():
-                    selected = ids[previous // 16 : (end + 15) // 16] if not group else [ids[(end - 1) // 16]]
-                    arrays[0][selected] = layer + end
-                    if not group:
-                        for index in range(previous // 16, (end + 15) // 16):
-                            attention_values[layer, index] = layer + end
+                selected = ids[previous // 16 : (end + 15) // 16] if not group else [ids[(end - 1) // 16]]
+                arrays[0][selected] = layer + end
+                if not group:
+                    for index in range(previous // 16, (end + 15) // 16):
+                        attention_values[layer, index] = layer + end
                 worker.save_kv_layer(metadata)
             previous = end
         self.assertFalse(errors)
@@ -485,8 +479,7 @@ class TestMooncakeOffload(unittest.TestCase):
                 rows = arrays[-1 if layer == 4 else 0][1:5].reshape(-1)
                 if previous:
                     np.testing.assert_array_equal(rows[: previous * 2], layer + 11)
-                with attention_transfer_window():
-                    rows[previous * 2 : end * 2] = layer + 11
+                rows[previous * 2 : end * 2] = layer + 11
                 worker.save_kv_layer(metadata)
                 if not previous and layer == 3:
                     worker.kv_send_thread.request_queue.join()

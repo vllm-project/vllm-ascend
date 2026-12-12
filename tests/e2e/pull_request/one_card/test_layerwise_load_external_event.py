@@ -1,13 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Exercise the production per-layer ExternalEvent load protocol on NPU.
-
-The consumer queues both waits before the producer records either completion.
-This is the ordering needed to remove the layerwise host completion wait.
-"""
+"""Exercise the production per-layer ExternalEvent load protocol on NPU."""
 
 import multiprocessing
 import threading
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -15,7 +12,6 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
     KVCacheStoreLayerSendingThread,
@@ -42,12 +38,9 @@ def _run_two_layer_event_pipeline(result_queue: multiprocessing.Queue) -> None:
 
     results = []
     for step in range(3):
-        completions = [LayerLoadCompletion(load_done[layer], load_stream, AttentionLoadGate()) for layer in range(2)]
-        # Queue the entire forward before starting the load thread. Neither
-        # layer hook may block the host waiting for a GET or an event record.
-        for layer, completion in enumerate(completions):
-            completion.wait()
-            observed[layer].copy_(kv[layer])
+        completions = [LayerLoadCompletion(load_done[layer], load_stream) for layer in range(2)]
+        for completion in completions:
+            completion.prepare()
 
         def load(completions=completions, step=step):
             torch.npu.set_device(0)
@@ -55,12 +48,20 @@ def _run_two_layer_event_pipeline(result_queue: multiprocessing.Queue) -> None:
                 with torch.npu.stream(load_stream):
                     kv[layer].fill_(step * 2 + layer + 1)
                 completion.record()
-                assert completion.load_gate.wait()
 
         producer = threading.Thread(target=load)
         producer.start()
+        for layer, completion in enumerate(completions):
+            completion.wait()
+            observed[layer].copy_(kv[layer])
         compute_stream.synchronize()
         producer.join()
+        for completion in completions:
+            completion.reset_device_event(compute_stream)
+        compute_stream.synchronize()
+        for completion in completions:
+            completion.mark_consumed()
+            completion.reset()
         results.append(observed.cpu().tolist())
     result_queue.put(results)
 
@@ -83,39 +84,63 @@ def test_two_pending_layer_load_events() -> None:
     assert result_queue.get(timeout=5) == [[1, 2], [3, 4], [5, 6]]
 
 
-def _run_range_event_pipeline(result_queue: multiprocessing.Queue, kvpp: bool) -> None:
+def _build_group_load_metadata(kv, block_key, group_id, shared, layer):
+    group_offset = layer * kv.shape[1] + group_id
+    if block_key:
+        return LayerRangeReqMeta(
+            req_ids=["request"],
+            layer_id=layer,
+            block_ids=[group_id],
+            keys=[str(group_offset)],
+            all_buffers=[[kv[layer, group_id].data_ptr()]],
+            all_sizes=[[kv.element_size()]],
+            all_offsets=[[layer * kv.element_size()]],
+        )
+    return LayerBatchReqMeta(
+        req_ids=["request"],
+        layer_id=layer,
+        is_last_chunks=[True],
+        gvas_array=np.array([group_offset]),
+        addr_array=np.array([kv[layer, group_id].data_ptr()]),
+        size_array=np.array([kv.element_size()]),
+    )
+
+
+def _run_group_event_pipeline(
+    result_queue: multiprocessing.Queue, kvpp: bool, num_groups: int, block_key: bool
+) -> None:
     torch.npu.set_device(0)
     num_layers = 2
     compute_stream = torch.npu.current_stream()
     get_stream, signal_stream = torch.npu.Stream(), torch.npu.Stream()
     signals = [torch.npu.ExternalEvent() for _ in range(num_layers)]
     host_events = [threading.Event() for _ in range(num_layers)] if kvpp else None
-    kv = torch.zeros(num_layers, device="npu", dtype=torch.int32)
+    kv = torch.zeros((num_layers, num_groups), device="npu", dtype=torch.int32)
     observed = torch.empty_like(kv)
     torch.npu.synchronize()
 
-    def build_addrs(shared, layer):
-        return LayerRangeReqMeta(
-            req_ids=["request"],
-            layer_id=layer,
-            block_ids=[layer],
-            keys=[str(layer)],
-            all_buffers=[[kv[layer].data_ptr()]],
-            all_sizes=[[kv.element_size()]],
-            all_offsets=[[layer * kv.element_size()]],
-        )
+    def copy(indices):
+        with torch.npu.stream(get_stream):
+            for group_offset in indices:
+                layer, group_id = divmod(group_offset, num_groups)
+                kv[layer, group_id].fill_(step * num_layers * num_groups + group_offset + 1)
+        get_stream.synchronize()
 
     def get(keys, _buffers, sizes, _offsets):
-        layer = int(keys[0])
-        with torch.npu.stream(get_stream):
-            kv[layer].fill_(step * num_layers + layer + 1)
-        get_stream.synchronize()
+        copy([int(key) for key in keys])
         return [sum(row) for row in sizes]
 
-    store = SimpleNamespace(set_device=lambda: torch.npu.set_device(0), batch_copy_get=get)
+    def get_gva(gvas, _addrs, _sizes, direction):
+        assert direction == 1
+        copy(gvas)
+        return 0
+
+    store = SimpleNamespace(
+        set_device=lambda: torch.npu.set_device(0), batch_copy_get=get, store=SimpleNamespace(batch_copy=get_gva)
+    )
     receiver = KVCacheStoreLayerRecvingThread(
         store,
-        SimpleNamespace(group_block_len=[[kv.element_size()] * num_layers]),
+        SimpleNamespace(group_block_len=[[kv.element_size()] * num_layers for _ in range(num_groups)]),
         16,
         0,
         1,
@@ -125,30 +150,46 @@ def _run_range_event_pipeline(result_queue: multiprocessing.Queue, kvpp: bool) -
         [],
         [],
         num_layers,
-        group_builders=[SimpleNamespace(build_addrs=build_addrs)],
+        group_builders=[
+            SimpleNamespace(build_addrs=partial(_build_group_load_metadata, kv, block_key, group_id))
+            for group_id in range(num_groups)
+        ],
         abort_on_load_failure=True,
     )
     results = []
     receiver.start()
     try:
         for step in range(3):
+            completions = []
             if host_events is not None:
                 for event in host_events:
                     event.clear()
             for layer in range(num_layers):
-                gate = AttentionLoadGate()
-                completion = LayerLoadCompletion(signals[layer], signal_stream, gate)
+                completion = LayerLoadCompletion(signals[layer], signal_stream)
+                completion.prepare()
+                completions.append(completion)
+                shared = SharedBlockData(np.array([layer]), None, ["request"], [True])
+                transfers = [
+                    LayerTransferTask(
+                        layer, [], shared_block_data=shared, group_id=group_id, use_key_major_ranges=block_key
+                    )
+                    for group_id in range(num_groups)
+                ]
+                receiver.add_request(LayerLoadTask((), transfers, layer, completion=completion))
                 completion.wait()
                 observed[layer].copy_(kv[layer])
-                shared = SharedBlockData(np.array([layer]), None, ["request"], [True])
-                transfer = LayerTransferTask(layer, [], shared_block_data=shared, use_key_major_ranges=True)
-                receiver.add_request(LayerLoadTask((), [transfer], layer, load_gate=gate, completion=completion))
             compute_stream.synchronize()
             receiver.request_queue.join()
             receiver.raise_if_failed()
+            for completion in completions:
+                completion.reset_device_event(compute_stream)
+            compute_stream.synchronize()
+            for completion in completions:
+                completion.mark_consumed()
+                completion.reset()
             if host_events is not None:
                 assert all(event.is_set() for event in host_events)
-            results.append(observed.cpu().tolist())
+            results.append(observed.flatten().cpu().tolist())
     finally:
         receiver.stop()
         receiver.join(timeout=5)
@@ -156,20 +197,24 @@ def _run_range_event_pipeline(result_queue: multiprocessing.Queue, kvpp: bool) -
 
 
 @pytest.mark.parametrize("kvpp", [False, True])
-def test_range_load_event_pipeline(kvpp: bool) -> None:
+@pytest.mark.parametrize("num_groups", [1, 2])
+@pytest.mark.parametrize("block_key", [False, True])
+def test_group_load_event_pipeline(kvpp: bool, num_groups: int, block_key: bool) -> None:
     if not torch.npu.is_available():
         pytest.skip("requires an NPU")
     context = multiprocessing.get_context("spawn")
     result_queue = context.Queue()
-    process = context.Process(target=_run_range_event_pipeline, args=(result_queue, kvpp))
+    process = context.Process(target=_run_group_event_pipeline, args=(result_queue, kvpp, num_groups, block_key))
     process.start()
     process.join(timeout=120)
     if process.is_alive():
         process.terminate()
         process.join()
-        pytest.fail("range GET completion or acknowledgement did not complete")
+        pytest.fail("group GET completion did not finish")
     assert process.exitcode == 0
-    assert result_queue.get(timeout=5) == [[1, 2], [3, 4], [5, 6]]
+    assert result_queue.get(timeout=5) == [
+        list(range(step * 2 * num_groups + 1, (step + 1) * 2 * num_groups + 1)) for step in range(3)
+    ]
 
 
 def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
@@ -244,9 +289,9 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
         can_put=True,
         kv_role="kv_both",
         _attention_saved_layers=set(),
-        _layer_load_completions={},
-        _load_done_events=[torch.npu.ExternalEvent() for _ in range(num_layers)],
-        _load_done_stream=signal_stream,
+        _layer_load_completions={
+            layer: LayerLoadCompletion(torch.npu.ExternalEvent(), signal_stream) for layer in range(num_layers)
+        },
         layer_load_finished_events=None,
         layer_save_finished_events=save_finished,
         sync_save_events=compute_finished,
@@ -353,8 +398,8 @@ def _run_reuse_get_failure(raises: bool, get_started, block_key: bool) -> None:
     torch.npu.set_device(0)
     signal_stream = torch.npu.Stream()
     output = torch.empty(1, device="npu")
-    gate = AttentionLoadGate()
-    completion = LayerLoadCompletion(torch.npu.ExternalEvent(), signal_stream, gate)
+    completion = LayerLoadCompletion(torch.npu.ExternalEvent(), signal_stream)
+    completion.prepare()
     receiver = KVCacheStoreLayerRecvingThread(
         SimpleNamespace(set_device=lambda: torch.npu.set_device(0)),
         SimpleNamespace(group_block_len=[[8]]),
@@ -392,10 +437,10 @@ def _run_reuse_get_failure(raises: bool, get_started, block_key: bool) -> None:
         receiver.m_store.batch_copy_get = fail
         shared = SharedBlockData(np.array([7]), None, [], [])
         transfers = [LayerTransferTask(0, [], shared_block_data=shared, use_key_major_ranges=True)]
+    receiver.add_request(LayerLoadTask((), transfers, 0, completion=completion))
+    receiver.start()
     completion.wait()
     output.fill_(1)
-    receiver.add_request(LayerLoadTask((), transfers, 0, load_gate=gate, completion=completion))
-    receiver.start()
     # Failure must terminate the process while compute is still gated. If a
     # false success signal releases it, this function returns with exit code 0.
     torch.npu.synchronize()

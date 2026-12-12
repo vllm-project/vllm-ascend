@@ -419,7 +419,6 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
             side_effect=_reference_quantized_sparse_attention,
             create=True,
         ) as quantized_sparse_attention,
-        patch.object(sparse_mla, "attention_transfer_window"),
         patch.object(sparse_mla, "flash_attention_gate", side_effect=lambda x, gate: x.mul_(torch.sigmoid(gate))),
         patch.object(sparse_mla, "wait_for_kv_layer_from_connector"),
         patch.object(sparse_mla, "notify_kv_cache_written", create=True) as notify,
@@ -621,7 +620,6 @@ def test_nope_pcp_forward_preserves_collective_rows_on_empty_and_uneven_ranks(
         ),
         patch.object(sparse_mla, "wait_for_kv_layer_from_connector"),
         patch.object(sparse_mla, "notify_kv_cache_written", create=True) as notify,
-        patch.object(sparse_mla, "attention_transfer_window"),
         patch.object(
             sparse_mla, "maybe_save_kv_layer_to_connector", side_effect=lambda *_args: trace.append("save")
         ) as save,
@@ -683,7 +681,6 @@ def test_sfa_oproj_tp_aligns_uneven_and_idle_owners(monkeypatch, graph_mode, gat
     )
     for hook in ("wait_for_kv_layer_from_connector", "maybe_save_kv_layer_to_connector"):
         monkeypatch.setattr(sparse_mla, hook, lambda *args: None)
-    monkeypatch.setattr(sparse_mla, "attention_transfer_window", nullcontext)
 
     monkeypatch.setattr(sparse_mla, "flash_attention_gate", lambda values, gate: values.mul_(gate.sigmoid()))
     monkeypatch.setattr(torch.npu, "current_stream", MagicMock())
