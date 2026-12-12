@@ -617,6 +617,10 @@ class MXFPWeightSource(WeightSource):
     def case_id(self) -> str:
         return self._case.id
 
+    @property
+    def seed(self) -> int:
+        return self._source.seed
+
     @cached_property
     def metadata(self) -> list[ParamMeta]:
         result = []

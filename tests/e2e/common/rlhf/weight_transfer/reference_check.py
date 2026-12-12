@@ -7,20 +7,20 @@ import base64
 import hashlib
 import json
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
 from PIL import Image
+from vllm.distributed.weight_transfer.base import WeightSource
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.rlhf.common import post_control, rlhf_server, wait_for_free_device_memory
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateAudit, WeightUpdateModelCase
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
     FIXED_WEIGHT_SEED,
-    FixedRandomWeightSource,
     fixed_startup_checkpoint,
 )
 
@@ -144,7 +144,7 @@ _REFERENCE_SIGNATURES: dict[
 
 
 def reference_signature(
-    source: FixedRandomWeightSource,
+    source: WeightSource,
     case: WeightUpdateModelCase,
     *,
     port: int,
@@ -154,7 +154,9 @@ def reference_signature(
     env_dict: dict[str, str] | None = None,
     payload_seed: int = FIXED_WEIGHT_SEED,
     server_host: str = "127.0.0.1",
-) -> list[tuple[str, tuple[float, ...]]]:
+    audit: WeightUpdateAudit | None = None,
+    checkpoint_dir: str | None = None,
+) -> Any:
     """Signature of a server that loaded the payload at normal startup.
 
     This is the correctness oracle and it never runs the live-update path, so a
@@ -171,16 +173,18 @@ def reference_signature(
         device_index,
         tuple(sorted((env_dict or {}).items())),
     )
-    cached = _REFERENCE_SIGNATURES.get(cache_key)
+    # Audited checkpoints need independent observations of their inference tensors.
+    cached = _REFERENCE_SIGNATURES.get(cache_key) if audit is None else None
     if cached is not None:
         return cached
 
     for rank in range(tensor_parallel_size):
         wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
+    checkpoint_context = fixed_startup_checkpoint(source) if checkpoint_dir is None else nullcontext(checkpoint_dir)
     with (
-        fixed_startup_checkpoint(source) as checkpoint_dir,
+        checkpoint_context as reference_directory,
         rlhf_server(
-            checkpoint_dir,
+            reference_directory,
             vllm_serve_args=reference_serve_args(
                 case,
                 port=port,
@@ -192,11 +196,10 @@ def reference_signature(
             env_dict=env_dict,
         ) as server,
     ):
-        signature = generation_signature(
-            server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
-        )
+        signature = capture_update_result(server, case, audit=audit)
 
-    _REFERENCE_SIGNATURES[cache_key] = signature
+    if audit is None:
+        _REFERENCE_SIGNATURES[cache_key] = signature
     return signature
 
 
@@ -272,7 +275,7 @@ def generation_signature(
 
 @contextmanager
 def weight_transfer_servers(
-    source: FixedRandomWeightSource,
+    source: WeightSource,
     case: WeightUpdateModelCase,
     *,
     backend: str,
@@ -280,109 +283,59 @@ def weight_transfer_servers(
     device_index: int,
     gpu_memory_utilization: float,
     env_dict: dict[str, str],
+    audit: WeightUpdateAudit | None = None,
 ):
     """Load W independently, then start the dummy lane under identical settings.
 
     The reference server must release every TP device before the live-update
     server starts. Both use the case's environment and the same generated W.
     """
-    reference = reference_signature(
-        source,
-        case,
-        payload_seed=source.seed,
-        port=get_open_port(),
-        gpu_memory_utilization=gpu_memory_utilization,
-        tensor_parallel_size=tensor_parallel_size,
-        device_index=device_index,
-        env_dict=env_dict,
-    )
-    for rank in range(tensor_parallel_size):
-        wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
-    port = get_open_port()
-    with rlhf_server(
-        case.model,
-        vllm_serve_args=live_update_serve_args(
+    with ExitStack() as stack:
+        model_directory = None
+        if audit is not None:
+            # Preserve loader metadata such as the quantization recipe for dummy startup.
+            model_directory = stack.enter_context(fixed_startup_checkpoint(source))
+        reference = reference_signature(
+            source,
+            case,
+            payload_seed=getattr(source, "seed", FIXED_WEIGHT_SEED),
+            port=get_open_port(),
+            gpu_memory_utilization=gpu_memory_utilization,
+            tensor_parallel_size=tensor_parallel_size,
+            device_index=device_index,
+            env_dict=env_dict,
+            audit=audit,
+            checkpoint_dir=model_directory,
+        )
+        for rank in range(tensor_parallel_size):
+            wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
+        port = get_open_port()
+        serve_args = live_update_serve_args(
             case,
             backend=backend,
             port=port,
             gpu_memory_utilization=gpu_memory_utilization,
             tensor_parallel_size=tensor_parallel_size,
-        ),
-        server_host="127.0.0.1",
-        server_port=port,
-        env_dict=env_dict,
-    ) as server:
-        dummy_signature = generation_signature(
-            server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
         )
-        yield server, reference, dummy_signature
-
-
-@contextmanager
-def hccl_weight_transfer_servers(
-    sources,
-    case,
-    *,
-    backend,
-    tensor_parallel_size,
-    device_index,
-    gpu_memory_utilization,
-    env_dict,
-    audit: WeightUpdateAudit | None = None,
-):
-    """Build independent references for explicit HCCL update sources.
-
-    Keep A's temporary directory alive for the live server's config/recipe.
-    Both references finish before the live server starts, sharing one NPU.
-    No reference cache is used: each source has independent weights/scales.
-    """
-    references = {}
-    with ExitStack() as stack:
-        model_directory = None
-        for name, source in sources.items():
-            directory = stack.enter_context(fixed_startup_checkpoint(source))
-            if model_directory is None:
-                model_directory = directory
-            for rank in range(tensor_parallel_size):
-                wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
-            port = get_open_port()
-            with rlhf_server(
-                directory,
-                vllm_serve_args=reference_serve_args(
-                    case,
-                    port=port,
-                    gpu_memory_utilization=gpu_memory_utilization,
-                    tensor_parallel_size=tensor_parallel_size,
-                ),
-                server_host="127.0.0.1",
-                server_port=port,
-                env_dict=env_dict,
-            ) as server:
-                references[name] = capture_update_result(server, case, audit=audit)
-        for rank in range(tensor_parallel_size):
-            wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
-        port = get_open_port()
-        with rlhf_server(
-            model_directory,
-            vllm_serve_args=[
+        if model_directory is not None:
+            serve_args = [
                 "--tokenizer",
                 case.model,
                 "--served-model-name",
                 case.model,
-                *live_update_serve_args(
-                    case,
-                    backend=backend,
-                    port=port,
-                    gpu_memory_utilization=gpu_memory_utilization,
-                    tensor_parallel_size=tensor_parallel_size,
-                ),
-            ],
-            server_host="127.0.0.1",
-            server_port=port,
-            env_dict=env_dict,
-        ) as server:
-            dummy = None if audit is not None else capture_update_result(server, case)
-            yield server, references, dummy
+                *serve_args,
+            ]
+        server = stack.enter_context(
+            rlhf_server(
+                model_directory if model_directory is not None else case.model,
+                vllm_serve_args=serve_args,
+                server_host="127.0.0.1",
+                server_port=port,
+                env_dict=env_dict,
+            )
+        )
+        dummy = None if audit is not None else capture_update_result(server, case)
+        yield server, reference, dummy
 
 
 def assert_weight_update_matches_reference(
@@ -520,9 +473,9 @@ def capture_quantized_pointers(server):
 
 
 def assert_quantized_storage_unchanged(initial, updates, case):
-    """Compare dummy -> A -> B -> A addresses within the same receiver only."""
+    """Compare dummy and every update's addresses within the same receiver."""
     assert initial and all(initial), f"{case.id}: missing initial inference tensor addresses"
-    assert len(updates) == 3, f"{case.id}: expected three A/B/A address snapshots"
+    assert len(updates) in (UPDATE_ROUNDS, UPDATE_ROUNDS + 1), f"{case.id}: missing update address snapshots"
     for update_round, actual in enumerate(updates, start=1):
         assert len(actual) == len(initial), f"{case.id}: worker count changed in round {update_round}"
         for rank, (before, after) in enumerate(zip(initial, actual, strict=True)):
@@ -534,9 +487,13 @@ def assert_quantized_storage_unchanged(initial, updates, case):
 
 
 def assert_quantized_updates(references, updates, case):
-    assert len(references) == 2 and len(updates) == 3, f"{case.id}: expected A/B/A and two fresh-load baselines"
-    for index, actual in enumerate(updates):
-        assert actual == references[index % 2], f"{case.id}: round {index + 1} differs from fresh-load"
+    assert len(references) in (1, 2), f"{case.id}: expected one or two fresh-load baselines"
+    expected = references * UPDATE_ROUNDS if len(references) == 1 else [references[0], references[1], references[0]]
+    assert len(updates) == len(expected), f"{case.id}: expected A/A or A/B/A updates"
+    for index, (actual, reference) in enumerate(zip(updates, expected, strict=True), start=1):
+        assert actual == reference, f"{case.id}: round {index} differs from fresh-load"
+    if len(references) == 1:
+        return
     assert updates[0]["generation"] != updates[1]["generation"], "A/B inference results did not change"
     for rank_a, rank_b in zip(updates[0]["tensors"], updates[1]["tensors"], strict=True):
         assert rank_a.keys() == rank_b.keys()
@@ -557,6 +514,7 @@ class MXWeightUpdateAudit:
 
     @staticmethod
     def check_updates(*, initial_state, updated_states, references, updates, case):
+        assert len(updated_states) == len(updates), f"{case.id}: missing update address snapshots"
         assert_quantized_storage_unchanged(initial_state, updated_states, case)
         assert_quantized_updates(references, updates, case)
 
