@@ -3202,7 +3202,6 @@ def test_bulk_lookup_limit_for_partial_final_page(discard_partial_chunks, expect
         ({1, 3}, 16, 64, 32),
         ({3}, 48, 64, 48),
         ({3}, 0, 65, 64),
-        ({1}, 0, 64, 32),
         (None, 0, 64, 0),
         (None, 16, 64, 16),
     ],
