@@ -28,12 +28,15 @@ from uuid import UUID, uuid4
 
 import pytest
 import torch
+from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import KVConnectorBlockState
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackEncoder
 from zmq.constants import RCVTIMEO, REP
 from zmq.error import ZMQError
@@ -497,7 +500,7 @@ class TestKVPoolScheduler(unittest.TestCase):
                 ) as lookup:
                     self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (0, False))
                 if expected:
-                    lookup.assert_called_once_with(request, 0)
+                    lookup.assert_called_once_with(request, 0, None)
                 else:
                     lookup.assert_not_called()
 
@@ -514,7 +517,7 @@ class TestKVPoolScheduler(unittest.TestCase):
                 ) as lookup:
                     self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (0, False))
                 if enabled:
-                    lookup.assert_called_once_with(request, 0)
+                    lookup.assert_called_once_with(request, 0, None)
                 else:
                     lookup.assert_not_called()
 
@@ -2954,7 +2957,7 @@ def test_hash_hit_preserves_subpage_boundary_and_local_apc(local_start, pool_end
     scheduler.load_specs["tail"] = LoadSpec(640, 1920, True)
     assert scheduler.load_async is (load_async is True)
     assert scheduler.get_num_new_matched_tokens(request, local_start) == (expected, expected > 0 and load_async is True)
-    scheduler._lookup_external_hit_tokens.assert_called_once_with(request, local_start)
+    scheduler._lookup_external_hit_tokens.assert_called_once_with(request, local_start, None)
     if expected:
         blocks = MagicMock()
         blocks.get_block_ids.return_value = (list(range(1, 1 + (local_start + expected) // 640)),)
@@ -3005,9 +3008,11 @@ def test_lookup_returns_length_and_tail_boundaries(mock_context_cls, mock_make_s
 
 
 @pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("use_eagle", [False, True])
 @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
-def test_bulk_lookup_passes_result_directly_to_load_spec(mock_client_cls, partial):
+def test_bulk_lookup_passes_result_directly_to_load_spec(mock_client_cls, partial, use_eagle):
     config = make_config()
+    config.speculative_config.use_eagle.return_value = use_eagle
     cache = make_resolved_cache_config(config)
     if partial:
         config.scheduler_config.disable_hybrid_kv_cache_manager = False
@@ -3033,6 +3038,47 @@ def test_bulk_lookup_passes_result_directly_to_load_spec(mock_client_cls, partia
     client.lookup.return_value = StoreLookupResult(0)
     assert scheduler.get_num_new_matched_tokens(request, 16) == (0, False)
     assert "lookup" not in scheduler.load_specs
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+def test_shared_hybrid_lookup_keeps_worker_owned_keys(mtp):
+    config = make_config(extra_config={"backend": "memcache", "store_tp_size": 1})
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    config.speculative_config.use_eagle.return_value = mtp
+    if mtp:
+        config.kv_transfer_config.kv_connector = "LayerwisePoolConnector"
+        config.speculative_config.method = "mtp"
+        config.num_prefill_lookahead_tokens = 1
+    cache = make_resolved_cache_config(config)
+    cache.kv_cache_groups.append(
+        KVCacheGroupSpec(
+            ["state"], LegacyMambaSpec(shapes=((4,),), dtypes=(torch.float32,), block_size=16, mamba_cache_mode="align")
+        )
+    )
+    groups = {"prefix_groups": [0, 1], "target_groups": [0, 1], "stateful": True}
+    with patch(
+        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.get_shared_groups", return_value=groups
+    ):
+        scheduler = KVPoolScheduler(config, False, cache)
+    assert scheduler.cache_coordinator is not None
+    client = MagicMock(closed=False)
+    client.lookup.return_value = StoreLookupResult(32)
+    scheduler.client = client
+    tokens = list(range(64))
+    request = SimpleNamespace(
+        request_id="shared",
+        num_tokens=64,
+        prompt_token_ids=tokens,
+        all_token_ids=tokens,
+        block_hashes=[b"h"] * 4,
+        mm_features=[],
+        prompt_embeds=None,
+    )
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (16, False)
+    kwargs = {"draft_suffixes": [16, 32, 48]} if mtp else {}
+    expected_limit = 48 if scheduler.use_eagle and not scheduler.num_hash_lookahead_tokens else 63
+    client.lookup.assert_called_once_with(expected_limit, request.block_hashes, [0, 1], hbm_hit_tokens=16, **kwargs)
+    assert scheduler.load_specs["shared"].pool_hit_tokens == 32
 
 
 @pytest.mark.parametrize("block_key", [False, True])
@@ -3100,3 +3146,178 @@ def test_partial_hit_save_policy_for_layerwise_vs_async_bulk(use_layerwise, expe
     if expected_can_save:
         assert (meta.save_start_token, meta.save_end_token) == (0, 64)
         assert load_spec.clamp_save_start(0, 16) == 1
+
+
+def _make_hybrid_lookup_scheduler(mode, family, use_eagle):
+    config = make_config(extra_config={"backend": "memcache" if mode.startswith("memcache") else "mooncake"})
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    config.speculative_config.use_eagle.return_value = use_eagle
+    state_spec = (
+        LegacyMambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,), mamba_cache_mode="align")
+        if family == "mamba"
+        else SlidingWindowSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=16)
+    )
+    groups = [
+        KVCacheGroupSpec(
+            ["layer.0"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+        ),
+        KVCacheGroupSpec(["layer.1"], state_spec),
+    ]
+    cache = KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=groups)
+    if mode == "memcache_offload":
+        cache.kv_transfer_config = SimpleNamespace(kv_connector_extra_config={LAYERWISE_REUSE_BACKING_BYTES: 4096})
+    return create_kv_pool_scheduler(
+        config, use_layerwise=mode != "bulk", kv_cache_config=make_resolved_cache_config(config, cache)
+    )
+
+
+@pytest.mark.parametrize("discard_partial_chunks,expected_limit", [(True, 64), (False, 65)])
+def test_bulk_lookup_limit_for_partial_final_page(discard_partial_chunks, expected_limit):
+    scheduler = _make_hybrid_lookup_scheduler("bulk", "mamba", use_eagle=False)
+    scheduler._discard_partial_chunks = discard_partial_chunks
+    scheduler.client = MagicMock(closed=False)
+    scheduler.client.lookup.return_value = StoreLookupResult(64)
+    tokens = list(range(66))
+    request = SimpleNamespace(
+        request_id="partial-page",
+        num_tokens=len(tokens),
+        prompt_token_ids=tokens,
+        block_hashes=[bytes([i]) * 32 for i in range(4)],
+    )
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (64, False)
+    scheduler.client.lookup.assert_called_once_with(expected_limit, request.block_hashes, [0, 1], hbm_hit_tokens=0)
+
+
+@pytest.mark.parametrize("mode", ["bulk", "mooncake_layerwise", "memcache_layerwise", "memcache_offload"])
+@pytest.mark.parametrize("use_eagle", [False, True])
+@pytest.mark.parametrize("family", ["mamba", "swa"])
+@pytest.mark.parametrize(
+    "snapshots,local_tokens,prompt_tokens,expected",
+    [
+        ({3}, 0, 64, 0),
+        ({1, 3}, 0, 64, 32),
+        ({2, 3}, 0, 64, 48),
+        ({0, 3}, 16, 64, 16),
+        ({1, 3}, 16, 64, 32),
+        ({3}, 48, 64, 48),
+        ({3}, 0, 65, 64),
+        (None, 0, 64, 0),
+        (None, 16, 64, 16),
+    ],
+)
+def test_hybrid_lookup_loads_only_reachable_prefixes(
+    mode, use_eagle, family, snapshots, local_tokens, prompt_tokens, expected
+):
+    """A full hit must not turn into a load of a missing predecessor state."""
+    scheduler = _make_hybrid_lookup_scheduler(mode, family, use_eagle)
+    init_none_hash(sha256)
+    request = Request(
+        request_id="sparse-state",
+        prompt_token_ids=list(range(prompt_tokens)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(16, sha256),
+    )
+    hashes = request.block_hashes
+    coordinator = scheduler.cache_coordinator
+    assert isinstance(coordinator, AscendStoreCoordinator)
+    if snapshots is None:
+        # Use the current save policy, not an arbitrary missing-key layout:
+        # The producer retains the 64-token checkpoint but not the one at 48.
+        # Its exact 64-token consumer must not load a nonexistent 48-token state.
+        coordinator.retention_interval = 0
+        producer = Request(
+            request_id="producer",
+            prompt_token_ids=list(range(96 if coordinator.use_eagle else 80)),
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(16, sha256),
+        )
+        masks = coordinator.store_mask(producer.num_tokens, num_prompt_tokens=producer.num_tokens)
+        stored = {
+            group: {h for h, keep in zip(producer.block_hashes, mask) if keep} for group, mask in enumerate(masks)
+        }
+        assert hashes[3] in stored[1]
+        assert hashes[2] not in stored[1]
+    else:
+        stored = {0: set(hashes), 1: {hashes[i] for i in snapshots}}
+
+    if mode == "bulk":
+        # Replace only the lookup transport; use the production coordinator and
+        # vLLM cache managers to resolve the sparse store's reachable prefixes.
+        def lookup(token_len, block_hashes, group_ids, *, hbm_hit_tokens):
+            assert group_ids == [0, 1]
+            hit = coordinator.find_reachable_hit_tokens(
+                block_hashes,
+                token_len,
+                lambda group_id, group_hashes, mask: [
+                    h for i, h in enumerate(group_hashes) if h in stored[group_id] and (mask is None or mask[i])
+                ],
+                hbm_hit_tokens=hbm_hit_tokens,
+            )
+
+            return StoreLookupResult(hit)
+
+        client = MagicMock(closed=False)
+        scheduler.client = client
+
+        client.lookup.side_effect = lookup
+    else:
+        assert isinstance(scheduler, LayerwiseKVPoolScheduler)
+        readable_keys = {
+            key
+            for group_id, group_hashes in stored.items()
+            for block_hash in group_hashes
+            for key in scheduler._make_layerwise_hit_check_keys(group_id, block_hash.hex())
+        }
+        scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [key in readable_keys for key in keys]
+
+    with patch.object(coordinator, "find_reachable_hit_tokens", wraps=coordinator.find_reachable_hit_tokens) as lookup:
+        hit, is_async = scheduler.get_num_new_matched_tokens(request, local_tokens)
+    if mode == "memcache_offload" and family == "mamba" and prompt_tokens == 64:
+        assert lookup.call_args.args[1] == 48
+    assert hit == expected - local_tokens
+    assert not is_async
+    if hit:
+        load = scheduler.load_specs[request.request_id]
+        assert load.kvpool_cached_tokens == expected
+        assert hashes[expected // 16 - 1] in stored[1]
+        assert load.vllm_cached_tokens == local_tokens
+    if mode == "bulk":
+        if local_tokens < scheduler._floor_to_cache_transfer_granularity(prompt_tokens - 1):
+            client.lookup.assert_called_once()
+        if not hit:
+            assert request.request_id not in scheduler.load_specs
+        else:
+            assert load.kvpool_store_skip_tokens == 0
+    elif mode == "mooncake_layerwise":
+        assert scheduler.store_scheduler.batch_is_readable.call_count == 2
+    if mode == "bulk" and prompt_tokens == 64 and local_tokens == 0:
+        blocks = MagicMock()
+        blocks.get_block_ids.return_value = ([1, 2, 3, 4], [5, 6, 7, 8])
+        scheduler.update_state_after_alloc(request, blocks, hit)
+        new_req = SimpleNamespace(
+            req_id=request.request_id,
+            block_ids=([1, 2, 3, 4], [5, 6, 7, 8]),
+            prompt_token_ids=request.prompt_token_ids,
+            prefill_token_ids=request.prompt_token_ids,
+            num_computed_tokens=hit,
+        )
+        output = SimpleNamespace(num_scheduled_tokens={request.request_id: 64 - hit})
+        meta = scheduler._process_new_request(new_req, output, False)
+        if hit:
+            worker = KVPoolWorker.__new__(KVPoolWorker)
+            worker.group_uses_align_state = [False, family == "mamba"]
+            worker.kv_recv_thread = MagicMock()
+            worker.load_async = True
+            worker.cache_transfer_granularity = 16
+            assert meta is not None and meta.load_spec is not None
+            metadata = AscendConnectorMetadata(set())
+            metadata.add_request(meta)
+            worker.start_load_kv(metadata)
+            worker.kv_recv_thread.add_request.assert_called_once_with(meta)
+            assert meta.load_spec.token_len == expected
+        else:
+            assert meta is not None and meta.can_save and meta.load_spec is None
+            assert request.request_id not in scheduler._async_loading_req_ids

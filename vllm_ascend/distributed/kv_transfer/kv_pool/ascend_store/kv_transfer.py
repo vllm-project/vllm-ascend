@@ -894,15 +894,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             store_masks = None
         load_spec = req_meta.load_spec
         skip_start = load_spec.vllm_cached_tokens if load_spec is not None else 0
-        skip_end = (
-            (
-                load_spec.kvpool_store_skip_tokens
-                if load_spec.kvpool_store_skip_tokens is not None
-                else load_spec.kvpool_cached_tokens
-            )
-            if load_spec is not None
-            else 0
-        )
+        skip_end = load_spec.store_skip_tokens if load_spec is not None else 0
         save_start_token = self.get_saved_offset(req_id)
 
         def should_skip(start: int, end: int, group_save_start: int) -> bool:

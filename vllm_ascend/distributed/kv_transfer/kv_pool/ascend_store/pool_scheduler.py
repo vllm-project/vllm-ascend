@@ -259,6 +259,19 @@ class BaseKVPoolScheduler(ABC):
     def _floor_to_cache_transfer_granularity(self, token_len: int) -> int:
         return token_len // self.cache_transfer_granularity * self.cache_transfer_granularity
 
+    @property
+    def _requires_aligned_state(self) -> bool:
+        return len(self.cacheable_group_ids) != len(self.original_block_size) or (
+            self.layerwise_offload and bool(self.num_mamba_speculative_blocks_by_group)
+        )
+
+    @property
+    def _uses_bounded_lookup(self) -> bool:
+        if self.shared_pool_enabled:
+            # The shared worker owns its object layout and checkpoint selection.
+            return bool(self.shared_groups and self.shared_groups["stateful"])
+        return self.cache_coordinator is not None and not self.enable_partial_hash_hits
+
     def _infer_mamba_groups(self) -> dict[int, int]:
         """Validate Mamba cache modes and return hybrid group scratch counts."""
         if self.kv_cache_config is None:
@@ -315,44 +328,30 @@ class BaseKVPoolScheduler(ABC):
         # it drops a local sub-block tail only if the remote hit strictly
         # extends it.
 
-        lookup_result = self._lookup_external_hit_tokens(request, num_computed_tokens)
+        reuse_limit = None
+        # A shorter prefix can require a different checkpoint or sliding-window tail.
+        if self._uses_bounded_lookup:
+            reuse_limit = max(0, request.num_tokens - 1)
+            if (self.use_eagle and not self.num_hash_lookahead_tokens) or self._requires_aligned_state:
+                reuse_limit = self._floor_to_cache_transfer_granularity(reuse_limit)
+        lookup_result = self._lookup_external_hit_tokens(request, num_computed_tokens, reuse_limit)
         if lookup_result is None or not lookup_result.hit_length:
             return 0, False
         num_external_hit_tokens = lookup_result.hit_length
 
-        store_skip_tokens = num_external_hit_tokens
-        if self.use_eagle and not self.enable_partial_hash_hits and not self.num_hash_lookahead_tokens:
-            # Keep the draft model's recomputation zone intact: the
-            # generation-point hidden states must be freshly computed, and the
-            # local prefix-cache path already drops its trailing block
-            # (drop_eagle_block). Only trim the external hit when it reaches
-            # into the prompt's final granularity block, so that (local +
-            # external) never covers the last block whose KV the engine will
-            # rewrite during MTP draft/verify steps. Partial hits that stop on
-            # an interior block boundary carry a valid mamba state snapshot
-            # at that boundary and can be loaded as-is.
-            # The final granularity block starts at the lcm-aligned boundary
-            # containing the last token; num_tokens - lcm_block_size equals
-            # that boundary only for lcm-aligned prompts and over-trims
-            # unaligned prompts whose hit stops exactly on the boundary.
-            final_block_start = (request.num_tokens - 1) // self.lcm_block_size * self.lcm_block_size
-            hit_reaches_final_block = num_external_hit_tokens > final_block_start
-            if hit_reaches_final_block:
-                num_external_hit_tokens = max(
-                    num_computed_tokens,
-                    num_external_hit_tokens - self.lcm_block_size,
-                )
-        if num_external_hit_tokens == request.num_tokens:
-            num_external_hit_tokens -= 1
-        if len(self.cacheable_group_ids) != len(self.original_block_size):
-            # Private compressor state is rebuilt locally. Recompute the last
-            # whole token page rather than resume inside a compressed block.
-            num_external_hit_tokens = self._floor_to_cache_transfer_granularity(num_external_hit_tokens)
+        # A recoverable sparse hit does not prove that earlier eligible pages exist.
+        store_skip_tokens = num_external_hit_tokens if reuse_limit is None else 0
+        if reuse_limit is None:
+            if self.use_eagle and not self.enable_partial_hash_hits and not self.num_hash_lookahead_tokens:
+                final_block_start = (request.num_tokens - 1) // self.lcm_block_size * self.lcm_block_size
+                if num_external_hit_tokens > final_block_start:
+                    num_external_hit_tokens = max(num_computed_tokens, num_external_hit_tokens - self.lcm_block_size)
+            if num_external_hit_tokens == request.num_tokens:
+                num_external_hit_tokens -= 1
+            if len(self.cacheable_group_ids) != len(self.original_block_size):
+                num_external_hit_tokens = self._floor_to_cache_transfer_granularity(num_external_hit_tokens)
 
-        if num_external_hit_tokens < num_computed_tokens:
-            need_to_allocate = 0
-        else:
-            need_to_allocate = num_external_hit_tokens - num_computed_tokens
+        need_to_allocate = max(0, num_external_hit_tokens - num_computed_tokens)
 
         logger.info(
             "Reqid: %s, Total tokens %d, kvpool hit tokens: %d, need to load: %d",
@@ -362,7 +361,7 @@ class BaseKVPoolScheduler(ABC):
             need_to_allocate,
         )
 
-        process_hit_without_alloc = self._process_hit_without_alloc(store_skip_tokens)
+        process_hit_without_alloc = self._process_hit_without_alloc(lookup_result.hit_length)
         if need_to_allocate <= 0 and not process_hit_without_alloc:
             return 0, False
 
@@ -386,7 +385,7 @@ class BaseKVPoolScheduler(ABC):
 
         return need_to_allocate, self.load_async
 
-    def _process_hit_without_alloc(self, store_skip_tokens: int) -> bool:
+    def _process_hit_without_alloc(self, hit_tokens: int) -> bool:
         """Whether to process an external hit without allocating new blocks."""
         return False
 
@@ -399,7 +398,9 @@ class BaseKVPoolScheduler(ABC):
         return None
 
     @abstractmethod
-    def _lookup_external_hit_tokens(self, request: "Request", num_computed_tokens: int) -> StoreLookupResult | None:
+    def _lookup_external_hit_tokens(
+        self, request: "Request", num_computed_tokens: int, reuse_limit: int | None = None
+    ) -> StoreLookupResult | None:
         """Return the external cache hit using the selected transfer mode."""
 
     def register_finished_partial_tail(
@@ -667,8 +668,10 @@ class BaseKVPoolScheduler(ABC):
         if not load_spec:
             return None
         num_tokens_to_compute = load_spec.kvpool_cached_tokens
-        if (num_tokens_to_compute % self._block_size != 0) and (
-            num_tokens_to_compute == len(request.prompt_token_ids) - 1
+        if (
+            not self._uses_bounded_lookup
+            and (num_tokens_to_compute % self._block_size != 0)
+            and (num_tokens_to_compute == len(request.prompt_token_ids) - 1)
         ):
             num_tokens_to_compute = num_tokens_to_compute + 1
         previous_tracker = self._request_trackers.get(request_id)
@@ -1110,7 +1113,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         # The store job owns exact block refs, so request cleanup need not wait.
         return False
 
-    def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
+    def _lookup_external_hit_tokens(
+        self, request: Request, num_computed_tokens: int, reuse_limit: int | None = None
+    ) -> StoreLookupResult | None:
         # Core may reschedule the request with zero computed tokens after an
         # import failure. A key can still be visible to lookup while GET fails.
         if request.request_id in self._failed_external_load_req_ids:
@@ -1121,11 +1126,13 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             token_len = num_prompt_tokens
         else:
             token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
-            if len(self.cacheable_group_ids) != len(self.original_block_size):
+            if reuse_limit is None and len(self.cacheable_group_ids) != len(self.original_block_size):
                 # Private compressor state is rebuilt from a whole token page.
                 token_len = self._floor_to_cache_transfer_granularity(min(token_len, max(num_prompt_tokens - 1, 0)))
             elif self._discard_partial_chunks or self.num_hash_lookahead_tokens:
                 token_len = self._floor_to_cache_transfer_granularity(token_len)
+        if reuse_limit is not None:
+            token_len = min(token_len, reuse_limit)
         if token_len < self.cache_transfer_granularity or num_computed_tokens >= token_len:
             return None
         if self.client is None or self.client.closed:
