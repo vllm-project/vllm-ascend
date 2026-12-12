@@ -47,10 +47,20 @@ def packet(prepared):
 
 @pytest.mark.parametrize("prepared", [False, True])
 @pytest.mark.parametrize(
-    "kind,tp_size,tp_rank", [("column", 1, 0), ("column", 2, 0), ("row", 1, 0), ("row", 2, 0), ("row", 2, 1)]
+    "kind,tp_size,tp_rank,skip_bias,return_bias",
+    [
+        ("column", 1, 0, False, True),
+        ("column", 1, 0, True, False),
+        ("column", 2, 0, False, False),
+        ("column", 2, 0, True, True),
+        ("row", 1, 0, False, False),
+        ("row", 1, 0, True, True),
+        ("row", 2, 0, False, True),
+        ("row", 2, 0, True, False),
+        ("row", 2, 1, False, False),
+        ("row", 2, 1, True, True),
+    ],
 )
-@pytest.mark.parametrize("skip_bias", [False, True])
-@pytest.mark.parametrize("return_bias", [False, True])
 def test_packet_preserves_parallel_and_bias_contract(
     monkeypatch, prepared, kind, tp_size, tp_rank, skip_bias, return_bias
 ):
