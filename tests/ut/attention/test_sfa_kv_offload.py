@@ -209,7 +209,11 @@ def test_mtp_rewrite_invalidates_membership_slot_map():
     assert bool((control[:, 0] == -1).all())
 
 
-def test_fused_overlap_external_plan_passes_raw_topk_and_full_selection_state():
+@pytest.mark.parametrize(
+    "query_case",
+    ["compact", "legacy_operator", "strided_nope", "strided_rope"],
+)
+def test_fused_overlap_external_plan_passes_raw_topk_and_full_selection_state(query_case):
     """
     Test that the fused overlap external plan receives the raw topk indices and the full selection state,
     and that the fused op receives the correct inputs.
@@ -217,6 +221,11 @@ def test_fused_overlap_external_plan_passes_raw_topk_and_full_selection_state():
     impl = _make_fused_overlap_impl()
     ql_nope = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3)
     q_pe = torch.ones((2, 2, 1), dtype=torch.float32)
+    if query_case == "strided_nope":
+        ql_nope = ql_nope.transpose(0, 1)
+    elif query_case == "strided_rope":
+        q_pe = q_pe.transpose(0, 1)
+    expect_split = query_case == "compact"
     topk = torch.tensor([[0, -1, 2, 5], [3, 7, 1, -1]], dtype=torch.int64)
     full_kv_cpu = torch.zeros((3, 4, 1, 3), dtype=torch.float32)
     full_rope_cpu = torch.zeros((3, 4, 1, 1), dtype=torch.float32)
@@ -262,10 +271,14 @@ def test_fused_overlap_external_plan_passes_raw_topk_and_full_selection_state():
         call_order.append("wait_writeback")
         assert capturing is False
 
-    def fused_op(**kwargs):
+    def record_fused_call(**kwargs):
         call_order.append("fused")
         fused_inputs.update(kwargs)
         return kwargs["query"] + 10
+
+    fused_op = MagicMock(spec=record_fused_call, side_effect=record_fused_call)
+    if query_case != "legacy_operator":
+        fused_op.split_query = MagicMock(side_effect=record_fused_call)
 
     manager = SimpleNamespace(
         topk_buffers_k=[torch.zeros((4, 8, 1, 3), dtype=torch.float32)],
@@ -280,6 +293,7 @@ def test_fused_overlap_external_plan_passes_raw_topk_and_full_selection_state():
 
     with (
         patch.object(impl, "_require_custom_op", return_value=fused_op),
+        patch.object(torch, "cat", wraps=torch.cat) as cat,
         patch(
             "vllm_ascend.attention.sfa_kv_offload.get_sparse_kv_offload_manager",
             return_value=manager,
@@ -313,10 +327,22 @@ def test_fused_overlap_external_plan_passes_raw_topk_and_full_selection_state():
     assert fused_inputs["selection_kv_block_status"].shape == (4, 1, 8)
     assert fused_inputs["selection_membership_map"].shape == (4, 16400)
     assert fused_inputs["selection_membership_map"].dtype == torch.int16
-    torch.testing.assert_close(
-        fused_inputs["query"],
-        torch.cat([ql_nope, q_pe], dim=-1),
-    )
+    if expect_split:
+        cat.assert_not_called()
+        fused_op.assert_not_called()
+        fused_op.split_query.assert_called_once()
+        assert fused_inputs["query"] is ql_nope
+        assert fused_inputs["query_rope"] is q_pe
+    else:
+        cat.assert_called_once()
+        fused_op.assert_called_once()
+        if query_case != "legacy_operator":
+            fused_op.split_query.assert_not_called()
+        assert "query_rope" not in fused_inputs
+        torch.testing.assert_close(
+            fused_inputs["query"],
+            torch.cat([ql_nope, q_pe], dim=-1),
+        )
     assert plan_inputs["selection_membership_map"].data_ptr() == fused_inputs["selection_membership_map"].data_ptr()
     expected_topk = torch.tensor(
         [[[0, -1, 2, 5]], [[3, 7, 1, -1]]],
