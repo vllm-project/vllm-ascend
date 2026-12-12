@@ -40,6 +40,10 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, get_moe_
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
+from vllm_ascend.ops.fused_moe.ffn_dual_overlap import (
+    can_run_moe_microbatch_pipeline,
+    run_moe_microbatch_pipeline,
+)
 from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method, setup_moe_comm_method
 from vllm_ascend.ops.fused_moe.moe_mlp import maybe_record_event
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
@@ -837,6 +841,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 )
                 return None, routed_out
             shared_hidden_states = shared_experts_input if shared_experts_input is not None else hidden_states
+            if can_run_moe_microbatch_pipeline(self, hidden_states):
+                return run_moe_microbatch_pipeline(self, hidden_states, router_logits, shared_hidden_states, input_ids)
             if self.ascend_shared_experts is None:
                 if self.is_internal_router:
                     router_logits = self._compute_router_logits(hidden_states, router_logits)

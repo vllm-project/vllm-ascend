@@ -1,0 +1,2 @@
+category: performance
+summary: Add microbatch SDMA communication/computation overlap pipeline for Ascend A2 AllGather W4A8 MoE prefill.
