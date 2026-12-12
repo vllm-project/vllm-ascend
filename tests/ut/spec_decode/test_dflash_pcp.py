@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.config.vllm import set_current_vllm_config
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -16,7 +18,7 @@ import vllm_ascend.models.qwen3_dflash2 as model_module
 import vllm_ascend.ops.vocab_parallel_embedding as vocab_module
 import vllm_ascend.worker.v2.pcp_manager as pcp_module
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as spec_module
-from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, VocabParallelMode
 
 
 @pytest.mark.parametrize("pcp_enabled", [False, True])
@@ -61,36 +63,41 @@ def test_candidate_topk_covers_all_resident_vocab_shards(monkeypatch, pcp_size, 
         "fp32_boundary": (1 << 24) - world_size * shard_size,
         "above_fp32_boundary": (1 << 24) + 1,
     }[vocab_range]
-    # Keep the final vocabulary row padded, even when it has the largest logit.
+    # Keep both the final padding row and one target-only row past the draft
+    # selector vocabulary masked, even when both have the largest logits.
+    selector_vocab = id_offset + world_size * shard_size - 2
     logits = torch.arange(2 * world_size * shard_size, dtype=dtype).reshape(2, -1)
     logits[0] = logits[0].flip(0)
-    logits[:, -1] = 1000
+    logits[:, -2:] = 1000
     local_rank = world_size - 1
     local_logits = logits[:, local_rank * shard_size :].clone()
     head = SimpleNamespace(
         weight=local_logits.T,
         quant_method=UnquantizedEmbeddingMethod(),
         parallel_mode=VocabParallelMode.PCP_X_TP if pcp_size > 1 else VocabParallelMode.STANDARD,
+        tp_size=world_size,
         num_embeddings_padded=id_offset + world_size * shard_size,
         shard_indices=SimpleNamespace(
             num_org_vocab_padding=1, org_vocab_start_index=id_offset + local_rank * shard_size
         ),
     )
+    cfg = SimpleNamespace(model_config=SimpleNamespace(head_dtype=None))
+    with set_current_vllm_config(cfg):
+        processor = LogitsProcessor(selector_vocab)
+    assert isinstance(processor, AscendLogitsProcessor)
     model = SimpleNamespace(
         lm_head=head,
+        candidate_logits_processor=processor,
         lmhead_tp_candidate_capacity=2,
         model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=top_k)),
-        output_multiplier=1.0,
-        final_logit_softcapping=None,
     )
-    logits[:, -1] = -float("inf")
+    logits[:, -2:] = -float("inf")
     shard_values, shard_ids = [], []
     for rank in range(world_size):
         values, ids = logits[:, rank * shard_size : (rank + 1) * shard_size].topk(top_k, dim=-1)
         shard_values.append(values)
         shard_ids.append(ids + id_offset + rank * shard_size)
 
-    monkeypatch.setattr(model_module, "get_tensor_model_parallel_world_size", lambda: tp_size)
     calls = []
     packed = dtype != torch.float64 and vocab_range != "above_fp32_boundary"
 
@@ -105,8 +112,13 @@ def test_candidate_topk_covers_all_resident_vocab_shards(monkeypatch, pcp_size, 
             candidates = shard_ids if tensor.dtype == torch.int64 else shard_values
         expected_input = candidates[-1] if pcp else torch.cat(candidates[-pcp_size:], dim=dim)
         torch.testing.assert_close(tensor, expected_input, rtol=0, atol=0)
-        selected = candidates[-pcp_size:] if pcp else candidates
-        return torch.cat(selected, dim=dim)
+        if pcp:
+            selected = list(candidates[-pcp_size:])
+            selected[-1] = tensor
+            return torch.cat(selected, dim=dim)
+        tp_cols = [torch.cat(candidates[c * pcp_size : (c + 1) * pcp_size], dim=dim) for c in range(tp_size)]
+        tp_cols[-1] = tensor
+        return torch.cat(tp_cols, dim=dim)
 
     monkeypatch.setattr(
         vocab_module,
@@ -121,6 +133,7 @@ def test_candidate_topk_covers_all_resident_vocab_shards(monkeypatch, pcp_size, 
     ids, values = model_module.DFlash2Qwen3ForCausalLM.compute_candidates(model, torch.eye(2, dtype=dtype))
     expected_values, expected_ids = logits.topk(top_k, dim=-1)
     torch.testing.assert_close(ids, expected_ids + id_offset)
+    assert bool((ids < selector_vocab).all())
     torch.testing.assert_close(values, expected_values.float())
     assert len(calls) == (1 if packed else 2) * (int(pcp_size > 1) + int(tp_size > 1))
 
@@ -133,6 +146,7 @@ def test_candidate_topk_covers_all_resident_vocab_shards(monkeypatch, pcp_size, 
 def test_candidate_topk_lmhead_tp_preserves_each_dp_request(monkeypatch, rank, dtype, id_offset):
     """All eight vocabulary shards must score the same request, including idle DP ranks."""
     world_size, capacity, hidden_size, shard_size, top_k = 8, 3, 4, 5, 3
+    selector_vocab = id_offset + world_size * shard_size - 2
     counts = [0, 1, 3, 2, 1, 0, 2, 3]
     generator = torch.Generator().manual_seed(41)
     hidden = torch.randn(world_size, capacity, hidden_size, generator=generator, dtype=dtype)
@@ -141,7 +155,7 @@ def test_candidate_topk_lmhead_tp_preserves_each_dp_request(monkeypatch, rank, d
     weight = torch.randn(world_size * shard_size, hidden_size, generator=generator, dtype=dtype)
     all_hidden = hidden.flatten(0, 1)
     full_logits = all_hidden @ weight.T
-    full_logits[:, -1] = -float("inf")
+    full_logits[:, -2:] = -float("inf")
     shard_values, shard_ids = [], []
     for shard in range(world_size):
         vals, ids = full_logits[:, shard * shard_size : (shard + 1) * shard_size].topk(top_k, dim=-1)
@@ -180,16 +194,20 @@ def test_candidate_topk_lmhead_tp_preserves_each_dp_request(monkeypatch, rank, d
             num_org_vocab_padding=int(rank == world_size - 1), org_vocab_start_index=id_offset + rank * shard_size
         ),
     )
+    cfg = SimpleNamespace(model_config=SimpleNamespace(head_dtype=None))
+    with set_current_vllm_config(cfg):
+        processor = LogitsProcessor(selector_vocab, scale=1.25, soft_cap=2.0)
     model = SimpleNamespace(
         lm_head=head,
+        candidate_logits_processor=processor,
         lmhead_tp_candidate_capacity=capacity,
         model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=top_k)),
-        output_multiplier=1.25,
-        final_logit_softcapping=2.0,
     )
     ids, values = model_module.DFlash2Qwen3ForCausalLM.compute_candidates(model, hidden[rank, : counts[rank]])
     expected_values, expected_ids = full_logits[rank * capacity : rank * capacity + counts[rank]].topk(top_k, dim=-1)
     torch.testing.assert_close(ids, expected_ids + id_offset)
+    if ids.numel() > 0:
+        assert bool((ids < selector_vocab).all())
     torch.testing.assert_close(values, torch.tanh(expected_values.float() * 1.25 / 2.0) * 2.0)
     assert len(calls) == (1 if packed else 2)
 
@@ -310,12 +328,14 @@ def test_candidate_topk_composes_standard_tp(monkeypatch, rank):
         num_embeddings_padded=fg_world * tp_world * shard_size,
         shard_indices=SimpleNamespace(num_org_vocab_padding=0, org_vocab_start_index=rank * shard_size),
     )
+    cfg = SimpleNamespace(model_config=SimpleNamespace(head_dtype=None))
+    with set_current_vllm_config(cfg):
+        processor = LogitsProcessor(fg_world * tp_world * shard_size - 1, scale=1.25, soft_cap=2.0)
     model = SimpleNamespace(
         lm_head=head,
+        candidate_logits_processor=processor,
         lmhead_tp_candidate_capacity=capacity,
         model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=top_k)),
-        output_multiplier=1.25,
-        final_logit_softcapping=2.0,
     )
     ids, values = model_module.DFlash2Qwen3ForCausalLM.compute_candidates(model, hidden[rank, : counts[rank]])
     expected_values, expected_ids = full_logits[rank * capacity : rank * capacity + counts[rank]].topk(top_k, dim=-1)
@@ -323,3 +343,37 @@ def test_candidate_topk_composes_standard_tp(monkeypatch, rank):
     torch.testing.assert_close(values, torch.tanh(expected_values.float() * 1.25 / 2.0) * 2.0)
     # Packed scores and IDs cross the TP group in a single exchange.
     assert tp_calls == [-2]
+
+
+def test_dflash2_init_bounds_candidate_processor_and_rejects_quantized_head(monkeypatch):
+    """DFlash2Qwen3ForCausalLM bounds candidate_logits_processor to draft vocab and enforces unquantized LM head."""
+    draft_hf = SimpleNamespace(
+        vocab_size=12,
+        dflash_config={"output_multiplier": 1.25, "final_logit_softcapping": 2.0},
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(get_vocab_size=lambda: 32, head_dtype=None),
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config=draft_hf),
+            num_speculative_tokens=4,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=3),
+    )
+
+    def fake_parent_init(self, *, vllm_config, prefix=""):
+        torch.nn.Module.__init__(self)
+        self.config = draft_hf
+        self.model = SimpleNamespace(candidate_selector=SimpleNamespace(top_k=2))
+        self.lm_head = SimpleNamespace(quant_method=object())
+
+    monkeypatch.setattr(model_module.DFlashQwen3ForCausalLM, "__init__", fake_parent_init)
+    with set_current_vllm_config(vllm_config):
+        model = model_module.DFlash2Qwen3ForCausalLM(vllm_config=vllm_config)
+
+    assert isinstance(model.candidate_logits_processor, AscendLogitsProcessor)
+    assert model.candidate_logits_processor.org_vocab_size == 12
+    assert model.candidate_logits_processor.scale == 1.25
+    assert model.candidate_logits_processor.soft_cap == 2.0
+    assert model.lmhead_tp_candidate_capacity == 12
+    with pytest.raises(ValueError, match="unquantized target LM head"):
+        model.compute_candidates(torch.zeros(2, 4))
