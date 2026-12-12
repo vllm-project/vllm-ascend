@@ -82,18 +82,13 @@ class PreemptOffloadWorker:
             logger.warning("No KV caches to offload.")
             return
 
-        any_tensor = next(iter(kv_caches.values()))
-        if isinstance(any_tensor, (tuple, list)):
-            any_tensor = any_tensor[0]
-        self.device = any_tensor.device
-
         assert self.kv_cache_config is not None
         self.num_gpu_blocks = self.kv_cache_config.num_blocks
         self.block_size_scale = {}
 
         scheduler_gpu_kv_cache_tensors = []
         for t in self.kv_cache_config.kv_cache_tensors:
-            if get_kv_cache_tensor_layers(t):
+            if not getattr(t, "host_resident", False) and get_kv_cache_tensor_layers(t):
                 scheduler_gpu_kv_cache_tensors.append(t)
         scheduler_gpu_total_bytes = sum(t.size for t in scheduler_gpu_kv_cache_tensors)
         if self.cpu_capacity_bytes is None:
@@ -105,7 +100,11 @@ class PreemptOffloadWorker:
             )
 
         mamba_layers: dict[str, MambaSpec] = {}
+        host_layers: set[str] = set()
         for group in self.kv_cache_config.kv_cache_groups:
+            if getattr(group, "host_resident", False):
+                host_layers.update(group.layer_names)
+                continue
             for layer_name in group.layer_names:
                 layer_spec = group.kv_cache_spec
                 if isinstance(layer_spec, UniformTypeKVCacheSpecs):
@@ -118,12 +117,16 @@ class PreemptOffloadWorker:
         mamba_cache_name_by_view: dict[tuple[int, torch.Size, tuple[int, ...], torch.dtype, bool], str] = {}
         cache_name_max_size: dict[int, int] = {}
         for layer_name, layer_tensor in kv_caches.items():
+            if layer_name in host_layers:
+                continue
+            mamba_spec = mamba_layers.get(layer_name)
+            if mamba_spec is not None and isinstance(layer_tensor, torch.Tensor) and layer_tensor.dtype == torch.int8:
+                layer_tensor = self._get_bound_mamba_states(layer_name, layer_tensor, mamba_spec)
             states = list(enumerate(layer_tensor)) if isinstance(layer_tensor, (tuple, list)) else [(0, layer_tensor)]
             for state_idx, single_tensor in states:
                 logical_name = f"{layer_name}.{state_idx}" if isinstance(layer_tensor, (tuple, list)) else layer_name
                 if single_tensor.numel() == 0:
                     continue
-                mamba_spec = mamba_layers.get(layer_name)
                 ptr = single_tensor.data_ptr()
                 layer_tensor_scale = single_tensor.shape[0] // self.num_gpu_blocks
                 # One tensor row is a kernel block; scale counts rows per logical block.
@@ -184,7 +187,11 @@ class PreemptOffloadWorker:
                         f"tensor={cache_name}, first={existing}, alias={binding}."
                     )
 
-        per_tensor_bytes_per_block = [tensor.shape[-1] * tensor.element_size() for tensor in unique_gpu_caches.values()]
+        self.device = next(iter(unique_gpu_caches.values())).device
+        per_tensor_bytes_per_block = [
+            tensor.shape[-1] * tensor.element_size() * self.block_size_scale[name]
+            for name, tensor in unique_gpu_caches.items()
+        ]
         total_bytes_per_block = sum(per_tensor_bytes_per_block)
         if self.cpu_capacity_bytes is None:
             self.num_cpu_blocks = scheduler_num_cpu_blocks
@@ -215,13 +222,36 @@ class PreemptOffloadWorker:
         self.store_stream = torch.npu.Stream()
 
         logger.info(
-            "PreemptOffloadWorker scaffold registered %d unique KV tensors "
-            "(%d Mamba Conv tensors), allocating %d CPU blocks (%.2f GB).",
+            "PreemptOffloadWorker registered %d device KV tensors "
+            "(%d Mamba Conv tensors, %d HiSparse host layers excluded), "
+            "allocating %d CPU blocks (%.2f GB).",
             len(unique_gpu_caches),
             len(self.mamba_conv_cache_bindings),
+            len(host_layers),
             self.num_cpu_blocks,
             (self.num_cpu_blocks * total_bytes_per_block) / (1024**3),
         )
+
+    def _get_bound_mamba_states(self, layer_name: str, raw: torch.Tensor, spec: MambaSpec) -> tuple[torch.Tensor, ...]:
+        # Model-runner V2 passes raw pages to connectors after binding the
+        # typed state views to the actual attention layers.
+        layer = self.vllm_config.compilation_config.static_forward_context.get(layer_name)
+        states = getattr(layer, "kv_cache", None)
+        if (
+            not isinstance(states, tuple)
+            or len(states) != len(spec.shapes)
+            or any(
+                state.shape != (raw.shape[0], *shape)
+                or state.dtype != dtype
+                or state.device != raw.device
+                or state.untyped_storage().data_ptr() != raw.untyped_storage().data_ptr()
+                or state.stride(0) * state.element_size() != raw.stride(0)
+                for state, shape, dtype in zip(states, spec.shapes, spec.dtypes)
+            )
+            or states[0].data_ptr() != raw.data_ptr()
+        ):
+            raise RuntimeError(f"Missing or invalid bound Ascend Mamba state views for {layer_name}.")
+        return states
 
     @staticmethod
     def _is_conv_state(spec: MambaSpec, state_idx: int) -> bool:
