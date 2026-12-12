@@ -1258,7 +1258,16 @@ class BaseKVPoolWorker(ABC):
                 return StoreLookupResult(0)
             present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
             pool = ExternalCachedBlockPool(self.hash_block_size, present)
-            hit = coordinator.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
+            # Match _skips_eagle_block_drop for dedicated Prefill so the GDN
+            # checkpoint stays recoverable. Under MultiConnector, HBM/GDN use
+            # the process-wide roles and this worker sees the AscendStore child role.
+            hit = coordinator.find_partial_hit_tokens(
+                hashes,
+                token_len,
+                pool,
+                hbm_hit_tokens=hbm_hit_tokens,
+                apply_eagle=self.kv_role != "kv_producer",
+            )
             if hit <= hbm_hit_tokens:
                 return StoreLookupResult(hit)
             return StoreLookupResult(hit, self._tail_key_boundaries(coordinator, hashes, hit, pool))
