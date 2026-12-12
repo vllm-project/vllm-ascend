@@ -51,7 +51,7 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import super_kernel_scope, vllm_version_is
 
 
 @pytest.mark.parametrize(
@@ -2914,6 +2914,51 @@ def test_forward_impl_gathers_sp_input_before_routed_collectives(monkeypatch):
     assert milestones.shared_input_ready is shared_input_ready
     assert milestones.router_output_ready is shared_input_ready
     assert milestones.routed_finalize_done is routed_finalize_done
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_shared_expert_exclusion_stays_in_superkernel_capture(capture):
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.routed_input_transform = None
+    runner.ascend_shared_experts = SimpleNamespace(multistream_overlap=True)
+    runner._sequence_parallel_context = MagicMock(return_value=nullcontext())
+    runner._can_overlap_sp_shared_with = MagicMock(side_effect=RuntimeError("shared expert failure"))
+
+    with (
+        patch.object(torch.npu, "super_kernel_scope_begin") as begin,
+        patch.object(torch.npu, "super_kernel_scope_end") as end,
+        pytest.raises(RuntimeError, match="shared expert failure"),
+        super_kernel_scope("full_model", capture),
+    ):
+        runner._forward_impl(torch.empty(0), torch.empty(0), None)
+
+    assert begin.call_args_list == ([call("full_model"), call(None)] if capture else [])
+    assert end.call_args_list == ([call(None), call("full_model")] if capture else [])
+
+
+def test_latent_moe_early_return_closes_superkernel_exclusion():
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.ascend_shared_experts = SimpleNamespace(multistream_overlap=True)
+    runner.routed_input_transform = SimpleNamespace(output_size=4)
+    runner._sequence_parallel_context = MagicMock(return_value=nullcontext())
+    runner._use_latent_moe_overlap = MagicMock(return_value=True)
+    shared_out = torch.ones(2, 8)
+    routed_out = torch.ones(2, 8)
+    runner._try_forward_latent_moe_overlap = MagicMock(return_value=(shared_out, routed_out))
+
+    with (
+        patch.object(torch.npu, "super_kernel_scope_begin") as begin,
+        patch.object(torch.npu, "super_kernel_scope_end") as end,
+        super_kernel_scope("full_model", True),
+    ):
+        result = runner._forward_impl(torch.empty(2, 8), torch.empty(2, 1), None)
+
+    assert result[0] is shared_out
+    assert result[1].shape == (2, 4)
+    assert begin.call_args_list == [call("full_model"), call(None)]
+    assert end.call_args_list == [call(None), call("full_model")]
 
 
 def test_forward_impl_records_router_milestones(monkeypatch):
