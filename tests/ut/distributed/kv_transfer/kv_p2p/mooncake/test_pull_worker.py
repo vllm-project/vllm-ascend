@@ -391,9 +391,13 @@ def test_build_remote_layout_allows_local_dcp_with_remote_kv_parallel() -> None:
     assert rank_groups == {0: {(0, 0): [[0]]}}
 
 
-def test_build_remote_layout_rejects_remote_kv_parallel_with_remote_dcp() -> None:
+@pytest.mark.parametrize("ordinary_dcp,layer_dcp", [(2, 1), (1, 2), (1, 4)])
+def test_build_remote_layout_rejects_remote_kv_parallel_with_remote_dcp(ordinary_dcp, layer_dcp) -> None:
     thread = make_thread()
-    groups = replace(make_metadata_groups(use_kv_pp=True), dcp_size=2)
+    groups = replace(
+        make_metadata_groups(use_kv_pp=True, pp_metadata=make_pp_metadata(layer_dcp_sizes=[layer_dcp])),
+        dcp_size=ordinary_dcp,
+    )
 
     with pytest.raises(ValueError, match="producer cannot enable KV parallel and DCP together"):
         thread._build_remote_transfer_layout(groups)
@@ -507,6 +511,86 @@ def test_compute_non_replicated_sfa_indexer_uses_dcp_sequence_shards() -> None:
     assert result == [(3, [10], [20])]
 
 
+@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("pages_per_rank", [1, 2])
+@pytest.mark.parametrize("shared_table", [False, True])
+@pytest.mark.parametrize("prefix_hit", [False, True])
+@pytest.mark.parametrize("local_on,remote_on", [(False, False), (False, True), (True, False), (True, True)])
+def test_indexer_cp_original_specs_copy_main_kv_and_owned_index_tokens(
+    tp, pages_per_rank, shared_table, prefix_hit, local_on, remote_on
+):
+    span = 128 * tp * pages_per_rank
+    history = 3 * span + 67
+    prefix = span if prefix_hit else 0
+    positions = torch.arange((history + 127) // 128 * 128)
+    producer_ids = 1 + 2 * torch.arange(len(positions) // 128)
+    main_ids = [2, 5, 8, 11]
+    index_ids = main_ids if shared_table else [3, 7, 10, 13]
+    for rank in range(tp):
+        thread = make_thread(
+            tp_size=tp,
+            tp_rank=rank,
+            dcp_size=1,
+            dcp_rank=0,
+            vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=128)),
+        )
+        for is_index in (False, True):
+            shards = tp if is_index and local_on else 1
+            remote_shards = tp if is_index and remote_on else 1
+            spec = (
+                replace(make_sfa_indexer_spec(block_size=span, replication_size=1), indexer_cp_size=shards)
+                if is_index
+                else make_full_spec(block_size=span)
+            )
+            remote = make_pp_metadata(layer_dcp_sizes=[remote_shards])
+            assert thread._get_attention_dcp_sizes(spec, 0, remote) == (shards, remote_shards)
+            block_ids = index_ids if is_index else main_ids
+            scale = span // (128 * shards)
+            values = positions + 10000 * (1 + is_index) + (0 if is_index else rank)
+            valid = positions < history
+            sources = []
+            for remote_rank in range(tp):
+                source = torch.full((int(producer_ids[-1]) + 1, 128), -17, dtype=torch.int64)
+                remote_owned = valid & ((positions // 128 % remote_shards) == remote_rank % remote_shards)
+                remote_pages = producer_ids[positions[remote_owned] // (128 * remote_shards)]
+                source[remote_pages, positions[remote_owned] % 128] = values[remote_owned]
+                sources.append(source)
+            target = torch.full(((max(block_ids) + 1) * scale, 128), -99, dtype=torch.int64)
+            expected = torch.full_like(target, -99)
+            owned = (positions // 128 % tp == rank) if shards > 1 else torch.ones_like(positions, dtype=torch.bool)
+            local_positions = positions[owned]
+            pages = torch.tensor(block_ids)[local_positions // span] * scale + local_positions % span // (128 * shards)
+            offsets = local_positions % 128
+            expected[pages, offsets] = torch.where(local_positions < history, values[owned], -17)
+            cached = local_positions < prefix
+            target[pages[cached], offsets[cached]] = values[owned][cached]
+            transfers = thread._compute_group_block_ids(
+                request_id="indexer-cp",
+                remote_tp_rank_groups=[list(range(tp))] if is_index else [[rank]],
+                remote_dcp_size=remote_shards,
+                spec_index=0,
+                local_block_size=span // shards,
+                remote_block_size=128,
+                local_group_block_ids=block_ids[prefix // span :],
+                local_full_group_block_ids=block_ids,
+                remote_group_block_ids=producer_ids.tolist(),
+                local_num_prompt_tokens=history + 1,
+                remote_num_prompt_tokens=history,
+                num_computed_tokens=prefix,
+                local_block_size_scale=scale,
+                remote_block_size_scale=1,
+                spec=spec,
+                selection_index=rank,
+                remote_interleave_size=128,
+            )
+            for remote_rank, local_pages, remote_pages in transfers:
+                assert remote_rank in range(tp)
+                for local_page, remote_page in zip(local_pages, remote_pages, strict=True):
+                    target[local_page].copy_(sources[remote_rank][remote_page])
+            torch.testing.assert_close(target, expected, rtol=0, atol=0)
+            assert spec.block_size == span
+
+
 @pytest.mark.parametrize("rank", range(8))
 @pytest.mark.parametrize("computed", [0, 1536])
 def test_dcp8_sharded_indexer_pd_uses_interleave_not_kernel_multiplier(rank, computed):
@@ -584,6 +668,7 @@ def test_sfa_indexer_topology_uses_dcp_only_when_neither_side_replicates(
     )
     remote = replace(
         make_pp_metadata(block_size_scales=[[remote_replication_size]]),
+        layer_dcp_sizes=[1 if remote_replication_size > 1 else remote_dcp_size],
         indexer_replication_sizes=[remote_replication_size],
     )
     get_remote_groups = MagicMock(return_value=[list(range(8))])
@@ -1353,6 +1438,33 @@ def test_recoverssm_pcp8_producer_reassembles_all_cache_contents_on_tp1_consumer
     for cache, full_state in zip(local_caches, expected):
         torch.testing.assert_close(cache[1], full_state, atol=0, rtol=0)
         assert torch.all(cache[0] == -1) and torch.all(cache[2] == -1)
+
+
+def test_per_layer_width_separates_topology_and_block_mapping_caches():
+    names = ["index.0", "index.1", "index.2"]
+    thread = make_thread(
+        tp_size=4,
+        layer_names=names,
+        spec_indices=[0] * 3,
+        group_indices=[0] * 3,
+        kv_cache_specs=[make_sfa_indexer_spec(replication_size=1)],
+        layer_block_sizes=[16] * 3,
+        block_size_scales=[[1]] * 3,
+        block_shapes=[[(1, 16, 4)]] * 3,
+    )
+    remote = make_pp_metadata(
+        layer_names=names,
+        layer_dcp_sizes=[1, 4, 1],
+        tp_base_addrs={rank: [[5000], [6000], [7000]] for rank in range(4)},
+    )
+    groups = make_metadata_groups(tp_size=4, pp_metadata=remote)
+    with patch.object(thread, "_get_layer_remote_tp_rank_groups", wraps=thread._get_layer_remote_tp_rank_groups) as get:
+        ranks, pairs = thread._build_remote_transfer_layout(groups)
+    assert get.call_count == 2
+    thread._compute_group_block_ids = MagicMock(return_value=[(0, [10], [20])])
+    thread._build_transfer_block_buckets(remote, pairs[0], ranks[0], 1, 1, {"request": make_req_meta()}, {})
+    assert thread._compute_group_block_ids.call_count == 2
+    assert [call.args[2] for call in thread._compute_group_block_ids.call_args_list] == [1, 4]
 
 
 def test_execute_bucket_calls_mooncake_and_raises_on_negative_return() -> None:
@@ -2319,7 +2431,7 @@ def test_layer_remote_tp_rank_groups_apply_spec_specific_dcp_rules() -> None:
         dcp_size=4,
         block_shapes=[[(1, 16, 4)]],
     )
-    full_remote = make_pp_metadata(block_shapes=[[(1, 16, 4)]])
+    full_remote = make_pp_metadata(block_shapes=[[(1, 16, 4)]], layer_dcp_sizes=[2])
     assert full_thread._get_layer_remote_tp_rank_groups(
         0, 0, make_full_spec(), full_remote, remote_pcp_size=1, remote_tp_size=8, remote_dcp_size=2
     ) == [[4, 5]]
@@ -2327,7 +2439,7 @@ def test_layer_remote_tp_rank_groups_apply_spec_specific_dcp_rules() -> None:
     mla_thread = make_thread(tp_size=4, tp_rank=2, dcp_size=4)
     mla_spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     assert mla_thread._get_layer_remote_tp_rank_groups(
-        0, 0, mla_spec, make_pp_metadata(), remote_pcp_size=1, remote_tp_size=8, remote_dcp_size=8
+        0, 0, mla_spec, make_pp_metadata(layer_dcp_sizes=[8]), remote_pcp_size=1, remote_tp_size=8, remote_dcp_size=8
     ) == [list(range(8))]
 
     swa_thread = make_thread(
@@ -2921,6 +3033,7 @@ class TestDCPLastPromptToken:
         pp_metadata = replace(
             make_pp_metadata(layer_block_sizes=[block_size], tp_base_addrs={0: [[5000]], 1: [[6000]]}),
             block_size=block_size,
+            layer_dcp_sizes=[cls.REMOTE_DCP_SIZE],
             cp_kv_cache_interleave_size=block_size,
         )
         if local_full_block_ids is None:

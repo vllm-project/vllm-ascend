@@ -43,12 +43,14 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots i
 
 from ..mooncake.helpers import (
     make_blocks,
+    make_full_spec,
     make_kv_cache_tensor,
     make_pp_metadata,
     make_request,
     make_sfa_indexer_spec,
 )
 from ..mooncake.test_pull_scheduler import heartbeat_request
+from ..mooncake.test_pull_worker import make_thread as make_base_thread
 from ..sfa_pd_rd2h.test_sfa_pd_rd2h_connector import _make_layer, _make_tail_read_thread
 from .helpers import make_pull_scheduler, make_thread
 from .test_dsa_pd_mooncake_connector_v2 import make_reader
@@ -186,6 +188,7 @@ def test_v2_registration_publishes_only_persistent_components(monkeypatch):
     )
     worker.pcp_rank = worker.tp_rank = 0
     worker.tp_size = 2
+    worker.dcp_size = 1
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
     worker.engine_id, worker.te_rpc_port = "consumer", 9000
     worker.block_size, worker.side_channel_host, worker.handshake_port = 128, "127.0.0.1", 5000
@@ -197,6 +200,7 @@ def test_v2_registration_publishes_only_persistent_components(monkeypatch):
     worker.register_kv_caches(caches)
     meta = worker.xfer_handshake_metadata
     assert meta.layer_names == [INDEXER, MAIN]
+    assert meta.layer_dcp_sizes == [1, 1]
     assert meta.kv_caches_base_addr == [
         [tensor.data_ptr() for tensor in caches[INDEXER]],
         [manager.k_caches_cpu[0].data_ptr(), manager.v_caches_cpu[0].data_ptr()],
@@ -534,6 +538,7 @@ def test_real_bucket_direct_hbm_and_host_landing_share_completion(tokens, pipeli
         local_ip="peer", te_rpc_port=9, kv_caches_base_addr=[[source_k.data_ptr(), source_v.data_ptr()]]
     )
     metadata = SimpleNamespace(
+        layer_dcp_sizes=[1],
         metadata_by_pcp_rank={0: SimpleNamespace(metadata_by_tp_rank={0: peer})},
         block_strides=[[1024, 512]],
         block_lens=[[1024, 512]],
@@ -563,6 +568,83 @@ def test_real_bucket_direct_hbm_and_host_landing_share_completion(tokens, pipeli
     )
     assert hot_bytes == length * 12
     assert all(not bank.completion_pending for bank in getattr(reader, "_dsa_pd_mooncake_staging_banks", []))
+
+
+@pytest.mark.parametrize(
+    "factory,invalid",
+    [(make_thread, None), (make_thread, "count"), (make_thread, "same_width"), (make_base_thread, None)],
+)
+def test_bucket_groups_remote_dcp_layouts_with_real_addresses(factory, invalid):
+    names = [f"model.layers.{i}.self_attn" for i in range(3)]
+    local = [torch.full((10, 4, 16, 4), -1, dtype=torch.bfloat16) for _ in names]
+    remote = [
+        (torch.arange(12 * heads * 16 * 4).remainder(127) + i).bfloat16().view(12, heads, 16, 4)
+        for i, heads in enumerate([1, 4, 1])
+    ]
+    local_bases = [t.data_ptr() for t in local]
+    remote_bases = [t.data_ptr() for t in remote]
+    reader = MagicMock()
+    thread = factory(
+        staging_reader=reader,
+        engine=MagicMock(),
+        kv_cache_specs=[make_full_spec(num_kv_heads=4)],
+        layer_names=names,
+        spec_indices=[0, 0, 0],
+        kv_caches_base_addr=[[p] for p in local_bases],
+        block_shapes=[[(4, 16, 4)] for _ in names],
+        block_strides=[[512] for _ in names],
+        block_lens=[[512] for _ in names],
+    )
+    metadata = make_pp_metadata(
+        layer_names=names,
+        layer_dcp_sizes=[1, 4, 1],
+        block_shapes=[[(heads, 16, 4)] for heads in [1, 4, 1]],
+        block_strides=[[128], [512], [128]],
+        block_lens=[[128], [512], [128]],
+        tp_base_addrs={0: [[p] for p in remote_bases]},
+    )
+    entries = {
+        0: {
+            (0, 0): [("r", [1, 2], [3, 4])],
+            (1, 1): [("r", [5, 6], [8, 9])],
+            (2, 2): [("r", [1, 2], [3, 4])],
+        }
+    }
+    if invalid is not None:
+        if invalid == "count":
+            entries[0][(1, 1)] = [("r", [5, 6], [8])]
+        else:
+            entries[0][(2, 2)] = [("r", [2, 3], [4, 5])]
+        message = "block ID count mismatch" if invalid == "count" else "block IDs differ within spec"
+        with pytest.raises(ValueError, match=message):
+            thread._execute_tp_transfer_bucket(0, 0, 0, 1, 4, 1, metadata, entries)
+        reader.batch_transfer_sync_read.assert_not_called()
+        return
+
+    # Width-one layers share cached block groups; width four uses different
+    # block IDs, head geometry and a coalesced full-block transfer.
+    expected_local = [local_bases[i] + b * 512 for i in (0, 2) for b in (1, 2)] + [local_bases[1] + 5 * 512]
+    expected_remote = [remote_bases[i] + b * 128 for i in (0, 2) for b in (3, 4)] + [remote_bases[1] + 8 * 512]
+    expected_lengths = [128] * 4 + [1024]
+
+    def read(session, destinations, sources, lengths, *request):
+        assert (destinations, sources, lengths) == (expected_local, expected_remote, expected_lengths)
+        for dst, src, length in zip(destinations, sources, lengths, strict=True):
+            ctypes.memmove(dst, src, length)
+        return 0
+
+    transfer = reader.batch_transfer_sync_read if factory is make_thread else thread.engine.batch_transfer_sync_read
+    transfer.side_effect = read
+    thread._execute_tp_transfer_bucket(0, 0, 0, 1, 4, 1, metadata, entries)
+    args = ("10.0.0.1:9000", expected_local, expected_remote, expected_lengths)
+    transfer.assert_called_once_with(*args, *(("r",) if factory is make_thread else ()))
+    for i in (0, 2):
+        expected = torch.full_like(local[i], -1)
+        expected[1:3, :1] = remote[i][3:5]
+        torch.testing.assert_close(local[i], expected, rtol=0, atol=0)
+    expected = torch.full_like(local[1], -1)
+    expected[5:7] = remote[1][8:10]
+    torch.testing.assert_close(local[1], expected, rtol=0, atol=0)
 
 
 def test_remote_pd_prefix_must_match_first_decode_and_cancel_releases_it():

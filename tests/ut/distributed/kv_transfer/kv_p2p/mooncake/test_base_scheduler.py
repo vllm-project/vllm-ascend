@@ -19,6 +19,7 @@ from .helpers import (
     make_kpool_tail_spec,
     make_mamba_spec,
     make_request,
+    make_sfa_indexer_spec,
     make_sliding_spec,
 )
 
@@ -60,7 +61,7 @@ def test_base_scheduler_initializes_parallel_layout_and_control_port(
     spec = make_sliding_spec() if sliding_window else make_full_spec()
     group = KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)
     kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
-    ascend_config = object()
+    ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
     init_ascend_config = MagicMock()
     monkeypatch.setattr(
         base_scheduler,
@@ -98,7 +99,9 @@ def test_base_scheduler_initializes_parallel_layout_and_control_port(
 def test_dp_schedulers_use_distinct_control_ports(monkeypatch, independent_dp, tp_size):
     """Independent dense engines retain their replica index after DP rank resets."""
     monkeypatch.setattr(base_scheduler, "init_ascend_config", MagicMock())
-    monkeypatch.setattr(base_scheduler, "get_ascend_config", MagicMock())
+    monkeypatch.setattr(
+        base_scheduler, "get_ascend_config", lambda: SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    )
     monkeypatch.setattr(base_scheduler, "get_ip", lambda: "127.0.0.1")
     schedulers = []
     for dp_index in range(2):
@@ -126,6 +129,27 @@ def test_base_scheduler_rejects_invalid_transfer_roles(
         MooncakeBaseConnectorScheduler(config, "engine", SimpleNamespace())  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("on", [False, True])
+@pytest.mark.parametrize("kvpp", [1, 2])
+def test_scheduler_keeps_ordinary_dcp_and_rejects_kvpp_with_indexer_cp(monkeypatch, tp, on, kvpp):
+    config = make_scheduler_config()
+    config.parallel_config.decode_context_parallel_size = 1
+    config.parallel_config.tensor_parallel_size = tp
+    spec = replace(make_sfa_indexer_spec(replication_size=1), indexer_cp_size=tp if on else 1)
+    cache = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(layer_names=["index"], kv_cache_spec=spec)])
+    monkeypatch.setattr(base_scheduler, "init_ascend_config", lambda _: None)
+    monkeypatch.setattr(
+        base_scheduler, "get_ascend_config", lambda: SimpleNamespace(kvpp_config=SimpleNamespace(size=kvpp))
+    )
+    monkeypatch.setattr(base_scheduler, "get_ip", lambda: "127.0.0.1")
+    if kvpp > 1 and on:
+        with pytest.raises(ValueError, match="KVPP.*per-layer"):
+            MooncakeBaseConnectorScheduler(config, "d", cache)
+    else:
+        assert MooncakeBaseConnectorScheduler(config, "d", cache).dcp_size == 1
+
+
 def test_base_scheduler_accepts_consumer_pcp(monkeypatch: pytest.MonkeyPatch) -> None:
     config = make_scheduler_config(pcp_size=2)
     monkeypatch.setattr(
@@ -136,7 +160,7 @@ def test_base_scheduler_accepts_consumer_pcp(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(
         base_scheduler,
         "get_ascend_config",
-        MagicMock(),
+        lambda: SimpleNamespace(kvpp_config=SimpleNamespace(size=1)),
     )
     monkeypatch.setattr(
         base_scheduler,
@@ -156,7 +180,9 @@ def test_base_scheduler_accepts_consumer_pcp(monkeypatch: pytest.MonkeyPatch) ->
 def test_base_scheduler_accepts_producer_pcp(monkeypatch: pytest.MonkeyPatch) -> None:
     config = make_scheduler_config(is_consumer=False, is_producer=True, pcp_size=2)
     monkeypatch.setattr(base_scheduler, "init_ascend_config", MagicMock())
-    monkeypatch.setattr(base_scheduler, "get_ascend_config", MagicMock())
+    monkeypatch.setattr(
+        base_scheduler, "get_ascend_config", lambda: SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    )
     monkeypatch.setattr(base_scheduler, "get_ip", MagicMock(return_value="10.0.0.1"))
 
     scheduler = MooncakeBaseConnectorScheduler(

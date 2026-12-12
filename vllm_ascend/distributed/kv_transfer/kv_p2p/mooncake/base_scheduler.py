@@ -39,7 +39,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadata,
     MooncakeTransferMetadataGroups,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill, zmq_ctx
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    get_spec_dcp_size,
+    truncate_request_for_prefill,
+    zmq_ctx,
+)
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
@@ -238,9 +242,12 @@ class MooncakeMetadataThread(threading.Thread):
                                 f"PP rank {pp_rank}, PCP/TP rank {pcp_rank}/{tp_rank}"
                             )
                     for local_layer_index, layer_name in enumerate(worker_metadata.layer_names):
+                        if self.use_kv_pp and worker_metadata.layer_dcp_sizes[local_layer_index] > 1:
+                            raise ValueError("Mooncake KVPP cannot be combined with per-layer sequence sharding")
                         layer_signature = (
                             worker_metadata.group_indices[local_layer_index],
                             worker_metadata.dcp_sharded[local_layer_index],
+                            worker_metadata.layer_dcp_sizes[local_layer_index],
                             worker_metadata.layer_block_sizes[local_layer_index],
                             worker_metadata.block_strides[local_layer_index],
                             worker_metadata.block_lens[local_layer_index],
@@ -253,6 +260,7 @@ class MooncakeMetadataThread(threading.Thread):
                             layer_field_names = (
                                 "group_indices",
                                 "dcp_sharded",
+                                "layer_dcp_sizes",
                                 "layer_block_sizes",
                                 "block_strides",
                                 "block_lens",
@@ -275,6 +283,7 @@ class MooncakeMetadataThread(threading.Thread):
                             layer_source_by_name[layer_name] = (worker_metadata, local_layer_index)
                             layer_signature_by_name[layer_name] = layer_signature
             layer_names = sorted(layer_source_by_name)
+            layer_dcp_sizes: list[int] = []
             layer_block_sizes: list[int] = []
             group_indices: list[int] = []
             dcp_sharded: list[bool] = []
@@ -285,6 +294,7 @@ class MooncakeMetadataThread(threading.Thread):
             indexer_replication_sizes: list[int] = []
             for layer_name in layer_names:
                 worker_metadata, local_layer_index = layer_source_by_name[layer_name]
+                layer_dcp_sizes.append(worker_metadata.layer_dcp_sizes[local_layer_index])
                 layer_block_sizes.append(worker_metadata.layer_block_sizes[local_layer_index])
                 group_indices.append(worker_metadata.group_indices[local_layer_index])
                 dcp_sharded.append(worker_metadata.dcp_sharded[local_layer_index])
@@ -323,6 +333,7 @@ class MooncakeMetadataThread(threading.Thread):
                 cp_kv_cache_interleave_size=reference.cp_kv_cache_interleave_size,
                 num_blocks=reference.num_blocks,
                 layer_names=layer_names,
+                layer_dcp_sizes=layer_dcp_sizes,
                 layer_block_sizes=layer_block_sizes,
                 group_indices=group_indices,
                 dcp_sharded=dcp_sharded,
@@ -411,6 +422,7 @@ class MooncakeBaseConnectorScheduler:
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        # Scheduler token spans use ordinary DCP; transfer sharding is per spec.
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         self.max_device_id = (
             self.tp_size
@@ -432,6 +444,10 @@ class MooncakeBaseConnectorScheduler:
         self.kv_cache_groups = kv_cache_config.kv_cache_groups
         self.group_block_size = [get_group_layout(group).block_size for group in self.kv_cache_groups]
         self.group_unique_specs = [self._get_group_unique_specs(group) for group in self.kv_cache_groups]
+        if self.ascend_config.kvpp_config.size > 1 and any(
+            get_spec_dcp_size(spec, self.dcp_size) > 1 for specs in self.group_unique_specs for spec in specs
+        ):
+            raise ValueError("Mooncake KVPP cannot be combined with per-layer sequence sharding")
         self.need_truncate = self._needs_prefill_token_truncation()
         self._logged_mamba_allocation = False
 
@@ -522,7 +538,9 @@ class MooncakeBaseConnectorScheduler:
                 )
                 transfer_block_ids.append(blocks[:-num_speculative_blocks] if num_speculative_blocks else blocks)
             else:
-                cp_size = max(1, self.dcp_size) if any(spec.dcp_sharded for spec in group_specs) else 1
+                # Indexer CP shards storage within a logical block. Only
+                # ordinary DCP multiplies the scheduler block's token span.
+                cp_size = self.dcp_size if any(spec.dcp_sharded for spec in group_specs) else 1
                 num_prompt_blocks = cdiv(prompt_len, block_size * cp_size)
                 end = min(len(blocks), num_prompt_blocks)
                 start = 0

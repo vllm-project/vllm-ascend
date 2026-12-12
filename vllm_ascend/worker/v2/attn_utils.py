@@ -1249,7 +1249,7 @@ def _allocate_kv_cache(
             k_tensor_size = (
                 num_blocks
                 * example_spec.sfa_dcp_replicated_indexer_size
-                * example_spec.block_size
+                * (example_spec.block_size // example_spec.indexer_cp_size)
                 * example_spec.num_kv_heads
                 * example_spec.head_size
                 * get_dtype_size(example_spec.dtype)
@@ -1258,7 +1258,7 @@ def _allocate_kv_cache(
                 scale_tensor_size = (
                     num_blocks
                     * example_spec.sfa_dcp_replicated_indexer_size
-                    * example_spec.block_size
+                    * (example_spec.block_size // example_spec.indexer_cp_size)
                     * example_spec.num_kv_heads
                     * example_spec.scale_dim
                     * get_dtype_size(example_spec.scale_dtype)
@@ -1860,11 +1860,10 @@ def _reshape_kv_cache_v2(
                 total_bytes = sum(part.numel() for part in raw_parts)
                 num_blocks, remainder = divmod(total_bytes, group_spec.page_size_bytes)
                 assert remainder == 0 and num_blocks >= kv_cache_config.num_blocks
-                assert group_spec.block_size % kernel_block_size == 0
+                local_block_size = group_spec.block_size // group_spec.indexer_cp_size
+                assert local_block_size % kernel_block_size == 0
 
-                parts_per_block = group_spec.sfa_dcp_replicated_indexer_size * (
-                    group_spec.block_size // kernel_block_size
-                )
+                parts_per_block = group_spec.sfa_dcp_replicated_indexer_size * (local_block_size // kernel_block_size)
                 shape_args = (num_blocks * parts_per_block, kernel_block_size, group_spec.num_kv_heads)
                 shapes = [group.backend.get_kv_cache_shape(*shape_args, group_spec.head_size)]
                 dtypes = [group_spec.dtype]

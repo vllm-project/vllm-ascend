@@ -24,6 +24,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_socket
 
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     tensor_storage_key,
@@ -31,7 +32,7 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
 
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
@@ -104,6 +105,30 @@ def truncate_request_for_prefill(request, *, hash_block_size: int | None = None,
 
         truncate_block_hashes_fallback(request, hash_block_size, lookahead)
     params["_p_side_truncated"] = True
+
+
+def get_spec_dcp_size(spec: "KVCacheSpec", ordinary_dcp_size: int) -> int:
+    """Resolve per-layer sequence sharding without changing the scheduler spec.
+
+    Ordinary DCP and Indexer CP are mutually exclusive today; the latter's
+    TP width applies only to the sharded Index K layers, not the connector.
+    """
+    if is_circular_kv_cache_spec(spec):
+        return 1
+    if isinstance(spec, AscendSFAIndexerCacheSpec):
+        # Replicated indexer pages already contain all sequence pieces.
+        if spec.sfa_dcp_replicated_indexer_size > 1:
+            return 1
+        if spec.indexer_cp_size > 1:
+            return spec.indexer_cp_size
+    return ordinary_dcp_size if spec.dcp_sharded else 1
+
+
+def get_spec_dcp_rank(spec: "KVCacheSpec", ordinary_dcp_rank: int, tp_rank: int) -> int:
+    """Indexer CP owns historical pages by TP rank; other layers use DCP."""
+    if isinstance(spec, AscendSFAIndexerCacheSpec) and spec.indexer_cp_size > 1:
+        return tp_rank
+    return ordinary_dcp_rank
 
 
 class MooncakeMetaserverClient:
