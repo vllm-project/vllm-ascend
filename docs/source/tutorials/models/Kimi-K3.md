@@ -18,6 +18,13 @@ These configurations position Kimi K3 for native multimodal inference, reasoning
 
 ## 2 Supported Features
 
+!!! warning "960DT/A6 status"
+
+    The initial `AttnResFwd` code path for Ascend 960DT (A6) is not yet validated
+    with the target CANN version or on 960DT hardware. This does not add validated
+    Kimi K3 serving support for 960DT; use the validated configurations listed
+    below.
+
 !!! important
 
     Kimi K3 currently supports only Model Runner V2. Set `VLLM_USE_V2_MODEL_RUNNER=1` on every node before starting the service.
