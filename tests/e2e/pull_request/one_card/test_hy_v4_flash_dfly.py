@@ -24,5 +24,7 @@ pytestmark = [
         not HAS_TRITON or get_ascend_device_type() != AscendDeviceType.A5,
         reason="packed C8/MXFP8 QSFA requires Ascend 950",
     ),
-    pytest.mark.e2e_coverage(feature="spec_decode", hardware="A5"),
+    pytest.mark.e2e_coverage(
+        arch="moe", feature="spec_decode", parallel="", deploy="", hardware="A5", quantization="", graph_mode="eager"
+    ),
 ]
