@@ -177,7 +177,7 @@ Expected result: The version information is displayed, confirming a successful i
 Single-node deployment completes both Prefill and Decode within the same node, suitable for development, testing, and small-to-medium scale inference scenarios.
 
 **Start the server:**
-> The following command is an example configuration. Adjust the parameters based on your actual scenario.
+> The following command is an example configuration. Adjust the parameters based on your actual scenario. All examples below listen on `127.0.0.1:8080`; use `0.0.0.0` instead of `127.0.0.1` when clients connect from another host, and if port 8080 is already in use, change it consistently in the serve command, the client commands, and the AISBench config.
 
 === "Atlas A2 inference products / Atlas A3 inference products"
 
@@ -197,7 +197,8 @@ Single-node deployment completes both Prefill and Decode within the same node, s
         --max-model-len 5500 \
         --max-num-batched-tokens 40960 \
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-        --port <port> \
+        --host 127.0.0.1 \
+        --port 8080 \
         --gpu-memory-utilization 0.9
     ```
 
@@ -208,7 +209,8 @@ Single-node deployment completes both Prefill and Decode within the same node, s
     export ASCEND_RT_VISIBLE_DEVICES=0,1
     # Replace your_model_path with the directory recorded in Section 3.1 Model Weight
     vllm serve your_model_path \
-        --port 8004 \
+        --host 127.0.0.1 \
+        --port 8080 \
         --data-parallel-size 1 \
         --tensor-parallel-size 2 \
         --served-model-name qwen3 \
@@ -304,7 +306,7 @@ Single-node deployment completes both Prefill and Decode within the same node, s
 - `--max-num-batched-tokens`: maximum number of tokens processed in one scheduler step. Larger values improve prefill throughput at the cost of first-token latency.
 - `--max-num-seqs`: maximum number of concurrently running sequences; it bounds KV cache and graph capture pressure.
 - `--compilation-config`: ACLGraph settings. `FULL_DECODE_ONLY` enables graph replay for the decode phase, and `cudagraph_capture_sizes` lists the batch sizes captured at startup, so it should cover your expected concurrency.
-- `--gpu-memory-utilization`: fraction of NPU memory reserved for the KV cache; reduce it when startup or runtime requests report OOM.
+- `--gpu-memory-utilization`: fraction of NPU memory the vLLM instance may use, covering model weights, activations, and KV cache; reduce it when startup or runtime requests report OOM.
 - `--quantization ascend`: required for the W8A8/W4A4/W8A8SC weights listed in Section 3.1; remove it when serving BF16 weights.
 - `--distributed-executor-backend "mp"`: uses multi-process execution for multi-card tensor parallelism.
 
@@ -326,7 +328,7 @@ If the service starts successfully, the following startup log will be displayed:
 You can also verify the service from another terminal:
 
 ```bash
-curl http://127.0.0.1:<port>/health
+curl http://127.0.0.1:8080/health
 ```
 
 Expected result: HTTP 200 with an empty body. A request to `/v1/models` should return the served model name `qwen3`.
@@ -340,7 +342,7 @@ After the service is started, the model can be invoked by sending a prompt.
 **Chat Completions API:**
 
 ```bash
-curl http://localhost:<port>/v1/chat/completions \
+curl http://127.0.0.1:8080/v1/chat/completions \
     -H "Content-Type: application/json" \
     -d '{
         "model": "qwen3",
@@ -381,7 +383,7 @@ models = [
         request_rate=0,
         retry=2,
         host_ip="127.0.0.1",
-        host_port=2001,
+        host_port=8080,
         max_out_len=32768,
         batch_size=32,
         trust_remote_code=False,
@@ -402,6 +404,8 @@ ais_bench --models vllm_api_general_chat --datasets aime2025_gen_0_shot_chat_pro
 ```
 
 > The `--models` parameter value corresponds to the config file name (for example, `vllm_api_general_chat` for `vllm_api_general_chat.py`). Adjust `max_out_len`, `batch_size`, and dataset tasks based on your scenario.
+>
+> `prompt length + max_out_len` must not exceed the server's `--max-model-len`. The example above uses `max_out_len=32768`, so it requires a deployment whose `--max-model-len` is at least 32768 plus the prompt length — for example the Qwen3-32B-W4A4 deployment (`--max-model-len 40960`) or the Long Context configuration (`--max-model-len 135000`). If you use the 5500 W8A8 deployment, lower `max_out_len` accordingly.
 
 ## 8 Performance Evaluation
 
@@ -428,7 +432,7 @@ models = [
         use_timestamp=False,
         retry=2,
         host_ip="127.0.0.1",
-        host_port=8004,
+        host_port=8080,
         max_out_len=1500,
         batch_size=90,
         trust_remote_code=False,
@@ -473,7 +477,7 @@ Take `serve` as an example:
 vllm bench serve \
     --model your_model_path \
     --served-model-name qwen3 \
-    --port <port> \
+    --port 8080 \
     --dataset-name random \
     --random-input-len 200 \
     --num-prompts 200 \
@@ -529,9 +533,9 @@ vllm serve your_model_path \
     --no-enable-prefix-caching \
     --quantization ascend \
     --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,64,72,76,80,96,100,120,140,144,160,192,216,240,252,288,320,336,360,384,400,408,416,420,432,480,540,576,600]}' \
-    --additional-config '{"weight_prefetch_config":{"enabled":true}, "pa_shape_list":[32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255,256]}' \
-    --host <host_ip> \
-    --port <port> \
+    --additional-config '{"pa_shape_list":[32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255,256]}' \
+    --host 127.0.0.1 \
+    --port 8080 \
     --block-size 128 \
     --gpu-memory-utilization 0.9
 ```
@@ -544,8 +548,8 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 vllm serve your_model_path \
-    --host <host_ip> \
-    --port <port> \
+    --host 127.0.0.1 \
+    --port 8080 \
     --served-model-name qwen3 \
     --trust-remote-code \
     --seed 1024 \
@@ -579,7 +583,8 @@ vllm serve your_model_path \
     --quantization ascend \
     --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32,64,72,76,80,96,100,120,140,144,160,192,216,240,252,288,320,336,360,384,400,408,416,420,432,480,540,576,600]}' \
     --speculative-config '{"method": "eagle3", "model":"your_eagle3_model_path", "enforce_eager": true, "num_speculative_tokens": 3}' \
-    --port <port> \
+    --host 127.0.0.1 \
+    --port 8080 \
     --block-size 128 \
     --gpu-memory-utilization 0.9
 ```
