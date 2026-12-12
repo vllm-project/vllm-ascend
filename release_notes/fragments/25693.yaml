@@ -1,0 +1,7 @@
+pr: 25693
+entries:
+  - category: bugfix
+    text: >-
+      Whole-block Ascend Store pooling without store_tp_size now separates cache
+      entries with different stored tensor-parallel shard counts. Upgrade readers
+      and writers together; the new workers repopulate the cache under new keys.

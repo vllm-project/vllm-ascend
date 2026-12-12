@@ -410,9 +410,14 @@ class BaseKVPoolWorker(ABC):
             if group_id in self.sharded_mamba_group_ids:
                 # Layerwise keys carry PCP coordinates in their own suffix.
                 group_tp_rank = self.tp_rank if self.use_layerwise else self.tp_rank * self.pcp_size + self.pcp_rank
+            group_namespace = pool_key_namespace
+            if not self.use_layerwise and "store_tp_size" not in extra_config:
+                # Use the effective stored shard count: a negotiated P/D pair
+                # or replicated KV heads can have different local TP sizes.
+                group_namespace = f"{group_namespace}@tp_shards:{self.get_group_tp_size(group_id)}"
             self.metadata.append(
                 KeyMetadata(
-                    pool_key_namespace,
+                    group_namespace,
                     group_tp_rank,
                     self.dcp_rank,
                     self.pp_rank,
@@ -1158,16 +1163,20 @@ class BaseKVPoolWorker(ABC):
             return 1
         return self.num_kv_head
 
-    def get_group_tp_size(self, kv_cache_group_id: int):
+    def get_group_tp_size(self, kv_cache_group_id: int) -> int:
         if self.use_kvpp:
-            return self.tp_size * self.pcp_size
-        if self.tp_mismatch:
-            return self.effective_tp_size
-        if kv_cache_group_id in self.sharded_mamba_group_ids:
-            return self.tp_size * self.pcp_size
-        if self.group_uses_align_state[kv_cache_group_id]:
-            return self.tp_size
-        return min(self.tp_size, self._get_group_num_kv_heads(kv_cache_group_id))
+            size = self.tp_size * self.pcp_size
+        elif self.tp_mismatch:
+            size = self.effective_tp_size
+        elif kv_cache_group_id in self.sharded_mamba_group_ids:
+            size = self.tp_size * self.pcp_size
+        elif self.group_uses_align_state[kv_cache_group_id]:
+            size = self.tp_size
+        else:
+            size = min(self.tp_size, self._get_group_num_kv_heads(kv_cache_group_id))
+        if type(size) is not int or size < 1:
+            raise ValueError(f"Expected a positive integer TP size for KV cache group {kv_cache_group_id}, got {size!r}")
+        return size
 
     @property
     def group_tp_replication_factors(self) -> tuple[int, ...]:

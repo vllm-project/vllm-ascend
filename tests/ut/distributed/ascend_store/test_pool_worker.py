@@ -400,6 +400,23 @@ class TestPCPPoolWorker(unittest.TestCase):
                 self.assertEqual(scheduler.enable_partial_hash_hits, alignment == 4)
                 self.assertEqual(worker.enable_partial_hash_hits, scheduler.enable_partial_hash_hits)
 
+    def test_whole_block_pool_keys_distinguish_stored_tp_shards(self):
+        def wire_key(tp, *, role="kv_both", peer=None):
+            extra = {"decode_tp_size": peer} if peer is not None else {}
+            worker = make_worker(self, tp_size=tp, num_kv_heads=2, kv_role=role, extra_config=extra)
+            key = worker.token_database._make_key_by_hash("h0").to_string()
+            self.assertEqual(key, worker.token_database._get_key_prefix(0) + "h0")
+            self.doCleanups()
+            return key
+
+        tp1, tp2 = wire_key(1), wire_key(2)
+        self.assertNotEqual(tp1, tp2)
+        self.assertEqual(wire_key(1, role="kv_producer", peer=2), tp2)
+        self.assertEqual(wire_key(4), tp2)  # two distinct KV heads, each replicated twice
+        # The wire key must identify the number of stored TP shards.
+        self.assertIn("@tp_shards:1", tp1)
+        self.assertIn("@tp_shards:2", tp2)
+
     def test_scheduler_and_worker_share_resolved_cache_policy(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 
@@ -689,7 +706,8 @@ class TestPCPPoolWorker(unittest.TestCase):
                     key = worker.token_database._make_key_by_hash("h0").to_string()
                     self.assertEqual(
                         key,
-                        "llama-7b@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@cache_family:default@h0",
+                        "llama-7b@tp_shards:1@dcp:0@head_or_tp_rank:0@pp_rank:0"
+                        "@group:0@cache_role:kv@cache_family:default@h0",
                     )
                     worker._start_kv_transfer_threads()
                     self.assertEqual(send_thread.call_args.args[4], pcp_rank)
