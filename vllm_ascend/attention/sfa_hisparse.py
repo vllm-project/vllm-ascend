@@ -688,7 +688,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if vllm_version_is("0.34.0"):
             all_context_pages_on_device = cache.all_context_pages_resident
         else:
-            all_context_pages_on_device = cache.all_context_pages_on_device
+            all_context_pages_on_device = getattr(cache, "all_context_pages_on_device", None)
+            if all_context_pages_on_device is None:
+                all_context_pages_on_device = cache.all_context_pages_resident
         if (
             not all_context_pages_on_device
             or cache.dummy_batch
@@ -762,8 +764,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 source_block_table = cache.source_block_table
                 resolve_residency = cache.swap_in
             else:
-                source_block_table = cache.host_block_table
-                resolve_residency = cache.resolve_residency
+                source_block_table = getattr(cache, "host_block_table", None)
+                if source_block_table is None:
+                    source_block_table = cache.source_block_table
+                resolve_residency = getattr(cache, "resolve_residency", None)
+                if resolve_residency is None:
+                    resolve_residency = cache.swap_in
             assert source_block_table is not None
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
