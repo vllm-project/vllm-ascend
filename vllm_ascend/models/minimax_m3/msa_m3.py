@@ -338,11 +338,16 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         return AscendSFAIndexerCacheSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
-            head_size=self.head_dim,
+            head_size=self.head_dim // 2 if self.kv_cache_dtype == "mxfp4" else self.head_dim,
             dtype=self.dtype,
             cache_dtype_str=self.kv_cache_dtype,
-            scale_dim=int(self.dtype == torch.int8),
-            scale_dtype=torch.float32 if self.dtype == torch.int8 else torch.int8,
+            scale_dim=self.head_dim // 32 if self.kv_cache_dtype == "mxfp4" else int(self.dtype == torch.int8),
+            scale_dtype=torch.float8_e8m0fnu
+            if self.kv_cache_dtype == "mxfp4"
+            else torch.float32
+            if self.dtype == torch.int8
+            else torch.int8,
+            cache_sparse_li_c4=self.kv_cache_dtype == "mxfp4",
         )
 
     def forward(self) -> None: ...
@@ -545,6 +550,15 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
         kv_cache_torch_dtype: torch.dtype = torch.bfloat16,
     ) -> None:
         super().__init__()
+        self.use_mxfp4 = kv_cache_dtype == "mxfp4"
+        if self.use_mxfp4 and get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
+            raise ValueError("MSAIndexScore A4C4 requires Ascend 950 hardware")
+        if self.use_mxfp4:
+            if index_head_dim not in (64, 128):
+                raise ValueError("MSAIndexScore MXFP4 requires index head dimension 64 or 128")
+            if not _CANN_INDEX_SCORE_AVAILABLE:
+                raise ValueError("MSAIndexScore MXFP4 requires the CANN IndexScore metadata path")
+            kv_cache_torch_dtype = torch.uint8
         self.num_kv_heads = num_kv_heads
         self.scale = scale
         self.topk_blocks = topk_blocks
@@ -564,6 +578,7 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
     def forward(
         self,
         index_query: torch.Tensor,
+        packed_query: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[
         torch.Tensor | None,
         torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
@@ -580,6 +595,10 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
         num_decode_tokens = index_md.num_decode_tokens
         iq = index_query[:num_tokens].view(-1, self.num_index_heads, self.index_head_dim)
         kv = self.index_cache.kv_cache
+        if packed_query is not None or (isinstance(kv, (tuple, list)) and kv[0].dtype == torch.uint8):
+            from .ops.msa_m3_mxfp4 import mxfp4_index_forward
+
+            return mxfp4_index_forward(self, index_md, iq, packed_query, kv)
 
         decode_topk: torch.Tensor | None = None
         prefill_topk: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None
@@ -724,6 +743,8 @@ class AscendMiniMaxM3Indexer(nn.Module):
         kv_cache_torch_dtype: torch.dtype = torch.bfloat16,
     ) -> None:
         super().__init__()
+        if get_current_vllm_config().attention_config.indexer_kv_dtype == "mxfp4":
+            kv_cache_dtype = "mxfp4"
         self.impl = AscendMiniMaxM3IndexerImpl(
             num_kv_heads=num_kv_heads,
             scale=scale,
@@ -746,12 +767,15 @@ class AscendMiniMaxM3Indexer(nn.Module):
     def forward(
         self,
         index_query: torch.Tensor,
+        packed_query: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[
         torch.Tensor | None,
         torch.Tensor | None,
         torch.Tensor | None,
     ]:
-        return self.impl(index_query)
+        if packed_query is None:
+            return self.impl(index_query)
+        return self.impl(index_query, packed_query)
 
 
 class AscendMiniMaxM3SparseBackend(AttentionBackend):
