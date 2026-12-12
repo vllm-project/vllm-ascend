@@ -35,7 +35,7 @@ def make_planner(monkeypatch):
     monkeypatch.setattr(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm", object(), raising=False)
     monkeypatch.setattr(dfly_speculator.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
     monkeypatch.setattr(dfly_speculator, "get_group_layer_layouts", lambda _: {"target.0": kv_spec})
-    monkeypatch.setattr(dfly_speculator, "get_kv_cache_pool_bytes_per_block", lambda *_: 64_000)
+    monkeypatch.setattr(dfly_speculator, "_get_kv_cache_pool_bytes_per_block", lambda *_: 64_000)
     return planner, source, groups, layout, kv_spec
 
 
@@ -85,7 +85,7 @@ def test_ineligible_cache_keeps_existing_budget_and_path(monkeypatch, unsupporte
     elif unsupported == "provider":
         source.allocate_dfly_c8_cache = None
     elif unsupported == "cost":
-        monkeypatch.setattr(dfly_speculator, "get_kv_cache_pool_bytes_per_block", lambda *_: None)
+        monkeypatch.setattr(dfly_speculator, "_get_kv_cache_pool_bytes_per_block", lambda *_: None)
     elif unsupported == "capacity":
         planner.query_capacity = 0
     source.dfly_c8_scratch_pages = 8

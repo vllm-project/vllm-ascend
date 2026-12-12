@@ -14,22 +14,6 @@ from vllm.v1 import kv_cache_interface as kvi
 
 from vllm_ascend.utils import vllm_version_is
 
-
-def get_kv_cache_pool_bytes_per_block(vllm_config, kv_cache_groups) -> int | None:
-    """Read the planner's block cost when the upstream builder API exposes it."""
-    try:
-        from vllm.v1.core import kv_cache_planning
-        from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
-    except ImportError:
-        return None
-
-    get_pool_bytes = getattr(kv_cache_planning, "_pool_bytes_per_block_from_builder", None)
-    if not callable(get_pool_bytes):
-        return None
-    builder = get_kv_cache_config_builder(vllm_config)
-    return get_pool_bytes(builder, vllm_config, kv_cache_groups)
-
-
 if not TYPE_CHECKING and vllm_version_is("0.34.0"):
     from vllm.v1.kv_cache_interface import ChunkedLocalAttentionSpec as ChunkedLocalAttentionSpec
     from vllm.v1.kv_cache_interface import (
