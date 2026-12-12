@@ -21,11 +21,9 @@ import vllm_ascend.patch.worker.patch_worker_profiler  # noqa
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 # The platform hook registers NPU Triton overrides with the vLLM dispatcher
-# through vllm_ascend/triton_kernel_overrides.py. patch_triton supplies the
-# triton.next_power_of_2 host helper used at kernel compile time.
+# through vllm_ascend/triton_kernel_overrides.py.
 if HAS_TRITON:
     import vllm_ascend.patch.worker.patch_ascend_ops  # noqa
-    import vllm_ascend.patch.worker.patch_triton  # noqa
 
 # Apply before model construction on every device, including 310P.
 
