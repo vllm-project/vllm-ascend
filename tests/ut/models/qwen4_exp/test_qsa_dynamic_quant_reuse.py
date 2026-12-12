@@ -4,6 +4,7 @@ import ast
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -34,11 +35,17 @@ class AscendW8A8MXFP8DynamicLinearMethod:
 
 
 class AscendLinearMethod:
+    quant_method: Any
+
     def __init__(self):
         self.quant_method = AscendW8A8DynamicLinearMethod()
 
 
 class AscendQKVParallelLinear:
+    quant_method: Any
+    mxfp8_tp_padding: tuple[int, int]
+    weight_scale: torch.Tensor
+
     def __init__(self, width=8):
         self.quant_method = AscendLinearMethod()
         self.gather_output = False

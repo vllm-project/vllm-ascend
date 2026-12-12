@@ -49,6 +49,7 @@ def test_upstream_linear_dispatch_preserves_prepared_matrix(rows, dtype, strided
         received.append(value)
         return expected
 
+    assert apply_flattened is not None
     actual = apply_flattened(project, prepared)
 
     assert actual is expected
