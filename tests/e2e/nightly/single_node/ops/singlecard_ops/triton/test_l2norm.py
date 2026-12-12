@@ -127,12 +127,22 @@ def test_l2norm_small_norm_epsilon(dtype: torch.dtype):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_l2norm_max_feature_dim_boundary(dtype: torch.dtype):
     init_device_properties_triton()
+    torch.manual_seed(42)
     device = "npu"
-    rtol, atol = (3e-4, 1e-3) if dtype == torch.float32 else (1e-2, 1e-2)
+    # Tighten atol well below 1 / sqrt(16384) ~= 0.0078125 per the reference accuracy
+    # criteria so an all-zero output cannot pass for any dtype.
+    tols = {
+        torch.float32: (2**-10, 2**-16),
+        torch.float16: (2**-9, 2**-9),
+        torch.bfloat16: (2**-6, 2**-10),
+    }
+    rtol, atol = tols[dtype]
 
     # D=16383 and D=16384 both pad to BD=16384 (64 KiB in fp32) and must succeed.
+    # Row 0 tests random inputs; row 1 is all-ones (~0.0078125 after L2 norm at D=16384).
     for dim in (16383, 16384):
         x = torch.randn(2, dim, device=device, dtype=dtype) * 0.5 + 0.1
+        x[1] = 1.0
         torch.testing.assert_close(l2norm_fwd(x), _l2norm_ref(x), rtol=rtol, atol=atol)
 
     # D=16385 pads to BD=32768 (128 KiB in fp32) and must fail fast with RuntimeError
