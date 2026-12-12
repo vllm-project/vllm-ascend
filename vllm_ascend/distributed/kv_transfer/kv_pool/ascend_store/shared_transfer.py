@@ -526,7 +526,9 @@ class SharedPoolTransfer:
 
     def _chunks(self, request, *, writing):
         load = request.load_spec
-        for gid, layout, draft in self.prefix_layouts(request.store_tp):
+        # Ordinary loads (including preemption recovery) must read the same
+        # keys lookup() checked. PD restores use PoolPDWorker._plans directly.
+        for gid, layout, draft in self.prefix_layouts(request.store_tp if writing else None):
             if writing and layout.replicated and layout.writer_rank != 0:
                 continue
             length = request.save_end_token if writing else load.kvpool_cached_tokens
