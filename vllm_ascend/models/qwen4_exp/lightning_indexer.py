@@ -7,11 +7,13 @@
 
 from __future__ import annotations
 
-from typing import Any, Protocol
+from collections.abc import Callable
+from typing import Any, Protocol, cast
 
 import torch
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
+from vllm_ascend.models.qwen4_exp.capabilities import use_qsa_hotpath
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
 
@@ -70,8 +72,32 @@ def qsa_select_paged_tokens_lightning_v2(
     out: torch.Tensor | None = None,
     *,
     indexer_format: QSAIndexerFormat | None = None,
+    main_key: torch.Tensor | None = None,
+    main_value: torch.Tensor | None = None,
+    main_key_cache: torch.Tensor | None = None,
+    main_value_cache: torch.Tensor | None = None,
+    main_slot_mapping: torch.Tensor | None = None,
+    main_source_row_map: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Select QSA groups with BF16 LightningIndexerV2 or FP8 QuantLightningIndexerV2."""
+    """Select QSA groups with native request-batched LightningIndexerV2.
+
+    Preserve the original request batch and page table.
+    The QSA producer must provide packed, contiguous query suffixes: local row i
+    of request r has logical position seq_lens[r] - query_len[r] + i. The upstream
+    QSA builder establishes this relationship. Request boundaries start at zero
+    and their final live boundary equals the number of live query rows. Positions
+    and token_to_req must describe those same rows; arbitrary reordering is not
+    supported. These are value-level preconditions, not host tensor reads here.
+
+    Keep padded request capacity and derive the active ranges from device
+    query boundaries. Clamp boundaries to the supplied query rows so padded
+    requests have zero query length when the caller trims the query tensor.
+    Generate the Liv2 schedule from the same boundaries used by the kernel.
+
+    A3 uses a compact INT32 output buffer. Other profiles preserve the
+    established wide layout and clear unused columns before packing. Later MTP
+    steps continue to reuse the buffer without invoking selection.
+    """
     # CANN checks even singleton-axis strides strictly. Cache views may have
     # an arbitrary stride on the size-one head axis; normalize metadata only,
     # preserving storage, storage offset and the physical stride between pages.
@@ -79,10 +105,15 @@ def qsa_select_paged_tokens_lightning_v2(
         compressed_key_cache = canonicalize_singleton_dim_strides(compressed_key_cache)
     rows = query.shape[0]
     requests = attn_metadata.seq_lens.shape[0]
-    output_width = token_topk + compress_ratio - 1
+    hotpath = use_qsa_hotpath()
+    packed_width = token_topk // compress_ratio + compress_ratio - 1
+    output_width = packed_width if hotpath else token_topk + compress_ratio - 1
     if out is None:
         out = torch.empty((rows, output_width), dtype=torch.int32, device=query.device)
-    out.fill_(-1)
+    elif out.ndim != 2 or out.shape[0] < rows or out.shape[1] != output_width:
+        raise ValueError("QSA selection output does not match the hardware buffer layout")
+    if not hotpath:
+        out.fill_(-1)
     if not rows:
         return out
 
@@ -90,11 +121,29 @@ def qsa_select_paged_tokens_lightning_v2(
     import cann_ops_transformer  # noqa: F401
 
     lengths = attn_metadata.seq_lens[:requests]
-    weights, cu_query, compressed_lengths, residual_lengths = prepare_qsa_lightning_v2_inputs(
-        query, lengths, attn_metadata.query_start_loc, compress_ratio
-    )
-    common: dict[str, Any] = dict(
-        cu_seqlens_q=cu_query,
+    compressed_lengths = getattr(attn_metadata, "qsa_compressed_lengths", None)
+    residual_lengths = getattr(attn_metadata, "qsa_residual_lengths", None)
+    cu_seqlens_q = getattr(attn_metadata, "qsa_cu_seqlens_q", None)
+    prepared_rows = int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
+    weights = getattr(attn_metadata, "qsa_score_weights", None)
+    if (
+        compressed_lengths is None
+        or residual_lengths is None
+        or cu_seqlens_q is None
+        or weights is None
+        or rows != prepared_rows
+        or weights.shape[1] < query.shape[1]
+    ):
+        weights, cu_seqlens_q, compressed_lengths, residual_lengths = prepare_qsa_lightning_v2_inputs(
+            query, lengths, attn_metadata.query_start_loc, compress_ratio
+        )
+    else:
+        compressed_lengths = compressed_lengths[:requests]
+        residual_lengths = residual_lengths[:requests]
+        cu_seqlens_q = cu_seqlens_q[: requests + 1]
+        weights = weights[:rows, : query.shape[1]]
+    common = dict(
+        cu_seqlens_q=cu_seqlens_q,
         seqused_k=compressed_lengths,
         cmp_residual_k=residual_lengths,
         layout_q="TND",
@@ -122,11 +171,11 @@ def qsa_select_paged_tokens_lightning_v2(
         metadata_op = ops.lightning_indexer_metadata
         indexer_op = ops.lightning_indexer
 
+    # Reuse the schedule only for the same live query boundary and format.
     field = "qsa_quant_lightning_v2_metadata" if fp8_quantized else "qsa_lightning_v2_metadata"
     metadata = getattr(attn_metadata, field, None)
-    if metadata is None or rows != attn_metadata.num_actual_tokens:
-        meta_kwargs = {"quant_mode": 1} if fp8_quantized else {}
-        metadata = metadata_op(query.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common)
+    if metadata is None or rows != prepared_rows:
+        metadata = metadata_op(query.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **quant_kwargs, **common)
     groups, _ = indexer_op(
         query,
         compressed_key_cache,
@@ -139,8 +188,7 @@ def qsa_select_paged_tokens_lightning_v2(
         return_value=0,
         **common,
     )
-    packed_width = block_topk + compress_ratio - 1
-    pack_qsa_group_indices_npu(
+    pack_args = (
         groups.squeeze(1),
         attn_metadata.logical_positions[:rows],
         lengths,
@@ -149,4 +197,18 @@ def qsa_select_paged_tokens_lightning_v2(
         token_topk,
         out[:rows, :packed_width],
     )
+    if main_key is None or not hotpath:
+        pack_qsa_group_indices_npu(*pack_args)
+    else:
+        # Only the capability-gated companion wrapper accepts main-KV storage.
+        joint_pack = cast(Callable[..., torch.Tensor], pack_qsa_group_indices_npu)
+        joint_pack(
+            *pack_args,
+            key=main_key,
+            value=main_value,
+            key_cache=main_key_cache,
+            value_cache=main_value_cache,
+            slot_mapping=main_slot_mapping,
+            source_row_map=main_source_row_map,
+        )
     return out

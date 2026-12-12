@@ -17,6 +17,10 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     resolve_qsa_kv_layout,
 )
 
+# The reused native library may expose the out variant before the Python
+# wrapper gains its keyword. Both ABIs must support it; decide outside capture.
+_GBSA_ACCEPTS_OUT = "out" in (getattr(generic_block_sparse_attention, "__kwdefaults__", None) or {})
+
 
 def qsa_gbsa_attention(
     query: torch.Tensor,
@@ -157,6 +161,12 @@ def qsa_gbsa_attention(
             max_seqlen_kv=int(logical_max_seqlen_kv),
             **common,
         )
+    use_direct_output = (
+        _GBSA_ACCEPTS_OUT
+        and output.is_contiguous()
+        and hasattr(torch.ops._C_ascend, "npu_generic_block_sparse_attention_out")
+    )
+    output_args = {"out": output} if use_direct_output else {}
     result, _ = generic_block_sparse_attention(
         query.contiguous(),
         key_cache,
@@ -171,9 +181,11 @@ def qsa_gbsa_attention(
         attention_out_dtype=output.dtype if is_mxfp8 else None,
         block_table=page_table,
         softmax_scale=query.shape[-1] ** -0.5,
+        **output_args,
         **common,
     )
-    output.copy_(result)
+    if not use_direct_output:
+        output.copy_(result)
     return output
 
 

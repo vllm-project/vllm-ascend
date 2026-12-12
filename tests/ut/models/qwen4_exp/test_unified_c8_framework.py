@@ -312,3 +312,30 @@ def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch):
     layer.indexer.token_topk = 32
     builder._prepare_request_layout(layer, meta, {"raw": side})
     assert meta.qsa_dense_page_layouts
+
+
+def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch):
+    layer = SimpleNamespace(
+        qsa_kv_format=QSAKVCacheFormat.MXFP8_C8,
+        indexer=SimpleNamespace(token_topk=32, compress_ratio=4),
+        topk_indices_buffer=torch.zeros(2, 11, dtype=torch.int32),
+    )
+    metadata = SimpleNamespace(num_actual_tokens=2, qsa_request_plan=None, qsa_idle_eager=True)
+    impl = qsa.AscendQSAImpl(2, 256, 0.0625, 1, "mxfp8")
+    quantize = Mock(side_effect=AssertionError("idle attention must not quantize dummy inputs"))
+    monkeypatch.setattr(qsa.torch_npu, "npu_dynamic_mx_quant", quantize)
+    cache = torch.empty(1, 128, 1, 256, dtype=torch.float8_e4m3fn)
+    output = torch.full((4, 2, 256), float("nan"))
+    result = impl._dispatch_qsa(
+        layer,
+        torch.empty(2, 2, 256),
+        (cache, cache),
+        metadata,
+        output,
+        torch.zeros(2, dtype=torch.int32),
+        torch.zeros(2, dtype=torch.int32),
+        torch.zeros(1, dtype=torch.int32),
+    )
+    assert result is output
+    assert torch.equal(output, torch.zeros_like(output))
+    quantize.assert_not_called()

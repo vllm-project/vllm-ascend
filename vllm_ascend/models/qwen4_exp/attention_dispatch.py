@@ -48,6 +48,7 @@ class QSARequestPlan:
     union_batches: tuple[QSAUnionBatch, ...]
     decode_spans: tuple[tuple[int, int], ...]
     prepared_union_batches: tuple[QSAUnionPreparedBatch, ...] = ()
+    covered_rows: int = -1
 
     def __getitem__(self, index: int) -> QSARequest:
         return self.requests[index]
@@ -100,7 +101,15 @@ def build_qsa_request_plan(
         )
         for batch in union_requests
     )
-    return QSARequestPlan(requests_tuple, union_batches, tuple(decode_spans))
+    # Establish once on scheduler CPU metadata whether every live row is
+    # dispatched exactly once. Unknown/manual plans retain zero initialization.
+    covered = 0
+    for request in requests_tuple:
+        if request.query_start != covered:
+            covered = -1
+            break
+        covered = request.query_end
+    return QSARequestPlan(requests_tuple, union_batches, tuple(decode_spans), covered_rows=covered)
 
 
 def _union_metadata_tensor(
