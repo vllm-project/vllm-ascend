@@ -857,6 +857,7 @@ change throughput, TTFT, and TPOT; remeasure them for your workload. See
 **KV cache configuration:**
 
 - `--kv-cache-dtype turboquant_4bit_nc`: Enables 4-bit TurboQuant quantization for the SFA packed main KV cache, as an alternative to `--kv-cache-dtype int8`. It requires an A2/A3 device, does not support context parallelism (DCP/PCP), cannot be combined with the C8 cache, and in Prefill-Decode disaggregation the Mooncake option `"use_ascend_direct"` must be `false`.
+- For Prefill-Decode disaggregation, `kv_connector_extra_config.final_prefill_export` can convert the producer's SFA pages into the decode cache format: `c8_to_tq4` (P `int8`), `bf16_to_tq4` (P BF16), or `bf16_to_c8` (P BF16). It requires `MooncakeConnectorV1`, `"use_ascend_direct": false`, PCP=DCP=1, an eager producer, and a decode engine using eager or `FULL_DECODE_ONLY`. Same-dtype C8 transfers keep the default path; conversion failures raise and drain the request instead of silently degrading to a same-dtype copy.
 
 **A3-specific fused MC2 notice:**
 This scenario enables `additional_config.enable_fused_mc2=1` (fused `dispatch_ffn_combine`/`mega_moe` operators). Fused MC2 conflicts with `multistream_overlap_shared_expert` — the two optimizations must not be enabled at the same time (the runtime forcibly disables `multistream_overlap_shared_expert` when fused MC2 is on).

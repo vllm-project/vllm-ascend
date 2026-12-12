@@ -29,6 +29,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     PreprocessType,
     _int64_kv_slots,
+    _mask_unwritten_query_rows,
     custom_kv_rmsnorm_rope,
     turboquant_kv_rmsnorm_rope,
 )
@@ -1983,3 +1984,23 @@ class TestAscendSFATurboQuantLatentCache(TestBase):
         impl.turboquant._initialize.assert_called_once_with(hidden_states.device)
         impl.o_proj.assert_not_called()
         self.assertTrue(torch.equal(result, torch.zeros(2, 4)))
+
+
+def test_mask_unwritten_query_rows_only_rewrites_invalid_rows():
+    # Production rows are 3-D [tokens, heads, dim]; a 2-D input broadcasts the
+    # [rows, 1, 1] mask into an extra dimension.
+    rows = torch.tensor([[[1.0, 2.0]], [[3.0, 4.0]], [[float("nan")] * 2], [[float("nan")] * 2]])
+    result = _mask_unwritten_query_rows((rows, "lse", "extra"), 4, torch.tensor([2]))
+    torch.testing.assert_close(result[0][:2], rows[:2])
+    assert torch.all(result[0][2:] == 0)
+    assert result[1] == "lse" and result[2] == "extra"
+
+
+def test_mask_unwritten_query_rows_keeps_all_valid_values():
+    rows = torch.ones(2, 2)
+    expected = rows.clone()
+    result = (rows, None, None)
+    out = _mask_unwritten_query_rows(result, 2, torch.tensor([2]))
+    assert out[0] is rows
+    assert torch.equal(out[0], expected)
+    assert out[1] is None and out[2] is None

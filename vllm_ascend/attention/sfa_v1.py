@@ -873,6 +873,17 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         return attn_metadata
 
 
+def _mask_unwritten_query_rows(result, query_rows, actual_seq_lengths_query):
+    """Zero rows the sparse kernel did not write (empty TP shard / graph pad)."""
+    valid = torch.arange(query_rows, device=result[0].device) < actual_seq_lengths_query[-1]
+    # Keep the mask on device: an unconditional in-place fill avoids the
+    # data-dependent ``valid.all()`` host sync in the TQ4 decode hot path.
+    # Match the output rank: production rows are 3-D, but the helper also
+    # accepts lower-rank inputs such as [tokens, dim].
+    mask = (~valid).reshape((-1,) + (1,) * (result[0].ndim - 1))
+    return (result[0].masked_fill_(mask, 0), result[1], result[2])
+
+
 class AscendSFAImpl(MLAAttentionImpl):
     """
     NOTE: Please read the comment at the top of the file before trying to
@@ -1804,7 +1815,11 @@ class AscendSFAImpl(MLAAttentionImpl):
         if return_softmax_lse:
             kwargs["return_softmax_lse"] = True
         result = torch_npu.npu_kv_quant_sparse_flash_attention(query, kv, kv, topk_indices, **kwargs)
-        return result if isinstance(result, tuple) else (result, None, None)
+        result = result if isinstance(result, tuple) else (result, None, None)
+        # Empty TP query shards and FULL-graph padding are not written by the
+        # kernel. Do not feed allocator contents (including NaNs) through the
+        # inverse rotation, output projection or TP collectives.
+        return _mask_unwritten_query_rows(result, query.shape[0], actual_seq_lengths_query)
 
     def _execute_sparse_flash_attention_process(
         self,
