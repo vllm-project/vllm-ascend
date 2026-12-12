@@ -42,10 +42,18 @@ def mtp_model(rfork_helpers, tensor_runtime, monkeypatch):
         def load_weights(self, weights):
             return {name for name, _ in weights}
 
-    _stub(monkeypatch, "vllm.compilation.decorators", support_torch_compile=lambda cls: cls)
+    _stub(
+        monkeypatch,
+        "vllm.compilation.decorators",
+        support_torch_compile=lambda **kwargs: lambda cls: cls,
+        ignore_torch_compile=lambda cls: cls,
+    )
     _stub(monkeypatch, "vllm.config", VllmConfig=object)
     _stub(monkeypatch, "vllm.model_executor.models.deepseek_mtp", DeepSeekMTP=DeepSeekMTP)
-    _stub(monkeypatch, "vllm.model_executor.models.deepseek_v2", GlmMoeDsaForCausalLM=torch.nn.Module)
+    class GlmMoeDsaForCausalLM(torch.nn.Module):
+        model_cls = torch.nn.Module
+
+    _stub(monkeypatch, "vllm.model_executor.models.deepseek_v2", GlmMoeDsaForCausalLM=GlmMoeDsaForCausalLM)
     _stub(
         monkeypatch,
         "vllm.model_executor.models.utils",

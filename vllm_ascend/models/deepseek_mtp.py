@@ -2,7 +2,7 @@ from collections.abc import Iterable
 
 import torch
 import torch.nn as nn
-from vllm.compilation.decorators import support_torch_compile
+from vllm.compilation.decorators import ignore_torch_compile, support_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.models.deepseek_mtp import DeepSeekMTP
 from vllm.model_executor.models.deepseek_v2 import GlmMoeDsaForCausalLM
@@ -12,7 +12,13 @@ from vllm.sequence import IntermediateTensors
 from vllm_ascend.utils import is_rot_weight_used
 
 
-@support_torch_compile
+def _compile_non_glm_mtp(vllm_config: VllmConfig) -> bool:
+    speculative_config = vllm_config.speculative_config
+    target = speculative_config.target_model_config if speculative_config is not None else vllm_config.model_config
+    return getattr(target.hf_config, "model_type", None) != "glm_moe_dsa"
+
+
+@support_torch_compile(enable_if=_compile_non_glm_mtp)
 class AscendDeepSeekMTP(DeepSeekMTP):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
@@ -71,7 +77,14 @@ class AscendDeepSeekMTP(DeepSeekMTP):
         return super()._rewrite_spec_layer_name(spec_layer, name)
 
 
+@ignore_torch_compile
+class AscendGlmMoeDsaModel(GlmMoeDsaForCausalLM.model_cls):
+    """Run the GLM target without compiling the shared DeepSeek backbone."""
+
+
 class AscendGlmMoeDsaForCausalLM(GlmMoeDsaForCausalLM):
+    model_cls = AscendGlmMoeDsaModel
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if vllm_config.parallel_config.pipeline_parallel_size > 1:

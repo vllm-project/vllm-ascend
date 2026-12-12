@@ -1,0 +1,7 @@
+pr: 25654
+entries:
+  - category: breaking
+    text: >-
+      GLM-5.2 and GLM-5.3-Flash no longer use model-level torch.compile. To use PIECEWISE
+      graphs, set VLLM_USE_BREAKABLE_CUDAGRAPH=1; configurations that disable
+      breakable graphs must select a compatible graph mode such as NONE.
