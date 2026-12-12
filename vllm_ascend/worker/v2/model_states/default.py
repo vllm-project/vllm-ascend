@@ -540,12 +540,12 @@ class AscendModelState(DefaultModelState):
             # Piecewise cudagraphs and eager use the actual request count.
             num_reqs = input_batch.num_reqs
 
-        # TODO: Remove the PIECEWISE dummy condition once the common metadata
+        # TODO: Remove the dummy condition once the common metadata
         # path handles padded attention inputs separately from logical queries.
         if (
             cudagraph_mode == CUDAGraphMode.FULL
             or self.vllm_config.parallel_config.prefill_context_parallel_size > 1
-            or (cudagraph_mode == CUDAGraphMode.PIECEWISE and input_batch.is_dummy)
+            or getattr(input_batch, "is_dummy", False)
         ):
             # Token-shaped metadata must match the padded model inputs.
             num_input_tokens = input_batch.num_tokens_after_padding

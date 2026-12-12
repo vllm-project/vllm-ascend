@@ -110,14 +110,14 @@ class AscendInputBatch(InputBatch):
         uniform_token_count: int | None = None,
     ) -> "AscendInputBatch":
         """Override the make_dummy method to calculate seq_lens_np."""
-        # The incoming count includes graph padding. Save it for the model input
+        # The incoming count includes graph or TP padding. Save it for the model input
         # views below, while building query metadata from the original scheduled
         # count used for DP synchronization. Only _dummy_run supplies that override.
         # TODO: Remove this workaround once upstream dummy-batch preparation
         # preserves logical query lengths separately from graph padding.
         num_tokens_after_padding = num_tokens
         if input_buffers.dummy_num_tokens is not None:
-            # PIECEWISE pads model inputs without adding scheduled queries.
+            # Padding model inputs does not add scheduled queries.
             num_tokens = input_buffers.dummy_num_tokens
             assert num_tokens <= num_tokens_after_padding
         input_batch = InputBatch.make_dummy(
