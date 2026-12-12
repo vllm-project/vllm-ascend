@@ -34,9 +34,12 @@ Two performance collection solutions are provided below: Ascend PyTorch Profiler
     ```bash
     # Set this before starting the service, so that the process can be attached later.
     export PROFILING_MODE=dynamic
-    # After the service is up, attach msprof to an NPU worker process. The PID is the process
-    # that owns the NPU, as listed by npu-smi info; the API server process does not own one,
-    # and a tensor-parallel deployment needs one attach per rank.
+    # After the service is up, attach msprof to an NPU worker process. Use the PID as seen where
+    # msprof runs: on bare metal, the Process id column of npu-smi info; in a non-privileged
+    # container, run npu-smi info inside the container; in a privileged container, npu-smi info
+    # reports the host PID, so read the container value from
+    # `cat /proc/<host_pid>/status | grep NSpid`. The API server process owns no NPU, and a
+    # tensor-parallel deployment needs one attach per rank.
     msprof --dynamic=on --pid=<npu_worker_pid> --output=./msprof_profile
     ```
 
@@ -52,7 +55,7 @@ Two performance collection solutions are provided below: Ascend PyTorch Profiler
 
     Attach mode collects CANN and NPU layer data. It does not produce the PyTorch operator data or the `*_ascend_pt` output described in [4. Analyze Data](#4-analyze-data) and [5. View Results](#5-view-results); parse the generated `PROF_*` directory with `msprof` instead.
 
-    If the PyTorch-level data collected by `/start_profile` is required and the overhead is still unacceptable, bind the collection threads to CPUs outside the worker CPU pool that `enable_cpu_binding` allocates. Start collection, list the threads of the NPU worker with `ps -T -p <npu_worker_pid>`, and set the affinity of the collection threads with `taskset -pc <cpu_list> <tid>`. Do not use a process-wide `taskset -c` or `taskset -acp`, which move the inference threads as well. Automatic binding of the profiling threads is planned for a later release.
+    If the PyTorch-level data collected by `/start_profile` is required and the overhead is still unacceptable, move the collection threads off the inference cores: list the threads of the NPU worker with `ps -T -p <npu_worker_pid>`, start collection, list them again, and set the affinity of the threads that appear only during collection with `taskset -pc <cpu_list> <tid>`. Choose `<cpu_list>` outside the worker CPU pool described in [CPU Binding](../../user_guide/feature_guide/cpu_binding.md), which is available on ARM servers only. Do not use `taskset -c` or `taskset -acp`, which move the inference threads as well. Automatic binding of the profiling threads is planned for a later release.
 
 ### 0. Installation and Configuration
 
