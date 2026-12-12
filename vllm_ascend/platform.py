@@ -352,6 +352,15 @@ class NPUPlatform(Platform):
         return True
 
     @classmethod
+    def get_layer_cache_layout(cls) -> Any:
+        # A layer's KV cache components are separate tensors on Ascend, so the
+        # Mooncake connector must register each and size its transfer per
+        # component. Loaded lazily because the connector owns this type and
+        # older vLLM versions do not ship it.
+        cache_layout: Any = import_module("vllm.distributed.kv_transfer.kv_connector.v1.mooncake.cache_layout")
+        return cache_layout.SeparateLayerCacheLayout()
+
+    @classmethod
     def support_static_graph_mode(cls) -> bool:
         return True
 
