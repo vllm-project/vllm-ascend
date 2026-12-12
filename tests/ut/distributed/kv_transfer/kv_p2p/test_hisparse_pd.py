@@ -21,8 +21,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 
-from .helpers import make_full_spec, make_metadata_groups, make_pp_metadata, make_sfa_indexer_spec
-from .test_pull_worker import make_thread
+from .mooncake.helpers import make_full_spec, make_metadata_groups, make_pp_metadata, make_sfa_indexer_spec
+from .mooncake.test_pull_worker import make_thread
 
 
 @pytest.mark.parametrize("stage_layers", [("layer0",), ("layer1",)])

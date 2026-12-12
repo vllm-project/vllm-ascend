@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake"
+SOURCE = Path(__file__).resolve().parents[6] / "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake"
 
 
 class FullAttentionSpec(SimpleNamespace):

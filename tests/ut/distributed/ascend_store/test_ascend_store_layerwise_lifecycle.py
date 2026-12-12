@@ -31,7 +31,7 @@ from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
-from tests.ut.kv_offload.utils import create_model_runner_output, create_vllm_config
+from tests.ut.distributed.kv_transfer.kv_connector_utils import create_model_runner_output, create_vllm_config
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,

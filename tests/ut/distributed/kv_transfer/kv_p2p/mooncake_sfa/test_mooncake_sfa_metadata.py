@@ -15,10 +15,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import CopySfaTopkSlotAllocator
 
-from .mooncake_v2.helpers import make_blocks
-from .mooncake_v2.test_pull_scheduler import heartbeat_request
-from .mooncake_v2.test_pull_scheduler import make_pull_scheduler as make_base_scheduler
-from .mooncake_v2.test_pull_worker import make_req_meta
+from ..mooncake.helpers import make_blocks
+from ..mooncake.test_pull_scheduler import heartbeat_request
+from ..mooncake.test_pull_scheduler import make_pull_scheduler as make_base_scheduler
+from ..mooncake.test_pull_worker import make_req_meta
 
 
 def make_pull_scheduler():

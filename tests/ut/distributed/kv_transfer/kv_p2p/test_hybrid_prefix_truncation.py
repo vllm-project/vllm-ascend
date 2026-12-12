@@ -15,7 +15,11 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
-from tests.ut.kv_offload.utils import assert_scheduler_empty, create_model_runner_output, create_vllm_config
+from tests.ut.distributed.kv_transfer.kv_connector_utils import (
+    assert_scheduler_empty,
+    create_model_runner_output,
+    create_vllm_config,
+)
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 

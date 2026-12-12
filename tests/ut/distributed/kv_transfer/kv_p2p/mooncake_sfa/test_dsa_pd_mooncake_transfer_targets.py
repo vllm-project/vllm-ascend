@@ -16,8 +16,8 @@ import torch
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa import transfer_targets as registry_module
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.worker import MooncakeSFAPullRecvingThread
 
-from .mooncake_sfa_helpers import make_thread
-from .mooncake_v2.helpers import make_full_spec, make_mamba_spec, make_pp_metadata, make_transfer_metadata
+from ..mooncake.helpers import make_full_spec, make_mamba_spec, make_pp_metadata, make_transfer_metadata
+from .helpers import make_thread
 from .test_dsa_pd_mooncake_connector_v2 import make_reader
 
 registry = registry_module.MooncakeKVRegistry()

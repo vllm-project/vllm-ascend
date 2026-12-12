@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 
-from .test_dsa_pd_mooncake_connector_v2 import make_reader
+from ..kv_p2p.mooncake_sfa.test_dsa_pd_mooncake_connector_v2 import make_reader
 
 CHUNK = 2 * 1024 * 1024
 

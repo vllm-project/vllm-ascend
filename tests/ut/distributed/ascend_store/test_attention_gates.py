@@ -72,7 +72,7 @@ def test_reset_keeps_previous_prefetch_gate(fake_npu):
 
 @pytest.mark.parametrize("route", ["unrelated", "direct", "multi_connector"])
 def test_connector_wait_opens_only_ascend_store_prefetch_gate(route):
-    source = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/utils.py"
+    source = Path(__file__).resolve().parents[4] / "vllm_ascend/attention/utils.py"
     functions: list[ast.stmt] = [
         node
         for node in ast.parse(source.read_text(encoding="utf-8")).body

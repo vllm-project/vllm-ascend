@@ -41,17 +41,17 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots i
     copy_sfa_prefill_dest_geometry,
 )
 
-from .mooncake_sfa_helpers import make_pull_scheduler, make_thread
-from .mooncake_v2.helpers import (
+from ..mooncake.helpers import (
     make_blocks,
     make_kv_cache_tensor,
     make_pp_metadata,
     make_request,
     make_sfa_indexer_spec,
 )
-from .mooncake_v2.test_pull_scheduler import heartbeat_request
+from ..mooncake.test_pull_scheduler import heartbeat_request
+from ..sfa_pd_rd2h.test_sfa_pd_rd2h_connector import _make_layer, _make_tail_read_thread
+from .helpers import make_pull_scheduler, make_thread
 from .test_dsa_pd_mooncake_connector_v2 import make_reader
-from .test_sfa_pd_rd2h_connector import _make_layer, _make_tail_read_thread
 
 MAIN = "model.layers.0.self_attn.attn"
 INDEXER = "model.layers.0.self_attn.indexer.k_cache"
