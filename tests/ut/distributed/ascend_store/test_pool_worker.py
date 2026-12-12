@@ -5725,12 +5725,19 @@ class TestLazyInitGate(unittest.TestCase):
     PW = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
 
     def _run_init_backend(
-        self, use_compress: bool, use_sparse: bool, cache_dtype: str, architectures=None
+        self,
+        use_compress: bool,
+        use_sparse: bool,
+        cache_dtype: str,
+        architectures=None,
+        *,
+        kv_role: str = "kv_producer",
     ) -> MagicMock:
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
         worker = KVPoolWorker.__new__(KVPoolWorker)
         worker.backend = "mooncake"
+        worker.kv_role = kv_role
         worker.use_compress = use_compress
         worker.use_sparse = use_sparse
         worker.hf_config = SimpleNamespace(architectures=architectures)
@@ -5753,6 +5760,12 @@ class TestLazyInitGate(unittest.TestCase):
     def test_compress_model_requests_lazy_init(self):
         backend_cls = self._run_init_backend(use_compress=True, use_sparse=False, cache_dtype="auto")
         self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
+
+    def test_mooncake_consumer_requests_eager_init(self):
+        backend_cls = self._run_init_backend(
+            use_compress=True, use_sparse=False, cache_dtype="auto", kv_role="kv_consumer"
+        )
+        self.assertFalse(backend_cls.call_args.kwargs["lazy_init"])
 
     def test_sparse_c8_model_requests_lazy_init(self):
         backend_cls = self._run_init_backend(use_compress=False, use_sparse=True, cache_dtype="int8")
