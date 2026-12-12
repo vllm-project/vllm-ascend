@@ -18,7 +18,7 @@ def test_idle_dummy_batch_scopes_and_restores_config(fails):
     def dummy(num_tokens, **kwargs):
         assert get_current_vllm_config() is config
         assert num_tokens == 2
-        assert kwargs == {"uniform_decode": True, "is_idle_dp": True, "allow_skip_drafts": True}
+        assert kwargs == {"uniform_decode": True, "is_idle_dp": True, "num_active_loras": 0, "allow_skip_drafts": True}
         if fails:
             raise RuntimeError("dummy failed")
 

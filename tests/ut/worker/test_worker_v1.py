@@ -1015,6 +1015,7 @@ class TestNPUWorker(TestBase):
                 mock_uniform_decode_query_len,
                 uniform_decode=True,
                 is_idle_dp=True,
+                num_active_loras=0,
                 allow_skip_drafts=True,
             )
 
