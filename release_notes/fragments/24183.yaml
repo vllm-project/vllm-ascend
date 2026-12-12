@@ -1,0 +1,8 @@
+pr: 24183
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an issue in MultiConnector setups combining OffloadingConnector with
+      another async KV connector where in-flight KV offload store jobs were not
+      flushed when reused blocks were allocated by the sibling connector, which
+      could cause stale or corrupted KV cache reads.
