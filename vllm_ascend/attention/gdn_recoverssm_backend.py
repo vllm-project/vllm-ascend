@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Bind optional AscendC (A3) / TileLang (A5) RecoverSSM kernels once at group initialization."""
 
-import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -11,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import torch
 from vllm.logger import logger
 
+from vllm_ascend import envs
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 
@@ -122,10 +122,8 @@ class GDNRecoverSSMOps:
     bind_commit: Callable[..., Callable[..., None]] | None = None
     register_warmup: Callable[..., None] | None = None
     supports_fused_norm: bool = False
-    needs_exp_a_log: bool = False
-    needs_step_meta: bool = False
     prepare_exp_a_log: Callable[[torch.Tensor], torch.Tensor] | None = None
-    prepare_step_meta: Callable[..., Any] | None = None
+    prepare_step_meta: Callable[..., torch.Tensor] | None = None
 
 
 def bind_commit(ctx: Any, binder: Callable[..., Callable[..., None]]) -> Callable[..., None]:
@@ -155,77 +153,63 @@ def _try_load_ascendc_backend(config: Any, *, strict: bool) -> GDNRecoverSSMOps 
             raise ValueError("AscendC GDN RecoverSSM requires Atlas A3 hardware")
         return None
 
-    spec = getattr(config, "speculative_config", None)
-    model = getattr(config, "model_config", None)
-    cache = getattr(config, "cache_config", None)
-    parallel = getattr(config, "parallel_config", None)
-    if spec is not None and model is getattr(spec, "draft_model_config", None):
+    if config is None:
+        if strict:
+            raise ValueError("AscendC GDN RecoverSSM requires a model configuration")
         return None
-    num_spec = getattr(spec, "num_speculative_tokens", 0) or 0
-    if not getattr(cache, "use_replayssm", False) or num_spec < 1:
+    spec = config.speculative_config
+    if spec is not None and config.model_config is getattr(spec, "draft_model_config", None):
+        return None
+    num_spec = getattr(spec, "num_speculative_tokens", None) or 0
+    if not config.cache_config.use_replayssm or num_spec < 1:
         if strict:
             raise ValueError("AscendC GDN RecoverSSM requires --use-replayssm with speculative decoding")
         return None
 
-    hf = getattr(model, "hf_text_config", None)
-    tp = getattr(parallel, "tensor_parallel_size", 0)
-    if hf is None or tp < 1 or hf.linear_num_key_heads % tp or hf.linear_num_value_heads % tp:
+    hf = config.model_config.hf_text_config
+    tp = config.parallel_config.tensor_parallel_size
+    if tp < 1 or hf.linear_num_key_heads % tp or hf.linear_num_value_heads % tp:
         if strict:
             raise ValueError("AscendC GDN RecoverSSM TP must divide both GDN head counts")
         return None
 
-    hk = hf.linear_num_key_heads // tp
-    hv = hf.linear_num_value_heads // tp
-    gqa = hv // hk if hk > 0 and hv % hk == 0 else 0
-    window = num_spec + 1
-    state_dtype = _gdn_checkpoint_dtype(config)
-    supported = (
-        state_dtype == torch.bfloat16
-        and gqa in (2, 3)
-        and 1 <= hv <= 32
-        and hf.linear_key_head_dim == 128
-        and hf.linear_value_head_dim == 128
-        and window == 4
-    )
-    if not supported:
-        if strict:
-            raise ValueError(
-                f"AscendC GDN RecoverSSM unsupported geometry: state_dtype={state_dtype}, "
-                f"hk={hk}, hv={hv}, dim={hf.linear_key_head_dim}/{hf.linear_value_head_dim}, window={window}"
-            )
-        return None
-
     try:
-        from vllm_ascend.ops.gdn_recoverssm_ascendc import (
-            gdn_recoverssm_commit_bf16,
-            gdn_recoverssm_compact,
-            gdn_recoverssm_verify_bf16,
-            has_ascendc_recoverssm_ops,
-            prepare_verify_exp_a_log,
-            prepare_verify_step_meta,
-        )
+        from vllm_ascend.ops import gdn_recoverssm_ascendc as kernels
     except ImportError:
         if strict:
             raise
         return None
 
-    if not has_ascendc_recoverssm_ops():
+    hk, hv = hf.linear_num_key_heads // tp, hf.linear_num_value_heads // tp
+    window = num_spec + 1
+    dtype = _gdn_checkpoint_dtype(config)
+    if dtype != torch.bfloat16 or not kernels.supports_verify_geometry(
+        hk, hv, hf.linear_key_head_dim, hf.linear_value_head_dim, window
+    ):
+        if strict:
+            raise ValueError(
+                f"Unsupported AscendC GDN RecoverSSM geometry: dtype={dtype}, key_heads={hk}, value_heads={hv}, "
+                f"dim={hf.linear_key_head_dim}/{hf.linear_value_head_dim}, window={window}"
+            )
+        return None
+    if not kernels.has_ascendc_recoverssm_ops():
         if strict:
             raise RuntimeError("Compiled _C_ascend GDN RecoverSSM AscendC ops are not available")
         return None
 
+    logger.info_once(
+        "GDN RecoverSSM using AscendC backend (family=A3, state_dtype=bfloat16, key_heads=%d, value_heads=%d)", hk, hv
+    )
     return GDNRecoverSSMOps(
-        verify=gdn_recoverssm_verify_bf16,
+        verify=kernels.gdn_recoverssm_verify_bf16,
         bind_commit=partial(
             bind_ascendc_commit,
-            compact=gdn_recoverssm_compact,
-            commit=gdn_recoverssm_commit_bf16,
+            compact=kernels.gdn_recoverssm_compact,
+            commit=kernels.gdn_recoverssm_commit_bf16,
         ),
         supports_fused_norm=True,
-        needs_exp_a_log=True,
-        needs_step_meta=True,
-        prepare_exp_a_log=prepare_verify_exp_a_log,
-        prepare_step_meta=prepare_verify_step_meta,
+        prepare_exp_a_log=kernels.prepare_verify_exp_a_log,
+        prepare_step_meta=kernels.prepare_verify_step_meta,
     )
 
 
@@ -259,19 +243,10 @@ def initialize_gdn_recoverssm_layers(
         return getattr(layers[0], "_gdn_recoverssm_ops", None) if layers else None
 
     config = vllm_config if vllm_config is not None else getattr(pending[0], "vllm_config", None)
-    mode = os.getenv("VLLM_ASCEND_GDN_RECOVERSSM_BACKEND", "auto").strip().lower()
-    ops: GDNRecoverSSMOps | None = None
-    if mode in ("auto", "ascendc"):
-        ops = _try_load_ascendc_backend(config, strict=(mode == "ascendc"))
-        if ops is not None:
-            hf = config.model_config.hf_text_config
-            tp = config.parallel_config.tensor_parallel_size
-            logger.info_once(
-                "GDN RecoverSSM using AscendC backend (family=A3, state_dtype=bfloat16, hk/hv=%d/%d, order=backward)",
-                hf.linear_num_key_heads // tp,
-                hf.linear_num_value_heads // tp,
-            )
-
+    mode = envs.VLLM_ASCEND_GDN_RECOVERSSM_BACKEND
+    if mode not in ("auto", "ascendc", "triton"):
+        raise ValueError(f"Unknown VLLM_ASCEND_GDN_RECOVERSSM_BACKEND: {mode!r}")
+    ops = None if mode == "triton" else _try_load_ascendc_backend(config, strict=mode == "ascendc")
     if ops is None:
         cube_blocks, vector_blocks = _resolve_device_core_limits(pending, device=device)
         contract_kwargs: dict[str, Any] = {}
@@ -295,7 +270,7 @@ def initialize_gdn_recoverssm_layers(
         layer._gdn_recoverssm_ops = ops
         layer._gdn_recoverssm_verify = ops.verify
         layer._gdn_recoverssm_bind_commit = ops.bind_commit
-        if ops.needs_exp_a_log:
+        if ops.prepare_exp_a_log is not None:
             from vllm_ascend.attention.gdn import _refresh_recurrent_gate_bias
 
             _refresh_recurrent_gate_bias(layer)

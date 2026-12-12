@@ -124,20 +124,14 @@ def _refresh_recurrent_gate_bias(layer: nn.Module) -> None:
 
     a_log = getattr(layer, "A_log", None)
     ops = getattr(layer, "_gdn_recoverssm_ops", None)
-    if ops is not None and ops.needs_exp_a_log and a_log is not None and not a_log.is_meta:
-        if a_log.device.type == "npu" and ops.prepare_exp_a_log is not None:
-            fresh_exp = ops.prepare_exp_a_log(a_log.detach())
-        else:
-            fresh_exp = torch.exp(a_log.detach().float()).contiguous()
-        existing_exp = getattr(layer, "_recoverssm_exp_A_log_fp32", None)
-        if (
-            existing_exp is not None
-            and existing_exp.device == fresh_exp.device
-            and existing_exp.shape == fresh_exp.shape
-        ):
-            existing_exp.copy_(fresh_exp)
-        else:
-            layer.register_buffer("_recoverssm_exp_A_log_fp32", fresh_exp, persistent=False)
+    if ops is None or ops.prepare_exp_a_log is None or a_log is None or a_log.is_meta:
+        return
+    fresh = ops.prepare_exp_a_log(a_log)
+    existing = getattr(layer, "_recoverssm_exp_A_log_fp32", None)
+    if existing is not None and existing.device == fresh.device and existing.shape == fresh.shape:
+        existing.copy_(fresh)
+    else:
+        layer.register_buffer("_recoverssm_exp_A_log_fp32", fresh, persistent=False)
 
 
 def refresh_recurrent_gate_biases(model: nn.Module) -> None:
@@ -630,11 +624,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             recoverssm_ops is not None
             and recoverssm_ops.supports_fused_norm
             and z.dtype == torch.bfloat16
-            and self.head_v_dim == 128
             and getattr(self.norm, "activation", None) in ("sigmoid", "silu", "swish")
             and getattr(self.norm, "norm_before_gate", True)
             and getattr(self.norm, "group_size", None) in (None, self.head_v_dim)
-            and self.norm.weight.shape == (128,)
+            and self.norm.weight.shape == (self.head_v_dim,)
             and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
             and self.norm.weight.is_contiguous()
             and self.norm.eps > 0
@@ -642,21 +635,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if fuse_verify_norm:
             torch.ops.vllm.ascend_qwen_gdn_verify_norm(mixed_qkv, b, a, z, core_attn_out, self.prefix)
         else:
-            torch.ops.vllm.qwen_gdn_attention_core(
-                mixed_qkv,
-                b,
-                a,
-                core_attn_out,
-                self.prefix,
-                False,
-            )
+            torch.ops.vllm.qwen_gdn_attention_core(mixed_qkv, b, a, core_attn_out, self.prefix, False)
+            core_attn_out = self.norm(core_attn_out.flatten(0, 1), z.flatten(0, 1)).reshape_as(z)
 
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
-        if not fuse_verify_norm:
-            z_shape_og = z.shape
-            core_attn_out = self.norm(core_attn_out.flatten(0, 1), z.flatten(0, 1)).reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         out, _ = self.out_proj(core_attn_out)
         if pcp_group is not None:
@@ -672,10 +656,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
         norm_z: torch.Tensor | None = None,
-    ):
-        """
-        Core attention computation (called by custom op).
-        """
+    ) -> bool:
+        """Run core attention and report whether Verify also applied gated RMSNorm."""
         forward_context = get_forward_context()
         attn_metadata: AttentionMetadata = forward_context.attn_metadata
 
@@ -684,11 +666,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         if attn_metadata is None:
             # V1 profile run
-            return
+            return False
         head_sharded_pcp = hasattr(getattr(self, "out_proj", None), "pcp_group")
         if head_sharded_pcp and self.prefix not in attn_metadata:
             # MRV2 profiling may omit the recurrent layers from the metadata.
-            return
+            return False
 
         # Layerwise KV pool hooks must stay inside the custom op body: the
         # forward() caller region is traced by Dynamo in fullgraph mode, and
@@ -724,7 +706,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and not use_recoverssm
             and mixed_qkv.dtype == torch.bfloat16
             and self.head_k_dim == 128
-            and self.head_v_dim == 128
             and self.A_log.dtype == torch.float32
             and recurrent_dt_bias is not None
             and recurrent_dt_bias.dtype == torch.float32
@@ -1004,51 +985,48 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         and output_view.is_contiguous()
                     ):
                         verify_out = output_view
+                starts = spec_causal_conv1d_meta.query_start_loc
+                indices = spec_state_indices_tensor[:, 0]
                 verify_kwargs: dict[str, object] = dict(
                     checkpoint_state=ssm_state,
                     replay_cache=self_kv_cache[2],
-                    query_start_loc=spec_causal_conv1d_meta.query_start_loc,
-                    state_indices=spec_state_indices_tensor[:, 0],
+                    query_start_loc=starts,
+                    state_indices=indices,
                     spec_query_len=self.num_spec + 1,
                 )
                 if verify_out is not None:
                     verify_kwargs["out"] = verify_out
-                if recoverssm_ops is not None and recoverssm_ops.needs_exp_a_log:
-                    exp_a_log = getattr(self, "_recoverssm_exp_A_log_fp32", None)
-                    if exp_a_log is not None:
-                        verify_kwargs["exp_a_log"] = exp_a_log
+                verify_bias = self.dt_bias
+                if recoverssm_ops is not None and recoverssm_ops.prepare_exp_a_log is not None:
+                    verify_bias = recurrent_dt_bias
+                    verify_kwargs["exp_a_log"] = getattr(self, "_recoverssm_exp_A_log_fp32", None)
                 if (
                     recoverssm_ops is not None
-                    and recoverssm_ops.needs_step_meta
-                    and query_spec.shape[1] > 0
+                    and recoverssm_ops.prepare_step_meta is not None
                     and hasattr(attn_metadata, "get_a3_verify_step_meta")
                 ):
                     verify_kwargs["step_meta"] = attn_metadata.get_a3_verify_step_meta(
-                        spec_causal_conv1d_meta.query_start_loc,
-                        spec_state_indices_tensor[:, 0],
+                        starts,
+                        indices,
                         pages=ssm_state.shape[0],
                         state_stride=ssm_state.stride(0),
                         tokens=query_spec.shape[1],
                         prepare_fn=recoverssm_ops.prepare_step_meta,
                     )
-                verify_owns_norm = (
-                    norm_z is not None
-                    and verify_out is not None
-                    and recoverssm_ops is not None
-                    and recoverssm_ops.supports_fused_norm
-                )
+                # Only the fused custom op supplies norm_z. Mixed batches normalize after merging.
+                verify_owns_norm = norm_z is not None and verify_out is not None
                 if verify_owns_norm:
                     verify_kwargs.update(
-                        z=norm_z[:num_actual_tokens].contiguous().unsqueeze(0),
+                        z=norm_z[:num_actual_tokens].unsqueeze(0),
                         norm_weight=self.norm.weight,
                         norm_eps=self.norm.eps,
-                        norm_activation=getattr(self.norm, "activation", "sigmoid"),
+                        norm_activation=self.norm.activation,
                     )
                 core_attn_out_spec = verify(
                     self.A_log,
                     a_spec,
                     b_spec,
-                    self.dt_bias,
+                    verify_bias,
                     query_spec,
                     key_spec,
                     value_spec,

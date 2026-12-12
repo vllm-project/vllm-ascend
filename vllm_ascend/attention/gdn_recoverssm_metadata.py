@@ -67,28 +67,16 @@ class AscendGDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
         pages: int,
         state_stride: int,
         tokens: int,
-        prepare_fn: Callable[..., torch.Tensor] | None,
-    ) -> torch.Tensor | None:
-        if prepare_fn is None:
-            return None
-        key = (
-            query_start_loc.data_ptr(),
-            state_indices.data_ptr(),
-            pages,
-            state_stride,
-            tokens,
-        )
-        cached = self._a3_verify_step_meta_cache.get(key)
-        if cached is None:
-            cached = prepare_fn(
-                query_start_loc,
-                state_indices,
-                pages=pages,
-                state_stride=state_stride,
-                tokens=tokens,
+        prepare_fn: Callable[..., torch.Tensor],
+    ) -> torch.Tensor:
+        # The metadata object lives for one step. Share only identical index views and state layouts.
+        key = (query_start_loc.data_ptr(), state_indices.data_ptr(), pages, state_stride, tokens)
+        cache = self._a3_verify_step_meta_cache
+        if key not in cache:
+            cache[key] = prepare_fn(
+                query_start_loc, state_indices, pages=pages, state_stride=state_stride, tokens=tokens
             )
-            self._a3_verify_step_meta_cache[key] = cached
-        return cached
+        return cache[key]
 
     def commit_recoverssm_state(
         self,
@@ -259,8 +247,11 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
     def _ensure_layers_initialized(self) -> None:
         compilation_config = getattr(self.vllm_config, "compilation_config", None)
         layers = getattr(compilation_config, "static_forward_context", None)
-        if not layers or not self.layer_names or self._layers_initialized or not all(
-            name in layers for name in self.layer_names
+        if (
+            not layers
+            or self._layers_initialized
+            or not self.layer_names
+            or not all(name in layers for name in self.layer_names)
         ):
             return
         gdn_layers = [layers[name] for name in self.layer_names]

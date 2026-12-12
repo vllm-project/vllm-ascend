@@ -318,19 +318,8 @@ class GDNRecoverSSMCommitContext:
         if not batch:
             return
 
-        if self._commit_step is not None:
-            self._commit_step(
-                num_accepted_tokens,
-                state_indices,
-                query_start_loc,
-                mapping=request_indices,
-                table=block_table,
-                computed=num_computed_tokens,
-                block_size=mamba_block_size,
-                commit_conv=commit_conv,
-            )
-            return
-        self.commit_with_plan(
+        step = self._commit_step if self._commit_step is not None else self.commit_with_plan
+        step(
             num_accepted_tokens,
             state_indices,
             query_start_loc,
@@ -381,10 +370,7 @@ class GDNRecoverSSMCommitContext:
         if commit_conv:
             compact(
                 reference.conv,
-                self._conv_table_views[0],
-                self._conv_table_views[1],
-                self._conv_table_views[2],
-                self._conv_table_views[3],
+                *self._conv_table_views,
                 state_indices,
                 plan.commit_lens,
                 plan.final_state_indices,

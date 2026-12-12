@@ -49,6 +49,10 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # RecoverSSM backend override for A3 diagnostics. Default to hardware selection.
+    "VLLM_ASCEND_GDN_RECOVERSSM_BACKEND": lambda: os.getenv("VLLM_ASCEND_GDN_RECOVERSSM_BACKEND", "auto")
+    .strip()
+    .lower(),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

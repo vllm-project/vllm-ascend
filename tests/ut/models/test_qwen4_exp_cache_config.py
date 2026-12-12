@@ -1514,15 +1514,9 @@ def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() 
 
 
 def test_mtp_compressed_key_cache_block_size_aligns_with_main():
-    groups = _groups()
-    kv_cache_spec: dict[str, KVCacheSpec] = {}
-    for g in groups:
-        for name in g.layer_names:
-            kv_cache_spec[name] = g.kv_cache_spec
-    # Simulate detached MTP draft CacheConfig retaining pre-unification block_size=64.
-    mtp_cmp = "model.mtp.layers.48.self_attn.indexer.compressed_key_cache"
-    kv_cache_spec[mtp_cmp] = replace(kv_cache_spec[mtp_cmp], block_size=64)
-
-    result = _prepare_qsa_composite_groups(kv_cache_spec)
-    assert result is not None
-    assert kv_cache_spec[mtp_cmp].block_size == 256
+    specs = {name: group.kv_cache_spec for group in _groups() for name in group.layer_names}
+    layer = "model.mtp.layers.48.self_attn"
+    compressed = f"{layer}.indexer.compressed_key_cache"
+    specs[compressed] = replace(specs[compressed], block_size=64)
+    _prepare_qsa_composite_groups(specs)
+    assert specs[compressed].block_size == specs[f"{layer}.attn"].block_size
