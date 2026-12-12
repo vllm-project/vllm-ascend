@@ -1123,6 +1123,102 @@ class TestQuantPrefixMapper(TestBase):
 
         self.assertIsInstance(method, AscendUnquantizedLinearMethod)
 
+    @staticmethod
+    def _glm5_next_kda_description(prefix: str) -> dict[str, str]:
+        """ModelSlim W8A8 description of one GLM-5.3-Flash KDA layer.
+
+        Mirrors the real export: ``linear_quant`` covers only
+        ``*self_attn.{q,k,v}_proj`` (each with its per-channel weight scale and
+        offset), ``exclude: ['*gate']`` and the missing include entries leave the
+        low-rank gates in floating point.
+        """
+        description: dict[str, str] = {}
+        for name in ("q_proj", "k_proj", "v_proj"):
+            for suffix in ("weight", "weight_offset", "weight_scale"):
+                description[f"{prefix}.{name}.{suffix}"] = "W8A8_DYNAMIC"
+        for name in ("b_proj", "g_a_proj", "g_b_proj", "forget_gate.f_a_proj", "forget_gate.f_b_proj"):
+            description[f"{prefix}.{name}.weight"] = "FLOAT"
+        return description
+
+    def test_glm5_next_modelslim_splits_mixed_kda_projection(self):
+        # ModelSlim W8A8 checkpoints quantize q/k/v and keep every KDA gate in
+        # floating point. The f_a shard carries a ``forget_gate`` infix that the
+        # runtime module flattens away, so resolution must try both spellings.
+        attention_prefix = "model.layers.0.self_attn"
+        quant_description = self._glm5_next_kda_description(attention_prefix)
+        config = AscendModelSlimConfig(quant_description)
+        config._update_packed_modules_mapping("glm5_next")
+        fused_prefix = f"{attention_prefix}.in_proj_qkvbfg_a"
+
+        self.assertTrue(config.uses_glm5_next_mixed_kda_projection(fused_prefix, "glm5_next"))
+        # The quantized half resolves like get_quant_method() does, including the
+        # glm5_next prefix mapper and shard-consistency validation.
+        self.assertEqual(
+            get_quant_type_for_layer(
+                quant_description,
+                f"{attention_prefix}.in_proj_qkv",
+                config.packed_modules_mapping,
+                prefix_mapper=lambda name: config.quant_prefix_mapper("glm5_next", name),
+            ),
+            "W8A8_DYNAMIC",
+        )
+
+    def _assert_mixed_kda_split(self, described: str, queried: str) -> None:
+        quant_description = self._glm5_next_kda_description(described)
+        config = AscendModelSlimConfig(quant_description)
+        config._update_packed_modules_mapping("glm5_next")
+
+        self.assertTrue(config.uses_glm5_next_mixed_kda_projection(f"{queried}.in_proj_qkvbfg_a", "glm5_next"))
+        self.assertEqual(
+            get_quant_type_for_layer(
+                quant_description,
+                f"{queried}.in_proj_qkv",
+                config.packed_modules_mapping,
+                prefix_mapper=lambda name: config.quant_prefix_mapper("glm5_next", name),
+            ),
+            "W8A8_DYNAMIC",
+        )
+
+    def test_glm5_next_mixed_kda_projection_resolves_wrapper_namespaces(self):
+        # Checkpoints keep the text backbone under model.language_model.*, while
+        # the multimodal wrapper exposes it as language_model.model.*, so the
+        # shard lookup has to follow the glm5_next prefix mapper aliases.
+        self._assert_mixed_kda_split(
+            "model.language_model.layers.0.self_attn", "model.language_model.layers.0.self_attn"
+        )
+        self._assert_mixed_kda_split(
+            "model.language_model.layers.0.self_attn", "language_model.model.layers.0.self_attn"
+        )
+        self._assert_mixed_kda_split("language_model.model.layers.0.self_attn", "model.layers.0.self_attn")
+
+    def test_glm5_next_keeps_fused_kda_projection_without_mixed_layout(self):
+        attention_prefix = "model.layers.0.self_attn"
+        # The shipped FP8/BF16 asset leaves every KDA projection floating point.
+        quant_description = {
+            **{
+                f"{attention_prefix}.{name}.weight": "FLOAT"
+                for name in ("q_proj", "k_proj", "v_proj", "b_proj", "g_a_proj")
+            },
+            f"{attention_prefix}.forget_gate.f_a_proj.weight": "FLOAT",
+        }
+        config = AscendModelSlimConfig(quant_description)
+        config._update_packed_modules_mapping("glm5_next")
+        fused_prefix = f"{attention_prefix}.in_proj_qkvbfg_a"
+
+        self.assertFalse(config.uses_glm5_next_mixed_kda_projection(fused_prefix, "glm5_next"))
+        # A checkpoint that describes no KDA projection at all keeps the fused
+        # projection too, instead of splitting on partial metadata.
+        self.assertFalse(AscendModelSlimConfig({}).uses_glm5_next_mixed_kda_projection(fused_prefix, "glm5_next"))
+
+        # A quantized gate is an unsupported layout: the fused half has no
+        # quantization config, so refuse it instead of loading INT8 as BF16.
+        mixed = self._glm5_next_kda_description(attention_prefix)
+        mixed[f"{attention_prefix}.forget_gate.f_a_proj.weight"] = "W8A8_DYNAMIC"
+        mixed_config = AscendModelSlimConfig(mixed)
+        mixed_config._update_packed_modules_mapping("glm5_next")
+        with self.assertRaisesRegex(ValueError, "b/f_a/g_a gates"):
+            mixed_config.uses_glm5_next_mixed_kda_projection(fused_prefix, "glm5_next")
+
     def test_glm5_mtp_quant_prefix_strips_mtp_block(self):
         config = AscendModelSlimConfig()
         prefix = "model.layers.45.mtp_block.self_attn.fused_qkv_a_proj"

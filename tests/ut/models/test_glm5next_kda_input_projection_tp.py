@@ -79,7 +79,8 @@ class CollectiveReference:
 
 @pytest.mark.parametrize("size", [2, 4, 8])
 @pytest.mark.parametrize("output_size", [1, 2, 4, 8])
-def test_projection_tp_matches_dense_weights_with_ragged_and_idle_owners(monkeypatch, size, output_size):
+@pytest.mark.parametrize("split", [False, True])
+def test_projection_tp_matches_dense_weights_with_ragged_and_idle_owners(monkeypatch, size, output_size, split):
     """Different KDA and output groups must preserve each DP owner's recurrent state."""
     generator = torch.Generator().manual_seed(91)
     hidden_dim, heads, dim = 7, 8, 2
@@ -161,7 +162,7 @@ def test_projection_tp_matches_dense_weights_with_ragged_and_idle_owners(monkeyp
             num_heads=heads,
             local_num_heads=heads,
             head_dim=dim,
-            in_proj_qkvbfg_a=linear(torch.cat(sharded)),
+            in_proj_qkvbfg_a=linear(torch.cat(sharded[:3] if split else sharded)),
             f_b_proj=linear(forget_weight),
             g_b_proj=linear(gate_weight),
             o_proj=linear(output_weight) if output_op is None else output_op.apply,
@@ -170,6 +171,11 @@ def test_projection_tp_matches_dense_weights_with_ragged_and_idle_owners(monkeyp
                 qkv_proj_states, g1, beta, core_attn_out
             ),
         )
+        if split:
+            # ModelSlim W8A8 checkpoints quantize only q/k/v, so the gates live in
+            # a separate floating-point projection.
+            layer.uses_mixed_projection = True
+            layer.in_proj_bfg_a = linear(torch.cat(sharded[3:]))
         layer.projection_tp = kda_input_projection_tp.KDAInputProjectionTP(group, heads, dim)
         for step, batches in enumerate(inputs):
             hidden = batches[rank]

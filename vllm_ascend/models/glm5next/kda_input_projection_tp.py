@@ -61,10 +61,19 @@ class KDAInputProjectionTP(KDAInputProjectionTPLayout):
             return None
         assert self.group is not None
         gathered = self.group.all_gather(hidden, dim=0)
-        projected = layer.in_proj_qkvbfg_a(gathered)[0]
-        qkv_beta, forget_a, gate_a = projected.split(
-            (3 * self.width + self.heads, self.head_dim, self.head_dim), dim=-1
-        )
+        if getattr(layer, "uses_mixed_projection", False):
+            # The split layout quantizes q/k/v apart from the gates, so the
+            # packed GEMM returns q/k/v only and beta comes from the float half.
+            assert layer.in_proj_bfg_a is not None
+            beta, forget_a, gate_a = layer.in_proj_bfg_a(gathered)[0].split(
+                (self.heads, self.head_dim, self.head_dim), dim=-1
+            )
+            qkv_beta = torch.cat((layer.in_proj_qkvbfg_a(gathered)[0], beta), dim=-1)
+        else:
+            projected = layer.in_proj_qkvbfg_a(gathered)[0]
+            qkv_beta, forget_a, gate_a = projected.split(
+                (3 * self.width + self.heads, self.head_dim, self.head_dim), dim=-1
+            )
         sent = qkv_beta.contiguous()
         received = torch.empty_like(sent)
         work = dist.all_to_all_single(received, sent, group=self.group.device_group, async_op=True)

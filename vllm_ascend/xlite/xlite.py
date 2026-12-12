@@ -1379,6 +1379,17 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
         xlite_model = self.xlite_model
         hf_config = self.hf_text_config
         tp_size = self.xlite_config.def_tp_size
+        # A checkpoint that quantizes the KDA input projection splits it into a
+        # quantized q/k/v half and a floating-point b/f_a/g_a half, which the
+        # single fused BF16 weight slot below cannot slice.
+        for layer in layers:
+            if getattr(getattr(layer, "self_attn", None), "in_proj_bfg_a", None) is not None:
+                raise ValueError(
+                    "xlite: this GLM-5.3-Flash checkpoint quantizes the KDA input projection, so "
+                    "vLLM Ascend builds it as separate q/k/v and b/f_a/g_a projections. xlite's "
+                    "fused KDA weight slots do not support that layout yet; run without xlite or "
+                    "use a checkpoint whose KDA projections are all floating point."
+                )
         # Fused in_proj_qkvbfg_a row shards: [q, k, v (proj each), b (heads), f_a, g_a (head_dim,
         # replicated)]. Extract once and shard per slot — the 2D row slice must no-op on the 1D
         # _DUMMY_TENSOR for masked-out layers.
