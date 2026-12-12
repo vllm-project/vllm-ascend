@@ -138,6 +138,105 @@ def test_quarot_loads_missing_target_vocab_shards(tmp_path, model_cls, embed_nam
     assert model.has_own_lm_head
 
 
+@pytest.mark.parametrize("indexed_fallback", [False, True])
+@pytest.mark.parametrize("has_saved_head", [False, True])
+def test_quarot_target_lookup_scans_each_checkpoint_file_once(tmp_path, indexed_fallback, has_saved_head):
+    embed_name = "model.embed_tokens.weight"
+    head_name = "lm_head.weight"
+    weight = torch.ones(4, 2)
+    save_file({embed_name: weight}, tmp_path / "a-embedding.safetensors")
+    save_file({"unrelated.weight": weight}, tmp_path / "m-other.safetensors")
+    fallback_shard = "a-embedding.safetensors"
+    if indexed_fallback:
+        fallback_shard = "z-embedding.safetensors"
+        save_file({embed_name: weight + 1}, tmp_path / fallback_shard)
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {embed_name: fallback_shard}}), encoding="utf-8"
+        )
+    if has_saved_head:
+        # This explicit head is intentionally absent from the embedding index.
+        save_file({head_name: weight + 10}, tmp_path / "zz-head.safetensors")
+
+    with (
+        patch.object(quarot_utils, "safe_open", wraps=quarot_utils.safe_open) as header_open,
+        patch.object(quarot_utils.json, "load", wraps=json.load) as index_load,
+    ):
+        result = quarot_utils._find_safetensors_weight(
+            tmp_path,
+            quarot_utils.TARGET_LM_HEAD_WEIGHT_NAMES,
+            fallback_weight_names=quarot_utils.TARGET_EMBED_WEIGHT_NAMES,
+        )
+
+    expected = (
+        (tmp_path / "zz-head.safetensors", head_name) if has_saved_head else (tmp_path / fallback_shard, embed_name)
+    )
+    assert result == expected
+    assert index_load.call_count == int(indexed_fallback)
+    assert [call.args[0] for call in header_open.call_args_list] == sorted(tmp_path.glob("*.safetensors"))
+
+
+@pytest.mark.parametrize("tie_word_embeddings", [False, True])
+@pytest.mark.parametrize("has_saved_head", [False, True])
+@pytest.mark.parametrize("indexed", [False, True])
+def test_quarot_target_tied_head_loading(tmp_path, monkeypatch, tie_word_embeddings, has_saved_head, indexed):
+    """A tied target can omit its head, but an explicit head always wins."""
+    embed_name = "model.embed_tokens.weight"
+    head_name = "lm_head.weight"
+    embed_shard = "a-embedding.safetensors"
+    head_shard = "z-head.safetensors"
+    embed_weight = torch.arange(8, dtype=torch.float32).view(4, 2)
+    head_weight = embed_weight + 10
+    save_file({embed_name: embed_weight}, tmp_path / embed_shard)
+    if has_saved_head:
+        save_file({head_name: head_weight}, tmp_path / head_shard)
+    if indexed:
+        # A head in a later index must take priority over the earlier embedding.
+        (tmp_path / "a.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {embed_name: embed_shard}}), encoding="utf-8"
+        )
+        if has_saved_head:
+            (tmp_path / "z.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {head_name: head_shard}}), encoding="utf-8"
+            )
+
+    model_cls = qwen3_dspark.AscendQwen3DSparkForCausalLM
+    model = model_cls.__new__(model_cls)
+    nn.Module.__init__(model)
+    model.model = nn.Module()
+    model.model.fc = nn.Linear(2, 2, bias=False)
+    model.has_own_embed_tokens = True
+    model.has_own_lm_head = False
+    rotation = torch.tensor([[0.0, -1.0], [1.0, 0.0]])
+
+    def vocab_layer(vocab_size, hidden_size, params_dtype, prefix):
+        layer = nn.Linear(hidden_size, 3, bias=False, dtype=params_dtype)
+        layer.shard_indices = SimpleNamespace(org_vocab_start_index=1, org_vocab_end_index=3)
+        layer.quant_method = SimpleNamespace(process_weights_after_loading=lambda layer: None)
+        return layer
+
+    monkeypatch.setattr(quarot_utils, "ParallelLMHead", vocab_layer)
+    monkeypatch.setattr(quarot_utils, "lmhead_tp_enable", lambda: False)
+    monkeypatch.setattr(quarot_utils, "get_rotation_path", lambda config: "rotation")
+    monkeypatch.setattr(quarot_utils, "get_rotation_matrix", lambda path: rotation)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model=str(tmp_path),
+            hf_text_config=SimpleNamespace(vocab_size=4, hidden_size=2, tie_word_embeddings=tie_word_embeddings),
+        )
+    )
+    if not tie_word_embeddings and not has_saved_head:
+        with pytest.raises(KeyError, match="lm_head.weight"):
+            model.post_process(config)
+        assert not model.has_own_lm_head
+        return
+
+    model.post_process(config)
+    expected_weight = head_weight if has_saved_head else embed_weight
+    expected = torch.cat((expected_weight[1:3] @ rotation.T, torch.zeros(1, 2)))
+    torch.testing.assert_close(model.lm_head.weight, expected)
+    assert model.has_own_lm_head
+
+
 @pytest.mark.parametrize(
     "model_cls,projection_name",
     [
