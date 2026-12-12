@@ -1,0 +1,6 @@
+pr: 25523
+entries:
+  - category: performance
+    text: >-
+      Mixed GDN batches use less temporary device memory in eager Model Runner V2
+      when fixed-length speculative requests and prefill requests form two contiguous groups.
