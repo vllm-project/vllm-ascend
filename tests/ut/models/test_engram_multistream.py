@@ -66,6 +66,7 @@ def make_model():
     model.has_engram, model.engram_dp_shared_memory = True, False
     model._engram_overlap_enabled = True
     model._engram_input_buffers, model._engram_prepare_stream = None, None
+    model._engram_edp_buffer, model._engram_use_packed_wkv = None, False
     model._engram_graph_events = {}
     model._engram_max_tokens = 8
     model.engram_rotation = torch.eye(32)

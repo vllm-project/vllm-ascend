@@ -8,10 +8,10 @@
 
     The official [CANN Installation Resources](https://www.hiascend.com/cann/download) are the authoritative installation reference.
 
-    ???+ important "The example commands are for A2 only"
+    ???+ important "The example commands are for Atlas A2 products only"
 
-        The commands below are for reference and install 910B Ops, which applies
-        only to A2. For other hardware, including 950DT Products, use the matching
+        The commands below are for reference and install the Ops package for Atlas A2 products, which applies
+        only to Atlas A2 products. For other hardware, including 950DT Products, use the matching
         Ops package according to the official guide.
 
     The commands below use the default CANN and NNAL installation paths. If you install either component in a non-default directory, source the corresponding `set_env.sh` from the actual installation directory.

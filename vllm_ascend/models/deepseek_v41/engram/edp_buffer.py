@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""EDP-row-sharded Engram storage and remote HBM lookup."""
+
+from collections.abc import Sequence
+
+import torch
+import torch.distributed as dist
+from vllm.logger import logger
+
+
+def allocate_mxfp8_lookup(tokens, heads, width, device):
+    k = heads * width
+    return (
+        torch.zeros((tokens, k), dtype=torch.float8_e4m3fn, device=device),
+        torch.full((tokens, k // 64, 2), 127, dtype=torch.uint8, device=device),
+    )
+
+
+def stage_mxfp8_lookup(values, scales, hashes, out, output_tokens):
+    """Publish both fetch outputs to graph-stable WKV inputs, zeroing invalid heads and padded tokens."""
+    from vllm.triton_utils import triton
+
+    from vllm_ascend.ops.triton.engram_lookup import _stage_engram_mxfp8_kernel
+    from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+
+    if output_tokens:
+        init_device_properties_triton()
+        heads = hashes.shape[1]
+        width = values.shape[1] // heads
+        _stage_engram_mxfp8_kernel[(output_tokens, triton.cdiv(heads * width, 1024))](
+            values.view(torch.uint8),
+            scales,
+            hashes,
+            out[0].view(torch.uint8),
+            out[1].view(torch.int16),
+            hashes.shape[0],
+            HEADS=heads,
+            WIDTH=width,
+            BLOCK=1024,
+        )
+
+
+class EngramEpdBuffer:
+    """Keep each EDP rank's Engram rows in HBM and fetch local token rows."""
+
+    def __init__(self, tables: Sequence, max_tokens: int) -> None:
+        if not tables or max_tokens <= 0:
+            raise ValueError("EDP Engram storage needs tables and a positive token capacity")
+        self.tables = tuple(tables)
+        self.group = tables[0]._engram_dp_group
+        if self.group is None or self.group.world_size <= 1:
+            raise ValueError("EDP-row-sharded Engram requires a multi-rank Engram DP group")
+        if any(table._engram_dp_group is not self.group for table in tables):
+            raise ValueError("all EDP-sharded Engram tables must use the same EDP group")
+        self.max_tokens = max_tokens
+        self.num_heads = tables[0].n_hash_cols
+        self.hidden = tables[0].dim
+        self.dtype = tables[0].storage_dtype
+        if self.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+            raise ValueError("EDP Engram HBM fetch supports BF16 or native MXFP8 tables")
+        if any(
+            table.n_hash_cols != self.num_heads or table.dim != self.hidden or table.storage_dtype != self.dtype
+            for table in tables
+        ):
+            raise ValueError("EDP Engram tables must have a uniform head and row layout")
+
+        try:
+            from deep_ep import EngramBuffer, get_physical_domain_size  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "Cross-DP HBM Engram requires an external DeepEP-Ascend wheel "
+                "with EngramBuffer support for this image's Torch and CANN."
+            ) from exc
+
+        # All group ranks participate in DeepEP's first topology discovery.
+        scaleout, scaleup = get_physical_domain_size(self.group.device_group)
+        if scaleout != 1 or scaleup != self.group.world_size:
+            raise ValueError(
+                "Cross-DP HBM Engram requires one DeepEP scale-up domain "
+                f"for the whole group ({self.group.world_size} ranks, {scaleout} x {scaleup} topology)"
+            )
+
+        self.runtime = None
+        self._closed = False
+        device = torch.device("npu", torch.npu.current_device())
+        entries_per_layer = [table.part_num_embeddings for table in tables]
+        num_sf_packs = self._num_sf_packs()
+        num_gpu_bytes, num_storage_bytes = EngramBuffer.get_storage_size_hint(
+            self.group.device_group,
+            entries_per_layer,
+            self.hidden,
+            max_tokens,
+            self.num_heads,
+            self.dtype,
+            num_sf_packs,
+        )
+        num_qps, qp_depth, restrict_rd_atomic = EngramBuffer.get_theoretical_config(
+            self.group.device_group,
+            len(tables),
+            max_tokens,
+            self.num_heads,
+        )
+        runtime = EngramBuffer(
+            group=self.group.device_group,
+            num_gpu_bytes=num_gpu_bytes,
+            num_rdma_storage_bytes=num_storage_bytes,
+            use_cpu_rdma_storage=False,
+            num_allocated_qps=num_qps,
+            qp_depth=qp_depth,
+            restrict_rd_atomic=restrict_rd_atomic,
+            explicitly_destroy=True,
+        )
+        self.runtime = runtime
+        try:
+            runtime.set_config(entries_per_layer, self.hidden, max_tokens, self.num_heads, self.dtype, num_sf_packs)
+            weights = [table.weight.detach().to(device=device, non_blocking=True).contiguous() for table in tables]
+            scales = self._gather_scales(device) if num_sf_packs else None
+            runtime.write(weights, sfs=scales)
+            # The source tensors may be host-UVA aliases.  Fence the HBM copy
+            # before dropping those aliases so the buffer owns the only live
+            # storage used after model loading.
+            torch.npu.synchronize()
+            for table in tables:
+                table._release_edp_source_storage()
+        except BaseException:
+            self.close()
+            raise
+        logger.info(
+            "Initialized EDP-row-sharded Engram HBM storage: %d layers, EDP=%d, rows/layer/rank=%d",
+            len(tables),
+            self.group.world_size,
+            entries_per_layer[0],
+        )
+
+    def _num_sf_packs(self) -> int:
+        if self.dtype == torch.bfloat16:
+            return 0
+        groups = self.hidden // 32
+        if self.hidden % 32 or groups % 2:
+            raise ValueError("MXFP8 Engram rows need an even number of group-32 scales")
+        return groups // 2
+
+    def _gather_scales(self, device: torch.device) -> list[torch.Tensor]:
+        packed_scales = []
+        scale_groups = self.hidden // 32
+        for table in self.tables:
+            local = table.weight_scale_inv.detach().to(device=device, non_blocking=True).contiguous()
+            if local.dtype != torch.uint8 or local.shape != (table.part_num_embeddings, scale_groups):
+                raise ValueError("MXFP8 Engram scale shards must be uint8 with one E8M0 per 32 values")
+            all_scales = torch.empty(
+                (self.group.world_size * table.part_num_embeddings, scale_groups), dtype=torch.uint8, device=device
+            )
+            dist.all_gather_into_tensor(all_scales, local, group=self.group.device_group)
+            packed_scales.append(all_scales.view(torch.int16).contiguous())
+        return packed_scales
+
+    def fetch(self, indices: torch.Tensor, *, packed_outputs=None, output_tokens=None, direct_packed: bool = False):
+        """Fetch both tables, publishing native FP8 rows when their WKV accepts this format."""
+        if self._closed or self.runtime is None:
+            raise RuntimeError("EDP Engram buffer is closed")
+        if indices.ndim != 3 or indices.shape[0] != len(self.tables) or indices.shape[2] != self.num_heads:
+            raise ValueError("EDP Engram hashes must have shape [layers, local_tokens, heads]")
+        if indices.shape[1] > self.max_tokens:
+            raise ValueError("Engram token count exceeds the EDP receive-buffer capacity")
+        if indices.dtype != torch.int32 or indices.device.type != "npu":
+            raise ValueError("EDP Engram hashes must be int32 NPU tensors")
+
+        if direct_packed:
+            num_tokens = indices.shape[1]
+            if num_tokens == 0:
+                return [allocate_mxfp8_lookup(0, self.num_heads, self.hidden, indices.device) for _ in self.tables]
+            # Caller guarantees every index is a valid non-negative row (e.g.
+            # pad_id hash for dead/padded tokens, masked later by engram_gate)
+            # and consumes the DeepEP receive/SF views directly without copying.
+            safe_indices = indices if indices.is_contiguous() else indices.contiguous()
+            hooks = self.runtime.fetch(safe_indices, use_tma_aligned_col_major_sf=False)
+            scale_cols = (self.num_heads * self.hidden) // 64
+            outputs = []
+            for hook in hooks:
+                values, scales = hook()
+                outputs.append((values, scales.view(torch.uint8).view(num_tokens, scale_cols, 2)))
+            return outputs
+
+        # The packed writer masks skipped negative rows while publishing graph inputs.
+        # The BF16 reader uses a valid source row and masks the decoded result.
+        safe_indices = indices.contiguous() if packed_outputs is not None else indices.clamp_min(0).contiguous()
+        hooks = self.runtime.fetch(safe_indices, use_tma_aligned_col_major_sf=False)
+        outputs = []
+        for slot, (table, hook, layer_indices) in enumerate(zip(self.tables, hooks, indices.unbind(0), strict=True)):
+            fetched = hook()
+            if packed_outputs is not None:
+                output = packed_outputs[slot]
+                values, scales = fetched
+                stage_mxfp8_lookup(values, scales, layer_indices, output, output_tokens)
+            elif isinstance(fetched, tuple):
+                values, scales = fetched
+                from .npu import dequantize_fetched_engram_mxfp8
+
+                output = dequantize_fetched_engram_mxfp8(values, scales, layer_indices, self.hidden)
+            else:
+                output = fetched.view(-1, self.num_heads, self.hidden)
+                output.masked_fill_((layer_indices < 0).unsqueeze(-1), 0)
+            outputs.append(output)
+        return outputs
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        runtime = self.runtime
+        if runtime is not None:
+            runtime.destroy()
+        self.runtime = None
+        self._closed = True

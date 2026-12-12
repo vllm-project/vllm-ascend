@@ -258,11 +258,15 @@ kv_pool:
     prefer_alloc_in_same_node: true
 ```
 
-Memcache example:
+Memcache example on A3:
+
+For A3 Memcache cases, set `kv_pool.standalone_dram_size` to the total DRAM for one provider on each node. For example, `16GB` replaces 16 workers that each contributed `1GB`.
+If omitted, the provider uses the positive `ock.mmc.local_service.dram.size` in `kv_pool.config.local`.
 
 ```yaml
 kv_pool:
   type: memcache
+  standalone_dram_size: "16GB"
   meta_service_port: 5000
   config_store_port: 6000
   config:

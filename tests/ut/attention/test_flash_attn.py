@@ -232,24 +232,31 @@ def select_flash_attn(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "architecture,head_size,enforce_eager",
+    "architecture,head_size,enforce_eager,capability",
     [
-        ("MiniMaxM3SparseForCausalLM", 128, False),
-        ("MiniMaxM3SparseForConditionalGeneration", 128, False),
-        ("GlmMoeDsaForCausalLM", 128, False),
-        ("GlmMoeDsaForCausalLM", 192, True),
-        ("GlmMoeDsaForCausalLM", 256, False),
+        ("MiniMaxM3SparseForCausalLM", 128, False, False),
+        ("MiniMaxM3SparseForConditionalGeneration", 128, False, False),
+        ("GlmMoeDsaForCausalLM", 128, False, False),
+        ("GlmMoeDsaForCausalLM", 192, True, False),
+        ("GlmMoeDsaForCausalLM", 256, False, False),
+        ("KimiK31ForConditionalGeneration", 64, False, True),
+        ("KimiK31ForConditionalGeneration", 64, True, True),
+        ("OtherCapableTarget", 64, False, True),
     ],
 )
 def test_dspark_selects_flash_attn_for_eager_and_graph_drafts(
-    select_flash_attn, dflash2_config, architecture, enforce_eager, head_size
+    select_flash_attn, dflash2_config, architecture, enforce_eager, head_size, capability
 ):
     select, _ = select_flash_attn
     config = dflash2_config
     spec = config.speculative_config
     spec.method = "dspark"
     spec.enforce_eager = enforce_eager
-    spec.target_model_config = SimpleNamespace(hf_config=SimpleNamespace(architectures=[architecture]))
+    if capability:
+        config.parallel_config.decode_context_parallel_size = 8
+    spec.target_model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=[architecture], supports_dspark_device_length_flash_attn=capability)
+    )
     spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
     selector = AttentionSelectorConfig(head_size=head_size, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
 
@@ -260,8 +267,22 @@ def test_dspark_selects_flash_attn_for_eager_and_graph_drafts(
     spec.draft_model_config.architectures = ["DFlash2DraftModel"]
     assert not select(config, selector, "dspark_head")
     spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
-    spec.target_model_config.hf_config.architectures = ["OtherModel"]
+    spec.target_model_config.hf_config = SimpleNamespace(architectures=["OtherModel"])
     assert not select(config, selector, "dspark_head")
+
+
+@pytest.mark.parametrize("capability", [False, None])
+def test_dspark_requires_target_capability(select_flash_attn, dflash2_config, capability):
+    select, _ = select_flash_attn
+    spec = dflash2_config.speculative_config
+    spec.method = "dspark"
+    target = SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
+    if capability is not None:
+        target.supports_dspark_device_length_flash_attn = capability
+    spec.target_model_config = SimpleNamespace(hf_config=target)
+    spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
+    selector = AttentionSelectorConfig(head_size=64, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
+    assert not select(dflash2_config, selector, "dspark_head")
 
 
 @pytest.mark.parametrize("model_type", ["glm_moe_dsa", "glm5_next_text"])
@@ -317,7 +338,7 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
     [
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FA3),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", FA3),
-        ("Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FIA),
+        ("Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FA3),
         ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", FIA),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "eagle_head", FIA),
     ],
@@ -551,9 +572,7 @@ def test_flash_attn_rejects_mixed_windows_in_one_attention_group(monkeypatch):
         (AscendAttentionBackend, True, 1024, 2, "surplus"),
     ],
 )
-def test_only_undersized_draft_swa_pages_drop_inherited_padding(
-    monkeypatch, backend, is_draft, window, num_kv_heads, padding_kind
-):
+def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft, window, num_kv_heads, padding_kind):
     layer = Attention.__new__(Attention)
     torch.nn.Module.__init__(layer)
     layer.layer_name = "attention"
@@ -578,8 +597,11 @@ def test_only_undersized_draft_swa_pages_drop_inherited_padding(
     getter = getattr(layer, getter_name)
     allocation = getter(config)
     original = allocation if vllm_version_is("0.34.0") else allocation.spec
+    upstream_drops_padding = not vllm_version_is("0.34.0") and is_draft and window is not None
+    if upstream_drops_padding:
+        assert original.page_size_padded is None
     incompatible = window is not None and padding_kind == "undersized"
-    if incompatible:
+    if incompatible and not upstream_drops_padding:
         with pytest.raises(AssertionError):
             _ = original.page_size_bytes
     get_spec = Mock(wraps=getter)
@@ -594,7 +616,7 @@ def test_only_undersized_draft_swa_pages_drop_inherited_padding(
         spec = layer_cache.spec
         assert layer_cache.is_draft is is_draft
 
-    recover = incompatible and is_draft
+    recover = incompatible and is_draft and not upstream_drops_padding
     if incompatible and not is_draft:
         with pytest.raises(AssertionError):
             _ = spec.page_size_bytes

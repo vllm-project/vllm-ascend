@@ -43,9 +43,11 @@ def maybe_wrap_c8_v_scale_connector(model_runner: Any, kv_cache_config: "KVCache
     ):
         return
     if any(isinstance(connector, MooncakePullConnector) for connector in kv_connector_tree(get_kv_transfer_group())):
-        model_runner.kv_connector = C8VScaleKVConnector(
+        wrapper = C8VScaleKVConnector(
             model_runner.kv_connector, kv_cache_config, model_runner.compilation_config.static_forward_context
         )
+        if wrapper.requires_restore:
+            model_runner.kv_connector = wrapper
 
 
 class MambaCopyKVConnector(KVConnector):
@@ -116,6 +118,12 @@ class C8VScaleKVConnector(KVConnector):
             cache = layer.kv_cache[3]
             assert cache.shape[0] % num_blocks == 0
             self._entries.append((layer.v_cache_scale, cache, cache.shape[0] // num_blocks, group_id))
+
+    @property
+    def requires_restore(self) -> bool:
+        # QSA transfers its separate scale region. Only dense MXFP8 Pull
+        # entries require filling scale tails after admission.
+        return bool(self._entries)
 
     def pre_forward(self, scheduler_output: "SchedulerOutput", *args: Any, **kwargs: Any) -> None:
         self._connector.pre_forward(scheduler_output, *args, **kwargs)

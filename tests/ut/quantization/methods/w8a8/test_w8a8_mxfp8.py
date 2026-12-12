@@ -3,6 +3,7 @@ from unittest.mock import Mock, patch
 
 import torch
 import torch.nn as nn
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
 
 from tests.ut.base import TestBase
@@ -17,10 +18,12 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DSDynamicLinearMethod,
     AscendW8A8MXFP8DynamicFusedMoEMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
+    _per_expert_nz_weights,
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
-from vllm_ascend.weight_switch import WeightSwitchConfig
+from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 
 # The MXFP schemes gate on the MX weight format at construction; tests build
 # them on any machine by pinning a profile that reports MXFP8 support.
@@ -92,6 +95,106 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.shape, (4, 128, 2))
         self.assertTrue(layer.weight.data.is_contiguous())
         self.assertTrue(layer.weight_scale.data.is_contiguous())
+
+    def _prepare_pcp_o_proj(self, world_size, rank):
+        layer = nn.Module()
+        layer.input_size = layer.input_size_per_partition = 256
+        layer.output_size = layer.output_size_per_partition = 64
+        layer.quant_method = SimpleNamespace(quant_method=self.scheme)
+        for name, shape, dtype in (
+            ("weight", (64, 256), torch.float8_e4m3fn),
+            ("weight_scale", (64, 8), torch.uint8),
+        ):
+            param = nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False)
+            param.input_dim = 1
+            param.weight_loader = Mock(side_effect=AssertionError("expected direct checkpoint loading"))
+            layer.register_parameter(name, param)
+        group = SimpleNamespace(world_size=world_size, rank_in_group=rank)
+        projection = ParallelOProjection(
+            256,
+            layer,
+            config=WeightSwitchConfig.from_group(group, shard_axis="input"),
+            tp_group=SimpleNamespace(world_size=1, rank_in_group=0),
+            pool={},
+            pool_key="test_nd_o_proj",
+            project_full=Mock(),
+            decode_sharded=False,
+        )
+        projection.prepare_weight_load(None)
+        return layer, projection
+
+    @patch("torch_npu.npu_format_cast")
+    def test_pcp_o_proj_shares_nd_compute_and_gather_storage_across_reload(self, mock_cast):
+        layers, projections = zip(*(self._prepare_pcp_o_proj(2, rank) for rank in range(2)))
+        pointers = {}
+        # Exercise first load and two checkpoint reloads with the same switch
+        # state, as captured full/local pointers must remain valid.
+        for iteration in range(3):
+            checkpoint = {
+                "weight": torch.randn(64, 256).to(torch.float8_e4m3fn),
+                "weight_scale": torch.randint(120, 130, (64, 8), dtype=torch.uint8),
+            }
+            for rank, (layer, projection) in enumerate(zip(layers, projections)):
+                if iteration:
+                    self.scheme.restore_weights_for_rl_loading(layer)
+                for name, values in checkpoint.items():
+                    param = getattr(layer, name)
+                    param.weight_loader(param, values)
+                self.scheme.process_weights_after_loading(layer)
+                projection.enable()
+                projection.set_mode(use_full_weight=True, exchange_tokens=False)
+                state = projection._weight_switch_states[0][2]
+                for name, part in state.gather_parts.items():
+                    self.assertIs(part.gather_input, part.local_tensor)
+                    self.assertEqual(part.gather_input.data_ptr(), getattr(layer, name).data_ptr())
+                    self.assertTrue(part.gather_input.is_contiguous())
+                    key = (rank, name)
+                    if not iteration:
+                        pointers[key] = (part.local_tensor.data_ptr(), part.full_tensor.data_ptr())
+                    self.assertEqual((part.local_tensor.data_ptr(), part.full_tensor.data_ptr()), pointers[key])
+                expected = checkpoint["weight"].chunk(2, dim=1)[rank].T
+                torch.testing.assert_close(layer.weight.float(), expected.float(), rtol=0, atol=0)
+
+            states = [projection._weight_switch_states[0][2] for projection in projections]
+            expected_full = {
+                "weight": checkpoint["weight"].T,
+                "weight_scale": checkpoint["weight_scale"].reshape(64, 4, 2).transpose(0, 1),
+            }
+            for rank, (layer, projection) in enumerate(zip(layers, projections)):
+                state = states[rank]
+
+                def gather(gather_input, group, *, output, async_op, state=state, states=states):
+                    name = next(k for k, part in state.gather_parts.items() if part.gather_input is gather_input)
+                    output.copy_(torch.cat([s.gather_parts[name].gather_input for s in states]))
+                    return output, Mock()
+
+                with patch("vllm_ascend.distributed.utils.all_gather_async", side_effect=gather):
+                    projection.all_gather_weights()
+                with projection.use_full_weights():
+                    for name, expected in expected_full.items():
+                        torch.testing.assert_close(getattr(layer, name).float(), expected.float(), rtol=0, atol=0)
+                for name in expected_full:
+                    self.assertEqual(getattr(layer, name).data_ptr(), pointers[(rank, name)][0])
+        mock_cast.assert_not_called()
+
+    @patch("vllm_ascend.utils._should_trans_nz", return_value=True)
+    @patch("torch_npu.npu_format_cast", side_effect=lambda weight, fmt, **kwargs: weight.clone())
+    def test_single_rank_weight_load_keeps_existing_nz_policy(self, mock_cast, mock_should_trans_nz):
+        layer, _ = self._prepare_pcp_o_proj(1, 0)
+        self.scheme.process_weights_after_loading(layer)
+        self.assertFalse(getattr(layer, "skip_weight_nz_conversion", False))
+        mock_cast.assert_called_once()
+        self.assertEqual(mock_cast.call_args.args[1], 29)
+
+    @patch("torch_npu.npu_format_cast")
+    def test_nd_weight_policy_does_not_add_single_group_nz_dimension(self, mock_cast):
+        layer, _ = self._prepare_pcp_o_proj(2, 0)
+        layer._single_group_gmm_nz = True
+        self.scheme.process_weights_after_loading(layer)
+        self.assertFalse(layer._mxfp8_gmm_nz_layout)
+        self.assertEqual(layer.weight.shape, (128, 64))
+        self.assertEqual(layer.weight_scale.shape, (2, 64, 2))
+        mock_cast.assert_not_called()
 
     def test_restore_after_process_returns_original_shape(self):
         layer = nn.Module()
@@ -378,12 +481,10 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
         layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
         layer.weight_scale = nn.Parameter(scale.clone(), requires_grad=False)
         layer.prefix = "model.layers.0.attn.wo_a"
-        layer.skip_weight_nz_conversion = True
-        layer.o_lora_rank = o_lora_rank
 
-        with patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.maybe_trans_nz") as mock_nz:
-            self.scheme.process_weights_after_loading(layer)
-        mock_nz.assert_not_called()
+        self.scheme.o_lora_rank = o_lora_rank
+        self.scheme.process_weights_after_loading(layer)
+
         self.assertEqual(layer.weight.shape, (n_local_groups, hidden, o_lora_rank))
         self.assertEqual(layer.weight_scale.shape, (n_local_groups, scale_k_dim // 2, o_lora_rank, 2))
         self.assertTrue(layer.weight.data.is_contiguous())
@@ -432,9 +533,8 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
         layer.input_size_per_partition = hidden
         layer.output_size = local_output * 2
         layer.output_size_per_partition = local_output
-        layer.skip_weight_nz_conversion = True
         layer.prefix = "model.layers.0.attn.wo_a"
-        layer.o_lora_rank = local_output
+        self.scheme.o_lora_rank = local_output
         self.scheme.process_weights_after_loading(layer)
         return layer
 
@@ -614,6 +714,10 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         originals = [getattr(layer, name).detach().clone() for name in names]
         with (
             patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.use_cann_megamoe", return_value=True),
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8._per_expert_nz_weights",
+                wraps=_per_expert_nz_weights,
+            ) as nz_weights,
             patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8._EXTRA_CTX") as context,
         ):
             self.scheme.process_weights_after_loading(layer)
@@ -642,9 +746,36 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
                     else:
                         torch.testing.assert_close(expert.float(), expected.float(), rtol=0, atol=0)
         self.scheme.process_weights_after_loading(layer)
+        # The MegaMoe branch must hand the shared NZ helper the non-transposed
+        # (E, N, K) checkpoint payloads, in w13/w2 order.
+        self.assertEqual(nz_weights.call_count, 2)
+        for call, original in zip(nz_weights.call_args_list, originals[:2]):
+            torch.testing.assert_close(call.args[0].float(), original.float(), rtol=0, atol=0)
         self.assertIs(layer.cann_mega_moe_w13_weight_list, weights.w1)
         self.assertIs(weight_views[0], weights.w1)
         self.assertIs(weight_views[2], weights.w1_scale)
+
+    def test_per_expert_nz_weights_casts_each_npu_expert(self):
+        npu_clone = Mock()
+        npu_clone.device.type = "npu"
+        npu_expert = Mock()
+        npu_expert.device.type = "npu"
+        npu_expert.clone.return_value = npu_clone
+        cpu_expert = torch.zeros(4, 8, dtype=torch.float8_e4m3fn)
+        batched = Mock()
+        batched.unbind.return_value = [npu_expert, cpu_expert]
+        cast_spec = Mock()
+        with patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.mxfp8_nz", return_value=cast_spec):
+            weight_list = _per_expert_nz_weights(batched)
+        batched.unbind.assert_called_once_with(dim=0)
+        # The in-place NZ cast must run on a clone, never on the storage view
+        # returned by unbind(): npu_format_cast cannot resize a non-zero
+        # storage_offset view and fails with setStorage "out of bounds".
+        cast_spec.cast_.assert_called_once_with(npu_clone)
+        self.assertIs(weight_list[0], npu_clone)
+        self.assertIsNot(weight_list[0], npu_expert)
+        self.assertIsNot(weight_list[1], cpu_expert)
+        torch.testing.assert_close(weight_list[1], cpu_expert)
 
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.use_cann_megamoe", return_value=True)
@@ -841,11 +972,185 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.assertIs(grouped_matmul.call_args.kwargs["weight"], layer.w13_weight_list)
         self.assertIs(grouped_matmul.call_args.kwargs["scale"], layer.w13_weight_scale_list)
 
+    def _make_swiglu_oai_compute_input(
+        self,
+        num_tokens: int,
+        num_experts: int = 2,
+        *,
+        layer: nn.Module | None = None,
+        swiglu_limit: float = 7.0,
+    ):
+        if layer is None:
+            layer = nn.Module()
+            layer.w13_weight = nn.Parameter(
+                torch.empty((num_experts, 128, 128), dtype=torch.float8_e4m3fn), requires_grad=False
+            )
+            layer.w13_weight_scale = nn.Parameter(
+                torch.empty((num_experts, 2, 128, 2), dtype=torch.uint8), requires_grad=False
+            )
+        return SimpleNamespace(
+            hidden_states=torch.empty((num_tokens, 128), dtype=torch.bfloat16),
+            dynamic_scale=None,
+            layer=layer,
+            activation=MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+            group_list=torch.tensor([num_tokens // num_experts] * num_experts, dtype=torch.int64),
+            group_list_type=1,
+            swiglu_limit=swiglu_limit,
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+        )
+
+    def test_swiglu_oai_fusion_prepares_ready_flag_and_routes_above_threshold(self):
+        self.scheme.use_expert_weight_list = False
+        self.scheme._dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
+        config = create_mock_vllm_config()
+        config.parallel_config.enable_eplb = False
+        config.lora_config = None
+        layer = create_mxfp_moe_layer(num_experts=2, hidden_size=128, intermediate_size=64)
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
+                return_value=config,
+            ),
+            patch("vllm_ascend.utils._should_trans_nz", return_value=True),
+            patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.is_internal_npu_format", return_value=True),
+            patch(
+                "vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg",
+                return_value=DynamicMXQuantScaleAlg.CEIL,
+            ),
+            patch("vllm_ascend.quantization.utils.enable_custom_op", return_value=True),
+        ):
+            self.scheme.process_weights_after_loading(layer)
+
+        self.assertTrue(self.scheme._swiglu_oai_weight_ready)
+
+        mlp_compute_input = self._make_swiglu_oai_compute_input(num_tokens=2 * 513, num_experts=2, layer=layer)
+        quant_hidden = torch.empty((2 * 513, 128), dtype=torch.float8_e4m3fn)
+        pertoken_scale = torch.empty((2 * 513, 2, 2), dtype=torch.uint8)
+        expected_out = torch.empty((2 * 513, 64), dtype=torch.float8_e4m3fn)
+        expected_scale = torch.empty((2 * 513, 1, 2), dtype=torch.uint8)
+        fused_op = Mock(return_value=(expected_out, expected_scale))
+        with (
+            patch.object(self.scheme, "_quant_hidden_states", return_value=(quant_hidden, pertoken_scale)),
+            patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.dispose_tensor") as mock_dispose,
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.maybe_normalize_mxfp_scale_layout",
+                side_effect=lambda scale: scale,
+            ),
+            patch.object(torch.ops._C_ascend, "gmm_swiglu_oai_mx_quant", create=True, new=fused_op),
+        ):
+            out, out_scale = self.scheme.apply_gmm1_act_quant(mlp_compute_input)
+
+        self.assertIs(out, expected_out)
+        self.assertIs(out_scale, expected_scale)
+        fused_op.assert_called_once_with(
+            quant_hidden,
+            [layer.w13_weight],
+            [layer.w13_weight_scale],
+            pertoken_scale,
+            mlp_compute_input.group_list,
+            1,
+            7.0,
+            1.702,
+            1.0,
+        )
+        mock_dispose.assert_called_once_with(mlp_compute_input.hidden_states)
+
+        # RL restore must clear the cached ready flag before converting weights back to ND,
+        # and re-running process_weights_after_loading must recompute it.
+        self.scheme.restore_weights_for_rl_loading(layer)
+        self.assertFalse(self.scheme._swiglu_oai_weight_ready)
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
+                return_value=config,
+            ),
+            patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.is_internal_npu_format", return_value=True),
+            patch(
+                "vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg",
+                return_value=DynamicMXQuantScaleAlg.CEIL,
+            ),
+            patch("vllm_ascend.quantization.utils.enable_custom_op", return_value=True),
+        ):
+            self.scheme.process_weights_after_loading(layer)
+        self.assertTrue(self.scheme._swiglu_oai_weight_ready)
+
+    def test_swiglu_oai_fusion_falls_back_when_unready_invalid_attrs_or_below_threshold(self):
+        self.scheme.use_expert_weight_list = False
+        self.scheme._dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
+        fallback_cases = (
+            ("lora", False, DynamicMXQuantScaleAlg.CEIL, True),
+            ("eplb", True, DynamicMXQuantScaleAlg.CEIL, True),
+            ("non_ceil", False, DynamicMXQuantScaleAlg.MAX_EXPONENT, True),
+            ("nd_weight", False, DynamicMXQuantScaleAlg.CEIL, False),
+        )
+        for name, enable_eplb, scale_alg, internal_fmt in fallback_cases:
+            with self.subTest(case=name):
+                config = create_mock_vllm_config()
+                config.parallel_config.enable_eplb = enable_eplb
+                config.lora_config = Mock() if name == "lora" else None
+                layer = create_mxfp_moe_layer(num_experts=2, hidden_size=128, intermediate_size=128)
+                with (
+                    patch(
+                        "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
+                        return_value=config,
+                    ),
+                    patch("vllm_ascend.utils._should_trans_nz", return_value=internal_fmt),
+                    patch(
+                        "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.is_internal_npu_format",
+                        return_value=internal_fmt,
+                    ),
+                    patch(
+                        "vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg",
+                        return_value=scale_alg,
+                    ),
+                    patch("vllm_ascend.quantization.utils.enable_custom_op", return_value=True),
+                ):
+                    self.scheme.process_weights_after_loading(layer)
+
+                self.assertFalse(self.scheme._swiglu_oai_weight_ready)
+
+        cases = (
+            ("unprepared_layer", False, 2 * 513, 7.0),
+            ("below_threshold", True, 2 * 513 - 1, 7.0),
+            ("zero_limit", True, 2 * 513, 0.0),
+        )
+        for name, ready, num_tokens, swiglu_limit in cases:
+            with self.subTest(case=name):
+                mlp_compute_input = self._make_swiglu_oai_compute_input(
+                    num_tokens=num_tokens,
+                    num_experts=2,
+                    swiglu_limit=swiglu_limit,
+                )
+                self.scheme._swiglu_oai_weight_ready = ready
+                gmm1_out = torch.empty((num_tokens, 128), dtype=torch.bfloat16)
+                fallback_out = torch.empty((num_tokens, 64), dtype=torch.float8_e4m3fn)
+                fallback_scale = torch.empty((num_tokens, 1, 2), dtype=torch.uint8)
+                fused_op = Mock()
+                with (
+                    patch.object(torch.ops._C_ascend, "gmm_swiglu_oai_mx_quant", create=True, new=fused_op),
+                    patch.object(self.scheme, "apply_gmm1", return_value=gmm1_out) as mock_gmm1,
+                    patch(
+                        "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.torch_npu.npu_swiglu_mx_quant",
+                        return_value=(fallback_out, fallback_scale),
+                        create=True,
+                    ) as mock_swiglu,
+                    patch(
+                        "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.maybe_normalize_mxfp_scale_layout",
+                        side_effect=lambda scale: scale,
+                    ),
+                ):
+                    out, out_scale = self.scheme.apply_gmm1_act_quant(mlp_compute_input)
+
+                fused_op.assert_not_called()
+                mock_gmm1.assert_called_once_with(mlp_compute_input)
+                mock_swiglu.assert_called_once()
+                self.assertIs(out, fallback_out)
+                self.assertIs(out_scale, fallback_scale)
+
 
 class TestDSMXFP8OProjLayout(TestBase):
     def test_wo_a_layout_uses_loaded_shard(self):
-        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
-
         for local_groups in (1, 2, 8):
             scheme = AscendW8A8MXFP8DSDynamicLinearMethod.__new__(AscendW8A8MXFP8DSDynamicLinearMethod)
             scheme.quant_method = None

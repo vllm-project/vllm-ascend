@@ -1,10 +1,12 @@
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
+from itertools import chain
 
 import torch
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -39,8 +41,33 @@ def copy_kv_cache_blocks_inplace(
     if not kv_cache_block_copies:
         return
 
-    cache_tensors: list[torch.Tensor] = []
-    seen_tensors: set[tuple[torch.device, int, tuple[int, ...], tuple[int, ...], int]] = set()
+    source_ids = {copy.src_block_id for copy in kv_cache_block_copies}
+    destination_ids = {copy.dst_block_id for copy in kv_cache_block_copies}
+    independent_copies = source_ids.isdisjoint(destination_ids) and all(
+        0 <= block_id < num_blocks for block_id in source_ids | destination_ids
+    )
+    for blocks in prepare_kv_cache_copy_pages(kv_caches, num_blocks):
+        if independent_copies:
+            # The strided view may have holes within the page. Check its
+            # entire address span before reading directly from any source.
+            page_span = 1 + sum((size - 1) * stride for size, stride in zip(blocks.shape[1:], blocks.stride()[1:]))
+            if page_span <= blocks.stride(0):
+                _copy_disjoint_kv_pages(blocks, kv_cache_block_copies)
+                continue
+        source_blocks = torch.stack([blocks[copy.src_block_id] for copy in kv_cache_block_copies])
+        for index, copy in enumerate(kv_cache_block_copies):
+            blocks[copy.dst_block_id].copy_(source_blocks[index])
+
+
+def _copy_disjoint_kv_pages(blocks: torch.Tensor, copies: Sequence[KVCacheBlockCopy]) -> None:
+    for copy in copies:
+        blocks[copy.dst_block_id].copy_(blocks[copy.src_block_id])
+
+
+def iter_kv_cache_copy_tensors(
+    kv_caches: Iterable[torch.Tensor | Sequence[torch.Tensor | None] | None],
+) -> Iterator[torch.Tensor]:
+    """Yield the component tensors used for block copies."""
     for entry in kv_caches:
         if entry is None:
             continue
@@ -49,19 +76,28 @@ def copy_kv_cache_blocks_inplace(
         else:
             tensors = entry
         for tensor in tensors:
-            if tensor is None:
-                continue
-            data_ptr = tensor.data_ptr()
-            # Hybrid models can overlay layers of different kinds on one
-            # allocation, so views at the same address can differ in geometry.
-            key = (tensor.device, data_ptr, tuple(tensor.shape), tuple(tensor.stride()), tensor.element_size())
-            if key in seen_tensors:
-                continue
-            seen_tensors.add(key)
-            cache_tensors.append(tensor)
+            if tensor is not None:
+                yield tensor
+
+
+def prepare_kv_cache_copy_pages(
+    kv_caches: Iterable[torch.Tensor | Sequence[torch.Tensor | None] | None],
+    num_blocks: int,
+) -> list[torch.Tensor]:
+    """Resolve aliases and prepare logical page views without copying data."""
+    cache_tensors: list[torch.Tensor] = []
+    seen_tensors: set[tuple[torch.device, int, tuple[int, ...], tuple[int, ...], int]] = set()
+    for tensor in iter_kv_cache_copy_tensors(kv_caches):
+        # Hybrid models can overlay layers of different kinds on one
+        # allocation, so views at the same address can differ in geometry.
+        key = (tensor.device, tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()), tensor.element_size())
+        if key in seen_tensors:
+            continue
+        seen_tensors.add(key)
+        cache_tensors.append(tensor)
 
     if not cache_tensors:
-        return
+        return []
 
     # A paired hybrid slot exposes a contiguous main-page view and strided
     # recurrent component views of the same storage. Copying both can replay a
@@ -96,7 +132,10 @@ def copy_kv_cache_blocks_inplace(
         if not enclosed:
             selected.append(tensor)
     cache_tensors = selected
+    if not cache_tensors:
+        return []
 
+    views = []
     device = cache_tensors[0].device
     for tensor in cache_tensors:
         assert tensor.device == device
@@ -115,9 +154,111 @@ def copy_kv_cache_blocks_inplace(
             stride=(tensor.stride(0) * kernel_blocks_per_block, tensor.stride(0), *tensor.stride()[1:]),
             storage_offset=tensor.storage_offset(),
         )
-        source_blocks = torch.stack([blocks[copy.src_block_id] for copy in kv_cache_block_copies])
-        for index, copy in enumerate(kv_cache_block_copies):
-            blocks[copy.dst_block_id].copy_(source_blocks[index])
+        views.append(blocks)
+    return views
+
+
+@contextmanager
+def defer_grouped_kv_cache_copies(
+    scheduler_output: SchedulerOutput,
+    kv_cache_config: KVCacheConfig | None,
+    caches: Mapping[str, torch.Tensor | Sequence[torch.Tensor | None] | None] | None,
+    replay_copy_tensors: Sequence[torch.Tensor] | torch.Tensor | None,
+    page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] | None,
+) -> Iterator[None]:
+    """Leave unsupported copies to the upstream runner and defer direct copies until after zeroing."""
+    copies = scheduler_output.kv_cache_block_copies
+    plan = None
+    if (
+        copies
+        and caches
+        and kv_cache_config is not None
+        and page_views is not None
+        and (replay_copy_tensors is None or len(replay_copy_tensors) == 0)
+    ):
+        plan = _prepare_grouped_kv_cache_copies(scheduler_output, kv_cache_config, caches, page_views, copies)
+    if plan is None:
+        yield
+        return
+
+    scheduler_output.kv_cache_block_copies = None
+    try:
+        yield
+    finally:
+        scheduler_output.kv_cache_block_copies = copies
+    for pages, group_copies in plan:
+        for view in pages:
+            _copy_disjoint_kv_pages(view, group_copies)
+
+
+def _prepare_grouped_kv_cache_copies(
+    scheduler_output: SchedulerOutput,
+    kv_cache_config: KVCacheConfig,
+    caches: Mapping[str, torch.Tensor | Sequence[torch.Tensor | None] | None],
+    page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]],
+    copies: Sequence[KVCacheBlockCopy],
+) -> list[tuple[list[torch.Tensor], list[KVCacheBlockCopy]]] | None:
+    sources = {copy.src_block_id for copy in copies}
+    destinations = {copy.dst_block_id for copy in copies}
+    num_blocks = kv_cache_config.num_blocks
+    if (
+        sources & destinations
+        or len(destinations) != len(copies)
+        or any(not 0 <= block_id < num_blocks for block_id in sources | destinations)
+    ):
+        return None
+
+    cache_groups = kv_cache_config.kv_cache_groups
+    # TODO: Propose preserving cache-group ownership in vLLM's CoW records
+    # so the worker can select the group at the existing copy site. Once
+    # supported upstream, remove the Ascend block-table lookup and runner override.
+    # A normal partial-prefix CoW installs its destination in the request's
+    # group-indexed block table. A reverse CoW may only preserve a cached
+    # state, leaving no destination in the scheduled block tables.
+    group_by_dst: dict[int, int] = {}
+    for tables in chain(
+        (request.block_ids for request in scheduler_output.scheduled_new_reqs),
+        scheduler_output.scheduled_cached_reqs.new_block_ids,
+    ):
+        if tables is None:
+            continue
+        for group_id, block_ids in enumerate(tables):
+            for block_id in destinations.intersection(block_ids):
+                if group_id >= len(cache_groups) or group_by_dst.setdefault(block_id, group_id) != group_id:
+                    return None
+    if len(group_by_dst) != len(destinations):
+        return None
+
+    grouped: dict[int, list[KVCacheBlockCopy]] = {}
+    for copy in copies:
+        group_id = group_by_dst[copy.dst_block_id]
+        grouped.setdefault(group_id, []).append(copy)
+
+    plan = []
+    for group_id, group_copies in grouped.items():
+        names = cache_groups[group_id].layer_names
+        if not names or any(name not in caches for name in names):
+            return None
+        tensors = [caches[name] for name in names]
+        pointers = tuple(tensor.data_ptr() for tensor in iter_kv_cache_copy_tensors(tensors))
+        cached = page_views.get(group_id)
+        if cached is not None and cached[0] == pointers:
+            plan.append((cached[1], group_copies))
+            continue
+        try:
+            views = prepare_kv_cache_copy_pages(tensors, num_blocks)
+        except (AssertionError, RuntimeError):
+            return None
+        # Direct copies require disjoint physical pages.
+        if not views or any(
+            1 + sum((size - 1) * stride for size, stride in zip(view.shape[1:], view.stride()[1:])) > view.stride(0)
+            for view in views
+        ):
+            return None
+        page_views[group_id] = (pointers, views)
+        plan.append((views, group_copies))
+
+    return plan
 
 
 def _group_tensor_strides(
@@ -206,6 +347,11 @@ def prepare_ascend_kernel_block_sizes(
                 manager_block_size,
                 [attn_group.backend for attn_group in attn_groups[group_id]],
                 [attn_group.kv_cache_spec for attn_group in attn_groups[group_id]],
+                **(
+                    {}
+                    if vllm_version_is("0.34.0")
+                    else {"layer_names": [attn_group.layer_names for attn_group in attn_groups[group_id]]}
+                ),
             )
         kernel_block_sizes.append(kernel_block_size)
     return kernel_block_sizes

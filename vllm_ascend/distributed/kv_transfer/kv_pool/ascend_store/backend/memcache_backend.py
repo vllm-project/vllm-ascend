@@ -1,17 +1,13 @@
 # Standard
-import hashlib
-import json
 import os
 import threading
 import time
-from copy import copy
 from enum import Enum
 from typing import Any
 
+import regex as re
 import torch
 from vllm.config import ParallelConfig
-from vllm.config.utils import hash_config
-from vllm.distributed.utils import get_pp_indices
 from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
@@ -24,7 +20,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     parse_qos_from_extra_config,
     require_aligned_batch_results,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
+    LayerwiseKeyBuilder,
+    layerwise_cp_layout_digest,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
@@ -36,62 +35,69 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 
 _MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
+_MEMCACHE_DRAM_SIZE = "ock.mmc.local_service.dram.size"
+_MEMCACHE_HBM_SIZE = "ock.mmc.local_service.hbm.size"
+_MEMCACHE_STORAGE_ENABLED = "ock.mmc.local_service.storage.enabled"
+_ZERO_SIZE = re.compile(r"(?:0+(?:\.0*)?|\.0+)\s*(?:b|[kmgt]b?)?", re.IGNORECASE | re.ASCII)
 _PCP_DCP_KEY_NAMESPACE = "memcache-cp-v2"
 
 
 def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
-    """Bind one identity shared by the scheduler and every projected PP stage."""
-    parallel = vllm_config.parallel_config
-    model = vllm_config.model_config
-    cache = copy(vllm_config.cache_config)
-    # Core can rewrite CacheConfig.block_size after workers are spawned.
-    # Use the resolved group specs, never worker-local layer membership.
-    cache.block_size = min(infer_group_block_sizes(cache.block_size, kv_cache_config.kv_cache_groups))
-    partitions = [
-        get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
-        for stage in range(parallel.pipeline_parallel_size)
-    ]
-    speculative = vllm_config.speculative_config
-    load_config = getattr(vllm_config, "load_config", None)
-    revision = getattr(model, "revision", None)
-    identity = (
-        str(model.model),
-        str(getattr(revision, "resolved", revision)),
-        str(getattr(model, "code_revision", None)),
-        hash_config(model),
-        hash_config(cache),
-        hash_config(speculative) if speculative is not None else None,
-        hash_config(load_config) if load_config is not None else None,
-        parallel.tensor_parallel_size,
-        parallel.prefill_context_parallel_size,
-        parallel.decode_context_parallel_size,
-        parallel.cp_kv_cache_interleave_size,
-        partitions,
-        block_sizes,
-    )
-    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    digest = layerwise_cp_layout_digest(vllm_config, kv_cache_config, block_sizes)
     return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
 
 
-def _get_memcache_protocol(*, reject_duplicates: bool = False) -> str | None:
+def read_memcache_local_settings(*keys: str, reject_duplicates: bool = True) -> dict[str, str]:
     config_path = os.getenv("MMC_LOCAL_CONFIG_PATH")
     if not config_path:
         raise ValueError("The environment variable 'MMC_LOCAL_CONFIG_PATH' is not set.")
-    protocol = None
+
+    settings: dict[str, str] = {}
     with open(config_path, encoding="utf-8") as config_file:
         for line in config_file:
             line = line.strip()
             if not line or line.startswith(("#", ";")):
                 continue
             key, separator, value = line.partition("=")
-            if separator and key.strip() == _MEMCACHE_PROTOCOL_KEY:
-                if protocol is not None:
-                    raise ValueError(f"MMC_LOCAL_CONFIG_PATH contains duplicate {_MEMCACHE_PROTOCOL_KEY} entries.")
-                protocol = value.strip()
-                if not reject_duplicates:
-                    # Keep first-match semantics for regular device_sdma lazy initialization.
-                    return protocol
-    return protocol
+            key = key.strip()
+            if not separator or key not in keys:
+                continue
+            if key in settings and reject_duplicates:
+                raise ValueError(f"MMC_LOCAL_CONFIG_PATH contains duplicate {key} entries.")
+            settings.setdefault(key, value.strip())
+            if not reject_duplicates and len(settings) == len(keys):
+                break
+    return settings
+
+
+def validate_standalone_memcache_worker_config() -> None:
+    error = (
+        "AscendStore on A3 requires standalone MemCache. The worker's MemCache DRAM and HBM contributions "
+        "must be zero because the standalone LocalService provides the KV pool capacity. "
+        "Start the standalone LocalService and point the worker's MMC_LOCAL_CONFIG_PATH to its zero-capacity config."
+    )
+    try:
+        settings = read_memcache_local_settings(_MEMCACHE_DRAM_SIZE, _MEMCACHE_HBM_SIZE, _MEMCACHE_STORAGE_ENABLED)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{error} {exc}") from exc
+
+    dram_size = settings.get(_MEMCACHE_DRAM_SIZE)
+    if dram_size is None:
+        raise ValueError(f"{error} Missing required field {_MEMCACHE_DRAM_SIZE}. Set it to 0GB in the worker config.")
+
+    # The SDK defaults to zero HBM and disabled SSD storage.
+    hbm_size = settings.get(_MEMCACHE_HBM_SIZE, "0")
+    for key, size in ((_MEMCACHE_DRAM_SIZE, dram_size), (_MEMCACHE_HBM_SIZE, hbm_size)):
+        if not _ZERO_SIZE.fullmatch(size):
+            raise ValueError(f"{error} Set {key}=0GB in that config.")
+    if settings.get(_MEMCACHE_STORAGE_ENABLED, "false").lower() != "false":
+        raise ValueError(f"{error} Set {_MEMCACHE_STORAGE_ENABLED}=false in that config.")
+
+
+def _get_memcache_protocol(*, reject_duplicates: bool = False) -> str | None:
+    return read_memcache_local_settings(_MEMCACHE_PROTOCOL_KEY, reject_duplicates=reject_duplicates).get(
+        _MEMCACHE_PROTOCOL_KEY
+    )
 
 
 def require_hisparse_host_tcp() -> None:
@@ -104,7 +110,6 @@ def require_hisparse_host_tcp() -> None:
 
 
 MEMCACHE_THREAD_START_WAIT_S = 0.1
-MEMCACHE_SSD_MEDIA_TYPE = 2
 _HISPARSE_GET_MAX_BYTES = 256 * 1024 * 1024
 
 # memfabric (hybm) validates the host Ascend driver against its internal
@@ -496,7 +501,7 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         return self.store.batch_is_exist(keys)
 
-    def batch_get_key_info(self, keys: list[str], *, for_load: bool = False) -> list[Any]:
+    def batch_get_key_info(self, keys: list[str]) -> list[Any] | None:
         if self._lazy_init and not self._store_initialized:
             logger.debug(
                 "MemcacheBackend.batch_get_key_info called before store initialization; "
@@ -505,46 +510,8 @@ class MemcacheBackend(Backend):
             )
             return []
         assert self.store is not None
-        infos = self.store.batch_get_key_info(keys)
-        if not for_load:
-            return infos
-        if infos is None or len(infos) != len(keys):
-            logger.error("Memcache key-info response length mismatch")
-            return [None] * len(keys)
-        rewarmed = False
-        for key, info in zip(keys, infos, strict=True):
-            # A missing key yields a None entry: there is no SSD object to
-            # rewarm, and the caller treats it as not loadable.
-            if info is None:
-                continue
-            # MEDIA_SSD=2 has no directly readable GVA. Query and AddLease
-            # do not rewarm in the deployed SDK; only the regular Get path
-            # waits for SSD -> DRAM completion. Its API requires a full-size
-            # destination. UBoE does not enable host swap buffers by default,
-            # so use one registered temporary NPU blob at a time.
-            if (
-                info.size() <= 0
-                or MEMCACHE_SSD_MEDIA_TYPE not in info.type_list()
-                or any(gva > 0 for gva in info.gva_list())
-            ):
-                continue
-            size = info.size()
-            scratch = torch.empty(size, dtype=torch.uint8, device="npu")
-            address = scratch.data_ptr()
-            registered = self.store.register_buffer(address, size)
-            if registered != 0:
-                logger.error("Memcache SSD rewarm buffer registration failed: result=%s", registered)
-                return [None] * len(keys)
-            try:
-                results = self.store.batch_get_into([key], [address], [size], MmcDirect.COPY_G2L.value)
-            finally:
-                self.store.unregister_buffer(address, size)
-            if results != [0]:
-                logger.error("Memcache SSD rewarm failed: key=%s, results=%s", key, results)
-                return [None] * len(keys)
-            rewarmed = True
-            logger.debug("Memcache layerwise SSD rewarm completed key=%s bytes=%d", key, size)
-        return self.store.batch_get_key_info(keys) if rewarmed else infos
+        # The default layerwise query waits for SSD-to-DRAM rewarm.
+        return self.store.batch_get_key_info(keys)
 
     def batch_get_into_buffers(
         self,
@@ -607,8 +574,9 @@ class MemcacheBackend(Backend):
                 continue
             try:
                 size = int(key_info.size())
-                gvas = key_info.gva_list()
-                readable.append(size > 0 and bool(gvas) and int(gvas[0]) > 0)
+                raw_gvas = key_info.gva_list()
+                gvas = [int(gva) for gva in raw_gvas] if raw_gvas else []
+                readable.append(size > 0 and any(gva > 0 for gva in gvas))
             except (AttributeError, IndexError, TypeError, ValueError) as exc:
                 raise BatchResultShapeError("batch_get_key_info returned invalid key metadata") from exc
         return readable
@@ -618,6 +586,17 @@ class MemcacheBackend(Backend):
         self.ensure_initialized()
         assert self.store is not None
         return self.store.batch_alloc(keys, sizes, 1, lease_ttl_ms)
+
+    def soft_pin_add(self, keys: list[str], ttl_ms: int) -> list[int]:
+        """Temporary mock until the native soft-pin API is generally available.
+
+        No eviction protection is provided; validation requires a non-full pool.
+        """
+        return [0] * len(keys)
+
+    def soft_pin_dec(self, keys: list[str]) -> list[int]:
+        """Match the mocked add without calling the native soft-pin API."""
+        return [0] * len(keys)
 
     def batch_add_lease(self, keys: list[str], lease_ttl_ms: int = 0) -> list[int]:
         assert self.store is not None

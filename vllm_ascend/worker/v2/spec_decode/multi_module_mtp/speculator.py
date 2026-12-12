@@ -118,12 +118,13 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
             cudagraph_mode = (
                 CUDAGraphMode.FULL_DECODE_ONLY if cudagraph_mode.has_full_cudagraphs() else CUDAGraphMode.NONE
             )
-        decode_query_lens = self.vllm_config.get_decode_cudagraph_query_lens(self.num_speculative_steps + 1)
+        decode_query_lens = self.vllm_config.get_decode_cudagraph_query_lens(self.vllm_config.uniform_decode_query_len)
         self.cudagraph_manager = AutoRegressiveAclGraphManager(
             self.vllm_config,
             self.device,
             cudagraph_mode,
             decode_query_lens,
+            is_draft_model_prefill=True,
         )
         # The Ascend manager needs this speculator to rebuild draft metadata
         # and FIA graph-update params on replay (mirrors

@@ -37,7 +37,7 @@ def selector(monkeypatch):
         out[positions >= 0] = 7
 
     packing = ModuleType("vllm_ascend.ops.triton.qwen4_exp.qsa")
-    packing.__dict__.update(pack_qsa_group_indices_npu=Mock(side_effect=fake_pack))
+    packing.__dict__.update(pack_qsa_group_indices_npu=Mock(side_effect=fake_pack), quantize_qsa_indexer_rows=Mock())
     utilities = ModuleType("vllm.utils.torch_utils")
     utilities.__dict__.update(canonicalize_singleton_dim_strides=Mock(side_effect=lambda tensor: tensor))
     preparation = ModuleType("vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare")
@@ -56,7 +56,7 @@ def selector(monkeypatch):
     for module in (upstream, packing, utilities, preparation):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/lightning_indexer.py"
-    spec = importlib.util.spec_from_file_location("qsa_liv2_contract", source)
+    spec = importlib.util.spec_from_file_location("vllm_ascend.models.qwen4_exp.qsa_liv2_contract", source)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -100,7 +100,6 @@ def test_padded_bounds_preserve_output_and_metadata(selector, monkeypatch, rows,
         from tests.ut.models.qwen4_exp.test_input_adapter import (
             AscendQwen4ExpQSAAttention,
             _load_adapter,
-            _Model,
         )
 
         adapter_cls, _ = _load_adapter(monkeypatch)
@@ -108,7 +107,7 @@ def test_padded_bounds_preserve_output_and_metadata(selector, monkeypatch, rows,
             torch.ops.cann_ops_transformer, "lightning_indexer_metadata", bindings.lightning_indexer_v2_metadata
         )
         layer = AscendQwen4ExpQSAAttention()
-        adapter = adapter_cls(_Model(layer))
+        adapter = adapter_cls([layer])
         inputs["attn_metadata"].num_actual_tokens = rows
         adapter._prepare_lightning(layer, inputs["attn_metadata"], prepared_this_step={})
     result = module.qsa_select_paged_tokens_lightning_v2(**inputs)

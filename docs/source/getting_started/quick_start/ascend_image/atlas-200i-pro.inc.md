@@ -22,11 +22,11 @@
         docker pull "$IMAGE"
         ```
 
-    #### Start the container {: #quick-start-atlas-200i-pro-container }
+    #### Start the Container {: #quick-start-atlas-200i-pro-container }
 
     ???+ warning "Atlas 200I Pro container startup requirements"
 
-        Atlas 200I Pro selects its NPU with `ASCEND_VISIBLE_DEVICES`, so the container needs Ascend Docker Runtime on the host. The runtime mounts the driver libraries, but its default mount list looks for `npu-smi` at `/usr/local/bin/npu-smi`, while this product installs it at `/usr/local/sbin/npu-smi`, so the command below mounts it explicitly. The command also passes the `ascend_manager` and `user_config` devices and the Atlas 300I Duo host libraries. Make sure every host path it mounts exists.
+        Atlas 200I Pro selects its NPU with `ASCEND_VISIBLE_DEVICES`, so the container needs Ascend Docker Runtime on the host. The Runtime mounts the driver libraries, but its default mount list looks for `npu-smi` at `/usr/local/bin/npu-smi`, while this product installs it at `/usr/local/sbin/npu-smi`, so the command below mounts it explicitly. The command also passes the `ascend_manager` and `user_config` devices and the Atlas 300I Duo host libraries. Make sure every host path it mounts exists.
 
     === "Ubuntu"
 

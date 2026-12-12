@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 import torch
+from typing_extensions import override
 from vllm.config import ModelConfig, VllmConfig
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
@@ -43,23 +44,89 @@ from vllm_ascend.utils import get_kv_cache_tensor_layers
 WriteAddresses = tuple[list[int], list[int], list[int]]
 
 
+def _contiguous_page_ranges(
+    local_ids: Sequence[int] | npt.NDArray[np.uint64],
+    remote_ids: Sequence[int] | npt.NDArray[np.uint64],
+):
+    """Return the lowest page IDs and page count for each run of matching full pages."""
+    local = np.asarray(local_ids, dtype=np.uint64)
+    remote = np.asarray(remote_ids, dtype=np.uint64)
+    local_steps, remote_steps = np.diff(local.view(np.int64)), np.diff(remote.view(np.int64))
+    joins = (local_steps == remote_steps) & (np.abs(local_steps) == 1)
+    # Adjacent legal steps in opposite directions would revisit a page.
+    turns = joins[1:] & joins[:-1] & (local_steps[1:] != local_steps[:-1])
+    joins[1:] &= ~turns
+    starts = np.concatenate(([0], np.flatnonzero(~joins) + 1))
+    stops = np.concatenate((starts[1:], [local.size]))
+    low = np.where(local[starts] <= local[stops - 1], starts, stops - 1)
+    return local[low], remote[low], (stops - starts).astype(np.uint64)
+
+
 class _HiSparsePullThread(MooncakePullRecvingThread):
+    def _check_p_dcp_d_hisparse_constraint(
+        self,
+        remote_metadata: MooncakeTransferMetadataGroups,
+        layer_pairs_by_pp_rank: dict[int, list[tuple[int, int]]],
+    ) -> None:
+        """Ensure local kernel block size == remote kernel block size == Host Source page size."""
+        for remote_pp_rank, layer_pairs in layer_pairs_by_pp_rank.items():
+            pp_metadata: MooncakePPTransferMetadata = remote_metadata.metadata_by_pp_rank[remote_pp_rank]
+            for local_index, remote_index in layer_pairs:
+                kv_cache_group = self.kv_cache_config.kv_cache_groups[self.group_indices[local_index]]
+                if not kv_cache_group.host_resident:
+                    continue
+                local_scale: int = self.block_size_scales[local_index][0]
+                if local_scale != 1:
+                    raise ValueError(
+                        "HiSparse DCP Pull requires local kernel block size == Host Source page size "
+                        f"(local_scale must be 1, got {local_scale})"
+                    )
+                host_source_page_size: int = self.kv_cache_specs[self.spec_indices[local_index]].block_size
+                remote_layer_block_size: int = pp_metadata.layer_block_sizes[remote_index]
+                remote_scale: int = pp_metadata.block_size_scales[remote_index][0]
+                # check remote_layer_block_size // remote_scale == host_source_page_size
+                if remote_scale <= 0 or remote_layer_block_size != host_source_page_size * remote_scale:
+                    raise ValueError(
+                        "HiSparse DCP Pull requires remote kernel block size "
+                        "(remote_layer_block_size / remote_scale) == Host Source page size "
+                        f"(remote_layer_block_size={remote_layer_block_size}, remote_scale={remote_scale}, "
+                        f"host_source_page_size={host_source_page_size})"
+                    )
+
+    @override
+    def _build_remote_transfer_layout(
+        self,
+        remote_metadata: MooncakeTransferMetadataGroups,
+    ) -> tuple[
+        dict[int, dict[tuple[int, int], list[list[int]]]],
+        dict[int, list[tuple[int, int]]],
+    ]:
+        if self.pcp_size != 1:
+            raise ValueError("HiSparse Pull requires D PCP=1")
+        if remote_metadata.dcp_size > 1 and self.dcp_size != 1:
+            raise ValueError("HiSparse Pull from a DCP producer requires D DCP=1")
+
+        layout = super()._build_remote_transfer_layout(remote_metadata)
+        if remote_metadata.dcp_size > 1:
+            _, layer_pairs_by_pp_rank = layout
+            self._check_p_dcp_d_hisparse_constraint(remote_metadata, layer_pairs_by_pp_rank)
+        return layout
+
+    @override
     def _append_spec_transfer_addresses(
         self,
-        spec_index,
-        remote_pcp_rank,
-        remote_tp_rank,
-        remote_pcp_size,
-        remote_tp_size,
-        remote_dcp_size,
-        transfer_entries_by_layer,
-        remote_metadata,
-        src_list,
-        dst_list,
-        length_list,
+        spec_index: int,
+        remote_pcp_rank: int,
+        remote_tp_rank: int,
+        remote_pcp_size: int,
+        remote_tp_size: int,
+        remote_dcp_size: int,
+        transfer_entries_by_layer: dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
+        remote_metadata: MooncakePPTransferMetadata,
+        src_list: list[npt.NDArray[np.uint64]],
+        dst_list: list[npt.NDArray[np.uint64]],
+        length_list: list[npt.NDArray[np.uint64]],
     ) -> Callable[[], None] | None:
-        if self.pcp_size != 1 or remote_dcp_size != 1:
-            raise ValueError("HiSparse Pull requires D PCP=1 and P DCP=1")
         host_layers = {
             pair: entries
             for pair, entries in transfer_entries_by_layer.items()
@@ -84,9 +151,6 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             return None
 
         pages_to_reorder: dict[int, tuple[int, int, int]] = {}
-        host_src: list[int] = []
-        host_dst: list[int] = []
-        host_lengths: list[int] = []
         spec = self.kv_cache_specs[spec_index]
         peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         for (local_index, remote_index), entries in host_layers.items():
@@ -97,15 +161,11 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 peer.kv_caches_base_addr[remote_index],
                 remote_metadata,
                 entries,
-                local_dsts=host_src,
-                remote_srcs=host_dst,
-                lengths=host_lengths,
+                local_chunks=src_list,
+                remote_chunks=dst_list,
+                length_chunks=length_list,
                 pages_to_reorder=pages_to_reorder,
             )
-        if host_src:
-            src_list.append(as_uint64_transfer_array(host_src))
-            dst_list.append(as_uint64_transfer_array(host_dst))
-            length_list.append(as_uint64_transfer_array(host_lengths))
         return partial(self._reorder_host_pages, pages_to_reorder) if pages_to_reorder else None
 
     def _append_host_layer_reads(
@@ -114,12 +174,12 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         local_index,
         remote_index,
         remote_bases,
-        remote_metadata,
+        remote_metadata: "MooncakePPTransferMetadata",
         entries,
         *,
-        local_dsts,
-        remote_srcs,
-        lengths,
+        local_chunks,
+        remote_chunks,
+        length_chunks,
         pages_to_reorder,
     ):
         row_bytes, components = self._host_pull_components(
@@ -127,13 +187,40 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         )
         local_base = self.kv_caches_base_addr[local_index][0]
         local_stride = self.block_strides[local_index][0]
+        page_bytes = spec.block_size * row_bytes
+        can_coalesce = len(components) == 1 and local_stride == components[0][1] == page_bytes
+        local_dsts: list[int] = []
+        remote_srcs: list[int] = []
+        lengths: list[int] = []
         for _, local_blocks, remote_blocks in entries:
+            if can_coalesce:
+                if len(local_blocks) != len(remote_blocks):
+                    raise ValueError("HiSparse Pull requires matching local and remote block counts")
+                if not local_blocks:
+                    continue
+                remote_base, remote_stride, _, _ = components[0]
+                self._append_block_transfer_addresses(
+                    _contiguous_page_ranges(local_blocks, remote_blocks),
+                    local_base,
+                    remote_base,
+                    local_stride,
+                    remote_stride,
+                    page_bytes,
+                    local_chunks,
+                    remote_chunks,
+                    length_chunks,
+                )
+                continue
             for local_block, remote_block in zip(local_blocks, remote_blocks, strict=True):
                 local_page = local_base + local_block * local_stride
                 if self._append_host_page_reads(
                     local_page, remote_block, components, spec.block_size, row_bytes, local_dsts, remote_srcs, lengths
                 ):
                     pages_to_reorder[local_page] = (spec.block_size, row_bytes, components[0][2])
+        if lengths:
+            local_chunks.append(as_uint64_transfer_array(local_dsts))
+            remote_chunks.append(as_uint64_transfer_array(remote_srcs))
+            length_chunks.append(as_uint64_transfer_array(lengths))
 
     @staticmethod
     def _append_host_page_reads(
@@ -175,7 +262,9 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 tokens, row_bytes - first_component_bytes
             )
 
-    def _host_pull_components(self, spec, local_index, remote_index, bases, remote_metadata):
+    def _host_pull_components(
+        self, spec, local_index, remote_index, bases, remote_metadata: "MooncakePPTransferMetadata"
+    ):
         """Describe P's MLA components and their offsets within a D Host row."""
         if len(self.kv_caches_base_addr[local_index]) != 1 or len(bases) not in (1, 2):
             raise ValueError("HiSparse Pull requires one Host Source and one or two P components")
@@ -347,18 +436,14 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
     def _get_remote_metadata(self, params: dict[str, Any]) -> MooncakeTransferMetadataGroups:
         remote = super()._get_remote_metadata(params)
         if any(pp.hisparse_host_layers for pp in remote.metadata_by_pp_rank.values()):
-            if (
-                self.tp_size != remote.tp_size
-                or self.pcp_size != 1
-                or remote.pcp_size != 1
-                or self.dcp_size != 1
-                or remote.dcp_size != 1
-                or self.pp_size != 1
-                or remote.pp_size != 1
-            ):
-                raise ValueError("Layerwise HiSparse Push requires equal TP and PP=PCP=DCP=1 on both endpoints")
+            if self.dcp_size != 1 or remote.dcp_size != 1 or remote.pp_size != 1 or remote.pcp_size != 1:
+                raise ValueError("Layerwise HiSparse Push requires DCP=1 and a single D PP/PCP stage")
+            # The base Push worker selects an owning P replica for each D cache
+            # and resolves its destination by global layer name. A P pipeline
+            # stage contributes only the transfer layers registered on that stage.
             layers = set(remote.metadata_by_pp_rank[0].layer_names)
-            if layers != set(self._layer_indices):
+            local_layers = set(self._layer_indices)
+            if not local_layers.issubset(layers) or (self.pp_size == 1 and layers != local_layers):
                 raise ValueError("P and D layerwise HiSparse transfer layers differ")
         return remote
 
@@ -471,13 +556,18 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
 def _push_pages(req: LayerTransferRequest, tokens: int) -> Iterator[tuple[int, int, int, int]]:
     page_start = req.start_token // tokens * tokens
     for local_id, remote_id in zip(req.local_block_ids, req.remote_block_ids, strict=True):
-        yield local_id, remote_id, max(0, req.start_token - page_start), min(tokens, req.end_token - page_start)
+        yield (
+            int(local_id),
+            int(remote_id),
+            max(0, req.start_token - page_start),
+            min(tokens, req.end_token - page_start),
+        )
         page_start += tokens
 
 
 def _full_push_ranges(
-    local_ids: Sequence[int],
-    remote_ids: Sequence[int],
+    local_ids: npt.NDArray[np.uint64],
+    remote_ids: npt.NDArray[np.uint64],
     source: tuple[int, int],
     destination: tuple[int, int],
     page_bytes: int,
@@ -485,18 +575,11 @@ def _full_push_ranges(
     """Vectorize whole-page descriptors, including descending physical allocations."""
     src_base, src_stride = source
     dst_base, dst_stride = destination
-    local = np.fromiter(local_ids, dtype=np.uint64)
-    remote = np.fromiter(remote_ids, dtype=np.uint64)
     if src_stride == dst_stride == page_bytes:
-        p_step, d_step = np.diff(local.view(np.int64)), np.diff(remote.view(np.int64))
-        join = (p_step == d_step) & (np.abs(p_step) == 1)
-        join[1:] &= (p_step[1:] == p_step[:-1]) | ~join[:-1]
-        starts = np.concatenate(([0], np.flatnonzero(~join) + 1))
-        stops = np.concatenate((starts[1:], [len(local)]))
-        low = np.where(local[starts] <= local[stops - 1], starts, stops - 1)
-        local, remote = local[low], remote[low]
-        sizes = (stops - starts) * page_bytes
+        local, remote, counts = _contiguous_page_ranges(local_ids, remote_ids)
+        sizes = counts * page_bytes
     else:
+        local, remote = local_ids, remote_ids
         sizes = np.full(len(local), page_bytes, dtype=np.int64)
     sources = np.uint64(src_base) + local * np.uint64(src_stride)
     destinations = np.uint64(dst_base) + remote * np.uint64(dst_stride)
@@ -527,8 +610,8 @@ def _append_page_writes(
             lengths.append(size)
 
     def append_page(index: int, start: int, stop: int) -> None:
-        src = source[0] + req.local_block_ids[index] * source[1]
-        dst = destination[0] + req.remote_block_ids[index] * destination[1]
+        src = source[0] + int(req.local_block_ids[index]) * source[1]
+        dst = destination[0] + int(req.remote_block_ids[index]) * destination[1]
         # One packed Indexer slot is [all keys][all scales]. Clip each plane
         # separately on a partial page and send the whole slot on a full page.
         for width in (sum(widths),) if (start, stop) == (0, tokens) else widths:

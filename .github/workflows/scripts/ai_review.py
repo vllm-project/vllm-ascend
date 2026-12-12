@@ -1,1157 +1,1716 @@
 #!/usr/bin/env python3
-"""Coordinate AI review on a GitHub pull request.
-
-authorize checks the operator, prepare restores the PR state, and review runs the agent and publishes its result.
-The summary stores the last published round. Activity and failures change its visible text without spending a round.
-Command feedback and findings update their original comments. Human approval remains required.
-
-Command receipt (the hidden marker identifies the line to update):
-    [🤖 AI review bot]: ⏳ **Review requested** · [View run](.../runs/123) <!-- ai-review-feedback:456 -->
-
-PR summary (hidden state excerpt):
-    <!-- ai-review-orchestrator:v2 -->
-    ## 🤖 AI review · DeepSeek Harness headless · POC pilot · ✅ **Review passed**
-    <!-- ai-review-state
-    {"status": "passed", "round": 1, "total": 2, "findings": []}
-    -->
-
-Inline finding:
-    <!-- ai-review-finding:F001 -->
-    ![MUST-FIX](.../must-fix.svg) **F001** · Open
-    **Problem** Empty input prevents startup.
-    **Suggested fix** Return the default configuration for an empty list.
-"""
+"""Run the three-stage AI review on a GitHub pull request."""
 
 from __future__ import annotations
 
 import argparse
-import difflib
+import base64
 import fnmatch
 import json
 import os
+import select
 import shlex
-import signal
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import suppress
-from dataclasses import asdict, dataclass, field
+from collections import Counter
 from pathlib import Path
+from urllib.parse import quote
 
 import regex as re
 import yaml
 
 AI_REVIEW_LABEL = "ai-review"
 AI_REVIEW_PASSED_LABEL = "ai-review-passed"
-STATE_MARKER = "<!-- ai-review-orchestrator:v2 -->"
+MARKER_PREFIX = "<!-- ai-review-"
+GUIDE_MARKER = "<!-- ai-review-guide -->"
+SUMMARY_MARKER = "<!-- ai-review-summary -->"
+NOTICE_MARKER = "<!-- ai-review-notice -->"
+FINDING_MARKER = "<!-- ai-review-finding -->"
 STATE_DATA_MARKER = "\n<!-- ai-review-state\n"
-SUMMARY_TITLE = "## 🤖 AI review · DeepSeek Harness headless · POC pilot"
-MAX_ROUNDS_PER_HEAD = 5
-MAX_TOTAL_ROUNDS = 15
-REVIEW_CLOCK_INTERVAL_MS = 10 * 60 * 1000
-ROUND_TIMEOUT_SECONDS = 12 * 60
-GIT_FETCH_MAX_ATTEMPTS = 3
-GIT_FETCH_RETRY_DELAY_SECONDS = 5
 SEVERITIES = ("MUST-FIX", "SHOULD-FIX", "NIT")
+MAX_ROUNDS = 15
+REPLY_FOLD_CHARS = 300
+REPLY_FOLD_LINES = 4
+SUBAGENT_POLL_INTERVAL = 5
+SUBAGENT_REPORT_INTERVAL = 30
+DIFF_OPTIONS = ("--no-color", "--no-textconv", "--find-renames")
+DOC_RULE_REVISION = "28a3d1d12245106ac0cba261c1c9700fb11e94ff"
+DOC_RULE_DIRS = {
+    "doc-quality": "skills/01.评估标准",
+    "model-tutorial": "skills/模型教程",
+    "feature-guide": "skills/特性指南（推理）",
+}
 
 
-# --- Basic helpers ---
+# --- 1. Basic GitHub, Git and formatting helpers ---
 
 
-def gh(*args: str, payload=None, anchor_fallback: bool = False):
-    """Call the GitHub API and decode its JSON response."""
-    command = ["gh", "api", *args]
-
+def gh(endpoint, *args, payload=None):
+    """Return the JSON response from the authenticated GitHub CLI."""
+    command = ["gh", "api", endpoint, *args]
     if payload is not None:
-        command += ["--input", "-"]
-
-    result = subprocess.run(
-        command,
-        input=json.dumps(payload) if payload is not None else None,
-        capture_output=True,
-        text=True,
+        command.extend(["--input", "-"])
+    response = subprocess.run(
+        command, input=json.dumps(payload) if payload is not None else None, text=True, capture_output=True
     )
-
-    if result.returncode:
-        if anchor_fallback and "(HTTP 422)" in result.stderr:
-            print("Inline anchor rejected; the finding remains in the summary.")
-            return None
-
-        print(result.stderr, file=sys.stderr, end="")
-        result.check_returncode()
-
-    return json.loads(result.stdout) if result.stdout.strip() else None
+    if response.returncode:
+        print(response.stderr, file=sys.stderr, end="")
+        response.check_returncode()
+    return json.loads(response.stdout) if response.stdout.strip() else None
 
 
-def git(workspace: Path, *args: str) -> str:
-    """Run a Git command in the workspace and return its standard output."""
-    return subprocess.run(
-        ["git", "-C", str(workspace), *args],
-        stdout=subprocess.PIPE,
-        text=True,
-        check=True,
-    ).stdout
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", repo, *args], text=True)
+
+
+def dump_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+def project_url():
+    return f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
+
+
+def actions_run_url():
+    return f"{project_url()}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
 
 
 def parse_allowlist(text: str) -> set[str]:
-    """Extract allowed usernames, ignoring blank lines and trailing comments."""
-    return {user for line in text.splitlines() if (user := line.split("#", 1)[0].strip())}
+    return {name for line in text.splitlines() if (name := line.partition("#")[0].strip())}
 
 
-def format_status(icon: str, status: str, detail: str = "") -> str:
-    """Format a status label and its optional explanation for a GitHub comment."""
-    label = f"{icon} **{status}**"
-    return f"{label} · {detail}" if detail else label
+def remove_labels(repo, pr, labels, *names):
+    for name in names:
+        if name in labels:
+            gh(f"{repo}/issues/{pr}/labels/{name}", "--method", "DELETE")
 
 
-def actions_run_url() -> str:
-    """Return the GitHub Actions link used for request receipts and failure logs."""
-    repo_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
-    return f"{repo_url}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+def commit_status(repo, head, status):
+    gh(f"{repo}/statuses/{head}", payload={"state": status, "context": "ai-review", "target_url": actions_run_url()})
 
 
-def read_only_prose(text: str) -> str:
-    """Show a native suggestion fence in review prose as an ordinary code block."""
-    return re.sub(r"(`{3,}|~{3,})[ \t]*suggestion\b", r"\1text", text, flags=re.I)
+def comments(repo, resource, pr):
+    """Read all comments in the issue timeline or in review threads."""
+    pages = gh(f"{repo}/{resource}/{pr}/comments?per_page=100", "--paginate", "--slurp")
+    return [comment for page in pages for comment in page]
 
 
-# --- Review data and rendering ---
+def review_mutation(name, fields, **values):
+    input_type = name[0].upper() + name[1:] + "Input"
+    query = f"mutation($input: {input_type}!) {{ {name}(input: $input) {{ {fields} }} }}"
+    return gh("graphql", payload={"query": query, "variables": {"input": values}})["data"][name]
 
 
-@dataclass
-class Finding:
-    """Record one finding's location, severity, status and supporting evidence."""
-
-    id: str
-    path: str
-    line: int | None
-    severity: str
-    rule: str
-    body: str
-    head: str
-    status: str = "open"
-    evidence: str = ""
-    waived_by: str = ""
-    waived_head: str = ""
-    comment_id: int | None = None
-    title: str = ""
-    suggestion: str = ""
-    preview: str = ""
-
-    def details_body(self) -> str:
-        """Render the problem, suggested fix, and latest evidence in GitHub Markdown."""
-        problem = read_only_prose(self.body)
-        sections = [f"**{read_only_prose(self.title)}**", f"**Problem**\n\n{problem}"] if self.title else [problem]
-        if self.suggestion:
-            sections.append(f"**Suggested fix**\n\n{read_only_prose(self.suggestion)}")
-        if self.preview:
-            # A Markdown file can itself contain code fences.
-            longest = max((len(run) for run in re.findall(r"`+", self.preview)), default=0)
-            fence = "`" * max(3, longest + 1)
-            sections.append(f"{fence}diff\n{self.preview}\n{fence}")
-        sections.append(f"Rule: `{read_only_prose(self.rule)}`")
-
-        if self.status == "waived":
-            sections.append(
-                f"**Waived by @{self.waived_by}** at `{self.waived_head[:12]}`\n\n{read_only_prose(self.evidence)}"
-            )
-        elif self.evidence:
-            label = "Resolution" if self.status == "resolved" else "Latest evidence"
-            sections.append(f"**{label}**\n\n{read_only_prose(self.evidence)}")
-        return "\n\n".join(sections)
-
-    def inline_body(self, badge_root: str = "") -> str:
-        """Show the severity and current decision on the original inline comment."""
-        severity = f"![{self.severity}]({badge_root}/{self.severity.lower()}.svg)" if badge_root else self.severity
-        return (
-            f"<!-- ai-review-finding:{self.id} -->\n\n"
-            f"{severity} **{self.id}** · {self.status.capitalize()}\n\n"
-            f"{self.details_body()}"
-        )
+def command_feedback(repo, comment_id, level, title, detail, *, focus=None, summary_title=None, summary=None):
+    """Update the receipt on a command comment, retaining the command and planning reply."""
+    marker = "\n\n<!-- ai-review-receipt -->\n"
+    focus_marker = "\n\n<!-- ai-review-focus -->\n"
+    endpoint = f"{repo}/issues/comments/{comment_id}"
+    original, _, receipt = gh(endpoint)["body"].partition(marker)
+    focus_block = (
+        receipt.partition(focus_marker)[2]
+        if focus is None
+        else f"<details>\n<summary>Review focus</summary>\n\n{focus}\n</details>"
+    )
+    if summary is not None:
+        sections = [f"---\n**AI Review · {title}** · {detail}"]
+        if focus_block:
+            sections.append(focus_block)
+        sections.append(f"<details>\n<summary>{summary_title}</summary>\n\n{summary}\n</details>")
+        body = original + marker + "\n\n".join(sections)
+    else:
+        alert = f"---\n> [!{level}]\n> **AI Review · {title}**\n>\n> {detail}"
+        body = original + marker + alert + (focus_marker + focus_block if focus_block else "")
+    return gh(endpoint, "--method", "PATCH", payload={"body": body})
 
 
-@dataclass
-class State:
-    """Represent the review progress and findings saved in the summary comment."""
+def reply_to_finding(repo, pr, finding, body):
+    return gh(f"{repo}/pulls/{pr}/comments/{finding['comment_id']}/replies", payload={"body": body})
 
-    # A published "reviewing" result can still have blockers. Live agent activity is rendered separately.
-    status: str = "idle"
-    base: str = ""
-    head: str = ""
-    round: int = 0
-    total: int = 0
-    session_run_id: str = ""
-    coverage_complete: bool = False
-    requires_human: bool = False
-    message: str = ""
-    last_review: dict | None = None
-    findings: list[Finding] = field(default_factory=list)
 
-    @classmethod
-    def from_dict(cls, data: dict) -> State:
-        """Restore the saved review state and its finding records."""
-        fields = {**data, "findings": [Finding(**f) for f in data["findings"]]}
-        old_summary = fields.pop("incomplete_review_summary", "")
-        state = cls(**fields)
-        if "last_review" in data:
-            return state
+# --- 2. State, summary board and gate ---
 
-        # Older comments saved prose but no reviewed merge base or separate task list.
-        if not old_summary and state.status in ("passed", "reviewing", "waiting-human"):
-            waiver_notice = re.fullmatch(
-                r"@\S+ waived \d+ finding\(s\) (?:for this commit|at commit `[^`]+`)\.", state.message
-            )
-            if not waiver_notice:
-                old_summary = state.message
-        if old_summary:
-            state.last_review = {"summary": old_summary}
-            if state.message == old_summary:
-                state.message = ""
-        return state
 
-    def decide(self):
-        """Choose passed, reviewing or waiting-human from the current review state."""
-        if (
-            self.coverage_complete
-            and not self.requires_human
-            and not any(f.status == "open" and f.severity == "MUST-FIX" for f in self.findings)
-        ):
-            self.status = "passed"
-        elif self.requires_human or self.round >= MAX_ROUNDS_PER_HEAD or self.total >= MAX_TOTAL_ROUNDS:
-            self.status = "waiting-human"
+def empty_state():
+    return {
+        "head": "",
+        "round_total": 0,
+        "budget_used": 0,
+        "findings": [],
+        "round_history": [],
+        "last_review": None,
+    }
+
+
+def review_passed(state):
+    return not any(f["severity"] == "MUST-FIX" and f["status"] == "open" for f in state["findings"])
+
+
+def badge(severity):
+    url = f"{project_url()}/raw/{os.environ['GITHUB_SHA']}/.github/agent-review/badges/{severity.lower()}.svg"
+    return f"![{severity}]({url})"
+
+
+def load_state(repo, pr, bot_id):
+    """Read the latest summary board and startup guide for this PR."""
+    state = empty_state()
+    guide_id = None
+    summary_id = None
+    for comment in comments(repo, "issues", pr):
+        if (comment["user"] or {}).get("id") != bot_id:
+            continue
+        body = comment["body"]
+        if body.startswith(GUIDE_MARKER):
+            guide_id = comment["id"]
+        elif body.startswith(SUMMARY_MARKER):
+            data = body.rsplit(STATE_DATA_MARKER, 1)[1].removesuffix("\n-->")
+            state = empty_state() | json.loads(data)
+            summary_id = comment["id"]
+    if guide_id is not None:
+        state["guide_id"] = guide_id
+    return summary_id, state
+
+
+def summary_banner(repo, summary_id, level, message):
+    """Change the banner above the existing board, preserving its published state."""
+    endpoint = f"{repo}/issues/comments/{summary_id}"
+    _, heading, content = gh(endpoint)["body"].partition("## 🤖 AI review")
+    body = f"{SUMMARY_MARKER}\n\n> [!{level}]\n> {message}\n\n{heading}{content}"
+    gh(endpoint, "--method", "PATCH", payload={"body": body})
+
+
+def save_summary(repo, pr, state, summary_id, *, artifact=None):
+    """Render all finding states on one board with the persisted state block."""
+    by_id = {f["id"]: f for f in state["findings"]}
+    pr_url = f"{project_url()}/pull/{pr}"
+
+    def link(fid):
+        url = by_id[fid].get("url")
+        return f"[{fid}]({url})" if url else fid
+
+    status = "Review passed" if review_passed(state) else "Changes needed"
+    last = state["last_review"] or {}
+    elapsed = f" · {last['elapsed']}s" if "elapsed" in last else ""
+    lines = [
+        f"## 🤖 AI review · {status}",
+        "",
+        f"Round {state['round_total']} (quota {state['budget_used']}/{MAX_ROUNDS}) · Head `{state['head'][:12]}`"
+        f"{elapsed} · [View run]({actions_run_url()})",
+        "",
+    ]
+    if by_id:
+        lines.extend(["| Severity | Open | Resolved | Waived |", "| --- | ---: | ---: | ---: |"])
+        for severity in SEVERITIES:
+            counts = Counter(f["status"] for f in by_id.values() if f["severity"] == severity)
+            lines.append(f"| {badge(severity)} | {counts['open']} | {counts['resolved']} | {counts['waived']} |")
+
+    for kind in ("open", "resolved", "waived"):
+        group = [f for f in by_id.values() if f["status"] == kind]
+        if not group:
+            continue
+        heading = f"{kind.title()} Findings ({len(group)})"
+        if kind == "open":
+            lines.extend(["", f"### {heading}", ""])
         else:
-            self.status = "reviewing"
-
-    def published_outcomes(self, blocking: int) -> list[tuple[str, str, str]]:
-        """Describe the published result and any decisions or limits that still apply."""
-        if self.status == "stopped":
-            return [("🛑", "Review stopped", "")]
-        if self.status == "discarded":
-            return [("🔄", "Review discarded", "PR changed during review")]
-        if self.status == "passed":
-            return [("✅", "Review passed", "No blocking findings")]
-        if self.status == "idle":
-            return [("⏳", "Awaiting review", "")]
-
-        outcomes = []
-        if self.status == "waiting-human":
-            limits = []
-            if self.round >= MAX_ROUNDS_PER_HEAD:
-                limits.append(f"Commit {self.round}/{MAX_ROUNDS_PER_HEAD}")
-            if self.total >= MAX_TOTAL_ROUNDS:
-                limits.append(f"Session {self.total}/{MAX_TOTAL_ROUNDS}")
-            if limits:
-                outcomes.append(("⚠️", "Round limit reached", " · ".join(limits)))
-        if self.requires_human:
-            outcomes.append(("👤", "Maintainer review required", ""))
-        if blocking:
-            noun = "finding" if blocking == 1 else "findings"
-            outcomes.append(("❌", "Changes required", f"{blocking} open MUST-FIX {noun}"))
-        if self.coverage_complete:
-            outcomes.append(("✅", "Static review complete", ""))
-        else:
-            outcomes.append(("⏳", "Review incomplete", ""))
-        return outcomes
-
-    @staticmethod
-    def render_finding_group(title: str, findings: list[Finding], pr_url: str) -> str:
-        """Link to inline findings and include full details for findings without a thread."""
-        heading = f"<details>\n<summary>{title}</summary>"
-        if not findings:
-            return f"{heading}\n\nNo open findings.\n\n</details>"
-
-        status = findings[0].status
-        columns = ["ID", "Location"]
-        if status != "open":
-            columns += ["Severity", "Resolution" if status == "resolved" else "Waiver"]
-        rows = ["| " + " | ".join(columns) + " |", "| " + " | ".join("---" for _ in columns) + " |"]
-        details = []
-        for f in findings:
-            location = f"{f.path}:{f.line}" if f.line is not None else f.path
-            identity = f"[{f.id}]({pr_url}#discussion_r{f.comment_id})" if f.comment_id else f.id
-            cells = [identity, f"`{location}`"]
-            if status == "resolved":
-                cells += [f.severity, f.evidence]
-            elif status == "waived":
-                cells += [f.severity, f"@{f.waived_by} at `{f.waived_head[:12]}` · {f.evidence}"]
-            rows.append("| " + " | ".join(" ".join(cell.splitlines()).replace("|", "\\|") for cell in cells) + " |")
-            if not f.comment_id:
-                details.append(
-                    f"<details>\n<summary>{f.id} · Full finding</summary>\n\n{f.details_body()}\n\n</details>"
+            lines.extend(["", "<details>", f"<summary>{heading}</summary>", ""])
+        columns = ["ID", "Severity", "Title", "Location"]
+        if kind != "open":
+            columns.append("Round" if kind == "resolved" else "Waived by")
+        lines.extend(["| " + " | ".join(columns) + " |", "| " + " | ".join(["---"] * len(columns)) + " |"])
+        for f in group:
+            location = f["path"]
+            if f.get("line") and f.get("anchor_kind") != "file":
+                location += f":{f['line']}"
+            cells = [link(f["id"]), badge(f["severity"]), f.get("title") or f["rule"], f"`{location}`"]
+            if kind == "resolved":
+                cells.append(
+                    next((r["label"] for r in reversed(state["round_history"]) if f["id"] in r["resolved"]), "—")
                 )
-        return "\n\n".join([heading, "\n".join(rows), *details, "</details>"])
-
-    def visible_summary(self, pr_url: str, *, activity: str = "") -> str:
-        """Show the current activity and the last published result in the summary."""
-        if activity and self.status == "idle" and not self.last_review:
-            return f"{SUMMARY_TITLE} · {activity}"
-
-        statuses = ("open", "resolved", "waived")
-        groups = {severity: {status: [] for status in statuses} for severity in SEVERITIES}
-        for finding in self.findings:
-            groups[finding.severity][finding.status].append(finding)
-
-        (icon, status, detail), *other_outcomes = self.published_outcomes(len(groups["MUST-FIX"]["open"]))
-        if activity:
-            lines = [
-                f"{SUMMARY_TITLE} · {activity}",
-                f"**Last published result** · {format_status(icon, status, detail)}",
+            elif kind == "waived":
+                cells.append(f"`{f['waived_by']}`")
+            lines.append("| " + " | ".join(c.replace("|", r"\|").replace("\n", " ") for c in cells) + " |")
+        if kind != "open":
+            lines.extend(["", "</details>"])
+    if history := state["round_history"]:
+        lines.extend(
+            [
+                "",
+                "<details>",
+                f"<summary>Round History ({len(history)})</summary>",
+                "",
+                "| Round | New | Resolved | Waived | Reopened | Open |",
+                "| --- | --- | --- | --- | --- | ---: |",
             ]
-        else:
-            lines = [f"{SUMMARY_TITLE} · {format_status(icon, status)}"]
-            if detail:
-                lines.append(detail)
-        rounds = f"Round {self.round}/{MAX_ROUNDS_PER_HEAD} · Total rounds {self.total}/{MAX_TOTAL_ROUNDS}"
-        lines.append(f"Commit `{self.head[:12]}` · {rounds}" if self.head else rounds)
-        lines.extend(format_status(*outcome) for outcome in other_outcomes)
-        if self.message:
-            lines.append(self.message)
-
-        repo_url = pr_url.rpartition("/pull/")[0]
-        severity_icons = {"MUST-FIX": "🔴", "SHOULD-FIX": "🟤", "NIT": "⚪"}
-        counts = ["| Severity | Open | Resolved | Waived |", "| --- | ---: | ---: | ---: |"]
-        for severity, group in groups.items():
-            cells = " | ".join(str(len(group[status])) for status in statuses)
-            counts.append(f"| {severity_icons[severity]} {severity} | {cells} |")
-        totals = [sum(len(group[s]) for group in groups.values()) for s in statuses]
-        counts.append(f"| **Total ({len(self.findings)})** | " + " | ".join(str(n) for n in totals) + " |")
-        lines.append("\n".join(counts))
-
-        for severity, group in groups.items():
-            findings = group["open"]
-            title = f"{severity_icons[severity]} {severity} · {len(findings)} open"
-            lines.append(self.render_finding_group(title, findings, pr_url))
-        for status in ("resolved", "waived"):
-            if findings := [f for f in self.findings if f.status == status]:
-                lines.append(self.render_finding_group(f"{status.title()} · {len(findings)}", findings, pr_url))
-
-        if self.last_review:
-            if work := self.last_review.get("unfinished_work"):
-                tasks = "\n".join(f"- {item}" for item in work)
-                lines.append(f"<details>\n<summary>Unfinished work · {len(work)}</summary>\n\n{tasks}\n\n</details>")
-            title = "Last published review"
-            if "head" in self.last_review:
-                title += f" · {self.last_review['head'][:12]}"
-            lines.append(f"<details>\n<summary>{title}</summary>\n\n{self.last_review['summary']}\n\n</details>")
-        lines.append("Human review is still required.")
-        lines.append(
-            "**Review commands**\n\n"
-            f"[Allowlisted users only]({repo_url}/blob/main/.github/agent-review/allowlist.txt) · "
-            "Post a new top-level PR comment.\n\n"
-            "- `/ai-review` — Request another review of the current PR.\n"
-            "- `/ai-review F001 F002 fixed in this commit` — Include notes about findings. "
-            "The whole PR stays in scope.\n"
-            "- `/ai-review-waive F001 reason` — Waive an open finding by ID and explain why.\n"
-            "- `/ai-review-stop` — Stop AI review for this PR and remove its review labels."
         )
-        return "\n\n".join(lines)
+        for row in history:
+            cells = [f"[{row['label']}]({row['comment_url']})"]
+            for change in ("new", "resolved", "waived", "reopened"):
+                cells.append(", ".join(link(fid) for fid in row[change]) or "—")
+            lines.append("| " + " | ".join([*cells, str(row["open"])]) + " |")
+        lines.extend(["", "</details>"])
+    if state.get("guide_id"):
+        lines.extend(["", f"<sub>[AI Review guide]({pr_url}#issuecomment-{state['guide_id']})</sub>"])
+    data = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+    data = data.replace("<", "\\u003c").replace(">", "\\u003e")
+    body = f"{SUMMARY_MARKER}\n\n" + "\n".join(lines) + f"{STATE_DATA_MARKER}{data}\n-->"
+    if summary_id is None:
+        comment = gh(f"{repo}/issues/{pr}/comments", payload={"body": body})
+    else:
+        comment = gh(f"{repo}/issues/comments/{summary_id}", "--method", "PATCH", payload={"body": body})
+    if artifact:
+        dump_json(artifact, comment)
+    return comment["id"]
 
-    def render_summary(self, pr_url: str = "") -> str:
-        """Render the published summary with its saved review state."""
-        return self.attach_state(self.visible_summary(pr_url))
 
-    def attach_state(self, visible: str) -> str:
-        """Attach the saved review state to the visible GitHub comment."""
-        # Model text cannot terminate or replace the final machine-owned block.
-        data = json.dumps(asdict(self), ensure_ascii=True).replace("<", "\\u003c").replace(">", "\\u003e")
-        return f"{STATE_MARKER}\n\n{visible}{STATE_DATA_MARKER}{data}\n-->"
+def round_changes(state, before, label, comment_url):
+    """Append one row to the round history table."""
+    row = {
+        "label": label,
+        "comment_url": comment_url,
+        "new": [],
+        "resolved": [],
+        "waived": [],
+        "reopened": [],
+        "open": 0,
+    }
+    for f in state["findings"]:
+        fid, status = f["id"], f["status"]
+        if fid not in before:
+            row["new"].append(fid)
+        elif status != before[fid]:
+            row["reopened" if status == "open" else status].append(fid)
+        row["open"] += status == "open"
+    state["round_history"].append(row)
 
 
-# --- Review result processing ---
+def publish_gate(repo, pr, state):
+    """Apply the pass label and commit status for the reviewed head."""
+    if review_passed(state):
+        gh(f"{repo}/issues/{pr}/labels", payload={"labels": [AI_REVIEW_PASSED_LABEL]})
+        commit_status(repo, state["head"], "success")
+    else:
+        commit_status(repo, state["head"], "failure")
 
 
-def parse_result(output: str, findings: list[Finding]) -> dict:
-    """Parse and validate model findings and updates before publication."""
-    result = json.loads(output)
-    if not isinstance(result, dict):
-        raise ValueError("Expected a JSON object")
-    for key in ("coverage_complete", "requires_human"):
-        if type(result.get(key)) is not bool:
-            raise ValueError(f"{key} must be a boolean")
-    if not isinstance(result.get("summary"), str):
-        raise ValueError("summary must be a string")
-    work = result.get("unfinished_work")
-    if not isinstance(work, list) or not all(isinstance(item, str) and item.strip() for item in work):
-        raise ValueError("unfinished_work must be an array of nonempty strings")
-    if result["coverage_complete"] != (work == []):
-        raise ValueError("coverage_complete must be true exactly when unfinished_work is empty")
-    if not isinstance(result.get("findings"), list) or not isinstance(result.get("updates"), list):
-        raise ValueError("findings and updates must be arrays")
+# --- 3. Authorize events and handle lightweight actions ---
 
-    for finding in result["findings"]:
-        if not isinstance(finding, dict) or not all(
-            isinstance(finding.get(key), str) and finding[key].strip() for key in ("path", "rule", "title", "body")
+
+def waive_findings(repo, pr, current_head, comment_url, state, summary_id, selector, reason, actor):
+    """Waive matching open findings, resolve their threads and update the board; gate only the reviewed head."""
+    selected = [f for f in state["findings"] if f["status"] == "open" and selector in ("all", f["id"])]
+    if not summary_id or not selected:
+        return False
+    before = {f["id"]: f["status"] for f in state["findings"]}
+    for f in selected:
+        reply_to_finding(repo, pr, f, f"**Waived by `{actor}`**\n\n{reason}")
+        review_mutation("resolveReviewThread", "thread { id }", threadId=f["thread_id"])
+        f.update(status="waived", evidence=reason, waived_by=actor)
+    round_changes(state, before, f"After R{state['round_total']} (manual)", comment_url)
+    save_summary(repo, pr, state, summary_id)
+    if current_head == state["head"]:
+        publish_gate(repo, pr, state)
+    return True
+
+
+def clean_review_comments(repo, pr, labels, bot_id):
+    """Delete all AI review issue comments and review threads on this PR."""
+    issue_count = 0
+    for comment in comments(repo, "issues", pr):
+        if (comment["user"] or {}).get("id") == bot_id and comment["body"].startswith(MARKER_PREFIX):
+            gh(f"{repo}/issues/comments/{comment['id']}", "--method", "DELETE")
+            issue_count += 1
+
+    pull_comments = comments(repo, "pulls", pr)
+    ai_roots = {
+        comment["id"]
+        for comment in pull_comments
+        if (comment["user"] or {}).get("id") == bot_id and comment["body"].startswith(FINDING_MARKER)
+    }
+    replies = [c for c in pull_comments if c.get("in_reply_to_id") in ai_roots]
+    roots = [c for c in pull_comments if c["id"] in ai_roots]
+    for comment in [*replies, *roots]:
+        gh(f"{repo}/pulls/comments/{comment['id']}", "--method", "DELETE")
+    remove_labels(repo, pr, labels, AI_REVIEW_PASSED_LABEL)
+    return issue_count, len(replies) + len(roots)
+
+
+def authorize(repo, event, workspace):
+    """Authorize events, complete lightweight actions immediately, and queue AI review runs."""
+    actor = event["sender"]["login"]
+    comment = event.get("comment")
+    argument = ""
+    if comment:
+        pr = event["issue"]["number"]
+        parts = comment["body"].strip().split(maxsplit=1)
+        command = parts[0]
+        if event["sender"]["type"] == "Bot" or command not in (
+            "/ai-review",
+            "/ai-review-waive",
+            "/ai-review-restart",
+            "/ai-review-clean",
         ):
-            raise ValueError("Finding requires path, rule, title and body")
-        if not isinstance(finding.get("suggestion"), str):
-            raise ValueError("Finding suggestion must be a string")
-        if finding.get("severity") not in SEVERITIES:
-            raise ValueError("Unknown finding severity")
-        if "line" not in finding or not (
-            finding["line"] is None or type(finding["line"]) is int and finding["line"] > 0
+            return
+        argument = parts[1].strip() if len(parts) == 2 else ""
+    else:
+        pr = event["pull_request"]["number"]
+        command = event["action"]
+
+    pull = gh(f"{repo}/pulls/{pr}")
+    if pull["state"] != "open":
+        return
+    labels = {label["name"] for label in pull["labels"]}
+    enabled = AI_REVIEW_LABEL in labels
+    if command == "synchronize":
+        remove_labels(repo, pr, labels, AI_REVIEW_PASSED_LABEL)
+        return
+    if command == "unlabeled":
+        if not enabled:
+            remove_labels(repo, pr, labels, AI_REVIEW_PASSED_LABEL)
+            commit_status(repo, pull["head"]["sha"], "error")
+        return
+
+    listed = actor in parse_allowlist((workspace / ".github/agent-review/allowlist.txt").read_text())
+    if command == "labeled":
+        if not enabled:
+            return
+        if not listed:
+            remove_labels(repo, pr, labels, AI_REVIEW_LABEL)
+            gh(
+                f"{repo}/issues/{pr}/comments",
+                payload={
+                    "body": f"{NOTICE_MARKER}\n> [!WARNING]\n> Only an allowlisted operator can enable AI review."
+                },
+            )
+            return
+        bot_id = gh("user")["id"]
+        summary_id, state = load_state(repo, pr, bot_id)
+        if summary_id:
+            state["budget_used"] = 0
+            save_summary(repo, pr, state, summary_id)
+            return
+        allowlist_url = f"{project_url()}/blob/{os.environ['GITHUB_SHA']}/.github/agent-review/allowlist.txt"
+        guide = (
+            f"{GUIDE_MARKER}\n"
+            "> [!NOTE]\n"
+            f"> **AI Review started** for @{pull['user']['login']} (enabled by `{actor}`)"
+            f" · [View run]({actions_run_url()})\n\n"
+            "<details>\n"
+            "<summary>How to use AI Review</summary>\n\n"
+            "**Quick workflow**\n\n"
+            "1. **Round 1 runs automatically** and posts each finding as an inline thread.\n"
+            "2. **Push fixes or reply in a thread** if you disagree or want to add context.\n"
+            "3. **Comment `/ai-review`** to run the next round (pushing commits alone won't trigger a review).\n\n"
+            "**Commands**\n\n"
+            "| Command | What it does | Who |\n"
+            "| --- | --- | --- |\n"
+            "| `/ai-review` *(optional `<focus>`)* | **Run the next round.** `<focus>` is optional — "
+            "add a note to focus on a file or question (e.g. `/ai-review check error handling`). "
+            "| Author / Allowlist |\n"
+            "| `/ai-review-waive <ID> <reason>` | **Waive open finding(s)** (use `all` for all); "
+            "**reason is required** (e.g. `/ai-review-waive F001 intentional`). | Author / Allowlist |\n"
+            "| `/ai-review-restart` *(optional `<focus>`)* | **Start over from Round 1**, "
+            "ignoring prior rounds. | Allowlist only |\n"
+            "| `/ai-review-clean` | **Delete all AI review comments** and reset state on this PR. "
+            "| Allowlist only |\n\n"
+            f"- **Allowlist:** See [allowlisted operators]({allowlist_url}).\n"
+            "- **Round quota:** Re-applying `ai-review` resets the quota without running a new round.\n"
+            "</details>"
+        )
+        guide_id = gh(f"{repo}/issues/{pr}/comments", payload={"body": guide})["id"]
+        return {"pr": pr, "command": command, "argument": "", "actor": actor, "guide_id": guide_id}
+
+    if command == "/ai-review-clean":
+        if not listed:
+            command_feedback(
+                repo,
+                comment["id"],
+                "CAUTION",
+                "Permission denied",
+                "Only an allowlisted operator can use this command.",
+            )
+            return
+        bot_id = gh("user")["id"]
+        issue_count, review_count = clean_review_comments(repo, pr, labels, bot_id)
+        command_feedback(
+            repo,
+            comment["id"],
+            "TIP",
+            "Cleaned",
+            f"Removed {issue_count} issue comment(s) and {review_count} review comment(s).",
+        )
+        return
+
+    if command == "/ai-review-restart" and not listed:
+        command_feedback(
+            repo, comment["id"], "CAUTION", "Permission denied", "Only an allowlisted operator can use this command."
+        )
+        return
+    if not listed and actor != pull["user"]["login"]:
+        command_feedback(
+            repo,
+            comment["id"],
+            "CAUTION",
+            "Permission denied",
+            "Only the PR author or an allowlisted operator can use this command.",
+        )
+        return
+    if not enabled:
+        command_feedback(
+            repo, comment["id"], "WARNING", "Not enabled", "Ask an allowlisted operator to apply the `ai-review` label."
+        )
+        return
+
+    if command == "/ai-review-waive":
+        selector, _, reason = argument.partition(" ")
+        reason = reason.strip()
+        if not reason:
+            command_feedback(
+                repo, comment["id"], "WARNING", "Waiver rejected", "Provide a finding ID or `all` and a reason."
+            )
+            return
+        bot_id = gh("user")["id"]
+        summary_id, state = load_state(repo, pr, bot_id)
+        if waive_findings(
+            repo, pr, pull["head"]["sha"], comment["html_url"], state, summary_id, selector, reason, actor
         ):
-            raise ValueError("Finding line must be a positive integer or null")
+            command_feedback(
+                repo,
+                comment["id"],
+                "TIP",
+                f"Waiver applied to `{selector}`",
+                f"[View summary]({project_url()}/pull/{pr}#issuecomment-{summary_id})",
+            )
+        else:
+            command_feedback(repo, comment["id"], "WARNING", "Waiver rejected", "No matching open finding to waive.")
+        return
 
-    known = {f.id: f for f in findings}
-    seen = set()
-    for update in result["updates"]:
-        if not isinstance(update, dict) or not all(isinstance(update.get(key), str) for key in ("id", "evidence")):
-            raise ValueError("Update requires id and evidence")
+    if command == "/ai-review-restart":
+        title = "Queued (restart)"
+    else:
+        title = "Queued (with focus note)" if argument else "Queued"
+    command_feedback(
+        repo,
+        comment["id"],
+        "NOTE",
+        title,
+        f"Current head `{pull['head']['sha'][:12]}` · [View run]({actions_run_url()})",
+    )
+    return {
+        "pr": pr,
+        "command": command,
+        "argument": argument,
+        "actor": actor,
+        "comment_id": comment["id"],
+        "comment_url": comment["html_url"],
+    }
 
-        identity = update["id"]
-        if identity not in known or identity in seen:
-            raise ValueError("Unknown or repeated finding ID")
-        if known[identity].status == "waived" or update.get("status") not in ("open", "resolved"):
-            raise ValueError("Model cannot change waivers or invent finding states")
-        if "severity" in update and update["severity"] not in SEVERITIES:
-            raise ValueError("Unknown update severity")
-        if not update["evidence"].strip():
-            raise ValueError("Finding updates require evidence")
-        seen.add(identity)
 
+# --- 4. Collect thread interactions and freeze PR source context ---
+
+
+def collect_interactions(repo, pr, state, bot_id, operator_note=None):
+    """Collect each finding's full thread conversation and human replies after the bot's last reply."""
+    findings = {f["id"]: {**f, "thread": [], "pending_comments": []} for f in state["findings"]}
+    if findings:
+        roots = {f["comment_id"]: f["id"] for f in findings.values() if f.get("comment_id")}
+        by_finding = {fid: [] for fid in findings}
+        for comment in sorted(comments(repo, "pulls", pr), key=lambda c: c["id"]):
+            user = comment["user"]
+            fid = roots.get(comment.get("in_reply_to_id"))
+            if not fid or not user or (user["type"] == "Bot" and user["id"] != bot_id):
+                continue
+            is_bot = user["id"] == bot_id
+            by_finding[fid].append(
+                {
+                    "key": f"review:{comment['id']}",
+                    "id": comment["id"],
+                    "role": "bot" if is_bot else "human",
+                    "author": user["login"],
+                    "body": comment["body"],
+                    "url": comment["html_url"],
+                    "created_at": comment["created_at"],
+                }
+            )
+        for fid, thread in by_finding.items():
+            findings[fid]["thread"] = thread
+            last_bot = max((i for i, item in enumerate(thread) if item["role"] == "bot"), default=-1)
+            findings[fid]["pending_comments"] = [item for item in thread[last_bot + 1 :] if item["role"] == "human"]
+    return {
+        "round": state["round_total"] + 1,
+        "operator_note": operator_note,
+        "last_published_review": state["last_review"] or {},
+        "findings": list(findings.values()),
+        "required_finding_ids": [f["id"] for f in findings.values() if f["pending_comments"]],
+    }
+
+
+def matching_domains(registry, paths):
+    """Select the checklists whose path patterns apply to these files."""
+    return [
+        domain["name"]
+        for domain in registry
+        if any(fnmatch.fnmatchcase(path, pattern) for path in paths for pattern in domain["paths"])
+    ]
+
+
+def changed_files(repo, old, new, *paths):
+    """Read both names of a rename directly from Git's NUL-delimited records."""
+    args = ["git", "-C", repo, "--literal-pathspecs", "diff", "--no-ext-diff", *DIFF_OPTIONS]
+    args.extend(["--name-status", "-z", old, new, "--", *paths])
+    fields = iter(os.fsdecode(subprocess.check_output(args)).split("\0")[:-1])
+    files = []
+    for status in fields:
+        path = next(fields)
+        if status.startswith(("R", "C")):
+            files.append({"status": status, "old_path": path, "path": next(fields)})
+        else:
+            files.append({"status": status, "path": path})
+    return files
+
+
+def python_symbols(repo, parser, entry, old, new, gaps):
+    """Locate changed Python definitions on the old and new sides of this file's patch."""
+    path = entry["path"]
+    old_path = entry.get("old_path", path)
+    status = entry["status"]
+    revisions = [f"{old}:{old_path}", f"{new}:{path}"]
+    if status in ("A", "D"):
+        revisions = ["--no-renames", old, new, "--", path]
+    cmd = ["git", "-C", repo, "--literal-pathspecs"]
+    patch = subprocess.check_output([*cmd, "diff", "--no-textconv", "--no-ext-diff", "-U0", *revisions])
+    hunks = re.findall(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", patch, re.M)
+    scopes = {"old": [], "new": []}
+
+    def visit(node, parents, spans, found):
+        start, end = node.start_point.row + 1, node.end_point.row + 1
+        matching = [(line, count) for line, count in spans if line <= end and line + max(1, count) > start]
+        if not matching:
+            return
+        definition = node.child_by_field_name("definition") if node.type == "decorated_definition" else node
+        if definition is None:
+            return
+        if definition.type in ("class_definition", "function_definition"):
+            name = definition.child_by_field_name("name")
+            if name and not name.is_missing:
+                parents = (*parents, name.text.decode(errors="replace"))
+                anchor_only = all(count == 0 for _, count in matching)
+                found.append(({"name": ".".join(parents), "start": start, "end": end}, anchor_only))
+        for child in definition.named_children:
+            visit(child, parents, spans, found)
+
+    for side, ref, name, offset in (("old", old, old_path, 0), ("new", new, path, 2)):
+        if not name.endswith(".py") or (side == "old" and status == "A") or (side == "new" and status == "D"):
+            continue
+        source = subprocess.check_output([*cmd, "cat-file", "blob", f"{ref}:{name}"])
+        root = parser.parse(source).root_node
+        if root.has_error:
+            gaps.append(f"Incomplete Python syntax tree at {ref}:{name}")
+        spans = [(int(h[offset]), int(h[offset + 1] or b"1")) for h in hunks]
+        visit(root, (), spans, scopes[side])
+
+    result = {"path": path}
+    for side, other in (("old", "new"), ("new", "old")):
+        touched = {scope["name"] for scope, anchor_only in scopes[other] if not anchor_only}
+        result[side + "_symbols"] = [
+            scope for scope, anchor_only in scopes[side] if not anchor_only or scope["name"] in touched
+        ]
     return result
 
 
-def replacement_preview(workspace: Path, finding: Finding, replacement: dict) -> str:
-    """Compare a proposed local replacement with the lines in the reviewed Git blob."""
-    if not isinstance(replacement, dict) or not isinstance(replacement.get("code"), str):
-        return ""
-    start = replacement.get("start_line")
-    end = finding.line
-    if end is None or type(start) is not int or not 1 <= start <= end:
-        return ""
-
-    # A finding can point outside the new tree (for example, to a deleted file).
-    source = subprocess.run(
-        ["git", "-C", str(workspace), "cat-file", "blob", f"{finding.head}:{finding.path}"], capture_output=True
-    )
-    if source.returncode:
-        return ""
-    lines = source.stdout.splitlines()
-    if end > len(lines):
-        return ""
-    try:
-        before = [line.decode() for line in lines[start - 1 : end]]
-    except UnicodeDecodeError:
-        return ""  # A binary file has no text preview.
-    after = replacement["code"].splitlines()
-    diff = difflib.unified_diff(before, after, n=max(len(before), len(after)), lineterm="")
-    return "\n".join(list(diff)[3:])  # Skip the file and hunk headers.
+def write_structural_diff(repo, old, new, destination):
+    """Write the Difftastic structural view for this revision pair."""
+    cmd = ["git", "-C", repo, "-c", "diff.external=difft --color=never --display=inline --"]
+    with destination.open("wb") as stream:
+        subprocess.run([*cmd, "diff", "--ext-diff", *DIFF_OPTIONS, old, new], stdout=stream, check=True)
 
 
-def merge_findings(state: State, result: dict, workspace: Path) -> list[Finding]:
-    """Update the finding list and return newly added records for inline comments."""
-    known = {f.id: f for f in state.findings}
-    created = []
-    for new in result["findings"]:
-        # Waived IDs are archived. An independent report can start a new thread at the same line.
-        existing = next(
-            (
-                f
-                for f in state.findings
-                if f.status != "waived"
-                and (f.path, f.line, f.rule, f.body) == (new["path"], new["line"], new["rule"], new["body"])
-            ),
-            None,
+def extract_python_symbols(repo, files, old, new, gaps):
+    """Index changed Python definitions for all Python entries in this diff."""
+    py_entries = [entry for entry in files if any(entry[k].endswith(".py") for k in ("path", "old_path") if k in entry)]
+    if not py_entries:
+        return []
+    import tree_sitter_python
+    from tree_sitter import Language, Parser
+
+    parser = Parser(Language(tree_sitter_python.language()))
+    return [python_symbols(repo, parser, entry, old, new, gaps) for entry in py_entries]
+
+
+def diff_artifacts(repo, context, name, old, new, registry, gaps):
+    """Save the authoritative patch, structural view, routed file list and Python scope index."""
+    directory = context / name
+    directory.mkdir()
+    cmd = ["git", "-C", repo]
+    with (directory / "raw.diff").open("wb") as stream:
+        subprocess.run(
+            [*cmd, "-c", "core.quotePath=false", "diff", "--dst-prefix=b/", "--no-ext-diff", *DIFF_OPTIONS, old, new],
+            stdout=stream,
+            check=True,
         )
-        if existing:
-            if existing.status == "resolved":
-                existing.status = "open"
-                existing.evidence = ""
-            existing.severity = min((existing.severity, new["severity"]), key=SEVERITIES.index)
-            continue
-
-        finding = Finding(
-            id=f"F{len(state.findings) + 1:03d}",
-            head=state.head,
-            **{key: new[key] for key in ("path", "line", "severity", "rule", "title", "body", "suggestion")},
-        )
-        if new.get("replacement") is not None:
-            finding.preview = replacement_preview(workspace, finding, new["replacement"])
-        state.findings.append(finding)
-        created.append(finding)
-
-    # An explicit update to an ID takes precedence over an exact repeat in findings.
-    for update in result["updates"]:
-        finding = known[update["id"]]
-        finding.status = update["status"]
-        finding.severity = update.get("severity", finding.severity)
-        finding.evidence = update["evidence"]
-
-    return created
+    write_structural_diff(repo, old, new, directory / "structural.diff")
+    files = changed_files(repo, old, new)
+    for entry in files:
+        paths = [entry[key] for key in ("path", "old_path") if key in entry]
+        entry["domains"] = matching_domains(registry, paths) or ["general"]
+    dump_json(directory / "symbols.json", extract_python_symbols(repo, files, old, new, gaps))
+    return {
+        "raw_diff": f"{name}/raw.diff",
+        "structural_diff": f"{name}/structural.diff",
+        "symbols": f"{name}/symbols.json",
+        "changed_files": files,
+    }
 
 
-# --- Prompt and agent execution ---
-
-
-def resolve_domains(domains_yaml: str, files: list[str]) -> list[dict]:
-    """Select review domains whose path patterns match the changed files."""
-    registry = yaml.safe_load(domains_yaml)
-    return [
-        domain
-        for domain in registry["domains"]
-        if any(fnmatch.fnmatch(path, pattern) for path in files for pattern in domain["paths"])
-    ]
-
-
-def quote_reference(text: str) -> str:
-    """Keep headings and blank lines in supplied text inside a Markdown block quote."""
-    return "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
-
-
-def render_template(template: str, values: dict) -> str:
-    """Fill template placeholders once, treating inserted content as data."""
-    return re.sub(r"\{\{(\w+)\}\}", lambda match: str(values[match.group(1)]), template)
-
-
-def build_prompt(workspace: Path, request: dict) -> str:
-    """Combine review rules, PR changes, prior findings and the user's comment."""
-    kb = workspace / ".github/agent-review"
-    mapping = []
-    for path in sorted(kb.rglob("*.md")):
-        if path.name in ("instructions.md", "README.md", "prompt_template.md"):
-            continue
-        ids = re.findall(r"^-\s+`([\w-]+#\w[\w-]*)`", path.read_text(), re.M)
-        mapping.append(f"- {path.relative_to(kb)}: {', '.join(ids)}")
-
-    previous_findings = []
-    waived_findings = []
-    for finding in request["state"]["findings"]:
-        if finding["status"] == "waived":
-            waived_findings.append(
-                {
-                    "id": finding["id"],
-                    "path": finding["path"],
-                    "line": finding["line"],
-                    "body": finding["body"],
-                    "reason": finding["evidence"],
-                }
-            )
-        else:
-            previous_findings.append({k: v for k, v in finding.items() if k not in ("title", "suggestion", "preview")})
-
-    last_review = request["state"]["last_review"]
-    snapshot = "No previous review on record."
-    summary = "None."
-    unfinished_work = "None."
-    if last_review:
-        summary = last_review["summary"]
-        if "merge_base" in last_review:
-            snapshot = (
-                f"Reviewed head: {last_review['head']}\nMerge base: {last_review['merge_base']}\n"
-                f"Coverage complete: {json.dumps(last_review['coverage_complete'])}"
-            )
-            unfinished_work = "\n".join(f"- {item}" for item in last_review["unfinished_work"]) or "None."
-        else:
-            snapshot = "Not recorded by the previous workflow."
-            unfinished_work = "Not recorded separately. See the previous review summary."
-
-    return render_template(
-        (kb / "prompt_template.md").read_text(),
-        {
-            "INSTRUCTIONS": (kb / "instructions.md").read_text(),
-            "TRUSTED_ROOT": workspace,
-            "KB_MAP": "\n".join(mapping),
-            "DOMAINS": ", ".join(request["domains"]) or "L1 only",
-            "PR_TITLE": request["title"],
-            "PR_BODY": quote_reference(request["body"]),
-            "BASE_SHA": request["state"]["base"],
-            "MERGE_BASE_SHA": request["merge_base"],
-            "HEAD_SHA": request["state"]["head"],
-            "VLLM_SHA": git(workspace / "vllm", "rev-parse", "HEAD").strip(),
-            "DIFF_STAT": request["diff_stat"],
-            "PREVIOUS_REVIEW_SNAPSHOT": quote_reference(snapshot),
-            "PREVIOUS_REVIEW_SUMMARY": quote_reference(summary),
-            "UNFINISHED_WORK": quote_reference(unfinished_work),
-            "FINDINGS": json.dumps(previous_findings),
-            "WAIVED_FINDINGS": json.dumps(waived_findings, ensure_ascii=False),
-            "REPLY": quote_reference(request["reply"]),
-        },
-    )
-
-
-def agent_patch(workspace: Path) -> list[dict]:
-    """Configure the review model and its trusted project context."""
-    provider = "ai-review-gateway"
-    model = os.environ["AI_REVIEW_MODEL"]
-
-    return [
-        {"id": "fs-sandbox", "config": {"cwd": str(workspace / "head")}},
-        {"id": "agent-instructions", "disabled": True},
-        {
-            "id": "skill-filesystem",
-            "config": {"includeDefaultRoots": False, "customSkillDirs": [str(workspace / ".agents/skills")]},
-        },
-        {"id": "tool-executor-native", "disabled": True},
-        {"id": "tool-executor-ptc", "disabled": False},
-        {"id": "tool-web", "disabled": True},
-        {
-            "insert": [
-                {
-                    "id": "time-context",
-                    "name": "@deepseek-ai/dsh-time-context",
-                    "config": {"timeZone": "UTC", "refreshIntervalMs": REVIEW_CLOCK_INTERVAL_MS},
-                }
-            ]
-        },
-        {"id": "agent-default-model", "config": {"provider": provider, "model": model, "reasoningEffort": "high"}},
-        {
-            "id": "llm-pi-ai",
-            "config": {
-                "providers": {
-                    provider: {
-                        "apiKeyEnv": "AI_REVIEW_KEY",
-                        "api": "openai-completions",
-                        "baseURL": os.environ["AI_REVIEW_API"],
-                        "compat": {"thinkingFormat": "deepseek", "supportsReasoningEffort": True},
-                        "models": [{"id": model, "reasoningEfforts": {"high": "high"}}],
-                    }
-                }
-            },
-        },
-    ]
-
-
-def run_agent(workspace: Path, request: dict) -> str:
-    """Run the agent with a time limit and redact secrets from its output."""
-    prompt = build_prompt(workspace, request)
-
-    with tempfile.TemporaryDirectory(prefix="ai-review-") as temporary:
-        home = Path(temporary)
-        patch_path = home / "patch.yml"
-        patch_path.write_text(yaml.safe_dump(agent_patch(workspace)))
-
-        command = shlex.split(os.environ["AI_REVIEW_DSH_CMD"])
-        command += ["--patch", str(patch_path), "-"]
-        env = {
-            "PATH": os.environ["PATH"],
-            "HOME": os.environ.get("HOME", "/tmp"),
-            # The Actions job container provides isolation for this process.
-            "DSH_PERMISSION_MODE": "danger-full-access",
-            "AI_REVIEW_KEY": os.environ["AI_REVIEW_KEY"],
-            "DEEPSEEK_API_KEY": "boot-gate-placeholder",
-        }
-
-        with subprocess.Popen(
-            command,
-            # Start the CLI from trusted files. Its session uses the PR worktree.
-            cwd=workspace,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        ) as process:
-            try:
-                output, _ = process.communicate(prompt, timeout=ROUND_TIMEOUT_SECONDS)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.communicate()
-                raise
-
-            if process.returncode:
-                raise subprocess.CalledProcessError(process.returncode, command)
-
-        for key in ("AI_REVIEW_KEY", "AI_REVIEW_API", "GH_TOKEN"):
-            if value := os.environ.get(key):
-                output = output.replace(value, "***REDACTED***")
-
-        return output
-
-
-# --- Review orchestration ---
-
-
-class Orchestrator:
-    """Coordinate PR permissions, review preparation and result publication."""
-
-    # --- Initialization and events ---
-
-    def __init__(self, workspace: Path, pr: int):
-        """Set the workspace and PR for this review."""
-        self.workspace = workspace
-        self.pr = pr
-        self.repo = "repos/:owner/:repo"
-        repository = os.environ.get("GITHUB_REPOSITORY")
-        self.badge_root = (
-            f"https://raw.githubusercontent.com/{repository}/main/.github/agent-review/badges" if repository else ""
-        )
-        self.summary_comment_id = None
-
-    @staticmethod
-    def event_command(event_name: str, event: dict) -> tuple[str, str]:
-        """Translate a GitHub event into a review command and its arguments."""
-        if event_name == "pull_request_target":
-            return {"labeled": "start", "unlabeled": "stop", "synchronize": "push"}[event["action"]], ""
-
-        parts = event["comment"]["body"].strip().split(maxsplit=1)
-        command = parts[0]
-        if command not in ("/ai-review", "/ai-review-stop", "/ai-review-waive"):
-            return "", ""
-        return command, parts[1] if len(parts) == 2 else ""
-
-    # --- Review requests ---
-
-    def authorize(self, event_name: str, event: dict) -> bool:
-        """Check permissions and handle immediate label changes before queuing."""
-        command, _ = self.event_command(event_name, event)
-        actor = event["sender"]["login"]
-        if not command or event_name == "issue_comment" and event["sender"]["type"] == "Bot":
-            return False
-
-        pull = self.pull()
-        if pull["state"] != "open":
-            if command != "push":
-                self.feedback(event, format_status("⚠️", "PR closed"))
-            return False
-
-        repo_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
-        # Pushes and label removals sync changes that already happened on GitHub.
-        if command == "start" or event_name == "issue_comment":
-            allowlist = (self.workspace / ".github/agent-review/allowlist.txt").read_text()
-            if actor not in parse_allowlist(allowlist):
-                detail = (
-                    f"[Pilot allowlist]({repo_url}/blob/main/.github/agent-review/allowlist.txt) required. "
-                    "Request access on [RFC #21451](https://github.com/vllm-project/vllm-ascend/issues/21451)."
-                )
-                if command == "start":
-                    self.remove_labels(pull, AI_REVIEW_LABEL)
-                    detail = "Label removed. " + detail
-                self.feedback(event, format_status("🔒", "Permission denied", detail))
-                return False
-
-        enabled = AI_REVIEW_LABEL in {label["name"] for label in pull["labels"]}
-        if command == "stop" and enabled:
-            return False
-        if command not in ("stop", "/ai-review-stop") and not enabled:
-            if command != "push":
-                self.feedback(
-                    event, format_status("⚠️", "Review not enabled", "Ask an allowlisted reviewer to add `ai-review`.")
-                )
-            return False
-
-        if command == "push":
-            if event["pull_request"]["head"]["sha"] == pull["head"]["sha"]:
-                self.remove_labels(pull, AI_REVIEW_PASSED_LABEL)
-            return False  # Pushes revoke the old pass but never request a review.
-
-        run_link = f"[View run]({actions_run_url()})"
-        if command in ("stop", "/ai-review-stop"):
-            self.remove_labels(pull, AI_REVIEW_LABEL, AI_REVIEW_PASSED_LABEL)
-            message = format_status(
-                "⏳", "Stop requested", f"{run_link} · To restart, wait for this run to finish and reapply `ai-review`."
-            )
-        elif command == "/ai-review-waive":
-            message = format_status("⏳", "Waiver requested", run_link)
-        else:
-            message = format_status("⏳", "Review requested", run_link)
-        self.feedback(event, message)
+def have_previous_commit(repo, sha):
+    """A previous head can be absent after a force push. Try fetching that exact object."""
+    cmd = ["git", "-C", repo]
+    if subprocess.run([*cmd, "cat-file", "-e", f"{sha}^{{commit}}"], stderr=subprocess.DEVNULL).returncode == 0:
         return True
+    return subprocess.run([*cmd, "fetch", "--no-tags", "origin", sha]).returncode == 0
 
-    def prepare(self, event_name: str, event: dict, run_id: str) -> dict | None:
-        """Handle queued commands or prepare a review of the current PR."""
-        command, argument = self.event_command(event_name, event)
-        actor = event["sender"]["login"]
 
-        # Recheck the queued request against the current PR and labels.
-        pull = self.pull()
-        if pull["state"] != "open":
-            self.feedback(event, format_status("⚠️", "PR closed"))
-            return None
+def required_review_paths(pr_files, round_files, changed_rule_files, doc_rule_changed):
+    """Select the minimum current PR paths to review. The preprocessor can assign additional paths."""
+    all_paths = sorted(entry["path"] for entry in pr_files)
+    if round_files is None:
+        return all_paths
+    rules = [path.removeprefix(".github/agent-review/") for path in changed_rule_files]
+    if any(rule == "domains.yaml" or rule.startswith(("L0/", "L1/", "prompts/")) for rule in rules):
+        return all_paths
 
-        enabled = AI_REVIEW_LABEL in {label["name"] for label in pull["labels"]}
-        stopping = command in ("stop", "/ai-review-stop")
-        if command == "stop" and enabled:
-            return None  # The label has already been reapplied to restart.
-        if not stopping and not enabled:
-            self.feedback(
-                event, format_status("⚠️", "Review not enabled", "Ask an allowlisted reviewer to add `ai-review`.")
-            )
-            return None
+    domains = {rule.split("/")[1] for rule in rules if rule.startswith("L2/")}
+    if doc_rule_changed:
+        domains.update(DOC_RULE_DIRS)
+    touched = {entry["path"] for entry in round_files}
+    touched.update(entry["old_path"] for entry in round_files if entry["status"].startswith("R"))
+    return sorted(
+        entry["path"]
+        for entry in pr_files
+        if entry["path"] in touched or entry.get("old_path") in touched or domains.intersection(entry["domains"])
+    )
 
-        # Restore the published state before handling a stop, restart or waiver.
-        self.state = self.load_state()
-        if stopping:
-            self.remove_labels(pull, AI_REVIEW_LABEL, AI_REVIEW_PASSED_LABEL)
-            if self.state.status == "stopped":
-                return None
 
-            self.state.status = "stopped"
-            self.state.coverage_complete = False
-            self.state.message = "Review stopped. An allowlisted reviewer may reapply the ai-review label to restart."
-            self.save_summary()
-            if self.state.head:
-                self.commit_status("error")
-            return None
+def collect_context(repo: Path, output: Path, sources: Path, pull: dict, state: dict, interactions: dict) -> dict:
+    """Freeze current source, compare the last published snapshot, then index the evidence for the agents."""
+    repo, output = repo.resolve(), output.resolve()
+    context = output / "context"
+    context.mkdir(parents=True)
+    dump_json(context / "interactions.json", interactions)
 
-        if command == "start":
-            if self.state.session_run_id != run_id:
-                self.state.round = self.state.total = 0
-                self.state.session_run_id = run_id
-        elif self.state.status == "stopped":
-            self.feedback(
-                event, format_status("🛑", "Review stopped", "Ask an allowlisted reviewer to reapply `ai-review`.")
-            )
-            return None
+    repo_base, pr_head = pull["base"]["sha"], pull["head"]["sha"]
+    git(repo, "fetch", "--no-tags", "origin", repo_base, pr_head)
+    pr_base = git(repo, "merge-base", repo_base, pr_head).strip()
+    git(repo, "worktree", "add", "--detach", str(sources / "head"), pr_head)
+    pin_file = "vllm-release-tag.commit" if pull["base"]["ref"].startswith("releases/") else "vllm-main-verified.commit"
+    upstream_sha = git(repo, "show", f"{pr_head}:.github/{pin_file}").strip()
+    if not re.fullmatch("[0-9a-f]{40}", upstream_sha):
+        upstream_sha = gh(f"repos/vllm-project/vllm/commits/{quote(upstream_sha, safe='')}")["sha"]
+    upstream = sources / "vllm"
+    git(sources, "init", "-q", str(upstream))
+    git(upstream, "fetch", "--depth=1", "https://github.com/vllm-project/vllm.git", upstream_sha)
+    git(upstream, "checkout", "--detach", "FETCH_HEAD")
 
-        if command == "/ai-review-waive":
-            message = self.waive(argument, actor, pull)
-            self.feedback(event, message)
-            return None
+    kb = context / "knowledge_base"
+    shutil.copytree(repo / ".github/agent-review", kb)
+    (kb / "context/AGENTS.md").write_text(git(repo, "show", "HEAD:AGENTS.md"))
+    registry = yaml.safe_load((kb / "domains.yaml").read_text())["domains"]
+    gaps = []
+    pr = diff_artifacts(repo, context, "pr", pr_base, pr_head, registry, gaps)
+    code = {"pr": pr, "round": None, "baseline": None}
+    current = {
+        "repo_base": repo_base,
+        "pr_base": pr_base,
+        "pr_head": pr_head,
+        "head_tree": git(repo, "rev-parse", f"{pr_head}^{{tree}}").strip(),
+        "upstream": upstream_sha,
+        "knowledge_base_revision": git(repo, "rev-parse", "HEAD").strip(),
+        "doc_rule_revision": DOC_RULE_REVISION,
+    }
+    last_review = state.get("last_review") or {}
+    previous = last_review.get("snapshot")
+    comparison = {"strategy": "initial", "exact_round_delta_available": False}
+    round_files = None
+    if previous:
+        for key in ("repo_base", "pr_base", "pr_head", "head_tree", "upstream"):
+            comparison[key + "_changed"] = previous[key] != current[key]
+        comparison["doc_rule_changed"] = previous["doc_rule_revision"] != DOC_RULE_REVISION
 
-        # A new head resets its own round count. Enforce both the session and commit limits.
-        if self.state.head != pull["head"]["sha"]:
-            self.state.round = 0
-        self.state.base, self.state.head = pull["base"]["sha"], pull["head"]["sha"]
-        if self.state.total >= MAX_TOTAL_ROUNDS:
-            self.feedback(
-                event,
-                format_status(
-                    "⚠️",
-                    "Round limit reached",
-                    f"{self.state.total}/{MAX_TOTAL_ROUNDS} rounds used for this session. "
-                    "Ask an allowlisted reviewer to reapply `ai-review` to restart.",
-                ),
-            )
-            return None
-        if self.state.round >= MAX_ROUNDS_PER_HEAD:
-            self.feedback(
-                event,
-                format_status(
-                    "⚠️",
-                    "Round limit reached",
-                    f"{self.state.round}/{MAX_ROUNDS_PER_HEAD} rounds used for this commit. "
-                    "Push changes and comment `/ai-review`, or ask an allowlisted reviewer to reapply `ai-review`.",
-                ),
-            )
-            return None
+        old_kb, new_kb = previous["knowledge_base_revision"], current["knowledge_base_revision"]
+        rule_files = []
+        if old_kb != new_kb:
+            parts = ("domains.yaml", "L0", "L1", "L2", "context", "prompts")
+            paths = ["AGENTS.md"] + [f".github/agent-review/{part}" for part in parts]
+            changes = git(repo, "diff", "--name-only", "--no-renames", "-z", old_kb, new_kb, "--", *paths)
+            rule_files = changes.split("\0")[:-1]
+        comparison["changed_rule_files"] = rule_files
 
-        # Fetch the reviewed commits and collect the context for this round.
-        self.remove_labels(pull, AI_REVIEW_PASSED_LABEL)
-        self.state.status = "reviewing"
-        self.state.coverage_complete = False
-        self.state.requires_human = False
+    if previous and have_previous_commit(repo, previous["pr_head"]):
+        old_head, old_base = previous["pr_head"], previous["pr_base"]
+        if old_base == pr_base:
+            comparison["strategy"] = "direct" if comparison["head_tree_changed"] else "unchanged"
+            comparison["exact_round_delta_available"] = True
+            code["round"] = diff_artifacts(repo, context, "round", old_head, pr_head, registry, gaps)
+            round_files = code["round"]["changed_files"]
+        else:
+            comparison["strategy"] = "baseline_changed"
+            baseline = context / "baseline"
+            baseline.mkdir()
+            previous_files = changed_files(repo, old_base, old_head)
+            current_paths = {entry["path"] for entry in pr["changed_files"]}
+            dropped_paths = set()
+            for entry in previous_files:
+                if entry["path"] not in current_paths:
+                    dropped_paths.add(entry["path"])
+                    if entry["status"].startswith("R") and entry["old_path"] not in current_paths:
+                        dropped_paths.add(entry["old_path"])
+            both_rounds = [*pr["changed_files"], *previous_files]
+            pr_paths = sorted({f[key] for f in both_rounds for key in ("old_path", "path") if key in f})
+            diff = ["git", "-C", repo, "--literal-pathspecs", "diff", "--no-ext-diff", *DIFF_OPTIONS]
+            for name, left, right in (
+                ("previous_pr.diff", old_base, old_head),
+                ("base.diff", old_base, pr_base),
+                ("heads.diff", old_head, pr_head),
+            ):
+                with (baseline / name).open("wb") as stream:
+                    if pr_paths:
+                        subprocess.run([*diff, left, right, "--", *pr_paths], stdout=stream, check=True)
+            base_files = changed_files(repo, old_base, pr_base)
+            round_files = list(base_files)
+            if pr_paths:
+                round_files.extend(changed_files(repo, old_head, pr_head, *pr_paths))
+            dump_json(baseline / "changed_files.json", base_files)
+            code["baseline"] = {
+                "previous_pr_diff": "baseline/previous_pr.diff",
+                "base_diff": "baseline/base.diff",
+                "head_diff": "baseline/heads.diff",
+                "changed_files": "baseline/changed_files.json",
+                "dropped_paths": sorted(dropped_paths),
+            }
+    elif last_review:
+        comparison["strategy"] = "unavailable"
+        gaps.append("Previous Git history or snapshot unavailable; use the complete PR diff.")
 
-        for attempt in range(1, GIT_FETCH_MAX_ATTEMPTS + 1):
-            try:
-                git(self.workspace, "fetch", "--no-tags", "origin", self.state.base, self.state.head)
-                break
-            except subprocess.CalledProcessError:
-                if attempt == GIT_FETCH_MAX_ATTEMPTS:
-                    raise
-                print(
-                    f"git fetch failed (attempt {attempt}/{GIT_FETCH_MAX_ATTEMPTS}); "
-                    f"retrying in {GIT_FETCH_RETRY_DELAY_SECONDS} seconds.",
-                    flush=True,
-                )
-                time.sleep(GIT_FETCH_RETRY_DELAY_SECONDS)
+    required_paths = required_review_paths(
+        pr["changed_files"],
+        round_files,
+        comparison.get("changed_rule_files", []),
+        comparison.get("doc_rule_changed", False),
+    )
 
-        merge_base = git(self.workspace, "merge-base", self.state.base, self.state.head).strip()
-        diff_stat = git(self.workspace, "diff", "--stat", "--no-ext-diff", "--no-textconv", merge_base, self.state.head)
-        files = git(self.workspace, "diff", "--name-only", "-z", merge_base, self.state.head).split("\0")[:-1]
-        registry = self.workspace / ".github/agent-review/domains.yaml"
-        is_release = pull["base"]["ref"].startswith("releases/")
+    domains = {name for entry in pr["changed_files"] for name in entry["domains"]}
+    history_paths = [f["path"] for f in interactions["findings"] if f["status"] != "waived" or f["pending_comments"]]
+    if domains.union(matching_domains(registry, history_paths)).intersection(DOC_RULE_DIRS):
+        doc_repo = sources / "doc-quality"
+        git(sources, "init", "-q", "--bare", str(doc_repo))
+        credentials = f"{os.environ['DOC_QUALITY_USERNAME']}:{os.environ['DOC_QUALITY_TOKEN']}"
+        auth = "Authorization: Basic " + base64.b64encode(credentials.encode()).decode()
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                doc_repo,
+                "--config-env=http.extraHeader=GITCODE_AUTH",
+                "fetch",
+                "--depth=1",
+                "https://gitcode.com/ascend-ci/doc-quality.git",
+                DOC_RULE_REVISION,
+            ],
+            env={**os.environ, "GITCODE_AUTH": auth},
+            check=True,
+        )
+        for domain, source in DOC_RULE_DIRS.items():
+            destination = kb / "L2" / domain / "upstream"
+            destination.mkdir(parents=True, exist_ok=True)
+            git(doc_repo, f"--work-tree={destination}", "checkout", f"FETCH_HEAD:{source}", "--", ".")
 
-        # Reserve the summary before any finding is posted, then build the agent request.
-        if self.summary_comment_id is None:
-            self.save_summary(State().attach_state(SUMMARY_TITLE))
+    rule_index = []
+    for pattern in ("L0/*.md", "L1/*.md", "L2/*/checklist.md", "L2/*/lessons/*.md"):
+        for path in sorted(kb.glob(pattern)):
+            rules = re.findall(r"^-\s+`([\w-]+#\w[\w-]*)`", path.read_text(), re.M)
+            rule_index.append({"path": path.relative_to(kb).as_posix(), "rules": rules})
 
-        return {
-            "pr": self.pr,
+    manifest = {
+        "review": {
+            "pr_number": pull["number"],
             "title": pull["title"],
-            "body": pull["body"] or "",
-            "comment_id": self.summary_comment_id,
-            "state": asdict(self.state),
-            "merge_base": merge_base,
-            "vllm_pin_file": "vllm-release-tag.commit" if is_release else "vllm-main-verified.commit",
-            "domains": [domain["name"] for domain in resolve_domains(registry.read_text(), files)],
-            "diff_stat": diff_stat.rstrip("\n"),
-            "reply": event["comment"]["body"] if event_name == "issue_comment" else "",
-        }
+            "description": pull["body"] or "",
+            "round": state["round_total"] + 1,
+        },
+        "repository": {"path": str(repo), "head_worktree": str(sources / "head"), "upstream_path": str(upstream)},
+        "snapshots": {"current": current, "previous": previous},
+        "comparison": comparison,
+        "code": code,
+        "required_paths": required_paths,
+        "knowledge_base": {
+            "path": str(kb),
+            "architecture": "context/architecture.md",
+            "matched_domains": sorted(domains),
+            "rule_index": rule_index,
+        },
+        "interaction": {
+            "path": "interactions.json",
+            "required_finding_ids": interactions["required_finding_ids"],
+            "pending_comment_keys": [c["key"] for f in interactions["findings"] for c in f["pending_comments"]],
+        },
+        "context_gaps": gaps,
+    }
+    dump_json(context / "manifest.json", manifest)
+    return manifest
 
-    def waive(self, argument: str, actor: str, pull: dict) -> str:
-        """Archive selected open findings and record who waived them and why."""
-        parts = argument.split(maxsplit=1)
-        if len(parts) != 2:
-            return format_status(
-                "⚠️", "Waiver rejected", "Use `/ai-review-waive F001 reason` or `/ai-review-waive all reason`."
+
+# --- 5. Run the three agent stages and validate stage outputs ---
+
+
+def format_elapsed(started):
+    """Format elapsed seconds as MM:SS for CI progress logs."""
+    secs = max(0, int(time.monotonic() - started))
+    return f"{secs // 60:02d}:{secs % 60:02d}"
+
+
+def format_tool_call(tool, args, run_dir):
+    """Return a concise single-line summary of a DSH tool call."""
+    if not isinstance(args, dict):
+        return tool
+    if tool == "subagent":
+        name = args.get("name", "subagent")
+        desc = " ".join(str(args.get("description", "")).split())
+        return f"subagent {name}: {desc[:80]}" if desc else f"subagent {name}"
+    if tool in ("read", "write", "edit") and args.get("file_path"):
+        path = Path(str(args["file_path"]))
+        for base in (run_dir, run_dir.resolve()):
+            if path.is_relative_to(base):
+                return f"{tool} {path.relative_to(base)}"
+        return f"{tool} {'/'.join(path.parts[-3:])}"
+    if tool == "bash":
+        detail = " ".join(str(args.get("description") or args.get("command") or "").split())
+        return f"bash {detail[:80]}" if detail else "bash"
+    if tool in ("grep", "glob") and args.get("pattern"):
+        return f"{tool} {str(args['pattern'])[:60]}"
+    return tool
+
+
+def poll_subagents(sessions_dir, children, names, stage_name, started, next_report):
+    """Incrementally read child DSH sessions, reporting completions and periodic progress."""
+    if not sessions_dir.exists():
+        return next_report
+    for path in sorted(sessions_dir.rglob("session.v4.jsonl")):
+        info = children.setdefault(
+            path,
+            {
+                "offset": 0,
+                "buf": b"",
+                "is_subagent": None,
+                "name": "",
+                "step": 0,
+                "tool": "",
+                "done": False,
+                "reported": False,
+            },
+        )
+        if info["is_subagent"] is False:
+            continue
+        with path.open("rb") as fh:
+            fh.seek(info["offset"])
+            chunk = fh.read()
+        if chunk:
+            info["offset"] += len(chunk)
+            info["buf"] += chunk
+            while b"\n" in info["buf"]:
+                raw, info["buf"] = info["buf"].split(b"\n", 1)
+                if not raw.strip():
+                    continue
+                ev = json.loads(raw.decode("utf-8", errors="replace"))
+                kind = ev.get("type")
+                data = ev.get("data") or {}
+                if kind == "session":
+                    info["is_subagent"] = ev.get("origin") == "subagent"
+                    if not info["is_subagent"]:
+                        break
+                elif kind == "subagent/descriptor":
+                    label = data.get("label", "")
+                    info["name"] = names.get(label) or label[:24] or path.parent.name[:8]
+                elif kind == "turn/start":
+                    info["done"] = False
+                    info["reported"] = False
+                elif kind == "step/start":
+                    info["step"] = data.get("step", info["step"])
+                elif kind == "tool/call":
+                    info["tool"] = data.get("name", info["tool"])
+                elif kind == "turn/end":
+                    info["done"] = True
+        if info["is_subagent"] and info["done"] and not info["reported"]:
+            info["reported"] = True
+            name = info["name"] or path.parent.name[:8]
+            print(f"[{stage_name} {format_elapsed(started)}] ✓ {name} done ({info['step']} steps)", flush=True)
+
+    now = time.monotonic()
+    subagents = [c for c in children.values() if c["is_subagent"]]
+    if subagents and now >= next_report:
+        running = sorted((c for c in subagents if not c["done"]), key=lambda c: c["name"])
+        if running:
+            done_count = len(subagents) - len(running)
+            parts = [
+                f"{c['name']}: step {c['step']} ({c['tool']})" if c["tool"] else f"{c['name']}: step {c['step']}"
+                for c in running
+            ]
+            print(
+                f"[{stage_name} {format_elapsed(started)}] ({done_count}/{len(subagents)} done) {' | '.join(parts)}",
+                flush=True,
             )
-        if (self.state.base, self.state.head) != (pull["base"]["sha"], pull["head"]["sha"]):
-            return format_status(
-                "⚠️", "Waiver rejected", "Review the current commit with `/ai-review` before waiving findings."
-            )
+        return now + SUBAGENT_REPORT_INTERVAL
+    return next_report
 
-        selected = [f for f in self.state.findings if f.status == "open" and parts[0] in ("all", f.id)]
-        if not selected:
-            return format_status("⚠️", "Waiver rejected", "No matching open findings. Check the IDs in the summary.")
 
-        for finding in selected:
-            finding.status = "waived"
-            finding.waived_by = actor
-            finding.waived_head = self.state.head
-            finding.evidence = parts[1]
-            self.update_inline(finding)
+def run_agent(stage: Path, prompt: str, effort: str, max_reviewers: int = 0):
+    """Save the exact model input, output and native sessions, including each child and its reasoning events."""
+    stage.mkdir(parents=True)
+    model = os.environ["AI_REVIEW_MODEL"]
+    provider = "ai-review-gateway"
+    gateway = {
+        "api": "openai-completions",
+        "apiKeyEnv": "AI_REVIEW_KEY",
+        "baseURL": os.environ["AI_REVIEW_API"],
+        "compat": {"thinkingFormat": "deepseek", "supportsReasoningEffort": True},
+        "models": [{"id": model, "reasoningEfforts": {"low": "low", "high": "high"}}],
+    }
+    patch = [
+        {"id": "agent-default-model", "config": {"provider": provider, "model": model, "reasoningEffort": effort}},
+        {"id": "llm-pi-ai", "config": {"providers": {provider: gateway}}},
+        {"id": "session-persistence-jsonl", "config": {"root": str(stage / "sessions"), "compression": "none"}},
+        {"id": "agent-instructions", "disabled": True},
+        {"id": "session-title-llm", "disabled": True},
+        {"id": "tool-web", "disabled": True},
+        {"id": "tool-subagent-fork", "disabled": True},
+        {"id": "tool-agent-team", "disabled": True},
+        {"id": "tool-subagent", "disabled": not max_reviewers},
+    ]
+    if max_reviewers:
+        patch.append({"id": "subagent", "config": {"maxActiveSubagents": max_reviewers, "maxDepth": 1}})
+    dump_json(stage / "patch.yml", patch)
+    prompt_path = stage / "prompt.md"
+    prompt_path.write_text(prompt)
+    command = [
+        "dsh",
+        "--profile",
+        "headless",
+        "--patch",
+        str(stage / "patch.yml"),
+        "--permission-mode",
+        "workspace-write",
+        "--json",
+        "-",
+    ]
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(stage),
+        "DSH_HOME": str(stage / "dsh"),
+        "AI_REVIEW_KEY": os.environ["AI_REVIEW_KEY"],
+        "DEEPSEEK_API_KEY": "boot-gate-placeholder",
+    }
+    events = stage / "events.jsonl"
+    stderr_log = stage / "stderr.log"
+    started = time.monotonic()
+    step = 0
+    last_line = ""
+    subagent_names = {}
+    children = {}
+    next_poll = started + SUBAGENT_POLL_INTERVAL
+    next_report = started + SUBAGENT_REPORT_INTERVAL
+    sessions_dir = stage / "sessions"
 
-        self.state.message = f"@{actor} waived {len(selected)} finding(s) at commit `{self.state.head[:12]}`."
-        self.state.decide()
-        self.save_summary()
-        self.publish_status()
-        detail = selected[0].id if len(selected) == 1 else f"{len(selected)} findings"
-        return format_status("✅", "Waiver applied", detail)
-
-    # --- Review execution and publication ---
-
-    def review(self, request: dict):
-        """Run the agent, publish the result and report failures against the last saved round."""
-        self.state = State.from_dict(request["state"])
-        self.summary_comment_id = request["comment_id"]
+    def handle_line(raw_line):
+        nonlocal step, last_line
+        line = raw_line.decode("utf-8", errors="replace")
+        if not line.strip():
+            return
+        last_line = line
         try:
-            self.commit_status("pending")
-            next_round = self.state.round + 1
-            self.show_activity(format_status("🔍", "Reviewing", f"Round {next_round}/{MAX_ROUNDS_PER_HEAD}"))
-            output = run_agent(self.workspace, request)
-            self.publish(request, output)
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        kind = event.get("type")
+        if kind == "status" and event.get("phase") in ("step_start", "step_end"):
+            step = event.get("step", step)
+        elif kind == "tool_call":
+            tool = event.get("tool", "")
+            args = event.get("input") or {}
+            if tool == "subagent" and isinstance(args, dict) and args.get("description") and args.get("name"):
+                subagent_names[args["description"]] = args["name"]
+            prefix = f"step {step} · " if step else ""
+            summary = format_tool_call(tool, args, stage.parent)
+            print(f"[{stage.name} {format_elapsed(started)}] {prefix}{summary}", flush=True)
+        elif kind == "final":
+            reason = (event.get("reason") or {}).get("kind", "finished")
+            steps = f" ({step} steps)" if step else ""
+            print(f"[{stage.name} {format_elapsed(started)}] {reason}{steps}", flush=True)
+
+    print(f"::group::Running {stage.name} ({model}, {effort})", flush=True)
+    try:
+        with prompt_path.open("rb") as stdin, events.open("wb") as stdout_file, stderr_log.open("wb") as stderr:
+            proc = subprocess.Popen(command, cwd=stage, env=env, stdin=stdin, stdout=subprocess.PIPE, stderr=stderr)
+            assert proc.stdout is not None
+            fd = proc.stdout.fileno()
+            buf = b""
+            while True:
+                ready, _, _ = select.select([fd], [], [], SUBAGENT_POLL_INTERVAL if max_reviewers else None)
+                if ready:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        raw, buf = buf.split(b"\n", 1)
+                        stdout_file.write(raw + b"\n")
+                        stdout_file.flush()
+                        handle_line(raw)
+                if max_reviewers and (not ready or time.monotonic() >= next_poll):
+                    next_report = poll_subagents(
+                        sessions_dir, children, subagent_names, stage.name, started, next_report
+                    )
+                    next_poll = time.monotonic() + SUBAGENT_POLL_INTERVAL
+            if buf:
+                stdout_file.write(buf)
+                stdout_file.flush()
+                handle_line(buf)
+            if max_reviewers:
+                poll_subagents(sessions_dir, children, subagent_names, stage.name, started, float("inf"))
+            proc.stdout.close()
+            returncode = proc.wait()
+    finally:
+        print("::endgroup::", flush=True)
+
+    if returncode:
+        print(stderr_log.read_text(), file=sys.stderr, end="")
+        raise subprocess.CalledProcessError(returncode, command)
+    if not last_line:
+        raise RuntimeError(f"{stage.name} emitted no DSH events. See {stderr_log}")
+    final = json.loads(last_line)
+    if final["type"] != "final":
+        raise RuntimeError(f"{stage.name} exited without a final DSH event. See {events}")
+    (stage / "answer.txt").write_text(final["text"])
+    if final["reason"]["kind"] != "completed":
+        raise RuntimeError(f"{stage.name} ended with {final['reason']}")
+
+
+def check_coverage(label, actual, expected):
+    """Show the missing or repeated IDs so the agent can correct its file."""
+    actual, expected = Counter(actual), Counter(expected)
+    if actual != expected:
+        missing = list((expected - actual).elements())
+        extra = list((actual - expected).elements())
+        raise ValueError(f"{label}: missing {missing}, extra {extra}")
+
+
+def check_plan(plan, manifest, interactions):
+    """Check that the preprocessor gave each pending item one owner."""
+    groups = plan["groups"]
+    if not plan["pr_intent"].strip() or not plan["round_context"].strip():
+        raise ValueError("Describe the PR intent and the evidence for this round")
+    if interactions.get("operator_note") and not (plan.get("focus_reply") or "").strip():
+        raise ValueError("Answer the focus note in focus_reply")
+    for group in groups:
+        if not (group["paths"] or group["finding_ids"] or group["comment_keys"]):
+            raise ValueError(f"Empty assignment: {group['scope']}")
+    check_coverage(
+        "comment_keys",
+        [item for group in groups for item in group["comment_keys"]],
+        manifest["interaction"]["pending_comment_keys"],
+    )
+
+    pr_files = manifest["code"]["pr"]["changed_files"]
+    pr_paths = {entry["path"] for entry in pr_files}
+    paths = [path for group in groups for path in group["paths"]]
+    assigned_paths = set(paths)
+    if unknown := assigned_paths - pr_paths:
+        raise ValueError(f"Primary paths outside the current PR diff: {sorted(unknown)}")
+    check_coverage("Primary path assignments", paths, assigned_paths.union(manifest["required_paths"]))
+    if (
+        manifest["comparison"]["strategy"] not in ("initial", "unavailable")
+        and not groups
+        and not plan["inherited_scope"].strip()
+    ):
+        raise ValueError("Explain which previous coverage this round inherits")
+
+    delta = manifest["code"]["round"]
+    round_files = delta["changed_files"] if delta else []
+    touched = assigned_paths.union(entry["path"] for entry in round_files)
+    if manifest["comparison"]["strategy"] == "baseline_changed":
+        touched.update(manifest["code"]["baseline"]["dropped_paths"])
+    for entry in [*pr_files, *round_files]:
+        if entry["path"] in touched and entry["status"].startswith("R"):
+            touched.add(entry["old_path"])
+    required = set(interactions["required_finding_ids"])
+    required.update(f["id"] for f in interactions["findings"] if f["status"] == "open" and f["path"] in touched)
+    known = {f["id"] for f in interactions["findings"]}
+    selected = [fid for group in groups for fid in group["finding_ids"]]
+    if unknown := set(selected) - known:
+        raise ValueError(f"Unknown finding IDs: {sorted(unknown)}")
+    check_coverage("Historical finding assignments", selected, required.union(selected))
+
+
+def diff_anchors(pr, context):
+    """Map each added RIGHT line to the first RIGHT line of its hunk."""
+    anchors = {entry["path"]: {} for entry in pr["changed_files"]}
+    path = None
+    line = None
+    with (context / pr["raw_diff"]).open("rb") as patch:
+        for row in patch:
+            if row.startswith(b"diff --git "):
+                path = line = None
+            elif line is None and row.startswith(b"+++ "):
+                name = row[4:].rstrip(b"\t\n")
+                path = os.fsdecode(name[2:]) if name.startswith(b"b/") else None
+            elif row.startswith(b"@@ "):
+                hunk = re.match(rb"@@ -[0-9,]+ \+(\d+)", row)
+                line = start = int(hunk[1])
+            elif path is not None and line is not None:
+                if row.startswith(b"+"):
+                    anchors[path][line] = start
+                if row.startswith((b"+", b" ")):
+                    line += 1
+    return anchors
+
+
+def check_anchor(item, anchors):
+    """New findings and reviewer candidates share the same public anchor contract."""
+    path, line = item["path"], item["line"]
+    if path not in anchors:
+        raise ValueError(f"{path} is outside the current PR. Anchor the issue on the change that caused it.")
+    if line is not None and (type(line) is not int or line not in anchors[path]):
+        raise ValueError(f"{path}:{line} is not a changed RIGHT line. Choose a changed line or use null for the file.")
+
+
+def check_replacement(item, label):
+    """Validate an optional single-file replacement edit."""
+    if (edit := item.get("replacement")) is None:
+        return
+    line, start = item["line"], edit["start_line"]
+    if line is None or type(start) is not int or not 1 <= start <= line or not isinstance(edit["code"], str):
+        raise ValueError(f"Invalid replacement range or code on {label}")
+
+
+def check_note(note, group, anchors):
+    """Check the reviewer's handoff against the findings and comments it owns."""
+    if note["group_id"] != group["id"]:
+        raise ValueError(f"Expected group {group['id']}, got {note['group_id']}")
+    for field, assigned in (("rechecks", "finding_ids"), ("feedback", "comment_keys")):
+        check_coverage(field, [entry["id"] for entry in note[field]], group[assigned])
+    for field in ("candidates", "handoffs", "rechecks", "feedback"):
+        for entry in note[field]:
+            if not entry["id"].strip() or not entry["evidence"].strip():
+                raise ValueError(f"Missing evidence in {field} for {entry['id']}")
+    for item in [*note["candidates"], *note["handoffs"]]:
+        check_anchor(item, anchors)
+        check_replacement(item, item["id"])
+    for entry in note["rechecks"]:
+        if entry["status"] not in ("open", "resolved", "waived"):
+            raise ValueError(f"{entry['id']}: expected open, resolved or waived, got {entry['status']}")
+
+
+def check_review_result(result, notes, interactions, anchors):
+    """Validate reporter decisions against reviewer notes, interactions and PR diff anchors."""
+    evidence = {f"{n['group_id']}/{c['id']}" for n in notes for field in ("candidates", "handoffs") for c in n[field]}
+    for finding in result["findings"]:
+        if finding["source"] not in evidence:
+            raise ValueError(f"New finding {finding['title']} needs a reviewer candidate or handoff")
+        for field in ("path", "title", "rule", "body", "suggestion", "severity"):
+            if not finding[field].strip():
+                raise ValueError(f"Missing {field} on {finding['source']}")
+        check_anchor(finding, anchors)
+        check_replacement(finding, finding["source"])
+    for item in [*result["findings"], *result["updates"]]:
+        if "severity" in item and item["severity"] not in SEVERITIES:
+            raise ValueError(f"Unknown severity {item['severity']}")
+    if not result["summary"].strip():
+        raise ValueError("Provide a non-empty summary")
+
+    waived = {f["id"] for f in interactions["findings"] if f["status"] == "waived"}
+    reviewed = {r["id"] for n in notes for r in n["rechecks"]} - waived
+    check_coverage("Finding dispositions", [u["id"] for u in result["updates"]], reviewed)
+    for update in result["updates"]:
+        if update["status"] not in ("open", "resolved") or not update["evidence"].strip():
+            raise ValueError(f"Provide the status and supporting evidence for {update['id']}")
+
+    pending = [(f["id"], c["key"]) for f in interactions["findings"] for c in f["pending_comments"]]
+    replies = [(r["finding_id"], r["comment_key"]) for r in result["responses"]]
+    check_coverage("Developer replies", replies, pending)
+    for reply in result["responses"]:
+        if not reply["body"].strip():
+            raise ValueError(f"Missing answer to {reply['comment_key']}")
+
+
+def validate_output(path: Path) -> dict:
+    """Read and validate a stage deliverable. The agent and the runner share the same checks."""
+    path = path.resolve()
+    output = path.parents[1]
+    data = json.loads(path.read_text())
+    context = output / "context"
+    manifest = json.loads((context / "manifest.json").read_text())
+    interactions = json.loads((context / "interactions.json").read_text())
+    if path.name == "plan.json":
+        check_plan(data, manifest, interactions)
+    else:
+        assignments = json.loads((output / "lead.json").read_text())["reviewers"]
+        anchors = diff_anchors(manifest["code"]["pr"], context)
+        if path.parent.name == "lead":
+            check_note(data, assignments[path.stem], anchors)
+        elif path.name == "result.json":
+            notes = [json.loads((output / "lead" / f"{name}.json").read_text()) for name in assignments]
+            check_review_result(data, notes, interactions, anchors)
+        else:
+            raise ValueError(f"Unknown stage output: {path}")
+    return data
+
+
+def stage_prompts(manifest: dict, output: Path) -> tuple[Path, str, str]:
+    output = output.resolve()
+    kb = Path(manifest["knowledge_base"]["path"])
+    prompts = kb / "prompts"
+    validator = shlex.join([sys.executable, str(Path(__file__).resolve()), "validate"])
+    shared = (prompts / "common_rules.md").read_text() + f"\nTrusted knowledge base: {kb}\n"
+    shared += f"Self-check command (append your output file path): {validator}\n"
+    investigation = shared + f"Frozen manifest: {output / 'context/manifest.json'} (resolve paths from its directory)\n"
+    return prompts, shared, investigation
+
+
+def run_preprocessor(manifest: dict, output: Path) -> dict:
+    """Run stage 1 to select this round's scope and reviewer assignments."""
+    output = output.resolve()
+    prompts, _, investigation = stage_prompts(manifest, output)
+    plan_path = output / "preprocessor/plan.json"
+    task = investigation + (prompts / "preprocessor.md").read_text() + f"\nYour output file: {plan_path}\n"
+    run_agent(plan_path.parent, task, "low")
+    return validate_output(plan_path)
+
+
+def run_reviewers(manifest: dict, plan: dict, output: Path) -> tuple[str, list[dict]]:
+    """Run stage 2: one reviewer directly, or a lead dispatching native DSH reviewers."""
+    output = output.resolve()
+    prompts, shared, investigation = stage_prompts(manifest, output)
+    assignments = {f"reviewer-{i}": dict(group, id=f"G{i}") for i, group in enumerate(plan["groups"], 1)}
+    count = len(assignments)
+    mode = {0: "empty", 1: "direct"}.get(count, "coordinated")
+    dispatch = output / "lead.json"
+    dump_json(dispatch, {"mode": mode, "reviewers": assignments})
+    lead_dir = output / "lead"
+    reviewer = investigation + (prompts / "reviewer.md").read_text()
+    reviewer += f"\nRound plan: {output / 'preprocessor/plan.json'}\nNamed assignments: {dispatch}\n"
+    if count == 1:
+        task = reviewer + f"Your assignment: reviewer-1\nYour output file: {lead_dir / 'reviewer-1.json'}\n"
+        run_agent(lead_dir, task, "high")
+    elif count > 1:
+        limit = int(os.getenv("AI_REVIEW_MAX_REVIEWERS", "5"))
+        if not 1 <= limit <= 5:
+            raise ValueError("AI_REVIEW_MAX_REVIEWERS must be between 1 and 5")
+        task = shared + (prompts / "lead.md").read_text()
+        task += f"\nActive reviewer limit: {limit}\nNamed assignments: {dispatch}\nNotes directory: {lead_dir}\n"
+        task += "\nReviewer instructions for each child:\n" + reviewer
+        run_agent(lead_dir, task, "high", max_reviewers=limit)
+    return mode, [validate_output(lead_dir / f"{name}.json") for name in assignments]
+
+
+def run_reporter(manifest: dict, plan: dict, notes: list[dict], interactions: dict, output: Path) -> dict:
+    """Run stage 3 to reconcile reviewer notes, or reuse the previous summary when no work was planned."""
+    if not notes:
+        previous = interactions["last_published_review"]
+        return {
+            "summary": previous.get("summary") or plan["round_context"],
+            "findings": [],
+            "updates": [],
+            "responses": [],
+        }
+    output = output.resolve()
+    prompts, shared, _ = stage_prompts(manifest, output)
+    result_path = output / "reporter/result.json"
+    handoff = {"plan": plan, "reviewer_notes": notes, "interactions": interactions}
+    task = shared + f"Frozen manifest (conflict verification only): {output / 'context/manifest.json'}\n"
+    task += (prompts / "reporter.md").read_text()
+    task += f"\nYour output file: {result_path}\n\nReview handoff (JSON):\n"
+    task += json.dumps(handoff, ensure_ascii=False)
+    run_agent(result_path.parent, task, "low")
+    return validate_output(result_path)
+
+
+# --- 6. Publish finding threads, replies and summary board ---
+
+
+def replacement_view(path, line, replacement, head_worktree, anchors):
+    """Compute the diff preview and whether GitHub's native suggestion block can apply cleanly."""
+    if replacement is None:
+        return "", False
+    start = replacement["start_line"]
+    lines = (Path(head_worktree) / path).read_text().splitlines()
+    preview = "\n".join(
+        ["-" + original for original in lines[start - 1 : line]]
+        + ["+" + new for new in replacement["code"].splitlines()]
+    )
+    return preview, start >= anchors[path][line]
+
+
+def finding_body(f, rule_url, inline, *, replacement=None, preview="", suggestion_mode=False):
+    """Render an applicable suggestion only when the thread spans the exact edit."""
+    location = f"{f['path']}:{f['line']}" if inline else f["path"]
+    rule = f"[`{f['rule']}`]({rule_url})" if rule_url else f"`{f['rule']}`"
+    body = (
+        f"{FINDING_MARKER}\n{badge(f['severity'])} **{f['id']} · {f['title']}**\n\n{f['body']}\n\n"
+        f"**Suggested fix**\n\n{f['suggestion']}\n\nRule: {rule} · `{location}` at `{f['head'][:12]}`"
+    )
+    if preview:
+        language, code = ("suggestion", replacement["code"]) if inline and suggestion_mode else ("diff", preview)
+        longest = max((len(run) for run in re.findall(r"`+", code)), default=0)
+        fence = "`" * max(3, longest + 1)
+        if code and not code.endswith("\n"):
+            code += "\n"
+        body += f"\n\n{fence}{language}\n{code}{fence}"
+    return body
+
+
+def post_batch_review(pull_id, head, findings, rule_links, head_worktree, anchors, out):
+    """Build the round on one pending review. Only submit after every thread is attached."""
+    draft = review_mutation("addPullRequestReview", "pullRequestReview { id }", pullRequestId=pull_id, commitOID=head)
+    review_id = draft["pullRequestReview"]["id"]
+    fields = "thread { id comments(first: 1) { nodes { fullDatabaseId url body } } }"
+    try:
+        for f, replacement in findings:
+            rule_url = rule_links.get(f["rule"])
+            preview, suggestion_mode = replacement_view(f["path"], f["line"], replacement, head_worktree, anchors)
+            anchor = {"subjectType": "FILE"}
+            if f["line"] is not None:
+                anchor = {"subjectType": "LINE", "side": "RIGHT", "line": f["line"]}
+                if suggestion_mode and replacement["start_line"] < f["line"]:
+                    anchor.update(startSide="RIGHT", startLine=replacement["start_line"])
+            values = {"pullRequestReviewId": review_id, "path": f["path"]}
+            try:
+                body = finding_body(
+                    f,
+                    rule_url,
+                    anchor["subjectType"] == "LINE",
+                    replacement=replacement,
+                    preview=preview,
+                    suggestion_mode=suggestion_mode,
+                )
+                thread = review_mutation("addPullRequestReviewThread", fields, **values, **anchor, body=body)["thread"]
+            except subprocess.CalledProcessError:
+                if anchor["subjectType"] != "LINE":
+                    raise
+                anchor = {"subjectType": "FILE"}
+                body = finding_body(f, rule_url, False, replacement=replacement, preview=preview)
+                thread = review_mutation("addPullRequestReviewThread", fields, **values, **anchor, body=body)["thread"]
+            root = thread["comments"]["nodes"][0]
+            f.update(
+                thread_id=thread["id"],
+                comment_id=int(root["fullDatabaseId"]),
+                url=root["url"],
+                anchor_kind=anchor["subjectType"].lower(),
+            )
+            dump_json(out / f"{f['id']}-root.json", thread)
+        submitted = review_mutation(
+            "submitPullRequestReview",
+            "pullRequestReview { id url state }",
+            pullRequestReviewId=review_id,
+            event="COMMENT",
+        )
+    except Exception:
+        review_mutation("deletePullRequestReview", "clientMutationId", pullRequestReviewId=review_id)
+        raise
+    dump_json(out / "submitted-review.json", submitted)
+
+
+def disposition_label(old_status, old_severity, new_status, new_severity):
+    """Describe how a rechecked finding changed in this round."""
+    if new_status == "resolved":
+        return "Resolved"
+    if old_status == "resolved":
+        return f"Reopened · {new_severity}"
+    if new_severity != old_severity:
+        return f"Severity updated · {old_severity} → {new_severity}"
+    return f"Kept open · {new_severity}"
+
+
+def publish_round(repo, pull, state, summary_id, comment_url, result, manifest, interactions, output):
+    """Reserve the first summary before its threads, then publish the linked verdict on the same board."""
+    pr = pull["number"]
+    out = output / "publication"
+    out.mkdir(exist_ok=True)
+    existing = {f["id"]: f for f in state["findings"]}
+    previous = {fid: (f["status"], f["severity"]) for fid, f in existing.items()}
+    state["round_total"] += 1
+    state["budget_used"] += 1
+    label = f"R{state['round_total']}"
+
+    new_findings = []
+    for item in result["findings"]:
+        f = {
+            **{k: v for k, v in item.items() if k != "replacement"},
+            "id": f"F{len(state['findings']) + 1:03d}",
+            "status": "open",
+            "head": state["head"],
+            "created_round": state["round_total"],
+        }
+        state["findings"].append(f)
+        new_findings.append((f, item.get("replacement")))
+
+    updates_by_id = {}
+    for update in result["updates"]:
+        f = existing[update["id"]]
+        f.update(
+            status=update["status"],
+            severity=update.get("severity", f["severity"]),
+            evidence=update["evidence"],
+            last_verified_head=state["head"],
+        )
+        updates_by_id[f["id"]] = update
+
+    responses_by_id = {}
+    comments_by_key = {c["key"]: c for f in interactions["findings"] for c in f["pending_comments"]}
+    for response in result["responses"]:
+        c = comments_by_key[response["comment_key"]]
+        responses_by_id.setdefault(response["finding_id"], []).append(
+            f"> Re: [`@{c['author']}`]({c['url']})\n\n{response['body']}"
+        )
+
+    state["last_review"] = {
+        "snapshot": manifest["snapshots"]["current"],
+        "summary": result["summary"],
+        "run_url": actions_run_url(),
+        "elapsed": result["elapsed"],
+    }
+    round_changes(state, {fid: status for fid, (status, _) in previous.items()}, label, comment_url)
+    if new_findings:
+        created_placeholder = summary_id is None
+        if created_placeholder:
+            placeholder = f"{SUMMARY_MARKER}\n\n## 🤖 AI review · Publishing...{STATE_DATA_MARKER}{{}}\n-->"
+            summary_id = gh(f"{repo}/issues/{pr}/comments", payload={"body": placeholder})["id"]
+        kb = f"{project_url()}/blob/{manifest['snapshots']['current']['knowledge_base_revision']}/.github/agent-review"
+        rule_links = {"general": f"{kb}/L0/general.md"}
+        for entry in manifest["knowledge_base"]["rule_index"]:
+            for rule in entry["rules"]:
+                rule_links[rule] = f"{kb}/{quote(entry['path'])}"
+        anchors = (
+            diff_anchors(manifest["code"]["pr"], output / "context")
+            if any(replacement is not None for _, replacement in new_findings)
+            else {}
+        )
+        try:
+            post_batch_review(
+                pull["node_id"],
+                state["head"],
+                new_findings,
+                rule_links,
+                manifest["repository"].get("head_worktree", ""),
+                anchors,
+                out,
+            )
         except Exception:
-            self.state.status = "error"
-            with suppress(subprocess.CalledProcessError):
-                self.show_activity(format_status("❌", "Review failed", f"[View logs]({actions_run_url()})"))
-            with suppress(subprocess.CalledProcessError):
-                self.commit_status("error")
+            if created_placeholder:
+                gh(f"{repo}/issues/comments/{summary_id}", "--method", "DELETE")
             raise
 
-    def publish(self, request: dict, output: str):
-        """Publish findings or a discard notice, saving the completed round."""
-        state = self.state
-        pull = self.pull()
-        if pull["state"] != "open" or AI_REVIEW_LABEL not in {label["name"] for label in pull["labels"]}:
-            print("Review stopped or PR closed; no result published.")
-            state.status = "stopped"
-            detail = "PR closed" if pull["state"] != "open" else "AI review label removed"
-            self.show_activity(format_status("🛑", "Review stopped", detail))
-            self.commit_status("error")
-            return
+    for fid in dict.fromkeys([*updates_by_id, *responses_by_id]):
+        f = existing[fid]
+        header_parts = [f"**{label}**", f"`{state['head'][:12]}`"]
+        sections = []
+        if fid in updates_by_id:
+            old_status, old_severity = previous[fid]
+            header_parts.append(disposition_label(old_status, old_severity, f["status"], f["severity"]))
+            if fid not in responses_by_id:
+                sections.append(updates_by_id[fid]["evidence"])
+        sections.extend(responses_by_id.get(fid, ()))
+        header = " · ".join(header_parts)
+        detail = "\n\n".join(sections)
+        if len(detail) > REPLY_FOLD_CHARS or detail.count("\n") >= REPLY_FOLD_LINES:
+            body = f"{header}\n\n<details>\n<summary>Details</summary>\n\n{detail}\n</details>"
+        else:
+            body = f"{header}\n\n{detail}"
+        dump_json(out / f"{fid}-reply.json", reply_to_finding(repo, pr, f, body))
+        if f["status"] == "resolved" and previous[fid][0] != "resolved":
+            review_mutation("resolveReviewThread", "thread { id }", threadId=f["thread_id"])
 
-        state.round += 1
-        state.total += 1
+    return save_summary(repo, pr, state, summary_id, artifact=out / "summary.json")
 
-        if (pull["base"]["sha"], pull["head"]["sha"]) != (state.base, state.head):
-            state.status = "discarded"
-            state.message = (
-                "The PR changed during review, so this result was discarded. "
-                "This published notice counts as one round for the reviewed version. "
-                "Comment /ai-review when the new changes are ready."
+
+# --- 7. Top-level review executor and CLI entry point ---
+
+
+def review(repo, request, event, workspace, output):
+    """Run one AI review round for an authorized request."""
+    output = output.resolve()
+    pr = request["pr"]
+    command = request["command"]
+    dump_json(output / "authorization.json", request)
+    dump_json(output / "event.json", event)
+    pull = gh(f"{repo}/pulls/{pr}")
+    dump_json(output / "pull.json", pull)
+    bot_id = gh("user")["id"]
+    if command == "/ai-review-restart":
+        summary_id, state = None, empty_state()
+    else:
+        summary_id, state = load_state(repo, pr, bot_id)
+    dump_json(output / "previous-state.json", state)
+
+    pr_url = f"{project_url()}/pull/{pr}"
+    run_link = f"[View run]({actions_run_url()})"
+    comment_id = request.get("comment_id") or request.get("guide_id")
+    if command == "labeled":
+        state["guide_id"] = request["guide_id"]
+    if state["budget_used"] >= MAX_ROUNDS:
+        command_feedback(
+            repo,
+            comment_id,
+            "CAUTION",
+            "Round limit reached",
+            f"Remove and reapply `{AI_REVIEW_LABEL}` to reset the quota, or view the "
+            f"[summary]({pr_url}#issuecomment-{summary_id}).",
+        )
+        return
+
+    pr_head, base_ref = pull["head"]["sha"], pull["base"]["ref"]
+    started = time.monotonic()
+    # The runner synchronizes RUNNER_TEMP between steps. Keep source checkouts local to this container.
+    sources = Path(tempfile.mkdtemp(prefix="ai-review-sources-", dir="/tmp"))
+    try:
+        if summary_id:
+            summary_banner(repo, summary_id, "NOTE", f"Reviewing `{pr_head[:12]}` · {run_link}")
+        state["head"] = pr_head
+        remove_labels(repo, pr, {label["name"] for label in pull["labels"]}, AI_REVIEW_PASSED_LABEL)
+        commit_status(repo, pr_head, "pending")
+        note = None
+        if command in ("/ai-review", "/ai-review-restart") and request["argument"]:
+            note = {"actor": request["actor"], "body": request["argument"], "url": request["comment_url"]}
+        interactions = collect_interactions(repo, pr, state, bot_id, note)
+        manifest = collect_context(workspace, output, sources, pull, state, interactions)
+
+        t0 = time.monotonic()
+        plan = run_preprocessor(manifest, output)
+        if note:
+            command_feedback(
+                repo,
+                comment_id,
+                "NOTE",
+                "Review scope planned",
+                f"Current head `{pr_head[:12]}` · {run_link}",
+                focus=plan["focus_reply"],
             )
-        else:
-            result = parse_result(output, state.findings)
-            previous_comments = [(f, f.inline_body()) for f in state.findings if f.comment_id is not None]
-            created = merge_findings(state, result, self.workspace)
-            state.coverage_complete = result["coverage_complete"]
-            state.requires_human = result["requires_human"]
-            state.message = ""
-            state.last_review = {
-                "head": state.head,
-                "merge_base": request["merge_base"],
-                "coverage_complete": state.coverage_complete,
-                "summary": result["summary"],
-                "unfinished_work": result["unfinished_work"],
-            }
-
-            state.decide()
-            for finding, old_body in previous_comments:
-                if finding.inline_body() != old_body:
-                    self.update_inline(finding)
-            self.publish_inline(created)
-
-        # Persist the round before updating labels and commit status; those writes can fail independently.
-        self.save_summary()
-        self.publish_status()
-
-    def publish_status(self):
-        """Update the commit status and pass label if the reviewed commits are current."""
-        # Branches and labels can change while comments are being published.
-        pull = self.pull()
-        if (
-            pull["state"] != "open"
-            or AI_REVIEW_LABEL not in {label["name"] for label in pull["labels"]}
-            or (pull["base"]["sha"], pull["head"]["sha"]) != (self.state.base, self.state.head)
-        ):
-            # Finish the status on the reviewed commit without changing the PR's labels.
-            self.state.status = "discarded"
-            self.commit_status("error")
-            return
-
-        if self.state.status == "passed":
-            self.commit_status("success")
-            gh(f"{self.repo}/issues/{self.pr}/labels", payload={"labels": [AI_REVIEW_PASSED_LABEL]})
-        else:
-            self.remove_labels(pull, AI_REVIEW_PASSED_LABEL)
-            self.commit_status("failure" if self.state.coverage_complete else "error")
-
-    # --- Summary persistence ---
-
-    def load_state(self) -> State:
-        """Restore state from the publisher's summary, or start with an empty state."""
-        bot_id = gh("user")["id"]
-        pages = gh(f"{self.repo}/issues/{self.pr}/comments?per_page=100", "--paginate", "--slurp")
-        comments = [comment for page in pages for comment in page]
-        for comment in reversed(comments):
-            if comment["user"]["id"] != bot_id or not comment["body"].startswith(STATE_MARKER):
-                continue
-
-            self.summary_comment_id = comment["id"]
-            data = comment["body"].rsplit(STATE_DATA_MARKER, 1)[1].removesuffix("\n-->")
-            return State.from_dict(json.loads(data))
-
-        return State()
-
-    def save_summary(self, body: str | None = None):
-        """Write an explicit comment body or persist the current working state by default."""
-        if self.summary_comment_id:
-            endpoint, method = f"issues/comments/{self.summary_comment_id}", "PATCH"
-        else:
-            endpoint, method = f"issues/{self.pr}/comments", "POST"
-
-        if body is None:
-            body = self.state.render_summary(self.pr_url)
-        comment = gh(f"{self.repo}/{endpoint}", "--method", method, payload={"body": body})
-        self.summary_comment_id = comment["id"]
-
-    def show_activity(self, message: str):
-        """Show activity without persisting the working state or spending a round."""
-        comment = gh(f"{self.repo}/issues/comments/{self.summary_comment_id}")
-        saved_state = comment["body"].rsplit(STATE_DATA_MARKER, 1)[1]
-        published_state = State.from_dict(json.loads(saved_state.removesuffix("\n-->")))
-        visible = published_state.visible_summary(self.pr_url, activity=message)
-        # Keep the saved JSON exactly as GitHub returned it, including older state formats.
-        body = f"{STATE_MARKER}\n\n{visible}{STATE_DATA_MARKER}{saved_state}"
-        self.save_summary(body)
-
-    # --- Comments ---
-
-    def feedback(self, event: dict, message: str):
-        """Update one command receipt or post feedback for a label event."""
-        prefix = "[🤖 AI review bot]:"
-        body = f"{prefix} {message}"
-        if "comment" not in event:
-            gh(f"{self.repo}/issues/{self.pr}/comments", payload={"body": f"@{event['sender']['login']} {body}"})
-            return
-
-        comment_id = event["comment"]["id"]
-        endpoint = f"{self.repo}/issues/comments/{comment_id}"
-        current = gh(endpoint)["body"]
-        marker = f"<!-- ai-review-feedback:{comment_id} -->"
-        line = f"{body} {marker}"
-
-        # Replace only the bot's line so edits around the receipt survive.
-        pattern = rf"(?m)^{re.escape(prefix)} .*?{marker}$"
-        updated, replaced = re.subn(pattern, lambda _: line, current, count=1)
-        if not replaced:
-            updated = f"{current}\n\n---\n{line}"
-        gh(endpoint, "--method", "PATCH", payload={"body": updated})
-
-    def publish_inline(self, findings: list[Finding]):
-        """Publish inline comments for new findings with a code line."""
-        for finding in findings:
-            if finding.line is None:
-                continue
-
-            payload = {
-                "commit_id": finding.head,
-                "path": finding.path,
-                "line": finding.line,
-                "side": "RIGHT",
-                "body": finding.inline_body(self.badge_root),
-            }
-
-            # Only an explicit 422 validation rejection falls back to summary.
-            # Network/auth/server failures keep gh's original error and stop.
-            comment = gh(f"{self.repo}/pulls/{self.pr}/comments", payload=payload, anchor_fallback=True)
-            if comment:
-                finding.comment_id = comment["id"]
-
-    def update_inline(self, finding: Finding):
-        """Refresh the original inline comment when the finding has one."""
-        if finding.comment_id is not None:
-            gh(
-                f"{self.repo}/pulls/comments/{finding.comment_id}",
-                "--method",
-                "PATCH",
-                payload={"body": finding.inline_body(self.badge_root)},
-            )
-
-    # --- GitHub operations ---
-
-    @property
-    def pr_url(self) -> str:
-        """Return the URL for this pull request."""
-        return f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/pull/{self.pr}"
-
-    def pull(self) -> dict:
-        """Fetch the current PR details from GitHub."""
-        return gh(f"{self.repo}/pulls/{self.pr}")
-
-    def remove_labels(self, pull: dict, *names: str):
-        """Remove the requested labels that are present on the PR."""
-        current = {label["name"] for label in pull["labels"]}
-        for name in names:
-            if name in current:
-                gh(f"{self.repo}/issues/{self.pr}/labels/{name}", "--method", "DELETE")
-
-    def commit_status(self, status: str):
-        """Publish the ai-review commit status for the reviewed head."""
-        gh(
-            f"{self.repo}/statuses/{self.state.head}",
-            payload={
-                "state": status,
-                "context": "ai-review",
-                "description": f"AI review: {self.state.status}; human approval still required",
+        t1 = time.monotonic()
+        mode, notes = run_reviewers(manifest, plan, output)
+        t2 = time.monotonic()
+        result = run_reporter(manifest, plan, notes, interactions, output)
+        dump_json(output / "result.json", result)
+        dump_json(
+            output / "metrics.json",
+            {
+                "mode": mode,
+                "groups": len(notes),
+                "duration_seconds": {
+                    "preprocessor": round(t1 - t0, 1),
+                    "lead_and_reviewers": round(t2 - t1, 1),
+                    "reporter": round(time.monotonic() - t2, 1),
+                },
             },
         )
+        result["elapsed"] = round(time.monotonic() - started)
+
+        latest = gh(f"{repo}/pulls/{pr}")
+        if (
+            latest["state"] != "open"
+            or AI_REVIEW_LABEL not in {label["name"] for label in latest["labels"]}
+            or (latest["base"]["ref"], latest["head"]["sha"]) != (base_ref, pr_head)
+        ):
+            if summary_id:
+                summary_banner(
+                    repo,
+                    summary_id,
+                    "WARNING",
+                    f"Round on `{pr_head[:12]}` discarded · the PR changed during review · {run_link}",
+                )
+            commit_status(repo, pr_head, "error")
+            command_feedback(
+                repo,
+                comment_id,
+                "WARNING",
+                "Round discarded · the PR changed during review",
+                f"Commit `{pr_head[:12]}` · {run_link}",
+            )
+            return
+
+        comment_url = request.get("comment_url") or f"{pr_url}#issuecomment-{comment_id}"
+        summary_id = publish_round(repo, pull, state, summary_id, comment_url, result, manifest, interactions, output)
+        publish_gate(repo, pr, state)
+        dump_json(output / "state.json", state)
+        command_feedback(
+            repo,
+            comment_id,
+            "TIP",
+            f"Round {state['round_total']} completed ({result['elapsed']}s)",
+            f"Commit `{pr_head[:12]}` · [View summary]({pr_url}#issuecomment-{summary_id}) · {run_link}",
+            summary_title=f"Round {state['round_total']} summary",
+            summary=result["summary"],
+        )
+    except Exception:
+        commit_status(repo, pr_head, "error")
+        if summary_id:
+            summary_banner(repo, summary_id, "CAUTION", f"Review failed on `{pr_head[:12]}` · {run_link}")
+        command_feedback(repo, comment_id, "CAUTION", "Run failed", run_link)
+        raise
+    finally:
+        head = sources / "head"
+        if (head / ".git").is_file():
+            git(workspace, "worktree", "remove", "--force", str(head))
+        shutil.rmtree(sources)
 
 
-# --- CLI entry point ---
+def redact_artifact(directory: Path, key: bytes):
+    """Mask literal gateway keys in run outputs, including uncompressed DSH sessions."""
+    directory = directory.resolve()
+    for path in directory.rglob("*"):
+        if path.is_symlink():
+            if not path.resolve().is_relative_to(directory):
+                path.unlink()
+        elif key and path.is_file():
+            content = path.read_bytes()
+            if key in content:
+                path.write_bytes(content.replace(key, b"*" * len(key)))
 
 
-def main() -> int:
-    """Run the authorize, prepare or review phase selected by the workflow."""
-    parser = argparse.ArgumentParser(description="Run one phase of AI review for a GitHub pull request.")
-    parser.add_argument("phase", choices=("authorize", "prepare", "review"))
-    parser.add_argument("--workspace", type=Path, default=Path.cwd())
-    parser.add_argument("--request", type=Path, default=Path("/tmp/ai-review/request.json"))
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    phases = parser.add_subparsers(dest="phase", required=True)
+    phases.add_parser("authorize")
+    phases.add_parser("review")
+    phases.add_parser("validate", help="Check a stage output file").add_argument("file", type=Path)
+    phases.add_parser("redact-artifact", help="Mask the gateway key before upload").add_argument("directory", type=Path)
     args = parser.parse_args()
-    workspace = args.workspace.resolve()
-
-    if args.phase == "review":
-        request = json.loads(args.request.read_text())
-        orchestrator = Orchestrator(workspace, request["pr"])
-        orchestrator.review(request)
-        return 0
-
+    if args.phase == "validate":
+        try:
+            validate_output(args.file)
+        except (ValueError, KeyError, TypeError, AttributeError, FileNotFoundError) as exc:
+            sys.exit(f"Validation failed: {type(exc).__name__}: {exc}")
+        print("OK")
+        return
+    if args.phase == "redact-artifact":
+        redact_artifact(args.directory, os.environ.get("AI_REVIEW_KEY", "").encode())
+        return
+    workspace = Path(os.environ["GITHUB_WORKSPACE"])
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    pr = event["pull_request"]["number"] if "pull_request" in event else event["issue"]["number"]
-    orchestrator = Orchestrator(workspace, pr)
-
+    repo = "repos/" + os.environ["GITHUB_REPOSITORY"]
     if args.phase == "authorize":
-        if orchestrator.authorize(os.environ["GITHUB_EVENT_NAME"], event):
-            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                output.write("authorized=true\n")
-        return 0
-
-    if args.phase == "prepare":
-        request = orchestrator.prepare(os.environ["GITHUB_EVENT_NAME"], event, os.environ["GITHUB_RUN_ID"])
+        request = authorize(repo, event, workspace)
         if request:
-            args.request.parent.mkdir(parents=True, exist_ok=True)
-            args.request.write_text(json.dumps(request))
+            with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
+                print("request=" + json.dumps(request), file=stream)
+        return
 
-            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                output.write(f"review=true\nhead={request['state']['head']}\n")
-                output.write(f"vllm_pin_file={request['vllm_pin_file']}\n")
-                if "doc-quality" in request["domains"]:
-                    output.write("doc_quality=true\n")
-
-    return 0
+    output = (
+        Path(os.environ["RUNNER_TEMP"])
+        / "ai-review"
+        / f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+    )
+    output.mkdir(parents=True, exist_ok=True)
+    review(repo, json.loads(os.environ["AI_REVIEW_REQUEST"]), event, workspace, output)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

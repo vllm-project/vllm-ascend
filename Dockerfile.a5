@@ -15,7 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-950-ubuntu22.04-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -96,9 +96,9 @@ RUN case "$TARGETPLATFORM" in \
 esac
 
 # ===== Install FLA =====
-ARG FLA_VERSION="26.11.0.dev20261126"
+ARG FLA_VERSION="26.11.0.dev20261210"
 ARG FLA_PACKAGE="flash-linear-attention-npu-a5"
-ARG FLASH_ATTN_NPU_VERSION="0.6.0"
+ARG FLASH_ATTN_NPU_VERSION="0.6.0.post2"
 RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     # Install memfabric_hybrid kernels
@@ -106,8 +106,11 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     # Install flash-linear-attention-npu from the Ascend mirror
     python3 -m pip install --force-reinstall --no-deps \
         "${FLA_PACKAGE}==${FLA_VERSION}" && \
-    # Install flash-attention-npu from the Ascend mirror
-    FLASH_ATTN_BUILD_NPU=950 python3 -m pip install --no-build-isolation --no-deps \
+    # Install flash-attention-npu from the Ascend mirror. FLASH_ATTN_BUILD_JOBS
+    # caps its source-build parallelism; the A5 (950) bwd_dispatch templates are
+    # extremely memory-heavy, so keep it low (4) to avoid OOMing the shared
+    # buildkitd node.
+    FLASH_ATTN_BUILD_JOBS=4 FLASH_ATTN_BUILD_NPU=950 python3 -m pip install --no-build-isolation --no-deps \
         "flash-attn-npu==${FLASH_ATTN_NPU_VERSION}" && \
     # Install mooncake-transfer-engine-npu from the Ascend nightly mirror
     python3 -m pip install "mooncake-transfer-engine-npu===0.3.14.post1" && \
@@ -124,7 +127,40 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
         "numpy==$(python3 -c 'from importlib.metadata import version; print(version("numpy"))')" && \
     python3 -m pip cache purge
 
+# ===== Install deep-build wheels & precompiled JIT cache (Ascend 950 aarch64) =====
+# Published by https://github.com/vllm-ascend/deep-build CI to the Ascend PyPI repo.
+ARG DEEP_GEMM_ASCEND_VERSION="0.1.6+gfd5d22d.cann9.3.0.20261203200000"
+ARG DEEP_EP_ASCEND_VERSION="1.1.0+ga161447.cann9.3.0.20261203200000"
+ARG DEEP_SELECT_ASCEND_VERSION="1.0.0+gbfa4507.cann9.3.0.20261203200000"
+ARG FLASH_MLA_ASCEND_VERSION="0.1.0+gbfba1fd.cann9.3.0.20261203200000"
+ARG TILE_KERNELS_VERSION="2.2.0+g370fc7f.cann9.3.0.20261203200000"
+ARG DEEP_JIT_CACHE_A5_VERSION="26.12.0+cann9.3.0.20261203200000.tl0115"
+RUN case "$(uname -m)" in \
+  aarch64) \
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" \
+    python3 -m pip install --no-deps --force-reinstall --only-binary=:all: \
+      "deep-gemm-ascend===${DEEP_GEMM_ASCEND_VERSION}" \
+      "deep-ep-ascend===${DEEP_EP_ASCEND_VERSION}" \
+      "deep-select-ascend===${DEEP_SELECT_ASCEND_VERSION}" \
+      "flash-mla-ascend===${FLASH_MLA_ASCEND_VERSION}" \
+      "tile-kernels===${TILE_KERNELS_VERSION}" \
+      "deep-jit-cache-a5===${DEEP_JIT_CACHE_A5_VERSION}" && \
+    ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)')" /opt/deep-build-cache && \
+    install -d -m 1777 /tmp/deep_gemm_jit /tmp/deep_ep_jit && \
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
+      "import deep_gemm, deep_ep, deep_select, flash_mla_ascend, tile_kernels, deep_jit_cache_a5" && \
+    python3 -m pip cache purge ;; \
+  *) echo "Skipping deep-build on $(uname -m)" ;; \
+esac
+ENV DG_JIT_CACHE_DIR="/tmp/deep_gemm_jit:/opt/deep-build-cache/dg_jit" \
+    EP_JIT_CACHE_DIR="/tmp/deep_ep_jit:/opt/deep-build-cache/ep_jit" \
+    TILELANG_CACHE_DIR="/opt/deep-build-cache/tilelang"
+
 # Append `libascend_hal.so` path (devlib) to LD_LIBRARY_PATH
 RUN echo 'export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib' >> ~/.bashrc
+
+RUN --mount=type=bind,source=tools/image_versions,target=/run/vllm-image-versions \
+    python3 -B /run/vllm-image-versions/collect.py Dockerfile.a5
 
 CMD ["/bin/bash"]

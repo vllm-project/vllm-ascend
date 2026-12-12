@@ -52,7 +52,8 @@ public:
         lengths_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(lengths_gm));
 
         const uint32_t snap_bytes = static_cast<uint32_t>(history_) * static_cast<uint32_t>(tile_) * sizeof(bfloat16_t);
-        const uint32_t total_ub = (align_ ? 2u : 1u) * snap_bytes + 3u * 64u * sizeof(int64_t) + 256u * sizeof(int32_t);
+        const uint32_t total_ub = (align_ ? 2u : 1u) * snap_bytes +
+            3u * gdn_recoverssm::kCachedLayers * sizeof(int64_t) + gdn_recoverssm::kMaxRows * sizeof(int32_t);
         pipe_.InitBuffer(ub_, total_ub);
     }
 
@@ -68,27 +69,24 @@ public:
         if (align_) {
             edge_snapshot = gdn_recoverssm::AllocUb<bfloat16_t>(ub_, elements, offset);
         }
-        auto base_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, 64, offset);
-        auto bstride_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, 64, offset);
-        auto tstride_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, 64, offset);
-        auto active_ub = gdn_recoverssm::AllocUb<int32_t>(ub_, 256, offset);
+        auto base_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, gdn_recoverssm::kCachedLayers, offset);
+        auto bstride_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, gdn_recoverssm::kCachedLayers, offset);
+        auto tstride_ub = gdn_recoverssm::AllocUb<int64_t>(ub_, gdn_recoverssm::kCachedLayers, offset);
+        auto active_ub = gdn_recoverssm::AllocUb<int32_t>(ub_, gdn_recoverssm::kMaxRows, offset);
 
         AscendC::GlobalTensor<bfloat16_t> page;
 
-        const bool cache_tables = layers_ > 0 && layers_ <= 64;
+        const bool cache_tables = layers_ > 0 && layers_ <= gdn_recoverssm::kCachedLayers;
         if (cache_tables) {
-            const uint32_t bytes = static_cast<uint32_t>(layers_) * sizeof(int64_t);
-            const AscendC::DataCopyExtParams tcopy(1, bytes, 0, 0, 0);
-            const AscendC::DataCopyPadExtParams<int64_t> tpad(false, 0, 0, 0);
-            AscendC::DataCopyPad(base_ub[0], base_addr_[0], tcopy, tpad);
-            AscendC::DataCopyPad(bstride_ub[0], block_strides_[0], tcopy, tpad);
-            AscendC::DataCopyPad(tstride_ub[0], token_strides_[0], tcopy, tpad);
+            gdn_recoverssm::LoadRows(base_ub, base_addr_, layers_);
+            gdn_recoverssm::LoadRows(bstride_ub, block_strides_, layers_);
+            gdn_recoverssm::LoadRows(tstride_ub, token_strides_, layers_);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(1);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(1);
         }
 
         int32_t num_active = 0;
-        const int32_t clamped_rows = rows_ < 256 ? rows_ : 256;
+        const int32_t clamped_rows = rows_ < gdn_recoverssm::kMaxRows ? rows_ : gdn_recoverssm::kMaxRows;
         for (int32_t r = 0; r < clamped_rows; ++r) {
             const int64_t from = ReadSource(r * src_stride_);
             const int32_t n = counts_.GetValue(r);
@@ -128,10 +126,12 @@ public:
 
             int64_t edge = -1;
             int32_t prefix = 0;
+            bool write_boundary = false;
             if (align_) {
                 edge = static_cast<int64_t>(boundaries_.GetValue(row));
                 prefix = lengths_.GetValue(row);
-                if (edge > null_page_ && prefix > 0) {
+                write_boundary = prefix > 0 && gdn_recoverssm::NeedsBoundary(edge, to, prefix, n, null_page_);
+                if (write_boundary) {
                     AscendC::DataCopyPad(
                         edge_snapshot[0],
                         page[static_cast<int64_t>(prefix - 1) * token_stride + channel],
@@ -142,7 +142,7 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(0);
 
-            if (align_ && edge > null_page_ && prefix > 0) {
+            if (write_boundary) {
                 page.SetGlobalBuffer(base + edge * page_stride);
                 AscendC::DataCopyPad(page[channel], edge_snapshot[0], store);
                 AscendC::PipeBarrier<PIPE_MTE3>();

@@ -15,7 +15,7 @@ Set these variables in the existing launcher before it starts the relevant proce
 | | FX graph dump directory override | `VLLM_DEBUG_DUMP_PATH` | `/root/ascend/log/debug/fx` |
 | **Ascend / CANN** | [Working directory](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/maintenref/envvar/envref_07_0007.html), including logs | `ASCEND_WORK_PATH` | `/root/ascend/log/cann/work` |
 | | [Cache directory](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/maintenref/envvar/envref_07_0006.html) | `ASCEND_CACHE_PATH` | `/root/ascend/log/cann/cache` |
-| **PyTorch / torch_npu** | [Inductor compilation cache](https://docs.pytorch.org/tutorials/recipes/torch_compile_caching_configuration_tutorial.html) | `TORCHINDUCTOR_CACHE_DIR` | `/root/ascend/log/cann/torchinductor` |
+| **PyTorch / TorchNPU** | [Inductor compilation cache](https://docs.pytorch.org/tutorials/recipes/torch_compile_caching_configuration_tutorial.html) | `TORCHINDUCTOR_CACHE_DIR` | `/root/ascend/log/cann/torchinductor` |
 | **Triton Ascend** | [Base directory](https://github.com/triton-lang/triton-ascend/blob/main/docs/en/environment_variable_and_compiler_options_reference.md) | `TRITON_HOME` | `/root/ascend/log/triton` |
 | | Compilation cache override | `TRITON_CACHE_DIR` | `/root/ascend/log/cache/triton` |
 
@@ -30,8 +30,8 @@ Add the fields below to the JSON objects passed to the listed flags in your exis
 | Service log files | `--additional-config` | `ascend_log_path` | `/root/ascend/log/vllm_ascend` |
 | Watchdog stack dumps | `--watchdog-config` | `dump_dir` | `/root/ascend/log/watchdog` |
 | Runtime Guard configuration file | `--additional-config` | `runtime_config_path` | `/root/ascend/log/runtime/config/runtime_config.json` |
-| [Runtime Guard incident reports](../feature_guide/runtime_guard.md) | `--additional-config` | `runtime_report_dir` | `/root/ascend/log/runtime/report` |
-| [Runtime Guard KV cache dumps](../feature_guide/runtime_guard.md) | `--additional-config` | `runtime_dump_dir` | `/root/ascend/log/runtime/kv_cache` |
+| [Runtime Guard](../feature_guide/runtime_guard.md) | `--additional-config` | `runtime_report_dir` | `/root/ascend/log/runtime/report` |
+| [Runtime Guard](../feature_guide/runtime_guard.md) | `--additional-config` | `runtime_dump_dir` | `/root/ascend/log/runtime/kv_cache` |
 | [msprobe capture configuration file](../../developer_guide/performance_and_debug/msprobe_guide.md) | `--additional-config` | `dump_config_path` | `/root/ascend/log/msprobe/config.json` |
 | FX graph dumps | `--compilation-config` | `debug_dump_path` | `/root/ascend/log/debug/fx` |
 | [Ascend PyTorch profiler traces](../../developer_guide/performance_and_debug/service_profiling_guide.md#ascend-pytorch-profiler) | `--profiler-config` | `profiler`, `torch_profiler_dir` | `"torch"`, `"/root/ascend/log/profiler/torch"`, respectively |

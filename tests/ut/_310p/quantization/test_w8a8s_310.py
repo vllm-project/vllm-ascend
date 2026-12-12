@@ -25,26 +25,6 @@ class TestAscendW8A8SLinearMethod310(TestBase):
     def setUp(self):
         self.method = AscendW8A8SLinearMethod310()
 
-    def test_get_weight_310(self):
-        weight = self.method.get_weight(10, 20)
-        self.assertEqual(weight["weight"].dtype, torch.int8)
-        self.assertEqual(weight["weight"].shape, (20, 10))
-
-    def test_get_pertensor_param_310(self):
-        params = self.method.get_pertensor_param(torch.float16)
-        self.assertEqual(params["input_scale"].dtype, torch.float16)
-        self.assertEqual(params["input_offset"].dtype, torch.int8)
-        self.assertEqual(params["input_scale"].shape, (1,))
-        self.assertEqual(params["input_offset"].shape, (1,))
-
-    def test_get_perchannel_param_310(self):
-        params = self.method.get_perchannel_param(10, torch.float16)
-
-        self.assertEqual(params["quant_bias"].dtype, torch.int32)
-        self.assertEqual(params["deq_scale"].dtype, torch.int64)
-        self.assertEqual(params["quant_bias"].shape, (10,))
-        self.assertEqual(params["deq_scale"].shape, (10,))
-
     @patch("torch.ops.vllm.quantize")
     @patch("torch_npu.npu_quant_matmul")
     def test_apply_with_x_not_int8_310(self, mock_npu_quant_matmul, mock_quantize):

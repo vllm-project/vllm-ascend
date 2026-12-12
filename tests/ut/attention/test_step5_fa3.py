@@ -56,7 +56,6 @@ def test_step5_hardware_and_model_routing(selection, device, installed, arch, sp
         "cache_dtype",
         "c8",
         "has_sink",
-        "use_pcp",
         "use_dcp",
         "use_rswa",
         "use_batch_invariant",
@@ -64,7 +63,6 @@ def test_step5_hardware_and_model_routing(selection, device, installed, arch, sp
         "use_per_head_quant_scales",
         "use_adaptive_verification",
         "pipeline_parallel_size",
-        "prefill_context_parallel_size",
         "decode_context_parallel_size",
         "use_compress",
         "use_sparse",
@@ -95,6 +93,7 @@ def test_step5_unsupported_configurations_fall_back(selection, fault):
 @pytest.mark.parametrize("num_reqs", [1, 2, 4])
 def test_step5_mtp_graph_padding_bounds_scheduler_batch(fa3, num_reqs):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.use_pcp = False
     builder.capture_sizes, builder.capture_query_len = {16}, 4
     builder.max_num_reqs, builder.block_size = 16, 128
     spec = (16, 1, 128, torch.bfloat16, 0.1, 0.0, None)
@@ -120,3 +119,13 @@ def test_step5_mtp_graph_padding_bounds_scheduler_batch(fa3, num_reqs):
 
     fa3.get_scheduler_metadata.side_effect = scheduler
     builder.build(0, common)
+
+
+def test_step5_pcp_uses_fa3(selection):
+    r = selection
+    r.device = r.profiles.AscendDeviceType.A5
+    r.config.model_config = NS(hf_config=NS(architectures=["Step5ForConditionalGeneration"]))
+    r.config.speculative_config = NS(method="mtp", draft_model_config=NS())
+    r.config.parallel_config.prefill_context_parallel_size = 2
+    r.selector.use_pcp = True
+    assert "flash_attention_v3" in r.select()

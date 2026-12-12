@@ -16,7 +16,7 @@
         docker pull "$IMAGE"
         ```
 
-    #### Start the container
+    #### Start the Container
 
     === "Ubuntu"
 

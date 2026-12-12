@@ -25,7 +25,10 @@ def _load_dispatch(class_name, methods, base, **dependencies):
         n
         for n in ops_tree.body
         if (isinstance(n, ast.FunctionDef) and n.name == "can_fuse_qsa_compress_norm_store")
-        or (isinstance(n, ast.Assign) and all(isinstance(t, ast.Name) and t.id.isupper() for t in n.targets))
+        or (
+            isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "_FUSED_INDEX_HEAD_DIM" for t in n.targets)
+        )
     ]
     module = ast.fix_missing_locations(
         ast.Module(

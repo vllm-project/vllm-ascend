@@ -40,6 +40,8 @@ The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. Both PD r
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
 
 Select the image for your target hardware.
@@ -298,12 +300,14 @@ Check MemCache dependency versions in Section 5.5. Budget pool DRAM and UBS IO m
 ### 4.4 Verify the GBSA interface
 
 Qwen3.8-Flash-Next uses the `cann_ops_transformer` Python interface for standard GBSA Decode
-and Union GBSA Prefill. After installing the CANN ops package for your device and initializing
+and Union GBSA Prefill. Prefill also requires the CANN ops-nn `union_sparse_gen` interface
+to prepare the Union indices, counts, and mask. After installing the CANN ops package for your device and initializing
 the CANN and ATB environments, run this check in the same shell you will use to start
 `vllm serve`. For Docker installations, run it inside the serving container.
 
 ```bash
 python -c "from cann_ops_transformer.ops.attention.generic_block_sparse_attention import generic_block_sparse_attention"
+python -c "from cann_ops_nn import union_sparse_gen"
 ```
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
@@ -334,6 +338,7 @@ Before starting:
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
         --host 0.0.0.0 \
@@ -373,6 +378,7 @@ Before starting:
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
         --host 0.0.0.0 \
@@ -544,6 +550,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"
     export GLOO_SOCKET_IFNAME="${nic_name}"
@@ -702,6 +709,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
     unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
     export PYTHONHASHSEED=0
@@ -800,7 +808,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     Run Prefill and Decode in separate terminals. Start the proxy after both APIs are ready. Port 8087 is also used by the colocated example, so stop that service before starting this proxy.
 
-    These commands retain `VLLM_VERSION=0.32.0` from the validated runtime. This variable overrides vLLM version detection; it does not install or upgrade vLLM. Initialize CANN/ATB as described in Section 4.1.
+    Initialize CANN/ATB as described in Section 4.1. Both roles unset `VLLM_VERSION` so vLLM Ascend detects the installed vLLM version.
 
     **Prefill:**
 
@@ -819,7 +827,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export GLOO_SOCKET_IFNAME="${nic_name}"
     export TP_SOCKET_IFNAME="${nic_name}"
     export HCCL_SOCKET_IFNAME="${nic_name}"
-    export VLLM_VERSION=0.32.0
+    unset VLLM_VERSION
     export VLLM_RPC_TIMEOUT=3600000
     export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
@@ -889,7 +897,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export GLOO_SOCKET_IFNAME="${nic_name}"
     export TP_SOCKET_IFNAME="${nic_name}"
     export HCCL_SOCKET_IFNAME="${nic_name}"
-    export VLLM_VERSION=0.32.0
+    unset VLLM_VERSION
     export VLLM_RPC_TIMEOUT=3600000
     export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
@@ -1088,6 +1096,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     unset VLLM_PP_LAYER_PARTITION
     export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
     export HCCL_BUFFSIZE=512
+    export HCCL_OP_EXPANSION_MODE=AIV
 
     for rank in 0 1 2 3; do
         first_device=$((rank * 2))
@@ -1240,6 +1249,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     unset VLLM_PP_LAYER_PARTITION
     export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
     export HCCL_BUFFSIZE=512
+    export HCCL_OP_EXPANSION_MODE=AIV
 
     for rank in 0 1 2 3; do
         first_device=$((8 + rank * 2))
@@ -1521,6 +1531,7 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
     export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"
     export GLOO_SOCKET_IFNAME="${nic_name}"
@@ -1668,6 +1679,7 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
     export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"
     export GLOO_SOCKET_IFNAME="${nic_name}"
@@ -1909,7 +1921,16 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
 - **New pool:** follow **Prepare a new pool** in the matching hardware tab, using only the devices mapped in Section 4.3. Choose all endpoint and resource values before editing the INI copies.
 - **Existing pool:** skip the new-pool exports, template copying, INI edits, and MetaService startup below. Use the existing pool's MetaService/ConfigStore endpoints and approved LocalService files in `MEMCACHE_CONFIG_DIR` (A2/A3: `mmc-local.conf`; 950DT products: `mmc-local-p.conf` and `mmc-local-d.conf`). Preserve its storage initialization policy; do not apply the new-pool `force_new_disk=true` example. Check the existing service's actual endpoints, then continue with the matching service environment and P/D commands.
 
-`dram.size` and `ubsio.mem.size_in_gb` apply per DRAM-enabled LocalService; budget their total alongside Engram, vLLM, and operating-system memory. `world_size` is pool capacity; `device_count` counts the host's DRAM-enabled LocalServices, not SSDs. LocalServices run inside P/D workers; the `ubsio.standalone.*` keys do not require a separate process.
+    On A3, reuse the existing MetaService and ConfigStore, but do not reuse a
+    worker configuration that contributes pool memory or enables local SSD.
+    Before starting vLLM, verify that the standalone provider is running and
+    has registered DRAM capacity. In the P/D worker's `mmc-local.conf`, set
+    `ock.mmc.local_service.dram.size` and `ock.mmc.local_service.hbm.size` to
+    `0GB`, and set `ock.mmc.local_service.storage.enabled` to `false`.
+
+`dram.size` and `ubsio.mem.size_in_gb` apply per DRAM-enabled LocalService. Budget both alongside Engram, vLLM, and operating-system memory. `world_size` is the maximum number of LocalServices MemCache supports in the pool. `device_count` counts the host's DRAM-enabled LocalServices. In the default co-located setup, the P/D workers initialize their LocalServices and read the `ubsio.standalone.*` settings from their worker configuration.
+
+For MemCache pooling on A3, follow the A3 tab below to start the standalone provider with `mmc-local-standalone.conf` and point the P/D workers at the zero-capacity `mmc-local.conf`.
 
 !!! note "Check host huge pages if pooling stalls"
 
@@ -2081,6 +2102,7 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"
     export GLOO_SOCKET_IFNAME="${nic_name}"
@@ -2135,7 +2157,7 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
 
     **Prepare a new pool:**
 
-    The following values come from the single-host A3 configuration: MetaService and P/D share the host network, with 16 DRAM-enabled LocalServices and two SSD-backed devices already mapped in Section 4.3. Select these values before editing either INI file below. For an existing pool, skip this preparation block as described above.
+    MetaService, one standalone Memcache provider, and P/D share the host network. The provider owns the DRAM pool and the two SSD-backed devices already mapped in Section 4.3. If reusing an existing pool, check that it already has a standalone provider and a zero-capacity worker configuration.
 
     ```bash
     export MEMCACHE_META_URL="tcp://127.0.0.1:15000"
@@ -2145,19 +2167,20 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
     export MEMCACHE_EVICT_LOW=60
     export MEMCACHE_SSD_PATHS="/dev/loop0:/dev/loop1"
     export MEMCACHE_WORLD_SIZE=256
-    export MEMCACHE_DRAM_SIZE=10GB
+    export MEMCACHE_DRAM_SIZE=160GB
     export MEMCACHE_MAX_DRAM_SIZE=1024GB
-    export MEMCACHE_UBS_IO_MEM_GB=10
-    export MEMCACHE_DEVICE_COUNT=16
+    export MEMCACHE_UBS_IO_MEM_GB=160
+    export MEMCACHE_DEVICE_COUNT=1
     export MEMCACHE_FORCE_NEW_DISK=true
     ```
 
-    Replace `/dev/loop0:/dev/loop1` with the two device paths already mapped in Section 4.3. These new-pool values allocate `10GB` of DRAM and `10` GB for UBS IO per LocalService; `force_new_disk=true` reinitializes SSD cache storage at startup.
+    Replace `/dev/loop0:/dev/loop1` with the two device paths already mapped in Section 4.3. Size ordinary pool DRAM and the separate UBS IO memory for this host. With `force_new_disk=true`, provider startup reinitializes SSD cache storage.
 
-    After a host reboot, confirm that the backing filesystem is mounted and check the loop mappings with `losetup -l`. Identify any dedicated NVMe device by its serial number or WWN. If a device path changes, update both the Docker mapping and `ubsio.disk.path`. Run `blockdev --getsize64` on each configured device inside the container before starting P and D. If MemCache initialization fails after model loading, check these devices even if MetaService is listening.
+    After a host reboot, confirm that the backing filesystem is mounted and check the loop mappings with `losetup -l`. Identify any dedicated NVMe device by its serial number or WWN. If a device path changes, update both the Docker mapping and `ubsio.disk.path`. Run `blockdev --getsize64` on each configured device inside the container before starting the provider.
 
     ```bash
     cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-meta.conf" "${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
+    cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-local.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local-standalone.conf"
     cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-local.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local.conf"
     ```
 
@@ -2172,9 +2195,9 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
     ock.mmc.evict_threshold_low = <MEMCACHE_EVICT_LOW>
     ```
 
-    Fill both INI files with the selected values; running `export` later does not update either file.
+    Fill all three INI files with the selected values; running `export` later does not update them.
 
-    In the copied `${MEMCACHE_CONFIG_DIR}/mmc-local.conf`, edit the following keys:
+    Configure the standalone provider in `${MEMCACHE_CONFIG_DIR}/mmc-local-standalone.conf`.
 
     ```ini
     ock.mmc.meta_service_url = <MEMCACHE_META_URL>
@@ -2191,7 +2214,9 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
     ubsio.standalone.force_new_disk = <MEMCACHE_FORCE_NEW_DISK>
     ```
 
-    **Start MetaService:**
+    Edit the copied worker file `mmc-local.conf` to use the same endpoints, protocol, `world_size`, and maximum DRAM size as the provider. In the worker file, set `ock.mmc.local_service.dram.size=0GB`, `ock.mmc.local_service.hbm.size=0GB`, and `ock.mmc.local_service.storage.enabled=false`. Keep the `ubsio.*` entries in the provider file.
+
+    **Start MetaService and the standalone provider**
 
     Start MetaService in the serving container with the library exports above, unless the pool is already running:
 
@@ -2200,7 +2225,7 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
     python -c "from memcache_hybrid import MetaService; MetaService.main()"
     ```
 
-    After its configured ports are listening (`ss -lntp`), initialize the model runtime from Section 4 and run the complete Prefill and Decode commands below in separate terminals. Set the library directories in each terminal as described above; `MEMCACHE_CONFIG_DIR` is the mounted personal configuration directory from Section 4.3.
+    After the MetaService ports are listening (`ss -lntp`), [start the standalone provider](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment) and wait for its capacity to register. Initialize the model runtime from Section 4 and run the Prefill and Decode commands below in separate terminals. Use the library directories and mounted `MEMCACHE_CONFIG_DIR` from the preparation steps.
 
     **Prefill:**
 
@@ -2274,6 +2299,7 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export HCCL_OP_EXPANSION_MODE=AIV
     export VLLM_HOST_IP="${local_ip}"
     export HCCL_IF_IP="${local_ip}"
     export GLOO_SOCKET_IFNAME="${nic_name}"
@@ -2692,7 +2718,7 @@ curl "http://127.0.0.1:8088/v1/chat/completions" \
     }'
 ```
 
-The final answer is returned in `choices[0].message.content`, while the parsed reasoning is returned separately in the `reasoning_content` field of the response.
+On vLLM v0.34.0, read the final answer from `choices[0].message.content` and the parsed reasoning from `choices[0].message.reasoning`.
 
 To disable thinking and request a direct answer, use the following request:
 
@@ -2792,7 +2818,7 @@ Use the configuration for your hardware and deployment mode. The table summarize
 | 950DT products | Prefill (three-tier pooling) | 0–3 | 2 × 1 × 2 (EP4) | 262144 | 64 | 4096 |
 | 950DT products | Decode (three-tier pooling) | 4–7 | 2 × 1 × 2 (EP4) | 262144 | 64 | 4096 |
 
-Pair the P/D rows for your hardware. A2 uses two eight-device hosts; A3 uses one 16-device host. A2/A3 Prefill sets `--enforce-eager`; 950DT products Prefill sets `cudagraph_mode=NONE`. All PD Decode examples use `FULL_DECODE_ONLY` with static kernels enabled.
+Pair the P/D rows for your hardware. A2 uses two eight-device hosts; A3 uses one 16-device host. On A2 and A3, Prefill uses `--enforce-eager` for basic PD, long context, and three-tier pooling. The 10k image-and-text Prefill example in Section 5.3 uses `cudagraph_mode=NONE` on all three platforms. All 950DT Prefill examples use `cudagraph_mode=NONE`. All PD Decode examples use `FULL_DECODE_ONLY` with static kernels enabled.
 
 For MemCache three-tier pooling, A2 uses the basic PD token budgets above. Use the dedicated pooling rows for A3 and 950DT products and the corresponding commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). Both 950DT products roles use `HCCL_BUFFSIZE=512`. Pool and UBS IO memory must be budgeted separately from Engram CPU offload.
 
@@ -2817,3 +2843,7 @@ Model Runner V2 automatically reduces CPU synchronization during decode when the
 ## 10 FAQ
 
 For common environment, installation, and parameter issues, refer to the [Public FAQs](../../faqs.md).
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

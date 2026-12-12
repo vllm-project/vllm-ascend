@@ -91,6 +91,7 @@ class MemoryGVAStore:
             return -1
         self.copies.append((direction, list(addrs)))
         for gva, addr, size in zip(gvas, addrs, sizes, strict=True):
+            addr, size = int(addr), int(size)
             if direction == 0:
                 self.pool[gva : gva + size] = ctypes.string_at(addr, size)
             else:
@@ -102,7 +103,7 @@ class MemoryGVAStore:
         self.published.update(key for key, result in zip(keys, results, strict=True) if result == 0)
         return [0] * len(keys)
 
-    def batch_get_key_info(self, keys, *, for_load=False):
+    def batch_get_key_info(self, keys):
         return [
             SimpleNamespace(gva_list=lambda k=key: [self.objects[k][0]], size=lambda k=key: self.objects[k][1])
             if key in self.published
@@ -254,6 +255,7 @@ def save_prefix(worker):
     worker.start_load_kv(meta)
     for layer in range(worker.num_layers):
         forward_layer(worker, meta)
+    worker.wait_for_previous_save()
     worker.get_finished(set(), meta)
 
 
@@ -300,6 +302,7 @@ class TestMooncakeSharedSourceLayerwise(unittest.TestCase):
                 # The cache-only cut and its normal forward share one load.
                 connector.wait_for_layer_load(name)
             connector.save_kv_layer(name, [], None)
+        worker.wait_for_previous_save()
 
     def test_roundtrip_keeps_shared_source_prefetch_order(self):
         for bounded in (False, True):
@@ -560,7 +563,10 @@ class TestSharedSourceLayerwise(unittest.TestCase):
                         forward_layer(worker, meta)
                     fence.assert_not_called()
                     forward_layer(worker, meta)
-                    fence.assert_called_once()
+                    fence.assert_not_called()
+                    self.assertEqual(worker._attention_saved_layers, set(range(count)))
+                    worker.wait_for_previous_save()
+                    fence.assert_called_once_with(count)
                 worker.get_finished(set(), meta)
                 if pcp_rank != 0:
                     # For DCP1, only PCP rank 0 publishes the replicated KV.
@@ -720,6 +726,7 @@ class TestSharedSourceLayerwise(unittest.TestCase):
             name = f"model.layers.{layer}.v41_attn"
             conn.wait_for_layer_load(name)
             conn.save_kv_layer(name, [], None)
+        worker.wait_for_previous_save()
         self.assertTrue(store.published)
 
     def test_failed_load_reports_request_and_disables_saves(self):
@@ -799,6 +806,7 @@ class TestSharedSourceLayerwise(unittest.TestCase):
         def save():
             try:
                 forward_layer(worker, meta)
+                worker.wait_for_previous_save()
             except Exception as exc:
                 errors.append(exc)
             finally:
@@ -833,5 +841,6 @@ class TestSharedSourceLayerwise(unittest.TestCase):
             forward_layer(worker, meta)
         store.fail_copy = True
         forward_layer(worker, meta)
+        worker.wait_for_previous_save()
         self.assertTrue(worker._save_disabled.is_set())
         self.assertFalse(store.published)

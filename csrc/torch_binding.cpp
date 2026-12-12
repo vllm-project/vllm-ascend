@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-#include <dlfcn.h>
 #include <torch/extension.h>
 #include <torch/library.h>
 #include <torch/version.h>
@@ -33,13 +32,10 @@
 #include "aclnn_torch_adapter/op_api_common.h"
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
-#include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
-#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
-#include "mla_preprocess/mla_preprocess_torch_adpt.h"
-#endif
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
+#include "gmm/gmm_swiglu_oai_mx_quant/gmm_swiglu_oai_mx_quant_torch_adpt.h"
 #include "attention/sparse_flash_attention_vllm/sparse_flash_attention_vllm_torch_adpt.h"
 #include "attention/sparse_flash_mla_vllm/sparse_flash_mla_vllm_torch_adpt.h"
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
@@ -52,11 +48,11 @@
 #include "attention/indexer_region_score/indexer_region_score_torch_adpt.h"
 #include "moe/causal_conv1d_v310/causal_conv1d_310_torch_adpt.h"
 #include "attention/attn_res_fwd/attn_res_fwd_torch_adpt.h"
+#include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_torch_adpt.h"
+#include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule_v310/recurrent_gated_delta_rule_310_torch_adpt.h"
-#include "attention/k2q_csr/k2q_csr_torch_adpt.h"
 #include "attention/hisparse_resolve_residency/hisparse_resolve_residency_torch_adpt.h"
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
-#include "moe/situ_mx_quant/situ_mx_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant/grouped_matmul_situ_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant_msd/grouped_matmul_situ_quant_msd_torch_adpt.h"
 #include <c10/core/Device.h>
@@ -486,7 +482,8 @@ void unregister_pinned_host_mmap(const torch::Tensor& host_tensor)
 
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 // Direct kernel wrappers depend on vllm_ascend_kernels, which is skipped on
-// 310P and A5 builds.
+// 310P and A5 builds. The LoRA wrappers below are guarded separately because
+// their kernels are built on 310P as well.
 void swap_blocks_impl(torch::Tensor& src, torch::Tensor& dst,
                  const torch::Tensor& block_mapping, aclrtStream stream)
 {
@@ -544,6 +541,11 @@ void swap_blocks(torch::Tensor &x, torch::Tensor &y, const torch::Tensor &z)
     return;
 }
 
+#endif
+
+// LoRA kernels are also built on 310P, where the remaining direct kernels are
+// not available.
+#if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) || defined(VLLM_ENABLE_LORA_DIRECT_KERNELS)
 AscendType get_dtype_from_torch(at::ScalarType scalarType)
 {
     if (scalarType == at::ScalarType::Float) {
@@ -595,8 +597,8 @@ void bgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
     return;
 }
 
-at::Tensor bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Tensor &y,
-                       int64_t slice_offset, int64_t slice_size)
+void bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Tensor &y,
+                 int64_t slice_offset, int64_t slice_size)
 {
     at::ScalarType scalar_type = y.scalar_type();
     TORCH_CHECK(scalar_type == torch::kHalf || scalar_type == torch::kBFloat16, "only support half and bf16");
@@ -612,20 +614,18 @@ at::Tensor bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, a
     TORCH_CHECK((slice_size + slice_offset) <= y.size(1),
                 "slice_size + slice_offset should be smaller than the second dimension of y")
 
-    at::Tensor y_out = y;
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
     void* indices_ptr = indices.data_ptr();
     int indices_size = indices.size(0);
     void* y_ptr = y.data_ptr();
-    void* y_out_ptr = y_out.data_ptr();
     int batch_size = x.size(0);
     int lora_rank = x.size(1);
     int output_full_dim = y.size(1);
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     at_npu::native::OpCommand cmd;
     cmd.Name("bgmv_expand");
-    cmd.SetCustomHandler([scalar_type, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, y_out_ptr, batch_size, lora_rank,
+    cmd.SetCustomHandler([scalar_type, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, batch_size, lora_rank,
                           slice_offset, slice_size, output_full_dim]() -> int {
         auto dtype = get_dtype_from_torch(scalar_type);
         int device_id = 0;
@@ -633,12 +633,11 @@ at::Tensor bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, a
         TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
         int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
         TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
-        bgmv_expand_impl(dtype, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, y_out_ptr, batch_size,
+        bgmv_expand_impl(dtype, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, y_ptr, batch_size,
                          num_tokens_per_core, lora_rank, slice_size, slice_offset, output_full_dim);
         return 0;
     });
     cmd.Run();
-    return y_out;
 }
 
 void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at::Tensor &seq_len,
@@ -683,8 +682,8 @@ void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
     return;
 }
 
-at::Tensor sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at::Tensor &seq_len,
-                       at::Tensor &y, int64_t slice_offset, int64_t slice_size)
+void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at::Tensor &seq_len,
+                 at::Tensor &y, int64_t slice_offset, int64_t slice_size)
 {
     at::ScalarType scalar_type = y.scalar_type();
     TORCH_CHECK(scalar_type == torch::kHalf || scalar_type == torch::kBFloat16, "only support half and bf16");
@@ -697,7 +696,6 @@ at::Tensor sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indic
     TORCH_CHECK((slice_size + slice_offset) <= y.size(1),
                 "slice_size + slice_offset should be smaller than the second dimension of y")
 
-    at::Tensor y_out = y;
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
     void* lora_indices_ptr = lora_indices.data_ptr();
@@ -705,14 +703,13 @@ at::Tensor sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indic
     int lora_indices_size = lora_indices.size(0);
     int seq_len_size = seq_len.size(0);
     void* y_ptr = y.data_ptr();
-    void* y_out_ptr = y_out.data_ptr();
     int batch_size = x.size(0);
     int lora_rank = x.size(1);
     int output_full_dim = y.size(1);
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     at_npu::native::OpCommand cmd;
     cmd.Name("sgmv_expand");
-    cmd.SetCustomHandler([scalar_type, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr, seq_len_size, y_ptr, y_out_ptr,
+    cmd.SetCustomHandler([scalar_type, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr, seq_len_size, y_ptr,
                           batch_size, lora_rank, slice_offset, slice_size, output_full_dim]() -> int {
         auto dtype = get_dtype_from_torch(scalar_type);
         int device_id = 0;
@@ -720,151 +717,100 @@ at::Tensor sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indic
         TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
         int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
         TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
-        sgmv_expand_impl(dtype, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr, seq_len_size, y_ptr, y_out_ptr,
+        sgmv_expand_impl(dtype, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr, seq_len_size, y_ptr, y_ptr,
                          batch_size, num_tokens_per_core, lora_rank, slice_size, slice_offset, output_full_dim);
         return 0;
     });
     cmd.Run();
-    return y_out;
 }
+#endif
+
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+namespace {
+constexpr int64_t kRecoverSSMMaxRows = 256;
+constexpr int64_t kRecoverSSMMaxHeads = 32;
+constexpr uint32_t kRecoverSSMVectorCores = 48;
+
+int64_t RecoverSSMRows(const at::Tensor &indices)
+{
+    TORCH_CHECK(indices.numel() <= kRecoverSSMMaxRows, "RecoverSSM supports up to ", kRecoverSSMMaxRows, " rows");
+    return indices.numel();
+}
+
+// Resolve pointers before enqueueing so the handler captures only launch arguments.
+template <typename Kernel, typename... Args>
+void LaunchRecoverSSM(const char* name, Kernel kernel, Args... args)
+{
+    auto stream = c10_npu::getCurrentNPUStream().stream();
+    at_npu::native::OpCommand cmd;
+    cmd.Name(name);
+    cmd.SetCustomHandler([=]() -> int {
+        kernel(stream, args...);
+        return 0;
+    });
+    cmd.Run();
+}
+}  // namespace
 
 void gdn_recoverssm_compact(
     at::Tensor &conv_state_ref,
     const at::Tensor &base_addr, const at::Tensor &block_strides, const at::Tensor &token_strides,
     const at::Tensor &source, const at::Tensor &counts, const at::Tensor &finals,
     const at::Tensor &boundaries, const at::Tensor &lengths,
-    int64_t rows, int64_t layers, int64_t src_stride, int64_t null_page,
-    int64_t channels, int64_t history, int64_t tile, bool align)
+    int64_t null_page, int64_t history, int64_t tile, bool align)
 {
-    (void)conv_state_ref;
-    TORCH_CHECK(rows <= 256, "gdn_recoverssm_compact: rows must be <= 256, got ", rows);
     TORCH_CHECK(source.scalar_type() == torch::kInt32 || source.scalar_type() == torch::kInt64,
                 "gdn_recoverssm_compact: source must be int32 or int64");
-    bool index_is_int64 = (source.scalar_type() == torch::kInt64);
-    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
-    void *p_base = base_addr.data_ptr(), *p_bs = block_strides.data_ptr(), *p_ts = token_strides.data_ptr();
-    void *p_src = source.data_ptr(), *p_cnt = counts.data_ptr(), *p_fin = finals.data_ptr();
-    void *p_bnd = boundaries.data_ptr(), *p_len = lengths.data_ptr();
-    at_npu::native::OpCommand cmd;
-    cmd.Name("gdn_recoverssm_compact");
-    cmd.SetCustomHandler([=]() -> int {
-        gdn_recoverssm_compact_impl(
-            stream, p_base, p_bs, p_ts, p_src, p_cnt, p_fin, p_bnd, p_len,
-            static_cast<int32_t>(rows), static_cast<int32_t>(layers), static_cast<int32_t>(src_stride),
-            static_cast<int32_t>(null_page), static_cast<int32_t>(channels), static_cast<int32_t>(history),
-            static_cast<int32_t>(tile), align, index_is_int64, 48u);
-        return 0;
-    });
-    cmd.Run();
+    LaunchRecoverSSM("gdn_recoverssm_compact", gdn_recoverssm_compact_impl,
+        base_addr.data_ptr(), block_strides.data_ptr(), token_strides.data_ptr(), source.data_ptr(),
+        counts.data_ptr(), finals.data_ptr(), boundaries.data_ptr(), lengths.data_ptr(),
+        RecoverSSMRows(source), base_addr.numel(), source.stride(0), null_page, conv_state_ref.size(1),
+        history, tile, align, source.scalar_type() == torch::kInt64, kRecoverSSMVectorCores);
 }
 
 void gdn_recoverssm_step_meta(
     const at::Tensor &starts, const at::Tensor &slots, at::Tensor &meta,
-    int64_t tokens, int64_t rows, int64_t index_stride, int64_t pages, int64_t page_rows, int64_t write_row_map)
+    int64_t tokens, int64_t pages, int64_t page_rows)
 {
-    TORCH_CHECK(rows <= 256, "gdn_recoverssm_step_meta: rows must be <= 256, got ", rows);
-    TORCH_CHECK(starts.scalar_type() == torch::kInt32 && slots.scalar_type() == torch::kInt32 &&
-                    meta.scalar_type() == torch::kInt32,
-                "gdn_recoverssm_step_meta: starts, slots, and meta must be int32");
-    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
-    void *p_st = starts.data_ptr(), *p_sl = slots.data_ptr(), *p_mt = meta.data_ptr();
-    at_npu::native::OpCommand cmd;
-    cmd.Name("gdn_recoverssm_step_meta");
-    cmd.SetCustomHandler([=]() -> int {
-        gdn_recoverssm_step_meta_impl(
-            stream, p_st, p_sl, p_mt, static_cast<int32_t>(tokens), static_cast<int32_t>(rows),
-            static_cast<int32_t>(index_stride), static_cast<int32_t>(pages),
-            static_cast<int32_t>(page_rows), static_cast<int32_t>(write_row_map));
-        return 0;
-    });
-    cmd.Run();
+    LaunchRecoverSSM("gdn_recoverssm_step_meta", gdn_recoverssm_step_meta_impl,
+        starts.data_ptr<int32_t>(), slots.data_ptr<int32_t>(), meta.data_ptr<int32_t>(), tokens,
+        RecoverSSMRows(slots), slots.stride(0), pages, page_rows);
 }
 
-void gdn_recoverssm_pack_verify(
+void gdn_recoverssm_verify_bf16(
     const at::Tensor &q, const at::Tensor &k, const at::Tensor &a, const at::Tensor &b,
     const at::Tensor &alog, const at::Tensor &bias, const at::Tensor &meta,
-    at::Tensor &packed, at::Tensor &gates,
-    int64_t q_stride, int64_t k_stride, int64_t a_stride, int64_t b_stride,
-    int64_t num_k_heads, int64_t gqa_ratio, bool precomputed_exp)
+    at::Tensor &packed, at::Tensor &gates, at::Tensor &yws, at::Tensor &gws,
+    const at::Tensor &state, const at::Tensor &v, at::Tensor &replay, at::Tensor &output,
+    const at::Tensor &norm_z, const at::Tensor &norm_w, double norm_eps, bool prefetch_state, int64_t norm_mode)
 {
-    TORCH_CHECK(gqa_ratio == 2 || gqa_ratio == 3, "gdn_recoverssm_pack_verify: gqa_ratio must be 2 or 3, got ", gqa_ratio);
-    TORCH_CHECK(num_k_heads >= 1 && num_k_heads * gqa_ratio <= 32,
-                "gdn_recoverssm_pack_verify: unsupported head count hk=", num_k_heads, ", gqa=", gqa_ratio);
-    bool alog_bf16 = (alog.scalar_type() == torch::kBFloat16);
-    bool bias_bf16 = (bias.scalar_type() == torch::kBFloat16);
-    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
-    void *p_q = q.data_ptr(), *p_k = k.data_ptr(), *p_a = a.data_ptr(), *p_b = b.data_ptr();
-    void *p_al = alog.data_ptr(), *p_bi = bias.data_ptr(), *p_mt = meta.data_ptr();
-    void *p_pk = packed.data_ptr(), *p_gt = gates.data_ptr();
-    at_npu::native::OpCommand cmd;
-    cmd.Name("gdn_recoverssm_pack_verify");
-    cmd.SetCustomHandler([=]() -> int {
-        gdn_recoverssm_pack_verify_impl(
-            stream, p_q, p_k, p_a, p_b, p_al, p_bi, p_mt, p_pk, p_gt,
-            static_cast<int32_t>(q_stride), static_cast<int32_t>(k_stride),
-            static_cast<int32_t>(a_stride), static_cast<int32_t>(b_stride),
-            static_cast<int32_t>(num_k_heads), static_cast<int32_t>(gqa_ratio),
-            precomputed_exp, alog_bf16, bias_bf16, 48u);
-        return 0;
-    });
-    cmd.Run();
-}
-
-void gdn_recoverssm_verify_bf16_cube(
-    const at::Tensor &state, const at::Tensor &slots, const at::Tensor &packed, const at::Tensor &gate,
-    at::Tensor &yws, at::Tensor &gws, const at::Tensor &v, at::Tensor &replay, at::Tensor &output,
-    const at::Tensor &norm_z, const at::Tensor &norm_w,
-    int64_t pages, int64_t replay_stride, int64_t value_stride, double norm_eps,
-    int64_t num_k_heads, int64_t gqa_ratio, bool prefetch_state, int64_t norm_mode)
-{
-    TORCH_CHECK(gqa_ratio == 2 || gqa_ratio == 3, "gdn_recoverssm_verify_bf16_cube: gqa_ratio must be 2 or 3, got ", gqa_ratio);
-    TORCH_CHECK(num_k_heads >= 1 && num_k_heads * gqa_ratio <= 32,
-                "gdn_recoverssm_verify_bf16_cube: unsupported head count hk=", num_k_heads, ", gqa=", gqa_ratio);
-    bool norm_weight_fp32 = (norm_w.scalar_type() == torch::kFloat32);
-    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
-    void *p_st = state.data_ptr(), *p_sl = slots.data_ptr(), *p_pk = packed.data_ptr(), *p_gt = gate.data_ptr();
-    void *p_yw = yws.data_ptr(), *p_gw = gws.data_ptr(), *p_v = v.data_ptr(), *p_rp = replay.data_ptr();
-    void *p_o = output.data_ptr(), *p_nz = norm_z.data_ptr(), *p_nw = norm_w.data_ptr();
-    at_npu::native::OpCommand cmd;
-    cmd.Name("gdn_recoverssm_verify_bf16_cube");
-    cmd.SetCustomHandler([=]() -> int {
-        gdn_recoverssm_verify_bf16_cube_impl(
-            stream, p_st, p_sl, p_pk, p_gt, p_yw, p_gw, p_v, p_rp, p_o, p_nz, p_nw,
-            static_cast<int32_t>(pages), replay_stride, static_cast<int32_t>(value_stride),
-            static_cast<float>(norm_eps), static_cast<int32_t>(num_k_heads), static_cast<int32_t>(gqa_ratio),
-            prefetch_state, static_cast<int32_t>(norm_mode), norm_weight_fp32);
-        return 0;
-    });
-    cmd.Run();
+    const auto heads = q.size(2);
+    const auto values = v.size(2);
+    TORCH_CHECK(heads > 0 && values <= kRecoverSSMMaxHeads && (values == 2 * heads || values == 3 * heads),
+                "Unsupported RecoverSSM heads: ", heads, ", ", values);
+    const auto ratio = values / heads;
+    LaunchRecoverSSM("gdn_recoverssm_verify_bf16_fused", gdn_recoverssm_verify_bf16_cube_impl,
+        q.data_ptr(), k.data_ptr(), a.data_ptr(), b.data_ptr(), alog.data_ptr<float>(), bias.data_ptr<float>(),
+        q.stride(1), k.stride(1), a.stride(0), b.stride(0),
+        state.data_ptr(), meta.data_ptr(), packed.data_ptr(), gates.data_ptr(), yws.data_ptr(), gws.data_ptr(),
+        v.data_ptr(), replay.data_ptr(), output.data_ptr(), norm_z.data_ptr(), norm_w.data_ptr(), state.size(0),
+        replay.stride(0), v.stride(1), static_cast<float>(norm_eps), heads, ratio, prefetch_state,
+        norm_mode, norm_w.scalar_type() == torch::kFloat32);
 }
 
 void gdn_recoverssm_commit_bf16(
     at::Tensor &state, const at::Tensor &replay, const at::Tensor &table, const at::Tensor &src,
     const at::Tensor &counts, const at::Tensor &finals, const at::Tensor &bounds, const at::Tensor &prefixes,
-    int64_t rows, int64_t layers, int64_t src_stride, int64_t num_v_heads, bool align)
+    bool align)
 {
-    (void)state;
+    const auto num_v_heads = state.size(1);
     (void)replay;
-    TORCH_CHECK(rows <= 256, "gdn_recoverssm_commit_bf16: rows must be <= 256, got ", rows);
-    TORCH_CHECK(num_v_heads >= 1 && num_v_heads <= 32,
-                "gdn_recoverssm_commit_bf16: num_v_heads must be in [1, 32], got ", num_v_heads);
-    TORCH_CHECK(src.scalar_type() == torch::kInt32 && counts.scalar_type() == torch::kInt32 &&
-                    finals.scalar_type() == torch::kInt32 && bounds.scalar_type() == torch::kInt32 &&
-                    prefixes.scalar_type() == torch::kInt32,
-                "gdn_recoverssm_commit_bf16: index/metadata tensors must be int32");
-    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
-    void *p_tb = table.data_ptr(), *p_src = src.data_ptr(), *p_cnt = counts.data_ptr();
-    void *p_fin = finals.data_ptr(), *p_bnd = bounds.data_ptr(), *p_pfx = prefixes.data_ptr();
-    at_npu::native::OpCommand cmd;
-    cmd.Name("gdn_recoverssm_commit_bf16");
-    cmd.SetCustomHandler([=]() -> int {
-        gdn_recoverssm_commit_bf16_impl(
-            stream, p_tb, p_src, p_cnt, p_fin, p_bnd, p_pfx,
-            static_cast<int32_t>(rows), static_cast<int32_t>(layers), static_cast<int32_t>(src_stride),
-            static_cast<int32_t>(num_v_heads), align);
-        return 0;
-    });
-    cmd.Run();
+    TORCH_CHECK(num_v_heads >= 1 && num_v_heads <= kRecoverSSMMaxHeads,
+                "gdn_recoverssm_commit_bf16: num_v_heads out of range: ", num_v_heads);
+    LaunchRecoverSSM("gdn_recoverssm_commit_bf16", gdn_recoverssm_commit_bf16_impl,
+        table.data_ptr(), src.data_ptr<int32_t>(), counts.data_ptr<int32_t>(), finals.data_ptr<int32_t>(),
+        bounds.data_ptr<int32_t>(), prefixes.data_ptr<int32_t>(), RecoverSSMRows(src), table.size(2),
+        src.stride(0), num_v_heads, align, kRecoverSSMVectorCores);
 }
 #endif
 
@@ -2329,6 +2275,34 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> chunk_gated_delta_rule_fwd_h_vllm
         final_state_out = at::empty({1}, k.options());
     }
 
+#ifdef ASCEND_PLATFORM_310P
+    // 310P NZ h contract: h slot 0 carries the zN(K,V) f16 image of
+    // initial_state (zeros otherwise); the kernel seeds its L1-resident state
+    // bank from it with one flat burst and never reads initial_state itself.
+    if (initial_state_.defined() && K % 16 == 0 && V % 16 == 0) {
+        auto nz = initial_state_.to(k.scalar_type())
+                      .reshape({-1, HV, K / 16, 16, V / 16, 16})
+                      .permute({0, 1, 4, 2, 3, 5})
+                      .reshape({-1, HV, K, V});
+        if (cu_seqlens.has_value()) {
+            auto cs = cu_seqlens.value();
+            int64_t off = 0;
+            int64_t bi = 0;
+            for (int64_t i = 0; i + 1 < (int64_t)cs.size(); ++i) {
+                int64_t len = cs[i + 1] - cs[i];
+                if (len <= 0) {
+                    continue;
+                }
+                h_out.select(0, 0).select(1, off).copy_(nz.select(0, bi));
+                bi++;
+                off += (len + chunk_size_ - 1) / chunk_size_;
+            }
+        } else {
+            h_out.select(2, 0).copy_(nz);
+        }
+    }
+
+#endif
     bool save_new_value_ = save_new_value.value_or(true);
     bool use_exp2_ = use_exp2.value_or(false);
     bool transpose_state_layout_ = transpose_state_layout.value_or(false);
@@ -2376,90 +2350,57 @@ at::Tensor chunk_fwd_o_vllm(
     return o;
 }
 
-at::Tensor npu_sparse_attention_score_prefill(
-    const at::Tensor &query, const at::Tensor &key, const at::Tensor &value,
-    const at::Tensor &block_table,
-    const at::Tensor &k2q_row_ptr,
-    const at::Tensor &k2q_q_indices,
-    const at::Tensor &k2q_slot_indices,
-    int64_t num_key_value_heads, double scale_value, int64_t block_size,
-    int64_t top_k, int64_t inner_precise,
-    const c10::optional<at::Tensor> &actual_seq_lengths,
-    const c10::optional<at::Tensor> &actual_seq_lengths_kv)
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> chunk_gated_delta_rule_compute_wy(
+    const at::Tensor & q,
+    const at::Tensor & k,
+    const at::Tensor & v,
+    const at::Tensor & g,
+    const at::Tensor & beta,
+    c10::optional<int64_t> chunk_size)
 {
-    for (size_t i = 0; i < query.sizes().size(); i++) {
-        TORCH_CHECK(query.size(i) > 0, "All values within query's shape should be greater "
-                                       "than 0, but shape[", i, "] is ", query.size(i));
-    }
+    TORCH_CHECK(q.dim() == 4, "q must be [B, T, Hk, K], got ", q.sizes());
+    TORCH_CHECK(k.sizes() == q.sizes(), "k must have the same shape as q, got k=", k.sizes(), " q=", q.sizes());
+    TORCH_CHECK(v.dim() == 4, "v must be [B, T, Hv, V], got ", v.sizes());
+    TORCH_CHECK(g.dim() == 3, "g must be [B, T, Hv], got ", g.sizes());
+    TORCH_CHECK(beta.sizes() == g.sizes(), "beta must have the same shape as g, got beta=", beta.sizes(), " g=", g.sizes());
+    TORCH_CHECK(q.scalar_type() == at::kHalf && k.scalar_type() == at::kHalf &&
+                v.scalar_type() == at::kHalf && beta.scalar_type() == at::kHalf,
+                "q/k/v/beta must be float16 for 310P WY compute.");
+    TORCH_CHECK(g.scalar_type() == at::kFloat, "g must be float32 for 310P WY compute.");
 
-    at::ScalarType out_dtype = query.scalar_type();
-    if (query.scalar_type() == at::kFloat8_e4m3fn) {
-        out_dtype = at::kBFloat16;
-    }
-    at::Tensor output = at::empty(query.sizes(), query.options().dtype(out_dtype));
-    // MinimaxSparseAttentionSplitKv always exposes softmaxLse as its second
-    // ACLNN output. Prefill does not consume it, so keep the flag disabled and
-    // pass the empty FP32 placeholder required by the operator interface.
-    at::Tensor softmax_lse = at::empty({0}, query.options().dtype(at::kFloat));
-    bool softmax_lse_flag = false;
-    std::string input_layout = "TND";
-    char *input_layout_ptr = const_cast<char *>(input_layout.c_str());
+    int64_t chunk_size_ = chunk_size.value_or(64);
+    TORCH_CHECK(chunk_size_ == 64, "chunk_gated_delta_rule_compute_wy only supports chunk_size=64.");
+
+    const int64_t B = q.size(0);
+    const int64_t T = q.size(1);
+    const int64_t Hk = q.size(2);
+    const int64_t K = q.size(3);
+    const int64_t Hv = v.size(2);
+    const int64_t V = v.size(3);
+    TORCH_CHECK(v.size(0) == B && v.size(1) == T, "v must share B/T with q.");
+    TORCH_CHECK(g.size(0) == B && g.size(1) == T && g.size(2) == Hv, "g must match [B, T, Hv].");
+    TORCH_CHECK(Hk > 0 && Hv > 0, "Hk and Hv must be positive, got Hk=", Hk, " Hv=", Hv);
+    TORCH_CHECK(Hv % Hk == 0, "Hv must be divisible by Hk, got Hv=", Hv, " Hk=", Hk);
+    TORCH_CHECK(T % chunk_size_ == 0, "T must be padded to a multiple of chunk_size.");
+
+    TORCH_CHECK(K == 64 || K == 128, "K must be 64 or 128, got ", K);
+    TORCH_CHECK(V == 64 || V == 128, "V must be 64 or 128, got ", V);
+    TORCH_CHECK(B <= 32, "Batch size B must be <= 32, got ", B);
+    TORCH_CHECK(Hv <= 64, "Hv must be <= 64, got ", Hv);
+
+    at::Tensor q_kernel = at::empty({B, Hk, T, K}, q.options());
+    at::Tensor k_kernel = at::empty({B, Hk, T, K}, k.options());
+    at::Tensor w_kernel = at::empty({B, Hv, T, K}, k.options());
+    at::Tensor u_kernel = at::empty({B, Hv, T, V}, v.options());
+    at::Tensor g_kernel = at::empty({B, Hv, T}, g.options().dtype(at::kFloat));
 
     EXEC_NPU_CMD(
-        aclnnMinimaxSparseAttentionSplitKv,
-        query,
-        key,
-        value,
-        block_table,
-        k2q_row_ptr,
-        k2q_q_indices,
-        k2q_slot_indices,
-        actual_seq_lengths,
-        actual_seq_lengths_kv,
-        num_key_value_heads,
-        scale_value,
-        block_size,
-        top_k,
-        inner_precise,
-        softmax_lse_flag,
-        input_layout_ptr,
-        output,
-        softmax_lse
+        aclnnChunkGatedDeltaRuleComputeWy,
+        q, k, v, g, beta, chunk_size_,
+        q_kernel, k_kernel, w_kernel, u_kernel, g_kernel
     );
 
-    return output;
-}
-
-bool is_minimax_sparse_attention_split_kv_available()
-{
-    static const bool is_available = []() {
-        auto run = GetOpApiFuncAddr("aclnnMinimaxSparseAttentionSplitKv");
-        auto workspace = GetOpApiFuncAddr("aclnnMinimaxSparseAttentionSplitKvGetWorkspaceSize");
-        if (run == nullptr || workspace == nullptr) {
-            return false;
-        }
-        Dl_info run_info{}, workspace_info{};
-        if (dladdr(run, &run_info) == 0 || dladdr(workspace, &workspace_info) == 0 ||
-            run_info.dli_fbase != workspace_info.dli_fbase) {
-            return false;
-        }
-        // The metadata-enabled experimental ABI adds metadataOptional to
-        // GetWorkspaceSize without renaming it. This binding uses the earlier
-        // signature. Reject that known incompatible ABI before invoking it.
-        // Inspect the selected provider, not a lower-priority vendor library.
-        if (workspace_info.dli_fname == nullptr) {
-            return false;
-        }
-        auto handle = dlopen(workspace_info.dli_fname, RTLD_LAZY | RTLD_LOCAL);
-        if (handle == nullptr) {
-            return false;
-        }
-        const bool has_metadata =
-            dlsym(handle, "aclnnMinimaxSparseAttentionSplitKvMetadataGetWorkspaceSize") != nullptr;
-        dlclose(handle);
-        return !has_metadata;
-    }();
-    return is_available;
+    return std::make_tuple(q_kernel, k_kernel, w_kernel, u_kernel, g_kernel);
 }
 
 #ifdef VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD
@@ -3044,6 +2985,30 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("chunk_fwd_o_vllm", torch::kPrivateUse1, &vllm_ascend::chunk_fwd_o_vllm);
 
 
+    ops.def(
+        "chunk_gated_delta_rule_compute_wy(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, int? chunk_size=None) -> (Tensor q_kernel, Tensor k_kernel, Tensor w_kernel, Tensor u_kernel, Tensor g_kernel)"
+    );
+    ops.impl("chunk_gated_delta_rule_compute_wy", torch::kPrivateUse1, &vllm_ascend::chunk_gated_delta_rule_compute_wy);
+
+#ifdef VLLM_ENABLE_LORA_DIRECT_KERNELS
+    // LoRA custom ops: the AscendC LoRA kernels are built on 310P as well.
+    // LoRA kernels update y in place. A void return lets AOTAutograd functionalize the write.
+    ops.def("bgmv_shrink(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y, float scale) -> ()");
+    ops.impl("bgmv_shrink", torch::kPrivateUse1, &vllm_ascend::bgmv_shrink);
+
+    ops.def(
+        "bgmv_expand(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y,"
+        "            int slice_offset, int slice_size) -> ()");
+    ops.impl("bgmv_expand", torch::kPrivateUse1, &vllm_ascend::bgmv_expand);
+
+    ops.def("sgmv_shrink(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y, float scale) -> ()");
+    ops.impl("sgmv_shrink", torch::kPrivateUse1, &vllm_ascend::sgmv_shrink);
+
+    ops.def(
+        "sgmv_expand(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y,"
+        "            int slice_offset, int slice_size) -> ()");
+    ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
+#endif
 }
 #else
 // Pybind on other platform
@@ -3083,6 +3048,18 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "Tensor? output_norm_weight=None, float output_norm_eps=1e-5, int block_write_idx=-1, "
         "bool return_materialized=False, bool mix=True, bool optimize_prefill=False) -> (Tensor(c), Tensor(b), Tensor(c))");
     ops.impl("attn_res_fwd", torch::kPrivateUse1, &vllm_ascend::attn_res_fwd);
+    ops.def(
+        "causal_conv1d_update_packed_qkv_beta(Tensor received, Tensor(a!) conv_state, Tensor weight, "
+        "Tensor query_start_loc, Tensor conv_state_indices, Tensor num_accepted_tokens, "
+        "int max_query_len) -> (Tensor, Tensor)");
+    ops.impl("causal_conv1d_update_packed_qkv_beta", torch::kPrivateUse1,
+             &vllm_ascend::causal_conv1d_update_packed_qkv_beta);
+    ops.def(
+        "attn_res_fwd_with_expert_add(Tensor prefix_sum, Tensor shared, Tensor routed, Tensor(a!) block_residual, "
+        "Tensor proj_weight, Tensor norm_weight, float norm_eps, int num_valid_blocks, "
+        "Tensor? output_norm_weight=None, float output_norm_eps=1e-5, int block_write_idx=-1, "
+        "bool optimize_prefill=False) -> (Tensor, Tensor)");
+    ops.impl("attn_res_fwd_with_expert_add", torch::kPrivateUse1, &vllm_ascend::attn_res_fwd_with_expert_add);
 
     ops.def(
         "dequant_situ_quant(Tensor x, "
@@ -3099,12 +3076,10 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("dequant_situ_quant", torch::kPrivateUse1, &vllm_ascend::dequant_situ_quant);
 
     ops.def(
-        "situ_mx_quant(Tensor x, "
-        "              float beta=1.0, "
-        "              float linear_beta=0.0, "
-        "              bool activate_left=False, "
-        "              int dst_type=36) -> (Tensor y, Tensor mxscale)");
-    ops.impl("situ_mx_quant", torch::kPrivateUse1, &vllm_ascend::situ_mx_quant);
+        "gmm_swiglu_oai_mx_quant(Tensor x, Tensor[] weight, Tensor[] weight_scale, Tensor x_scale, "
+        "Tensor group_list, int? group_list_type=None, float? clamp_limit=None, float? glu_alpha=None, "
+        "float? glu_bias=None, float? dst_type_max=None) -> (Tensor output, Tensor output_scale)");
+    ops.impl("gmm_swiglu_oai_mx_quant", torch::kPrivateUse1, &vllm_ascend::gmm_swiglu_oai_mx_quant);
 
     ops.def(
         "grouped_matmul_situ_quant(Tensor x, Tensor weight, Tensor weight_scale, Tensor? weight_assist_matrix, "
@@ -3165,71 +3140,48 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
              &ascend_kernel::gmm1_situ::gmm_situ_quant_v2_nz_list);
 
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
-    // Direct kernel custom ops
-    ops.def("bgmv_shrink(Tensor! x, Tensor! weight, Tensor! indices, Tensor! y, float scale) -> ()");
+    // LoRA kernels update y in place. A void return lets AOTAutograd functionalize the write.
+    ops.def("bgmv_shrink(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y, float scale) -> ()");
     ops.impl("bgmv_shrink", torch::kPrivateUse1, &vllm_ascend::bgmv_shrink);
 
     ops.def(
-        "bgmv_expand(Tensor! x, Tensor! weight, Tensor! indices, Tensor! y,"
-        "            int slice_offset, int slice_size) -> Tensor");
+        "bgmv_expand(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y,"
+        "            int slice_offset, int slice_size) -> ()");
     ops.impl("bgmv_expand", torch::kPrivateUse1, &vllm_ascend::bgmv_expand);
 
-    ops.def("sgmv_shrink(Tensor! x, Tensor! weight, Tensor! lora_indices, Tensor! seq_len, Tensor! y, float scale) -> ()");
+    ops.def("sgmv_shrink(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y, float scale) -> ()");
     ops.impl("sgmv_shrink", torch::kPrivateUse1, &vllm_ascend::sgmv_shrink);
 
     ops.def(
-        "sgmv_expand(Tensor! x, Tensor! weight, Tensor! lora_indices, Tensor! seq_len, Tensor! y,"
-        "            int slice_offset, int slice_size) -> Tensor");
+        "sgmv_expand(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y,"
+        "            int slice_offset, int slice_size) -> ()");
     ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
 
     ops.def(
         "gdn_recoverssm_compact(Tensor! conv_state_ref, Tensor base_addr, Tensor block_strides,"
         "                       Tensor token_strides, Tensor source, Tensor counts, Tensor finals,"
-        "                       Tensor boundaries, Tensor lengths, int rows, int layers,"
-        "                       int src_stride, int null_page, int channels, int history,"
+        "                       Tensor boundaries, Tensor lengths, int null_page, int history,"
         "                       int tile, bool align) -> ()");
     ops.impl("gdn_recoverssm_compact", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_compact);
 
     ops.def(
-        "gdn_recoverssm_step_meta(Tensor starts, Tensor slots, Tensor! meta, int tokens, int rows,"
-        "                         int index_stride, int pages, int page_rows, int write_row_map) -> ()");
+        "gdn_recoverssm_step_meta(Tensor starts, Tensor slots, Tensor! meta, int tokens, int pages,"
+        "                         int page_rows) -> ()");
     ops.impl("gdn_recoverssm_step_meta", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_step_meta);
 
     ops.def(
-        "gdn_recoverssm_pack_verify(Tensor q, Tensor k, Tensor a, Tensor b, Tensor alog, Tensor bias,"
-        "                           Tensor meta, Tensor! packed, Tensor! gates, int q_stride,"
-        "                           int k_stride, int a_stride, int b_stride, int num_k_heads,"
-        "                           int gqa_ratio, bool precomputed_exp) -> ()");
-    ops.impl("gdn_recoverssm_pack_verify", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_pack_verify);
-
-    ops.def(
-        "gdn_recoverssm_verify_bf16_cube(Tensor state, Tensor slots, Tensor packed, Tensor gate,"
-        "                                Tensor! yws, Tensor! gws, Tensor v, Tensor! replay,"
-        "                                Tensor! output, Tensor norm_z, Tensor norm_w, int pages,"
-        "                                int replay_stride, int value_stride, float norm_eps,"
-        "                                int num_k_heads, int gqa_ratio, bool prefetch_state,"
-        "                                int norm_mode) -> ()");
-    ops.impl("gdn_recoverssm_verify_bf16_cube", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_verify_bf16_cube);
+        "gdn_recoverssm_verify_bf16(Tensor q, Tensor k, Tensor a, Tensor b, Tensor alog, Tensor bias,"
+        "                           Tensor meta, Tensor! packed, Tensor! gates, Tensor! yws,"
+        "                           Tensor! gws, Tensor state, Tensor v, Tensor! replay,"
+        "                           Tensor! output, Tensor norm_z, Tensor norm_w, float norm_eps,"
+        "                           bool prefetch_state, int norm_mode) -> ()");
+    ops.impl("gdn_recoverssm_verify_bf16", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_verify_bf16);
 
     ops.def(
         "gdn_recoverssm_commit_bf16(Tensor! state, Tensor replay, Tensor table, Tensor src,"
         "                           Tensor counts, Tensor finals, Tensor bounds, Tensor prefixes,"
-        "                           int rows, int layers, int src_stride, int num_v_heads,"
         "                           bool align) -> ()");
     ops.impl("gdn_recoverssm_commit_bf16", torch::kPrivateUse1, &vllm_ascend::gdn_recoverssm_commit_bf16);
-
-    ops.def(
-        "mla_preprocess(Tensor hiddenState, Tensor wdqkv,"
-        "               Tensor? descale0, Tensor gamma1, Tensor? beta1, Tensor wuq, Tensor? descale1,"
-        "               Tensor gamma2, Tensor? cos, Tensor? sin, Tensor wuk, Tensor kv_cache,"
-        "               Tensor kv_cache_rope, Tensor slotmapping, Tensor? quant_scale0,"
-        "               Tensor? quant_offset0, Tensor? bias0, Tensor? quant_scale1, Tensor? quant_offset1,"
-        "               Tensor? bias1, Tensor? ctkv_scale, Tensor? q_nope_scale, str? cache_mode,"
-        "               str? quant_mode, bool? enable_inner_out, Tensor! q_out0, Tensor! kv_cache_out0, Tensor! q_out1,"
-        "               Tensor! kv_cache_out1, Tensor! inner_out) -> (Tensor q_out0, Tensor kv_cache_out0,"
-        "                                          Tensor q_out1, Tensor kv_cache_out1, Tensor inner_out)"
-    );
-    ops.impl("mla_preprocess", torch::kPrivateUse1, &vllm_ascend::mla_preprocess);
 
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);
@@ -3348,29 +3300,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_fused_quant_lightning_indexer_manage", torch::kPrivateUse1,
              &vllm_ascend::npu_fused_quant_lightning_indexer_manage);
-
-    // k2q_csr: q2k -> k2q CSR (Meta/Hist/RowPrefix/TilePrefix/Scatter)
-    ops.def(
-        "npu_k2q_csr(Tensor q2k, Tensor cu_seqlens, Tensor cu_block_lens, "
-        "int order_method=0, int total_rows=-1, int max_kv=-1, int use_simt=0, "
-        "int q_global_offset=0) "
-        "-> (Tensor row_ptr, Tensor q_ind, Tensor slot)"
-    );
-    ops.impl("npu_k2q_csr", torch::kPrivateUse1, &vllm_ascend::npu_k2q_csr);
-
-    ops.def(
-        "npu_sparse_attention_score_prefill(Tensor query, Tensor key, Tensor value,"
-        "                           Tensor block_table,Tensor k2q_row_ptr,Tensor k2q_q_indices,Tensor k2q_slot_indices,"
-        "                           int num_key_value_heads, float scale_value,"
-        "                           int block_size, int top_k, int inner_precise, *,"
-        "                           Tensor? actual_seq_lengths=None, Tensor? actual_seq_lengths_kv=None"
-        "                           ) -> Tensor "
-    );
-    ops.impl("npu_sparse_attention_score_prefill", torch::kPrivateUse1, &vllm_ascend::npu_sparse_attention_score_prefill);
-
-    ops.def("is_minimax_sparse_attention_split_kv_available() -> bool");
-    ops.impl("is_minimax_sparse_attention_split_kv_available", c10::DispatchKey::CompositeExplicitAutograd,
-             &vllm_ascend::is_minimax_sparse_attention_split_kv_available);
 
     ops.def(
         "npu_sparse_flash_attention(Tensor query, Tensor key, Tensor value,"
@@ -3497,10 +3426,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm", torch::kPrivateUse1,
              &vllm_ascend::npu_kv_quant_sparse_flash_attention_vllm);
 
+    // Callers consume out and expert_token_nums directly. Register only the writes for AOTAutograd.
     ops.def(
         "dispatch_ffn_combine(Tensor x, Tensor[] weight1, Tensor[] weight2, Tensor expert_idx,"
         "                     Tensor[] scale1, Tensor[] scale2, Tensor[] bias1, Tensor[] bias2, Tensor probs, str group,"
-        "                     int max_output_size, Tensor! out, Tensor! expert_token_nums, Tensor? x_active_mask=None, float swiglu_limit=1000000.0, int world_size=0) -> (Tensor out, Tensor expert_token_nums)"
+        "                     int max_output_size, Tensor(a!) out, Tensor(b!) expert_token_nums,"
+        "                     Tensor? x_active_mask=None, float swiglu_limit=1000000.0, int world_size=0) -> ()"
     );
     ops.impl("dispatch_ffn_combine", torch::kPrivateUse1, &vllm_ascend::dispatch_ffn_combine);
 
@@ -3519,15 +3450,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         " -> (Tensor y, Tensor y_fp32)"
     );
     ops.impl("npu_rms_norm_cast", torch::kPrivateUse1, &vllm_ascend::npu_rms_norm_cast);
-
-    ops.def(
-        "qsa_union_inputs(Tensor compact_indices, Tensor visible_lengths, "
-        "Tensor group_row_map) -> (Tensor union_idx, Tensor union_count, "
-        "Tensor exact_mask)"
-    );
-    ops.impl("qsa_union_inputs", torch::kPrivateUse1,
-             &vllm_ascend::npu_qsa_union_inputs);
-
 
     ops.def(
         "transpose_kv_cache_by_block(Tensor[] kCache, Tensor[] vCache, Tensor blockIDs, int blockSize, int headNum, int headDim, int splitNum, int layerNum) -> ()"

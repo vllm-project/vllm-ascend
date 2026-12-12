@@ -66,17 +66,22 @@ request tensors or outputs.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `host_address` | Input | Device-accessible base address of registered Host KV | Mapped pointer to UINT8 | Contiguous Host rows |
-| `hot` | Output | Destination device KV storage | UINT8 | Paged, dense rows |
-| `source`, `destination` | Input | Source Host and destination device row IDs | INT32 | Contiguous `[queries, top_k]` |
+| `host_address` | Input | Device-accessible base address of registered Host KV | Mapped pointer to UINT8 | Contiguous `[host_rows, row_bytes]` byte view |
+| `hot` | Output | Destination device KV storage | UINT8 | `[blocks, block_size, row_bytes]`, dense within each block |
+| `source`, `destination` | Input | Source Host and destination device row IDs | INT32 | Contiguous `[queries, plan_width]` |
 | `counts` | Input | Compact plan length per query; used when `PARALLEL_COLUMNS > 0` | INT32 | `[queries]` |
 | `mask_ptr` | Input | Select plan entries in the noncompact path | BOOL, UINT8 or INT32 | Same shape as `source` |
 | `attention` | Output | Optional mapped Attention row IDs | INT32 | Same shape as `source` |
 | `state` | Input | Optional request-state IDs; negative means padded query | INT32 | `[queries]` |
-| `HOST_ROWS`, `HOT_ROWS`, `TOP_K` | Attribute | Source capacity, destination capacity and plan width | Integer | Scalar |
-| `ROW_BYTES`, `HOT_BLOCK`, `HOT_STRIDE_BYTES` | Attribute | Bytes per row, rows per page and physical page stride in bytes | Integer | Scalar |
-| `ATTENTION_BLOCK`, `HAS_ATTENTION`, `HAS_STATE` | Attribute | Attention page stride in rows and optional-input flags | Integer / boolean | Scalar |
+| `HOST_ROWS`, `HOT_ROWS`, `TOP_K` | Attribute | Host row capacity, device row capacity and plan width | Integer | Compile-time scalars |
+| `prefill_hot_rows`, `prefill_plan_width` | Input | Prefill staging capacity in rows and plan row stride in elements | Integer or `None` | Runtime scalars when supplied |
+| `ROW_BYTES`, `HOT_BLOCK`, `HOT_STRIDE_BYTES` | Attribute | Bytes per row, rows per device block and block stride in bytes including padding | Integer | Scalar |
+| `ATTENTION_BLOCK`, `HAS_ATTENTION`, `HAS_STATE` | Attribute | Attention block stride in rows and optional-output/state flags | Integer / boolean | Scalar |
 | `BLOCK`, `PARALLEL_COLUMNS` | Attribute | Byte tile and compact-plan parallelism; zero selects mask mode | Integer | Scalar |
+
+Prefill staging supplies both sizes at runtime to reuse the same kernel across
+staging sizes. Compact and other masked launches keep the `None` defaults and
+use `HOT_ROWS` and `TOP_K`.
 
 ### `invalidate_kernel` and `invalidate_written_slots_batched`
 

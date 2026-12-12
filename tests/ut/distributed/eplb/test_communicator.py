@@ -11,6 +11,7 @@ from vllm.distributed.eplb.eplb_communicator import (
     TorchDistGlooStagedEplbCommunicator,
 )
 
+from vllm_ascend.distributed.eplb import eplb_communicator
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendGlooEplbCommunicator
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, EplbExpertTensorList
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
@@ -133,6 +134,54 @@ def test_execute_converts_nz_receives_on_device(communicator, monkeypatch, devic
         get_format.assert_not_called()
 
 
+def test_execute_applies_the_cast_of_each_layout_buffer(monkeypatch):
+    """Two layouts in one rearrange receive with their own cast parameters."""
+    spec_a = NzCastSpec(customize_dtype=torch.float8_e4m3fn, input_dtype=torch.bfloat16)
+    spec_b = NzCastSpec(customize_dtype=torch.float8_e4m3fn, input_dtype=torch.float16)
+
+    def destination(shape, stride):
+        tensor = MagicMock()
+        tensor.device.type = "npu"
+        tensor.shape = shape
+        tensor.stride.return_value = stride
+        tensor.dtype = torch.int8
+        return tensor
+
+    layer_a_tensors = [destination((2, 2), (2, 1)), destination((2, 2), (2, 1))]
+    layer_b_tensors = [destination((4, 1), (1, 1)), destination((4, 1), (1, 1))]
+    layer_a = [EplbExpertTensorList(layer_a_tensors, spec_a)]
+    layer_b = [EplbExpertTensorList(layer_b_tensors, spec_b)]
+    monkeypatch.setattr(eplb_communicator, "_allocate_receive_buffer", lambda _views: layer_b)
+    communicator = AscendGlooEplbCommunicator(
+        cpu_group=MagicMock(),
+        expert_buffer=layer_a,
+        all_expert_weights=[layer_a, layer_b],
+    )
+
+    staging_tensor = MagicMock()
+    communicator.add_recv([layer_a_tensors[0]], src_rank=0, expert_id=0)
+    communicator.add_recv([layer_b_tensors[0]], src_rank=0, expert_id=1)
+    monkeypatch.setattr(communicator, "_acquire_staging_buffer", lambda *_args: staging_tensor)
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.eplb.eplb_communicator.P2POp",
+        lambda *_args, **_kwargs: object(),
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.eplb.eplb_communicator.batch_isend_irecv",
+        lambda _ops: [],
+    )
+    monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock())
+    monkeypatch.setattr(torch_npu, "get_npu_format", MagicMock(return_value=ACL_FORMAT_FRACTAL_NZ), raising=False)
+    format_cast = MagicMock()
+    monkeypatch.setattr(torch_npu, "npu_format_cast", format_cast)
+
+    communicator.execute()
+
+    casts = [call.kwargs for call in format_cast.call_args_list]
+    assert spec_a.cast_kwargs() in casts
+    assert spec_b.cast_kwargs() in casts
+
+
 def _staged_recv(monkeypatch, npu_format, cast_spec=None, expert_buffer=None):
     """Drive one receive into a buffer tensor that reports ``npu_format``.
 
@@ -238,15 +287,99 @@ def test_the_cast_travels_from_the_quant_method_to_the_receive_buffers():
         assert communicator._destination_cast_kwargs(destination) == spec.cast_kwargs()
 
 
-def test_every_layer_must_agree_with_the_shared_receive_buffers():
-    """One buffer set serves every layer, so a layer cast differently cannot work."""
-    spec = NzCastSpec(customize_dtype=torch.float8_e4m3fn)
-    expert_buffer = [EplbExpertTensorList([MagicMock()], spec)]
-    divergent_layer = [EplbExpertTensorList([MagicMock()])]
+def test_a_layer_of_another_expert_layout_gets_its_own_receive_buffers():
+    """Only the layers sharing the first layer's expert layout can reuse its buffer.
 
-    with pytest.raises(ValueError, match="NZ cast layout has to match"):
+    A model mixing quantization formats exports views of other shapes, and a layer cast with other parameters also
+    needs its buffer to carry that cast.
+    """
+    spec = NzCastSpec(customize_dtype=torch.float8_e4m3fn)
+    packed_spec = NzCastSpec(customize_dtype=torch.bfloat16)
+    shared = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)], spec)]
+    same_layout_layer = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)], spec)]
+    # An int4-packed layer keeps per-channel scales and adds scale_bias views.
+    packed_layer = [
+        EplbExpertTensorList([torch.ones(2, 2, dtype=torch.int8) for _ in range(2)], packed_spec),
+        EplbExpertTensorList([torch.ones(4, 1) for _ in range(2)]),
+    ]
+
+    communicator = AscendGlooEplbCommunicator(
+        cpu_group=MagicMock(),
+        expert_buffer=shared,
+        all_expert_weights=[same_layout_layer, packed_layer],
+    )
+
+    assert communicator.expert_buffer_for_layer(0) is shared
+    packed = communicator.expert_buffer_for_layer(1)
+    assert packed is not shared
+    assert [tuple(tensor.shape) for tensor in packed[0]] == [(2, 2), (2, 2)]
+    assert packed[0].nz_cast_spec is packed_spec
+    assert communicator._destination_cast_kwargs(packed[0][1]) == packed_spec.cast_kwargs()
+
+
+def test_a_receive_buffer_whose_layout_differs_from_layer_zero_is_rejected():
+    """A buffer that does not describe layer 0 must be refused at registration."""
+    packed_layer = [
+        EplbExpertTensorList([torch.ones(2, 2, dtype=torch.int8) for _ in range(2)]),
+        EplbExpertTensorList([torch.ones(4, 1) for _ in range(2)]),
+    ]
+    mismatched_buffer = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
+
+    with pytest.raises(ValueError, match="does not match the expert layout of the first MoE layer"):
         AscendGlooEplbCommunicator(
             cpu_group=MagicMock(),
-            expert_buffer=expert_buffer,
-            all_expert_weights=[divergent_layer],
+            expert_buffer=mismatched_buffer,
+            all_expert_weights=[packed_layer],
         )
+
+
+def test_an_empty_receive_buffer_with_registered_layers_is_rejected():
+    """An empty buffer must be refused at registration, not after flattening hides it."""
+    layer = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
+
+    with pytest.raises(ValueError, match="needs an expert receive buffer"):
+        AscendGlooEplbCommunicator(
+            cpu_group=MagicMock(),
+            expert_buffer=[],
+            all_expert_weights=[layer],
+        )
+
+
+def test_layers_whose_views_only_differ_in_stride_get_their_own_buffer():
+    """Strides and NPU storage format are layout identity: transposed views must not share."""
+    shared = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
+    same_layout_layer = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
+    transposed_layer = [EplbExpertTensorList([torch.ones(4, 2, dtype=torch.int8).t() for _ in range(2)])]
+
+    communicator = AscendGlooEplbCommunicator(
+        cpu_group=MagicMock(),
+        expert_buffer=shared,
+        all_expert_weights=[same_layout_layer, transposed_layer],
+    )
+
+    assert communicator.expert_buffer_for_layer(0) is shared
+    transposed = communicator.expert_buffer_for_layer(1)
+    assert transposed is not shared
+    # The replacement keeps the stride: a contiguous buffer would silently reinterpret the view.
+    assert [tuple(tensor.stride()) for tensor in transposed[0]] == [
+        tuple(tensor.stride()) for tensor in transposed_layer[0]
+    ]
+
+
+def test_layers_whose_views_only_differ_in_npu_storage_format_get_their_own_buffer(monkeypatch):
+    """The ACL storage format is layout identity as much as the stride."""
+    formats: dict[int, int] = {}
+    monkeypatch.setattr(eplb_communicator, "_npu_storage_format", lambda tensor: formats.get(id(tensor)))
+    nz = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
+    nd_list = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
+    for tensor, fmt in [(tensor, ACL_FORMAT_FRACTAL_NZ) for tensor in nz[0]] + [
+        (tensor, ACL_FORMAT_FRACTAL_ND) for tensor in nd_list[0]
+    ]:
+        formats[id(tensor)] = fmt
+    own = [torch.empty(2, 4, dtype=torch.int8) for _ in range(2)]
+    monkeypatch.setattr(eplb_communicator, "_allocate_receive_buffer", lambda _layer_views: own)
+
+    communicator = AscendGlooEplbCommunicator(cpu_group=MagicMock(), expert_buffer=nz, all_expert_weights=[nz, nd_list])
+
+    assert communicator.expert_buffer_for_layer(0) is nz
+    assert communicator.expert_buffer_for_layer(1) is own

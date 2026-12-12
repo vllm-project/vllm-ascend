@@ -11,7 +11,7 @@ import math
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Sequence
 from copy import copy
-from typing import Any, ClassVar, Literal, TypeVar, cast
+from typing import Any, ClassVar, Literal, TypeAlias, TypeVar, cast
 
 import torch
 import torch.distributed as dist
@@ -92,16 +92,22 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
+from vllm_ascend.models.kimi_k3.shared_expert import _configure_shared_expert_mxfp8
+from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
+from vllm_ascend.ops.fused_moe.shared_experts import SharedExpertParallelMode
 from vllm_ascend.ops.head_parallel import HeadParallelColumnLinear, HeadParallelRowLinear, get_head_sharded_state_shape
 from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
 )
 from vllm_ascend.ops.kimi_pixel_norm import build_kimi_pixel_norm
 from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp
+from vllm_ascend.ops.triton.pad_rows import pad_rows
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
@@ -120,6 +126,11 @@ class AscendKimiK3RoutedLinear(ReplicatedLinear):
         # MXFP8 NZ weights need a leading single-group dimension before the
         # format cast so GroupedMatmulWeightNz receives its 5-D contract.
         self._single_group_gmm_nz = True
+
+    def prepare_moe_overlap_input(self, x: torch.Tensor) -> PreparedLinearInput | None:
+        scheme = getattr(self.quant_method, "quant_method", self.quant_method)
+        prepare_input = getattr(scheme, "prepare_input_for_overlap", None)
+        return prepare_input(self, x) if prepare_input is not None else None
 
     @staticmethod
     def apply_projection(
@@ -356,6 +367,10 @@ def load_eplb_expert_weights(
             yield args
 
 
+# The expert pair is transient state between two layers on the same PP rank.
+PrefixDelta: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+
+
 def is_moe_layer_idx(config, layer_idx: int) -> bool:
     """Whether the Kimi layer at ``layer_idx`` hosts routed experts."""
     return bool(
@@ -419,6 +434,7 @@ class AscendKimiMoE(nn.Module):
                 activation_situ_beta=activation_situ_beta,
                 activation_situ_linear_beta=activation_situ_linear_beta,
             )
+            _configure_shared_expert_mxfp8(self.shared_experts)
         else:
             self.shared_experts = None
 
@@ -487,15 +503,38 @@ class AscendKimiMoE(nn.Module):
         self.n_local_physical_experts = moe_config.num_local_experts
         self.n_redundant_experts = num_redundant_experts
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        runner = self.experts
+        # SP already returns rank-local rows. With global TP=1, EP and
+        # fine-grained shared TP restore those rows before the tail add.
+        self._can_defer_shared_add = (
+            self.use_latent_moe
+            and self.shared_experts is not None
+            and isinstance(runner, AscendMoERunner)
+            and (
+                moe_config.is_sequence_parallel
+                or (
+                    moe_config.ep_size > 1
+                    and get_tensor_model_parallel_world_size() == 1
+                    and runner._get_shared_expert_parallel_mode()
+                    is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
+                )
+            )
+        )
+
+    def forward(self, hidden_states: torch.Tensor, *, defer_shared_add: bool = False) -> PrefixDelta:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
         router_logits, _ = self.gate(hidden_states)
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-        )
-        return final_hidden_states.view(num_tokens, hidden_size)
+        runner = self.experts
+        if defer_shared_add and self._can_defer_shared_add and hidden_states.dtype == torch.bfloat16:
+            outputs = cast(AscendMoERunner, runner)(
+                hidden_states=hidden_states, router_logits=router_logits, can_defer_add=True
+            )
+            if isinstance(outputs, tuple):
+                return outputs
+        else:
+            outputs = runner(hidden_states=hidden_states, router_logits=router_logits)
+        return outputs.view(num_tokens, hidden_size)
 
 
 def store_mla_draft_context_kv(
@@ -917,12 +956,16 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
-        prefix_delta: torch.Tensor | None = None,
+        prefix_delta: PrefixDelta | None = None,
+        *,
+        defer_shared_add: bool = False,
         **kwargs,
     ):
         if self.use_attn_residuals:
             assert residual is not None
-            return self.forward_attn_residual(positions, hidden_states, residual, prefix_delta)
+            return self.forward_attn_residual(
+                positions, hidden_states, residual, prefix_delta, defer_shared_add=defer_shared_add
+            )
         assert prefix_delta is None
         return super().forward(positions, hidden_states, residual, **kwargs)
 
@@ -965,8 +1008,10 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         block_residual: torch.Tensor,
-        prefix_delta: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        prefix_delta: PrefixDelta | None,
+        *,
+        defer_shared_add: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, PrefixDelta]:
         """Run Kimi attention residuals with Ascend attention and MoE.
 
         Mirrors upstream vLLM main (#50592/#50593): `prefix_delta` is folded
@@ -977,18 +1022,25 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         # The fused op returns the new prefix (`prefix + delta`) as its
         # second result, whereas upstream's `_apply_attn_res` mutates
         # `prefix_sum` in place; capture it explicitly to mirror upstream.
-        hidden_states, prefix_sum, _ = torch.ops._C_ascend.attn_res_fwd(
-            hidden_states,
-            prefix_delta,
-            block_residual,
-            self.self_attention_res_proj.weight,
-            self.self_attention_res_norm.weight,
-            self.self_attention_res_norm.variance_epsilon,
-            self.prev_valid_blocks,
-            self.input_layernorm.weight,
-            self.input_layernorm.variance_epsilon,
-            self.block_write_idx if self.is_block_write_layer else -1,
-        )
+        if isinstance(prefix_delta, tuple):
+            shared, routed = prefix_delta
+            hidden_states, prefix_sum = torch.ops._C_ascend.attn_res_fwd_with_expert_add(
+                hidden_states,
+                shared,
+                routed,
+                block_residual,
+                self.self_attention_res_proj.weight,
+                self.self_attention_res_norm.weight,
+                self.self_attention_res_norm.variance_epsilon,
+                self.prev_valid_blocks,
+                self.input_layernorm.weight,
+                self.input_layernorm.variance_epsilon,
+                self.block_write_idx if self.is_block_write_layer else -1,
+            )
+        else:
+            hidden_states, prefix_sum, _ = self.prepare_attn_residual(
+                hidden_states, block_residual, addend=prefix_delta
+            )
         if self.is_block_write_layer:
             prefix_sum = None
 
@@ -1002,6 +1054,11 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         # The fused O-projection also returns a token shard on its fallback
         # path. Reducing it again would shrink the prefix relative to the bank.
         if self.use_sequence_parallel and not self.fuse_o_proj_mm_reduce_scatter:
+            if isinstance(self.self_attn, AscendKimiK3DeltaAttention):
+                tp_size = get_tensor_model_parallel_world_size()
+                num_pad_rows = (-hidden_states.shape[0]) % tp_size
+                if num_pad_rows > 0:
+                    hidden_states = pad_rows(hidden_states, num_pad_rows)
             hidden_states = sp_reduce_scatter(hidden_states)
 
         if prefix_sum is None:
@@ -1022,8 +1079,9 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             self.post_attention_layernorm.weight,
             self.post_attention_layernorm.variance_epsilon,
         )
-        hidden_states = self.mlp(hidden_states)
-        return prefix_sum, block_residual, hidden_states
+        if defer_shared_add and isinstance(self.mlp, AscendKimiMoE):
+            return prefix_sum, block_residual, self.mlp(hidden_states, defer_shared_add=True)
+        return prefix_sum, block_residual, self.mlp(hidden_states)
 
 
 def _needs_target_embedding(vllm_config: VllmConfig) -> bool:
@@ -1081,6 +1139,11 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         config = vllm_config.model_config.hf_text_config
         self.config = config
         self.vocab_size = config.vocab_size
+        # The fused operator is built for A3 and A5 even though Torch registers
+        # its schema on every device.
+        self._can_defer_shared_add = get_ascend_device_type() in (AscendDeviceType.A3, AscendDeviceType.A5) and hasattr(
+            torch.ops._C_ascend, "attn_res_fwd_with_expert_add"
+        )
         # Only the last PP stage loads the drafter. Select its aux contract
         # on every stage before upstream reserves receive buffers/relay slots.
         spec_config = vllm_config.speculative_config
@@ -1361,7 +1424,7 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
             block_residual[:, : residual.size(1), :].copy_(residual)
         residual = block_residual
 
-        prefix_delta: torch.Tensor | None = None
+        prefix_delta: PrefixDelta | None = None
         for layer_idx, layer in enumerate(
             self.layers[self.start_layer : self.end_layer],
             start=self.start_layer,
@@ -1370,7 +1433,8 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
                 # Capture the layer input before the layer consumes it. This
                 # fused call has no bank writeback, so it has no side effects
                 # on the residual state.
-                prefix_input = hidden_states + prefix_delta if prefix_delta is not None else hidden_states
+                delta = cast(torch.Tensor | None, prefix_delta)
+                prefix_input = hidden_states + delta if delta is not None else hidden_states
                 aux_hidden_states.append(
                     torch.ops._C_ascend.attn_res_fwd(
                         prefix_input,
@@ -1388,18 +1452,27 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
                 hidden_states=hidden_states,
                 residual=residual,
                 prefix_delta=prefix_delta,
+                # Aux capture, the PP handoff and the model output consume a
+                # single delta. Defer only when the next layer consumes it.
+                defer_shared_add=(
+                    self._can_defer_shared_add
+                    and layer_idx + 1 < self.end_layer
+                    and layer_idx + 1 not in self.aux_hidden_state_layers
+                ),
             )
             if not materialized_aux and (layer_idx + 1) in self.aux_hidden_state_layers:
+                delta = cast(torch.Tensor | None, prefix_delta)
                 self._maybe_add_hidden_state(
                     aux_hidden_states,
                     layer_idx + 1,
-                    hidden_states + prefix_delta if prefix_delta is not None else hidden_states,
+                    hidden_states + delta if delta is not None else hidden_states,
                     residual,
                 )
 
-        if not get_pp_group().is_last_rank and prefix_delta is not None:
-            hidden_states = hidden_states + prefix_delta
+        final_delta = cast(torch.Tensor | None, prefix_delta)
         if not get_pp_group().is_last_rank:
+            if final_delta is not None:
+                hidden_states = hidden_states + final_delta
             if self.use_sequence_parallel:
                 # The next PP rank expects full-sequence tensors; close the
                 # sequence-parallel region before crossing the boundary so the
@@ -1415,7 +1488,7 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         # vLLM main does not add a boundary/final aux slot on top of it.
         hidden_states, _, _ = torch.ops._C_ascend.attn_res_fwd(
             hidden_states,
-            prefix_delta,
+            final_delta,
             residual,
             self.output_attn_res_proj.weight,
             self.output_attn_res_norm.weight,

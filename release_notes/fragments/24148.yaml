@@ -1,0 +1,8 @@
+pr: 24148
+entries:
+  - category: feature
+    text: >-
+      On Ascend 950, DeepSeek V4.1 supports a fused MegaMHC, MegaGate and MegaMoE
+      path for routed MXFP4 and shared FP8 experts. Enable it with expert
+      parallelism and the deep_gemm_mega_moe kernel backend. Decode-only
+      instances use low latency when the configured token budget is below 4096.

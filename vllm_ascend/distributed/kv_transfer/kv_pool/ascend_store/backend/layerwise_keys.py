@@ -1,10 +1,52 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Bound wire-key construction shared by writers and scheduler lookups."""
+"""Layout identity and wire keys shared by layerwise writers and lookups."""
 
+import hashlib
+import json
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass, field
+from typing import Any
+
+from vllm.config.utils import hash_config
+from vllm.distributed.utils import get_pp_indices
+
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
+
+
+def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
+    """Fingerprint the layout shared by the scheduler and every projected PP stage."""
+    parallel = vllm_config.parallel_config
+    model = vllm_config.model_config
+    cache = copy(vllm_config.cache_config)
+    # Core can rewrite CacheConfig.block_size after workers are spawned.
+    # Use the resolved group specs, never worker-local layer membership.
+    cache.block_size = min(infer_group_block_sizes(cache.block_size, getattr(kv_cache_config, "kv_cache_groups", None)))
+    partitions = [
+        get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
+        for stage in range(parallel.pipeline_parallel_size)
+    ]
+    speculative = vllm_config.speculative_config
+    load_config = getattr(vllm_config, "load_config", None)
+    revision = getattr(model, "revision", None)
+    identity = (
+        str(model.model),
+        str(getattr(revision, "resolved", revision)),
+        str(getattr(model, "code_revision", None)),
+        hash_config(model),
+        hash_config(cache),
+        hash_config(speculative) if speculative is not None else None,
+        hash_config(load_config) if load_config is not None else None,
+        parallel.tensor_parallel_size,
+        parallel.prefill_context_parallel_size,
+        parallel.decode_context_parallel_size,
+        parallel.cp_kv_cache_interleave_size,
+        partitions,
+        block_sizes,
+    )
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
 @dataclass(frozen=True)

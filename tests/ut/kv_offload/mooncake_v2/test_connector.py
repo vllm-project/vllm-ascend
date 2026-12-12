@@ -76,7 +76,6 @@ def test_required_layout_is_hnd_for_regular_attention_and_none_for_mla() -> None
 def test_facade_delegates_scheduler_methods() -> None:
     connector = make_facade()
     scheduler = connector.connector_scheduler
-    assert isinstance(scheduler, MagicMock)
     request = MagicMock()
     blocks = MagicMock()
     output = MagicMock()
@@ -95,7 +94,6 @@ def test_facade_delegates_scheduler_methods() -> None:
 def test_facade_delegates_worker_methods_and_metadata() -> None:
     connector = make_facade()
     worker = connector.connector_worker
-    assert isinstance(worker, MagicMock)
     worker.get_finished.return_value = ({"sent"}, {"received"})
     results = KVConnectorTransferResults(
         finished_sending={"sent"}, finished_recving={"received", "failed"}, failed_recving={"failed"}

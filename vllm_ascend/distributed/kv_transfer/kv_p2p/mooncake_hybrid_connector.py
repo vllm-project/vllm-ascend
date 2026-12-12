@@ -61,7 +61,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     collect_configured_register_regions,
     split_if_not_byte_contiguous,
 )
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
+    MOONCAKE_RECEIVE_MAX_WORKERS,
+    global_te,
+    invalidate_cached_metadata,
+)
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     get_transfer_timeout_value,
     inject_qos,
@@ -358,6 +362,7 @@ class KVCacheSendingThread(threading.Thread):
         self.port_send_num: dict[str, int] = {}
 
         self.task_tracker = KVCacheTaskTracker()
+        self.recovery_lock = threading.Lock()
 
     def get_and_clear_finished_requests(self) -> set[str]:
         """
@@ -441,22 +446,23 @@ class KVCacheSendingThread(threading.Thread):
 
                 msg = decoder.decode(payload[0])
                 if msg[0] == GET_META_MSG:
-                    sock.send_multipart((identity, b"", encoded_data))
+                    sock.send_multipart((identity, b"", encoder.encode(self.metadata)))
                 elif msg[0] == DONE_RECVING_MSG:
                     logger.debug("Got DONE_RECVING_MSG for request %s", msg[1])
-                    request_id = msg[1]
-                    remote_port_send_num = msg[2]
-                    if remote_port_send_num:
-                        if request_id not in self.port_send_num:
-                            self.port_send_num[request_id] = 0
-                        self.port_send_num[request_id] += 1
-                        device_index = self.pp_rank * self.tp_size + self.tp_rank
-                        handshake_port = self.side_channel_port + device_index
-                        if self.port_send_num[request_id] >= remote_port_send_num[handshake_port]["num"]:
+                    with self.recovery_lock:
+                        request_id = msg[1]
+                        remote_port_send_num = msg[2]
+                        if remote_port_send_num and request_id in self.task_tracker.reqs_to_process:
+                            if request_id not in self.port_send_num:
+                                self.port_send_num[request_id] = 0
+                            self.port_send_num[request_id] += 1
+                            device_index = self.pp_rank * self.tp_size + self.tp_rank
+                            handshake_port = self.side_channel_port + device_index
+                            if self.port_send_num[request_id] >= remote_port_send_num[handshake_port]["num"]:
+                                self.task_tracker.update_done_task_count(request_id)
+                                del self.port_send_num[request_id]
+                        else:
                             self.task_tracker.update_done_task_count(request_id)
-                            del self.port_send_num[request_id]
-                    else:
-                        self.task_tracker.update_done_task_count(request_id)
                     # Acknowledge the request completion.
                     while True:
                         try:
@@ -543,7 +549,7 @@ class KVCacheRecvingThread(threading.Thread):
         # use device 0 on their first NPU operation.
         kv_cache_device = first_kv_cache[0].device
         self.executor = ThreadPoolExecutor(
-            max_workers=32,
+            max_workers=MOONCAKE_RECEIVE_MAX_WORKERS,
             initializer=torch.npu.set_device,
             initargs=(kv_cache_device,),
         )
@@ -865,6 +871,13 @@ class KVCacheRecvingThread(threading.Thread):
 
         ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
         if ret < 0:
+            if self.vllm_config.parallel_config.enable_fault_tolerance:
+                invalidate_cached_metadata(
+                    self.kv_caches_base_addr[remote_engine_id],
+                    remote_handshake_port,
+                    remote_kv_caches_base_addrs,
+                    self.remote_metadata_lock,
+                )
             logger.error(
                 "Mooncake transfer failed for request. remote_request_id=%s, ret=%d. ",
                 req_meta["remote_request_id"],
@@ -997,6 +1010,13 @@ class KVCacheRecvingThread(threading.Thread):
 
         ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
         if ret < 0:
+            if self.vllm_config.parallel_config.enable_fault_tolerance:
+                invalidate_cached_metadata(
+                    self.kv_caches_base_addr[remote_engine_id],
+                    remote_handshake_port,
+                    remote_kv_caches_base_addrs,
+                    self.remote_metadata_lock,
+                )
             logger.error(
                 "Mooncake transfer failed for request. remote_request_id=%s, ret=%d. ",
                 req_meta["remote_request_id"],

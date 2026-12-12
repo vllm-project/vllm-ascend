@@ -1,0 +1,13 @@
+pr: 23457
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash decode on Ascend A3 fuses the two KPool indexer tail
+      key/gate projections that share the same hidden rows into one
+      N-concatenated GEMM, and the Triton cache write follows the fused row
+      strides. In a decode run with DP12/TP4/EP48, 12 concurrent 80K-token
+      requests and MTP enabled, inter-token latency drops from 37.1 ms to
+      36.85 ms and TPOT from 14.84 ms to 14.74 ms (about 0.7%); accuracy is
+      unchanged (GPQA 89.39, GSM8K 97.95). There is no API, configuration or
+      default-behaviour change; MTP-enabled deployments get the improvement
+      without doing anything.

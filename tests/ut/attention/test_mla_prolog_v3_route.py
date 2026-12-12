@@ -13,6 +13,7 @@ from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader
 from vllm.model_executor.offloader.prefetch import PrefetchOffloader
+from vllm.v1.worker.workspace import WorkspaceManager
 
 import vllm_ascend.attention.mla_v1 as mla_v1
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
@@ -33,9 +34,94 @@ FUSED_DIM = NOPE_DIM + ROPE_DIM
 BLOCK_SIZE = 128
 
 
-def _make_impl() -> AscendMLAImpl:
+@pytest.mark.parametrize(
+    "actual,decode,prolog_rows",
+    [(3, 3, 4), (0, 0, 4), (3, 1, 1), (3, 0, 0), (0, 0, 0), (BLOCK_SIZE + 1, 1, 1)],
+)
+@pytest.mark.parametrize("reuse_scratch", [False, True])
+def test_pcp_decode_and_prompt_rows_share_one_history_publication(
+    monkeypatch, actual, decode, prolog_rows, reuse_scratch
+):
+    impl = _make_impl()
+    rows = max(4, actual)
+    values = torch.arange(1.0, rows + 1)
+    hidden = values[:, None]
+    active_pages = (rows + BLOCK_SIZE - 1) // BLOCK_SIZE
+    # At 129 rows even one spare NoPE page is too small for the packed send.
+    spare_pages = active_pages if reuse_scratch else active_pages - 1
+    dims = (NOPE_DIM, ROPE_DIM)
+    scratch = tuple(torch.empty(active_pages + spare_pages, BLOCK_SIZE, 1, dim) for dim in dims)
+    workspace = scratch[0], scratch[1], torch.arange(rows)
+    history = tuple(torch.empty(2 * active_pages, BLOCK_SIZE, 1, dim) for dim in dims)
+    slots = torch.arange(2 * rows)
+    slots[1::4] = -1
+    metadata = SimpleNamespace(
+        num_actual_tokens=actual,
+        num_decode_tokens=decode,
+        pcp_prolog_decode_rows=prolog_rows,
+        slot_mapping=slots,
+        pcp_cos=hidden,
+        pcp_sin=hidden,
+    )
+
+    def write(cache, indices, data):
+        for component, offset in zip(cache, (0, NOPE_DIM)):
+            assert component.is_contiguous()
+            component.flatten(0, 1)[indices] = data.view(-1, 1, 1) + torch.arange(component.shape[-1]) + offset
+
+    def prolog(tokens, cos, sin, cache, indices, **kwargs):
+        torch.testing.assert_close(tokens, hidden[:prolog_rows])
+        write(cache, indices, tokens + 10)
+        return tuple(torch.zeros(len(tokens), impl.num_heads, dim) for dim in (NOPE_DIM, ROPE_DIM))
+
+    def native(kv, cos, sin, cache, indices):
+        torch.testing.assert_close(kv, hidden[prolog_rows:])
+        write(cache, indices, kv + 20)
+
+    impl._run_prolog_v3 = MagicMock(side_effect=prolog)
+    impl.fused_qkv_a_proj = MagicMock(side_effect=lambda tokens: (tokens,))
+    impl._split_fused_qkv_lora = lambda qkv: (qkv, qkv, None)
+    impl.exec_kv_decode = MagicMock(side_effect=native)
+    impl.q_a_layernorm = lambda q: q
+    impl.mla_preprocess_prefill = MagicMock(return_value="prefill")
+    group = SimpleNamespace(world_size=2, all_gather=MagicMock(side_effect=lambda t, dim: torch.cat((t, t + 30), dim)))
+    monkeypatch.setattr(mla_v1, "get_pcp_group", lambda: group)
+    monkeypatch.setattr(mla_v1, "wait_for_kv_layer_from_connector", MagicMock())
+    monkeypatch.setattr(mla_v1, "notify_kv_cache_written", MagicMock())
+    scatter = MagicMock()
+    monkeypatch.setattr(mla_v1.DeviceOperator, "reshape_and_cache", scatter)
+
+    decoded, prefilled = impl._pcp_preprocess_decode_prolog(impl.layer_name, hidden, history, metadata, workspace)
+    assert impl._run_prolog_v3.call_count == int(prolog_rows > 0)
+    assert impl.exec_kv_decode.call_count == int(prolog_rows < rows)
+    assert (decoded is not None) == (decode > 0)
+    if decoded is not None:
+        assert decoded.ql_nope.shape == (decode, impl.num_heads, NOPE_DIM)
+    if actual > decode:
+        assert prefilled == "prefill"
+        assert impl.mla_preprocess_prefill.call_args.kwargs["row_offset"] == decode
+    else:
+        assert prefilled is None
+    group.all_gather.assert_called_once()
+    scatter.assert_called_once()
+    local_kv = values + torch.tensor([10 if i < prolog_rows else 20 for i in range(rows)])
+    expected = local_kv[:, None, None] + torch.arange(FUSED_DIM)
+    packed = group.all_gather.call_args.args[0]
+    torch.testing.assert_close(packed, expected)
+    assert packed.is_contiguous()
+    assert (packed.untyped_storage().data_ptr() == scratch[0].untyped_storage().data_ptr()) == reuse_scratch
+    if reuse_scratch:
+        assert packed.data_ptr() >= scratch[0][active_pages].data_ptr()
+    kwargs = scatter.call_args.kwargs
+    gathered = torch.cat((expected, expected + 30))
+    torch.testing.assert_close(kwargs["key"], gathered[..., :NOPE_DIM])
+    torch.testing.assert_close(kwargs["value"], gathered[..., NOPE_DIM:])
+    assert kwargs["slot_mapping"] is metadata.slot_mapping
+
+
+def _make_impl(layer_index=0) -> AscendMLAImpl:
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
-    impl.layer_name = "model.layers.0.self_attn.attn"
+    impl.layer_name = f"model.layers.{layer_index}.self_attn.attn"
     impl.use_flashmla = False
     impl.use_quant_flashmla = False
     impl._is_k3_dspark_draft = False
@@ -129,10 +215,10 @@ def _construct_impl(pcp_size: int, dcp_size: int) -> AscendMLAImpl:
         )
 
 
-def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl):
+def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl, *, layer_index=0):
     """Run the actual weight hook with small, already loaded projections."""
     impl = impl_type.__new__(impl_type)
-    impl.__dict__.update(_make_impl().__dict__)
+    impl.__dict__.update(_make_impl(layer_index).__dict__)
     impl.num_heads = impl.num_heads_padded = 2
     impl.head_padding = 0
     impl.mlapo_num_heads = 2
@@ -144,6 +230,8 @@ def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl):
     impl.use_pcp = False
     impl.use_dcp = impl_type is AscendMlaDCPImpl
     impl.is_pcp_decode_sharded = False
+    impl.is_draft_model = False
+    impl._pcp_decode_workspace = None
     impl.speculative_config = None
     impl._prolog_v3_weights = None
     impl._dcp_current_kv_buffers = None
@@ -246,6 +334,55 @@ def test_post_load_prepares_sliding_window_prolog_weights(monkeypatch):
     assert impl._prolog_v3_weights is not None
 
 
+@pytest.fixture
+def make_pcp_layer(monkeypatch):
+    manager = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(mla_v1, "current_workspace_manager", lambda: manager)
+
+    def make_layer(layer_index):
+        impl = _make_post_load_impl(monkeypatch, layer_index=layer_index)
+        impl.use_pcp = impl.is_pcp_decode_sharded = True
+        impl.vllm_config.compilation_config.cudagraph_capture_sizes = [8]
+        impl.vllm_config.parallel_config.prefill_context_parallel_size = 2
+        impl.vllm_config.parallel_config.decode_context_parallel_size = 1
+        return impl
+
+    return make_layer
+
+
+@pytest.mark.parametrize("support_fp8_attention", [False, True])
+@pytest.mark.parametrize("is_draft_model", [False, True], ids=["target", "draft"])
+def test_pcp_static_w8a8_prepares_decode_writer_for_target_only(make_pcp_layer, support_fp8_attention, is_draft_model):
+    impl = make_pcp_layer(0)
+    impl.support_fp8_attention = support_fp8_attention
+    impl.is_draft_model = is_draft_model
+
+    impl.process_weights_after_loading(torch.bfloat16)
+
+    if is_draft_model:
+        assert impl._prolog_v3_weights is None
+        assert impl._pcp_decode_workspace is None
+    else:
+        assert impl._prolog_v3_weights["quant_type"] is AscendW8A8LinearMethod
+        assert impl._pcp_decode_workspace is not None
+
+
+def test_pcp_layers_share_workspace_by_capacity(make_pcp_layer):
+    first, second, larger = (make_pcp_layer(i) for i in range(3))
+    larger.vllm_config.compilation_config.cudagraph_capture_sizes = [32]
+    first.process_weights_after_loading(torch.bfloat16)
+    larger.process_weights_after_loading(torch.bfloat16)
+    workspace = first._pcp_decode_workspace
+    assert workspace[2].numel() == 16
+    assert larger._pcp_decode_workspace[2].numel() == 32
+    assert all(a.data_ptr() != b.data_ptr() for a, b in zip(workspace, larger._pcp_decode_workspace))
+
+    mla_v1.current_workspace_manager().lock()
+    second.process_weights_after_loading(torch.bfloat16)
+    first.process_weights_after_loading(torch.bfloat16)
+    assert second._pcp_decode_workspace is first._pcp_decode_workspace is workspace
+
+
 @pytest.mark.parametrize("free_source_weights", [False, True])
 def test_post_load_reuses_mlapo_projection_storage(monkeypatch, free_source_weights):
     impl = _make_post_load_impl(monkeypatch)
@@ -312,7 +449,6 @@ def test_post_load_offloader_keeps_prolog_weights_lazy(monkeypatch, offloader_ty
         "fp16",
         "no_rope",
         "pcp",
-        "sharded_pcp",
         "nz",
         "indexer",
         "sparse_offload",
@@ -334,8 +470,6 @@ def test_post_load_skips_unused_prolog_weights(monkeypatch, excluded_path):
         impl.use_mla_rope = False
     elif excluded_path == "pcp":
         impl.use_pcp = True
-    elif excluded_path == "sharded_pcp":
-        impl.is_pcp_decode_sharded = True
     elif excluded_path == "nz":
         impl.enable_kv_nz = True
     elif excluded_path == "indexer":

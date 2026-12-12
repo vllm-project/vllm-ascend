@@ -293,6 +293,12 @@ async def run_spec_decode_acceptance_test(
     validate_acceptance_rates(all_rates, baseline_val, float(tolerance))
 
 
+async def run_prefix_cache_test(config: SingleNodeConfig, server: RemoteOpenAIServer) -> None:
+    from tests.e2e.common.prefix_cache import run_single_node_prefix_cache_test
+
+    run_single_node_prefix_cache_test(config, server)
+
+
 TEST_HANDLERS: dict[str, Callable[..., Awaitable[None]]] = {
     "completion": run_completion_test,
     "image": run_image_test,
@@ -300,6 +306,7 @@ TEST_HANDLERS: dict[str, Callable[..., Awaitable[None]]] = {
     "messages": run_messages_test,
     "check_rank0_process_count": run_check_rank0_process_count,
     "spec_decode_acceptance": run_spec_decode_acceptance_test,
+    "prefix_cache": run_prefix_cache_test,
 }
 
 

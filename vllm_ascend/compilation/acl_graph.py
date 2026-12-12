@@ -250,11 +250,7 @@ class ACLGraphWrapper:
                     raise
 
             if self.enable_super_kernel:
-                aclgraph.super_kernel_optimize(
-                    optimize_options={
-                        "dcci_after_kernel_end": [".*"],
-                    },
-                )
+                aclgraph.super_kernel_optimize()
                 logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
 
             # here we always use weak ref for the workspaces

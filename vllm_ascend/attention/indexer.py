@@ -866,36 +866,89 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         k_li: torch.Tensor,
         k_li_scale: torch.Tensor | None,
         indexer_metadata: AscendSFAIndexerMetadata,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]
+        | Callable[[], tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]
+    ):
         """Parallel-layout transforms applied to the k path output between
         ``forward_k`` and the cache write. Identity in the base layout; PCP
         all-gathers the prefill region across the CP group (reordering the
-        slot mapping to the gathered layout)."""
+        slot mapping to the gathered layout). An async PCP gather returns a
+        ``finish()`` closure so the caller can overlap compute before waiting."""
         slot_mapping = indexer_metadata.slot_mapping
-        if self.use_pcp:
-            tensors = (k_li,) if k_li_scale is None else (k_li, k_li_scale)
-            tensor_dtypes = tuple(tensor.dtype for tensor in tensors)
-            if self.enable_sparse_li_c4:
-                # HCCL and the replicated-prefix concatenation do not support
-                # packed FP4 / E8M0. Gather their one-byte storage unchanged.
-                tensors = tuple(tensor.view(torch.uint8) for tensor in tensors)
-            num_replicated_tokens = get_pcp_num_replicated_tokens(
-                indexer_metadata.num_decode_tokens, self._is_pcp_decode_sharded
-            )
-            if not indexer_metadata.uses_pcp_sharded_layout:
-                # An unexpanded slot mapping (e.g. a replicated draft decode)
-                # means every rank holds the same tokens: write them locally.
-                num_replicated_tokens = indexer_metadata.num_actual_tokens
-            gathered_tensors, slot_mapping = _gather_prefill_cache_inputs(tensors, slot_mapping, num_replicated_tokens)
-            if self.enable_sparse_li_c4:
-                gathered_tensors = tuple(tensor.view(dtype) for tensor, dtype in zip(gathered_tensors, tensor_dtypes))
-            k_li = gathered_tensors[0]
-            assert slot_mapping.numel() == k_li.shape[0], (
-                "PCP indexer cache write requires one slot per gathered token: "
-                f"tokens={k_li.shape[0]}, slots={slot_mapping.numel()}."
-            )
-            if k_li_scale is not None:
-                k_li_scale = gathered_tensors[1]
+        if not self.use_pcp:
+            return k_li, k_li_scale, slot_mapping
+
+        tensors = (k_li,) if k_li_scale is None else (k_li, k_li_scale)
+        tensor_dtypes = tuple(tensor.dtype for tensor in tensors)
+        if self.enable_sparse_li_c4:
+            # HCCL and the replicated-prefix concatenation do not support
+            # packed FP4 / E8M0. Gather their one-byte storage unchanged.
+            tensors = tuple(tensor.view(torch.uint8) for tensor in tensors)
+        num_replicated_tokens = get_pcp_num_replicated_tokens(
+            indexer_metadata.num_decode_tokens, self._is_pcp_decode_sharded
+        )
+        if not indexer_metadata.uses_pcp_sharded_layout:
+            # An unexpanded slot mapping (e.g. a replicated draft decode)
+            # means every rank holds the same tokens: write them locally.
+            num_replicated_tokens = indexer_metadata.num_actual_tokens
+
+        local_rows = tensors[0].shape[0]
+        # Without a replicated decode prefix (pure prefill or sharded PCP batches),
+        # gather all local rows asynchronously and let forward() overlap Q compute.
+        if (
+            indexer_metadata.uses_pcp_sharded_layout
+            and num_replicated_tokens == 0
+            and local_rows > 0
+            and slot_mapping.shape[0] > local_rows
+        ):
+            group = get_pcp_group()
+            if group.world_size > 1:
+                assert all(tensor.shape[0] == local_rows for tensor in tensors)
+                # Gather FP8 as uint8 so HCCL preserves raw bit patterns.
+                wire_tensors = tensors if self.enable_sparse_li_c4 else tuple(as_byte_view(t) for t in tensors)
+                sends = tuple(tensor.contiguous() for tensor in wire_tensors)
+                pending = []
+                try:
+                    # All PCP ranks submit the same collectives regardless of local Q work.
+                    for send in sends:
+                        pending.append(all_gather_async(send, group))
+                except BaseException:
+                    for _, work in pending:
+                        if work is not None:
+                            work.wait()
+                    raise
+
+                def finish() -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+                    # Keep sends alive until the waits have been submitted.
+                    _ = sends
+                    for _, work in pending:
+                        if work is not None:
+                            work.wait()
+                    gathered_tensors = tuple(
+                        gathered.view(dtype) for (gathered, _), dtype in zip(pending, tensor_dtypes)
+                    )
+                    gathered_slots = slot_mapping[: group.world_size * local_rows]
+                    gathered_k = gathered_tensors[0]
+                    assert gathered_slots.numel() == gathered_k.shape[0], (
+                        "PCP indexer cache write requires one slot per gathered token: "
+                        f"tokens={gathered_k.shape[0]}, slots={gathered_slots.numel()}."
+                    )
+                    gathered_scale = gathered_tensors[1] if k_li_scale is not None else None
+                    return gathered_k, gathered_scale, gathered_slots
+
+                return finish
+
+        gathered_tensors, slot_mapping = _gather_prefill_cache_inputs(tensors, slot_mapping, num_replicated_tokens)
+        if self.enable_sparse_li_c4:
+            gathered_tensors = tuple(tensor.view(dtype) for tensor, dtype in zip(gathered_tensors, tensor_dtypes))
+        k_li = gathered_tensors[0]
+        assert slot_mapping.numel() == k_li.shape[0], (
+            "PCP indexer cache write requires one slot per gathered token: "
+            f"tokens={k_li.shape[0]}, slots={slot_mapping.numel()}."
+        )
+        if k_li_scale is not None:
+            k_li_scale = gathered_tensors[1]
         return k_li, k_li_scale, slot_mapping
 
     def _get_local_qli_inputs(
@@ -1130,7 +1183,30 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin, defer_scale_cast=True)
         else:
             k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin)
-        k_li, k_li_scale, slot_mapping = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata)
+        weights = indexer_weights
+        need_weights = hidden_states is not k_hidden_states
+        cache_inputs = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata)
+        if callable(cache_inputs):
+            try:
+                # Overlap Q/weight projections with the PCP gather unless Q was already
+                # computed (_forward_qk) or reserved for the larger DCP history gather.
+                if (
+                    q_result is None
+                    and compute_topk
+                    and indexer_metadata.num_actual_tokens > 0
+                    and indexer_metadata.kv_gather_block_ids is None
+                ):
+                    if need_weights:
+                        assert self.wk_weights_proj is not None
+                        kw, _ = self.wk_weights_proj(hidden_states)
+                        weights = kw[:, self.head_dim :]
+                        need_weights = False
+                    assert self.wq_b is not None
+                    q_result = self._forward_q(hidden_states, q_c, cos, sin)
+            finally:
+                k_li, k_li_scale, slot_mapping = cache_inputs()
+        else:
+            k_li, k_li_scale, slot_mapping = cache_inputs
         if fuse_cache:
             int8_cache = self.c8_k_cache_dtype == torch.int8
             slots = slot_mapping.view(-1)
@@ -1174,12 +1250,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             assert indexer_metadata.actual_seq_lengths_query is not None
             assert indexer_metadata.actual_seq_lengths_key is not None
 
-            if hidden_states is k_hidden_states:
-                # The k path already ran wk_weights_proj on these hidden states
-                # (SFA hands both stages the same tensor); reuse its weights tail
-                # instead of duplicating the GEMM.
-                weights = indexer_weights
-            else:
+            if need_weights:
+                # The k path ran wk_weights_proj on a different tensor
+                # (e.g. PROLOG_V3); compute weights for hidden_states now.
                 kw, _ = self.wk_weights_proj(hidden_states)
                 weights = kw[:, self.head_dim :]
 

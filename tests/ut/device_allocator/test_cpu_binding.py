@@ -20,7 +20,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, mock_open, patch
 
 import vllm_ascend.cpu_binding as cpu_binding_module
-from vllm_ascend.cpu_binding import CpuAlloc, DeviceInfo, bind_cpus, is_arm_cpu
+from vllm_ascend.cpu_binding import (
+    CpuAlloc,
+    DeviceInfo,
+    bind_cpus,
+    is_arm_cpu,
+    pinned_host_memory_registered,
+    register_pinned_host_memory,
+)
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.utils import AscendDeviceType
 
@@ -1008,6 +1015,27 @@ class TestCpuBindingSupplemental(unittest.TestCase):
         cpu_alloc.bind_memory("1000", 0)
 
         mock_execute_command.assert_called_once_with(["migratepages", "1000", "0,1", "1"])
+
+    def test_register_pinned_host_memory_sets_process_flag(self):
+        with patch.object(cpu_binding_module, "_PINNED_HOST_MEMORY_REGISTERED", False):
+            self.assertFalse(pinned_host_memory_registered())
+
+            register_pinned_host_memory()
+
+            self.assertTrue(pinned_host_memory_registered())
+
+    @patch("vllm_ascend.cpu_binding.shutil.which", return_value="/usr/bin/migratepages")
+    @patch("vllm_ascend.cpu_binding.execute_command")
+    def test_bind_memory_skips_after_pinned_host_memory_registered(self, mock_execute_command, _mock_which):
+        cpu_alloc = make_cpu_alloc()
+        cpu_alloc.npu_cpu_pool = {0: [8, 9]}
+        cpu_alloc.cpu_node = {8: 1}
+        cpu_alloc.numa_to_cpu_map = {0: [0], 1: [8, 9]}
+
+        with patch.object(cpu_binding_module, "_PINNED_HOST_MEMORY_REGISTERED", True):
+            cpu_alloc.bind_memory("1000", 0)
+
+        mock_execute_command.assert_not_called()
 
     @patch("vllm_ascend.cpu_binding.psutil.Process")
     @patch(

@@ -64,6 +64,8 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image for your hardware and start a container on each node.
 Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
 
@@ -2600,7 +2602,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                         "kv_connector_extra_config": {
                           "backend": "memcache",
                           "lookup_rpc_port": "520",
-                          "use_layerwise": true
+                          "use_layerwise": true,
+                          "layerwise_prefetch_layers": 4
                         }
                       }
                     ]
@@ -2740,7 +2743,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                         "kv_connector_extra_config": {
                           "backend": "memcache",
                           "lookup_rpc_port": "520",
-                          "use_layerwise": true
+                          "use_layerwise": true,
+                          "layerwise_prefetch_layers": 4
                         }
                       }
                     ]
@@ -2949,7 +2953,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     D0_IP="<D0_IP>"
     D1_IP="<D1_IP>"
 
-    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
         --host 0.0.0.0 --port 8000 \
         --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
         --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
@@ -2974,6 +2978,12 @@ Select the tab that matches the deployment hardware and its Prefill topology.
       transfer with `AscendStoreConnector`. Base KV ports are `29100` on
       Prefill and `29200` on Decode. AscendStore uses layerwise operation
       on Prefill only.
+    - Both Prefill scripts set `"layerwise_prefetch_layers": 4` in
+      `AscendStoreConnector` to overlap DRAM reads for upcoming layers with computation.
+    - To enable [scheduler-side KV cache lookup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#use-scheduler-lookup),
+      set `"use_scheduler_lookup": true` in `AscendStoreConnector.kv_connector_extra_config`
+      on both Prefill nodes. This reduces the host-side preparation workers do
+      before each forward pass.
     - Decode also uses `PreemptOffloadConnector` with 4 GiB of CPU memory
       per rank (32 GiB per eight-rank node). MemCache lookup ports are
       `520` on Prefill and `600 + DP rank` on Decode.
@@ -5046,7 +5056,7 @@ This option does not apply to the 950DT products FP8 examples or GLM-5.3-Flash.
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md); this chapter only covers model-specific issues.
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
 
 ### Q: How to enable function calling for GLM-5.2 and GLM-5.3?
 
@@ -5084,3 +5094,7 @@ For W4A4C8 accuracy scores, see [Accuracy Evaluation](#7-accuracy-evaluation).
 No. Keep thinking enabled for the GLM-5.3 commands on this page. If thinking is disabled for GLM-5.3,
 the model still generates reasoning text. vLLM returns this text in the
 `content` field, while vLLM-Ascend returns it in the `reasoning` field.
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

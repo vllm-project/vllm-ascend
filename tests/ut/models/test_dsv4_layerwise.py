@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
+from threading import Event
 from types import SimpleNamespace
 
+import msgspec
+import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
@@ -15,6 +18,9 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
     register_ascend_kv_cache_specs,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import MooncakeMetadataThread
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadataGroups
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import LayerTransferBatch, LayerTransferRequest
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     plan_layerwise_cache_reuse,
 )
@@ -231,6 +237,8 @@ def test_push_from_rotating_a5_to_resident_peer_preserves_indexer_bytes(monkeypa
         worker.engine_id = "test"
         worker.te_rpc_port = worker.handshake_port = 0
         worker.side_channel_host = "localhost"
+        worker._transfer_partition_cache = {}
+        worker._supports_write_arrays = True
         base_worker.MooncakeBaseConnectorWorker.register_kv_caches(worker, caches)
         return worker, caches
 
@@ -247,25 +255,11 @@ def test_push_from_rotating_a5_to_resident_peer_preserves_indexer_bytes(monkeypa
     for component in dst:
         component.view(torch.uint8).fill_(0x55)
     producer._layer_indices = {name: local.layer_names.index(name)}
-    rank_metadata = SimpleNamespace(
-        layer_indices=range(len(remote.layer_names)),
-        kv_caches_base_addr=remote.kv_caches_base_addr,
-        local_ip=remote.local_ip,
-        te_rpc_port=remote.te_rpc_port,
-    )
-    pp = SimpleNamespace(
-        layer_names=remote.layer_names,
-        block_lens=remote.block_lens,
-        block_strides=remote.block_strides,
-        metadata_by_pcp_rank={0: SimpleNamespace(metadata_by_tp_rank={0: rank_metadata})},
-    )
-    batch = SimpleNamespace(
-        layer_name=name,
-        remote_metadata=SimpleNamespace(metadata_by_pp_rank={0: pp}, tp_size=1, pcp_size=1, dcp_size=1),
-        remote_rank=(0, 0, 0),
-        event=Mock(),
-        requests=[SimpleNamespace(local_block_ids=[2], remote_block_ids=[4])],
-    )
+    handshake = MooncakeMetadataThread("127.0.0.1", 9000, remote.engine_id, {0: remote}, 1, 1, 1, 1, False, Event())
+    remote_groups = msgspec.msgpack.decode(handshake.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    request = LayerTransferRequest("request", np.array([2], dtype=np.uint64), np.array([4], dtype=np.uint64), 0, 32)
+    partition = producer._get_transfer_partitions(remote_groups, (0, 0, 0))[name]
+    batch = LayerTransferBatch(name, (0, 0, 0), remote_groups, (request,), Mock(), partition)
 
     def write(session, sources, destinations, lengths):
         # The Push worker coalesces the contiguous data and scale segments.
@@ -275,24 +269,24 @@ def test_push_from_rotating_a5_to_resident_peer_preserves_indexer_bytes(monkeypa
         assert destinations == [dst[0][4].data_ptr()]
         assert lengths == [sum(component[2].nbytes for component in src)]
         for address, destination, length in zip(sources, destinations, lengths, strict=True):
-            ctypes.memmove(destination, address, length)
+            ctypes.memmove(int(destination), int(address), int(length))
         return 0
 
     producer.engine = Mock()
-    producer.engine.batch_transfer_sync_write.side_effect = write
+    producer.engine.batch_transfer_sync_write_arrays.side_effect = write
     assert producer._execute_layer_transfer(batch) is None
-    producer.engine.batch_transfer_sync_write.assert_called_once()
+    producer.engine.batch_transfer_sync_write_arrays.assert_called_once()
     for source_component, target_component in zip(src, dst, strict=True):
         assert torch.equal(target_component[4].view(torch.uint8), source_component[2].view(torch.uint8))
         assert (target_component.view(torch.uint8)[[3, 5]] == 0x55).all()
 
     # Incompatible peer metadata must fail before a partial WRITE is submitted.
-    remote_index = remote.layer_names.index(name)
-    pp.block_lens = [list(lengths) for lengths in remote.block_lens]
+    pp = remote_groups.metadata_by_pp_rank[0]
+    remote_index = pp.layer_name_to_index[name]
     pp.block_lens[remote_index][0] -= 1
-    producer.engine.batch_transfer_sync_write.reset_mock()
+    producer.engine.batch_transfer_sync_write_arrays.reset_mock()
     assert producer._execute_layer_transfer(batch) == "P/D cache slice lengths differ"
-    producer.engine.batch_transfer_sync_write.assert_not_called()
+    producer.engine.batch_transfer_sync_write_arrays.assert_not_called()
 
 
 def make_capacity_inputs(monkeypatch, model):

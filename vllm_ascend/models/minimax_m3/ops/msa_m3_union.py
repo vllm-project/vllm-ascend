@@ -21,6 +21,44 @@ _FP8_STATIC_CAST_P = 5  # CANN quant mode: FP8 inputs with static probability ca
 _NO_QUANT = 0  # CANN quant mode: unquantized attention.
 
 
+def union_counts_match_indices(counts: torch.Tensor, indices: torch.Tensor) -> bool:
+    """Check the per-query count layout without reading device data."""
+    return (
+        counts.dtype == torch.int32
+        and counts.shape == indices.shape[:-1]
+        and counts.device == indices.device
+        and counts.is_contiguous()
+    )
+
+
+def prefill_topk_counts_cpu(
+    query_lens: torch.Tensor,
+    seq_lens: torch.Tensor,
+    topk: int,
+) -> torch.Tensor:
+    """Build layer-independent causal TopK counts from existing CPU metadata.
+
+    Only the ordered CANN TopK path may use these counts. Other producers keep
+    deriving counts from their actual selections. Each request's query positions
+    start at its KV length minus its current chunk length, including prefix hits.
+    """
+    if query_lens.device.type != "cpu" or seq_lens.device.type != "cpu":
+        raise ValueError("Prefill TopK counts require CPU metadata")
+    if query_lens.ndim != 1 or query_lens.shape != seq_lens.shape or topk <= 0:
+        raise ValueError("Invalid prefill lengths or TopK")
+    parts = []
+    for query_len, seq_len in zip(query_lens.tolist(), seq_lens.tolist()):
+        if query_len < 0 or seq_len < query_len:
+            raise ValueError("Prefill query length must be between zero and KV length")
+        positions = torch.arange(seq_len - query_len + 1, seq_len + 1, dtype=torch.int32)
+        parts.append(
+            torch.div(positions + _SPARSE_KV_BLOCK_SIZE - 1, _SPARSE_KV_BLOCK_SIZE, rounding_mode="floor").clamp_max(
+                topk
+            )
+        )
+    return torch.cat(parts).unsqueeze(0) if parts else torch.empty((1, 0), dtype=torch.int32)
+
+
 @torch.no_grad()
 def prepare_union_gbsa_metadata(
     cu_seqlens_q: torch.Tensor,
@@ -83,6 +121,9 @@ def minimax_m3_sparse_attn_union(
     sm_scale: float,
     output: torch.Tensor,
     metadata: torch.Tensor,
+    *,
+    select_num_idx: torch.Tensor | None = None,
+    indices_are_sorted: bool = False,
 ) -> None:
     """Union eight adjacent queries while preserving their exact selected KV sets.
 
@@ -95,8 +136,17 @@ def minimax_m3_sparse_attn_union(
     key, value = _split_main_kv_cache(kv_cache)
     quantized = torch.float8_e4m3fn == key.dtype
     # Reduce directly to the operator's int32 counts, avoiding an int64 result Cast.
-    counts = (topk_idx >= 0).sum(dim=-1, dtype=torch.int32)
-    indices = _sort_valid_gbsa_prefix(topk_idx, counts)
+    counts = select_num_idx
+    if counts is None:
+        counts = (topk_idx >= 0).sum(dim=-1, dtype=torch.int32)
+    if not union_counts_match_indices(counts, topk_idx):
+        raise ValueError("Union counts must be contiguous int32 with one count per query")
+    if indices_are_sorted:
+        if topk_idx.dtype != torch.int32 or not topk_idx.is_contiguous():
+            raise ValueError("Ordered Union indices must be contiguous int32")
+        indices = topk_idx
+    else:
+        indices = _sort_valid_gbsa_prefix(topk_idx, counts)
     union_idx, union_count, exact_mask = union_sparse_gen_launch(
         indices,
         counts,

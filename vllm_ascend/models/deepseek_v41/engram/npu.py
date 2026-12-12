@@ -126,6 +126,55 @@ def gather_dequantize_engram_int8(
     return output
 
 
+def dequantize_fetched_engram_mxfp8(
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    indices: torch.Tensor,
+    width: int,
+) -> torch.Tensor:
+    """Decode MXFP8 rows returned by an EDP peer fetch into BF16.
+
+    ``EngramBuffer.fetch`` returns packed E8M0 scale bytes as int16 pairs.
+    Invalid hashes are fetched through a safe row and masked to zero here.
+    """
+    from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+
+    if values.ndim != 2 or indices.ndim != 2:
+        raise ValueError("fetched Engram values and indices must be rank two")
+    tokens, heads = indices.shape
+    if values.shape != (tokens, heads * width):
+        raise ValueError("fetched Engram values do not match the hash layout")
+    scale_packs = width // 64
+    if width % 64 or scales.shape != (tokens, heads * scale_packs):
+        raise ValueError("fetched MXFP8 scales do not match the Engram row layout")
+    output = torch.empty((tokens, heads, width), dtype=torch.bfloat16, device=values.device)
+    if tokens == 0:
+        return output
+
+    init_device_properties_triton()
+    from vllm.triton_utils import triton
+
+    from vllm_ascend.ops.triton.engram_lookup import _engram_fetched_mxfp8_dequant_kernel
+
+    _engram_fetched_mxfp8_dequant_kernel[(tokens * heads,)](
+        values,
+        scales,
+        indices,
+        output,
+        tokens,
+        values.stride(0),
+        scales.stride(0),
+        indices.stride(0),
+        WIDTH=width,
+        BLOCK_DIM=triton.next_power_of_2(width),
+        HEADS=heads,
+        SF_PACKS=scale_packs,
+        GROUP=SCALE_GROUP,
+        num_warps=4,
+    )
+    return output
+
+
 @cache
 def _host_library() -> ctypes.CDLL:
     """The CANN runtime entry points that publish host memory to the device."""
@@ -283,6 +332,7 @@ def gather_dequantize_host_uva(
         vocab_end,
         ids.stride(0),
         CHUNK=CHUNK_ROWS,
+        ROW_OFFSET=getattr(codes, "row_offset", 0),
         WIDTH=width,
         GROUP=SCALE_GROUP,
         HEAD_START=head_start,

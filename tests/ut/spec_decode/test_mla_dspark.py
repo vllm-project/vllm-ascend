@@ -10,6 +10,8 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import AttentionConfig
+from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
@@ -72,8 +74,6 @@ def test_dspark_without_pcp_reuses_target_sync(monkeypatch):
     spec.max_num_reqs = 4
     spec.max_num_tokens = 20
     batch = SimpleNamespace(num_reqs=4, is_prefilling_np=np.zeros(4, dtype=np.bool_))
-    monkeypatch.setattr(shared, "build_attn_metadata_wrapper", nullcontext)
-    monkeypatch.setattr(shared, "build_attn_metadata_factory", lambda *a, **kw: nullcontext())
     # Without PCP, both models use the same request layout.
     # Main adds the agreed query-length bound for varlen decode graphs.
     target_sync = DPSyncState(  # type: ignore[call-arg]
@@ -84,7 +84,10 @@ def test_dspark_without_pcp_reuses_target_sync(monkeypatch):
         num_reqs=4,
     )
 
+    spec.draft_graph_replay_metadata = {"previous_batch": object()}
+
     def parent_propose(self, *args, **kwargs):
+        assert self.draft_graph_replay_metadata is None
         sync = args[11]
         assert sync is target_sync
         # Execute the actual upstream capacity check, not a duplicate of it.
@@ -207,18 +210,21 @@ def initialize_attention(monkeypatch, draft_backend, target_backend=AscendMLABac
 @pytest.mark.parametrize(
     "backend,metadata_cls", [(AscendDSABackend, AscendDSAMetadata), (AscendSFABackend, AscendSFAMetadata)]
 )
-def test_sparse_mla_metadata_bypasses_fia_update(monkeypatch, backend, metadata_cls):
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+def test_sparse_mla_metadata_bypasses_fia_update(monkeypatch, backend, metadata_cls, mode):
     spec = initialize_attention(monkeypatch, backend)
     assert spec.attn_architecture is None
     metadata = metadata_cls.__new__(metadata_cls)
     layers = {"draft": metadata}
     parent = MagicMock(return_value=layers)
     update = MagicMock(side_effect=AssertionError("sparse metadata must bypass FIA updates"))
+    spec.input_buffers = SimpleNamespace(positions=torch.arange(5))
+    spec.use_dcp = False
     monkeypatch.setattr(DSparkSpeculator, "_build_attn_metadata", parent)
     monkeypatch.setattr(spec, "_update_draft_attn_metadata", update)
     result = spec._build_attn_metadata(
         num_reqs=1,
-        batch_desc=SimpleNamespace(cg_mode=object()),
+        batch_desc=SimpleNamespace(cg_mode=mode, num_reqs=1, num_tokens=5),
         query_start_loc_np=np.array([0, 5], dtype=np.int32),
         seq_lens_cpu_upper_bound=torch.tensor([5]),
         step=5,
@@ -226,6 +232,8 @@ def test_sparse_mla_metadata_bypasses_fia_update(monkeypatch, backend, metadata_
     assert result is layers
     parent.assert_called_once()
     update.assert_not_called()
+    if mode == CUDAGraphMode.FULL:
+        assert spec.draft_graph_replay_metadata is None
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -306,7 +314,7 @@ def test_raw_prefix_capture_preserves_the_native_snapshot():
 def test_padded_mla_query_lengths_are_nested():
     spec = make_speculator()
     metadata = {"draft.0": SimpleNamespace(decode=make_query_metadata([5, 5]))}
-    assert spec._update_draft_attn_metadata(metadata, 2) is metadata
+    spec._update_draft_attn_metadata(metadata, 2)
     assert metadata["draft.0"].decode.actual_seq_lengths_q == [5, 10]
     assert not hasattr(metadata["draft.0"], "actual_seq_lengths_q")
 
@@ -316,7 +324,8 @@ def test_empty_metadata_is_a_noop(architecture):
     spec = make_speculator()
     spec.attn_architecture = architecture
     metadata: dict[str, SimpleNamespace] = {}
-    assert spec._update_draft_attn_metadata(metadata, 1) is metadata
+    spec._update_draft_attn_metadata(metadata, 1)
+    assert metadata == {}
 
 
 @pytest.mark.parametrize("architecture", [None, "GQA", "MLA"])
@@ -382,26 +391,13 @@ def test_propose_defers_dcp_host_lengths_until_inputs_are_prepared(monkeypatch, 
     spec.max_num_reqs = 4
     spec.max_num_tokens = 20
     input_batch = SimpleNamespace(num_reqs=1, is_prefilling_np=np.array([True, True, True, True]))
-    captured: dict[str, Any] = {}
-    prepared_lengths = torch.tensor([12, 0, 0, 0], dtype=torch.int32)
-    prepared_flags = torch.zeros(4, dtype=torch.bool)
-    prepare = MagicMock(return_value=(prepared_lengths, prepared_flags))
+    prepare = MagicMock()
     monkeypatch.setattr(spec, "_prepare_draft_dcp_metadata_inputs", prepare)
-    monkeypatch.setattr(shared, "build_attn_metadata_wrapper", nullcontext)
-
-    @contextmanager
-    def factory(positions, pad, is_prefilling, seq_lens_cpu=None, *, attn_state=None, parallel_config=None):
-        captured.update(is_prefilling=is_prefilling, seq_lens_cpu=seq_lens_cpu)
-        yield
-
-    monkeypatch.setattr(shared, "build_attn_metadata_factory", factory)
     monkeypatch.setattr(DSparkSpeculator, "propose", lambda self, *args, **kwargs: "draft")
     result = spec.propose(input_batch, None, None, None, None, None, None, None, None, None, None)
 
     assert result == "draft"
     prepare.assert_not_called()
-    assert captured["seq_lens_cpu"] is None
-    assert captured["is_prefilling"].tolist() == [True] * 4
 
 
 @pytest.mark.parametrize("architecture", [None, "GQA", "MLA"])
@@ -421,27 +417,34 @@ def test_replay_metadata_preserves_architecture_behavior(monkeypatch, architectu
     captured: dict[str, Any] = {}
 
     @contextmanager
-    def factory(positions, pad, is_prefilling, seq_lens_cpu=None, *, attn_state=None, parallel_config=None):
-        if architecture == "MLA" and seq_lens_cpu is not None:
+    def factory(positions, pad, seq_lens_cpu=None, *, attn_state=None, parallel_config=None):
+        if architecture == "MLA":
             assert seq_lens_cpu.tolist() == [5, 0]
         else:
             assert seq_lens_cpu is None
         assert parallel_config is spec.vllm_config.parallel_config
-        captured.update(pad=pad, is_prefilling=is_prefilling, attn_state=attn_state)
+        captured.update(pad=pad, attn_state=attn_state)
         yield
 
     monkeypatch.setattr(shared, "build_attn_metadata_factory", factory)
-    result = spec.build_draft_attn_metadatas(2, torch.tensor([128]))
+    result = spec._build_uniform_attn_metadata(
+        batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=10, num_reqs=2),
+        num_reqs=1,
+        num_query_per_req=5,
+        seq_lens_cpu_upper_bound=torch.tensor([128]),
+        step=5,
+        causal=spec._group_causal,
+    )
+    assert result is metadata
     assert captured["pad"] == 10
-    assert result == [metadata]
-    assert captured["is_prefilling"].tolist() == [False, False]
-    assert captured["is_prefilling"].dtype == torch.bool
     assert captured["attn_state"] == AscendAttentionState.ChunkedPrefill
     builder.assert_called_once()
     if architecture in ("GQA", "MLA"):
+        assert spec.draft_graph_replay_metadata is metadata
         assert query_metadata.actual_seq_lengths_q == [5, 10]
         update.assert_called_once_with(metadata, 2)
     else:
+        assert spec.draft_graph_replay_metadata is None
         assert query_metadata.actual_seq_lengths_q == [5, 5]
         update.assert_not_called()
     kwargs = builder.call_args.kwargs
@@ -507,8 +510,10 @@ def test_query_builder_overrides_and_restores_target_context(monkeypatch, archit
         metadata.attn_state = kwargs["attn_state"]
         return {"draft": metadata}
 
+    draft_flags = torch.zeros(2, dtype=torch.bool)
+
     def parent(self, **kwargs):
-        return module.build_attn_metadata(attn_state=None)
+        return module.build_attn_metadata(attn_state=None, is_prefilling=draft_flags)
 
     spec.input_batch = SimpleNamespace(num_reqs=1)
     spec._group_causal = {}
@@ -520,15 +525,23 @@ def test_query_builder_overrides_and_restores_target_context(monkeypatch, archit
     ):
         outer = module.build_attn_metadata
         with pytest.raises(RuntimeError, match="query failed") if fail else nullcontext():
-            result = spec.build_draft_attn_metadatas(2, torch.tensor([5]))
-            metadata = result[0]["draft"]
+            result = spec._build_uniform_attn_metadata(
+                batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=10, num_reqs=2),
+                num_reqs=1,
+                num_query_per_req=5,
+                seq_lens_cpu_upper_bound=torch.tensor([5]),
+                step=5,
+                causal=spec._group_causal,
+            )
+            metadata = result["draft"]
             query = metadata.decode if architecture == "MLA" else metadata
             assert query.actual_seq_lengths_q == [5, 10]
             assert metadata.attn_state == AscendAttentionState.ChunkedPrefill
         assert module.build_attn_metadata is outer
         module.build_attn_metadata(attn_state=AscendAttentionState.DecodeOnly)
     assert module.build_attn_metadata is original
-    assert captured[0]["is_prefilling"].tolist() == [False, False]
+    assert captured[0]["is_prefilling"] is draft_flags
+    assert not draft_flags.any()
     assert captured[0]["attn_state"] == AscendAttentionState.ChunkedPrefill
     torch.testing.assert_close(captured[0]["positions"], torch.arange(10))
     assert captured[1]["is_prefilling"] is flags

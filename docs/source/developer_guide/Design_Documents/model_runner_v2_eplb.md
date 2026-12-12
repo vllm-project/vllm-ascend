@@ -15,7 +15,7 @@ user-visible configuration and the supported feature matrix, see the
 
 ## Mental model
 
-EPLB has a control plane and a data plane:
+EPLB has a control plane, a data plane, and a movement plane:
 
 - The **control plane** decides where each logical expert is placed and when
   the placement changes. Its source of truth is the upstream `EplbState`.
@@ -87,7 +87,7 @@ Each MoE layer then follows one routing path:
    counts for each physical expert in the upstream load buffer when load
    collection is enabled for the batch.
 
-Phase selection filters only the load submitted by a rank. Every rank still
+Phase filtering applies only to the load submitted by a rank. Every rank still
 advances the upstream EPLB state machine and participates in its collectives in
 the same order, even when local batches belong to different phases.
 
@@ -121,9 +121,9 @@ storage.
 
 Support therefore requires all of the following for a format:
 
-- the compute tensors and coupled metadata can be identified;
-- the view preserves the ordering expected by the upstream movement contract;
-- movement updates the same storage used by the fused kernel;
+- the compute tensors and coupled metadata can be identified.
+- the view preserves the ordering expected by the upstream movement contract.
+- movement updates the same storage used by the fused kernel.
 - post-move execution remains valid for repeated rearrangements.
 
 Formats that cannot satisfy these conditions are rejected during validation.

@@ -6,38 +6,29 @@ from tests.ut.base import TestBase
 
 
 class TestTorchNPUProfilerWrapper(TestBase):
-    def test_init_creates_underlying_profiler(self):
+    def test_start_creates_a_fresh_profiler_for_each_session(self):
         from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 
         profiler_config = ProfilerConfig(
             profiler="torch",
             torch_profiler_dir="/path/to/traces",
         )
-        mock_profiler = MagicMock()
+        first, second = MagicMock(), MagicMock()
 
-        with patch.object(TorchNPUProfilerWrapper, "_create_profiler", return_value=mock_profiler) as mock_create:
+        with patch.object(TorchNPUProfilerWrapper, "_create_profiler", side_effect=[first, second]) as mock_create:
             wrapper = TorchNPUProfilerWrapper(profiler_config, "dp0_pp0_tp0_dcp0_ep0_rank0")
+            mock_create.assert_not_called()
+            wrapper.start()
+            self.assertIs(wrapper.profiler, first)
+            wrapper.stop()
+            self.assertIsNone(wrapper.profiler)
+            wrapper.start()
+            self.assertIs(wrapper.profiler, second)
+            wrapper.stop()
 
-        mock_create.assert_called_once_with(profiler_config, "dp0_pp0_tp0_dcp0_ep0_rank0")
-        self.assertIs(wrapper.profiler, mock_profiler)
-
-    def test_start_stop_delegate_to_underlying_profiler(self):
-        from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
-
-        profiler_config = ProfilerConfig(
-            profiler="torch",
-            torch_profiler_dir="/path/to/traces",
-        )
-        mock_profiler = MagicMock()
-
-        with patch.object(TorchNPUProfilerWrapper, "_create_profiler", return_value=mock_profiler):
-            wrapper = TorchNPUProfilerWrapper(profiler_config, "trace_name")
-
-        wrapper._start()
-        wrapper._stop()
-
-        mock_profiler.start.assert_called_once()
-        mock_profiler.stop.assert_called_once()
+        for native_profiler in (first, second):
+            native_profiler.start.assert_called_once()
+            native_profiler.stop.assert_called_once()
 
     @patch("vllm_ascend.profiler.torch_npu_profiler.get_ascend_config")
     @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler._ExperimentalConfig", create=True)
@@ -80,10 +71,11 @@ class TestTorchNPUProfilerWrapper(TestBase):
         mock_profiler_instance = MagicMock()
         mock_profile.return_value = mock_profiler_instance
 
-        result = TorchNPUProfilerWrapper._create_profiler(
+        wrapper = TorchNPUProfilerWrapper(
             profiler_config,
             "warmup_dp0_pp0_tp0_dcp0_ep0_rank0",
         )
+        wrapper.start()
 
         mock_experimental_config.assert_called_once()
         config_kwargs = mock_experimental_config.call_args.kwargs
@@ -102,7 +94,7 @@ class TestTorchNPUProfilerWrapper(TestBase):
             self.assertEqual(config_kwargs[key], expected_value)
 
         mock_trace_handler.assert_called_once_with(
-            "/path/to/traces",
+            profiler_config.torch_profiler_dir,
             worker_name="warmup_dp0_pp0_tp0_dcp0_ep0_rank0",
         )
 
@@ -111,8 +103,10 @@ class TestTorchNPUProfilerWrapper(TestBase):
         self.assertEqual(profile_kwargs["activities"], ["CPU", "NPU"])
         self.assertTrue(profile_kwargs["profile_memory"])
         self.assertEqual(profile_kwargs["with_modules"], True)
+        self.assertIs(profile_kwargs["with_stack"], False)
         self.assertEqual(profile_kwargs["on_trace_ready"], mock_trace_handler_instance)
-        self.assertEqual(result, mock_profiler_instance)
+        self.assertIs(wrapper.profiler, mock_profiler_instance)
+        wrapper.stop()
 
     def test_create_profiler_disabled(self):
         from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
@@ -120,19 +114,19 @@ class TestTorchNPUProfilerWrapper(TestBase):
         profiler_config = ProfilerConfig(profiler=None, torch_profiler_dir="")
 
         with self.assertRaises(RuntimeError) as cm:
-            TorchNPUProfilerWrapper._create_profiler(profiler_config, "test_trace")
+            TorchNPUProfilerWrapper(profiler_config, "test_trace")
 
         self.assertIn("Unrecognized profiler: None", str(cm.exception))
 
     def test_create_profiler_empty_dir(self):
         from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 
-        profiler_config = MagicMock()
+        profiler_config = MagicMock(delay_iterations=0, max_iterations=0)
         profiler_config.profiler = "torch"
         profiler_config.torch_profiler_dir = ""
 
         with self.assertRaises(RuntimeError) as cm:
-            TorchNPUProfilerWrapper._create_profiler(profiler_config, "test_trace")
+            TorchNPUProfilerWrapper(profiler_config, "test_trace")
 
         self.assertIn("torch_profiler_dir cannot be empty", str(cm.exception))
 
@@ -147,7 +141,7 @@ class TestTorchNPUProfilerWrapper(TestBase):
         )
 
         with self.assertRaises(RuntimeError) as cm:
-            TorchNPUProfilerWrapper._create_profiler(profiler_config, "test_trace")
+            TorchNPUProfilerWrapper(profiler_config, "test_trace")
 
         self.assertIn(
             "additional_config.msmonitor_use_daemon and torch profiler cannot be enabled at the same time.",
@@ -190,7 +184,9 @@ class TestTorchNPUProfilerWrapper(TestBase):
         mock_profiler_activity.NPU = "NPU"
         mock_profile.return_value = MagicMock()
 
-        TorchNPUProfilerWrapper._create_profiler(profiler_config, "test_trace")
+        wrapper = TorchNPUProfilerWrapper(profiler_config, "test_trace")
+        wrapper.start()
+        wrapper.stop()
 
         mock_profile.assert_called_once()
 
@@ -207,7 +203,7 @@ class TestTorchNPUProfilerWrapper(TestBase):
         )
 
         with self.assertRaises(RuntimeError) as cm:
-            TorchNPUProfilerWrapper._create_profiler(profiler_config, "test_trace")
+            TorchNPUProfilerWrapper(profiler_config, "test_trace")
 
         self.assertIn(
             "additional_config.msmonitor_use_daemon and torch profiler cannot be enabled at the same time.",
@@ -242,15 +238,16 @@ class TestTorchNPUProfilerWrapper(TestBase):
         with patch.object(TorchNPUProfilerWrapper, "_create_profiler", return_value=mock_profiler):
             wrapper = TorchNPUProfilerWrapper(profiler_config, "trace_name")
 
-        wrapper.start()
-        mock_profiler.start.assert_not_called()
+            wrapper.start()
+            mock_profiler.start.assert_not_called()
 
-        wrapper.step()
-        wrapper.step()
-        mock_profiler.start.assert_not_called()
+            wrapper.step()
+            wrapper.step()
+            mock_profiler.start.assert_not_called()
 
-        wrapper.step()
-        mock_profiler.start.assert_called_once()
+            wrapper.step()
+            mock_profiler.start.assert_called_once()
+            wrapper.stop()
 
     def test_step_stops_underlying_profiler_after_max_iterations(self):
         """Work matches vLLM WorkerProfiler: stop when recorded steps exceed max_iterations."""
@@ -267,12 +264,147 @@ class TestTorchNPUProfilerWrapper(TestBase):
         with patch.object(TorchNPUProfilerWrapper, "_create_profiler", return_value=mock_profiler):
             wrapper = TorchNPUProfilerWrapper(profiler_config, "trace_name")
 
+            wrapper.start()
+            mock_profiler.start.assert_called_once()
+            mock_profiler.stop.assert_not_called()
+
+            wrapper.step()
+            mock_profiler.stop.assert_not_called()
+
+            wrapper.step()
+            mock_profiler.stop.assert_called_once()
+
+    @patch("vllm_ascend.profiler.torch_npu_profiler.get_ascend_config")
+    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler", create=True)
+    def test_session_override_restores_startup_stack_without_changing_modules(self, native, get_ascend_config):
+        from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+
+        # Upstream stack flag, Ascend stack flag, expected default for operator stacks.
+        cases = [(False, False, False), (False, True, False), (True, False, False), (True, True, True)]
+        for modules, ascend_stack, default in cases:
+            with self.subTest(modules=modules, ascend_stack=ascend_stack):
+                native.profile.reset_mock()
+                get_ascend_config.return_value = MagicMock(
+                    msmonitor_use_daemon=False,
+                    torch_npu_profiler_with_stack=ascend_stack,
+                )
+                config = ProfilerConfig(
+                    profiler="torch",
+                    torch_profiler_dir="/path/to/traces",
+                    torch_profiler_with_stack=modules,
+                )
+                wrapper = TorchNPUProfilerWrapper(config, "trace_name")
+
+                for kwargs in (None, {"with_stack": not default}, None):
+                    wrapper.set_profiler_kwargs(kwargs)
+                    wrapper.start()
+                    wrapper.stop()
+
+                effective = [
+                    (call.kwargs["with_stack"], call.kwargs["with_modules"]) for call in native.profile.call_args_list
+                ]
+                self.assertEqual(effective, [(default, modules), (not default, modules), (default, modules)])
+
+    def test_rejected_override_leaves_profiler_inactive(self):
+        from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+
+        config = ProfilerConfig(profiler="torch", torch_profiler_dir="/path/to/traces")
+        wrapper = TorchNPUProfilerWrapper(config, "trace_name")
+
+        for value in ("false", 0, None):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, r"profiler_kwargs\.with_stack must be a boolean"),
+            ):
+                wrapper.set_profiler_kwargs({"with_stack": value})
+        self.assertFalse(wrapper.is_running)
+        self.assertIsNone(wrapper.profiler)
+
+    @patch("vllm_ascend.profiler.torch_npu_profiler.get_ascend_config")
+    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler", create=True)
+    def test_delayed_session_keeps_accepted_override_and_cancels_cleanly(self, native, get_ascend_config):
+        from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+
+        get_ascend_config.return_value = MagicMock(msmonitor_use_daemon=False, torch_npu_profiler_with_stack=False)
+        config = ProfilerConfig(profiler="torch", torch_profiler_dir="/path/to/traces", delay_iterations=1)
+        wrapper = TorchNPUProfilerWrapper(config, "trace_name")
+
+        wrapper.set_profiler_kwargs({"with_stack": True})
         wrapper.start()
-        mock_profiler.start.assert_called_once()
-        mock_profiler.stop.assert_not_called()
-
+        wrapper.set_profiler_kwargs({"with_stack": False})
+        wrapper.set_output_name("ignored_duplicate")
+        wrapper.start()
+        native.profile.assert_not_called()
         wrapper.step()
-        mock_profiler.stop.assert_not_called()
+        self.assertIs(native.profile.call_args.kwargs["with_stack"], True)
+        self.assertEqual(native.tensorboard_trace_handler.call_args.kwargs["worker_name"], "trace_name")
+        wrapper.stop()
 
+        native.profile.reset_mock()
+        wrapper.set_profiler_kwargs({"with_stack": True})
+        wrapper.start()
+        wrapper.stop()
+        native.profile.assert_not_called()
+        wrapper.start()
         wrapper.step()
-        mock_profiler.stop.assert_called_once()
+        self.assertIs(native.profile.call_args.kwargs["with_stack"], False)
+        wrapper.stop()
+
+    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler", create=True)
+    def test_immediate_creation_failure_is_reported_and_can_retry(self, native):
+        from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+
+        config = ProfilerConfig(profiler="torch", torch_profiler_dir="/path/to/traces")
+        wrapper = TorchNPUProfilerWrapper(config, "trace_name")
+        recovered = MagicMock()
+        native.profile.side_effect = [RuntimeError("native creation failed"), recovered]
+
+        with self.assertRaisesRegex(RuntimeError, "native creation failed"):
+            wrapper.start()
+        self.assertIsNone(wrapper.profiler)
+        wrapper.start()
+        recovered.start.assert_called_once()
+        wrapper.stop()
+
+    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler", create=True)
+    def test_start_and_stop_failures_release_native_instance(self, native):
+        from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+
+        config = ProfilerConfig(profiler="torch", torch_profiler_dir="/path/to/traces")
+        wrapper = TorchNPUProfilerWrapper(config, "trace_name")
+        start_failure, stop_failure, recovered = MagicMock(), MagicMock(), MagicMock()
+        start_failure.start.side_effect = RuntimeError("native start failed")
+        stop_failure.stop.side_effect = RuntimeError("native stop failed")
+        native.profile.side_effect = [start_failure, stop_failure, recovered]
+
+        with self.assertRaisesRegex(RuntimeError, "native start failed"):
+            wrapper.start()
+        self.assertIsNone(wrapper.profiler)
+        start_failure.stop.assert_called_once()
+        wrapper.start()
+        wrapper.stop()
+        self.assertIsNone(wrapper.profiler)
+        self.assertFalse(wrapper.is_running)
+        wrapper.start()
+        recovered.start.assert_called_once()
+        wrapper.stop()
+
+    @patch("vllm_ascend.profiler.torch_npu_profiler.torch_npu.profiler", create=True)
+    def test_delayed_creation_failure_allows_new_session_without_stop(self, native):
+        from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+
+        config = ProfilerConfig(profiler="torch", torch_profiler_dir="/path/to/traces", delay_iterations=1)
+        wrapper = TorchNPUProfilerWrapper(config, "trace_name")
+        recovered = MagicMock()
+        native.profile.side_effect = [RuntimeError("native creation failed"), recovered]
+
+        wrapper.set_profiler_kwargs({"with_stack": True})
+        wrapper.start()
+        wrapper.step()
+        self.assertIsNone(wrapper.profiler)
+        self.assertFalse(wrapper.is_running)
+        wrapper.start()
+        wrapper.step()
+        recovered.start.assert_called_once()
+        self.assertIs(native.profile.call_args.kwargs["with_stack"], False)
+        wrapper.stop()

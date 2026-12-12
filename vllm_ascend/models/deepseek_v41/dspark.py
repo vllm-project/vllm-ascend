@@ -33,6 +33,7 @@ from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
 from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix, process_eagle_weight
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
@@ -47,10 +48,12 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 from vllm_ascend.models.deepseek_v4.dspark import _duplicate_context_wkv_weights
 from vllm_ascend.models.deepseek_v41.model import (
     AscendDeepseekV41SWACache,
+    DecoderMHCState,
     DeepseekV41Attention,
     DeepseekV41DecoderLayer,
     DeepseekV41LayerRole,
     DeepseekV41SWAAttention,
+    prepare_mega_gate_image_mask,
 )
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.utils import normalize_deepseek_v41_config
@@ -103,6 +106,10 @@ class DeepseekV41DSparkSWACache(AscendDeepseekV41SWACache):
         )
 
     def get_attn_backend(self):
+        if self.spec.cache_dtype_str == "dsv41_flashmla_swa_fp8_e8m0":
+            from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftBackend
+
+            return FlashMLADraftBackend
         return DeepseekV41CacheBackend
 
 
@@ -112,13 +119,29 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
     swa_cache_cls = DeepseekV41DSparkSWACache
 
     def __init__(self, *args, **kwargs):
+        vllm_config = kwargs["vllm_config"]
+        use_flashmla = (
+            getattr(getattr(vllm_config, "attention_config", None), "backend", None)
+            is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+        )
+        if use_flashmla:
+            from vllm_ascend.attention.dsa_v41_flashmla import AscendDSAV41FlashMLAImpl, validate_flashmla_config
+
+            validate_flashmla_config(vllm_config, kwargs["config"])
+            kwargs["use_flashmla"] = True
+            impl_cls = AscendDSAV41FlashMLAImpl
+        else:
+            impl_cls = get_v41_cp_classes()[1]
         super().__init__(*args, **kwargs)
+        self.is_native_flashmla_draft = use_flashmla
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
         self.softmax_scale = self.scale
         self.shared_state = None
         prefix = kwargs["prefix"]
         # Returns (metadata_builder_cls, impl_cls); select the CP-aware implementation.
-        self.v41_impl = get_v41_cp_classes()[1](
+        if use_flashmla:
+            impl_cls.configure_output_projection(self.dsa_attn.dsa_attn.impl, vllm_config)
+        self.v41_impl = impl_cls(
             prefix=prefix,
             role=DeepseekV41LayerRole(
                 layer_idx=int(prefix.split(".")[-2]),
@@ -263,6 +286,11 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             return
         cache = attn.dsa_attn.swa_cache_layer
         values = shared_kv.squeeze(1)
+        if getattr(attn, "is_native_flashmla_draft", False):
+            from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import write
+
+            write(cache.kv_cache, slot_mapping, values)
+            return
         if attn.packed_cache_ops is not None:
             # A5's cache is physically packed and must be updated through the
             # device-routed writer.  The draft proposer already supplies linear
@@ -299,14 +327,13 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
         pre_mix[:, 0] = 1.0
         last_layer = None
-        for layer in self.layers.values():
+        mhc_state = DecoderMHCState(image_token_mask=prepare_mega_gate_image_mask(input_ids, self.config))
+        layers = tuple(self.layers.values())
+        for idx, layer in enumerate(layers):
             last_layer = layer
+            next_layer = layers[idx + 1] if idx + 1 < len(layers) else None
             hidden_states, pre_mix = layer(
-                positions,
-                hidden_states,
-                pre_mix,
-                llama_4_scaling=None,
-                input_ids=input_ids,
+                positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
             )
         assert last_layer is not None, "Hyper-connection collapse requires at least one decoder layer"
         hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)
@@ -417,6 +444,9 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             self.config.hidden_size,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
+        from vllm_ascend.models.deepseek_v41.deepgemm_lmhead import configure_deepgemm_lmhead
+
+        configure_deepgemm_lmhead(self.lm_head, vllm_config)
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.set_moe_parameters()
         from vllm_ascend.ascend_forward_context import MoECommType

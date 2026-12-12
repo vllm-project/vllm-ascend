@@ -1,0 +1,7 @@
+pr: 24626
+entries:
+  - category: dependency
+    text: >-
+      Qwen4Exp Union GBSA Prefill now requires a CANN ops-nn package that
+      provides `union_sparse_gen`. Verify your installation with
+      `python -c "from cann_ops_nn import union_sparse_gen"` before serving the model.

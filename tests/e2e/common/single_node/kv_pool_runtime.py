@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,11 @@ from tests.e2e.common.kv_pool.config import (
     KVPoolConfig,
     MemcacheKVPoolConfig,
     MooncakeKVPoolConfig,
+    format_memcache_config,
+    write_standalone_memcache_config,
 )
+from tests.e2e.common.multi_node.external_dp.utils import run_standalone_memcache
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 
 KV_POOL_READY_TIMEOUT_SECONDS = 300
 KV_POOL_STOP_TIMEOUT_SECONDS = 10
@@ -212,6 +217,12 @@ class SingleNodeMemcacheManager(SingleNodeKVPoolManager):
         self.config = config
         self.meta_config_path = self.runtime_dir / "mmc-meta.conf"
         self.local_config_path = self.runtime_dir / "mmc-local.conf"
+        self.standalone_config_path = (
+            self.runtime_dir / "mmc-local-standalone.conf"
+            if get_current_hardware_profile().memcache_requires_standalone
+            else None
+        )
+        self._provider_stack = ExitStack()
 
     @property
     def memcache_config(self) -> MemcacheKVPoolConfig:
@@ -219,12 +230,18 @@ class SingleNodeMemcacheManager(SingleNodeKVPoolManager):
             raise TypeError("Memcache manager requires MemcacheKVPoolConfig")
         return self.config
 
-    @staticmethod
-    def _format_config(config: dict[str, Any]) -> str:
-        def format_value(value: Any) -> str:
-            return str(value).lower() if isinstance(value, bool) else str(value)
+    def start(self, *, start_provider: bool = True) -> None:
+        super().start()
+        if start_provider and self.standalone_config_path is not None:
+            self._provider_stack.enter_context(
+                run_standalone_memcache(self.standalone_config_path, KV_POOL_READY_TIMEOUT_SECONDS)
+            )
 
-        return "".join(f"{key} = {format_value(value)}\n" for key, value in config.items())
+    def cleanup(self) -> None:
+        try:
+            self._provider_stack.close()
+        finally:
+            super().cleanup()
 
     def _write_config(self) -> None:
         rendered_config = _replace_localhost(self.config.config)
@@ -236,8 +253,12 @@ class SingleNodeMemcacheManager(SingleNodeKVPoolManager):
         meta_config["ock.mmc.meta_service.config_store_url"] = config_store_url
         local_config["ock.mmc.meta_service_url"] = meta_service_url
         local_config["ock.mmc.local_service.config_store_url"] = config_store_url
-        self._write_text_atomic(self.meta_config_path, self._format_config(meta_config))
-        self._write_text_atomic(self.local_config_path, self._format_config(local_config))
+        if self.standalone_config_path is not None:
+            local_config = write_standalone_memcache_config(
+                self.standalone_config_path, local_config, self.memcache_config.standalone_dram_size
+            )
+        self._write_text_atomic(self.meta_config_path, format_memcache_config(meta_config))
+        self._write_text_atomic(self.local_config_path, format_memcache_config(local_config))
         self.server_envs = {"MMC_LOCAL_CONFIG_PATH": str(self.local_config_path)}
 
     def _start_service(self) -> None:

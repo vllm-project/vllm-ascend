@@ -15,13 +15,13 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from vllm_ascend._310p.worker.v2.input_batch import Ascend310PInputBatch
 from vllm_ascend._310p.worker.v2.sample.logprob import gather_logprobs
+from vllm_ascend._310p.worker.v2.sample.rejection_greedy import (
+    rejection_greedy_sample_pytorch,
+    rejection_greedy_sample_spec_len_1_pytorch,
+)
 from vllm_ascend._310p.worker.v2.spec_utils import (
     get_num_sampled_and_rejected_cpu,
     probabilistic_rejection_sample_cpu,
-)
-from vllm_ascend.worker.v2.sample.rejection_greedy import (
-    rejection_greedy_sample_pytorch,
-    rejection_greedy_sample_spec_len_1_pytorch,
 )
 
 _SAMPLING_EPS = 1e-5
@@ -158,9 +158,10 @@ class RejectionSampler310V2(RejectionSampler):
 
         any_random = bool(np.any(temperature_np[idx_mapping_np] >= _SAMPLING_EPS))
         if any_random:
-            assert input_batch.input_ids_cpu is not None
-            assert input_batch.logits_indices_np is not None
-            draft_sampled_cpu = input_batch.input_ids_cpu[torch.from_numpy(input_batch.logits_indices_np)]
+            assert input_ids is not None and logits_indices is not None
+            # Read the exact token IDs fed into the model so probabilistic
+            # verification never observes stale/zeroed host staging buffers.
+            draft_sampled_cpu = input_ids.detach().to("cpu")
             source_generators = getattr(self.sampler, "_source_generators", {})
             # Persistent InputBatch arrays; slice to this step's request count.
             cu_num_logits_np = input_batch.cu_num_logits_np[: num_reqs + 1]
@@ -213,17 +214,22 @@ class RejectionSampler310V2(RejectionSampler):
             target_rows = cu_num_logits[:-1].to(torch.int64)
         else:
             # Variable/MTP2+: remove one interleaved bonus row per request.
-            token_req_ids = torch.repeat_interleave(torch.arange(num_reqs, device=logits.device), draft_counts)
-            target_rows = torch.arange(int(sum(num_draft_tokens)), device=logits.device) + token_req_ids
+            total_draft_tokens = int(sum(num_draft_tokens))
+            if min(num_draft_tokens) == max(num_draft_tokens):
+                token_req_ids = torch.arange(num_reqs, device=logits.device).repeat_interleave(num_draft_tokens[0])
+            else:
+                token_req_ids = torch.repeat_interleave(
+                    torch.arange(num_reqs, device=logits.device), draft_counts, output_size=total_draft_tokens
+                )
+            target_rows = torch.arange(total_draft_tokens, device=logits.device) + token_req_ids
         draft_rows = target_rows + 1
         bonus_rows = (cu_num_logits[1:] - 1).to(torch.int64)
 
         sampled_inputs = input_batch.input_ids[input_batch.logits_indices]
         draft_token_ids = sampled_inputs.index_select(0, draft_rows)
-        target_logits = processed.index_select(0, target_rows)
-        bonus_token_ids = processed.index_select(0, bonus_rows).argmax(dim=-1).to(torch.int32).view(-1, 1)
-
-        target_argmax = target_logits.argmax(dim=-1).to(torch.int32)
+        greedy_tokens = processed.argmax(dim=-1).to(torch.int32)
+        target_argmax = greedy_tokens.index_select(0, target_rows)
+        bonus_token_ids = greedy_tokens.index_select(0, bonus_rows).view(-1, 1)
         sampled = torch.full(
             (num_reqs, self.num_speculative_steps + 1),
             PLACEHOLDER_TOKEN_ID,

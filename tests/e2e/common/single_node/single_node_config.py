@@ -198,6 +198,14 @@ class SingleNodeConfigLoader:
                         f"pd_server_envs has {len(per_instance_envs)} entries but pd_server_cmds has {len(cmds)}"
                     )
 
+            test_content = case.get("test_content") or []
+            if "prefix_cache" in test_content and mode != "openai":
+                raise ValueError("prefix_cache test requires service_mode='openai'")
+            if "prefix_cache_args" in case:
+                from tests.e2e.common.prefix_cache import validate_prefix_cache_args
+
+                validate_prefix_cache_args(case["prefix_cache_args"])
+
     @classmethod
     def _parse_test_cases(cls, cases: list[dict[str, Any]]) -> list[SingleNodeConfig]:
         result: list[SingleNodeConfig] = []

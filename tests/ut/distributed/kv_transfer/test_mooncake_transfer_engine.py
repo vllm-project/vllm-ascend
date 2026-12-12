@@ -86,6 +86,25 @@ class TestGlobalTE(unittest.TestCase):
             factory.assert_called_once_with()
             engine.initialize.assert_called_once_with("localhost", "P2PHANDSHAKE", "ascend", "")
 
+    def test_hbm_retry_replaces_registered_engine(self):
+        old, new = MagicMock(), MagicMock()
+        for engine in (old, new):
+            engine.initialize.return_value = 0
+            engine.register_memory.return_value = 0
+        global_te = self.global_te_cls()
+        with patch("mooncake.engine.TransferEngine", side_effect=[old, new]):
+            self.assertIs(global_te.get_transfer_engine("localhost", None), old)
+            global_te.register_buffer([4096], [512])
+            old.unregister_memory.return_value = 0
+            global_te.unregister_buffer()
+            global_te.register_buffer([8192], [1024])
+            self.assertEqual(global_te.release_engine_and_registrations(), [(4096, 512)])
+            self.assertFalse(global_te._unregistered_ptrs)
+            self.assertEqual(global_te.registered_buffers, [])
+            self.assertIs(global_te.get_transfer_engine("localhost", None), new)
+            global_te.register_buffer([4096], [512])
+            new.register_memory.assert_called_once_with(4096, 512)
+
     def test_failed_initialization_is_not_retried(self):
         for failure in (-1, RuntimeError("native initialization failed")):
             with self.subTest(failure=failure):
@@ -99,6 +118,8 @@ class TestGlobalTE(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         global_te.get_transfer_engine("localhost", "device0")
                     self.assertIsNone(global_te.transfer_engine)
+                    with self.assertRaisesRegex(RuntimeError, "Expected registered"):
+                        global_te.release_engine_and_registrations()
                     for _ in range(3):
                         with self.assertRaisesRegex(RuntimeError, "Restart the process"):
                             global_te.get_transfer_engine("localhost", "device0")

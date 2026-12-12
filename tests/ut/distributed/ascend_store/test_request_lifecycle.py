@@ -11,9 +11,10 @@ import numpy as np
 import pytest
 import torch
 from vllm import SamplingParams
-from vllm.config import KVTransferConfig
+from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.platforms import current_platform
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash, resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -167,6 +168,9 @@ def cache_layout(request, speculative_method):
 
 @pytest.fixture
 def devices_and_store(monkeypatch):
+    # This fixture drives the Ascend scheduler with a fake runner. Host CPU
+    # kernel availability must not decide whether speculative steps can run.
+    monkeypatch.setattr(current_platform, "uses_standalone_cpu_model_runner", lambda: False, raising=False)
     monkeypatch.setattr(MemoryBackend, "payloads", {})
     monkeypatch.setitem(backend_map, "cpu", {"path": __name__, "name": "MemoryBackend"})
     monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_rank", lambda: 0)
@@ -215,6 +219,95 @@ def test_private_only_layout_rejected(devices_and_store, role, prefix_unit):
     )
     with pytest.raises(AssertionError, match="AscendStore requires at least one prefix-cacheable KV cache group"):
         KVConnectorFactory.create_connector(config, role, plan)
+
+
+@pytest.mark.parametrize("backend", ["memcache", "mooncake"])
+def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch, backend):
+    """Replay a one-page prefix, then verify an external load and a boundary fork."""
+    monkeypatch.setitem(backend_map, backend, backend_map["cpu"])
+    config = create_vllm_config(
+        max_num_batched_tokens=256,
+        speculative_method="mtp",
+        num_speculative_tokens=1,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="AscendStoreConnector",
+            kv_role="kv_both",
+            kv_connector_module_path="vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector",
+            kv_connector_extra_config={"backend": backend},
+        ),
+    )
+    config.kv_events_config = KVEventsConfig(enable_kv_cache_events=True)
+    block_size = config.cache_config.block_size
+    config.cache_config.num_gpu_blocks = 16
+    spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    plan = make_resolved_cache_config(
+        config,
+        KVCacheConfig(
+            num_blocks=config.cache_config.num_gpu_blocks,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["target", "draft"], spec, is_eagle_group=True)],
+        ),
+    )
+    worker = KVConnectorFactory.create_connector(config, KVConnectorRole.WORKER, plan)
+    scheduler = Scheduler(
+        config, plan, StructuredOutputManager(config), block_size=block_size, hash_block_size=plan.hash_block_size
+    )
+    block_hasher = get_request_block_hasher(plan.hash_block_size, sha256, config.num_hash_lookahead_tokens)
+    store = worker.connector_worker
+
+    def run(req_id, token_ids):
+        request = Request(
+            request_id=req_id,
+            prompt_token_ids=token_ids,
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            block_hasher=block_hasher,
+        )
+        scheduler.add_request(request)
+        output = scheduler.schedule()
+        start = request.num_computed_tokens - output.num_scheduled_tokens[req_id]
+        metadata = output.kv_connector_metadata
+        external = sum(
+            meta.load_spec.kvpool_cached_tokens - meta.load_spec.vllm_cached_tokens
+            for meta in metadata.requests
+            if meta.load_spec is not None and meta.load_spec.can_load
+        )
+        worker.bind_connector_metadata(metadata)
+        worker.start_load_kv(SimpleNamespace())
+        worker.wait_for_save()
+        store.wait_for_previous_save()
+        sending, recving = worker.get_finished(output.finished_req_ids)
+        result = create_model_runner_output([request], sending, recving)
+        result.kv_connector_output.kv_connector_worker_meta = worker.build_connector_worker_meta()
+        scheduler.update_from_output(output, result)
+        worker.clear_connector_metadata()
+        assert req_id not in scheduler.requests
+        return start - external, external
+
+    try:
+        shape = (2, plan.num_blocks, block_size, 1, spec.head_size)
+        caches = {
+            name: tuple(aligned_buffer(2 * int(np.prod(shape))).view(spec.dtype).view(shape))
+            for name in plan.kv_cache_groups[0].layer_names
+        }
+        worker.register_kv_caches(caches)
+        prompt = list(range(block_size + 2))
+        assert run("cold", prompt) == (0, 0)
+        assert run("warm", prompt) == (block_size, 0)
+        events = store.get_kv_events()
+        assert any(event.lookahead_token_ids == [[prompt[block_size]]] for event in events)
+
+        assert scheduler.reset_prefix_cache()
+        before = len(store.m_store.loads)
+        fork = prompt.copy()
+        fork[block_size] += len(prompt)
+        assert run("fork", fork) == (0, 0)
+        assert len(store.m_store.loads) == before
+        assert run("external", prompt) == (0, block_size)
+        assert len(store.m_store.loads) > before
+    finally:
+        scheduler.shutdown()
+        worker.shutdown()
 
 
 @pytest.mark.parametrize("prefix_unit", [None, 32, 128])
@@ -459,12 +552,9 @@ def test_raw_sequence_lifecycle(
         seed_length = 256 if speculative_method else 128
         seed_hit = seed_length - 1 if can_reuse_partial_page else seed_length - 128
         run_request("local-prefix", producer_tokens[:seed_length], seed_hit)
-        # vLLM main caches dspark blocks in the base Scheduler for hybrid
-        # layouts as well as the pure full-attention layout.
-        only_full_attention = isinstance(plan.kv_cache_groups[0].kv_cache_spec, FullAttentionSpec)
-        mixed_local = 128
-        if speculative_method == "dspark" and (only_full_attention or not vllm_version_is("0.34.0")):
-            mixed_local = 256
+        # DSpark does not drop trailing blocks, so all layouts keep both seeded
+        # blocks in HBM.
+        mixed_local = 256 if speculative_method == "dspark" else 128
         run_request("mixed-local-remote", matching_long_prompt, saved_prefix, expected_local=mixed_local)
         assert scheduler.reset_prefix_cache()
         missing_group = len(plan.kv_cache_groups) - 1

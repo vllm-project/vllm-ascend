@@ -106,7 +106,7 @@ def scatter_min_representatives(
     return representatives
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["prefill_hot_rows", "prefill_plan_width"])
 def gather_rows_kernel(
     host_address,
     hot,
@@ -127,6 +127,8 @@ def gather_rows_kernel(
     HAS_STATE: tl.constexpr,
     BLOCK: tl.constexpr,
     PARALLEL_COLUMNS: tl.constexpr = 0,
+    prefill_hot_rows=None,
+    prefill_plan_width=None,
 ):
     row = tl.program_id(1) if PARALLEL_COLUMNS > 0 else tl.program_id(0)
     offset = tl.arange(0, BLOCK)
@@ -154,8 +156,10 @@ def gather_rows_kernel(
                         )
                         tl.store(hot + destination_offset + start + offset, payload, mask=start + offset < ROW_BYTES)
     else:
+        plan_width = TOP_K if prefill_plan_width is None else prefill_plan_width
+        hot_rows = HOT_ROWS if prefill_hot_rows is None else prefill_hot_rows
         col = tl.program_id(1)
-        index = row * TOP_K + col
+        index = row * plan_width + col
         dst = tl.load(destination + index)
         if HAS_ATTENTION:
             value = tl.where(
@@ -165,7 +169,7 @@ def gather_rows_kernel(
         copy = tl.load(mask_ptr + index) != 0
         if copy & ~padding:
             src = tl.load(source + index)
-            valid = (src >= 0) & (dst >= 0) & (dst < HOT_ROWS)
+            valid = (src >= 0) & (dst >= 0) & (dst < hot_rows)
             if valid:
                 host = host_address.to(tl.pointer_type(tl.uint8))
                 destination_offset = dst.to(tl.int64) // HOT_BLOCK * HOT_STRIDE_BYTES + dst % HOT_BLOCK * ROW_BYTES

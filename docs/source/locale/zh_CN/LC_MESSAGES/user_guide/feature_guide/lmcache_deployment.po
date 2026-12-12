@@ -1,0 +1,189 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, vllm-ascend team
+# This file is distributed under the same license as the vllm-ascend package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: vllm-ascend\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-11 03:09+0000\n"
+"PO-Revision-Date: 2026-12-11 03:09+0000\n"
+"Last-Translator: \n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Language: zh_CN\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"Generated-By: detect_po_changes.py\n"
+
+msgid "# LMCache Deployment"
+msgstr "# LMCache 部署"
+
+msgid "## Feature Introduction"
+msgstr "## 特性介绍"
+
+msgid ""
+"[LMCache](https://github.com/LMCache/LMCache) is a KV cache management "
+"engine for LLM serving. On vLLM Ascend it runs in multiprocess (MP) mode: a "
+"standalone `lmcache server` process stores KV caches in host memory, and "
+"each vLLM instance attaches to it through the `LMCacheMPConnector` built "
+"into vLLM. Requests that share a prefix with an earlier request load its KV "
+"cache from LMCache instead of recomputing it, which reduces Time To First "
+"Token (TTFT) and increases throughput."
+msgstr ""
+"[LMCache](https://github.com/LMCache/LMCache) 是一个面向 LLM 推理服务的 KV 缓存管理引擎。在 "
+"vLLM Ascend 上，它以多进程（MP）模式运行：一个独立的 `lmcache server` 进程将 KV 缓存存储在主机内存中，每个 vLLM"
+" 实例通过 vLLM 内置的 `LMCacheMPConnector` 连接到该进程。与前序请求共享相同前缀的请求会从 LMCache 加载其 KV "
+"缓存，而无需重新计算，从而降低首 token 时延（TTFT）并提升吞吐量。"
+
+msgid ""
+"The supported vLLM Ascend version, hardware, and software stack are listed "
+"in the prerequisites of the [Ascend "
+"NPU](https://docs.lmcache.ai/platform/devices/npu/index.html) page in the "
+"LMCache documentation. The same page covers the installation and links to "
+"the deployment guides."
+msgstr ""
+"支持的 vLLM Ascend 版本、硬件和软件栈列于 LMCache 文档中 [Ascend "
+"NPU](https://docs.lmcache.ai/platform/devices/npu/index.html) "
+"页面的前提条件部分。同一页面还介绍了安装方法，并提供了部署指南的链接。"
+
+msgid "### Usage Scenarios"
+msgstr "### 使用场景"
+
+msgid "| Scenario | Applicable Conditions |"
+msgstr "| 场景 | 适用条件 |"
+
+msgid ""
+"| Requests that share a prefix | Multi-turn conversations, a common system "
+"prompt, or RAG context that is reused across requests |"
+msgstr "| 请求共享相同前缀 | 多轮对话、通用系统提示词，或在多个请求间复用的 RAG 上下文 |"
+
+msgid ""
+"| Prefixes evicted from the vLLM prefix cache | The LMCache server keeps KV "
+"caches in host memory, which usually provides more capacity than the NPU "
+"memory behind vLLM's own prefix cache |"
+msgstr ""
+"| 前缀被 vLLM 前缀缓存淘汰 | LMCache 服务器将 KV 缓存保存在主机内存中，其容量通常大于 vLLM 自身前缀缓存所使用的 NPU "
+"内存 |"
+
+msgid "### Constraints and Limitations"
+msgstr "### 约束与限制"
+
+msgid "| Category | Description |"
+msgstr "| 类别 | 说明 |"
+
+msgid ""
+"| Hardware | Listed in the prerequisites of the LMCache documentation. |"
+msgstr "| 硬件 | 列于 LMCache 文档的前提条件部分。 |"
+
+msgid ""
+"| Deployment Scenario | Single node: the LMCache server and vLLM Ascend run "
+"on the same host. |"
+msgstr "| 部署场景 | 单节点：LMCache 服务器与 vLLM Ascend 运行在同一主机上。 |"
+
+msgid ""
+"| Model | Listed under the supported KV cache formats of the LMCache "
+"documentation. |"
+msgstr "| 模型 | 列于 LMCache 文档支持的 KV 缓存格式之下。 |"
+
+msgid ""
+"| Software Dependencies | LMCache installed in the same Python environment "
+"as vLLM Ascend, because the connector imports the `lmcache` package. |"
+msgstr ""
+"| 软件依赖 | LMCache 需与 vLLM Ascend 安装在同一 Python 环境中，因为该连接器会导入 `lmcache` 包。 |"
+
+msgid "## Feature Usage"
+msgstr "## 特性使用"
+
+msgid "### Environment Preparation"
+msgstr "### 环境准备"
+
+msgid ""
+"- Start a vLLM Ascend container as described in the [Installation Guide](../../getting_started/installation.md).\n"
+"- Inside the container, install LMCache in the same Python environment as vLLM Ascend, as described in the LMCache documentation."
+msgstr ""
+"- 按照[安装指南](../../getting_started/installation.md)所述启动 vLLM Ascend 容器。\n"
+"- 在容器内，按照 LMCache 文档所述，在与 vLLM Ascend 相同的 Python 环境中安装 LMCache。"
+
+msgid "### Usage Example"
+msgstr "### 使用示例"
+
+msgid "1. Start the LMCache server:"
+msgstr "1. 启动 LMCache 服务器："
+
+msgid ""
+"2. Once the server has started, start vLLM in a second shell. The model "
+"arguments are the same as for a run without LMCache; see the [model "
+"tutorials](../../tutorials/models/index.md):"
+msgstr ""
+"2. 服务器启动完成后，在另一个 shell 中启动 vLLM。模型参数与不使用 LMCache "
+"运行时相同；请参阅[模型教程](../../tutorials/models/index.md)："
+
+msgid ""
+"Expected output: vLLM starts without errors, and `curl "
+"http://localhost:8000/v1/models` returns HTTP 200 with the model."
+msgstr ""
+"预期输出：vLLM 启动无报错，且 `curl http://localhost:8000/v1/models` 返回 HTTP 200 以及模型信息。"
+
+msgid "### Verifying the Feature"
+msgstr "### 验证该特性"
+
+msgid ""
+"To make the check unambiguous, add `--no-enable-prefix-caching` to the vLLM "
+"command, so that a reused prefix can only come from LMCache and not from "
+"vLLM's built-in prefix cache."
+msgstr ""
+"为使检查结果明确无歧义，请在 vLLM 命令中添加 `--no-enable-prefix-caching`，这样被复用的前缀就只能来自 "
+"LMCache，而不会来自 vLLM 内置的前缀缓存。"
+
+msgid "1. Send the same long prompt, at least several hundred tokens, twice:"
+msgstr "1. 将同一个长提示词（至少数百个 token）发送两次："
+
+msgid ""
+"2. Check the engine statistics in the vLLM log. Expected output: after the "
+"second request, the periodic statistics report a non-zero `External prefix "
+"cache hit rate`, for example:"
+msgstr ""
+"2. 查看 vLLM 日志中的引擎统计信息。预期输出：第二次请求之后，周期性统计报告中 `External prefix cache hit rate`"
+" 为非零值，例如："
+
+msgid "## Configuration Parameters"
+msgstr "## 配置参数"
+
+msgid ""
+"| Parameter | Type | Default Value | Required | Value Range | Description |"
+msgstr "| 参数 | 类型 | 默认值 | 是否必填 | 取值范围 | 说明 |"
+
+msgid ""
+"| `kv_connector` | str | `None` | Yes | `LMCacheMPConnector` | The vLLM "
+"connector that attaches to the LMCache server |"
+msgstr ""
+"| `kv_connector` | str | `None` | 是 | `LMCacheMPConnector` | 连接到 LMCache "
+"服务器的 vLLM 连接器 |"
+
+msgid ""
+"| `kv_role` | str | `None` | Yes | `kv_both` | The instance both stores and "
+"reuses KV cache |"
+msgstr "| `kv_role` | str | `None` | 是 | `kv_both` | 该实例既存储 KV 缓存，也复用 KV 缓存 |"
+
+msgid ""
+"| `--l1-size-gb` | float | `None` | Yes | Positive number | Size of the KV "
+"cache that the server keeps in host memory, in GB |"
+msgstr ""
+"| `--l1-size-gb` | float | `None` | 是 | 正数 | 服务器保存在主机内存中的 KV 缓存大小，单位为 GB |"
+
+msgid ""
+"| `--eviction-policy` | str | `None` | Yes | `LRU`, `ARC`, `IsolatedLRU`, "
+"`noop` | Eviction policy of the host-memory cache; must be passed together "
+"with `--l1-size-gb` |"
+msgstr ""
+"| `--eviction-policy` | str | `None` | 是 | `LRU`, `ARC`, `IsolatedLRU`, "
+"`noop` | 主机内存缓存的淘汰策略；必须与 `--l1-size-gb` 一同传入 |"
+
+msgid ""
+"The remaining `lmcache server` options are listed by `lmcache server --help`"
+" and described in the LMCache documentation."
+msgstr ""
+"其余 `lmcache server` 选项可通过 `lmcache server --help` 查看，并在 LMCache 文档中有详细说明。"

@@ -20,20 +20,20 @@ You can check the [support status of vLLM V1 Engine][v1_user_guide]. Below is th
 | Async output                  | 🟢 Functional    | CI needed                                                                |
 | Beam search                   | 🔵 Experimental  | CI needed                                                                |
 | Guided Decoding               | 🟢 Functional    | [vllm-ascend#177][guided_decoding]                                       |
-| Tensor Parallel               | 🟢 Functional    | Make TP >4 work with graph mode.                                         |
-| Pipeline Parallel             | 🟢 Functional    | See [Pipeline Parallel][pipeline_parallel]. An end-to-end tutorial is planned. |
+| Tensor Parallelism               | 🟢 Functional    | Make TP >4 work with graph mode.                                         |
+| Pipeline Parallelism             | 🟢 Functional    | See [Pipeline Parallel][pipeline_parallel]. An end-to-end tutorial is planned. |
 | Expert Parallelism            | 🟢 Functional    | Supports asynchronous EPLB with the Ascend STAIR policy as the default; see [EPLB][eplb]. |
-| Data Parallel                 | 🟢 Functional    | Data Parallel support for Qwen3 MoE.                                     |
+| Data Parallelism                 | 🟢 Functional    | Data Parallel support for Qwen3 MoE.                                     |
 | Prefill Decode Disaggregation | 🟢 Functional    | Functional, xPyD is supported.                                           |
 | Quantization                  | 🟢 Functional    | W8A8 available; working on more quantization method support (W4A8, etc.) |
 | Graph Mode                    | 🟢 Functional    | Functional, see detailed note: [Graph Mode][graph_mode]                  |
 | Sleep Mode                    | 🟢 Functional    | Functional, see detailed note: [Sleep Mode][sleep_mode]                  |
 | Runtime Guard                 | 🔵 Experimental  | Detect / report / dump_kv; see [Runtime Guard][runtime_guard].           |
-| Context Parallel              | 🟢 Functional    | Functional, see detailed note: [Context Parallel][context_parallel]      |
+| Context Parallelism              | 🟢 Functional    | Functional, see detailed note: [Context Parallel][context_parallel]      |
 | KVPP                          | 🔵 Experimental  | Non-hybrid MLA/SFA models with eager or PIECEWISE execution; see [KVPP][kvpp] for supported combinations. |
-| Fine-grained TP               | 🔵 Experimental  | Functional, see detailed note: [Fine-grained TP Doc][finegrained_tp] |
-| CPU Binding                   | 🟢 Functional    | Functional, see detailed note: [CPU Binding Doc][cpu_binding] |
-| KV Pool                       | 🔵 Experimental  | Functional, see detailed note: [KV Pool Doc][kv_pool] |
+| Fine-grained TP               | 🔵 Experimental  | Functional, see detailed note: [Fine-grained TP][finegrained_tp] |
+| CPU Binding                   | 🟢 Functional    | Functional, see detailed note: [CPU Binding][cpu_binding] |
+| KV Pool                       | 🔵 Experimental  | Functional, see detailed note: [KV Pool][kv_pool] |
 
 - 🟢 Functional: Fully operational, with ongoing optimizations.
 - 🔵 Experimental: Experimental support, interfaces and functions may change.

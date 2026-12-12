@@ -1,9 +1,11 @@
 # Distributed DP Server With Large-Scale Expert Parallelism
 
+This document describes how to deploy the distributed DP server with large-scale Expert Parallelism (EP) for prefill-decode (PD) disaggregation in vLLM-Ascend, covering multi-node communication verification, model deployment, proxy configuration, and performance benchmarking, and is intended for users deploying the DeepSeek model on Atlas 800T A3 servers.
+
 ## Getting Started
 
 vLLM-Ascend now supports prefill-decode (PD) disaggregation in the large-scale **Expert Parallelism (EP)** scenario. To achieve better performance, the distributed DP server is applied in vLLM-Ascend. In the PD separation scenario, different optimization strategies can be implemented based on the distinct characteristics of PD nodes, thereby enabling more flexible model deployment. \
-Taking the DeepSeek model as an example, using 8 Atlas 800T A3 servers to deploy the model. Assume the IP of the servers starts from 192.0.0.1 and ends by 192.0.0.8. Use the first 4 servers as prefiller nodes and the last 4 servers as decoder nodes. And the prefiller nodes are deployed as master nodes independently, while the decoder nodes use the 192.0.0.5 node as the master node.
+Taking the DeepSeek model as an example, using 8 Atlas 800T A3 servers to deploy the model. Assume the IP of the servers starts from 192.0.2.1 and ends by 192.0.2.8. Use the first 4 servers as prefiller nodes and the last 4 servers as decoder nodes. And the prefiller nodes are deployed as master nodes independently, while the decoder nodes use the 192.0.2.5 node as the master node.
 
 ## Verify Multi-Node Communication Environment
 
@@ -235,7 +237,7 @@ Execute the following Python file on all nodes to use the distributed DP server.
     dp_size_local = 2 # number of DP engines on the current node
     dp_rank_start = 0 # starting DP rank for the current node
     # dp_ip is different on prefiller nodes in this example
-    dp_ip = "192.0.0.1" # master node IP for DP communication
+    dp_ip = "192.0.2.1" # master node IP for DP communication
     dp_port = 13395 # port used for DP communication
     engine_port = 9000 # starting port for all DP groups on the current node
     template_path = "./run_dp_template.sh"
@@ -267,7 +269,7 @@ Execute the following Python file on all nodes to use the distributed DP server.
     dp_size_local = 16 # number of DP engines on the current node
     dp_rank_start = 0 # starting DP rank for the current node. e.g. 0/16/32/48
     # dp_ip is the same on decoder nodes in this example
-    dp_ip = "192.0.0.5" # master node IP for DP communication.
+    dp_ip = "192.0.2.5" # master node IP for DP communication.
     dp_port = 13395 # port used for DP communication
     engine_port = 9000 # starting port for all DP groups on the current node
     template_path = "./run_dp_template.sh"
@@ -289,7 +291,7 @@ Execute the following Python file on all nodes to use the distributed DP server.
       process.join()
     ```
 
-Note that the prefiller nodes and the decoder nodes may have different configurations. In this example, each prefiller node is deployed as a master node independently, while the decoder nodes use the 192.0.0.5 node as the master node. This leads to differences in 'dp_size_local' and 'dp_rank_start'.
+Note that the prefiller nodes and the decoder nodes may have different configurations. In this example, each prefiller node is deployed as a master node independently, while the decoder nodes use the 192.0.2.5 node as the master node. This leads to differences in 'dp_size_local' and 'dp_rank_start'.
 
 ## Example proxy for Distributed DP Server
 
@@ -300,10 +302,10 @@ python load_balance_proxy_server_example.py \
   --port 8000 \
   --host 0.0.0.0 \
   --prefiller-hosts \
-    192.0.0.1 \
-    192.0.0.2 \
-    192.0.0.3 \
-    192.0.0.4 \
+    192.0.2.1 \
+    192.0.2.2 \
+    192.0.2.3 \
+    192.0.2.4 \
   --prefiller-hosts-num \
     2 2 2 2 \
   --prefiller-ports \
@@ -311,10 +313,10 @@ python load_balance_proxy_server_example.py \
   --prefiller-ports-inc \
     2 2 2 2\
   --decoder-hosts \
-    192.0.0.5 \
-    192.0.0.6 \
-    192.0.0.7 \
-    192.0.0.8 \
+    192.0.2.5 \
+    192.0.2.6 \
+    192.0.2.7 \
+    192.0.2.8 \
   --decoder-hosts-num \
     16 16 16 16 \
   --decoder-ports  \
@@ -348,7 +350,7 @@ cd benchmark/
 pip3 install -e ./
 ```
 
-You need to cancel the http proxy before assessing performance, as follows:
+You need to cancel the HTTP proxy before assessing performance, as follows:
 
 ```shell
 # unset proxy
@@ -357,7 +359,7 @@ unset https_proxy
 ```
 
 - You can place your datasets in the directory: `benchmark/ais_bench/datasets`
-- You can change the configuration in the directory:`benchmark/ais_bench/benchmark/configs/models/vllm_api`. Take `vllm_api_stream_chat.py` as an example:
+- You can change the configuration in the directory: `benchmark/ais_bench/benchmark/configs/models/vllm_api`. Take `vllm_api_stream_chat.py` as an example:
 
 ```python
 models = [
@@ -369,7 +371,7 @@ models = [
         model="deepseek_r1",
         request_rate = 28,
         retry = 2,
-        host_ip = "192.0.0.1", # Proxy service host IP
+        host_ip = "192.0.2.1", # Proxy service host IP
         host_port = 8000,  # Proxy service Port
         max_out_len = 10,
         batch_size=1536,

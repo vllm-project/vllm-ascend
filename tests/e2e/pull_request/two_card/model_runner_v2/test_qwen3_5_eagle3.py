@@ -62,7 +62,6 @@ GPU_MEMORY_UTILIZATION = 0.95
         "ATB_MATMUL_SHUFFLE_K_ENABLE": "0",
         "HCCL_DETERMINISTIC": "true",
         "CLOSE_MATMUL_K_SHIFT": "1",
-        "VLLM_ASCEND_ENABLE_FUSED_MC2": "1",
     },
 )
 def test_qwen35_9b_eagle3_acceptance_tp2(

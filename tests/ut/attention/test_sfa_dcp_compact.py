@@ -11,6 +11,7 @@ from vllm_ascend.attention.context_parallel.sfa_cp import (
     AscendSFADCPImpl,
     AscendSFADCPMetadata,
     AscendSFAPCPDCPMetadataBuilder,
+    DCPGatherContext,
 )
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     _index_select_kv_blocks,
@@ -114,20 +115,18 @@ def test_pcp_dcp_history_view_preserves_causal_topk_and_attention(world, interle
         torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("history_gather", [False, True])
-@pytest.mark.parametrize("pending", [False, True])
-@pytest.mark.parametrize("pcp", [False, True])
-def test_pcp_indexer_waits_for_history_before_cache_collectives(history_gather, pending, pcp):
+def test_pcp_sharded_indexer_waits_for_pending_query_gather():
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
-    impl.pcp_enabled = pcp
+    impl.pcp_enabled = impl._sharded_indexer = True
     handle = Mock()
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     metadata.dcp_context = SimpleNamespace(
-        kv_gather_block_ids=torch.arange(2) if history_gather else None,
-        gather_context=SimpleNamespace(handle=handle) if pending else None,
+        kv_gather_block_ids=None, gather_context=DCPGatherContext(torch.empty(0), handle, None, ())
     )
+
     impl._before_indexer(metadata)
-    assert handle.wait.call_count == int(pcp and history_gather and pending)
+
+    handle.wait.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -147,6 +146,8 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
     caches = (torch.arange(12).reshape(3, 2, 1, 2).to(dtype), torch.ones(3, 2, 1, 1))
     model.k_cache = SimpleNamespace(kv_cache=caches)
     model._sharded_dcp = True
+    model.use_pcp = True
+    model._is_pcp_decode_sharded = False
     model.topk_tokens = 1024
     model.enable_sparse_li_c8 = True
     model.enable_sparse_li_c4 = model.use_torch_npu_lightning_indexer = False
@@ -158,8 +159,7 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
     k_hidden = hidden if shared_hidden else hidden.clone()
     keys, scales, weights = hidden, torch.ones(4, 1), torch.ones(4, 1)
     model.forward_k = Mock(return_value=(keys, scales, weights))
-    slots = torch.arange(4)
-    model._gather_cache_inputs = Mock(return_value=(keys, scales, slots))
+    slots = torch.arange(8)
     query = (torch.ones(4, 1, 2), torch.ones(4, 1), (4, 1, 2))
     events = []
 
@@ -175,8 +175,11 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
     model._forward_q = Mock(side_effect=project_q)
     model._forward_qk = Mock(return_value=(query, keys, scales, weights))
 
-    def write_cache(*args):
+    def write_cache(gathered_keys, gathered_scales, gathered_slots, scatter_indices):
         events.append("write")
+        torch.testing.assert_close(gathered_keys, torch.cat((keys, keys)))
+        torch.testing.assert_close(gathered_scales, torch.cat((scales, scales)))
+        torch.testing.assert_close(gathered_slots, slots)
         caches[0][2].copy_(torch.full_like(caches[0][2], 7))
 
     model.write_cache = Mock(side_effect=write_cache)
@@ -190,18 +193,21 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
         cos=torch.empty(4, 0),
         actual_seq_lengths_query=torch.tensor([4]),
         actual_seq_lengths_key=torch.tensor([8]),
+        uses_pcp_sharded_layout=True,
         kv_gather_block_ids=torch.tensor([2, 0]),
     )
     handles = []
+    pcp_group = SimpleNamespace(world_size=2)
 
     def gather(blocks, group):
-        assert events[0] == "write"
-        events.append("gather")
+        is_pcp = group is pcp_group
+        assert ("write" in events) != is_pcp
+        events.append("pcp-gather" if is_pcp else "gather")
         expected = torch.cat((blocks, blocks))
         gathered = torch.empty_like(expected)
 
         def complete():
-            events.append("wait")
+            events.append("pcp-wait" if is_pcp else "wait")
             gathered.copy_(expected)
 
         handle = Mock()
@@ -222,6 +228,7 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
         return torch.arange(kwargs["sparse_count"], dtype=torch.int32).expand(local_tokens, 1, -1)
 
     with (
+        patch("vllm_ascend.attention.indexer.get_pcp_group", return_value=pcp_group),
         patch("vllm_ascend.attention.indexer.get_dcp_group", return_value=object()),
         patch("vllm_ascend.attention.indexer.all_gather_async", side_effect=gather) as collective,
         patch(
@@ -229,7 +236,7 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
         ) as select,
     ):
         actual = model(hidden, hidden, k_hidden, metadata, compute_topk=compute_topk)
-    assert collective.call_count == (2 if compute_topk else 0)
+    assert collective.call_count == (4 if compute_topk else 2)
     assert select.call_count == int(compute_topk and local_tokens > 0)
     assert model._forward_q.call_count == int(select.called and not qk_overlap)
     assert model._forward_qk.call_count == int(select.called and qk_overlap)
@@ -245,7 +252,7 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
         )
     else:
         assert actual is None
-    expected_events = ["write"]
+    expected_events = ["pcp-gather", "pcp-gather", "pcp-wait", "pcp-wait", "write"]
     if compute_topk:
         expected_events += ["gather", "gather"]
         if local_tokens > 0:

@@ -44,15 +44,17 @@ curated_tests:
   # A5 (Ascend 950) curated test suite
   a5:
     - tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py
-    - tests/e2e/pull_request/one_card/test_tilelang_a5.py
+    - tests/e2e/pull_request/one_card/test_tilelang_integration.py
+    - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc.py
     - tests/e2e/pull_request/one_card/test_expert_offload_a5.py
+    - tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple.py
     - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
     - tests/e2e/pull_request/four_card/test_engram_registration_performance.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py
+    - tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py
     - tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5.py
     - tests/e2e/pull_request/one_card/test_flash_attn_precision.py
     - tests/e2e/pull_request/one_card/test_swiglu_mx_quant.py
-    - tests/e2e/pull_request/two_card/ops/test_pcp_quantized_routing.py
     - tests/e2e/pull_request/one_card/test_hisparse_attention.py
     - tests/e2e/pull_request/one_card/test_hisparse_integration.py
     - tests/e2e/pull_request/one_card/test_hisparse_prefill_staging.py
@@ -120,12 +122,21 @@ accuracy_tests:
 # for files whose name contains ``_310p``.
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
+  # Step5's IndexerRegionScore implementation requires Ascend 950.
+  # TP2 uses two devices on the smallest available A5 runner.
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc\.py$:
+    default: a5-4
   # CANN V2 QLI selection and graph replay require A5.
   tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5\.py$:
     default: a5-4
-  tests/e2e/pull_request/one_card/test_tilelang_a5\.py$:
+  tests/e2e/pull_request/one_card/test_tilelang_integration\.py$:
     default: a5-4
   tests/e2e/pull_request/one_card/test_expert_offload_a5\.py$:
+    default: a5-4
+  tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple\.py$:
+    default: a5-4
+  # Match the four-device Ascend 950 PD validation environment.
+  tests/e2e/pull_request/four_card/test_glm5_3_flash_pd\.py$:
     default: a5-4
   # Sparse KV offload native ops require A3, even for the TP=1 runner test.
   tests/e2e/pull_request/one_card/test_sparse_kv_offload_lifecycle\.py$:

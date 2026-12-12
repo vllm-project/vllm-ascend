@@ -15,7 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-a3-ubuntu22.04-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-a3-ubuntu22.04-py3.12
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -82,8 +82,8 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     python3 -m pip cache purge
 
 # ===== Install FLA and flash_attn_npu =====
-ARG FLA_VERSION="26.11.0.dev20261126"
-ARG FLASH_ATTN_NPU_VERSION="0.6.0"
+ARG FLA_VERSION="26.11.0.dev20261210"
+ARG FLASH_ATTN_NPU_VERSION="0.6.0.post2"
 ARG MOONCAKE_VERSION="0.3.14.post1"
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh && \
@@ -95,12 +95,15 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     python3 -m pip install --force-reinstall --no-deps \
         "flash-linear-attention-npu-a3==${FLA_VERSION}" && \
     # Keep the CANN env and --no-build-isolation: the isolated build env lacks torch/torch_npu.
-    FLASH_ATTN_BUILD_NPU=910 python3 -m pip install --no-build-isolation "flash_attn_npu==${FLASH_ATTN_NPU_VERSION}" && \
+    FLASH_ATTN_BUILD_JOBS=$MAX_JOBS FLASH_ATTN_BUILD_NPU=910 python3 -m pip install --no-build-isolation "flash_attn_npu==${FLASH_ATTN_NPU_VERSION}" && \
     # Install mooncake-transfer-engine-npu from the Ascend nightly mirror
     python3 -m pip install "mooncake-transfer-engine-npu===${MOONCAKE_VERSION}" && \
     python3 -m pip cache purge
 
 # Append `libascend_hal.so` path (devlib) to LD_LIBRARY_PATH
 RUN echo 'export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib' >> ~/.bashrc
+
+RUN --mount=type=bind,source=tools/image_versions,target=/run/vllm-image-versions \
+    python3 -B /run/vllm-image-versions/collect.py Dockerfile.a3
 
 CMD ["/bin/bash"]

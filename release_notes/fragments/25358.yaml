@@ -1,0 +1,8 @@
+pr: 25358
+entries:
+  - category: performance
+    text: >-
+      Reduced Python garbage collection stalls during Ascend serving. In a
+      prefix-warmed, disaggregated benchmark with 128K input tokens and one
+      output token, warm-round output throughput spread (highest / lowest
+      minus one) fell from 28.98% to 1.17%.

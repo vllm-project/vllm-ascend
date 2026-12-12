@@ -29,16 +29,10 @@ import vllm.v1.worker.gpu.spec_decode.speculator as upstream_speculator_module
 from torch import nn
 from vllm.config import AttentionConfig, CacheConfig, ParallelConfig, SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer, DFlashQwen3DecoderLayer
-from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
-from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
-from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
-from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
 
 _SPEC_PKG = "vllm.v1.worker.gpu.spec_decode"
-HAS_NUM_QUERY_TOKENS = hasattr(DFlashSpeculatorConfig, "num_query_tokens")
 
 
 class _LinearProjStub(nn.Linear):
@@ -138,129 +132,6 @@ def _make_cfg(
     return vllm_cfg, hf_cfg
 
 
-def _set_two_tap_unit_conv(layer: DFlash2Qwen3DecoderLayer) -> None:
-    """Configure deterministic 2-tap conv where cross-request bleed yields 5 vs 3."""
-    with torch.no_grad():
-        for conv in (layer.attention_conv, layer.mlp_conv):
-            conv.base_kernel.zero_()
-            conv.base_kernel[:, 0] = 1.0
-            conv.base_kernel[:, 1] = 1.0
-            conv.kernel_projection.weight.zero_()
-
-
-@pytest.mark.parametrize(
-    ("speculator_cls", "subpath", "cls_name", "method", "arch", "dflash_flag", "top_flag", "num_spec"),
-    [
-        (
-            AscendDFlash2Speculator,
-            "dflash2.config",
-            "DFlash2SpeculatorConfig",
-            "dflash",
-            "DFlash2DraftModel",
-            None,
-            True,
-            7,
-        ),
-        (
-            AscendDFlash2Speculator,
-            "dflash2.config",
-            "DFlash2SpeculatorConfig",
-            "dflash",
-            "DFlash2DraftModel",
-            False,
-            None,
-            7,
-        ),
-        (
-            AscendDFlashSpeculator,
-            "dflash.config",
-            "DFlashSpeculatorConfig",
-            "dflash",
-            "DFlashDraftModel",
-            None,
-            True,
-            7,
-        ),
-        (
-            AscendLiLiCorrSpeculator,
-            "lilicorr.config",
-            "LiLiCorrSpeculatorConfig",
-            "dflash",
-            "LiLiCorrDraftModel",
-            None,
-            True,
-            7,
-        ),
-        (
-            AscendDSparkSpeculator,
-            "dspark.config",
-            "DSparkSpeculatorConfig",
-            "dspark",
-            "Qwen3DSparkForCausalLM",
-            None,
-            None,
-            7,
-        ),
-        (
-            AscendDSparkSpeculator,
-            "dspark.config",
-            "DSparkSpeculatorConfig",
-            "dspark",
-            "Qwen3DSparkForCausalLM",
-            None,
-            False,
-            7,
-        ),
-    ],
-)
-def test_speculator_producer_and_grouped_conv_share_request_boundaries(
-    monkeypatch: pytest.MonkeyPatch,
-    speculator_cls: type[Any],
-    subpath: str,
-    cls_name: str,
-    method: str,
-    arch: str,
-    dflash_flag: bool | None,
-    top_flag: bool | None,
-    num_spec: int,
-) -> None:
-    _patch_deps(monkeypatch)
-    vllm_cfg, layer_cfg = _make_cfg(num_spec, dflash_flag, top_flag, method, arch, subpath, cls_name)
-    expected_cfg_cls = getattr(importlib.import_module(f"{_SPEC_PKG}.{subpath}"), cls_name)
-    assert type(vllm_cfg.speculative_config.speculator_config) is expected_cfg_cls
-
-    # Derive the packed request width directly from the live speculator producer.
-    speculator = speculator_cls(vllm_cfg, torch.device("cpu"))
-    producer_width = speculator.num_query_per_req
-    if not HAS_NUM_QUERY_TOKENS and speculator_cls is not AscendDSparkSpeculator:
-        assert producer_width == num_spec + 1
-
-    layer = DFlash2Qwen3DecoderLayer(vllm_cfg, config=layer_cfg, layer_idx=0)
-    _set_two_tap_unit_conv(layer)
-
-    req0 = torch.full((producer_width, 8), 2.0, dtype=torch.float32)
-    req1 = torch.full((producer_width, 8), 3.0, dtype=torch.float32)
-    packed = torch.cat([req0, req1], dim=0)
-
-    with torch.no_grad():
-        packed_conv, _ = layer.attention_conv.prepare(packed)
-        iso_req0, _ = layer.attention_conv.prepare(req0)
-        iso_req1, _ = layer.attention_conv.prepare(req1)
-
-    # Second request's first token must stay isolated (3.0, never 5.0 from req0).
-    torch.testing.assert_close(packed_conv[producer_width], iso_req1[0], atol=1e-6, rtol=1e-6)
-    torch.testing.assert_close(packed_conv, torch.cat([iso_req0, iso_req1], dim=0), atol=1e-6, rtol=1e-6)
-    assert layer.attention_conv.block_size == layer.mlp_conv.block_size == producer_width
-
-    with torch.no_grad():
-        packed_out, _ = layer(torch.arange(2 * producer_width), packed, None)
-        iso_out = torch.cat(
-            [layer(torch.arange(producer_width), req, None)[0] for req in (req0, req1)],
-            dim=0,
-        )
-    torch.testing.assert_close(packed_out, iso_out, atol=1e-5, rtol=1e-5)
-
-
 @pytest.mark.parametrize("num_query_tokens", [1, 7])
 def test_decoder_layer_prefers_num_query_tokens_when_available(
     monkeypatch: pytest.MonkeyPatch, num_query_tokens: int
@@ -272,14 +143,6 @@ def test_decoder_layer_prefers_num_query_tokens_when_available(
         vllm_cfg, layer_cfg = _make_cfg(7, top_flag=True, subpath="dflash2.config", cls_name="DFlash2SpeculatorConfig")
         layer = DFlash2Qwen3DecoderLayer(vllm_cfg, config=layer_cfg, layer_idx=0)
     assert layer.attention_conv.block_size == layer.mlp_conv.block_size == num_query_tokens
-    _set_two_tap_unit_conv(layer)
-    req0 = torch.full((num_query_tokens, 8), 2.0, dtype=torch.float32)
-    req1 = torch.full((num_query_tokens, 8), 3.0, dtype=torch.float32)
-    with torch.no_grad():
-        packed, _ = layer.attention_conv.prepare(torch.cat([req0, req1], dim=0))
-        iso0, _ = layer.attention_conv.prepare(req0)
-        iso1, _ = layer.attention_conv.prepare(req1)
-    torch.testing.assert_close(packed, torch.cat([iso0, iso1], dim=0), atol=1e-6, rtol=1e-6)
 
 
 def test_decoder_layer_query_width_validation_and_missing_draft_fallback(

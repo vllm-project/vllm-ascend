@@ -32,6 +32,8 @@
 /.claude/ @MrZ20
 /AGENTS.md @MrZ20
 /CLAUDE.md @MrZ20
+/GEMINI.md @MrZ20
+/.github/copilot-instructions.md @MrZ20
 
 # AI review
 /.github/agent-review/ @wangxiyuan
@@ -39,13 +41,16 @@
 /.github/workflows/_schedule_ai_review_image_build.yaml @wangxiyuan
 /.github/workflows/dockerfiles/Dockerfile.ai-review @wangxiyuan
 /.github/workflows/scripts/ai_review.py @wangxiyuan
-/.github/workflows/scripts/test_ai_review.py @wangxiyuan
+/.github/workflows/scripts/tests/test_ai_review.py @wangxiyuan
 /.github/agent-review/L1/ @wangxiyuan
 /.github/agent-review/L2/ci/ @zhangxinyuehfad
 /.github/agent-review/L2/doc-quality/ @liqian79
+/.github/agent-review/L2/model-tutorial/ @liqian79
+/.github/agent-review/L2/feature-guide/ @liqian79
 /.github/agent-review/L2/release-note/ @wangxiyuan
 /.github/agent-review/L2/speculative-decoding/ @drslark @slippersss
 /.github/agent-review/L2/triton/ @ShyRa1n
+/.github/agent-review/L2/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
 
 # Dockerfiles
 /Dockerfile* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
@@ -102,10 +107,12 @@
 
 # device / device_allocator
 /vllm_ascend/device @zzzzwwjj @Tflowers-0129
+/vllm_ascend/device/device_op.py @QwertyJack
 /vllm_ascend/device_allocator @weijinqian0 @Ronald1995
 
 # distributed
-/vllm_ascend/distributed @LCAIZJ @zzzzwwjj @weijinqian0
+/vllm_ascend/distributed @LCAIZJ @weijinqian0
+/vllm_ascend/distributed/device_communicators @zzzzwwjj
 /vllm_ascend/distributed/ec_transfer @weijinqian0
 /vllm_ascend/distributed/eplb @freyfwt
 /vllm_ascend/distributed/expert_transfer/ @LookAround0301 @florian0125 @gjc0824 @xuanbozzz
@@ -115,6 +122,8 @@
 /vllm_ascend/distributed/kv_transfer/kv_pool @weijinqian0 @HF-001
 /vllm_ascend/distributed/kv_transfer/kv_p2p @wangxiaoteng888 @nwpu-zxr
 /vllm_ascend/distributed/kv_transfer/sparse_kv_offload @weiguihua2 @zhangsicheng5 @zhenwenqi2024 @pisceskkk @weijinqian0
+/vllm_ascend/distributed/parallel_state.py @zzzzwwjj
+/vllm_ascend/distributed/utils.py @zzzzwwjj
 
 # lora
 /vllm_ascend/lora @paulyu12 @voidvelocity
@@ -124,6 +133,7 @@
 /vllm_ascend/ops/dsa.py @lcfenglinwan @GDzhu01 @linfeng-yuan
 /vllm_ascend/ops/linear_op.py @xuchi-0808
 /vllm_ascend/ops/vocab_parallel_embedding.py @xuchi-0808
+/vllm_ascend/ops/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
 /vllm_ascend/ops/triton @ShyRa1n @ZT-AIA @yiz-liu
 /vllm_ascend/ops/triton/eplb.py @freyfwt
 /vllm_ascend/ops/triton/batch_invariant @Ronald1995
@@ -185,13 +195,12 @@
 
 # Patch
 /vllm_ascend/patch @wxsIcey
+/vllm_ascend/patch/platform @QwertyJack
 /vllm_ascend/patch/platform/patch_replayssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/patch/worker/patch_kda_recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/patch/platform/patch_eplb.py @freyfwt
 /vllm_ascend/patch/platform/patch_fused_moe.py @freyfwt
 /vllm_ascend/patch/worker/patch_fused_moe.py @freyfwt
-/vllm_ascend/patch/worker/patch_routed_experts_capture.py @freyfwt
-/vllm_ascend/patch/worker/patch_kimi_k25.py @Dawn952 @hust17yixuan
 /vllm_ascend/patch/worker/patch_minimax_m2.py @CXY-Katrina
 /vllm_ascend/patch/worker/patch_step3p5.py @earthmanylf
 
@@ -224,7 +233,14 @@
 # /vllm_ascend/models/__init__.py
 # /vllm_ascend/models/common/
 # /vllm_ascend/models/layer/
-# /vllm_ascend/models/qwen4_exp/
+/vllm_ascend/models/qwen4_exp/ @shaopeng-666 @Nothing-98 @Karryking3
+/vllm_ascend/models/common/ops/fused_norm_quant.py @zzzzwwjj
+/vllm_ascend/models/qwen4_exp/model.py @QwertyJack
+/vllm_ascend/models/qwen4_exp/model_state.py @QwertyJack
+/vllm_ascend/models/qwen4_exp/ple.py @QwertyJack
+/vllm_ascend/models/qwen4_exp/ple_embedding.py @QwertyJack
+/vllm_ascend/models/qwen4_exp/ple_quant.py @QwertyJack
+/vllm_ascend/ops/triton/qwen4_exp/ple_lookup.py @QwertyJack
 /vllm_ascend/models/qwen4_exp/mtp.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/minimax_m3 @realliujiaxu @CXY-Katrina
 /vllm_ascend/models/minimax_m3/minimax_m3_dspark.py @realliujiaxu @CXY-Katrina @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
@@ -232,6 +248,7 @@
 /vllm_ascend/models/deepseek_v4/dspark.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/deepseek_v4/mtp.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/deepseek_v41 @lcfenglinwan @GDzhu01 @linfeng-yuan
+/vllm_ascend/models/deepseek_v41/engram @QwertyJack
 /vllm_ascend/models/deepseek_v41/dspark.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/deepseek_mtp.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/glm5next @lijiahang226
@@ -276,6 +293,7 @@
 /tests/e2e/nightly @wenjun91
 /tests/e2e/nightly/single_node/ops @Foriv
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/ @Foriv @ShyRa1n
+/tests/e2e/nightly/single_node/ops/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
 /tests/e2e/nightly/single_node/ops/singlecard_ops/test_gdn_recoverssm_context_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/gdn_recoverssm_test_utils.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compact_conv_state_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
@@ -292,8 +310,11 @@
 /tests/ut/models/test_qwen_gdn_recoverssm_metadata.py @wenjun91 @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/ut/ops/test_kimi_kda_recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 
+# third-party integrations
+/vllm_ascend/third_party/ @linfeng-yuan
+
 # observability
-/vllm_ascend/observability @wenjinhust
+/vllm_ascend/observability @wenjinhust @djh95
 
 # profiler
 # /vllm_ascend/profiler

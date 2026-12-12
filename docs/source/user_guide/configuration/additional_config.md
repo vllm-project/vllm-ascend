@@ -1,6 +1,6 @@
 # Additional Configuration
 
-Additional configuration is a mechanism provided by vLLM to allow plugins to control internal behavior by themselves. VLLM Ascend uses this mechanism to make the project more flexible.
+Additional configuration is a mechanism provided by vLLM to allow plugins to control internal behavior by themselves. vLLM Ascend uses this mechanism to make the project more flexible.
 
 ## Migration Guide
 
@@ -8,9 +8,8 @@ Starting from [PR #9064](https://github.com/vllm-project/vllm-ascend/pull/9064),
 
 ### Important Notice
 
-- **Current Support**: Both environment variables and `--additional-config` are supported during the transition period
-- **Recommendation**: Use `--additional-config` for new deployments and migrate existing configurations
-- **Future Plan**: Environment variables will be **removed** in a future release; only `--additional-config` will be supported
+- **Current Support**: The migration is complete. The legacy environment variables have been removed from the runtime and no longer take effect; only `--additional-config` is supported
+- **Recommendation**: Migrate existing environment variable configurations to the corresponding `--additional-config` keys
 
 ## How to use
 
@@ -43,7 +42,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950 DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
-| `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by rlhf or UT/E2E test case. |
+| `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by RLHF or UT/E2E test case. |
 | `runtime_config_path`               | str  | `None`  | Path to Runtime Guard JSON config. Default: `<cwd>/runtime/config/runtime_config.json`. See [Runtime Guard](../feature_guide/runtime_guard.md). |
 | `runtime_config_hot_reload`         | bool | `False` | Enable hot-reload of `runtime_config.json` (startup-only; not a JSON field). |
 | `runtime_config`                    | dict | `None`  | Startup overlay merged into runtime config defaults (detectors, dump quota, report flags). |
@@ -58,11 +57,12 @@ The following table lists additional configuration options available in vLLM Asc
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
 | `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
-| `mc2_comm_alg`                      | str  | `""`    | set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
+| `mc2_comm_alg`                      | str  | `""`    | Set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
 | `enable_prefill_mc2`                | bool | `False` | Whether to reserve mc2_token_capacity for prefill batches. When enabled, `max_num_batched_tokens` is used to calculate the mc2_token_capacity instead of the decode-only capacity. In this scenario, the recommended maximum value of `max_num_batched_tokens` is `tp_size * 512`. This is a temporary switch; once MC2 operators are complete for all scenarios, this switch will be removed and MC2 will be enabled by default. |
 | `mega_moe_max_tokens`               | int  | `65536` | Reference per-rank token capacity after dispatch in the fused MC2/MegaMoe path. It is passed as `dispatch_ffn_combine`'s `max_output_size` and CANN MegaMoe buffer's `max_recv_token_num`. If a rank's actual MoE load exceeds this value, precision degradation may occur. The absolute safe upper bound is `num_max_tokens_per_rank * int(self.token_dispatcher.ep_world_size) * min(num_topk, expert_per_rank)`, but using it directly can consume very large device memory. Tune this value based on actual expert load distribution. |
 | `msmonitor_use_daemon`              | bool | `False` | Whether to use daemon mode for msmonitor. The legacy `MSMONITOR_USE_DAEMON` environment variable is no longer supported. |
-| `enable_mlapo`                      | bool | `True`  | Whether to enable MLAPO (Model Layer-wise Adaptive Parallel Optimization). The legacy `VLLM_ASCEND_ENABLE_MLAPO` environment variable is no longer supported. |
+| `torch_npu_profiler_with_stack`     | bool | `False` | Enables operator-level call stacks by default when `torch_profiler_with_stack` is true in `--profiler-config`. For one session, set `profiler_kwargs.with_stack` in the `/start_profile` request. Call stack collection adds overhead. |
+| `enable_mlapo`                      | bool | `True`  | Whether to enable fused preprocessing on eligible dense MLA layers. Sparse Flash Attention (SFA) selects its preprocessing path independently. The legacy `VLLM_ASCEND_ENABLE_MLAPO` environment variable is no longer supported. |
 | `mlapo_keep_prefill_weights`        | bool | `False` | When True, keep MLAPO prefill weights on NPU instead of freeing them on kv_consumer (decode-only D) nodes. D nodes have normal local-prefill paths (recompute / fallback / preempt) that crash when the weights are freed (issue #11882). Enable this to trade NPU memory for stability. |
 | `weight_nz_mode`                    | int  | `1`     | Weight NZ mode. `0` disables NZ, `1` enables NZ only for quantized weights, and `2` also enables NZ for BF16/FP16 weights when supported. The legacy `VLLM_ASCEND_ENABLE_NZ` environment variable is no longer supported. |
 | `fp8_mode`                          | str  | `"mxfp8"` | How a block-wise FP8 checkpoint (`quant_method: "fp8"`) is executed. `"mxfp8"` re-quantizes the weights to MXFP8, one E8M0 scale per 32 elements. `"native"` keeps the checkpoint's float8 weights and their 128x128 block scales for the block-wise FP8 matmul. `"mxfp8"` remains the default because it is currently the faster of the two; both this option and the MXFP8 implementation will be deprecated and removed once the native path is optimized. See [Native FP8 checkpoints](../feature_guide/quantization.md#3-native-fp8-checkpoints-no-quantization-step-needed). |
@@ -73,6 +73,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
+| `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
@@ -118,6 +119,107 @@ profiling, and incompatible routers use native routing.
 
 For the algorithm, input constraints, and tests, see the
 [expert-pool operator document](https://github.com/vllm-project/vllm-ascend/blob/159767fb7d15bdc21002737c459fe35d1fb4535c/vllm_ascend/ops/triton/docs/deepseek_expert_pool.md).
+
+<span id="engram_config"></span>**engram_config: local storage and shared pools**
+
+Configure Engram in one `--additional-config` object. Generic storage options
+reuse vLLM's `EngramConfig` defaults and validation. For example,
+`{"engram_config":{"cpu_offload":true}}` retains Host UVA, while
+`cpu_offload=false` selects HBM. Neither form creates a shared pool.
+
+Choose at most one pool, with `cpu_offload=true`:
+
+- `embedded_pool`: serving workers contribute table shards directly. Its fields
+  are `store_url`, `world_size`, `contribute`, and optional `timeout_seconds`.
+  Their semantics are documented below. A2/A3/A5 select their own data paths.
+- `standalone_pool`: connect to independently launched owners. Supply
+  `endpoints: ["OWNER_HOST:29500"]`, or multiple endpoints in shard-index order.
+  The installed device selects the existing owner backend. On A2/A5, consumers still require
+  the existing node-local DP/PCP sharing topology. Advanced owner-client options
+  (`capacity`, `library_path`, `listen_port`, `local_comm_res`) remain
+  available. Optional `timeout_seconds` controls the owner control-socket
+  connection and RPC timeout. When omitted, existing A2/A5 (120 seconds) and
+  A3 (30 seconds) defaults are preserved. It is not a pool readiness deadline.
+
+```bash
+# Local Host UVA, without a shared pool:
+--additional-config '{"engram_config":{"cpu_offload":true}}'
+
+# MemFabric embedded pool consumer (contributors set contribute=true):
+--additional-config '{"engram_config":{"cpu_offload":true,"embedded_pool":{"store_url":"tcp://D_HOST:18500","world_size":16,"contribute":false}}}'
+
+# Independent owner consumer; start the owner using its existing launch command:
+--additional-config '{"engram_config":{"cpu_offload":true,"standalone_pool":{"endpoints":["OWNER_HOST:29500"]}}}'
+```
+
+Generic options inherit the upstream Engram configuration; explicitly supplied
+fields in this object take precedence. Inputs are normalized before upstream
+Engram validation. Only one shared pool may be configured per instance; model
+and backend requirements continue to use their existing validation. Other
+additional configuration keys are preserved.
+
+**embedded_pool: MemFabric worker pools**
+
+Set `cpu_offload=true` and configure `embedded_pool` inside
+`additional_config.engram_config`. Serving workers contribute table shards directly.
+No separate owner process is required. The hardware selects A2 AI CPU RDMA,
+A5 AI CPU URMA, or A3 mapped lookup with fused dequantization. The existing
+[independent-owner configuration](../feature_guide/shared_engram.md) remains
+available through `standalone_pool`; do not mix standalone-pool fields with
+worker-pool fields. With neither pool selected, CPU offload continues to use
+HostRegister UVA.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `store_url` | str | Required | `tcp://host:port` on a participating host. All workers must reach this single native ConfigStore port (in `[1, 65535]`). |
+| `world_size` | int | Required | Exact total number of model workers across all engines in this pool, including consumers. This is not an engine count or maximum capacity. |
+| `contribute` | bool | Required | `true`: this engine's workers allocate and load equal table shards. `false`: zero-capacity readers. At least one worker must contribute. |
+| `timeout_seconds` | int | `1800` | Native MemFabric membership and loading synchronization timeout, in seconds. |
+
+MemFabric automatically assigns pool ranks and discovers contributors through
+its native ConfigStore. One worker on the store host starts the store; it may
+be a consumer.
+
+Workers use distinct physical NPUs within a pool. On A2, every participating
+host/PID namespace needs at least two NPU workers for the local DRAM peer-endpoint
+path. Host worker counts may differ. These settings do not replace NPU/RDMA
+network configuration.
+
+For **2P1D with P1=4, P2=4, D=8 workers**, D contributes the complete table:
+
+```bash
+# Both P instances (same settings, regardless of which host runs them):
+--additional-config '{"engram_config":{"cpu_offload":true,"embedded_pool":{"store_url":"tcp://D_HOST:18500","world_size":16,"contribute":false,"timeout_seconds":2400}}}'
+
+# D instance:
+--additional-config '{"engram_config":{"cpu_offload":true,"embedded_pool":{"store_url":"tcp://D_HOST:18500","world_size":16,"contribute":true,"timeout_seconds":2400}}}'
+```
+
+Use a reachable address of D in place of `D_HOST`. Merge these keys into any
+other additional configuration. To let P and D jointly contribute, set
+`contribute=true` on all engines. To keep independent replicas, give each pool
+a distinct store URL, set its own total worker count, and enable contribution
+within it. Engram pool configuration does not configure P/D KV transfer.
+
+Use the same checkpoint and table layout for all members.
+Real weights require lazy indexed safetensors loading (`auto`/`safetensors`
+with strategy `lazy` or unset); sleep mode and PP > 1 are unsupported.
+
+Start participating engines concurrently: membership and table readiness wait
+for all `world_size` workers. For staggered P/D startup, set
+`engram_config.embedded_pool.timeout_seconds=2400` on each engine. This is passed to the native
+Offload group for membership and table-load synchronization. The default is
+1800 seconds.
+
+For existing native callers that do not use `Offload.join`,
+`MF_GROUP_JOIN_MAX_TIMEOUT` still controls group waits with a **120-second**
+fallback. These are per-operation waits, not an end-to-end startup deadline.
+Backend connection and vLLM engine-ready timeouts remain independent.
+
+Membership is fixed for the pool lifetime. Contributors and the coordinator
+must remain alive while consumers use the pool. Independent rejoining and
+elastic P/D scaling are unsupported; a failed member requires coordinated
+pool reinitialization. Use a new store URL when overlapping deployments.
 
 <span id="runtime_guard"></span>**runtime_guard**
 
@@ -200,7 +302,7 @@ for the advanced STAIR fields and their defaults.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
-| `load_collection_phase` | str | `"all"` | Select `"all"`, `"prefill"`, or `"decode"` load submission. Only effective with the STAIR policy; a value other than `"all"` requires `--enable-eplb`. Any batch containing a prefill request is classified entirely as prefill. |
+| `load_collection_phase` | str | `"all"` | Select `"all"`, `"prefill"`, or `"decode"` load submission. Only effective with the STAIR policy; a value other than `"all"` requires `--enable-eplb`. Not supported with `data_parallel_size > 1` yet: such deployments force the value back to `"all"` with a startup warning. Any batch containing a prefill request is classified entirely as prefill. |
 | `mode` | str | `"dynamic"` | Select `"dynamic"` or `"static"`. `"dynamic"` runs runtime load collection and asynchronous expert rearrangement; `"static"` loads expert weights directly according to a `version: 1` placement snapshot from `expert_placement_path` without expert rearrangement, skipping runtime load recording unless `log_balancedness=true` (requires `--enable-eplb` and `expert_placement_path`). |
 | `expert_placement_path` | str | `None` | JSON file path on global rank 0's host for expert placement snapshots. When `mode="dynamic"`, committed placements are atomically exported whenever a rearranged layout achieves a new lowest observed whole-model peak-to-mean rank-load ratio before the next rearrangement (requires one EP group per PP stage covering all worker ranks). When `mode="static"`, required input snapshot path. Requires `--enable-eplb` and elastic EP disabled. |
 | `stair_config` | dict | `{}` | Advanced STAIR policy tuning. See the [EPLB tuning suggestions table](../feature_guide/expert_parallelism_load_balancer.md#tuning-suggestions) for all fields, defaults, and ranges. |

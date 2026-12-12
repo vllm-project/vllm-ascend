@@ -432,7 +432,7 @@ be balanced.
 | Startup rejects `VLLM_PP_LAYER_PARTITION` | Check that the entry count equals the PP size and that the sum equals the target hidden-layer count. |
 | One PP rank runs out of memory | Check whether it is the last stage or hosts a local drafter. Measure all ranks, then move one target layer at a time. |
 | The first request hangs | Retry with smaller sequence and batch limits. Use `--enforce-eager` to determine whether graph capture is involved, and verify inter-rank communication. |
-| An MP worker cannot join the head node | Verify that both nodes use the same master address, master port, node count, model, and parallel sizes; that each node rank is unique; and that the master port is reachable. The worker command must include `--headless`. |
+| An MP worker cannot join the head node | Verify that both nodes use the same master address, `--master-port`, node count, model, and parallel sizes; that each `--node-rank` is unique; and that the master port is reachable. The worker command must include `--headless`. |
 | A Ray deployment hangs or misses ranks | Verify identical environments, model paths, communication variables, and Ray resources on every node. |
 | A cross-node RoCE MoE deployment fails or hangs after enabling PP and DP | Keep either the PP size or the DP size at `1`; the current `MoeDistributeDispatch` path does not support this combined topology. |
 | P/D handshake times out | Compare the P/D connector topology, `prefill.pp_size`, optional `prefill.pp_layer_partition`, and the available `kv_port` range. |

@@ -182,6 +182,31 @@ def test_init_rejects_unsupported_runtime_and_cleans_region(monkeypatch):
     assert region.cleanup_calls == 1
 
 
+def test_init_marks_process_for_process_wide_migration_skip(monkeypatch):
+    region, _, _, register_calls = patch_init_dependencies(monkeypatch)
+    marked = []
+    monkeypatch.setattr(worker_mod, "register_pinned_host_memory", lambda: marked.append(True))
+    config = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
+
+    AscendECCPUWorker(config)
+
+    assert register_calls == [region.blocks]
+    assert marked == [True]
+
+
+def test_init_registration_failure_does_not_mark_migration_guard(monkeypatch):
+    _, _, _, register_calls = patch_init_dependencies(monkeypatch, register_error=RuntimeError("registration failed"))
+    marked = []
+    monkeypatch.setattr(worker_mod, "register_pinned_host_memory", lambda: marked.append(True))
+    config = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
+
+    with pytest.raises(RuntimeError, match="registration failed"):
+        AscendECCPUWorker(config)
+
+    assert register_calls
+    assert marked == []
+
+
 def test_init_registration_failure_cleans_region(monkeypatch):
     region, _, _, register_calls = patch_init_dependencies(
         monkeypatch, register_error=RuntimeError("registration failed")

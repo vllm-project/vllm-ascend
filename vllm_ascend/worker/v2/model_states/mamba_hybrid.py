@@ -16,16 +16,20 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+from vllm.config import get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.worker import mamba_utils
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridAttnMetadata,
@@ -73,10 +77,12 @@ def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
         retained = []
         for group in groups:
             builder = group.get_metadata_builder(0)
-            # These hooks run inside the common build and need the complete layer map.
-            if callable(getattr(builder, "prepare_step_metadata", None)):
-                return attn_groups, []
-            if isinstance(builder, AscendGDNAttentionMetadataBuilder) and builder.supports_update_block_table:
+            # Hook owners must stay in the build loop so their hooks are collected.
+            if (
+                isinstance(builder, AscendGDNAttentionMetadataBuilder)
+                and builder.supports_update_block_table
+                and not callable(getattr(builder, "prepare_step_metadata", None))
+            ):
                 key = (group.kv_cache_spec, type(builder))
                 if key in leaders:
                     followers.append((group_id, group, builder, leaders[key]))
@@ -138,6 +144,15 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
+
+    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
+        if kv_cache_config.hisparse_host_num_blocks is not None:
+            layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
+            for layer in get_layers_from_vllm_config(self.vllm_config, MambaBase, layer_names).values():
+                # The connector keeps the raw page. Only the layer needs its state views.
+                if isinstance(layer.kv_cache, torch.Tensor):
+                    layer.bind_kv_cache(layer.kv_cache)
+        super().initialize_kv_cache(kv_cache_config, block_tables)
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # The gather refreshes values in fixed storage. Reuse only row views;
@@ -251,8 +266,9 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         # axis is the state index and the kernel fast-exits per request when
         # src_col < 0 or src_col == dst_col (no copy for that request).
         # Resolved through the mamba_utils module attribute so the NPU-safe
-        # kernel installed by patch_mamba_utils is used (upstream's uint64
-        # vectorized temporal copy faults the Ascend vector core).
+        # kernel installed by the NPU platform's triton-kernel override
+        # registration is used (upstream's uint64 vectorized temporal copy
+        #  faults the Ascend vector core).
         mamba_utils.precopy_mamba_align_fused_kernel[(pending.num_reqs, end - start)](
             self._mamba_state_idx_gpu,
             self._mamba_src_col_gpu,
@@ -272,6 +288,9 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             COPY_BLOCK_SIZE=_COPY_BLOCK_SIZE,
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
             HAS_IDX_MAPPING=True,
+            # Mirrors the upstream bulk call: ReplaySSM models zero the
+            # temporal token bias on copy, the layerwise path must agree.
+            ZERO_TEMPORAL_TOKEN_BIAS=ctx.replayssm is not None,
         )
         pending.pending_layers.discard(layer_name)
 
@@ -536,7 +555,12 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
-        if not for_capture and self.vllm_config.num_speculative_tokens > 0:
+        verification_width = (
+            self.vllm_config.num_speculative_tokens
+            if vllm_version_is("0.34.0")
+            else self.vllm_config.num_spec_tokens_for_verification
+        )
+        if not for_capture and verification_width > 0:
             num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
                 input_batch.idx_mapping[: input_batch.num_reqs]
@@ -550,17 +574,13 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             # rows still need the previous accepted-state offset. Adaptive
             # verification also changes query lengths independently of drafts.
             scheduled_tokens = input_batch.num_scheduled_tokens[: input_batch.num_reqs]
-            spec_decode_mask = (
-                ~is_prefilling_np
-                & (scheduled_tokens > 0)
-                & (scheduled_tokens <= self.vllm_config.num_speculative_tokens + 1)
-            )
+            spec_decode_mask = ~is_prefilling_np & (scheduled_tokens > 0) & (scheduled_tokens <= verification_width + 1)
             num_decode_draft_tokens_np[: input_batch.num_reqs] = np.where(
                 spec_decode_mask, num_draft_tokens_per_req[: input_batch.num_reqs], -1
             )
             if cudagraph_mode == CUDAGraphMode.FULL and num_reqs > input_batch.num_reqs and spec_decode_mask.all():
                 padded_query_lens = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])[input_batch.num_reqs :]
-                expected_query_len = self.vllm_config.num_speculative_tokens + 1
+                expected_query_len = verification_width + 1
                 if np.all(padded_query_lens == expected_query_len):
                     num_decode_draft_tokens_np[input_batch.num_reqs :] = padded_query_lens - 1
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
@@ -585,6 +605,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
         )
+        if not vllm_version_is("0.34.0"):
+            model_specific_metadata.mamba_prefill_checkpoints = input_batch.mamba_prefill_checkpoints
         # Varlen graphs capture evenly split dummy rows (possibly one token
         # each), but must allow the descriptor's full K+1 replay query bound.
         max_query_len = getattr(input_batch, "max_query_len", None)
@@ -593,9 +615,31 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         build_groups, followers = attn_groups, []
         if pcp_context is None and len(attn_groups) > 1:
             build_groups, followers = _partition_gdn_groups(attn_groups)
+
+        pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None
+        if followers:
+
+            def bind_gdn_followers(metadata: dict[str, Any]) -> None:
+                # Complete the layer map and graph state writes before step hooks run.
+                graph_updates: dict[GDNGraphStateUpdater, list] = {}
+                for group_id, group, builder, (first_layer, updater) in followers:
+                    updated = builder.update_block_table(
+                        metadata[first_layer],
+                        group.map_to_kernel_block_table(block_tables[group_id]),
+                        slot_mappings[group_id],
+                        graph_state_updates=graph_updates.setdefault(updater, []),
+                    )
+                    for layer_name in group.layer_names:
+                        metadata[layer_name] = updated
+                for updater, updates in graph_updates.items():
+                    if updates:
+                        updater.apply(updates)
+
+            pre_step_metadata_callback = bind_gdn_followers
+
         xlite_enabled = getattr(self, "_xlite_graph_enabled", False)
         decoder_replay = getattr(self, "decoder_replay", None)
-        metadata = build_attn_metadata(
+        return build_attn_metadata(
             attn_groups=build_groups,
             num_reqs=num_reqs,
             num_actual_reqs=input_batch.num_reqs,
@@ -624,17 +668,5 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             )
             if decoder_replay is not None or xlite_enabled
             else None,
+            pre_step_metadata_callback=pre_step_metadata_callback,
         )
-        graph_writes: dict[GDNGraphStateUpdater, list] = {}
-        for group_id, group, builder, (first_layer, updater) in followers:
-            updated = builder.update_block_table(
-                metadata[first_layer],
-                group.map_to_kernel_block_table(block_tables[group_id]),
-                slot_mappings[group_id],
-                graph_state_updates=graph_writes.setdefault(updater, []),
-            )
-            for layer_name in group.layer_names:
-                metadata[layer_name] = updated
-        for updater, writes in graph_writes.items():
-            updater.apply(writes)
-        return metadata

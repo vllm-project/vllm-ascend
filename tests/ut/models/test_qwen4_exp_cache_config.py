@@ -14,6 +14,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
@@ -539,6 +540,7 @@ def test_qwen4_cache_admission_matches_shared_planner_allocation() -> None:
         model_config=SimpleNamespace(max_model_len=135168, hf_config=SimpleNamespace(model_type="qwen4_exp")),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         cache_config=SimpleNamespace(
+            block_size=specs["model.layers.3.self_attn.attn"].block_size,
             mamba_cache_mode="align",
             num_gpu_blocks_override=None,
             prefix_cache_retention_interval=None,
@@ -589,6 +591,7 @@ def test_mamba_state_groups_merge_shares_one_block_table(monkeypatch) -> None:
         model_config=SimpleNamespace(max_model_len=135168, hf_config=SimpleNamespace(model_type="qwen4_exp")),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         cache_config=SimpleNamespace(
+            block_size=specs["model.layers.3.self_attn.attn"].block_size,
             mamba_cache_mode="align",
             num_gpu_blocks_override=None,
             prefix_cache_retention_interval=None,
@@ -791,6 +794,7 @@ def test_large_ple_uses_one_dense_bank_without_expanding_shared_slots(monkeypatc
 
 def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
     specs = _ungrouped_qwen_specs()
+    original_specs = dict(specs)
     original_groups = [KVCacheGroupSpec([name], spec) for name, spec in specs.items()]
     calls = []
 
@@ -800,7 +804,21 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
 
     config = object()
     groups = get_qwen4_exp_kv_cache_groups(config, specs, upstream)
-    assert calls == [(config, specs)]
+    assert specs == original_specs
+    assert list(specs) == list(original_specs)
+    assert calls == [
+        (
+            config,
+            {
+                name: (
+                    replace(spec, page_size_padded=33280)
+                    if isinstance(spec, (CircularBufferSpec, MLAAttentionSpec))
+                    else spec
+                )
+                for name, spec in original_specs.items()
+            },
+        )
+    ]
     assert groups is not None
     assert len(groups) == 6
     assert sorted(name for group in groups for name in group.layer_names) == sorted(specs)
@@ -816,6 +834,23 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
 @pytest.mark.parametrize("override", [None, 7])
 def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
     groups = _groups()
+    layer = "model.layers.48.self_attn.attn"
+    attention = dict(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+    if vllm_version_is("0.34.0"):
+        sliding = SlidingWindowSpec(**attention, sliding_window=1024)
+        draft = KVCacheGroupSpec([layer], sliding, is_eagle_group=True)
+        target = KVCacheGroupSpec([layer], sliding)
+    else:
+        from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, SlidingWindowManager
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+        spec = AttentionSpec(**attention)
+        draft = KVCacheGroup.from_layers({layer: DFlashSlidingWindowManager.layer_config(spec, sliding_window=1024)})
+        target = KVCacheGroup.from_layers({layer: SlidingWindowManager.layer_config(spec, sliding_window=1024)})
+
+    with pytest.raises(ValueError, match="unsupported"):
+        build_qwen4_kv_cache_layout([*groups, target], num_blocks=3)
+    groups.append(draft)
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp")),
@@ -832,6 +867,7 @@ def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
     expected = get_qwen4_exp_kv_cache_config(config, groups, 3 * pool_bytes)
     assert result.num_blocks == expected_blocks
     assert result.kv_cache_tensors == expected.kv_cache_tensors
+    assert any(tensor.layers == [layer] for tensor in result.kv_cache_tensors)
 
 
 def test_layout_sizes_slots_for_pp_aggregated_state_owners() -> None:
@@ -866,7 +902,7 @@ def test_layout_allows_pp_stage_without_ple_owner() -> None:
     assert all(owner.role != PLE for owner in layout.owners)
 
 
-def _qsa_page_test_config(manager_block_size):
+def _qsa_page_test_config(manager_block_size, *, user_specified_block_size=False, kv_transfer_config=None):
     groups = [
         KVCacheGroupSpec(
             group.layer_names,
@@ -878,10 +914,11 @@ def _qsa_page_test_config(manager_block_size):
     ]
     runtime_config = SimpleNamespace(
         additional_config={},
-        kv_transfer_config=None,
+        kv_transfer_config=kv_transfer_config,
         cache_config=SimpleNamespace(
             cache_dtype="auto",
             block_size=manager_block_size,
+            user_specified_block_size=user_specified_block_size,
             num_gpu_blocks_override=3,
             prefix_cache_retention_interval=None,
         ),
@@ -893,7 +930,7 @@ def _qsa_page_test_config(manager_block_size):
             is_mm_prefix_lm=False,
             rswa_window=None,
         ),
-        attention_config=SimpleNamespace(),
+        attention_config=SimpleNamespace(hisparse_config=None),
         kernel_config=SimpleNamespace(enable_jit_warmup=False),
         compilation_config=SimpleNamespace(
             static_forward_context={},
@@ -986,6 +1023,17 @@ def test_qsa_raw_cache_binds_keys_and_rope_positions(monkeypatch):
     torch.testing.assert_close(raw_layer.rope_position_cache[2, 7, 0], positions)
 
 
+@pytest.mark.parametrize("manager_block_size", [512, 1024])
+def test_qsa_hisparse_can_negotiate_source_pages_with_large_indexer_pages(manager_block_size):
+    from vllm.v1.worker.utils import select_common_block_size
+
+    from vllm_ascend.models.qwen4_exp import hisparse, qsa
+
+    backends = [hisparse.AscendQSAHiSparseBackend, qsa.AscendQSACompressedKeyBackend]
+    assert select_common_block_size(manager_block_size, backends) == qsa.GBSA_PAGE_SIZE
+    assert select_common_block_size(manager_block_size, backends[1:]) == qsa.QSA_INDEXER_KERNEL_BLOCK_SIZE
+
+
 @pytest.mark.parametrize(
     ("manager_block_size", "kernel_block_size"),
     [(256, 128), (384, 128), (768, 128), (512, 512)],
@@ -1037,7 +1085,7 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
         assert group.backend is qsa.QSAIndexerBackend
         assert pcp_layer.get_attn_backend() is qsa.AscendPCPQSAIndexerBackend
     # The MRV2 metadata factory refines the manager size using this backend.
-    _create_qsa_metadata_builders(group, compressed_group, runtime_config, torch.device("cpu"), block_sizes[2])
+    _create_qsa_metadata_builders(group, config.kv_cache_groups[2], runtime_config, torch.device("cpu"), block_sizes[2])
     builder = group.get_metadata_builder(0)
     caches = attn_utils_v2._reshape_kv_cache_v2(attn_groups, raw, "auto", block_sizes, {}, config)
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
@@ -1056,6 +1104,84 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     metadata = group.build_metadata(common)
     torch.testing.assert_close(metadata.block_table, virtual)
     _assert_qsa_compressed_page_boundary(layer.kv_cache, metadata, manager, manager_block_size)
+
+
+@pytest.mark.parametrize(
+    ("manager_block_size", "user_specified_block_size", "with_kv_transfer", "expected_gate"),
+    [
+        # Without KV transfer the enlarged page stays the default.
+        (512, False, False, True),
+        # KV transfer needs an explicit opt-in on every role.
+        (512, False, True, False),
+        (512, True, True, True),
+        (1024, True, True, True),
+        (896, True, True, True),
+    ],
+)
+def test_compressed_qsa_large_pages_require_explicit_block_size_under_kv_transfer(
+    manager_block_size, user_specified_block_size, with_kv_transfer, expected_gate
+) -> None:
+    from vllm_ascend.models.qwen4_exp import qsa
+
+    groups, runtime_config = _qsa_page_test_config(
+        manager_block_size,
+        user_specified_block_size=user_specified_block_size,
+        kv_transfer_config=(
+            KVTransferConfig(kv_connector="MooncakeConnector", kv_role="kv_both") if with_kv_transfer else None
+        ),
+    )
+    spec = groups[2].kv_cache_spec
+    layers = [
+        qsa.AscendQSACompressedKeyCache(
+            head_size=spec.head_size,
+            dtype=spec.dtype,
+            prefix=groups[2].layer_names[0],
+            cache_config=runtime_config.cache_config,
+            compress_ratio=4,
+            vllm_config=runtime_config,
+        ),
+        qsa.AscendPCPQSACompressedKeyCache(
+            head_size=spec.head_size,
+            dtype=spec.dtype,
+            prefix=f"{groups[2].layer_names[0]}.pcp",
+            cache_config=runtime_config.cache_config,
+            compress_ratio=4,
+            vllm_config=runtime_config,
+        ),
+    ]
+    # The gate is the KV-transfer policy; the existing divisibility check in
+    # get_attn_backend still requires a whole number of 512-token pages.
+    large_backend = manager_block_size % qsa.QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and expected_gate
+    expected_backends = (
+        (qsa.AscendQSACompressedKeyBackend, qsa.AscendPCPQSACompressedKeyBackend)
+        if large_backend
+        else (qsa.QSAIndexerBackend, qsa.AscendPCPQSAIndexerBackend)
+    )
+    for layer, expected_backend in zip(layers, expected_backends, strict=True):
+        assert layer.large_indexer_pages is expected_gate
+        assert layer.get_attn_backend() is expected_backend
+
+
+def test_large_page_gate_accepts_config_without_kv_transfer_field() -> None:
+    # Upstream UT fixtures build SimpleNamespace configs that only carry
+    # cache_config and compilation_config; a missing kv_transfer_config must
+    # read as "no KV transfer" instead of raising AttributeError.
+    from vllm_ascend.models.qwen4_exp import qsa
+
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=1024),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    cache = qsa.AscendQSACompressedKeyCache(
+        head_size=32,
+        dtype=torch.bfloat16,
+        prefix="model.layers.0.self_attn.indexer.compressed_key_cache",
+        cache_config=vllm_config.cache_config,
+        compress_ratio=4,
+        vllm_config=vllm_config,
+    )
+    assert cache.large_indexer_pages is True
+    assert cache.get_attn_backend() is qsa.AscendQSACompressedKeyBackend
 
 
 @pytest.mark.parametrize(
@@ -1200,3 +1326,140 @@ def test_whole_page_sharing_uses_one_tp4_page_for_qsa_or_complete_gdn():
     gdn_ssm[1].zero_()
     assert torch.count_nonzero(qsa[1].flatten()[: 798 * 1024 // 2]) == 0
     assert torch.count_nonzero(qsa[[0, 2]]) == 0
+
+
+def test_qwen4_exp_collector_aligned_planner_characterization() -> None:
+    """Pin Qwen4-Exp groups and tensor descriptors on collector-aligned specs."""
+    specs = _ungrouped_qwen_specs()
+    main_page = max(
+        spec.page_size_bytes
+        for name, spec in specs.items()
+        if name.endswith(".attn") and isinstance(spec, FullAttentionSpec)
+    )
+    specs = {
+        name: replace(spec, page_size_padded=main_page) if isinstance(spec, MambaSpec) else spec
+        for name, spec in specs.items()
+    }
+    aligned = {
+        name: (
+            replace(spec, page_size_padded=main_page)
+            if isinstance(spec, (FullAttentionSpec, CircularBufferSpec, MLAAttentionSpec))
+            and spec.page_size_bytes < main_page
+            else spec
+        )
+        for name, spec in specs.items()
+    }
+
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=135168,
+            hf_config=SimpleNamespace(model_type="qwen4_exp"),
+            supports_kv_cache_grouping=False,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        cache_config=SimpleNamespace(
+            mamba_cache_mode="align",
+            num_gpu_blocks_override=5,
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: SimpleNamespace(
+                is_layer_compact=True, is_block_compact=True, is_block_outermost=False
+            ),
+        ),
+        max_in_flight_tokens=4096,
+        attention_config=SimpleNamespace(hisparse_config=None),
+    )
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
+    from vllm_ascend.utils import vllm_version_is
+
+    builder = AscendKVCacheConfigBuilder()
+    aligned_inputs = aligned if vllm_version_is("0.34.0") else make_layer_cache_configs(aligned)
+    groups = builder.get_kv_cache_groups(vllm_config, aligned_inputs)
+    plan = builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=5)
+
+    assert len(groups) == 6
+    assert [
+        (
+            len(g.layer_names),
+            get_group_layout(g).block_size,
+            sum(spec.page_size_bytes for spec in get_group_layer_layouts(g).values()),
+        )
+        for g in groups
+    ] == [
+        (26, 256, 26 * main_page),
+        (13, 8, 13 * main_page),
+        (12, 128, 12 * main_page),
+        (12, 128, 12 * main_page),
+        (12, 128, 12 * main_page),
+        (1, 128, main_page),
+    ]
+    layout = build_qwen4_kv_cache_layout(groups, num_blocks=5)
+    assert layout is not None
+    expected_backing = layout.slot_count * layout.slot_backing_size
+    assert len(plan.kv_cache_tensors) == 7
+    assert all(t.size == expected_backing for t in plan.kv_cache_tensors[:-1])
+    assert plan.kv_cache_tensors[-1].layers == ["model.ple"]
+    assert plan.kv_cache_tensors[-1].size == 5 * 1280
+    assert plan.kv_cache_tensors[-1].layer_stride == 5 * 1280
+    assert plan.kv_cache_tensors[-1].block_stride == 1280
+
+
+def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() -> None:
+    base_specs = _ungrouped_qwen_specs()
+    main_page = max(
+        spec.page_size_bytes
+        for name, spec in base_specs.items()
+        if name.endswith(".attn") and isinstance(spec, FullAttentionSpec)
+    )
+    raw_specs = {
+        name: replace(spec, page_size_padded=main_page) if isinstance(spec, MambaSpec) else spec
+        for name, spec in base_specs.items()
+    }
+    aligned_specs = {
+        name: (
+            replace(spec, page_size_padded=main_page)
+            if isinstance(spec, (FullAttentionSpec, CircularBufferSpec, MLAAttentionSpec))
+            and spec.page_size_bytes < main_page
+            else spec
+        )
+        for name, spec in raw_specs.items()
+    }
+
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=135168,
+            hf_config=SimpleNamespace(model_type="qwen4_exp"),
+            supports_kv_cache_grouping=False,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        cache_config=SimpleNamespace(
+            mamba_cache_mode="align",
+            num_gpu_blocks_override=5,
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: SimpleNamespace(
+                is_layer_compact=True, is_block_compact=True, is_block_outermost=False
+            ),
+        ),
+        max_in_flight_tokens=4096,
+        attention_config=SimpleNamespace(hisparse_config=None),
+    )
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.utils import vllm_version_is
+
+    raw_inputs = raw_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(raw_specs)
+    aligned_inputs = aligned_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(aligned_specs)
+    raw_snapshot = dict(raw_inputs)
+    aligned_snapshot = dict(aligned_inputs)
+
+    builder = AscendKVCacheConfigBuilder()
+    raw_groups = builder.get_kv_cache_groups(vllm_config, raw_inputs)
+    aligned_groups = builder.get_kv_cache_groups(vllm_config, aligned_inputs)
+    assert raw_inputs == raw_snapshot
+    assert aligned_inputs == aligned_snapshot
+    assert raw_groups == aligned_groups
+
+    raw_plan = builder.get_kv_cache_config_from_groups(vllm_config, raw_groups, num_blocks=5)
+    aligned_plan = builder.get_kv_cache_config_from_groups(vllm_config, aligned_groups, num_blocks=5)
+    assert raw_plan.kv_cache_tensors == aligned_plan.kv_cache_tensors

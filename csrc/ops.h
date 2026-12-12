@@ -96,23 +96,19 @@ namespace vllm_ascend {
 
     extern void gdn_recoverssm_step_meta_impl(
         void *stream, void *starts, void *slots, void *meta, int32_t tokens, int32_t rows,
-        int32_t index_stride, int32_t pages, int32_t page_rows, int32_t write_row_map);
-
-    extern void gdn_recoverssm_pack_verify_impl(
-        void *stream, void *q, void *k, void *a, void *b, void *alog, void *bias, void *meta,
-        void *packed, void *gates, int32_t q_stride, int32_t k_stride, int32_t a_stride,
-        int32_t b_stride, int32_t num_k_heads, int32_t gqa_ratio,
-        bool precomputed_exp, bool alog_bf16, bool bias_bf16, uint32_t block_dim);
+        int32_t index_stride, int32_t pages, int32_t page_rows);
 
     extern void gdn_recoverssm_verify_bf16_cube_impl(
-        void *stream, void *state, void *slots, void *packed, void *gate, void *yws, void *gws,
+        void *stream, void *q, void *k, void *a, void *b, void *alog, void *bias,
+        int32_t q_stride, int32_t k_stride, int32_t a_stride, int32_t b_stride,
+        void *state, void *slots, void *packed, void *gate, void *yws, void *gws,
         void *v, void *replay, void *output, void *norm_z, void *norm_w, int32_t pages,
         int64_t replay_stride, int32_t value_stride, float norm_eps, int32_t num_k_heads,
-        int32_t gqa_ratio, bool prefetch_state, int32_t norm_mode, bool norm_weight_fp32);
+        int32_t v_heads_per_k, bool prefetch_state, int32_t norm_mode, bool norm_weight_fp32);
 
     extern void gdn_recoverssm_commit_bf16_impl(
         void *stream, void *table, void *src, void *counts, void *finals, void *bounds,
         void *prefixes, int32_t rows, int32_t layers, int32_t src_stride, int32_t num_v_heads,
-        bool align);
+        bool align, uint32_t block_dim);
 
 }

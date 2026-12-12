@@ -20,20 +20,19 @@ from vllm.triton_utils import HAS_TRITON
 import vllm_ascend.patch.worker.patch_worker_profiler  # noqa
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
-# patch_ascend_ops rebinds causal_conv1d to the AscendC wrappers and
-# patch_triton overwrites causal_conv1d_update with the NPU Triton kernel, so
-# the AscendC patch must be imported first.
+# The platform hook registers NPU Triton overrides with the vLLM dispatcher
+# through vllm_ascend/triton_kernel_overrides.py. patch_triton supplies the
+# triton.next_power_of_2 host helper used at kernel compile time.
 if HAS_TRITON:
     import vllm_ascend.patch.worker.patch_ascend_ops  # noqa
     import vllm_ascend.patch.worker.patch_triton  # noqa
 
-
 # Apply before model construction on every device, including 310P.
 
 import vllm_ascend.patch.worker.patch_distributed  # noqa
+import vllm_ascend.patch.worker.patch_dummy_weight  # noqa
 import vllm_ascend.patch.worker.patch_minimax_m2  # noqa
 import vllm_ascend.patch.worker.patch_mamba_utils  # noqa
-import vllm_ascend.patch.worker.patch_bind_kv_cache  # noqa
 import vllm_ascend.patch.worker.patch_step3p5  # noqa
 
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
@@ -47,7 +46,6 @@ else:
 # the MRv1-only vllm_ascend.sample package, so there is no rejection sampler
 # left to rebind on Ascend.
 
-import vllm_ascend.patch.worker.patch_kimi_k25  # noqa
 import vllm_ascend.patch.worker.patch_deepseek_v2  # noqa
 
 import vllm_ascend.patch.worker.patch_fused_moe  # noqa
@@ -64,21 +62,6 @@ import vllm_ascend.patch.worker.patch_eagle_speculator  # noqa
 import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa
 import vllm_ascend.patch.worker.patch_dspark  # noqa
 
-# 310P: draft FULL must use AutoRegressiveAclGraphManager310 (no FIA graph_task).
-# patch_eagle_speculator above installs the 910 manager; re-override here.
-if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
-    from vllm.v1.worker.gpu.spec_decode.autoregressive import speculator as _shared_ar_spec
-    from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as _ar_spec
-
-    from vllm_ascend._310p.worker.v2.spec_decode.aclgraph import (
-        AutoRegressiveAclGraphManager310,
-    )
-
-    _ar_spec.SpeculatorCudaGraphManager = AutoRegressiveAclGraphManager310
-    _shared_ar_spec.SpeculatorCudaGraphManager = AutoRegressiveAclGraphManager310
-
-# only patch routed experts capture in main2main.
-import vllm_ascend.patch.worker.patch_routed_experts_capture  # noqa
 import vllm_ascend.patch.worker.patch_v2_static_kernel  # noqa
 
 import vllm_ascend.patch.worker.patch_external_weight_filter  # noqa

@@ -14,24 +14,25 @@
 
 """Ascend wrapper for Qwen3.8-Flash-Next MTP."""
 
+from collections.abc import Iterable
 from typing import Any
 
 import regex as re
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
-from vllm.model_executor.models.config import _strip_qwen4_exp_mrope
 from vllm.models.qwen4_exp.amd import mtp as upstream_mtp
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import iter_rope_parameters
 
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm_ascend.utils import vllm_version_is
 
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
 from . import model as _model  # noqa: F401
 
-_MTP_LAYER_PREFIX = re.compile(r"^mtp\.layers\.(\d+)(?=\.)")
+_MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
 
 
 def _align_qwen4_exp_mtp_position_cache(vllm_config: VllmConfig) -> None:
@@ -102,19 +103,33 @@ def _remap_modelslim_mtp_layer_ids(
             count=1,
         )
 
-    quant_config.quant_description = {remap_name(name): description for name, description in quant_description.items()}
+    remapped: dict[str, Any] = {}
+    for name, description in quant_description.items():
+        new_name = remap_name(name)
+        if new_name != name and new_name in quant_description:
+            continue
+        remapped[new_name] = description
+    quant_config.quant_description = remapped
+    refresh = getattr(quant_config, "_add_kvcache_quant_metadata", None)
+    if callable(refresh):
+        refresh()
 
 
 _upstream_make_draft_vllm_config = upstream_mtp._make_draft_vllm_config
 
 
 def _align_draft_rope_with_target(vllm_config: VllmConfig) -> None:
-    """Keep the Qwen4Exp MTP draft on the target's actual RoPE contract.
+    """Keep the v0.34.0 Qwen4Exp MTP draft on the target's RoPE contract.
 
     vLLM rebuilds the draft ``ModelConfig`` without propagating the target's
     ``language_model_only`` option.  By this point the target has already had
     M-RoPE removed, so mirror that canonical transformation onto the draft.
     """
+    if not vllm_version_is("0.34.0"):
+        # vLLM #69882 keeps M-RoPE to match the multimodal QSA cache layout.
+        return
+    from vllm.model_executor.models.config import _strip_qwen4_exp_mrope
+
     speculative_config = vllm_config.speculative_config
     if speculative_config is None or speculative_config.draft_model_config is None:
         return
@@ -247,6 +262,26 @@ upstream_mtp.Qwen4ExpMultiTokenPredictor = AscendQwen4ExpMultiTokenPredictor
 
 class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
     """Qwen4Exp MTP model bound to the Ascend-patched decoder."""
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        cache_config = self.vllm_config.cache_config
+        if cache_config.cache_dtype == "mxfp8" and cache_config.kv_cache_dtype_skip_layers:
+            # The checkpoint numbers MTP layers locally. Use the constructed
+            # layer's dtype, which already accounts for global skip-layer IDs.
+            skipped_scales = {
+                f"model.layers.{idx}.self_attn.{suffix}"
+                for idx, layer in enumerate(self.model.layers)
+                if layer.self_attn.kv_cache_dtype == "auto"
+                for suffix in ("fa_v.scale", "attn.v_cache_scale")
+            }
+            if skipped_scales:
+                weights = (
+                    (name, tensor)
+                    for name, tensor in weights
+                    if not name.endswith((".fa_v.scale", ".attn.v_cache_scale"))
+                    or upstream_mtp._remap_mtp_weight_name(name) not in skipped_scales
+                )
+        return super().load_weights(weights)
 
     def process_weights_after_loading(self) -> None:
         from .hc_fused import prepare_model_textgr_weights

@@ -1304,110 +1304,91 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
     @patch("vllm_ascend.attention.mla_v1.torch.zeros", wraps=torch.zeros)
     @patch("torch.Tensor.npu", new=lambda self: self, create=True)
     @patch("torch.npu.is_available")
-    def test_build_prefix_no_cache_metadata(self, mock_npu_available, mock_zeros, mock_get_cos_and_sin_mla):
-        mock_npu_available.return_value = False
-        torch.Tensor.pin_memory = lambda x: x  # noqa
-
-        def zeros_override(*args, **kwargs):
-            kwargs.pop("pin_memory", None)
-            return mock_zeros._mock_wraps(*args, **kwargs)
-
-        mock_zeros.side_effect = zeros_override
-        common_attn_metadata = AscendCommonAttentionMetadata(
-            query_start_loc=torch.tensor([0, 3, 7]),
-            query_start_loc_cpu=torch.tensor([0, 3, 7]),
-            seq_lens_cpu=torch.tensor([5, 6]),
-            num_reqs=2,
-            num_actual_tokens=10,
-            max_query_len=5,
-            decode_token_per_req=torch.tensor([1, 1]),
-            block_table_tensor=torch.zeros((10, 10)),
-            slot_mapping=torch.tensor(range(20)),
-            actual_seq_lengths_q=torch.tensor([0, 1]),
-            positions=torch.tensor([10, 10]),
-            attn_state=AscendAttentionState.PrefillNoCache,
-            num_computed_tokens_cpu=None,
-            seq_lens=None,
-            max_seq_len=6,
+    def test_build_prefill_metadata(self, mock_npu_available, mock_zeros, mock_get_cos_and_sin_mla):
+        """build() for PrefillNoCache and ChunkedPrefill carries the common metadata through."""
+        cases = (
+            (
+                "prefix_no_cache",
+                AscendAttentionState.PrefillNoCache,
+                dict(
+                    query_start_loc=torch.tensor([0, 3, 7]),
+                    query_start_loc_cpu=torch.tensor([0, 3, 7]),
+                    seq_lens_cpu=torch.tensor([5, 6]),
+                    num_reqs=2,
+                    num_actual_tokens=10,
+                    max_query_len=5,
+                    decode_token_per_req=torch.tensor([1, 1]),
+                    actual_seq_lengths_q=torch.tensor([0, 1]),
+                    num_prefills=2,
+                    slot_mapping_len=10,
+                ),
+            ),
+            (
+                "chunked_prefix",
+                AscendAttentionState.ChunkedPrefill,
+                dict(
+                    query_start_loc=torch.tensor([0, 2, 5, 9]),
+                    query_start_loc_cpu=torch.tensor([0, 2, 5, 9]),
+                    seq_lens_cpu=torch.tensor([4, 5, 6]),
+                    num_reqs=3,
+                    num_actual_tokens=15,
+                    max_query_len=6,
+                    decode_token_per_req=torch.tensor([1, 1, 1]),
+                    actual_seq_lengths_q=torch.tensor([0, 1, 2]),
+                    num_prefills=3,
+                    slot_mapping_len=15,
+                ),
+            ),
         )
+        for name, attn_state, c in cases:
+            with self.subTest(case=name):
+                mock_npu_available.return_value = False
+                torch.Tensor.pin_memory = lambda x: x  # noqa
 
-        base_inputs = {
-            "num_actual_tokens": 10,
-            "slot_mapping": torch.tensor(range(10)),
-            "query_start_loc": torch.tensor([0, 3, 7]),
-            "seq_lens": torch.tensor([5, 6]),
-            "block_tables": torch.zeros((10, 10)),
-            "num_prefills": 2,
-        }
+                def zeros_override(*args, **kwargs):
+                    kwargs.pop("pin_memory", None)
+                    return mock_zeros._mock_wraps(*args, **kwargs)
 
-        builder = AscendMLAMetadataBuilder(
-            kv_cache_spec=self.kv_cache_spec,
-            layer_names=["layer_0", "layer_1"],
-            vllm_config=self.mock_vllm_config,
-            device=self.mock_device,
-        )
-        mock_get_cos_and_sin_mla.return_value = (torch.tensor(10), torch.Tensor(10))
-        metadata = builder.build(1, common_attn_metadata)
+                mock_zeros.side_effect = zeros_override
+                common_attn_metadata = AscendCommonAttentionMetadata(
+                    query_start_loc=c["query_start_loc"],
+                    query_start_loc_cpu=c["query_start_loc_cpu"],
+                    seq_lens_cpu=c["seq_lens_cpu"],
+                    num_reqs=c["num_reqs"],
+                    num_actual_tokens=c["num_actual_tokens"],
+                    max_query_len=c["max_query_len"],
+                    decode_token_per_req=c["decode_token_per_req"],
+                    block_table_tensor=torch.zeros((10, 10)),
+                    slot_mapping=torch.tensor(range(20)),
+                    actual_seq_lengths_q=c["actual_seq_lengths_q"],
+                    positions=torch.tensor([10, 10]),
+                    attn_state=attn_state,
+                    num_computed_tokens_cpu=None,
+                    seq_lens=None,
+                    max_seq_len=6,
+                )
+                base_inputs = {
+                    "num_actual_tokens": c["num_actual_tokens"],
+                    "slot_mapping": torch.tensor(range(c["slot_mapping_len"])),
+                    "query_start_loc": c["query_start_loc"],
+                    "seq_lens": c["seq_lens_cpu"],
+                    "block_tables": torch.zeros((10, 10)),
+                    "num_prefills": c["num_prefills"],
+                }
 
-        self.assertIsInstance(metadata, AscendMLAMetadata)
-        self.assertEqual(metadata.num_actual_tokens, base_inputs["num_actual_tokens"])
-        self.assertTrue(torch.all(metadata.slot_mapping == base_inputs["slot_mapping"]))
-        self.assertEqual(metadata.head_dim, self.kv_cache_spec.head_size)
+                builder = AscendMLAMetadataBuilder(
+                    kv_cache_spec=self.kv_cache_spec,
+                    layer_names=["layer_0", "layer_1"],
+                    vllm_config=self.mock_vllm_config,
+                    device=self.mock_device,
+                )
+                mock_get_cos_and_sin_mla.return_value = (torch.tensor(10), torch.Tensor(10))
+                metadata = builder.build(1, common_attn_metadata)
 
-    @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
-    @patch("vllm_ascend.attention.mla_v1.torch.zeros", wraps=torch.zeros)
-    @patch("torch.Tensor.npu", new=lambda self: self, create=True)
-    @patch("torch.npu.is_available")
-    def test_build_chunked_prefix_metadata(self, mock_npu_available, mock_zeros, mock_get_cos_and_sin_mla):
-        mock_npu_available.return_value = False
-        torch.Tensor.pin_memory = lambda x: x  # noqa
-
-        def zeros_override(*args, **kwargs):
-            kwargs.pop("pin_memory", None)
-            return mock_zeros._mock_wraps(*args, **kwargs)
-
-        mock_zeros.side_effect = zeros_override
-
-        common_attn_metadata = AscendCommonAttentionMetadata(
-            query_start_loc=torch.tensor([0, 2, 5, 9]),
-            query_start_loc_cpu=torch.tensor([0, 2, 5, 9]),
-            seq_lens_cpu=torch.tensor([4, 5, 6]),
-            num_reqs=3,
-            num_actual_tokens=15,
-            max_query_len=6,
-            decode_token_per_req=torch.tensor([1, 1, 1]),
-            block_table_tensor=torch.zeros((10, 10)),
-            slot_mapping=torch.tensor(range(20)),
-            actual_seq_lengths_q=torch.tensor([0, 1, 2]),
-            positions=torch.tensor([10, 10]),
-            attn_state=AscendAttentionState.ChunkedPrefill,
-            num_computed_tokens_cpu=None,
-            seq_lens=None,
-            max_seq_len=6,
-        )
-
-        base_inputs = {
-            "num_actual_tokens": 15,
-            "slot_mapping": torch.tensor(range(15)),
-            "query_start_loc": torch.tensor([0, 2, 5, 9]),
-            "seq_lens": torch.tensor([4, 5, 6]),
-            "block_tables": torch.zeros((10, 10)),
-            "num_prefills": 3,
-        }
-
-        builder = AscendMLAMetadataBuilder(
-            kv_cache_spec=self.kv_cache_spec,
-            layer_names=["layer_0", "layer_1"],
-            vllm_config=self.mock_vllm_config,
-            device=self.mock_device,
-        )
-        mock_get_cos_and_sin_mla.return_value = (torch.tensor(10), torch.Tensor(10))
-        metadata = builder.build(1, common_attn_metadata)
-
-        self.assertIsInstance(metadata, AscendMLAMetadata)
-        self.assertEqual(metadata.num_actual_tokens, base_inputs["num_actual_tokens"])
-        self.assertTrue(torch.all(metadata.slot_mapping == base_inputs["slot_mapping"]))
-        self.assertEqual(metadata.head_dim, self.kv_cache_spec.head_size)
+                self.assertIsInstance(metadata, AscendMLAMetadata)
+                self.assertEqual(metadata.num_actual_tokens, base_inputs["num_actual_tokens"])
+                self.assertTrue(torch.all(metadata.slot_mapping == base_inputs["slot_mapping"]))
+                self.assertEqual(metadata.head_dim, self.kv_cache_spec.head_size)
 
     @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
     def test_build_decode_only_metadata(self, mock_get_cos_and_sin_mla):
@@ -1496,7 +1477,11 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
                 self.mock_vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
                 builder.pcp_size = pcp_size
                 builder.use_pcp = pcp_size > 1
-                common_attn_metadata.pcp_context = SimpleNamespace() if pcp_size > 1 else None
+                common_attn_metadata.pcp_context = (
+                    SimpleNamespace(global_batch=SimpleNamespace(num_reqs=3, is_prefilling_np=np.ones(3, dtype=bool)))
+                    if pcp_size > 1
+                    else None
+                )
                 common_attn_metadata.slot_mapping = torch.arange(3 * pcp_size)
                 metadata = builder.build(0, common_attn_metadata)
                 expected_decodes = 3 if pcp_size == 1 else 0

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import replace
 from functools import partial
@@ -16,6 +17,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from .expert_offload_config import validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor
 from .expert_weight_transfer import TorchExpertTransfer
+from .lrc_policy import LRCExpertCachePolicy
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExpertPool
@@ -146,7 +148,35 @@ class HostExpertStore:
 class LayerOffloadBinding:
     """Constructed with its target layer; the runner adopts it after loading."""
 
-    def __init__(self, layer, quant_scheme, expert_offload_config):
+    def __init__(
+        self,
+        layer,
+        quant_scheme,
+        expert_offload_config,
+        *,
+        cache_recent_window: int = 32,
+        cache_ema_beta: float = 0.9,
+        cache_recent_weight: float = 1.0,
+        cache_ema_weight: float = 0.5,
+        cache_router_weight: float = 0.3,
+        cache_age_weight: float = 0.01,
+        cache_stats_log_interval: int = 0,
+    ) -> None:
+        if not isinstance(cache_recent_window, int) or cache_recent_window < 1:
+            raise ValueError("cache_recent_window must be a positive integer")
+        if not math.isfinite(cache_ema_beta) or not 0.0 <= cache_ema_beta < 1.0:
+            raise ValueError("cache_ema_beta must be finite and in [0, 1)")
+        for name, value in (
+            ("cache_recent_weight", cache_recent_weight),
+            ("cache_ema_weight", cache_ema_weight),
+            ("cache_router_weight", cache_router_weight),
+            ("cache_age_weight", cache_age_weight),
+        ):
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be finite and >= 0")
+        if not isinstance(cache_stats_log_interval, int) or cache_stats_log_interval < 0:
+            raise ValueError("cache_stats_log_interval must be a non-negative integer")
+
         validate_expert_offload_layer(expert_offload_config, layer.local_num_experts, layer.top_k)
         if layer.moe_config.is_sequence_parallel or layer.moe_config.has_bias:
             raise ValueError(
@@ -165,6 +195,23 @@ class LayerOffloadBinding:
         self.resident: dict[str, torch.Tensor] = {}
         self.mapping: ExpertMapBuffer | None = None
         self.topk_ids_cpu: torch.Tensor
+        self.lrc = LRCExpertCachePolicy(
+            num_layers=1,
+            num_experts=self.num_experts,
+            cache_size=self.num_slots,
+            topk=self.top_k,
+            recent_window=cache_recent_window,
+            ema_beta=cache_ema_beta,
+            recent_weight=cache_recent_weight,
+            ema_weight=cache_ema_weight,
+            router_weight=cache_router_weight,
+            age_weight=cache_age_weight,
+        )
+        self.topk_weights_cpu: torch.Tensor | None = None
+        self.observation_tokens_cpu: torch.Tensor | None = None
+        self.cache_stats_log_interval = cache_stats_log_interval
+        self.cache_calls = self.cache_hits = self.cache_misses = self.cache_fallbacks = 0
+        self.cache_loads = self.cache_h2d_bytes = 0
 
     @property
     def dspark_expert_pool(self) -> DSparkExpertPool | None:
@@ -183,12 +230,19 @@ class LayerOffloadBinding:
         self.topk_ids_cpu = torch.empty(
             self.num_slots, dtype=torch.int32, device="cpu", pin_memory=self.device.type == "npu"
         )
+        self.observation_tokens_cpu = torch.empty(
+            1, dtype=torch.int32, device="cpu", pin_memory=self.device.type == "npu"
+        )
+        if self.lrc.router_weight:
+            self.topk_weights_cpu = torch.empty(
+                self.num_slots, dtype=torch.float32, device="cpu", pin_memory=self.device.type == "npu"
+            )
         # Preserve Parameter objects and their loader metadata.
         for name, tensor in self.resident.items():
             getattr(layer, name).data = tensor
         self.slot_to_expert = tuple(range(self.num_slots))
 
-    def prepare(self, layer, topk_ids, topk_weights):
+    def prepare(self, layer, topk_ids, topk_weights=None):
         # Loading attaches the manager and creates the map before any forward.
         manager = cast(ExpertOffloadManager, self.manager)
         mapping = cast(ExpertMapBuffer, self.mapping)
@@ -202,17 +256,33 @@ class LayerOffloadBinding:
                 topk_weights = topk_weights.masked_fill(padding, 0)
             return (
                 ExpertWeightView(layer, self.resident),
-                self.prepare_graph(topk_ids),
+                self.prepare_graph(topk_ids, topk_weights),
                 topk_weights,
                 manager.get_comm(self, layer.moe_config, self.num_slots),
             )
         if not manager.has_prefill:
             # Only resident selection needs routes on the CPU; prefill loads all experts.
-            selected_expert_ids = set(topk_ids.detach().to(device="cpu", dtype=torch.long).reshape(-1).tolist())
+            ids_cpu = topk_ids.detach().to(device="cpu", dtype=torch.long)
+            selected_expert_ids = set(ids_cpu.reshape(-1).tolist())
+            observed = None
+            num_tokens = manager.num_observed_tokens
+            if num_tokens:
+                scores_cpu = None
+                if self.lrc.router_weight:
+                    if topk_weights is None:
+                        raise ValueError("LRC router hotness requires topk_weights")
+                    scores_cpu = topk_weights.detach().to(device="cpu", dtype=torch.float32)
+                observed = self.lrc.observe(
+                    0,
+                    ids_cpu[:num_tokens].tolist(),
+                    None if scores_cpu is None else scores_cpu[:num_tokens].tolist(),
+                )
             if len(selected_expert_ids) <= self.num_slots:
                 # The blocking route D2H above also fences the previous use of this host map.
                 slot_to_expert, expert_loads = self.plan_expert_loads(selected_expert_ids)
+                previous_residents = self.slot_to_expert
                 self.load_resident(slot_to_expert, expert_loads)
+                self.record_cache_stats(observed, previous_residents, len(expert_loads))
                 return (
                     ExpertWeightView(layer, self.resident),
                     mapping.remap(topk_ids),
@@ -220,8 +290,11 @@ class LayerOffloadBinding:
                     manager.get_comm(self, layer.moe_config, self.num_slots),
                 )
         # Prefill and decode batches exceeding resident capacity use all experts.
+        full_weights, host_loads = manager.full_pool.load_layer(self)
+        if not manager.has_prefill:
+            self.record_cache_stats(observed, self.slot_to_expert, host_loads, full_pool=True)
         return (
-            ExpertWeightView(layer, manager.full_pool.load_layer(self)),
+            ExpertWeightView(layer, full_weights),
             topk_ids,
             topk_weights,
             manager.get_comm(self, layer.moe_config, self.num_experts),
@@ -230,14 +303,45 @@ class LayerOffloadBinding:
     def plan_expert_loads(self, selected_expert_ids: set[int]) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
         slot_to_expert = list(self.slot_to_expert)
         missing_expert_ids = sorted(selected_expert_ids - set(slot_to_expert))
-        # Keep hits and replace unneeded experts in slot order.
-        replaceable_slots = [
-            slot for slot, expert_id in enumerate(slot_to_expert) if expert_id not in selected_expert_ids
-        ]
+        # Keep hits and evict the coldest unneeded resident experts.
+        victims = self.lrc.choose_victims(
+            0, dict(enumerate(slot_to_expert)), selected_expert_ids, len(missing_expert_ids)
+        )
+        expert_to_slot = {expert_id: slot for slot, expert_id in enumerate(slot_to_expert)}
+        replaceable_slots = [expert_to_slot[expert_id] for expert_id in victims]
+        if len(missing_expert_ids) > len(replaceable_slots):
+            raise ValueError("selected experts exceed resident slot capacity")
         expert_loads = tuple(zip(missing_expert_ids, replaceable_slots))
         for expert_id, slot in expert_loads:
             slot_to_expert[slot] = expert_id
         return tuple(slot_to_expert), expert_loads
+
+    def record_cache_stats(self, observed, previous_residents, loads: int, *, full_pool: bool = False) -> None:
+        """Count unique actual experts; full-pool calls have separate accounting."""
+        if observed is None or self.cache_stats_log_interval == 0:
+            return
+        self.cache_calls += 1
+        if full_pool:
+            self.cache_fallbacks += 1
+        else:
+            hits = len(observed.intersection(previous_residents))
+            self.cache_hits += hits
+            self.cache_misses += len(observed) - hits
+        self.cache_loads += loads
+        self.cache_h2d_bytes += loads * sum(item.expert_bytes for item in self.host_store.prepared.values())
+        if self.cache_calls % self.cache_stats_log_interval == 0:
+            logger.info(
+                "[EXPERT-OFFLOAD-CACHE] layer=%s policy=lrc calls=%d policy_step=%d "
+                "hits=%d misses=%d fallback_calls=%d loads=%d h2d_bytes=%d",
+                self.layer_name,
+                self.cache_calls,
+                self.lrc.layer_step(0),
+                self.cache_hits,
+                self.cache_misses,
+                self.cache_fallbacks,
+                self.cache_loads,
+                self.cache_h2d_bytes,
+            )
 
     def load_resident(self, slot_to_expert, expert_loads) -> None:
         """Update slots and their map after every weight/scale copy completes."""
@@ -250,22 +354,49 @@ class LayerOffloadBinding:
         try:
             manager = cast(ExpertOffloadManager, self.manager)
             # Each graph supplies its own fixed length; unused tail entries are stale.
-            selected_expert_ids = set(self.topk_ids_cpu[:num_topk_ids].tolist())
+            ids_cpu = self.topk_ids_cpu[:num_topk_ids]
+            selected_expert_ids = set(ids_cpu.tolist())
+            observed = None
+            assert self.observation_tokens_cpu is not None
+            # This is a stream-ordered D2H snapshot, never a mutable next-batch scalar.
+            num_tokens = int(self.observation_tokens_cpu[0])
+            if num_tokens:
+                scores_cpu = (
+                    self.topk_weights_cpu[:num_topk_ids].reshape(-1, self.top_k)
+                    if self.topk_weights_cpu is not None
+                    else None
+                )
+                observed = self.lrc.observe(
+                    0,
+                    ids_cpu.reshape(-1, self.top_k)[:num_tokens].tolist(),
+                    None if scores_cpu is None else scores_cpu[:num_tokens].tolist(),
+                )
             slot_to_expert, expert_loads = self.plan_expert_loads(selected_expert_ids)
+            previous_residents = self.slot_to_expert
             # Report threads have their own current device/stream state.
             torch.npu.set_device(self.device)
             with torch.npu.stream(manager.graph_load_stream):
                 self.load_resident(slot_to_expert, expert_loads)
+            self.record_cache_stats(observed, previous_residents, len(expert_loads))
         except Exception:
             # torch_npu reports and clears callback exceptions. Do not let the
             # graph continue with partially overwritten weights and an old map.
             logger.exception("Expert offload graph callback failed for %s; terminating worker", self.layer_name)
             os._exit(1)
 
-    def prepare_graph(self, topk_ids):
+    def prepare_graph(self, topk_ids, topk_weights=None):
         num_topk_ids = topk_ids.numel()
         # Convert on the device so D2H writes directly into pinned storage.
         self.topk_ids_cpu[:num_topk_ids].copy_(topk_ids.reshape(-1).to(self.topk_ids_cpu.dtype), non_blocking=True)
+        assert self.observation_tokens_cpu is not None
+        assert self.manager is not None
+        assert self.manager.observation_tokens is not None
+        if self.topk_weights_cpu is not None:
+            if topk_weights is None:
+                raise ValueError("LRC router hotness requires topk_weights")
+            self.topk_weights_cpu[:num_topk_ids].copy_(topk_weights.reshape(-1).to(torch.float32), non_blocking=True)
+        # Replay copies the metadata written for this batch on the execution stream.
+        self.observation_tokens_cpu.copy_(self.manager.observation_tokens, non_blocking=True)
         torch.npu._launch_host_func(torch.npu.current_stream(self.device), self.update_graph, num_topk_ids)
         return cast(ExpertMapBuffer, self.mapping).remap(topk_ids)
 
@@ -338,7 +469,8 @@ class FullExpertPool:
             self.load_stream.synchronize()
             self.inflight = False
 
-    def load_layer(self, binding):
+    def load_layer(self, binding) -> tuple[dict[str, torch.Tensor], int]:
+        """Return full weights and the host expert loads submitted for this layer."""
         if binding.device.type == "npu":
             # Join graph callbacks before reading their resident bytes and slot map.
             if binding.manager.graph_streams and self.graph_residency_pending:
@@ -353,7 +485,7 @@ class FullExpertPool:
 
         index = self.bindings.index(binding)
         slot = index % len(self.buffers)
-        self._load(binding, slot)
+        host_loads = self._load(binding, slot)
         following = index + 1
         if self.load_stream is not None and self.has_prefill and following < len(self.bindings):
             # Snapshot past computation before the caller submits this layer's
@@ -362,11 +494,11 @@ class FullExpertPool:
                 self.load_stream.wait_stream(self.compute_stream)
                 self.inflight = True
                 self._load(self.bindings[following], 1 - slot, stream=self.load_stream)
-        return self.buffers[slot]
+        return self.buffers[slot], host_loads
 
-    def _load(self, binding, slot, *, stream=None):
+    def _load(self, binding, slot, *, stream=None) -> int:
         if self.owners[slot] is binding:
-            return
+            return 0
         resident_ids = set(binding.slot_to_expert)
         host_loads = tuple(
             (expert_id, expert_id) for expert_id in range(binding.num_experts) if expert_id not in resident_ids
@@ -384,6 +516,7 @@ class FullExpertPool:
             stream=stream,
         )
         self.owners[slot] = binding
+        return len(host_loads)
 
 
 class ExpertOffloadManager:
@@ -395,7 +528,10 @@ class ExpertOffloadManager:
         self.full_pool = FullExpertPool()
         self.comm_methods = {}
         self.verify_graph_eligible = True
-        self.graph_load_stream = None
+        self.has_prefill = True
+        self.num_observed_tokens: int = 0
+        self.observation_tokens: torch.Tensor | None = None
+        self.graph_load_stream: torch.npu.Stream | None = None
         self.graph_streams = set()
 
     @property
@@ -538,9 +674,16 @@ class ExpertOffloadManager:
         return replay_fn(*args, **kwargs)
 
     def capture(self, capture_fn, *args, **kwargs):
-        self.has_prefill = False
+        self.prepare_cache_observation(0, has_prefill=False)
         self.full_pool.graph_residency_pending = True
         return capture_fn(*args, **kwargs)
+
+    def prepare_cache_observation(self, num_observed_tokens: int, *, has_prefill: bool) -> None:
+        self.has_prefill = has_prefill
+        self.num_observed_tokens = num_observed_tokens
+        if self.observation_tokens is not None:
+            # Device fill is stream ordered and does not reuse asynchronous host inputs.
+            self.observation_tokens.fill_(num_observed_tokens)
 
     def initialize(self, model) -> None:
         self.bindings = {
@@ -553,6 +696,8 @@ class ExpertOffloadManager:
         for binding in self.bindings.values():
             binding.manager = self
         self.full_pool.allocate(self.bindings.values())
+        device = next(iter(self.bindings.values())).device
+        self.observation_tokens = torch.zeros(1, dtype=torch.int32, device=device)
 
     def initialize_dspark_expert_pool(self, runner: NPUModelRunner) -> None:
         """Allocate one optional pool inside the offload loading-memory window."""

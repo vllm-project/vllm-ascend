@@ -1,19 +1,25 @@
 import unittest
 from contextlib import AbstractContextManager
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.models.utils import sequence_parallel_chunk_impl
 
+from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.device.hardware_profile import HardwareCapability
+from vllm_ascend.ops.fused_moe import prepare_finalize as pf
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
     _MC2_RUNNER_PADDING_MASK_KEY,
     PrepareAndFinalizeWithAll2All,
     PrepareAndFinalizeWithAllGather,
     PrepareAndFinalizeWithMC2,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 class TestPrepareAndFinalize(unittest.TestCase):
@@ -256,6 +262,37 @@ class TestPrepareAndFinalize(unittest.TestCase):
 
     @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_world_size", return_value=1)
     @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_rank", return_value=0)
+    def test_mc2_skips_runner_padding_mask_for_a5_megamoe(self, mock_tp_rank, mock_tp_size):
+        # A5 (CANN_MEGAMOE_MXFP) MegaMoe takes x_active_mask=None, so the
+        # masked tensor would be computed only for the operator call to drop
+        # it. Every other combination still consumes the mask.
+        is_padding = torch.tensor([False, True, True])
+        context = self._runner_padding_context(torch.tensor([True, True, True, False]), 4, is_padding)
+        cases = {
+            # (moe_comm_type, use_mega_moe, a5, expected mask, cache written)
+            "a5_megamoe": (MoECommType.FUSED_MC2, True, True, [True, True, True, False], False),
+            "a3_megamoe": (MoECommType.FUSED_MC2, True, False, [True, False, False, False], True),
+            "plain_fused_mc2": (MoECommType.FUSED_MC2, False, True, [True, False, False, False], True),
+            "mc2": (MoECommType.MC2, True, True, [True, False, False, False], True),
+        }
+        for name, (comm_type, use_mega_moe, is_a5, expected, cache_written) in cases.items():
+            with (
+                self.subTest(case=name),
+                patch(
+                    "vllm_ascend.ops.fused_moe.prepare_finalize.get_current_hardware_profile",
+                    return_value=SimpleNamespace(
+                        supports=lambda capability, a5=is_a5: a5 and capability is HardwareCapability.CANN_MEGAMOE_MXFP
+                    ),
+                ),
+            ):
+                context.additional_kwargs.update(moe_comm_type=comm_type, use_mega_moe=use_mega_moe)
+                context.additional_kwargs.pop(_MC2_RUNNER_PADDING_MASK_KEY, None)
+                prepared = PrepareAndFinalizeWithMC2(self.moe_config).prepare(torch.randn(3, 8), torch.randn(3, 2))
+                self.assertEqual(prepared.mc2_mask.tolist(), expected)
+                self.assertEqual(_MC2_RUNNER_PADDING_MASK_KEY in context.additional_kwargs, cache_written)
+
+    @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_world_size", return_value=1)
+    @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_rank", return_value=0)
     def test_all2all_prepare_finalize(self, mock_tp_rank, mock_tp_size):
         layer = PrepareAndFinalizeWithAll2All(self.moe_config)
         hidden_states = torch.randn(3, 8)
@@ -385,6 +422,59 @@ class TestPrepareAndFinalize(unittest.TestCase):
                 self.assertEqual(mock_pcp_group.reduce_scatter.call_count, 1 if pcp_size > 1 else 0)
 
 
+@pytest.mark.parametrize("local_rows,stride", [(4, 4), (2, 4), (0, 4)])
+def test_flat_ep_uses_single_ep_collective(monkeypatch, local_rows, stride):
+    hidden = torch.arange(local_rows * 4, dtype=torch.float32).reshape(local_rows, 4)
+    logits = torch.arange(local_rows * 2, dtype=torch.float32).reshape(local_rows, 2)
+    ids = torch.arange(local_rows, dtype=torch.int32)
+    group = MagicMock()
+    group.all_gather.side_effect = lambda x, dim=0: torch.cat([x] * 8, dim=dim)
+    group.reduce_scatter.side_effect = lambda x, dim=0: (x * 2).chunk(8, dim=dim)[0]
+    monkeypatch.setattr(pf, "get_dynamic_mx_quant_scale_alg", lambda: 0)
+    monkeypatch.setattr(pf, "get_ep_group", lambda: group)
+    monkeypatch.setattr(pf, "get_pcp_group", lambda: pytest.fail("flat EP must not use PCP group"))
+    monkeypatch.setattr(pf, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=stride, max_tokens_across_pcp=0))
+    layer = PrepareAndFinalizeWithAllGather(
+        SimpleNamespace(is_sequence_parallel=False, tp_size=1, dp_size=2, pcp_size=4, ep_size=8)
+    )
+    prepared = layer.prepare(hidden, logits)
+    assert layer.flat_ep and prepared.hidden_states.shape == (stride * 8, 4)
+    assert layer.all_gather_input_ids(ids).shape == (stride * 8,)
+    torch.testing.assert_close(layer.finalize(prepared.hidden_states, False), hidden * 2)
+    group.reduce_scatter.assert_called_once()
+
+
+@pytest.mark.parametrize("local_rows,stride", [(4, 4), (3, 4), (0, 4)])
+def test_prepare_owner_routes_packs_quantized_hidden_and_routes(monkeypatch, local_rows, stride):
+    hidden = torch.arange(local_rows * 8, dtype=torch.bfloat16).reshape(local_rows, 8)
+    weights = torch.arange(stride * 6, dtype=torch.float32).reshape(stride, 6) / 100
+    ids = torch.tensor([[0, 1, 383, 2**24 - 1, -1, 7]], dtype=torch.int32).repeat(stride, 1)
+    quantized = torch.arange(stride * 8, dtype=torch.int8).reshape(stride, 8)
+    scales = torch.arange(stride, dtype=torch.float32) + 1
+    calls = []
+
+    def quantize(value, indices, **kwargs):
+        assert torch.equal(value, torch.nn.functional.pad(hidden, (0, 0, 0, stride - local_rows)))
+        assert torch.equal(indices, torch.zeros(stride, 1, dtype=torch.int32))
+        assert kwargs["expert_num"] == 1 and kwargs["quant_mode"] == 1
+        return quantized, None, None, scales
+
+    def gather(tensor, dim):
+        calls.append(tensor)
+        return torch.cat([tensor] * 8, dim=dim)
+
+    monkeypatch.setattr(pf.torch_npu, "npu_moe_init_routing_v2", quantize)
+    monkeypatch.setattr(pf, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=stride))
+    monkeypatch.setattr(pf, "get_ep_group", lambda: SimpleNamespace(all_gather=gather))
+    method = PrepareAndFinalizeWithAllGather.__new__(PrepareAndFinalizeWithAllGather)
+    gathered_hidden, topk_weights, topk_ids, pertoken_scale = method.prepare_owner_routes(hidden, weights, ids)
+    assert method.flat_ep and method.num_tokens == local_rows and len(calls) == 2
+    assert torch.equal(gathered_hidden, torch.cat([quantized] * 8))
+    assert torch.equal(topk_weights, torch.cat([weights] * 8))
+    assert torch.equal(topk_ids, torch.cat([ids] * 8))
+    assert torch.equal(pertoken_scale, scales.repeat(8))
+
+
 class TestSequenceParallelPCP(unittest.TestCase):
     def test_ep_path_gathers_inputs_once_without_dp_pcp_collectives(self):
         config = MagicMock()
@@ -423,3 +513,32 @@ class TestSequenceParallelPCP(unittest.TestCase):
             reduce.assert_called_once_with(gathered_inputs)
             config.dp_group.all_gather.assert_not_called()
             pcp_group.assert_not_called()
+
+
+@pytest.mark.parametrize("quant_type", [QuantType.W8A8, QuantType.W8A8MXFP])
+def test_flat_eligible_8bit_preserves_pcp_prequantization(monkeypatch, quant_type):
+    monkeypatch.setattr(pf, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=3, max_tokens_across_pcp=6))
+    monkeypatch.setattr(pf, "get_dynamic_mx_quant_scale_alg", lambda: 0)
+    dp = SimpleNamespace(all_gather=lambda x, dim: torch.cat([x] * 2, dim=dim))
+    pcp_inputs = []
+
+    def gather(x, dim):
+        pcp_inputs.append(x)
+        return torch.cat([x] * 4, dim=dim)
+
+    monkeypatch.setattr(pf, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
+    monkeypatch.setattr(pf, "get_ep_group", lambda: pytest.fail("8-bit path must retain prequantization"))
+    dtype = torch.int8 if quant_type == QuantType.W8A8 else torch.float8_e4m3fn
+    quantize = MagicMock(side_effect=lambda x, **kwargs: (x.to(dtype), torch.ones(x.shape[0], 1)))
+    monkeypatch.setattr(pf.torch_npu, "npu_dynamic_quant", quantize)
+    monkeypatch.setattr(pf.torch_npu, "npu_dynamic_mx_quant", quantize)
+    config = SimpleNamespace(tp_size=1, dp_size=2, pcp_size=4, ep_size=8, dp_group=dp, is_sequence_parallel=False)
+    prepare = PrepareAndFinalizeWithAllGather(config)
+    assert prepare.can_use_flat_ep()
+    output = prepare.prepare(torch.ones(3, 64, dtype=torch.bfloat16), torch.zeros(3, 8), quant_type=quant_type)
+    quantize.assert_called_once()
+    assert not prepare.flat_ep
+    assert pcp_inputs[0].dtype == output.hidden_states.dtype == dtype
+    assert output.hidden_states.shape == (24, 64)
+    assert output.pertoken_scale.shape == (24, 1)
+    assert len(pcp_inputs) == 3

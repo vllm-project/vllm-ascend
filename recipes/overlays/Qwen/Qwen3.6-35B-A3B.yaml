@@ -1,6 +1,8 @@
 # Source: https://github.com/vllm-project/vllm/blob/52a65d7b19e9e3ad86bf1e3b6954e4e11eeec7da/recipes/models/Qwen/Qwen3.6-35B-A3B.yaml
 # Extracted with vllm-project/recipes@b08ad73889f9e33319d8ac9c887dec6a0975c55d.
 meta:
+  default_variant:
+    ascend_910b: ascend_w8a8_a2
   date_updated: 2026-11-20
   hardware:
     ascend_910b: verified
@@ -68,6 +70,7 @@ variants:
           VLLM_USE_MODELSCOPE: 'True'
 
   ascend_w8a8_a2:
+    hub: modelscope
     model_id: Eco-Tech/Qwen3.6-35B-A3B-w8a8
     precision: int8
     label: W8A8 (Ascend A2)
@@ -104,7 +107,6 @@ variants:
       - '--additional-config'
       - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true}'
     extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
       VLLM_USE_V2_MODEL_RUNNER: '1'
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
       HCCL_BUFFSIZE: '1024'
@@ -121,6 +123,7 @@ variants:
         docker_serve_command: "vllm serve"
 
   ascend_w8a8_a3:
+    hub: modelscope
     model_id: Eco-Tech/Qwen3.6-35B-A3B-w8a8
     precision: int8
     label: W8A8 (Ascend A3)
@@ -157,7 +160,6 @@ variants:
       - '--additional-config'
       - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true}'
     extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
       VLLM_USE_V2_MODEL_RUNNER: '1'
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
       HCCL_BUFFSIZE: '1024'
@@ -173,6 +175,7 @@ variants:
         docker_serve_command: "vllm serve"
 
   ascend_w8a8_mxfp8_a5:
+    hub: modelscope
     model_id: Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8
     precision: mxfp8
     label: W8A8 MXFP8
@@ -207,7 +210,6 @@ variants:
       - '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}'
       - '--enable-prefix-caching'
     extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
       VLLM_USE_V2_MODEL_RUNNER: '1'
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True

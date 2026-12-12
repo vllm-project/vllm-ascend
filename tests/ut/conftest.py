@@ -52,6 +52,9 @@ if not _npu_available:
     torch_npu.npu = MagicMock()  # type: ignore[attr-defined]
     torch_npu.npu_fusion_attention = MagicMock()  # type: ignore[attr-defined]
     torch_npu.npu_format_cast = MagicMock(side_effect=lambda weight, fmt, **kwargs: weight)  # type: ignore[attr-defined]
+    torch_npu.npu_top_k_top_p = MagicMock()  # type: ignore[attr-defined]
+    # Plain tensors report ACL_FORMAT_FRACTAL_ND.
+    torch_npu.get_npu_format = MagicMock(return_value=2)  # type: ignore[attr-defined]
     torch_npu._C = MagicMock()  # type: ignore[attr-defined]
     torch_npu._C._NPUTaskGroupHandle = MagicMock
     # Note: Assign missing attributes with values from real scenarios
@@ -285,6 +288,16 @@ if not _npu_available:
     torch.npu.current_device = MagicMock(return_value="cpu")
     torch.npu.is_current_stream_capturing = MagicMock(return_value=False)
     sys.modules["torch.npu"] = torch.npu
+
+    # adapt_patch() skips worker.patch_triton when vllm.triton_utils
+    # resolves Triton to TritonPlaceholder (x86 cpu-ut: triton-ascend is
+    # installed but triton.backends fails to import), and the placeholder
+    # ships cdiv without the next_power_of_2 that the host-side launch math
+    # in ops/triton/dcp reads. The retired gumbel-patch test imported
+    # patch_triton as a side effect and xdist's full-suite collection
+    # carried that import into every worker; keep the helper present
+    # explicitly in cpu UT processes.
+    import vllm_ascend.patch.worker.patch_triton  # noqa: F401
 
 # Clean up any stale mock modules that may have been installed by
 # other test files (e.g., ascend_store/_mock_deps.py) which replace

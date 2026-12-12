@@ -21,6 +21,7 @@ def test_align_indices_follow_sequence_position_and_refresh_each_step(monkeypatc
     builder.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=True, mamba_cache_mode="align", use_replayssm=False),
         num_speculative_tokens=1,
+        num_spec_tokens_for_verification=1,
     )
     builder.use_full_cuda_graph = graph_mode
     builder.kv_cache_spec = LegacyMambaSpec(

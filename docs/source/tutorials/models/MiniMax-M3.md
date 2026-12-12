@@ -29,13 +29,13 @@ Refer to the [Feature Guide](../../user_guide/feature_guide/index.md) for featur
 | `MiniMax-M3` (BF16) | 2 Atlas 800I A3 nodes (64GB × 16 per node) | [Hugging Face](https://huggingface.co/MiniMaxAI/MiniMax-M3) \| [ModelScope](https://www.modelscope.cn/collections/MiniMax/MiniMax-M3) | / |
 | `MiniMax-M3-w8a8` (W8A8) | 1 Atlas 800I A3 node (64GB × 16) or 1 Atlas 800 A2 node (64GB × 8) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3-w8a8-0626) | / |
 | `MiniMax-M3-MXFP8` (MXFP8) | 1 950DT node (96GB × 8) | [ModelScope](https://www.modelscope.cn/models/MiniMax/MiniMax-M3-MXFP8) | Supports a W8A8C8 configuration: C8 is dynamic KV-cache quantization. Set `--kv-cache-dtype fp8` in the serving command to enable FP8 KV cache. |
-| `MiniMax-M3-EAGLE3-GQA` | / | [ModelScope](https://www.modelscope.cn/models/Inferact/MiniMax-M3-EAGLE3-GQA) | Draft model for EAGLE3 speculative decoding; uses Grouped Query Attention (GQA). |
+| `MiniMax-M3-DSpark` | / | [Hugging Face](https://huggingface.co/nvidia/MiniMax-M3-DSpark) | Standalone DSpark draft model for MiniMax-M3 (`Qwen3DSparkModel`). |
 
-> The W8A8, MXFP8, and EAGLE3 weights above are Ascend-adapted releases published on ModelScope only; no Hugging Face mirror is provided for them.
+> The W8A8 and MXFP8 weights above are Ascend-adapted releases published on ModelScope only; no Hugging Face mirror is provided for them.
 
 It is recommended to place the model weight in a shared cache directory.
 
-Record the downloaded model directories for use in the deployment commands. Set `WEIGHT_PATH` (or `MODEL_PATH` in the PD templates) to the target-weight directory, for example `/models/MiniMax-M3-w8a8`, and `EAGLE3_WEIGHT_PATH` to the downloaded EAGLE3 draft directory when speculative decoding is enabled. Replace the weight-path placeholders below with these actual paths and ensure they are accessible inside the container. `LOG_PATH` is a writable log-file path; the single-node examples use files in the current directory.
+Record the downloaded model directories for use in the deployment commands. Set `WEIGHT_PATH` (or `MODEL_PATH` in the PD templates) to the target-weight directory, for example `/models/MiniMax-M3-w8a8`, and `DSPARK_WEIGHT_PATH` to the downloaded DSpark draft directory when speculative decoding is enabled. Replace the weight-path placeholders below with these actual paths and ensure they are accessible inside the container. `LOG_PATH` is a writable log-file path; the single-node examples use files in the current directory.
 
 ### 3.2 Verify Multi-node Communication (Optional)
 
@@ -46,6 +46,8 @@ For multi-node deployment, verify the communication environment by following [Ve
 ### 4.1 Docker Image Installation
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
 You can use the official all-in-one Docker image. For the available image tags and published versions, refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image).
 
@@ -154,7 +156,7 @@ Start the online serving service with the deployment commands in the following s
 
 For descriptions of the standard `vllm serve` arguments used in the deployment examples, refer to the [vLLM Serving Arguments documentation](https://docs.vllm.ai/en/latest/cli/serve/#arguments). For Ascend-specific options passed through `--additional-config`, refer to [Additional Configuration](../../user_guide/configuration/additional_config.md). For Ascend-specific environment variables, refer to [Environment Variables](../../user_guide/configuration/env_vars.md).
 
-The `--speculative-config` examples use single-quoted JSON. The `'"${EAGLE3_WEIGHT_PATH}"'` segment expands the draft-weight path within that JSON.
+The `--speculative-config` examples use single-quoted JSON. The `'"${DSPARK_WEIGHT_PATH}"'` segment expands the draft-weight path within that JSON.
 
 ### 5.1 Single-Node Online Deployment
 
@@ -212,11 +214,12 @@ Single-node deployment completes both Prefill and Decode within the same node. T
 
     ```bash
     WEIGHT_PATH="<MINIMAX_M3_W8A8_PATH>"
-    EAGLE3_WEIGHT_PATH="<MINIMAX_M3_EAGLE3_GQA_PATH>"
+    DSPARK_WEIGHT_PATH="<MINIMAX_M3_DSPARK_PATH>"
     LOG_PATH="./minimax-m3-w8a8.log"
 
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=256
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     vllm serve "${WEIGHT_PATH}" \
@@ -227,6 +230,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
       --trust-remote-code \
       --quantization ascend \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --tensor-parallel-size 4 \
       --data-parallel-size 4 \
       --api-server-count 1 \
@@ -240,7 +244,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
       --limit-mm-per-prompt '{"image":1,"video":0}' \
       --enable-chunked-prefill \
       --enable-prefix-caching \
-      --speculative-config '{"model":"'"${EAGLE3_WEIGHT_PATH}"'", "method":"eagle3", "num_speculative_tokens":3}' \
+      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
       --additional-config '{
           "enable_cpu_binding": true,
           "enable_flashcomm1": true,
@@ -257,7 +261,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
 
     ```bash
     WEIGHT_PATH="<MINIMAX_M3_MXFP8_PATH>"
-    EAGLE3_WEIGHT_PATH="<MINIMAX_M3_EAGLE3_GQA_PATH>"
+    DSPARK_WEIGHT_PATH="<MINIMAX_M3_DSPARK_PATH>"
     LOG_PATH="./minimax-m3-mxfp8.log"
 
     export VLLM_USE_V2_MODEL_RUNNER=1
@@ -278,6 +282,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
       --dtype bfloat16 \
       --quantization mxfp8 \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --max-num-batched-tokens 16384 \
       --kv-cache-dtype fp8 \
       --max-num-seqs 500 \
@@ -288,7 +293,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
       --limit-mm-per-prompt '{"image":1,"video":0}' \
       --gpu-memory-utilization 0.92 \
       --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_qknorm_rope":false,"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true,"enable_flashcomm1":true}' \
-      --speculative-config '{"model":"'"${EAGLE3_WEIGHT_PATH}"'", "method":"eagle3", "num_speculative_tokens":3, "kv_cache_dtype":"bfloat16"}' \
+      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "kv_cache_dtype":"bfloat16", "enforce_eager":true}' \
       --safetensors-load-strategy prefetch > "${LOG_PATH}" 2>&1 &
     ```
 
@@ -298,7 +303,9 @@ Text requests do not require `--limit-mm-per-prompt`, but omitting this flag doe
 
 ### 5.2 Multi-Node Deployment
 
-Deploying the BF16 model on Ascend A2 servers requires at least two nodes. Multi-node deployment on A3 servers without prefill–decode disaggregation is not recommended. Update `WEIGHT_PATH`, `EAGLE3_WEIGHT_PATH`, and `LOG_PATH` as described in Section 3.1.
+Deploying the BF16 model on Ascend A2 servers requires at least two nodes. Multi-node deployment on A3 servers without prefill–decode disaggregation is not recommended. Update `WEIGHT_PATH`, `DSPARK_WEIGHT_PATH`, and `LOG_PATH` as described in Section 3.1.
+
+Both examples set `HCCL_BUFFSIZE=1024` to use a 1024 MB buffer for expert-parallel communication. They pass `--disable-hybrid-kv-cache-manager` to use non-hybrid KV cache allocation for the 133,000-token context. See [Section 9.2.2](#922-workload-specific-tuning) for buffer tuning.
 
 Before running either node's deployment command, define the following variables in its container shell. Use the same `NODE0_IP` and `NODE1_IP` values on both nodes, set to their reachable communication IPs. Set `NETWORK_INTERFACE` to the current node's communication NIC name (for example, `eth0`); HCCL and Gloo use it directly. The commands below derive `local_ip` and `node0_ip` from these variables.
 
@@ -319,6 +326,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_IF_IP=$local_ip
     export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=1024
     export HCCL_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export GLOO_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -330,6 +338,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --served-model-name minimax-m3 \
       --trust-remote-code \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --tensor-parallel-size 8 \
       --enable-expert-parallel \
       --max-num-seqs 32 \
@@ -341,7 +350,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --gpu-memory-utilization 0.92 \
       --reasoning-parser minimax_m3 \
       --limit-mm-per-prompt '{"image":1,"video":0}' \
-      --speculative-config '{"model":"'"${EAGLE3_WEIGHT_PATH}"'", "method":"eagle3", "num_speculative_tokens":3}' \
+      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
       --enable-chunked-prefill \
       --enable-prefix-caching \
       --additional-config '{"enable_cpu_binding":true, "ascend_compilation_config":{"fuse_norm_quant":false}, "enable_shared_expert_dp":true,"multistream_overlap_shared_expert": true, "weight_nz_mode": 2,"enable_flashcomm1":true}' > ${LOG_PATH} 2>&1 &
@@ -356,6 +365,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_IF_IP=$local_ip
     export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=1024
     export HCCL_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export GLOO_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -368,6 +378,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --trust-remote-code \
       --headless \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --tensor-parallel-size 8 \
       --enable-expert-parallel \
       --max-num-seqs 32 \
@@ -379,7 +390,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --gpu-memory-utilization 0.92 \
       --reasoning-parser minimax_m3 \
       --limit-mm-per-prompt '{"image":1,"video":0}' \
-      --speculative-config '{"model":"'"${EAGLE3_WEIGHT_PATH}"'", "method":"eagle3", "num_speculative_tokens":3}' \
+      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
       --enable-chunked-prefill \
       --enable-prefix-caching \
       --additional-config '{"enable_cpu_binding":true, "ascend_compilation_config":{"fuse_norm_quant":false}, "enable_shared_expert_dp":true,"multistream_overlap_shared_expert": true, "weight_nz_mode": 2,"enable_flashcomm1":true}' > ${LOG_PATH} 2>&1 &
@@ -396,6 +407,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_IF_IP=$local_ip
     export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=1024
     export HCCL_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export GLOO_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -408,6 +420,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --trust-remote-code \
       --quantization ascend \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --tensor-parallel-size 4 \
       --enable-expert-parallel \
       --max-num-seqs 32 \
@@ -419,7 +432,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --gpu-memory-utilization 0.92 \
       --reasoning-parser minimax_m3 \
       --limit-mm-per-prompt '{"image":1,"video":0}' \
-      --speculative-config '{"model":"'"${EAGLE3_WEIGHT_PATH}"'", "method":"eagle3", "num_speculative_tokens":3}' \
+      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
       --enable-chunked-prefill \
       --enable-prefix-caching \
       --additional-config '{"enable_cpu_binding":true, "ascend_compilation_config":{"fuse_norm_quant":false}, "enable_shared_expert_dp":true,"multistream_overlap_shared_expert": true, "weight_nz_mode": 2,"enable_flashcomm1":true}' > ${LOG_PATH} 2>&1 &
@@ -434,6 +447,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
     export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_IF_IP=$local_ip
     export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=1024
     export HCCL_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export GLOO_SOCKET_IFNAME="${NETWORK_INTERFACE}"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -447,6 +461,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --quantization ascend \
       --headless \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --tensor-parallel-size 4 \
       --enable-expert-parallel \
       --max-num-seqs 32 \
@@ -458,7 +473,7 @@ export NETWORK_INTERFACE="<CURRENT_NODE_NIC>"
       --gpu-memory-utilization 0.92 \
       --reasoning-parser minimax_m3 \
       --limit-mm-per-prompt '{"image":1,"video":0}' \
-      --speculative-config '{"model":"'"${EAGLE3_WEIGHT_PATH}"'", "method":"eagle3", "num_speculative_tokens":3}' \
+      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
       --enable-chunked-prefill \
       --enable-prefix-caching \
       --additional-config '{"enable_cpu_binding":true, "ascend_compilation_config":{"fuse_norm_quant":false}, "enable_shared_expert_dp":true,"multistream_overlap_shared_expert": true, "weight_nz_mode": 2,"enable_flashcomm1":true}' > ${LOG_PATH} 2>&1 &
@@ -611,7 +626,7 @@ The templates use named environment variables instead of positional shell argume
 | -------- | ------- | ------------- |
 | `LOCAL_IP` | Current node's communication IP | Fill in `<CURRENT_NODE_IP>` separately on each node. |
 | `NIC_NAME` | NIC associated with `LOCAL_IP` | Fill in `<CURRENT_NODE_NIC>`. |
-| `MODEL_PATH` / `EAGLE3_WEIGHT_PATH` | Target / draft weight directories | Use the same mounted paths on every node. |
+| `MODEL_PATH` / `DSPARK_WEIGHT_PATH` | Target / draft weight directories | Use the same mounted paths on every node. |
 | `DP_SIZE` / `TP_SIZE` / `PP_SIZE` | Global DP size / TP and PP size within one rank | Numeric values are exported in each launch command below. |
 | `LOCAL_DP_SIZE` | Number of engines on the current node | Passed to the launcher as `--dp-size-local`. |
 | `DP_RANK_START` | First global DP rank on this node | Passed as `--dp-rank-start`; differs between the two Decode nodes. |
@@ -645,7 +660,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
 
 === "A3 series (W8A8)"
 
-    Prefill-Decode disaggregation can be deployed on 3 Atlas 800I A3 (64GB × 16) for `MiniMax-M3-w8a8` (W8A8) with `MiniMax-M3-EAGLE3-GQA`.
+    Prefill-Decode disaggregation can be deployed on 3 Atlas 800I A3 (64GB × 16) for `MiniMax-M3-w8a8` (W8A8) with `MiniMax-M3-DSpark`.
 
 
     **1. Prefill node**
@@ -657,7 +672,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
     export LOCAL_IP="${LOCAL_IP:-<CURRENT_NODE_IP>}"
     export NIC_NAME="${NIC_NAME:-<CURRENT_NODE_NIC>}"
     export MODEL_PATH="${MODEL_PATH:-<MINIMAX_M3_W8A8_PATH>}"
-    export EAGLE3_WEIGHT_PATH="${EAGLE3_WEIGHT_PATH:-<MINIMAX_M3_EAGLE3_GQA_PATH>}"
+    export DSPARK_WEIGHT_PATH="${DSPARK_WEIGHT_PATH:-<MINIMAX_M3_DSPARK_PATH>}"
 
     # Role defaults; the launcher overrides these for each engine.
     export DP_SIZE=${DP_SIZE:-1}
@@ -709,13 +724,14 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --max-num-batched-tokens 8192 \
         --enable-chunked-prefill \
         --enable-prefix-caching \
+        --disable-hybrid-kv-cache-manager \
         --trust-remote-code \
         --quantization ascend \
         --gpu-memory-utilization 0.92 \
         --limit-mm-per-prompt '{"image":1,"video":0}' \
         --reasoning-parser minimax_m3 \
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"weight_nz_mode":2,"enable_shared_expert_dp":true,"enable_flashcomm1":true}' \
-        --speculative-config '{"model":"'"${EAGLE3_WEIGHT_PATH}"'", "method":"eagle3", "num_speculative_tokens":3}' \
+        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
         --kv-transfer-config \
         '{
             "kv_connector":"MooncakeConnectorV1",
@@ -738,7 +754,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
     export LOCAL_IP="${LOCAL_IP:-<CURRENT_NODE_IP>}"
     export NIC_NAME="${NIC_NAME:-<CURRENT_NODE_NIC>}"
     export MODEL_PATH="${MODEL_PATH:-<MINIMAX_M3_W8A8_PATH>}"
-    export EAGLE3_WEIGHT_PATH="${EAGLE3_WEIGHT_PATH:-<MINIMAX_M3_EAGLE3_GQA_PATH>}"
+    export DSPARK_WEIGHT_PATH="${DSPARK_WEIGHT_PATH:-<MINIMAX_M3_DSPARK_PATH>}"
 
     # Role defaults; the launcher overrides these for each engine.
     export DP_SIZE=${DP_SIZE:-8}
@@ -781,6 +797,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --enable-expert-parallel \
         --enable-chunked-prefill \
         --enable-prefix-caching \
+        --disable-hybrid-kv-cache-manager \
         --seed 1024 \
         --served-model-name minimax-m3 \
         --reasoning-parser minimax_m3 \
@@ -794,7 +811,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --gpu-memory-utilization 0.92 \
         --limit-mm-per-prompt '{"image":1,"video":0}' \
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"weight_nz_mode":2,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true}' \
-        --speculative-config '{"model":"'"${EAGLE3_WEIGHT_PATH}"'", "method":"eagle3", "num_speculative_tokens":3}' \
+        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
         --kv-transfer-config \
         '{
             "kv_connector":"MooncakeConnectorV1",
@@ -910,7 +927,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
 
 === "950DT products"
 
-    Prefill-Decode disaggregation can be deployed on two 950DT nodes (96GB × 8, 1P1D) for `MiniMax-M3-MXFP8` with `MiniMax-M3-EAGLE3-GQA`, and scales to three nodes while remaining 1P1D (one Prefill service group and one Decode service group; see below). On SuperPod systems (UB fabric), export `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` as in the templates below; mounting `/etc/hixlep/` applies to RoCE-attached 950DT instead. The examples explicitly enable Model Runner V2.
+    Prefill-Decode disaggregation can be deployed on two 950DT nodes (96GB × 8, 1P1D) for `MiniMax-M3-MXFP8` with `MiniMax-M3-DSpark`, and scales to three nodes while remaining 1P1D (one Prefill service group and one Decode service group; see below). On SuperPod systems (UB fabric), export `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` as in the templates below; mounting `/etc/hixlep/` applies to RoCE-attached 950DT instead. The examples explicitly enable Model Runner V2.
 
     Set `PREFILL_IP` and `DECODE_IP` to the Prefill and Decode communication IPs. For the three-node variant, also set `DECODE0_IP` and `DECODE1_IP`. Set `LOCAL_IP` and `NIC_NAME` separately in each node's template.
 
@@ -924,7 +941,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
     export LOCAL_IP="${LOCAL_IP:-<CURRENT_NODE_IP>}"
     export NIC_NAME="${NIC_NAME:-<CURRENT_NODE_NIC>}"
     export MODEL_PATH="${MODEL_PATH:-<MINIMAX_M3_MXFP8_PATH>}"
-    export EAGLE3_WEIGHT_PATH="${EAGLE3_WEIGHT_PATH:-<MINIMAX_M3_EAGLE3_GQA_PATH>}"
+    export DSPARK_WEIGHT_PATH="${DSPARK_WEIGHT_PATH:-<MINIMAX_M3_DSPARK_PATH>}"
 
     # Role defaults; the launcher overrides these for each engine.
     export DP_SIZE=${DP_SIZE:-2}
@@ -973,6 +990,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --max-num-seqs 128 \
         --max-num-batched-tokens 32768 \
         --max-model-len 133000 \
+        --disable-hybrid-kv-cache-manager \
         --enable-expert-parallel \
         --quantization mxfp8 \
         --gpu-memory-utilization 0.92 \
@@ -980,7 +998,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --kv-cache-dtype fp8 \
         --reasoning-parser minimax_m3 \
         --safetensors-load-strategy prefetch \
-        --speculative-config '{"model":"'"${EAGLE3_WEIGHT_PATH}"'", "method":"eagle3", "num_speculative_tokens":3, "kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "kv_cache_dtype":"bfloat16", "enforce_eager":true}' \
         --enforce-eager \
         --enable-chunked-prefill \
         --enable-prefix-caching \
@@ -1008,7 +1026,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
     export LOCAL_IP="${LOCAL_IP:-<CURRENT_NODE_IP>}"
     export NIC_NAME="${NIC_NAME:-<CURRENT_NODE_NIC>}"
     export MODEL_PATH="${MODEL_PATH:-<MINIMAX_M3_MXFP8_PATH>}"
-    export EAGLE3_WEIGHT_PATH="${EAGLE3_WEIGHT_PATH:-<MINIMAX_M3_EAGLE3_GQA_PATH>}"
+    export DSPARK_WEIGHT_PATH="${DSPARK_WEIGHT_PATH:-<MINIMAX_M3_DSPARK_PATH>}"
 
     # Role defaults; the launcher overrides these for each engine.
     export DP_SIZE=${DP_SIZE:-2}
@@ -1058,6 +1076,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --safetensors-load-strategy prefetch \
         --distributed-executor-backend mp \
         --max-model-len 133000 \
+        --disable-hybrid-kv-cache-manager \
         --max-num-batched-tokens 32768 \
         --trust-remote-code \
         --max-num-seqs 256 \
@@ -1065,7 +1084,7 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         --dtype bfloat16 \
         --quantization mxfp8 \
         --kv-cache-dtype fp8 \
-        --speculative-config '{"model":"'"${EAGLE3_WEIGHT_PATH}"'", "method":"eagle3", "num_speculative_tokens":3, "kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "kv_cache_dtype":"bfloat16", "enforce_eager":true}' \
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true,"enable_flashcomm1":true}' \
         --kv-transfer-config \
         '{
@@ -1220,8 +1239,6 @@ The following values match the configurations in Sections 5.3.1 and 5.3.2. P/D n
         31060 31061 31062 31063
     ```
 
-    In a contributor-verified text-only run using this three-node layout with MXFP8, EAGLE3, fp8 KV cache and the optional `--language-model-only` flag, all 232 requests succeeded at 128k input / 1k output and concurrency 58. Average TPOT was 27.3 ms and aggregate output throughput was about 1840 tokens/s. In that setup, enabling Decode FlashComm1 increased output throughput from 1807.9 to 1840.7 tokens/s (about 1.8%). These measurements describe that workload and configuration; the launch templates leave `--language-model-only` optional.
-
 Key Parameter Descriptions:
 
 **`launch_online_dp.py` parameters:**
@@ -1244,16 +1261,17 @@ Key Parameter Descriptions:
 - `--max-num-batched-tokens` (A3 Prefill: `8192`): For better prefill performance, use `8192` when the input length is at least 8192 tokens; for shorter inputs, set it to the input token length. This recommendation also applies to A3 Prefill with KV Cache Pool in Section 5.3.2.
 - `--enforce-eager`: Prefill nodes retain eager execution without graph capture.
 - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`: The ordinary-context Decode examples and the single-node examples in Section 5.4.1 use full graph capture for decode-only batches. Section 5.4.2 uses eager execution for its 1M-context PD layout.
-- `--speculative-config '{"method":"eagle3", …}'`: Enables the `MiniMax-M3-EAGLE3-GQA` draft model.
+- `--speculative-config '{"method":"dspark", ...}'`: Enables the standalone `MiniMax-M3-DSpark` draft model. Set `"enforce_eager":true` inside this JSON to keep draft execution eager; the target model retains its configured graph mode. For 950DT FP8 KV-cache serving, keep the draft `"kv_cache_dtype":"bfloat16"`.
 
 **Decode node-specific configurations:**
 
 - `--language-model-only` (optional): For text-only tests, add this flag as needed based on the available KV cache capacity to avoid reserving memory for multimodal processing.
-- `"max_cudagraph_capture_size"` (optional, omitted by default): Limits the maximum decode batch size covered by ACL graph capture and the graph memory reserved for it; the program default is `512`. With EAGLE3 speculative decoding, each request is expanded to `1 + num_speculative_tokens` tokens in one decode step (`4` tokens when `num_speculative_tokens=3`). Since DP distributes requests per rank, the per-rank batch size matters: for example, with `DP2` and `--max-num-seqs 256`, each DP rank handles 128 requests, producing `4 × 128 = 512` tokens per step — exactly at the default limit. If concurrency rises to 257, one DP rank handles 129 requests, giving `4 × 129 = 516 > 512`; batches above 512 skip graph capture and fall back to eager execution, lowering decode throughput. In that case set `"max_cudagraph_capture_size":1024` in `--compilation-config` (e.g., `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}'`). Because a larger capture size reserves additional NPU memory, the configurations in this tutorial keep the default; add this option only when your target concurrency requires it.
+- `"max_cudagraph_capture_size"` (optional, omitted by default): Limits the maximum decode batch size covered by ACL graph capture and the graph memory reserved for it; the program default is `512`. With DSpark speculative decoding, each request is expanded to `1 + num_speculative_tokens` tokens in one target verification step (`8` tokens when `num_speculative_tokens=7`). Size graph capture for the actual requests on each DP rank: for example, 128 concurrent requests evenly distributed across `DP2` give 64 requests per rank, producing `8 × 64 = 512` tokens per step. At 129 concurrent requests, one rank can receive 65 requests, giving `8 × 65 = 520 > 512`; batches above the capture limit fall back to eager execution. Set `"max_cudagraph_capture_size":1024` in `--compilation-config` when the per-rank verification batch requires it (for example, `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}'`). A larger capture size reserves additional NPU memory, so tune it for the workload. This limit describes the target verification graph; the draft remains eager with `"enforce_eager":true`.
 - `--max-num-seqs 256`: Decode concurrency used by the verified 950DT products 1P1D launch. A3 uses `128`.
 
 **Mooncake KV transfer configuration (`--kv-transfer-config`):**
 
+- Both Prefill and Decode use `--disable-hybrid-kv-cache-manager` for non-hybrid KV cache allocation with Mooncake. This applies to direct PD and pooled PD on A3 and 950DT (Sections 5.3.1 and 5.3.2) and to A3 1M PD (Section 5.4.2).
 - `"kv_connector": "MooncakeConnectorV1"`: Uses Mooncake as the KV cache transfer connector between prefill and decode nodes.
 - `"kv_role": "kv_producer"` / `"kv_consumer"`: `kv_producer` on prefill nodes, `kv_consumer` on decode nodes.
 - `"kv_port"`: Port for Mooncake KV transfer. Use different ports for prefill and decode. The verified values are A3 `36000`/`36100` and 950DT products `30000`/`26900`.
@@ -1433,7 +1451,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
 
 === "A3 series (W8A8)"
 
-    Prefill-Decode disaggregation with KV Cache Pool on 3 Atlas 800I A3 (64GB × 16) for `MiniMax-M3-w8a8` (W8A8) with `MiniMax-M3-EAGLE3-GQA`.
+    Prefill-Decode disaggregation with KV Cache Pool on 3 Atlas 800I A3 (64GB × 16) for `MiniMax-M3-w8a8` (W8A8) with `MiniMax-M3-DSpark`.
 
     One Prefill node uses `DP1 × TP4 × PP4`; two Decode nodes form a global `DP8 × TP4 × PP1` group, with four local ranks per node. Copy the same Decode template to both D nodes and use the node-specific launch blocks below. Service settings match Section 5.3.1; `MultiConnector` adds the KV pool. The `--language-model-only` option remains in the existing optional guidance rather than the launch commands.
 
@@ -1446,7 +1464,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
     export LOCAL_IP="${LOCAL_IP:-<CURRENT_NODE_IP>}"
     export NIC_NAME="${NIC_NAME:-<CURRENT_NODE_NIC>}"
     export MODEL_PATH="${MODEL_PATH:-<MINIMAX_M3_W8A8_PATH>}"
-    export EAGLE3_WEIGHT_PATH="${EAGLE3_WEIGHT_PATH:-<MINIMAX_M3_EAGLE3_GQA_PATH>}"
+    export DSPARK_WEIGHT_PATH="${DSPARK_WEIGHT_PATH:-<MINIMAX_M3_DSPARK_PATH>}"
 
     # Role defaults; the launcher overrides these for each engine.
     export DP_SIZE=${DP_SIZE:-1}
@@ -1508,13 +1526,14 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
         --max-num-batched-tokens 8192 \
         --enable-chunked-prefill \
         --enable-prefix-caching \
+        --disable-hybrid-kv-cache-manager \
         --trust-remote-code \
         --quantization ascend \
         --gpu-memory-utilization 0.92 \
         --limit-mm-per-prompt '{"image":1,"video":0}' \
         --reasoning-parser minimax_m3 \
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"weight_nz_mode":2,"enable_shared_expert_dp":true,"enable_flashcomm1":true}' \
-        --speculative-config '{"model":"'"${EAGLE3_WEIGHT_PATH}"'", "method":"eagle3", "num_speculative_tokens":3}' \
+        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
         --kv-transfer-config \
         '{
             "kv_connector":"MultiConnector",
@@ -1554,7 +1573,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
     export LOCAL_IP="${LOCAL_IP:-<CURRENT_NODE_IP>}"
     export NIC_NAME="${NIC_NAME:-<CURRENT_NODE_NIC>}"
     export MODEL_PATH="${MODEL_PATH:-<MINIMAX_M3_W8A8_PATH>}"
-    export EAGLE3_WEIGHT_PATH="${EAGLE3_WEIGHT_PATH:-<MINIMAX_M3_EAGLE3_GQA_PATH>}"
+    export DSPARK_WEIGHT_PATH="${DSPARK_WEIGHT_PATH:-<MINIMAX_M3_DSPARK_PATH>}"
 
     # Role defaults; the launcher overrides these for each engine.
     export DP_SIZE=${DP_SIZE:-8}
@@ -1607,6 +1626,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
         --enable-expert-parallel \
         --enable-chunked-prefill \
         --enable-prefix-caching \
+        --disable-hybrid-kv-cache-manager \
         --seed 1024 \
         --served-model-name minimax-m3 \
         --reasoning-parser minimax_m3 \
@@ -1620,7 +1640,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
         --gpu-memory-utilization 0.92 \
         --limit-mm-per-prompt '{"image":1,"video":0}' \
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"weight_nz_mode":2,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true}' \
-        --speculative-config '{"model":"'"${EAGLE3_WEIGHT_PATH}"'", "method":"eagle3", "num_speculative_tokens":3}' \
+        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "enforce_eager":true}' \
         --kv-transfer-config \
         '{
             "kv_connector":"MultiConnector",
@@ -1655,7 +1675,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
 
 === "950DT products"
 
-    Prefill-Decode disaggregation with KV Cache Pool on 2 950DT products (96GB × 8) for `MiniMax-M3-MXFP8` with `MiniMax-M3-EAGLE3-GQA`. Mount `/etc/hixlep/`, `/etc/hccn.conf`, and the local SSD directory from Section 5.3.2.1. Place the Prefill / Decode `mooncake.json` from Section 5.3.2.1 next to `run_dp_template.sh` (`global_segment_size` is `64GB` on both roles, with SSD offload enabled). Set `master_server_address` to the same reachable Mooncake Master on both nodes.
+    Prefill-Decode disaggregation with KV Cache Pool on 2 950DT products (96GB × 8) for `MiniMax-M3-MXFP8` with `MiniMax-M3-DSpark`. Mount `/etc/hixlep/`, `/etc/hccn.conf`, and the local SSD directory from Section 5.3.2.1. Place the Prefill / Decode `mooncake.json` from Section 5.3.2.1 next to `run_dp_template.sh` (`global_segment_size` is `64GB` on both roles, with SSD offload enabled). Set `master_server_address` to the same reachable Mooncake Master on both nodes.
 
     **1. Prefill node**
 
@@ -1667,7 +1687,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
     export LOCAL_IP="${LOCAL_IP:-<CURRENT_NODE_IP>}"
     export NIC_NAME="${NIC_NAME:-<CURRENT_NODE_NIC>}"
     export MODEL_PATH="${MODEL_PATH:-<MINIMAX_M3_MXFP8_PATH>}"
-    export EAGLE3_WEIGHT_PATH="${EAGLE3_WEIGHT_PATH:-<MINIMAX_M3_EAGLE3_GQA_PATH>}"
+    export DSPARK_WEIGHT_PATH="${DSPARK_WEIGHT_PATH:-<MINIMAX_M3_DSPARK_PATH>}"
 
     # Role defaults; the launcher overrides these for each engine.
     export DP_SIZE=${DP_SIZE:-2}
@@ -1722,6 +1742,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
       --max-num-seqs 128 \
       --max-num-batched-tokens 32768 \
       --max-model-len 133000 \
+      --disable-hybrid-kv-cache-manager \
       --enable-expert-parallel \
       --quantization mxfp8 \
       --gpu-memory-utilization 0.92 \
@@ -1729,7 +1750,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
       --kv-cache-dtype fp8 \
       --reasoning-parser minimax_m3 \
       --safetensors-load-strategy prefetch \
-      --speculative-config '{"model":"'"${EAGLE3_WEIGHT_PATH}"'", "method":"eagle3", "num_speculative_tokens":3, "kv_cache_dtype":"bfloat16"}' \
+      --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "kv_cache_dtype":"bfloat16", "enforce_eager":true}' \
       --enforce-eager \
       --enable-chunked-prefill \
       --enable-prefix-caching \
@@ -1775,7 +1796,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
     export LOCAL_IP="${LOCAL_IP:-<CURRENT_NODE_IP>}"
     export NIC_NAME="${NIC_NAME:-<CURRENT_NODE_NIC>}"
     export MODEL_PATH="${MODEL_PATH:-<MINIMAX_M3_MXFP8_PATH>}"
-    export EAGLE3_WEIGHT_PATH="${EAGLE3_WEIGHT_PATH:-<MINIMAX_M3_EAGLE3_GQA_PATH>}"
+    export DSPARK_WEIGHT_PATH="${DSPARK_WEIGHT_PATH:-<MINIMAX_M3_DSPARK_PATH>}"
 
     # Role defaults; the launcher overrides these for each engine.
     export DP_SIZE=${DP_SIZE:-2}
@@ -1832,6 +1853,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
         --safetensors-load-strategy prefetch \
         --distributed-executor-backend mp \
         --max-model-len 133000 \
+        --disable-hybrid-kv-cache-manager \
         --max-num-batched-tokens 32768 \
         --trust-remote-code \
         --max-num-seqs 256 \
@@ -1839,7 +1861,7 @@ Reuse Section 5.3.1 `launch_online_dp.py`. Replace each role's `run_dp_template.
         --dtype bfloat16 \
         --quantization mxfp8 \
         --kv-cache-dtype fp8 \
-        --speculative-config '{"model":"'"${EAGLE3_WEIGHT_PATH}"'", "method":"eagle3", "num_speculative_tokens":3, "kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{"model":"'"${DSPARK_WEIGHT_PATH}"'", "method":"dspark", "num_speculative_tokens":7, "kv_cache_dtype":"bfloat16", "enforce_eager":true}' \
         --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}' \
         --kv-transfer-config \
         '{
@@ -2012,7 +2034,7 @@ MiniMax-M3 supports 1M-token contexts with single-node deployment on Atlas 800I 
 
 #### 5.4.1 Single-Node Deployment
 
-The following single-node examples use the previously verified long-context deployment layouts with `FULL_DECODE_ONLY` as the graph mode.
+The single-node examples use `FULL_DECODE_ONLY` as the graph mode. All examples in Section 5.4 pass `--disable-hybrid-kv-cache-manager`. After startup, check that the reported KV cache capacity covers the configured `--max-model-len` before sending a 1M-token request.
 
 | Platform / weights | NPUs per node | TP / PP / DP | `max-model-len` | `max-num-batched-tokens` | KV cache dtype |
 | --- | --- | --- | --- | --- | --- |
@@ -2058,6 +2080,7 @@ Prepare the container and weights as described in Sections 3 and 4. Replace `<MO
         --quantization ascend \
         --block-size 128 \
         --max-model-len 1049600 \
+        --disable-hybrid-kv-cache-manager \
         --max-num-batched-tokens 8192 \
         --long-prefill-token-threshold 8192 \
         --max-num-seqs 1 \
@@ -2075,8 +2098,7 @@ Prepare the container and weights as described in Sections 3 and 4. Replace `<MO
             "multistream_overlap_shared_expert": true,
             "enable_shared_expert_dp": false,
             "weight_nz_mode": 2,
-            "enable_flashcomm1": true,
-            "enable_reduce_sample": false
+            "enable_flashcomm1": true
         }' > ./minimax-m3-1m-a3.log 2>&1 &
     ```
 
@@ -2114,6 +2136,7 @@ Prepare the container and weights as described in Sections 3 and 4. Replace `<MO
             --dtype bfloat16 \
             --quantization mxfp8 \
             --max-model-len 1048576 \
+            --disable-hybrid-kv-cache-manager \
             --max-num-seqs 1 \
             --max-num-batched-tokens 2048 \
             --gpu-memory-utilization 0.92 \
@@ -2165,6 +2188,7 @@ Prepare the container and weights as described in Sections 3 and 4. Replace `<MO
             --dtype bfloat16 \
             --quantization mxfp8 \
             --max-model-len 1048576 \
+            --disable-hybrid-kv-cache-manager \
             --max-num-seqs 1 \
             --max-num-batched-tokens 8192 \
             --gpu-memory-utilization 0.92 \
@@ -2200,9 +2224,9 @@ This example uses three Atlas 800I A3 nodes (16 × 64GB NPUs per node) with W8A8
 | First Decode node | 4 / 8 / 1 | 0–1 | 31260, 31261 | 8 | 8 |
 | Second Decode node | 4 / 8 / 1 | 2–3 | 31260, 31261 | 8 | 8 |
 
-Both roles use Model Runner V2, `--max-model-len 1049600`, `--max-num-seqs 1`, `--kv-cache-dtype auto`, FLASHCOMM1, chunked prefill, and text-only serving. Prefix caching, asynchronous scheduling, shared-expert DP, static kernels, and EAGLE3 are disabled. Prefill splits the 60 layers as `30,30` and enables shared-expert multistream overlap; Decode disables that overlap.
+Both roles use Model Runner V2, `--max-model-len 1049600`, `--max-num-seqs 1`, `--kv-cache-dtype auto`, FLASHCOMM1, chunked prefill, and text-only serving. Prefix caching, asynchronous scheduling, shared-expert DP, static kernels, and speculative decoding are disabled. Prefill splits the 60 layers as `30,30` and enables shared-expert multistream overlap; Decode disables that overlap.
 
-Both P and D use `--enforce-eager` with `cudagraph_mode=NONE` in this PD configuration. The earlier Decode candidate using `FULL_DECODE_ONLY` and an automatically sized KV cache failed during allocation in the tested environment. The successful configuration uses a Decode token budget and long-prefill threshold of `8`, plus an explicit KV cache budget of `47620449894` bytes (about 44.35 GiB) per worker. This is a functional long-context deployment example; tune performance separately.
+Both P and D use `--enforce-eager` with `cudagraph_mode=NONE` in this PD configuration. The earlier Decode candidate using `FULL_DECODE_ONLY` and an automatically sized KV cache failed during allocation in the tested environment. The Decode script retains a Decode token budget and long-prefill threshold of `8`, plus an explicit KV cache budget of `47620449894` bytes (about 44.35 GiB) per worker. This is a functional long-context deployment example. Tune performance separately.
 
 ##### 5.4.2.1 Preparation
 
@@ -2271,6 +2295,7 @@ The four Decode engines share one global DP group. Each process serves one DP ra
         --enable-expert-parallel \
         --seed 1024 \
         --max-model-len 1049600 \
+        --disable-hybrid-kv-cache-manager \
         --max-num-seqs 1 \
         --max-num-batched-tokens 8192 \
         --long-prefill-token-threshold 8192 \
@@ -2370,6 +2395,7 @@ The four Decode engines share one global DP group. Each process serves one DP ra
         --enable-expert-parallel \
         --seed 1024 \
         --max-model-len 1049600 \
+        --disable-hybrid-kv-cache-manager \
         --max-num-seqs 1 \
         --max-num-batched-tokens 8 \
         --long-prefill-token-threshold 8 \
@@ -2964,7 +2990,7 @@ Use the following adjustments as starting points for the target workload. Rechec
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter only covers issues specific to MiniMax-M3.
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers issues specific to MiniMax-M3 and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
 
 - **Q: How can I reinstall vLLM Ascend?**
 
@@ -2987,3 +3013,7 @@ For common environment, installation, and general parameter issues, please refer
     }
   }
   ```
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
