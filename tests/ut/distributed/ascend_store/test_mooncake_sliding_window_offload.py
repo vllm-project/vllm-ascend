@@ -164,6 +164,7 @@ def make_shared_window_worker(page_tokens, *, window, transfer_granularity=None)
         _reused_layers_by_group={0: {0}},
         _block_key_snapshots={},
         _is_layerwise_save_owner=lambda group: True,
+        _layerwise_save_mask=lambda *_: None,
         _make_layerwise_full_key=lambda group, key: key,
     )
 

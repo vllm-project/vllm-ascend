@@ -8,6 +8,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -229,6 +230,14 @@ class GvaDataPlane(LayerwiseDataPlane):
                     all_group_gvas.append(np.zeros(len(block_ids_by_group), dtype=np.int64))
                     all_group_block_ids.append(np.asarray(block_ids_by_group, dtype=np.int64))
                     continue
+                save_mask = worker._layerwise_save_mask(
+                    chain(candidate_keys, (partial_key,) if partial_key is not None else ()), group_id
+                )
+                if save_mask is not None:
+                    if partial_key is not None and not save_mask[-1]:
+                        partial_key = None
+                    candidate_blocks = [block for index, block in enumerate(candidate_blocks) if save_mask[index]]
+                    candidate_keys = [key for index, key in enumerate(candidate_keys) if save_mask[index]]
                 # Skip blocks already committed in the pool. The exists check
                 # is medium-agnostic on purpose: a committed block (DRAM or
                 # SSD) does not need re-saving, and the load path rewarms
