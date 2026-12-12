@@ -2063,6 +2063,122 @@ class TestNPUWorkerWeightUpdate(TestBase):
                 self.assertFalse(worker._weight_update_active)
                 refresh.assert_called_once_with()
 
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_direct_checkpoint_hooks_span_multiple_chunks(self, mock_config):
+        mock_config.return_value.weight_nz_mode = 0
+        engine = MagicMock()
+        worker = self._make_worker(engine)
+        model = worker.model_runner.get_model.return_value
+        events = []
+        engine.start_weight_update.side_effect = lambda: events.append("start")
+        model.begin_checkpoint_weight_update.side_effect = lambda: events.append("begin")
+        engine.update_weights.side_effect = lambda _: events.append("chunk")
+        model.validate_checkpoint_weight_update.side_effect = lambda: events.append("validate")
+        engine.finish_weight_update.side_effect = lambda: events.append("finish")
+        with patch.dict("os.environ", VLLM_RELOAD_MODE="direct"):
+            worker.start_weight_update()
+            worker.update_weights({"chunk": 1})
+            worker.update_weights({"chunk": 2})
+            worker.finish_weight_update()
+        self.assertEqual(events, ["start", "begin", "chunk", "chunk", "validate", "finish"])
+        self._model_refresh_hook(worker).assert_called_once_with()
+
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_direct_checkpoint_failure_allows_full_repair(self, mock_config):
+        mock_config.return_value.weight_nz_mode = 0
+        engine = MagicMock()
+        worker = self._make_worker(engine)
+        model = worker.model_runner.get_model.return_value
+        model.validate_checkpoint_weight_update.side_effect = [ValueError("missing index_z"), None]
+        with patch.dict("os.environ", VLLM_RELOAD_MODE="direct"):
+            worker.start_weight_update()
+            with self.assertRaisesRegex(ValueError, "missing index_z"):
+                worker.finish_weight_update()
+            engine.finish_weight_update.assert_not_called()
+            self._model_refresh_hook(worker).assert_not_called()
+            self.assertFalse(worker._weight_update_active)
+            self.assertTrue(worker.has_incomplete_weight_update())
+            engine.reset_weight_update_target.assert_called_once_with()
+            worker.start_weight_update()
+            worker.update_weights({"repair": True})
+            worker.finish_weight_update()
+        self.assertEqual(model.begin_checkpoint_weight_update.call_count, 2)
+        self.assertFalse(worker.has_incomplete_weight_update())
+        engine.finish_weight_update.assert_called_once_with()
+
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_direct_checkpoint_begin_failure_ends_session(self, mock_config):
+        mock_config.return_value.weight_nz_mode = 0
+        engine = MagicMock()
+        worker = self._make_worker(engine)
+        model = worker.model_runner.get_model.return_value
+        model.begin_checkpoint_weight_update.side_effect = [ValueError("reset failed"), None]
+        with patch.dict("os.environ", VLLM_RELOAD_MODE="direct"):
+            with self.assertRaisesRegex(ValueError, "reset failed"):
+                worker.start_weight_update()
+            self.assertFalse(worker._weight_update_active)
+            engine.reset_weight_update_target.assert_called_once_with()
+            self.assertTrue(worker.has_incomplete_weight_update())
+            worker.start_weight_update()
+            worker.finish_weight_update()
+        self.assertFalse(worker.has_incomplete_weight_update())
+
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_direct_checkpoint_reentry_does_not_reset_shards(self, mock_config):
+        mock_config.return_value.weight_nz_mode = 0
+        worker = self._make_worker(MagicMock())
+        model = worker.model_runner.get_model.return_value
+        with patch.dict("os.environ", VLLM_RELOAD_MODE="direct"):
+            worker.start_weight_update()
+            with self.assertRaisesRegex(RuntimeError, "already active"):
+                worker.start_weight_update()
+            model.begin_checkpoint_weight_update.assert_called_once_with()
+            worker.finish_weight_update()
+
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_layerwise_update_does_not_invoke_checkpoint_hooks(self, mock_config):
+        mock_config.return_value.weight_nz_mode = 0
+        worker = self._make_worker(MagicMock())
+        model = worker.model_runner.get_model.return_value
+        with patch.dict("os.environ", VLLM_RELOAD_MODE="layerwise"):
+            worker.start_weight_update()
+            worker.finish_weight_update()
+        model.begin_checkpoint_weight_update.assert_not_called()
+        model.validate_checkpoint_weight_update.assert_not_called()
+
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_draft_update_does_not_invoke_target_checkpoint_hooks(self, mock_config):
+        mock_config.return_value.weight_nz_mode = 0
+        worker = self._make_worker(MagicMock())
+        model = worker.model_runner.get_model.return_value
+        with (
+            patch.dict("os.environ", VLLM_RELOAD_MODE="direct"),
+            patch("vllm_ascend.worker.worker.GPUWorker._start_weight_update") as start,
+            patch("vllm_ascend.worker.worker.GPUWorker.finish_weight_update") as finish,
+        ):
+            worker._start_weight_update(is_draft=True)
+            worker._weight_update_active = True
+            worker._weight_update_is_draft = True
+            worker.finish_weight_update()
+        start.assert_called_once_with(is_draft=True)
+        finish.assert_called_once_with()
+        model.begin_checkpoint_weight_update.assert_not_called()
+        model.validate_checkpoint_weight_update.assert_not_called()
+
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_direct_update_without_model_hooks_keeps_inherited_behavior(self, mock_config):
+        mock_config.return_value.weight_nz_mode = 0
+        engine = MagicMock()
+        worker = self._make_worker(engine)
+        worker.model_runner.get_model.return_value = torch.nn.Linear(2, 2)
+        with patch.dict("os.environ", VLLM_RELOAD_MODE="direct"):
+            worker.start_weight_update()
+            worker.update_weights({"chunk": 1})
+            worker.finish_weight_update()
+        engine.start_weight_update.assert_called_once_with()
+        engine.update_weights.assert_called_once_with({"chunk": 1})
+        engine.finish_weight_update.assert_called_once_with()
+
     def test_finish_without_start_raises(self):
         engine = MagicMock()
         worker = self._make_worker(engine=engine)

@@ -79,9 +79,11 @@ from vllm.models.step5.nvidia.model import (
     _get_step5_moe_layer_indices,
     _is_step5_full_attention_layer,
     _per_layer_value,
+    _reset_fused_qkv_indexer_load_state,
     _set_step5_moe_protocol_metadata,
     _step5_moe_reduce_policy,
     _step5_sp_padding,
+    _validate_fused_qkv_indexer_weights,
     _validate_step5_dsa_parallel_geometry,
     extract_layer_index,
     make_layers,
@@ -1336,6 +1338,14 @@ def _reshape_step5_fused_expert_weights(
 
 
 class AscendStep5ForCausalLM(Step5ForCausalLM):
+    def begin_checkpoint_weight_update(self) -> None:
+        """Reset fused shard bookkeeping once per complete reload transaction."""
+        _reset_fused_qkv_indexer_load_state(self.model)
+
+    def validate_checkpoint_weight_update(self) -> None:
+        """Reject incomplete fused projections before post-load conversion."""
+        _validate_fused_qkv_indexer_weights(self.model)
+
     def __init__(
         self,
         *,
