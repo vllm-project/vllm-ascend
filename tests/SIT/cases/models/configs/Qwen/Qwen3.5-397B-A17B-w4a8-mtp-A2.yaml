@@ -72,3 +72,9 @@ test_cases:
         request_rate: 0
         baseline: 1066.018
         threshold: 0.97
+    test_content:
+      - spec_decode_acceptance
+    acceptance_rate:
+      benchmark: acc_GPQA
+      baseline: [0.90, 0.76, 0.64]
+      tolerance: 0.05
