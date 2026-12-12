@@ -120,7 +120,7 @@ from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
-from vllm_ascend.platform import NPUPlatform, allows_dcp_kv_interleave_auto_resolution
+from vllm_ascend.platform import NPUPlatform, allows_dcp_kv_interleave_auto_resolution, graph_offload_requested
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
@@ -396,11 +396,15 @@ class NPUWorker(GPUWorker):
         rl_config = get_ascend_config().rl_config
         cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
         if cleanup_enabled:
-            # Set first so the worker-side pending state survives a partial
-            # teardown failure and is ready for wake_up() recovery once the
-            # caller invokes it.
-            self._extra_cleanup_pending = True
-            self.sleep_wakeup_manager.sleep()
+            if graph_offload_requested(self.vllm_config):
+                logger.warning_once(
+                    "ACL graph offload takes precedence over rl_config.sleep_mode_extra_cleanup. "
+                    "Ignoring extra cleanup to preserve captured ACL graphs and HCCL communicators."
+                )
+            else:
+                # Preserve the pending state if teardown fails partway through.
+                self._extra_cleanup_pending = True
+                self.sleep_wakeup_manager.sleep()
         self.synchronize_device()
 
         # Unregister Mooncake before the KV connector hook, matching discard()

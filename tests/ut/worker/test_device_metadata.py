@@ -15,9 +15,12 @@
 
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.compilation.cudagraph_pool import capture_outside_cumem_pool
+from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor
 
 import vllm_ascend.worker.device_metadata as device_metadata
@@ -526,6 +529,8 @@ def test_capture_preparation_failure_retires_metadata(state, monkeypatch):
     prepare(state, Builder(), full=True)
     manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
     manager.model_runner = SimpleNamespace()
+    manager.pool = (0, 0)
+    manager.vllm_config = SimpleNamespace(model_config=None)
     monkeypatch.setattr(aclgraph_utils, "communicator_switch", nullcontext)
 
     def fail(*args, **kwargs):
@@ -542,3 +547,45 @@ def test_capture_preparation_failure_retires_metadata(state, monkeypatch):
     prepare(state, Builder(), full=True)
     state.finish()
     assert state.executor.calls == []
+
+
+@pytest.mark.parametrize(
+    "offload,profile_only,use_camem",
+    [(True, False, True), (True, True, False), (False, False, False)],
+    ids=["opted-in", "profile-only", "opted-out"],
+)
+def test_capture_uses_camem_only_for_graph_offload(monkeypatch, offload, profile_only, use_camem):
+    from vllm_ascend.worker.v2 import aclgraph_utils
+
+    manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
+    manager.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            enable_sleep_mode=True, sleep_mode_backend="camem", sleep_mode_offload_cudagraph=offload
+        ),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        speculative_config=None,
+    )
+    resident_pool, camem_pool = (0, 0), (0, 1)
+    manager.pool = resident_pool
+    get_pool = Mock(return_value=nullcontext(camem_pool))
+    get_allocator = Mock(return_value=SimpleNamespace(cudagraph_pool=get_pool))
+    monkeypatch.setattr(aclgraph_utils, "communicator_switch", nullcontext)
+    monkeypatch.setattr(aclgraph_utils.CaMemAllocator, "get_instance", get_allocator)
+
+    def capture(self, *args, **kwargs):
+        assert self.pool == (camem_pool if use_camem else resident_pool)
+
+    monkeypatch.setattr(aclgraph_utils.ModelCudaGraphManager, "capture", capture)
+    with capture_outside_cumem_pool() if profile_only else nullcontext():
+        manager.capture(torch.nn.Identity(), SimpleNamespace(), None, None, None, [], None)
+
+    assert manager.pool == resident_pool
+    if use_camem:
+        get_allocator.assert_called_once_with()
+        get_pool.assert_called_once_with()
+        with pytest.raises(RuntimeError, match="capture failed"), manager._camem_capture_pool():
+            assert manager.pool == camem_pool
+            raise RuntimeError("capture failed")
+        assert manager.pool == resident_pool
+    else:
+        get_allocator.assert_not_called()

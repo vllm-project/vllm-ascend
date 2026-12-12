@@ -16,13 +16,14 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Hashable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
 import torch
 import torch.nn as nn
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+from vllm.compilation.cudagraph_pool import _outside_cumem
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, set_forward_context
@@ -50,7 +51,9 @@ from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
+from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+from vllm_ascend.platform import graph_offload_requested
 from vllm_ascend.utils import use_updatable_graph, vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -104,6 +107,8 @@ class AscendGraphManagerMixin:
 
 class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
+
+    pool: tuple[int, int]
 
     def __init__(
         self,
@@ -229,6 +234,21 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         graph.update(self.update_stream, resolved_tasks)
         return ret
 
+    @contextmanager
+    def _camem_capture_pool(self) -> Iterator[None]:
+        # TODO: Share this context with draft managers before enabling speculative decoding.
+        if not graph_offload_requested(self.vllm_config) or _outside_cumem.get():
+            yield
+            return
+
+        original_pool = self.pool
+        try:
+            with CaMemAllocator.get_instance().cudagraph_pool() as pool:
+                self.pool = pool
+                yield
+        finally:
+            self.pool = original_pool
+
     def capture(
         self,
         model: nn.Module,
@@ -251,7 +271,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.34.0") else {"pp_handler": pp_handler}
         try:
-            with communicator_switch():
+            with self._camem_capture_pool(), communicator_switch():
                 return super().capture(
                     model,
                     model_state,

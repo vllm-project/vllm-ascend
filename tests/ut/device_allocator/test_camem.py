@@ -142,6 +142,56 @@ class TestCaMem(PytestBase):
 
         allocator.release_pools.assert_called_once_with()
 
+    @pytest.mark.parametrize("destroy_asleep", [False, True], ids=["awake", "asleep"])
+    def test_mixed_pools_graph_replay_and_release(self, _npu_camem_allocator, destroy_asleep):
+        allocator = _npu_camem_allocator
+        with allocator.use_memory_pool("weights"):
+            x = torch.ones(1 << 20, device="npu")
+        with allocator.use_memory_pool("weights"):
+            other = torch.full_like(x, 7)
+        assert len(allocator.allocator_and_pools["weights"]) == 2
+        pointers = (x.data_ptr(), other.data_ptr())
+        stream = torch.npu.Stream()
+        stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(stream):
+            for _ in range(3):
+                warm = x * 2 + 3
+        torch.npu.current_stream().wait_stream(stream)
+        del warm
+        torch.npu.synchronize()
+
+        graph = torch.npu.NPUGraph()
+        with allocator.cudagraph_pool() as pool_id, torch.npu.graph(graph, pool=pool_id, stream=stream):
+            intermediate = x * 2
+            output = intermediate + 3
+        assert len(allocator.allocator_and_pools["cudagraph"]) == 1
+        graph_pointers = (intermediate.data_ptr(), output.data_ptr())
+        for cycle in range(10):
+            x.fill_(cycle + 1)
+            allocator.sleep(offload_tags=("weights", "cudagraph"))
+            assert all(data.is_asleep for data in allocator.pointer_to_data.values())
+            allocator.wake_up()
+            graph.replay()
+            torch.npu.synchronize()
+            assert (x.data_ptr(), other.data_ptr()) == pointers
+            assert (intermediate.data_ptr(), output.data_ptr()) == graph_pointers
+            assert torch.equal(output.cpu(), torch.full_like(output.cpu(), 2 * (cycle + 1) + 3))
+
+        if destroy_asleep:
+            allocator.sleep(offload_tags=("weights", "cudagraph"))
+        graph.reset()
+        del graph, output, intermediate
+        gc.collect()
+        assert "cudagraph" in allocator.allocator_and_pools
+        assert len(allocator.allocator_and_pools["weights"]) == 2
+        allocator.wake_up(tags=["weights"])
+        assert torch.equal(other.cpu(), torch.full_like(other.cpu(), 7))
+        del x, other
+        gc.collect()
+        allocator.release_pools()
+        torch.npu.synchronize()
+        assert not allocator.pointer_to_data
+
     def test_discard_tags(self, _npu_camem_allocator):
         allocator = _npu_camem_allocator
 
@@ -573,3 +623,29 @@ class TestCaMem(PytestBase):
 
         usage = allocator.get_current_usage()
         assert usage == 300
+
+    def test_cudagraph_pool_reuses_pool_and_restores_tag(self, monkeypatch):
+        allocator = CaMemAllocator.get_instance()
+        monkeypatch.setattr(allocator, "allocator_and_pools", {})
+        monkeypatch.setattr(allocator, "current_tag", "weights")
+        pool = MagicMock()
+        pool.id = (0, 7)
+        with (
+            patch.object(camem_module, "get_pluggable_allocator") as create_allocator,
+            patch.object(torch.npu.memory, "MemPool", return_value=pool) as create_pool,
+            patch.object(torch.npu.memory, "use_mem_pool") as enter_pool,
+        ):
+            with allocator.cudagraph_pool() as first:
+                assert first == pool.id
+                assert allocator.current_tag == "cudagraph"
+            assert allocator.current_tag == "weights"
+            with pytest.raises(RuntimeError, match="capture failed"), allocator.cudagraph_pool() as second:
+                assert second == first
+                raise RuntimeError("capture failed")
+            assert allocator.current_tag == "weights"
+            create_allocator.assert_called_once_with(
+                allocator.python_malloc_callback,
+                allocator.python_free_callback,
+            )
+            create_pool.assert_called_once_with(create_allocator.return_value._allocator)
+            enter_pool.assert_not_called()
