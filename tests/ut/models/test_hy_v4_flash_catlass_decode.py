@@ -73,6 +73,41 @@ def test_swa_and_other_heads_keep_existing_backend(monkeypatch, heads, width):
     assert decode.attend(q, None, None, 128, selected, None, None, 0.1) is None
 
 
+@pytest.mark.parametrize("native,accepted", [(False, False), (True, False), (True, True)])
+def test_shared_decode_uses_native_hook_only_when_available(monkeypatch, native, accepted):
+    from importlib.util import find_spec
+
+    if find_spec("vllm_ascend.models.hy_v4_flash.engram") is None:
+        pytest.skip("requires target prerequisite #25711")
+    from vllm_ascend.models.hy_v4_flash import attention_backend, native_attention
+    from vllm_ascend.ops.triton.hy_v4_flash import attention_ops
+
+    layer = object.__new__(native_attention.AscendHYV4FlashAttention) if native else SimpleNamespace()
+    layer.learnable_sink_param, layer.scale = torch.zeros(32), 0.1
+    query = torch.zeros(12, 32, 576)
+    selected = torch.zeros(2, 6, 2048, dtype=torch.int32)
+    table, lengths = torch.tensor([[1], [0]]), torch.tensor([64, 64])
+    expected = torch.ones(12, 32, 512)
+    calls = []
+
+    def paged(*args):
+        assert args[0] is query and args[2] is table and args[5] is lengths
+        calls.append("native")
+        return expected if accepted else None
+
+    monkeypatch.setattr(native_attention, "attend_decode", paged)
+    layer._gather = lambda *args: torch.zeros(2, 6 * 2048, attention_backend.C8_ROW_BYTES, dtype=torch.uint8)
+
+    def compact(*args, **kwargs):
+        calls.append("shared")
+        return expected
+
+    monkeypatch.setattr(attention_ops, "attend_compact_c8", compact)
+    result = attention_backend._compact_c8_context(layer, query, None, table, 64, selected, seq_lens=lengths)
+    assert calls == (["native"] if accepted else ["native", "shared"] if native else ["shared"])
+    torch.testing.assert_close(result, expected)
+
+
 def test_compile_lock_releases_after_failure(tmp_path, monkeypatch):
     from vllm_ascend.ops.catlass.hy_v4_flash import sparse_catlass_compile as compilation
 

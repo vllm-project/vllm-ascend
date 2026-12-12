@@ -19,7 +19,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_decode_batch, is
 from vllm_ascend.ops.triton.hy_v4_flash.moe import _mask_local_experts as _mask_local_experts
 from vllm_ascend.ops.triton.hy_v4_flash.moe import mask_local_experts as mask_local_experts
 
-from .attention_metadata import get_flash_attention_metadata
+from .attention_backend import get_flash_attention_metadata
 from .config import uses_eager_prefill_fusions, uses_prefill_ops
 
 ROUTER_TILE_ROWS = 64

@@ -11,8 +11,7 @@ if find_spec("vllm_ascend.models.hy_v4_flash.engram") is None:
 
 import torch
 
-from vllm_ascend.models.hy_v4_flash import engram, ihc
-from vllm_ascend.models.hy_v4_flash import native_attention as attention
+from vllm_ascend.models.hy_v4_flash import attention, engram, ihc
 
 
 @pytest.mark.parametrize("shape", [(0, 16, 96), (1, 16, 96), (6, 16, 96), (513, 96)])

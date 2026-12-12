@@ -3,7 +3,6 @@
 
 from contextlib import contextmanager
 from copy import copy
-from dataclasses import replace
 from functools import cache
 from typing import Any, cast
 
@@ -15,7 +14,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.utils import WeightsMapper, copy_pp_buffers, is_pp_missing_parameter
 from vllm.models.hy_v4.nvidia.model import HYV4ForCausalLM, HYV4Model
-from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashDecoderLayer, HYV4FlashForCausalLM, HYV4FlashModel
+from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashDecoderLayer, HYV4FlashModel
 from vllm.models.hy_v4_flash.nvidia.moe import HYV4FlashFeedForward
 from vllm.sequence import IntermediateTensors
 
@@ -25,7 +24,7 @@ from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_prefill_batch
 
-from .attention_metadata import get_flash_attention_metadata
+from .attention_backend import get_flash_attention_metadata
 from .config import (
     has_cann_prefill_operators,
     is_decode_consumer,
@@ -35,6 +34,7 @@ from .config import (
 )
 from .engram import FlashEngram, FlashNgramHashState
 from .ihc import FlashHCHeadLayer, FlashHCLayer
+from .model import AscendHYV4FlashForCausalLM as TargetForCausalLM
 from .moe import AscendFlashMoE
 from .native_attention import AscendHYV4FlashAttention, FlashAttentionBackend
 from .vocab import PrefillVocabLookup
@@ -591,19 +591,12 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         return super().embed_input_ids(input_ids.clamp_min(0) if self.uses_dfly else input_ids)
 
 
-class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
+class AscendHYV4FlashForCausalLM(TargetForCausalLM):
     supports_pp = True
     model_cls = AscendHYV4FlashModel
     # Ascend retains separate Q/KV projections; NVIDIA's stacked mapping
     # targets a fused module that does not exist in this implementation.
-    hf_to_vllm_mapper = replace(
-        HYV4FlashForCausalLM.hf_to_vllm_mapper,
-        orig_to_new_stacked={
-            name: target
-            for name, target in HYV4FlashForCausalLM.hf_to_vllm_mapper.orig_to_new_stacked.items()
-            if name not in (".self_attn.q_a_proj.", ".self_attn.kv_a_proj_with_mqa.")
-        },
-    ) | WeightsMapper(
+    hf_to_vllm_mapper = TargetForCausalLM.hf_to_vllm_mapper | WeightsMapper(
         orig_to_new_prefix={"language_model.model.model.": "model.", "language_model.model.lm_head.": "lm_head."},
     )
 
@@ -611,11 +604,7 @@ class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
         validate_runtime(vllm_config)
         HYV4ForCausalLM.__init__(self, vllm_config=vllm_config, prefix=prefix)
         self.token_lookback_depth = self.model.token_lookback_depth
-        self._weight_loading_depth = 0
-        self._seen_weights: set[str] = set()
-        self._loaded_weights: set[str] = set()
-        self._load_config = vllm_config.load_config
-        self._pack_prefill_engram_weights = uses_prefill_ops(vllm_config)
+        self.init_weight_loading(vllm_config)
         self.logits_processor.use_npu_fp32_head = is_950() and is_decode_consumer(vllm_config)
 
     def forward(
@@ -648,11 +637,7 @@ class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
         if self._weight_loading_depth:
             return
         for module in self.model.modules():
-            if isinstance(module, FlashEngram):
-                if self._pack_prefill_engram_weights:
-                    module.pack_prefill_weights()
-                module.pack_decode_weights()
-            elif isinstance(module, AscendHYV4FlashDecoderLayer):
+            if isinstance(module, AscendHYV4FlashDecoderLayer):
                 module.pack_mega_mhc_weights()
 
     @staticmethod

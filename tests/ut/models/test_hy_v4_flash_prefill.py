@@ -15,9 +15,9 @@ if find_spec("vllm_ascend.models.hy_v4_flash.engram") is None:
 import torch
 
 from vllm_ascend.hisparse.c8 import pack_c8_components
-from vllm_ascend.models.hy_v4_flash import attention_backend, attention_metadata
+from vllm_ascend.models.hy_v4_flash import attention, attention_backend
+from vllm_ascend.models.hy_v4_flash import attention_backend as attention_metadata
 from vllm_ascend.models.hy_v4_flash import config as hy4_config
-from vllm_ascend.models.hy_v4_flash import native_attention as attention
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops
 from vllm_ascend.ops.triton.hy_v4_flash import cache as hy4_cache
 
@@ -511,7 +511,9 @@ def test_eager_sparse_prefill_dispatch(
         def device(self):
             return torch.device("npu:0")
 
-    catlass = attention_backend.sparse_catlass
+    from vllm_ascend.models.hy_v4_flash.native_attention import CatlassPrefillAttention, sparse_catlass
+
+    catlass = sparse_catlass
     monkeypatch.setattr(catlass, "MIN_QUERY_ROWS", 16)
     monkeypatch.setattr(catlass, "is_950", lambda: True)
 
@@ -526,6 +528,7 @@ def test_eager_sparse_prefill_dispatch(
     )
     indexer = SimpleNamespace(ratio=4, budget=511, encode_keys=lambda keys, _pos: keys)
     layer = SimpleNamespace(
+        prefill_attention_cls=CatlassPrefillAttention,
         use_cann_prefill=True,
         fuse_c8_qk=True,
         use_c8_prefill_li=False,
@@ -544,7 +547,7 @@ def test_eager_sparse_prefill_dispatch(
         attention_backend, "_encode_eager_index_queries", lambda *a, **k: (index_query, index_query, False)
     )
     monkeypatch.setattr(attention_backend, "logical_positions", lambda start, stop, _device: torch.arange(start, stop))
-    monkeypatch.setattr(attention_backend.compressed_indexer, "eligible", lambda *_a: False)
+    monkeypatch.setattr(attention, "eligible", lambda *_a: False)
     monkeypatch.setattr(
         attention_backend,
         "_select_sparse_prefill_fallback",
@@ -580,7 +583,9 @@ def test_eager_sparse_prefill_dispatch(
 
 @pytest.mark.parametrize("supported_device", [False, True])
 def test_catlass_dependency_is_required_on_supported_device(monkeypatch, supported_device):
-    catlass = attention_backend.sparse_catlass
+    from vllm_ascend.models.hy_v4_flash.native_attention import sparse_catlass
+
+    catlass = sparse_catlass
     monkeypatch.setattr(catlass, "is_950", lambda: supported_device)
     monkeypatch.setitem(sys.modules, f"{catlass.__package__}.sparse_catlass_kernel", None)
     if supported_device:

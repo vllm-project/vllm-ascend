@@ -34,7 +34,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.ihc import first_ihc_pre as first_ihc_pr
 from vllm_ascend.ops.triton.hy_v4_flash.ihc import fused_ihc_post as fused_ihc_post
 from vllm_ascend.ops.triton.hy_v4_flash.ihc import fused_ihc_pre_tail as fused_ihc_pre_tail
 
-from .attention_metadata import get_flash_attention_metadata
+from .attention_backend import get_flash_attention_metadata
 
 logger = init_logger_ascend(__name__)
 

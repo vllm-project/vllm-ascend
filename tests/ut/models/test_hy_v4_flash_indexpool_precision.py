@@ -9,11 +9,11 @@ if find_spec("vllm_ascend.models.hy_v4_flash.engram") is None:
     pytest.skip("requires the minimal target PR #25711", allow_module_level=True)
 
 import torch
-
-from vllm_ascend.models.hy_v4_flash import compressed_indexer
-from vllm_ascend.models.hy_v4_flash import native_attention as attention
-from vllm_ascend.ops.triton.hy_v4_flash import indexpool_ops
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import pooled_keys, select_pool_candidates
+
+from vllm_ascend.models.hy_v4_flash import attention
+from vllm_ascend.models.hy_v4_flash import attention as compressed_indexer
+from vllm_ascend.ops.triton.hy_v4_flash import indexpool_ops
 
 
 @pytest.mark.parametrize("tp_size,rank", [(2, 0), (2, 1), (4, 0), (4, 1), (4, 2), (4, 3)])
@@ -209,10 +209,10 @@ def test_indexpool_checkpoint_shards_and_engram_pack_share_one_loading_session(m
     target = AscendHYV4FlashForCausalLM.__new__(AscendHYV4FlashForCausalLM)
     torch.nn.Module.__init__(target)
     target.config = config
+    target.quant_config = None
     target._weight_loading_depth = 0
     target._seen_weights, target._loaded_weights = set(), set()
     target._load_config = LoadConfig()
-    target._pack_prefill_engram_weights = True
     model = AscendHYV4FlashModel.__new__(AscendHYV4FlashModel)
     torch.nn.Module.__init__(model)
     target.model = model

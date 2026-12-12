@@ -14,15 +14,16 @@ import torch
 from vllm.config import CUDAGraphMode
 from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION, SPARSE_ATTENTION, HYV4FlashConfig, HYV4FlashVLConfig
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
+from vllm_ascend.models.hy_v4_flash.attention_backend import FlashMetadataBuilder
 from vllm_ascend.models.hy_v4_flash.engram import decode_e4m3fn, hash_ngrams
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import mla_attention_probs, window_candidates
+from vllm_ascend.ops.triton.hy_v4_flash.cache import dequantize_c8_rows
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import indexpool_fp8, sparse_candidates
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
 from vllm_ascend.models.hy_v4_flash import attention_backend
 from vllm_ascend.models.hy_v4_flash.model_state import FlashAclGraphManager
-from vllm_ascend.models.hy_v4_flash.native_attention import AscendHYV4FlashAttention, FlashMetadataBuilder
-from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import mla_attention_probs, window_candidates
-from vllm_ascend.ops.triton.hy_v4_flash.cache import dequantize_c8_rows
-from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import indexpool_fp8, sparse_candidates
 
 
 def test_flat_vl_config_resolves_architecture_and_per_layer_geometry():

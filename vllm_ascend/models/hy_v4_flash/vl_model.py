@@ -3,21 +3,18 @@
 """Flash text/vision composition using HYV4 processing and checkpoint layouts."""
 
 import torch
-from vllm.model_executor.models.utils import WeightsMapper
 from vllm.models.hy_v4.common.mm_preprocess import (
     HYV4VLDummyInputsBuilder,
     HYV4VLMultiModalProcessor,
 )
 from vllm.models.hy_v4.common.vl_model import HYV4VLForConditionalGeneration
 from vllm.models.hy_v4_flash.common.vl_model import (
-    HYV4FlashVLForConditionalGeneration as UpstreamFlashVL,
-)
-from vllm.models.hy_v4_flash.common.vl_model import (
     HYV4FlashVLProcessingInfo,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 
+from .model import AscendHYV4FlashVLForConditionalGeneration as TargetVL
 from .native_model import AscendHYV4FlashForCausalLM, validate_runtime
 
 
@@ -26,12 +23,8 @@ from .native_model import AscendHYV4FlashForCausalLM, validate_runtime
     info=HYV4FlashVLProcessingInfo,
     dummy_inputs=HYV4VLDummyInputsBuilder,
 )
-class HYV4FlashVLForConditionalGeneration(UpstreamFlashVL):
+class HYV4FlashVLForConditionalGeneration(TargetVL):
     supports_pp = True
-    # Apply the same indexer rename to checkpoint tensors and the FP8 exclusions.
-    hf_to_vllm_mapper = UpstreamFlashVL.hf_to_vllm_mapper | WeightsMapper(
-        orig_to_new_substr={".compressed_indexer.": ".indexer."},
-    )
 
     def __init__(self, *, vllm_config, prefix=""):
         validate_runtime(vllm_config)

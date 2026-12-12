@@ -12,12 +12,10 @@ import pytest
 if find_spec("vllm_ascend.models.hy_v4_flash.engram") is None:
     pytest.skip("requires the minimal target PR #25711", allow_module_level=True)
 
-import torch
 from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
-from vllm_ascend.models.hy_v4_flash import attention_metadata as metadata
 from vllm_ascend.models.hy_v4_flash import config as flash_config
 from vllm_ascend.models.hy_v4_flash import model_state as runtime
 from vllm_ascend.models.hy_v4_flash.model_state import FlashAclGraphManager as Manager
@@ -30,21 +28,6 @@ def make_state(**fields):
     state = cast(Any, State.__new__(State))
     state.__dict__.update(fields)
     return state
-
-
-@pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
-def test_shared_cache_pool_requires_only_packed_target_specs(dtype):
-    from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MLAAttentionSpec
-
-    from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
-
-    geometry = dict(block_size=64, num_kv_heads=1, head_size=1000, dtype=dtype)
-    full = MLAAttentionSpec(**geometry, cache_dtype_str=flash_config.PACKED_CACHE_FORMAT)
-    sliding = SlidingWindowMLASpec(**geometry, cache_dtype_str=flash_config.PACKED_CACHE_FORMAT, sliding_window=512)
-    ordinary = MLAAttentionSpec(**geometry, cache_dtype_str="auto")
-    hidden = HiddenStateCacheSpec(**geometry)
-    for specs, expected in (((full, sliding), True), ((full, ordinary), False), ((hidden,), False)):
-        assert State.uses_shared_kv_cache_pool(specs) is expected
 
 
 def Graph(tasks=(), providers=None):
@@ -113,9 +96,12 @@ def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(monkeypatch, m
     cpu = Mock(return_value=True)
     hash_kernel = Mock()
     monkeypatch.setattr(runtime, "torch", torch)
+    from vllm_ascend.models.hy_v4_flash import engram as base_state
+
+    monkeypatch.setattr(base_state, "torch", torch)
     monkeypatch.setattr(runtime, "try_prepare_engram_rows", cpu)
-    monkeypatch.setattr(runtime, "try_gather_decode_engram_rows", fused)
-    monkeypatch.setattr(runtime, "fused_engram_hashes", hash_kernel)
+    monkeypatch.setattr(base_state, "try_gather_decode_engram_rows", fused)
+    monkeypatch.setattr(base_state, "fused_engram_hashes", hash_kernel)
     prepare = runtime.FlashModelState.prepare_engram_inputs
     gather = runtime.FlashModelState._prepare_engram_rows
     hashes = MagicMock(shape=(4, 48, 16))
@@ -143,7 +129,8 @@ def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(monkeypatch, m
         )
         for i in range(4)
     )
-    state = SimpleNamespace(
+    state = object.__new__(runtime.FlashModelState)
+    state.__dict__.update(
         model=SimpleNamespace(token_lookback_depth=2),
         _graph_decode=True,
         _decode_optimizations=True,
@@ -170,75 +157,6 @@ def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(monkeypatch, m
             embedding.prefetch_rows.assert_called_once_with(i, out=rows[i])
         else:
             embedding.prefetch_rows.assert_not_called()
-
-
-@pytest.mark.parametrize("n", [0, 1, 8, 32])
-@pytest.mark.parametrize("precise", [False, True])
-@pytest.mark.parametrize("mask", ["none", "decode", "mixed"])
-def test_fields_match_original_and_groups_remain_independent(n, precise, mask):
-    meta = SimpleNamespace(
-        num_reqs=n,
-        query_start_loc_cpu=torch.arange(n + 1, dtype=torch.int32) * 6,
-        seq_lens_cpu=torch.arange(n, dtype=torch.int32) + 131072,
-        is_prefilling=None
-        if mask == "none"
-        else torch.tensor([mask == "mixed" and i % 2 == 0 for i in range(n)], dtype=torch.bool),
-    )
-    prefill = () if meta.is_prefilling is None else tuple(meta.is_prefilling[:n].tolist())
-    expected = (
-        tuple(meta.query_start_loc_cpu[: n + 1].tolist()),
-        tuple(meta.seq_lens_cpu[:n].tolist()),
-        tuple(not x for x in prefill) if precise else (),
-        prefill,
-    )
-    with metadata.flash_metadata_batch():
-        results = [metadata.flash_request_fields(meta, precise) for _ in range(7)]
-        assert all(x == expected and x is results[0] for x in results)
-        groups = [
-            metadata.FlashAttentionMetadata(
-                results[i][0],
-                results[i][1],
-                torch.tensor([i]),
-                torch.tensor([i + 1]),
-                results[i][2],
-                prefill_reqs=results[i][3],
-            )
-            for i in range(7)
-        ]
-        assert len({id(x) for x in groups}) == 7
-        assert [x.block_table.item() for x in groups] == list(range(7))
-        assert [x.slot_mapping.item() for x in groups] == list(range(1, 8))
-    assert metadata._metadata_batch_fields.get() is None
-    # Same buffers contain the next batch: old values must never survive the scope.
-    meta.seq_lens_cpu.add_(1)
-    with metadata.flash_metadata_batch():
-        assert metadata.flash_request_fields(meta, precise)[1] == tuple(meta.seq_lens_cpu.tolist())
-
-
-def test_distinct_sources_and_request_counts_do_not_alias():
-    a = SimpleNamespace(
-        num_reqs=2,
-        query_start_loc_cpu=torch.tensor([0, 6, 12]),
-        seq_lens_cpu=torch.tensor([10, 20]),
-        is_prefilling=None,
-    )
-    b = SimpleNamespace(**vars(a))
-    b.seq_lens_cpu = torch.tensor([30, 40])
-    with metadata.flash_metadata_batch():
-        assert metadata.flash_request_fields(a, True)[1] == (10, 20)
-        assert metadata.flash_request_fields(b, True)[1] == (30, 40)
-        b.num_reqs = 1
-        assert metadata.flash_request_fields(b, True)[1] == (30,)
-
-
-def test_nested_and_failed_scopes_reset():
-    with metadata.flash_metadata_batch():
-        outer = metadata._metadata_batch_fields.get()
-        with pytest.raises(RuntimeError), metadata.flash_metadata_batch():
-            assert metadata._metadata_batch_fields.get() is not outer
-            raise RuntimeError("metadata failure")
-        assert metadata._metadata_batch_fields.get() is outer
-    assert metadata._metadata_batch_fields.get() is None
 
 
 @pytest.mark.parametrize("role", [None, "kv_producer", "kv_consumer", "kv_both"])

@@ -273,62 +273,6 @@ class TestNPUWorker(TestBase):
                 with patch("vllm_ascend.worker.worker.get_kv_cache_groups", return_value=groups):
                     self.assertEqual(worker._scale_kv_cache_memory_for_multi_group(12345), expected_budget)
 
-    def test_model_pool_budget_opt_in_keeps_default_path_and_imports(self):
-        import builtins
-
-        from vllm_ascend.worker.worker import NPUWorker
-
-        class SharedPoolState:
-            @staticmethod
-            def uses_shared_kv_cache_pool(specs):
-                return all(spec.cache_dtype_str == "test_packed" for spec in specs)
-
-        class FlagOnlyState:
-            uses_shared_kv_cache_pool = True
-
-        spec = MLAAttentionSpec(
-            block_size=2, num_kv_heads=1, head_size=8, dtype=torch.uint8, cache_dtype_str="test_packed"
-        )
-        groups = [KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name in ("a", "b")]
-        worker = NPUWorker.__new__(NPUWorker)
-        worker.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="other"))
-        worker.get_kv_cache_spec = lambda: {"a": spec, "b": spec}
-        worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(worker.get_kv_cache_spec())
-        layout = SimpleNamespace(is_layer_compact=True, is_block_compact=True)
-        worker.vllm_config = SimpleNamespace(
-            attention_config=AttentionConfig(),
-            cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout),
-            kv_transfer_config=None,
-        )
-        original_import = builtins.__import__
-
-        def import_without_hy4(name, *args, **kwargs):
-            if name.startswith("vllm_ascend.models.hy_v4_flash"):
-                raise AssertionError("Generic memory planning must not import the HY4 model")
-            return original_import(name, *args, **kwargs)
-
-        for state, compact, expected in (
-            (None, True, 6172),
-            (SimpleNamespace(), True, 6172),
-            (MagicMock(), True, 6172),
-            (FlagOnlyState(), True, 6172),
-            (SharedPoolState(), True, 12345),
-            (SharedPoolState(), False, 6172),
-        ):
-            with self.subTest(state=type(state).__name__, compact=compact):
-                layout.is_layer_compact = compact
-                worker.model_runner = SimpleNamespace(
-                    model_state=state,
-                    use_sparse=False,
-                    use_compress=False,
-                    supports_standardized_shared_kv_backing=True,
-                )
-                with (
-                    patch("vllm_ascend.worker.worker.get_kv_cache_groups", return_value=groups),
-                    patch("builtins.__import__", side_effect=import_without_hy4),
-                ):
-                    self.assertEqual(worker._scale_kv_cache_memory_for_multi_group(12345), expected)
-
     def test_pure_attention_multi_group_budget_scales_for_private_layout(self):
         from vllm_ascend.worker.worker import NPUWorker
 

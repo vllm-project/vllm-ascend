@@ -13,8 +13,8 @@ if find_spec("vllm_ascend.models.hy_v4_flash.engram") is None:
 
 import torch
 
-from vllm_ascend.models.hy_v4_flash import attention_metadata, engram, ihc, moe
-from vllm_ascend.models.hy_v4_flash import native_attention as attention
+from vllm_ascend.models.hy_v4_flash import attention, engram, ihc, moe
+from vllm_ascend.models.hy_v4_flash import attention_backend as attention_metadata
 from vllm_ascend.models.hy_v4_flash import native_model as model
 
 

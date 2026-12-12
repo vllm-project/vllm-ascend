@@ -949,19 +949,9 @@ class NPUWorker(GPUWorker):
         model_runner = getattr(self, "model_runner", None)
         layout = self.vllm_config.cache_config.get_resolved_kv_cache_layout()
         shares_attention_pool = False
+        # V2 is the only model runner; its KV-cache helpers apply unconditionally.
         from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache
 
-        model_state = getattr(model_runner, "model_state", None)
-        uses_shared_pool = getattr(type(model_state), "uses_shared_kv_cache_pool", None)
-        if (
-            layout.is_layer_compact
-            and layout.is_block_compact
-            and callable(uses_shared_pool)
-            and uses_shared_pool(per_layer_specs)
-        ):
-            # Each group overlays the same physical layer slots. The
-            # planner already budgets the shared backing by its actual size.
-            return available_memory
         shares_attention_pool = can_share_full_and_sliding_kv_cache(self.vllm_config, per_layer_specs)
         # TODO: The Step-3.5/3.7 models will be sunset in the future. Once they
         # are, remove this is_step_model exemption: this line and the

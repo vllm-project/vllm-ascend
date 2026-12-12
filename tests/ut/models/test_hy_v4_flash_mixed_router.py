@@ -9,6 +9,8 @@ import torch
 
 if find_spec("vllm.models.hy_v4_flash") is None:
     pytest.skip("requires paired vLLM main HY4 implementation", allow_module_level=True)
+if find_spec("vllm_ascend.models.hy_v4_flash.engram") is None:
+    pytest.skip("requires the target prerequisite #25711", allow_module_level=True)
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.hy_v4_flash import moe
