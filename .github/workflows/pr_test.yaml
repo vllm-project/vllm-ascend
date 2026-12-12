@@ -1129,8 +1129,15 @@ jobs:
         # why the native require_code_owner_review is not used).
         if: ${{ needs.pre-commit.result == 'success' }}
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COVERAGE_ERRORS_OUT: ${{ runner.temp }}/coverage_errors.txt
-        run: python3 .github/workflows/scripts/codeowner_gate.py check-coverage
+        # --pr feeds the files the PR deletes/renames into the staleness
+        # check: the checkout above is the base branch, where those files
+        # still exist, so without it a PR that removes a tracked file passes
+        # CI and only breaks the gate for every later PR after merging.
+        run: |
+          python3 .github/workflows/scripts/codeowner_gate.py check-coverage \
+            --pr "${{ github.event.pull_request.number }}"
 
       - name: CODEOWNERS approval check
         id: codeowners-approvals
