@@ -1,0 +1,8 @@
+pr: 25138
+entries:
+  - category: performance
+    text: >-
+      HIXL EPLB sessions now initialize with the relay buffer pool disabled
+      (BufferPool=0:0): large registered expert-weight blocks transfer directly,
+      and sessions carry fewer registered segments, cutting disconnect-time
+      teardown latency on large EPLB workloads.
