@@ -30,6 +30,7 @@ import textwrap
 import threading
 import time
 import types
+from unittest.mock import Mock
 
 import pytest
 from requests.exceptions import RequestException
@@ -71,6 +72,15 @@ class _FakeProcess:
     def poll(self) -> int | None:
         return None if self.alive else self.exit_code
 
+    def terminate(self):
+        if not self.wait_times_out:
+            self.alive = False
+
+    def kill(self):
+        self.alive = False
+        self.exit_code = -signal.SIGKILL
+        self.wait_times_out = False
+
 
 class _FakePopenFactory:
     """Records every launched command/env and returns scripted fake processes."""
@@ -81,6 +91,7 @@ class _FakePopenFactory:
         self.timeout_indexes = timeout_indexes or set()
 
     def __call__(self, cmd, **kwargs):
+        assert kwargs["start_new_session"] is True
         index = len(self.calls)
         self.calls.append((list(cmd), dict(kwargs.get("env") or {})))
         exit_code = self.exit_codes[index] if index < len(self.exit_codes) else 0
@@ -177,58 +188,30 @@ def test_per_instance_env_overrides(monkeypatch):
         )
 
 
-def test_delete_shm_parses_and_removes(monkeypatch, tmp_path):
+def test_caller_owned_ec_storage_survives_service_exit_and_startup_failure(monkeypatch, tmp_path):
     factory = _FakePopenFactory()
     _install_fake_popen(monkeypatch, factory)
+    entry = tmp_path / "entry.safetensors"
+    entry.write_text("in use by another server")
+    config = json.dumps({"ec_connector_extra_config": {"shared_storage_path": str(tmp_path)}})
+    args = ["--port", ENCODE_PORT, "--ec-transfer-config", config]
 
-    shm_dir = tmp_path / "ec_cache"
-    shm_dir.mkdir()
-    (shm_dir / "entry.safetensors").write_text("data")
-    keep_dir = tmp_path / "keep"
-    keep_dir.mkdir()
-    ec_config = json.dumps(
-        {
-            "ec_connector": "ECExampleConnector",
-            "ec_role": "ec_producer",
-            "ec_connector_extra_config": {"shared_storage_path": str(shm_dir)},
-        }
-    )
-    server = RemoteEPDServer(
-        vllm_serve_args=[
-            ["--port", ENCODE_PORT, "--ec-transfer-config", ec_config],
-            ["--port", PREFILL_DECODE_PORT],
-        ],
-        max_wait_seconds=1,
-    )
+    with RemoteEPDServer(vllm_serve_args=[args]):
+        with RemoteEPDServer(vllm_serve_args=[[*args[:1], PREFILL_DECODE_PORT, *args[2:]]]):
+            pass
+        assert entry.is_file()
+    assert entry.is_file()
 
-    assert server._delete_shm() == [str(shm_dir)]
-    assert not shm_dir.exists()
-    assert keep_dir.exists()
-    # Idempotent: a repeated cleanup attempt is safe.
-    assert server._delete_shm() == [str(shm_dir)]
-
-    # An unparsable connector config warns but must not break teardown.
-    bad_server = RemoteEPDServer(
-        vllm_serve_args=[["--port", PREFILL_DECODE_PORT, "--ec-transfer-config", "{not-json"]],
-        max_wait_seconds=1,
-    )
-    assert bad_server._delete_shm() == []
+    with pytest.raises(ValueError, match="port"):
+        RemoteEPDServer(vllm_serve_args=[["--ec-transfer-config", config], args])
+    assert entry.read_text() == "in use by another server"
 
 
-def test_exit_deletes_shm_and_asserts_clean_exit(monkeypatch):
-    deleted: list[RemoteEPDServer] = []
-
-    def _record_delete(self) -> list[str]:
-        deleted.append(self)
-        return []
-
-    monkeypatch.setattr(RemoteEPDServer, "_delete_shm", _record_delete)
-
+def test_exit_asserts_clean_exit(monkeypatch):
     server, _ = _make_server(monkeypatch, exit_codes=[0, -15])
     with server:
         pass
     assert server.exit_codes == [0, -15]
-    assert deleted == [server]
 
     # Exit code outside {0, -SIGTERM} fails the teardown assertion.
     server, _ = _make_server(monkeypatch, exit_codes=[0, 1])
@@ -362,6 +345,31 @@ def test_stop_is_idempotent(monkeypatch):
     assert len(reaped) == 2, "an already-reaped pid must not be signalled twice"
 
 
+def test_epd_waits_for_each_stage_and_stops_in_reverse(monkeypatch):
+    stages = [ENCODE_PORT, PREFILL_DECODE_PORT, "19536"]
+    checks = []
+    stopped = []
+
+    def wait(self, targets, timeout, always_check_nodes):
+        assert always_check_nodes
+        assert 0 < timeout <= 1
+        assert len(self._proc_list) == len(checks) + 1
+        checks.append([url for _, url in targets])
+
+    monkeypatch.setattr(RemoteOpenAIServer, "_wait_for_multiple_servers", wait)
+    monkeypatch.setattr(RemoteOpenAIServer, "_terminate_process_tree", lambda self, proc: stopped.append(proc.pid))
+    server, _ = _make_server(
+        monkeypatch,
+        vllm_serve_args=[["--port", port] for port in stages],
+        env_dict={"ASCEND_RT_VISIBLE_DEVICES": "0,1,2"},
+        exit_codes=[0, 1, 2],
+    )
+    urls = [f"http://{server.host}:{port}/health" for port in stages]
+    assert checks == [urls[:1], urls[:2], urls]
+    assert server.stop() == [0, 1, 2]
+    assert stopped == server.instance_pids()[::-1]
+
+
 def test_readiness_loop_fails_fast_when_an_instance_died(monkeypatch):
     """A crashed instance must abort the startup wait instead of timing out."""
     terminated: list[bool] = []
@@ -419,7 +427,7 @@ def test_failed_readiness_wait_terminates_started_instances(monkeypatch):
             max_wait_seconds=1,
         )
 
-    assert len(factory.calls) == 2
+    assert len(factory.calls) == 1, "failure of the first stage must prevent subsequent launches"
     assert terminated == [True], "instances started before the failed wait must be terminated"
 
 
@@ -487,6 +495,7 @@ def test_shutdown_checks_descendants_when_root_exits_zero(monkeypatch, force_wor
     worker = Process(root.pid + 10000)
     grandchild = Process(root.pid + 20000, ignores_term=force_worker)
     monkeypatch.setattr(remote_openai_server.psutil, "Process", lambda pid: parent)
+    monkeypatch.setattr(remote_openai_server.psutil, "pids", lambda: [])
     monkeypatch.setattr(
         remote_openai_server.psutil,
         "wait_procs",
@@ -513,6 +522,60 @@ def test_shutdown_checks_descendants_when_root_exits_zero(monkeypatch, force_wor
         server._assert_clean_shutdown()
     assert server.stop() == [0]
     assert server.shutdown_results[root.pid] is result, "repeated stop must retain forced-kill evidence"
+
+
+@pytest.mark.parametrize("previously_observed", [False, True])
+@pytest.mark.parametrize("root_pid_reused", [False, True])
+def test_reaped_root_recovers_only_owned_workers(monkeypatch, previously_observed, root_pid_reused):
+    server, _ = _make_server(monkeypatch, vllm_serve_args=[["--port", ENCODE_PORT]])
+    root = server._proc_list[0]
+    parent = Mock(pid=root.pid)
+    worker = Mock(pid=root.pid + 1, returncode=-signal.SIGTERM)
+    unrelated = Mock(pid=root.pid + 2)
+    stale = Mock(pid=root.pid + 3)
+    parent.children.return_value = [worker, stale]
+    stale.is_running.return_value = False
+    worker.is_running.side_effect = lambda: not worker.terminate.called
+    processes = {p.pid: p for p in (parent, worker, unrelated)}
+    monkeypatch.setattr(epd_servers.psutil, "Process", processes.__getitem__)
+    monkeypatch.setattr(epd_servers.psutil, "pids", lambda: list(processes))
+    monkeypatch.setattr(epd_servers.psutil, "pid_exists", lambda pid: root_pid_reused)
+    monkeypatch.setattr(epd_servers.psutil, "wait_procs", lambda processes, timeout: (processes, []))
+    monkeypatch.setattr(RemoteOpenAIServer, "_terminate_process_tree", _REAL_TERMINATE_PROCESS_TREE)
+    # A previously observed worker can move out of the original session.
+    sessions = {worker.pid: worker.pid if previously_observed else root.pid, unrelated.pid: unrelated.pid}
+    monkeypatch.setattr(epd_servers.os, "getsid", sessions.__getitem__)
+    if previously_observed:
+        assert server.instance_pids(include_children=True) == [root.pid, worker.pid, stale.pid]
+    root.alive = False
+    assert server._poll() == 0
+    assert server.stop() == [0]
+    result = server.shutdown_results[root.pid]
+    if previously_observed or not root_pid_reused:
+        worker.terminate.assert_called_once_with()
+        assert worker.pid in result.pids
+        if previously_observed:
+            assert result.exit_codes[stale.pid] is None, "an old PID must not be reaped after reuse"
+    else:
+        worker.terminate.assert_not_called()
+        assert result.pids == (root.pid,)
+    parent.terminate.assert_not_called()
+    unrelated.terminate.assert_not_called()
+    stale.terminate.assert_not_called()
+    assert result.alive_pids == result.killed_pids == ()
+    server._assert_clean_shutdown()
+
+
+def test_root_force_kill_is_recorded(monkeypatch):
+    server, _ = _make_server(monkeypatch, vllm_serve_args=[["--port", ENCODE_PORT]], timeout_indexes={0})
+    root = server._proc_list[0]
+    monkeypatch.setattr(epd_servers.psutil, "Process", Mock(side_effect=epd_servers.psutil.NoSuchProcess(root.pid)))
+    monkeypatch.setattr(epd_servers.psutil, "pids", lambda: [])
+    monkeypatch.setattr(RemoteOpenAIServer, "_terminate_process_tree", _REAL_TERMINATE_PROCESS_TREE)
+    assert server.stop() == [-signal.SIGKILL]
+    assert server.shutdown_results[root.pid].killed_pids == (root.pid,)
+    with pytest.raises(AssertionError, match="SIGKILL"):
+        server._assert_clean_shutdown()
 
 
 def test_shutdown_rejects_surviving_or_abnormal_descendants(monkeypatch):

@@ -8,31 +8,24 @@ from __future__ import annotations
 
 import signal
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 
 import psutil
 import pytest
 import requests
-from vllm.utils.network_utils import get_open_port
 
-from tests.e2e.conftest import DisaggEpdProxy, RemoteEPDServer, wait_until_npu_memory_free
+from tests.e2e.conftest import RemoteEPDServer, wait_until_npu_memory_free
 from tests.e2e.pull_request.two_card.epd.epd_utils import (
     MODEL,
     REQUEST_TIMEOUT_SECONDS,
-    EpdCluster,
     assert_outputs_equal,
-    clean_shared_storage,
     collect_baseline,
     encoder_server_args,
+    epd_pair,
     image_payload,
     image_urls,
-    pd_server_args,
     post_chat,
     post_chat_request,
-    reference_proxy_args,
-    unique_ec_path,
 )
 
 # Proxy CLI value used by the disconnect case; a refused connection must fail
@@ -48,40 +41,6 @@ def _metrics_url(port: int) -> str:
     return f"http://127.0.0.1:{port}/metrics"
 
 
-@contextmanager
-def _fault_cluster(shared_storage_path: str) -> Iterator[EpdCluster]:
-    """Start E + PD + reference proxy with an explicit encode-stage timeout.
-
-    RemoteEPDServer is entered before DisaggEpdProxy on purpose: if the proxy
-    process fails to start or its startup health probe fails, the proxy
-    constructor raises and the already-entered E/PD context still runs its
-    teardown. This is the proxy-startup-failure cleanup design handed over by
-    the N6a review; no extra test function is added for it here.
-    """
-    clean_shared_storage(shared_storage_path)
-    encode_port = get_open_port()
-    decode_port = get_open_port()
-    proxy_port = get_open_port()
-    server_args = [
-        encoder_server_args(MODEL, encode_port, shared_storage_path),
-        pd_server_args(MODEL, decode_port, shared_storage_path),
-    ]
-    proxy_args = reference_proxy_args(encode_port, decode_port, proxy_port)
-    proxy_args += ["--encode-timeout-seconds", str(ENCODE_STAGE_TIMEOUT_SECONDS)]
-    with (
-        RemoteEPDServer(vllm_serve_args=server_args) as servers,
-        DisaggEpdProxy(proxy_args=proxy_args) as proxy,
-    ):
-        yield EpdCluster(
-            servers=servers,
-            proxy=proxy,
-            encode_port=encode_port,
-            decode_port=decode_port,
-            proxy_port=proxy_port,
-            shared_storage_path=shared_storage_path,
-        )
-
-
 @pytest.mark.e2e_model("Qwen/Qwen2.5-VL-7B-Instruct")
 @pytest.mark.e2e_coverage(
     arch="multimodal",
@@ -94,7 +53,7 @@ def _fault_cluster(shared_storage_path: str) -> Iterator[EpdCluster]:
 )
 @wait_until_npu_memory_free()
 def test_encoder_disconnect_returns_error() -> None:
-    with _fault_cluster(unique_ec_path("fault_disconnect")) as cluster:
+    with epd_pair("fault_disconnect", encode_timeout=ENCODE_STAGE_TIMEOUT_SECONDS) as cluster:
         cluster.servers.terminate_instance(0)
         request_body = image_payload([image_urls()[0]], "Describe this image.", max_tokens=8)
 
@@ -129,9 +88,8 @@ def test_encoder_disconnect_returns_error() -> None:
 def test_encoder_restart_recovers() -> None:
     payload = image_payload([image_urls()[0]], "Describe this image.", max_tokens=16)
     baseline = collect_baseline([payload])[0]
-    shared_storage_path = unique_ec_path("fault_restart")
-
-    with _fault_cluster(shared_storage_path) as cluster:
+    with epd_pair("fault_restart", encode_timeout=ENCODE_STAGE_TIMEOUT_SECONDS) as cluster:
+        shared_storage_path = cluster.shared_storage_path
         cluster.servers.terminate_instance(0)
         with RemoteEPDServer(vllm_serve_args=[encoder_server_args(MODEL, cluster.encode_port, shared_storage_path)]):
             recovered = post_chat(cluster.proxy_chat_url, payload)
@@ -151,13 +109,13 @@ def test_encoder_restart_recovers() -> None:
 )
 @wait_until_npu_memory_free()
 def test_graceful_shutdown_exit_codes() -> None:
-    shared_storage_path = unique_ec_path("fault_shutdown")
-    with _fault_cluster(shared_storage_path) as cluster:
+    with epd_pair("fault_shutdown", encode_timeout=ENCODE_STAGE_TIMEOUT_SECONDS) as cluster:
+        shared_storage_path = cluster.shared_storage_path
         post_chat(cluster.proxy_chat_url, image_payload([image_urls()[0]], "Describe this image.", max_tokens=4))
         pids = cluster.servers.instance_pids(include_children=True) + cluster.proxy.instance_pids(include_children=True)
 
         started = time.monotonic()
-        # SIGTERM the proxy first, then E, then PD (the order required by the node).
+        # Drain the proxy before stopping the model servers.
         cluster.proxy.stop()
         cluster.servers.stop()
         elapsed = time.monotonic() - started

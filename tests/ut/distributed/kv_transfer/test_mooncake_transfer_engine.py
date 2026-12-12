@@ -341,6 +341,82 @@ class TestGlobalTE(unittest.TestCase):
             ],
         )
 
+    def test_partial_registration_rolls_back_only_successful_regions(self):
+        for failure in (-1, RuntimeError("native error")):
+            with self.subTest(failure=failure):
+                backend = self.global_te_cls()
+                engine = backend.transfer_engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
+                engine.register_memory.side_effect = [0, failure, 0]
+                engine.unregister_memory.return_value = 0
+
+                with self.assertRaises(RuntimeError):
+                    backend.register_buffer([0x1000, 0x2000, 0x3000], [64, 128, 256])
+
+                engine.unregister_memory.assert_called_once_with(0x1000)
+                self.assertEqual(backend.registered_buffers, [])
+                backend.register_buffer([0x4000], [512])
+                engine.register_memory.assert_called_with(0x4000, 512)
+                self.assertEqual(backend.registered_buffers, [(0x4000, 512)])
+
+    def test_failed_registration_rollback_keeps_only_unreleased_regions(self):
+        backend = self.global_te_cls()
+        engine = backend.transfer_engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
+        engine.register_memory.side_effect = [0, 0, 0, -1, 0]
+        engine.unregister_memory.side_effect = [0, -1, 0, 0]
+
+        with self.assertRaisesRegex(RuntimeError, "0x2000"):
+            backend.register_buffer([0x1000, 0x2000, 0x3000, 0x4000], [64, 128, 256, 512])
+
+        self.assertEqual(backend.registered_buffers, [(0x2000, 128)])
+        with self.assertRaisesRegex(RuntimeError, "release_buffers"):
+            backend.register_buffer([0x5000], [64])
+        backend.release_buffers()
+        self.assertEqual(
+            engine.unregister_memory.call_args_list, [call(0x1000), call(0x2000), call(0x3000), call(0x2000)]
+        )
+        backend.register_buffer([0x5000], [64])
+        self.assertEqual(backend.registered_buffers, [(0x5000, 64)])
+
+    def test_final_release_allows_new_batch_in_same_process(self):
+        backend = self.global_te_cls()
+        backend.release_buffers()
+        engine = backend.transfer_engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
+        engine.register_memory.return_value = engine.unregister_memory.return_value = 0
+
+        backend.register_buffer([0x1000], [64])
+        backend.register_buffer([0x2000], [128])  # Another view shares the first registration.
+        backend.release_buffers()
+        backend.release_buffers()
+        backend.reregister_buffer()
+        backend.register_buffer([0x3000], [256])
+
+        engine.unregister_memory.assert_called_once_with(0x1000)
+        self.assertEqual(engine.register_memory.call_args_list, [call(0x1000, 64), call(0x3000, 256)])
+        self.assertIs(backend.transfer_engine, engine)
+        self.assertEqual(backend.registered_buffers, [(0x3000, 256)])
+
+    def test_final_release_skips_sleeping_buffers_and_resumes_after_native_error(self):
+        backend = self.global_te_cls()
+        engine = backend.transfer_engine = MagicMock(spec_set=["register_memory", "unregister_memory"])
+        engine.register_memory.return_value = 0
+        engine.unregister_memory.side_effect = [0, -1, RuntimeError("native error"), 0]
+
+        backend.register_buffer([0x1000, 0x2000], [64, 128])
+        with self.assertRaisesRegex(RuntimeError, "0x2000"):
+            backend.unregister_buffer()
+        with self.assertRaisesRegex(RuntimeError, "native error"):
+            backend.release_buffers()
+        self.assertEqual(backend.registered_buffers, [(0x2000, 128)])
+        backend.release_buffers()
+        backend.reregister_buffer()
+
+        self.assertEqual(engine.register_memory.call_count, 2)
+        self.assertEqual(
+            engine.unregister_memory.call_args_list, [call(0x1000), call(0x2000), call(0x2000), call(0x2000)]
+        )
+        self.assertEqual(backend.registered_buffers, [])
+        self.assertEqual(backend._unregistered_ptrs, set())
+
     def test_transfer_arrays_detection_and_dispatch(self):
         src = np.array([0xFF00000000100000, 0xFF00000000200000], dtype=np.uint64)
         dst = np.array([0xFF00000000300000, 0xFF00000000400000], dtype=np.uint64)

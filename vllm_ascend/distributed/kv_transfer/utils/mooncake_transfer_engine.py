@@ -70,6 +70,7 @@ class GlobalTE:
         # Buffers unregistered since the last full (re)registration, so a
         # failure part-way through either direction can be resumed.
         self._unregistered_ptrs: set[int] = set()
+        self._release_pending = False
         self.transfer_engine_lock = threading.Lock()
         self.register_buffer_lock = threading.Lock()
 
@@ -132,22 +133,64 @@ class GlobalTE:
     def register_buffer(self, ptrs: list[int], sizes: list[int]):
         with self.register_buffer_lock:
             assert self.transfer_engine is not None, "Transfer engine must be initialized"
-            # Register once per process. Once recorded, buffers dropped by
+            if self._release_pending:
+                raise RuntimeError(
+                    "Mooncake cleanup incomplete. Retry release_buffers() before registering new buffers."
+                )
+            # Connector views share the first batch. Buffers dropped by
             # unregister_buffer() come back through reregister_buffer(), so a
             # stray call here cannot register a still-registered buffer twice.
             if self.registered_buffers:
                 return
-            for ptr, size in zip(ptrs, sizes):
-                ret_value = self.transfer_engine.register_memory(ptr, size)
-                if ret_value != 0:
-                    raise RuntimeError("Mooncake memory registration failed.")
-            self.registered_buffers = list(zip(ptrs, sizes))
+            registered: list[tuple[int, int]] = []
+            try:
+                for ptr, size in zip(ptrs, sizes, strict=True):
+                    ret_value = self.transfer_engine.register_memory(ptr, size)
+                    if ret_value != 0:
+                        raise RuntimeError(
+                            f"Mooncake memory registration failed for ptr={ptr:#x}, ret_value={ret_value}"
+                        )
+                    registered.append((ptr, size))
+            except Exception:
+                self._release_buffers_locked(registered)
+                raise
+            self.registered_buffers = registered
+
+    def _unregister_memory(self, ptr: int) -> None:
+        assert self.transfer_engine is not None, "Transfer engine must be initialized"
+        ret_value = self.transfer_engine.unregister_memory(ptr)
+        if ret_value != 0:
+            raise RuntimeError(f"Mooncake memory unregistration failed for ptr={ptr:#x}, ret_value={ret_value}")
+
+    def release_buffers(self) -> None:
+        """Permanently release the shared batch after all connector users have stopped."""
+        with self.register_buffer_lock:
+            self._release_buffers_locked(self.registered_buffers)
+
+    def _release_buffers_locked(self, buffers: list[tuple[int, int]]) -> None:
+        # Try every active region, including on rollback. Only regions that
+        # could not be released must remain tracked for a subsequent retry.
+        remaining: list[tuple[int, int]] = []
+        first_error: Exception | None = None
+        for ptr, size in buffers:
+            if ptr in self._unregistered_ptrs:
+                continue
+            try:
+                self._unregister_memory(ptr)
+            except Exception as exc:
+                remaining.append((ptr, size))
+                if first_error is None:
+                    first_error = exc
+        self.registered_buffers = remaining
+        self._unregistered_ptrs.clear()
+        self._release_pending = bool(remaining)
+        if first_error is not None:
+            raise first_error
 
     def unregister_buffer(self):
         with self.register_buffer_lock:
             if len(self._unregistered_ptrs) == len(self.registered_buffers):
                 return
-            assert self.transfer_engine is not None, "Transfer engine must be initialized"
 
             # Record each buffer as it goes, so that after a failure part-way
             # reregister_buffer() restores exactly the ones this call dropped.
@@ -155,9 +198,7 @@ class GlobalTE:
             for ptr, _ in self.registered_buffers:
                 if ptr in self._unregistered_ptrs:
                     continue
-                ret_value = self.transfer_engine.unregister_memory(ptr)
-                if ret_value != 0:
-                    raise RuntimeError(f"Mooncake memory unregistration failed for ptr={ptr:#x}, ret_value={ret_value}")
+                self._unregister_memory(ptr)
                 self._unregistered_ptrs.add(ptr)
 
     def reregister_buffer(self):

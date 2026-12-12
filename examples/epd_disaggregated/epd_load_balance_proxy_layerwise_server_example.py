@@ -139,9 +139,11 @@ class PendingPrefill:
     transfer_params: dict | None = None
     dispatch: asyncio.Task[None] | None = None
     failed: asyncio.Event = field(default_factory=asyncio.Event)
+    dispatched: asyncio.Event = field(default_factory=asyncio.Event)
     error: Exception | None = None
 
     def record_result(self, task: asyncio.Task[None]) -> None:
+        self.dispatched.set()
         if not task.cancelled():
             self.error = task.exception()
             if self.error is not None:
@@ -199,6 +201,7 @@ async def _watch_prefill_failure(chunks, pending: PendingPrefill | None):
     """Stop D's HTTP request as soon as its associated P dispatch fails."""
     failed = asyncio.create_task(pending.failed.wait()) if pending is not None else None
     next_chunk = None
+    received = False
     try:
         while True:
             next_chunk = asyncio.create_task(anext(chunks))
@@ -211,14 +214,24 @@ async def _watch_prefill_failure(chunks, pending: PendingPrefill | None):
                 chunk = next_chunk.result()
             except StopAsyncIteration:
                 return
+            received = True
             yield chunk
     finally:
         with anyio.CancelScope(shield=True):
             tasks = [task for task in (next_chunk, failed) if task is not None]
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await chunks.aclose()
+            try:
+                if pending is not None and not received and next_chunk is not None and not next_chunk.done():
+                    # D may already have reserved blocks but its callback may still be in flight.
+                    # Keep the route until P completes, D replies, or the dispatch budget expires.
+                    drained = asyncio.create_task(pending.dispatched.wait())
+                    tasks.append(drained)
+                    timeout = getattr(global_args, "prefill_timeout_seconds", _DEFAULT_PREFILL_TIMEOUT_SECONDS)
+                    await asyncio.wait((next_chunk, drained), timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await chunks.aclose()
 
 
 class ServerState:
@@ -271,6 +284,7 @@ class ProxyState:
         heapq.heapify(self.pd_heap)
 
         self.req_id_future = {}
+        self.prefill_tasks: set[asyncio.Task[None]] = set()
         self.req_data_dict: dict[str, PendingPrefill] = {}
 
     def _update_pd_priority(self, server_idx: int):
@@ -457,6 +471,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        for task in proxy_state.prefill_tasks:
+            task.cancel()
+        await asyncio.gather(*proxy_state.prefill_tasks, return_exceptions=True)
         for servers in (proxy_state.encoders, proxy_state.prefillers, proxy_state.decoders, proxy_state.pds):
             for server in servers:
                 await server.client.aclose()
@@ -787,12 +804,8 @@ async def _handle_completions(api: str, request: Request):
             if proxy_state.pds:
                 proxy_state.release_pd(idx, token_score)
             else:
-                pending = proxy_state.req_data_dict.pop(request_id_api)
+                proxy_state.req_data_dict.pop(request_id_api)
                 proxy_state.release_decoder(idx, decoder_score)
-                if pending.dispatch is not None:
-                    pending.dispatch.cancel()
-                    with anyio.CancelScope(shield=True):
-                        await asyncio.gather(pending.dispatch, return_exceptions=True)
 
     return _UpstreamStreamingResponse(
         generate_stream(), media_type="text/event-stream" if req_data.get("stream") else "application/json"
@@ -887,6 +900,9 @@ async def metaserver(request: Request):
     if pending.dispatch is None:
         pending.transfer_params = params
         pending.dispatch = asyncio.create_task(_dispatch_prefill(pending, params))
+        # Client disconnects must not turn an already accepted P callback into a D engine failure.
+        proxy_state.prefill_tasks.add(pending.dispatch)
+        pending.dispatch.add_done_callback(proxy_state.prefill_tasks.discard)
         pending.dispatch.add_done_callback(pending.record_result)
     elif pending.transfer_params != params:
         raise HTTPException(status_code=409, detail="Conflicting KV transfer parameters for the active decode request")

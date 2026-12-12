@@ -19,14 +19,13 @@ from tests.e2e.pull_request.two_card.epd.epd_utils import (
     REQUEST_TIMEOUT_SECONDS,
     assert_ec_files,
     chat_completions_url,
-    clean_shared_storage,
     encoder_server_args,
     health_url,
     image_payload,
     image_urls,
     snapshot_ec_files,
+    temporary_ec_storage,
     text_payload,
-    unique_ec_path,
     wait_for_ec_files,
 )
 
@@ -52,11 +51,10 @@ def _post(port: int, payload: dict) -> requests.Response:
 )
 @wait_until_npu_memory_free()
 def test_mm_encoder_only_serves_independently() -> None:
-    shared_storage_path = unique_ec_path("encoder_only")
-    clean_shared_storage(shared_storage_path)
     encode_port = get_open_port()
-    with RemoteEPDServer(
-        vllm_serve_args=[encoder_server_args(MODEL, encode_port, shared_storage_path)],
+    with (
+        temporary_ec_storage("encoder_only") as shared_storage_path,
+        RemoteEPDServer(vllm_serve_args=[encoder_server_args(MODEL, encode_port, shared_storage_path)]),
     ):
         _assert_health(encode_port)
 
@@ -109,11 +107,10 @@ def test_mm_encoder_only_serves_independently() -> None:
 )
 @wait_until_npu_memory_free()
 def test_encoder_only_text_only_request_creates_no_ec() -> None:
-    shared_storage_path = unique_ec_path("encoder_only_text")
-    clean_shared_storage(shared_storage_path)
     encode_port = get_open_port()
-    with RemoteEPDServer(
-        vllm_serve_args=[encoder_server_args(MODEL, encode_port, shared_storage_path)],
+    with (
+        temporary_ec_storage("encoder_only_text") as shared_storage_path,
+        RemoteEPDServer(vllm_serve_args=[encoder_server_args(MODEL, encode_port, shared_storage_path)]),
     ):
         _assert_health(encode_port)
         before = snapshot_ec_files(shared_storage_path)

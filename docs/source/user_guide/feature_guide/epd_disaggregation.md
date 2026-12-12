@@ -39,6 +39,15 @@ not wait for vision encoding.
 | E + P + D | 3+ | P | P and D are also connected by a prefill-decode KV connector; see [Separate prefill and decode](#separate-prefill-and-decode). |
 | Encoder-only pooling models | 1 | none | Not EPD: `--runner pooling` models have no stage split; see [Model Runner support](#model-runner-support). |
 
+For a two-card smoke test, run the example from the repository root with
+the model available locally. It starts E and PD on cards 0 and 1, waits
+for health checks and sends the local image before benchmarking.
+
+```bash
+MM_IMAGE_PATH=docs/source/assets/deployment.png NUM_PROMPTS=4 \
+  bash examples/disaggregated_encoder/disagg_1e1pd_example.sh
+```
+
 Running the stages in separate processes gives three practical benefits:
 
 - **Independent scaling**: encoders are small compared with the language model,
@@ -918,7 +927,7 @@ The default `0` keeps Uvicorn's normal graceful shutdown. The proxy closes
 outbound sessions during lifespan shutdown after draining or cancellation.
 
 1. Send SIGTERM to the proxy and wait for it to exit.
-2. Stop the P and D instances with SIGTERM, then the E instance(s). On SIGTERM
+2. Stop D, then P (or the combined PD), and finally E. On SIGTERM
    the worker calls `ensure_kv_transfer_shutdown()` and then
    `ensure_ec_transfer_shutdown()`, which calls the connector `shutdown()`
    (see `vllm_ascend/worker/worker.py`).
@@ -931,6 +940,13 @@ outbound sessions during lifespan shutdown after draining or cancellation.
      lifecycle; follow the Mooncake guide for cleanup.
 
 ### Failure and retry semantics
+
+When P and D run separately, both example proxies accept one prompt per
+request with `n=1` and beam search disabled. Multiple decode candidates
+cannot share a single remote KV allocation. The proxy returns HTTP 400
+before dispatch for unsupported requests. Send independent requests
+concurrently. The reference proxy preserves the client's stop conditions
+on D while allowing P to complete its internal one-token handoff.
 
 - **Stage attempts**: each stage request gets up to three attempts in total
   (the initial attempt plus up to two retries).
@@ -950,7 +966,9 @@ outbound sessions during lifespan shutdown after draining or cancellation.
   subset, so retries avoid recently failed encoders. When every encoder is
   failing the proxy falls back to the full list (best effort). 4xx responses
   and other client-side errors do not mark an encoder unhealthy. With a single
-  encoder the selection is unchanged.
+  encoder the selection is unchanged. If one encoder handles multiple
+  items in a fanout round, a failure in that round takes precedence over
+  a simultaneous success when applying cooldown.
 - **Exhaustion**: before the first response bytes, both request modes return
   the last stage error (502 for connection failures, 504 for proxy timeouts,
   or the backend's original 4xx/5xx status). Backend 503 remains 503 so clients

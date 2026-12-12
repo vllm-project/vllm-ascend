@@ -22,7 +22,6 @@ from tests.e2e.pull_request.two_card.epd.epd_utils import (
     post_chat_request,
     snapshot_ec_files,
     text_payload,
-    unique_ec_path,
     wait_for_ec_files,
 )
 
@@ -47,7 +46,7 @@ def _assert_4xx(response, description: str) -> None:
 def test_text_only_matches_baseline() -> None:
     payload = text_payload("What is the capital of France? Answer in one word.", max_tokens=8)
     baseline = collect_baseline([payload])[0]
-    with epd_pair(unique_ec_path("proxy_text")) as cluster:
+    with epd_pair("proxy_text") as cluster:
         actual = post_chat(cluster.proxy_chat_url, payload)
     assert_outputs_equal(actual, baseline, context="text-only")
 
@@ -65,7 +64,7 @@ def test_text_only_matches_baseline() -> None:
 @wait_until_npu_memory_free()
 def test_empty_mm_input_returns_4xx() -> None:
     urls = image_urls()
-    with epd_pair(unique_ec_path("empty_mm")) as cluster:
+    with epd_pair("empty_mm") as cluster:
         empty_image_response = post_chat_request(
             cluster.proxy_chat_url,
             image_payload([""], "Describe this image.", max_tokens=8),
@@ -97,7 +96,7 @@ def test_empty_mm_input_returns_4xx() -> None:
 @wait_until_npu_memory_free()
 def test_overlong_images_rejected_then_recovers() -> None:
     urls = image_urls()
-    with epd_pair(unique_ec_path("overlong"), mm_limit=1) as cluster:
+    with epd_pair("overlong", mm_limit=1) as cluster:
         overlong_response = post_chat_request(
             cluster.proxy_chat_url,
             image_payload(urls[:2], "Compare these images.", max_tokens=8),
@@ -127,7 +126,7 @@ def test_concurrent_distinct_images_match_baseline() -> None:
     payloads = [image_payload([url], "Describe this image briefly.", max_tokens=16) for url in urls]
     baseline = collect_baseline(payloads)
 
-    with epd_pair(unique_ec_path("concurrent")) as cluster:
+    with epd_pair("concurrent") as cluster:
         before = snapshot_ec_files(cluster.shared_storage_path)
         request_order = [0, 1, 2, 3, 0, 1, 2, 3]
         with ThreadPoolExecutor(max_workers=len(request_order)) as executor:

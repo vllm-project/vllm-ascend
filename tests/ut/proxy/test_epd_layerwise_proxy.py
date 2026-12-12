@@ -140,17 +140,17 @@ def test_duplicate_callbacks_share_dispatch_after_waiter_cancellation(monkeypatc
     asyncio.run(check())
 
 
-def test_decode_disconnect_cancels_outstanding_prefill(monkeypatch, state):
+def test_decode_disconnect_preserves_accepted_prefill(monkeypatch, state):
     async def check():
         routing = state()
-        started = asyncio.Event()
+        started, release = asyncio.Event(), asyncio.Event()
 
         async def stream(*args, **kwargs):
             yield b"first"
 
         async def send(*args, **kwargs):
             started.set()
-            await asyncio.Event().wait()
+            await release.wait()
 
         monkeypatch.setattr(proxy, "stream_service_response_with_retry", stream)
         monkeypatch.setattr(proxy, "send_request_to_service", send)
@@ -161,8 +161,10 @@ def test_decode_disconnect_cancels_outstanding_prefill(monkeypatch, state):
         callback = asyncio.create_task(proxy.metaserver(make_request({"request_id": request_id})))
         await asyncio.wait_for(started.wait(), 2)
         await body.aclose()
-        with pytest.raises(asyncio.CancelledError):
-            await callback
+        assert not callback.done()
+        release.set()
+        await asyncio.wait_for(callback, 2)
+        assert not routing.prefill_tasks
         assert routing.req_data_dict == {}
         assert routing.prefillers[0].active_tokens == routing.prefillers[0].active_kv_cache == 0
         with pytest.raises(HTTPException) as error:
@@ -505,7 +507,7 @@ def test_asgi_disconnect_closes_upstream_and_releases_routing(http_routing, comb
                 # Disconnect while the response iterator is suspended at yield.
                 await asyncio.Event().wait()
 
-        async with http_routing(handler, combined=combined) as routing:
+        async with http_routing(handler, combined=combined, prefill_timeout=0.05) as routing:
             await asyncio.wait_for(proxy.app(asgi_scope(), receive, send), 2)
             assert closed.is_set()
             assert_routing_released(routing)
@@ -566,20 +568,24 @@ def test_asgi_prefill_failure_after_first_chunk_terminates_stream(http_routing):
     asyncio.run(check())
 
 
-def test_asgi_disconnect_cancels_active_prefill_and_decode(http_routing):
+@pytest.mark.parametrize("disconnect_before_callback", [False, True])
+def test_asgi_disconnect_drains_prefill_before_releasing_decode(http_routing, disconnect_before_callback):
     async def check():
-        disconnect = asyncio.Event()
-        prefill_closed, decode_closed = asyncio.Event(), asyncio.Event()
+        disconnect, client_closed = asyncio.Event(), asyncio.Event()
+        decode_closed = asyncio.Event()
         callbacks = []
         body_read = False
 
         async def handler(request):
             if request.url.host == "prefill":
                 disconnect.set()
-                try:
-                    await asyncio.Event().wait()
-                finally:
-                    prefill_closed.set()
+                await client_closed.wait()
+                await asyncio.sleep(0.02)
+                return httpx.Response(200, json={})
+            if disconnect_before_callback:
+                disconnect.set()
+                await client_closed.wait()
+                await asyncio.sleep(0.02)
             request_id = "cmpl-" + request.headers["x-request-id"] + "-0"
             callbacks.append(asyncio.create_task(client.post("/v1/metaserver", json={"request_id": request_id})))
             try:
@@ -593,6 +599,7 @@ def test_asgi_disconnect_cancels_active_prefill_and_decode(http_routing):
                 body_read = True
                 return {"type": "http.request", "body": b'{"prompt":"hello","stream":true}', "more_body": False}
             await disconnect.wait()
+            client_closed.set()
             return {"type": "http.disconnect"}
 
         async def send(message):
@@ -603,9 +610,10 @@ def test_asgi_disconnect_cancels_active_prefill_and_decode(http_routing):
             httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client,
         ):
             await asyncio.wait_for(proxy.app(asgi_scope(), receive, send), 2)
-            with pytest.raises(asyncio.CancelledError):
-                await callbacks[0]
-            assert prefill_closed.is_set() and decode_closed.is_set()
+            assert len(callbacks) == 1
+            assert (await callbacks[0]).status_code == 200
+            assert decode_closed.is_set()
+            assert not routing.prefill_tasks
             assert_routing_released(routing)
 
     asyncio.run(check())

@@ -13,9 +13,8 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+import tempfile
 import time
-import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -48,14 +47,9 @@ def health_url(port: int) -> str:
     return f"http://127.0.0.1:{port}/health"
 
 
-def unique_ec_path(name: str) -> str:
-    """Return a unique EC shared-storage path so parallel tests never collide."""
-    return f"/dev/shm/epd_n6a_{name}_{uuid.uuid4().hex[:8]}"
-
-
-def clean_shared_storage(shared_storage_path: str) -> None:
-    """Remove stale EC cache files left behind by an interrupted previous run."""
-    shutil.rmtree(shared_storage_path, ignore_errors=True)
+def temporary_ec_storage(name: str) -> tempfile.TemporaryDirectory[str]:
+    """Keep a private EC directory alive until every service using it has stopped."""
+    return tempfile.TemporaryDirectory(prefix=f"epd_{name}_", dir="/dev/shm")
 
 
 def snapshot_ec_files(shared_storage_path: str) -> set[Path]:
@@ -361,22 +355,27 @@ class EpdCluster:
 
 @contextmanager
 def epd_pair(
-    shared_storage_path: str,
+    name: str,
     mm_limit: int = 2,
     model: str = MODEL,
+    encode_timeout: float | None = None,
 ) -> Iterator[EpdCluster]:
     """Start E + PD instances and the reference proxy; always clean them up."""
-    clean_shared_storage(shared_storage_path)
     encode_port = get_open_port()
     decode_port = get_open_port()
     proxy_port = get_open_port()
-    server_args = [
-        encoder_server_args(model, encode_port, shared_storage_path, mm_limit=mm_limit),
-        pd_server_args(model, decode_port, shared_storage_path, mm_limit=mm_limit),
-    ]
+    proxy_args = reference_proxy_args(encode_port, decode_port, proxy_port)
+    if encode_timeout is not None:
+        proxy_args += ["--encode-timeout-seconds", str(encode_timeout)]
     with (
-        RemoteEPDServer(vllm_serve_args=server_args) as servers,
-        DisaggEpdProxy(proxy_args=reference_proxy_args(encode_port, decode_port, proxy_port)) as proxy,
+        temporary_ec_storage(name) as shared_storage_path,
+        RemoteEPDServer(
+            vllm_serve_args=[
+                encoder_server_args(model, encode_port, shared_storage_path, mm_limit=mm_limit),
+                pd_server_args(model, decode_port, shared_storage_path, mm_limit=mm_limit),
+            ]
+        ) as servers,
+        DisaggEpdProxy(proxy_args=proxy_args) as proxy,
     ):
         yield EpdCluster(
             servers=servers,

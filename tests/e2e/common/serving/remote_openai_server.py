@@ -258,6 +258,10 @@ class RemoteOpenAIServer:
         """Subclasses override this method to customize server process termination"""
         self._terminate_process_tree(self.proc)
 
+    def _remaining_descendants(self, proc: subprocess.Popen) -> list[psutil.Process]:
+        """Subclasses with isolated sessions can recover workers after the parent exits."""
+        return []
+
     def _terminate_process_tree(
         self,
         proc: subprocess.Popen,
@@ -267,34 +271,36 @@ class RemoteOpenAIServer:
         kill_timeout: float = 10,
     ) -> ProcessTreeTermination:
         """Stop a recursive process tree and retain any SIGKILL escalation."""
-        try:
-            parent = psutil.Process(proc.pid)
-        except psutil.NoSuchProcess:
-            return ProcessTreeTermination(proc.pid, (proc.pid,), {proc.pid: proc.poll()}, (), ())
-
-        children = parent.children(recursive=True)
-        processes = [parent, *children]
-        exit_codes: dict[int, int | None] = {process.pid: None for process in processes}
+        children: dict[int, psutil.Process] = {}
+        exit_codes: dict[int, int | None] = {proc.pid: proc.poll()}
         killed_pids: list[int] = []
 
-        with contextlib.suppress(psutil.NoSuchProcess):
-            parent.terminate()
-        try:
-            # Reap through Popen so callers retain the actual root exit code.
-            exit_codes[proc.pid] = proc.wait(timeout=parent_timeout)
-        except subprocess.TimeoutExpired:
+        # Never resolve an already reaped PID to a new process. Popen also
+        # checks for exit before signalling its own child.
+        if exit_codes[proc.pid] is None:
             with contextlib.suppress(psutil.NoSuchProcess):
-                parent.kill()
-                killed_pids.append(parent.pid)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                exit_codes[proc.pid] = proc.wait(timeout=kill_timeout)
+                children.update((child.pid, child) for child in psutil.Process(proc.pid).children(recursive=True))
+            proc.terminate()
+            try:
+                exit_codes[proc.pid] = proc.wait(timeout=parent_timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                killed_pids.append(proc.pid)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    exit_codes[proc.pid] = proc.wait(timeout=kill_timeout)
 
-        for child in children:
+        # Include orphans and workers started during the parent's drain.
+        children.update((child.pid, child) for child in self._remaining_descendants(proc))
+        exit_codes.update(dict.fromkeys(children))
+        # Process.wait() uses a numeric PID. Check the recorded identity first
+        # to avoid reaping an unrelated child that reused a former worker PID.
+        waitable = [child for child in children.values() if child.is_running()]
+        for child in waitable:
             with contextlib.suppress(psutil.NoSuchProcess):
                 if _process_is_alive(child):
                     child.terminate()
 
-        gone, still_alive = psutil.wait_procs(children, timeout=child_timeout)
+        gone, still_alive = psutil.wait_procs(waitable, timeout=child_timeout)
         for child in gone:
             exit_codes[child.pid] = child.returncode
 
@@ -307,12 +313,14 @@ class RemoteOpenAIServer:
         for child in gone:
             exit_codes[child.pid] = child.returncode
 
+        alive_pids = [proc.pid] if proc.poll() is None else []
+        alive_pids.extend(child.pid for child in children.values() if _process_is_alive(child))
         return ProcessTreeTermination(
             root_pid=proc.pid,
-            pids=tuple(process.pid for process in processes),
+            pids=tuple(exit_codes),
             exit_codes=exit_codes,
             killed_pids=tuple(killed_pids),
-            alive_pids=tuple(process.pid for process in processes if _process_is_alive(process)),
+            alive_pids=tuple(alive_pids),
         )
 
     def url_for(self, *parts: str) -> str:

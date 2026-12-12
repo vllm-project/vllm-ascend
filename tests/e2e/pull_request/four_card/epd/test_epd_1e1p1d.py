@@ -7,9 +7,12 @@
 from __future__ import annotations
 
 import json
+import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+import regex as re
 import requests
 from prometheus_client.parser import text_string_to_metric_families
 from vllm.utils.network_utils import get_open_port
@@ -21,22 +24,43 @@ from tests.e2e.conftest import RemoteEPDServer, wait_until_npu_memory_free
 from tests.e2e.pull_request.two_card.epd.epd_utils import (
     assert_outputs_equal,
     chat_completions_url,
-    clean_shared_storage,
     collect_baseline,
     ec_transfer_config,
     encoder_server_args,
     image_payload,
     image_urls,
-    post_chat,
     post_chat_request,
     snapshot_ec_files,
-    unique_ec_path,
+    temporary_ec_storage,
     wait_until,
 )
 
 MODEL = "Qwen/Qwen3-VL-8B-Instruct"
 MAX_MODEL_LEN = 10000
 MOONCAKE_SEGMENT_SIZE = "1GB"
+
+
+class _HandoffServers(RemoteEPDServer):
+    """Compare TP=1 sender and receiver events with the IDs returned to the clients."""
+
+    def __init__(self, *args, **kwargs):
+        self.sent: Counter[str] = Counter()
+        self.received: Counter[str] = Counter()
+        self._event_lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+
+    def _observe_output_line(self, line: str, prefix: str) -> None:
+        super()._observe_output_line(line, prefix)
+        if "Sending transmitting signal b'done_sending_msg'" in line:
+            events = self.sent
+        elif "Number of completed KV cache recv requests:" in line:
+            events = self.received
+        else:
+            return
+        # The engine can append an internal suffix after the proxy's UUID.
+        ids = re.findall(r"chatcmpl-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", line)
+        with self._event_lock:
+            events.update(ids)
 
 
 def _kv_transfer_config(role: str, kv_port: int) -> str:
@@ -187,14 +211,13 @@ def test_1e1p1d_matches_baseline() -> None:
     baseline = collect_baseline(payloads, model=MODEL)
     assert len(set(baseline)) == len(payloads), "baseline captions must distinguish the inputs"
 
-    shared_storage_path = unique_ec_path("1e1p1d")
-    clean_shared_storage(shared_storage_path)
     manager = _mooncake_manager()
-    with manager:
+    with temporary_ec_storage("1e1p1d") as shared_storage_path, manager:
         env = {
             **manager.server_envs,
             "PYTHONHASHSEED": "0",
             "VLLM_USE_V2_MODEL_RUNNER": "1",
+            "VLLM_LOGGING_LEVEL": "INFO",
         }
         encode_port = get_open_port()
         prefill_port = get_open_port()
@@ -206,7 +229,7 @@ def test_1e1p1d_matches_baseline() -> None:
             _decode_args(decode_port, kv_port),
         ]
         with (
-            RemoteEPDServer(vllm_serve_args=server_args, env_dict=env),
+            _HandoffServers(vllm_serve_args=server_args, env_dict=env) as servers,
             _layerwise_proxy(encode_port, prefill_port, decode_port, env) as proxy,
         ):
             url = chat_completions_url(proxy.port)
@@ -215,7 +238,9 @@ def test_1e1p1d_matches_baseline() -> None:
             assert not snapshot_ec_files(shared_storage_path), "unsupported fan-out reached the encoder"
             before = _remote_kv_hits(decode_port)
             with ThreadPoolExecutor(max_workers=len(payloads)) as pool:
-                outputs = list(pool.map(lambda payload: post_chat(url, payload), payloads))
+                responses = list(pool.map(lambda payload: post_chat_request(url, payload), payloads))
+            for response in responses:
+                assert response.status_code == 200, response.text
             assert len(snapshot_ec_files(shared_storage_path)) == len(payloads), "expected one EC file per image"
             wait_until(
                 lambda: _remote_kv_hits(decode_port) > before,
@@ -223,5 +248,10 @@ def test_1e1p1d_matches_baseline() -> None:
                 description="decode consuming remote prefill KV tokens",
             )
 
-    for index, (output, expected) in enumerate(zip(outputs, baseline, strict=True)):
+    # Read the final counters only after the process output readers have joined.
+    ids = Counter(response.json()["id"] for response in responses)
+    assert len(ids) == len(payloads)
+    assert servers.sent == servers.received == ids
+    for index, (response, expected) in enumerate(zip(responses, baseline, strict=True)):
+        output = response.json()["choices"][0]["message"]["content"]
         assert_outputs_equal(output, expected, context=f"E+P+D concurrent image {index}")

@@ -28,6 +28,7 @@ import time
 import aiohttp
 import pytest
 import regex as re
+from fastapi.testclient import TestClient
 
 from examples.disaggregated_encoder import disagg_epd_proxy as proxy
 
@@ -407,6 +408,57 @@ def test_maybe_prefill_forwards_kv_transfer_params(monkeypatch):
 
 
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("options", [{"n": 2, "temperature": 1.0}, {"use_beam_search": True}])
+def test_separate_prefill_rejects_multiple_handoffs_before_encode(monkeypatch, stream, options):
+    monkeypatch.setattr(proxy.app.state, "p_urls", [PREFILL_URL])
+    session = FakeSession([])
+    for name in ("encode_session", "prefill_session", "decode_session"):
+        monkeypatch.setattr(proxy, name, session)
+
+    payload = {**_image_request(), "stream": stream, **options}
+    response = TestClient(proxy.app).post("/v1/chat/completions", json=payload)
+
+    assert response.status_code == 400
+    assert not session.calls
+    assert proxy.app.state.stats.inflight == 0
+
+
+@pytest.mark.parametrize("options", [{"n": 2, "temperature": 1.0}, {"use_beam_search": True}])
+def test_combined_pd_preserves_sampling_options(monkeypatch, options):
+    encode, decode = FakeSession([FakeResponse()]), FakeSession([FakeResponse()])
+    monkeypatch.setattr(proxy, "encode_session", encode)
+    monkeypatch.setattr(proxy, "decode_session", decode)
+    payload = {**_image_request(), "stop_token_ids": [5], "min_tokens": 3, "max_tokens": 8, **options}
+
+    response = TestClient(proxy.app).post("/v1/chat/completions", json=payload)
+
+    assert response.status_code == 200
+    assert encode.calls[0]["json"]["min_tokens"] == 0
+    assert decode.calls[0]["json"] == payload
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("options", [{}, {"stop_token_ids": [5], "allowed_token_ids": [5], "stop": ["stop"]}])
+def test_only_prefill_suppresses_first_token_stops(monkeypatch, stream, options):
+    monkeypatch.setattr(proxy.app.state, "p_urls", [PREFILL_URL])
+    handoff = {"remote_request_id": "p1", "do_remote_prefill": True}
+    prefill = FakeSession([FakeResponse(body=json.dumps({"kv_transfer_params": handoff}).encode())])
+    decode = FakeSession([FakeResponse(chunks=[b"data: [DONE]\n\n"])])
+    monkeypatch.setattr(proxy, "prefill_session", prefill)
+    monkeypatch.setattr(proxy, "decode_session", decode)
+    payload = {"messages": [{"role": "user", "content": "hi"}], "stream": stream, "max_tokens": 8, **options}
+
+    response = TestClient(proxy.app).post("/v1/chat/completions", json=payload)
+
+    assert response.status_code == 200
+    primer = prefill.calls[0]["json"]
+    assert primer["max_tokens"] == primer["min_tokens"] == 1
+    assert primer["ignore_eos"] is True
+    assert not primer.get("stop") and not primer.get("stop_token_ids") and not primer.get("allowed_token_ids")
+    assert decode.calls[0]["json"] == {**payload, "kv_transfer_params": handoff}
+
+
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("stage", ["prefill", "decode", "combined"])
 @pytest.mark.parametrize(
     ("first_response", "expected_status"),
@@ -427,8 +479,6 @@ def test_maybe_prefill_forwards_kv_transfer_params(monkeypatch):
 def test_cache_consuming_requests_retry_only_before_dispatch(
     monkeypatch, stream, stage, first_response, expected_status
 ):
-    from fastapi.testclient import TestClient
-
     prefill_responses = [FakeResponse(body=b'{"kv_transfer_params":{"do_remote_prefill":true}}')]
     decode_responses = [FakeResponse(body=b'{"ok":true}', chunks=[b"data: ok\n\n"])]
     failure = first_response()
@@ -697,6 +747,27 @@ def test_fanout_requests_go_only_to_healthy_encoder(monkeypatch):
 
     assert len(session.calls) == 2
     assert all(call["url"].startswith("http://e2:2/") for call in session.calls)
+
+
+@pytest.mark.parametrize("failure", [lambda: FakeResponse(503), lambda: FakeResponse(enter_exc=TimeoutError())])
+@pytest.mark.parametrize("failed_item", [0, 2])
+def test_fanout_retry_excludes_encoder_with_mixed_results(monkeypatch, failure, failed_item):
+    urls = ["http://e1", "http://e2"]
+    _health_state(monkeypatch, urls, {})
+    monkeypatch.setattr(proxy.app.state, "encoder_dispatch_mode", proxy.EncoderDispatchMode.FANOUT)
+    responses = [FakeResponse() for _ in range(6)]
+    responses[failed_item] = failure()
+    session = FakeSession(responses)
+    monkeypatch.setattr(proxy, "encode_session", session)
+
+    async def encode():
+        await proxy.fanout_encoder_primer(_image_request(3), "parent")
+
+    asyncio.run(proxy.non_stream_retry_wrap(encode, stage="encode", delay=0))
+
+    routes = [call["url"].removesuffix("/v1/chat/completions") for call in session.calls]
+    assert routes == [urls[0], urls[1], urls[0], urls[1], urls[1], urls[1]]
+    assert proxy._encoder_urls_by_health() == [urls[1]]
 
 
 # --------------------------------------------------------------------------- #
@@ -1093,8 +1164,6 @@ def test_chat_handler_streaming_tracks_inflight_until_response(monkeypatch):
     ],
 )
 def test_failed_stream_returns_http_error_before_first_byte(monkeypatch, failure, status, label):
-    from fastapi.testclient import TestClient
-
     attempts = 1 if status == 422 else 3
     session = FakeSession([failure() for _ in range(attempts)])
     monkeypatch.setattr(proxy, "decode_session", session)
@@ -1109,8 +1178,6 @@ def test_failed_stream_returns_http_error_before_first_byte(monkeypatch, failure
 
 
 def test_stream_preserves_split_utf8_and_counts_once(monkeypatch):
-    from fastapi.testclient import TestClient
-
     content = "data: 蓝色\n\n".encode()
     response = FakeResponse(chunks=[content[:7], content[7:]])
     monkeypatch.setattr(proxy, "decode_session", FakeSession([response]))
@@ -1154,15 +1221,13 @@ def test_prefill_requires_handoff_and_does_not_mutate_request(monkeypatch):
     assert error.value.status_code == 502
     assert error.value.detail["error"] == "missing_kv_transfer_params"
     primer = session.calls[0]["json"]
-    assert primer["min_tokens"] == 0 and primer["max_completion_tokens"] == 1 and "stream_options" not in primer
+    assert primer["min_tokens"] == 1 and primer["max_completion_tokens"] == 1 and "stream_options" not in primer
     assert payload["min_tokens"] == 4 and payload["stream"] is True
 
 
 @pytest.mark.parametrize("mode", [proxy.EncoderDispatchMode.SINGLE, proxy.EncoderDispatchMode.FANOUT])
 @pytest.mark.parametrize("stream", [False, True])
 def test_http_metrics_count_multimodal_items_in_each_dispatch_mode(monkeypatch, mode, stream):
-    from fastapi.testclient import TestClient
-
     encoder_requests = 1 if mode == proxy.EncoderDispatchMode.SINGLE else 2
     monkeypatch.setattr(proxy.app.state, "encoder_dispatch_mode", mode)
     monkeypatch.setattr(proxy, "encode_session", FakeSession([FakeResponse() for _ in range(encoder_requests)]))

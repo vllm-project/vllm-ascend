@@ -251,8 +251,10 @@ the session timeout with `ClientTimeout(total=None)` and disable it.
 - In the layerwise proxy, concurrent or repeated callbacks for the same
   active decode request and KV allocation share the outcome of one prefill
   dispatch. Conflicting allocation parameters receive HTTP 409. After the
-  decode request ends, the proxy releases the dispatch and returns HTTP 404
-  for late callbacks. This state lives in the proxy process.
+  decode request ends, late callbacks receive HTTP 404. If a client leaves
+  before the first byte, the proxy keeps the route available until P finishes,
+  D replies or the dispatch budget expires. An accepted P dispatch retains
+  its own deadline and survives client disconnection.
 - In `fanout` mode each encoder request gets a child request ID and retains
   the item's UUID, media options and processor options. P and D share the
   parent request ID. Equal content with the same processing options may
@@ -348,6 +350,12 @@ Layerwise E, P and D handoffs retry only connection establishment failures.
 (default 600 seconds), including the wait for the next stream chunk. A
 timeout before the first byte returns HTTP 504. The layerwise proxy gives
 in-flight requests 30 seconds to drain on shutdown.
+
+P overlaps layer transfers with the forward pass. Before its scheduler can
+reuse source blocks, the worker waits for the last queued layer read to
+finish. Metadata queries use a separate socket per peer exchange so that a
+delayed reply cannot wake an unrelated receive. On shutdown D cancels
+outstanding callbacks and joins the callback thread.
 
 The layerwise proxy has a separate `--prefill-timeout-seconds` option with a
 positive finite default of 300 seconds. Its original D response watches the P
@@ -453,6 +461,11 @@ once streaming and once non-streaming. All 128 results matched on text,
 finish reason and token counts. The non-streaming checks also matched
 completion token IDs. E+P+D used `ECExampleConnector` for embeddings and
 `MooncakeConnectorV1` for KV pull, with one card per stage.
+
+Use the [four-topology replay guide](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_encoder/replay_pull.md)
+for the exact prompt generator, launch commands, accuracy checks and
+measurement procedure. The table below uses that 16-request workload.
+The separate 12-request CLI run later in this section uses random images.
 
 | Warm eager BF16 topology | Requests/s | P50 TTFT (ms) | Mean E / P / D (ms) | HTTP TCP payload (bytes) |
 | --- | ---: | ---: | --- | ---: |

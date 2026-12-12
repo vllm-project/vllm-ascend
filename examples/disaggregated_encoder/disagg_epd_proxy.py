@@ -417,22 +417,20 @@ async def _encode_fanout(
     failures: list[tuple[int, str, BaseException]] = []
     for idx, result in enumerate(results):
         if isinstance(result, BaseException):
-            _record_encode_failure(
-                target_urls[idx],
-                status=_http_exception_status(result),
-                error=_http_exception_error(result),
-            )
             failures.append((idx, target_urls[idx], result))
             continue
         status, body = result
         if not (200 <= status < 300):
-            _record_encode_failure(target_urls[idx], status=status)
             error = _downstream_status_error("encode", f"{target_urls[idx]}/v1/chat/completions", status, body)
             failures.append((idx, target_urls[idx], error))
         else:
             _clear_encode_failure(target_urls[idx])
 
     if failures:
+        # A peer can receive multiple items. Apply failures last so another
+        # item's success cannot undo the cooldown for this dispatch.
+        for _, url, failure in failures:
+            _record_encode_failure(url, status=_http_exception_status(failure), error=_http_exception_error(failure))
         logger.error("[%s] %d/%d encoder requests failed", req_id, len(failures), len(mm_items))
         statuses = [error.status_code if isinstance(error, HTTPException) else 502 for _, _, error in failures]
         client_errors = [status for status in statuses if 400 <= status < 500]
@@ -549,6 +547,12 @@ async def process_prefill_stage(
     logger.info("[%s] Sending prefill request to: %s", req_id, p_url)
 
     prefill_request = _one_token_request(req_data)
+    # Mooncake returns KV only on a length-capped finish. The internal P
+    # token must not stop early on EOS or the client's decoding constraints.
+    prefill_request["min_tokens"] = 1
+    prefill_request["ignore_eos"] = True
+    for key in ("stop", "stop_token_ids", "allowed_token_ids"):
+        prefill_request.pop(key, None)
     prefill_request["kv_transfer_params"] = {
         "do_remote_decode": True,
         "do_remote_prefill": False,
@@ -902,6 +906,10 @@ async def chat_completions(request: Request):
         req_id = request.headers.get("x-request-id", str(uuid.uuid4()))
 
         p_url = random.choice(app.state.p_urls) if app.state.p_urls else None
+        # P returns a single KV allocation. Multiple D children cannot
+        # independently consume and release the same remote blocks.
+        if p_url and (req_data.get("n") not in (None, 1) or req_data.get("use_beam_search")):
+            raise HTTPException(status_code=400, detail="Separate P and D require n=1 and no beam search")
         d_url = random.choice(app.state.d_urls)
 
         is_streaming = req_data.get("stream", False)

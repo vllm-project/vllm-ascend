@@ -18,8 +18,11 @@ test_cases:
         - "--model"
         - "Qwen/Qwen3-VL-8B-Instruct"
         - "--trust-remote-code"
+        - "--mm-encoder-only"
+        - "--dtype"
+        - "bfloat16"
         - "--gpu-memory-utilization"
-        - "0.01"
+        - "0.35"
         - "--enforce-eager"
         - "--no-enable-prefix-caching"
         - "--max-model-len"
@@ -37,8 +40,10 @@ test_cases:
         - "--model"
         - "Qwen/Qwen3-VL-8B-Instruct"
         - "--trust-remote-code"
+        - "--dtype"
+        - "bfloat16"
         - "--gpu-memory-utilization"
-        - "0.95"
+        - "0.7"
         - "--enforce-eager"
         - "--max-model-len"
         - "10000"
@@ -64,6 +69,21 @@ test_cases:
     test_content:
       - "chat_completion"
       - "image"
+    mm_request:
+      messages:
+        - role: "user"
+          content:
+            - type: "image_url"
+              image_url:
+                url: "{IMAGE_0}"
+            - type: "text"
+              text: "Describe this image briefly."
+      api_args:
+        max_tokens: 32
+        temperature: 0
+        seed: 42
+    # Both performance checks use the existing EPD smoke floor of 0.97 output
+    # tokens/s (1 * 0.97). A relative regression check needs a measured A3 baseline.
     benchmarks:
       warm_up:
         case_type: performance
@@ -83,8 +103,8 @@ test_cases:
         dataset_conf: textvqa/textvqa_gen_base64
         max_out_len: 2048
         batch_size: 128
-        # Inherited from tests/SIT/cases/models/configs/Qwen/Qwen3VL-8B-310p.yaml;
-        # re-baseline this value after the first A3 BF16 run.
+        # Provisional TextVQA reference from models/configs/Qwen/Qwen3VL-8B-310p.yaml
+        # (310P W8A8). Recalibrate with the first A3 BF16 EPD measurement.
         baseline: 79.98
         threshold: 1
       perf:
@@ -96,6 +116,5 @@ test_cases:
         max_out_len: 256
         batch_size: 128
         request_rate: 0
-        # Relative gate, same convention as the existing Qwen2.5-VL EPD YAML.
         baseline: 1
         threshold: 0.97

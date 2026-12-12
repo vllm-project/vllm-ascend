@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import ctypes
 import importlib.util
@@ -9,6 +10,8 @@ import types
 import unittest
 from concurrent.futures import Future
 from dataclasses import dataclass
+from functools import partial
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -226,6 +229,46 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
             self.thread.shutdown(timeout=2)
         self.assertFalse(self.thread.is_alive())
         self.engine.batch_transfer_sync_write.assert_not_called()
+
+    def test_wait_for_save_protects_sources_until_last_transfer_finishes(self):
+        active, release = threading.Event(), threading.Event()
+        worker = MooncakeLayerwiseConnectorWorker.__new__(MooncakeLayerwiseConnectorWorker)
+        worker.kv_transfer_timeout_seconds = 0.02
+        connector = MooncakeLayerwiseConnector.__new__(MooncakeLayerwiseConnector)
+        connector._is_kv_producer = True
+        connector.connector_worker = worker
+        first, last = threading.Event(), threading.Event()
+        worker._last_source_release = last
+
+        def transfer(task):
+            if task.layer_idx == 1:
+                active.set()
+                release.wait(2)
+
+        with (
+            patch(
+                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.get_world_group",
+                return_value=SimpleNamespace(local_rank=0),
+            ),
+            patch.object(self.thread, "_transfer_kv_cache", side_effect=transfer),
+        ):
+            self.thread.start()
+            try:
+                self.thread.send_queue.put(SendTask(layer_idx=0, source_released=first))
+                self.thread.send_queue.put(SendTask(layer_idx=1, source_released=last))
+                self.assertTrue(active.wait(2))
+                self.assertTrue(first.is_set())
+                with self.assertRaisesRegex(RuntimeError, "finish reading prefill KV"):
+                    connector.wait_for_save()
+                self.assertIs(worker._last_source_release, last)
+                release.set()
+                worker.kv_transfer_timeout_seconds = 2
+                connector.wait_for_save()
+                self.assertTrue(last.is_set())
+                self.assertIsNone(worker._last_source_release)
+            finally:
+                release.set()
+                self.thread.shutdown(timeout=2)
 
     def test_shutdown_refuses_to_release_an_active_sender(self):
         active, release = threading.Event(), threading.Event()
@@ -1112,11 +1155,11 @@ class TestMooncakeLayerwiseConnectorSchedulerMatchedTokens(unittest.TestCase):
             kv_transfer_params={"do_remote_prefill": True, "metaserver": "http://meta"},
         )
         blocks = _MockBlocks(unhashed=[], block_ids_tuple=([4, 5],))
-        self.scheduler.executor.submit = MagicMock()
+        self.scheduler._submit_metaserver = MagicMock()
 
         self.scheduler.update_state_after_alloc(request, blocks, num_external_tokens=16)
 
-        _, kwargs = self.scheduler.executor.submit.call_args
+        _, kwargs = self.scheduler._submit_metaserver.call_args
         self.assertEqual(kwargs["message"]["remote_block_ids"], ([4],))
 
 
@@ -1137,20 +1180,46 @@ def handoff_scheduler():
     config = MockVllmConfig()
     config.kv_transfer_config.is_kv_consumer = True
     config.kv_transfer_config.is_kv_producer = False
-    scheduler = MooncakeLayerwiseConnectorScheduler(config, MockKVCacheConfig(), "timeout_test")
-    assert scheduler.metaserver_client.timeout.read == 360.0
+    with patch.object(httpx, "AsyncClient", partial(httpx.AsyncClient, trust_env=False)):
+        scheduler = MooncakeLayerwiseConnectorScheduler(config, MockKVCacheConfig(), "timeout_test")
     try:
+        assert scheduler.metaserver_client.timeout.read == 360.0
         yield scheduler
     finally:
         scheduler.shutdown()
+
+
+def _mock_metaserver(scheduler, handler):
+    asyncio.run_coroutine_threadsafe(scheduler.metaserver_client.aclose(), scheduler._metaserver_loop).result(timeout=2)
+    scheduler.metaserver_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def test_metaserver_tls_options_are_passed_to_async_client():
+    config = MockVllmConfig()
+    config.kv_transfer_config.is_kv_consumer = True
+    config.kv_transfer_config.get_from_extra_config = MagicMock(
+        return_value={
+            "ssl_enable": True,
+            "ssl_keyfile": "client.key",
+            "ssl_certfile": "client.crt",
+            "ssl_ca_certs": "ca.crt",
+            "ssl_keyfile_password": "test",
+        }
+    )
+    with patch.object(httpx, "AsyncClient", autospec=True) as client:
+        scheduler = MooncakeLayerwiseConnectorScheduler(config, MockKVCacheConfig(), "tls_test")
+        scheduler.shutdown()
+    assert client.call_args.kwargs["verify"] == "ca.crt"
+    assert client.call_args.kwargs["cert"] == ("client.crt", "client.key", "test")
+    assert client.call_args.kwargs["timeout"] == 360.0
+    client.return_value.aclose.assert_awaited_once()
 
 
 @pytest.mark.parametrize("status", [400, 502, 504])
 def test_metaserver_http_failure_stops_scheduler_without_replay(handoff_scheduler, status):
     scheduler = handoff_scheduler
     handler = MagicMock(return_value=httpx.Response(status))
-    scheduler.metaserver_client.close()
-    scheduler.metaserver_client = httpx.Client(transport=httpx.MockTransport(handler))
+    _mock_metaserver(scheduler, handler)
     callback_done = threading.Event()
     record_result = scheduler._record_metaserver_result
 
@@ -1174,19 +1243,25 @@ def test_metaserver_http_failure_stops_scheduler_without_replay(handoff_schedule
 def test_metaserver_retries_only_connection_failures(handoff_scheduler, connect_error):
     scheduler = handoff_scheduler
     handler = MagicMock(side_effect=[connect_error("not connected"), httpx.Response(200)])
-    scheduler.metaserver_client.close()
-    scheduler.metaserver_client = httpx.Client(transport=httpx.MockTransport(handler))
-    scheduler._access_metaserver("http://meta", {})
+    _mock_metaserver(scheduler, handler)
+    scheduler._submit_metaserver("http://meta", {}).result(timeout=2)
     assert handler.call_count == 2
+
+
+def test_metaserver_gives_up_after_three_connection_attempts(handoff_scheduler):
+    handler = MagicMock(side_effect=httpx.ConnectError("not connected"))
+    _mock_metaserver(handoff_scheduler, handler)
+    with pytest.raises(httpx.ConnectError):
+        handoff_scheduler._submit_metaserver("http://meta", {}).result(timeout=2)
+    assert handler.call_count == 3
 
 
 @pytest.mark.parametrize("transport_error", [httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError])
 def test_metaserver_ambiguous_transport_failure_is_not_replayed(handoff_scheduler, transport_error):
     scheduler = handoff_scheduler
     handler = MagicMock(side_effect=transport_error("request may have been accepted"))
-    scheduler.metaserver_client.close()
-    scheduler.metaserver_client = httpx.Client(transport=httpx.MockTransport(handler))
-    future = scheduler.executor.submit(scheduler._access_metaserver, "http://meta", {})
+    _mock_metaserver(scheduler, handler)
+    future = scheduler._submit_metaserver("http://meta", {})
     with pytest.raises(transport_error):
         future.result(timeout=2)
     scheduler._pending_remote_recvs.add("req")
@@ -1202,7 +1277,7 @@ def test_late_callback_failure_requires_confirmed_receive_completion(handoff_sch
     scheduler = handoff_scheduler
     request = MockRequest("req-12345678", kv_transfer_params={"do_remote_prefill": True, "metaserver": "http://meta"})
     callback = Future()
-    with patch.object(scheduler.executor, "submit", return_value=callback):
+    with patch.object(scheduler, "_submit_metaserver", return_value=callback):
         scheduler.update_state_after_alloc(request, _MockBlocks([], ([1],)), num_external_tokens=4)
     scheduler.build_connector_meta(MagicMock())
     if completed:
@@ -1229,23 +1304,76 @@ def test_late_callback_failure_requires_confirmed_receive_completion(handoff_sch
 
 def test_connector_shutdown_closes_scheduler_client_and_cancels_pending_work(handoff_scheduler):
     scheduler = handoff_scheduler
-    scheduler.executor.shutdown(wait=True)
-    scheduler.executor = MagicMock()
-    scheduler.metaserver_client.close()
-    scheduler.metaserver_client = MagicMock()
+    scheduler._metaserver_slots = asyncio.Semaphore(1)
+    scheduler._METASERVER_SHUTDOWN_TIMEOUT = 2
     connector = MooncakeLayerwiseConnector.__new__(MooncakeLayerwiseConnector)
     connector.connector_scheduler = scheduler
     connector.connector_worker = None
-    connector.shutdown()
-    connector.shutdown()
-    scheduler.executor.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
-    scheduler.metaserver_client.close.assert_called_once_with()
-    scheduler._access_metaserver("http://meta", {})
-    scheduler.metaserver_client.post.assert_not_called()
-    cancelled = Future()
-    cancelled.cancel()
-    scheduler._record_metaserver_result("cancelled", cancelled)
+    received = threading.Event()
+    disconnected = threading.Event()
+
+    class NoReplyHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.connection.settimeout(5)
+            self.rfile.read(int(self.headers["Content-Length"]))
+            received.set()
+            # Wait for the client to disconnect without sending an HTTP reply.
+            if self.rfile.read(1) == b"":
+                disconnected.set()
+
+    with HTTPServer(("127.0.0.1", 0), NoReplyHandler) as server:
+        server.timeout = 5
+        thread = threading.Thread(target=server.handle_request, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/"
+            request = MockRequest("req-12345678", kv_transfer_params={"do_remote_prefill": True, "metaserver": url})
+            scheduler.update_state_after_alloc(request, _MockBlocks([], ([1],)), num_external_tokens=4)
+            assert received.wait(2)
+            queued = scheduler._submit_metaserver(url, {})
+            connector.shutdown()
+            connector.shutdown()
+            assert disconnected.wait(1)
+            assert queued.cancelled()
+        finally:
+            thread.join(timeout=6)
+    assert not thread.is_alive()
+    assert not scheduler._metaserver_thread.is_alive()
+    assert scheduler._metaserver_loop.is_closed()
+    assert scheduler.metaserver_client.is_closed
+    assert scheduler._pending_remote_recvs == {request.request_id}
     assert scheduler._metaserver_errors.empty()
+    with pytest.raises(RuntimeError, match="shutting down"):
+        scheduler._submit_metaserver(url, {})
+
+
+def test_metaserver_shutdown_reports_stalled_loop_and_can_retry(handoff_scheduler):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def stall():
+        entered.set()
+        release.wait(5)
+
+    scheduler = handoff_scheduler
+    handler = MagicMock(return_value=httpx.Response(200))
+    _mock_metaserver(scheduler, handler)
+    scheduler._metaserver_loop.call_soon_threadsafe(stall)
+    try:
+        assert entered.wait(2)
+        queued = scheduler._submit_metaserver("http://meta", {})
+        with (
+            patch.object(scheduler, "_METASERVER_SHUTDOWN_TIMEOUT", 0.01),
+            pytest.raises(RuntimeError, match="did not stop"),
+        ):
+            scheduler.shutdown()
+    finally:
+        release.set()
+        scheduler.shutdown()
+    assert queued.cancelled()
+    handler.assert_not_called()
+    assert scheduler.metaserver_client.is_closed
+    assert not scheduler._metaserver_thread.is_alive()
 
 
 @pytest.fixture
@@ -1292,24 +1420,17 @@ def test_worker_shutdown_defers_unregistration_until_shared_users_stop(producer)
     worker._registered_staging_ptrs = {0x2000, 0x3000} if producer else set()
     worker.kv_send_layer_thread = MagicMock() if producer else None
     worker.kv_recv_layer_thread = None if producer else MagicMock()
-    worker.remote_sockets_lock = threading.Lock()
-    worker.remote_sockets = {}
-    socket = MagicMock()
-    worker._owned_remote_sockets = {socket}
-    worker.remote_poller = MagicMock()
     worker.engine = MagicMock()
     worker.engine.unregister_memory.return_value = 0
     worker.k_buffer = worker.v_buffer = object()
     with patch(
-        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.global_te.unregister_buffer"
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.global_te.release_buffers"
     ) as unregister:
         with pytest.raises(RuntimeError, match="threads must stop"):
             worker.release_registered_buffers()
         worker.shutdown()
         unregister.assert_not_called()
         worker.engine.unregister_memory.assert_not_called()
-        socket.close.assert_called_once_with(linger=0)
-        socket.context.destroy.assert_called_once_with(linger=0)
         worker.release_registered_buffers()
         worker.release_registered_buffers()
         worker.shutdown()
@@ -1328,7 +1449,7 @@ def test_worker_shutdown_keeps_registration_if_sender_cannot_stop():
     worker.kv_recv_layer_thread = None
     with (
         patch(
-            "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.global_te.unregister_buffer"
+            "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.global_te.release_buffers"
         ) as unregister,
         pytest.raises(RuntimeError, match="sender is still active"),
     ):
@@ -1452,7 +1573,8 @@ class TestMooncakeLayerwiseConnectorScheduler_More(unittest.TestCase):
         req.num_computed_tokens = 0
         blocks = _MockBlocks(unhashed=[4, 5, 6], block_ids_tuple=([[4, 5, 6]],))
 
-        self.scheduler.update_state_after_alloc(req, blocks, num_external_tokens=8)
+        with patch.object(self.scheduler, "_submit_metaserver"):
+            self.scheduler.update_state_after_alloc(req, blocks, num_external_tokens=8)
         self.assertIn("req_u1", self.scheduler._reqs_need_recv)
         record = self.scheduler._reqs_need_recv["req_u1"]
         self.assertIs(record[0], req)
@@ -1626,22 +1748,36 @@ class TestHelperFunctions(unittest.TestCase):
     def test_ensure_zmq_recv_success(self, _):
         mock_socket = MagicMock()
         mock_socket.recv.return_value = b"response"
-        mock_poller = MagicMock()
-        mock_poller.poll.return_value = [
-            (mock_socket, zmq.POLLIN)  # type: ignore
-        ]
-        path = "127.0.0.1:12345"
-        data = ensure_zmq_recv(mock_socket, mock_poller, path)
+        mock_socket.poll.return_value = zmq.POLLIN
+        data = ensure_zmq_recv(mock_socket, "127.0.0.1:12345")
         self.assertEqual(data, b"response")
+        mock_socket.poll.assert_called_once_with(1000, zmq.POLLIN)
+        mock_socket.recv.assert_called_once_with(flags=zmq.DONTWAIT)
 
-    @patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.logger")
-    def test_ensure_zmq_recv_timeout_and_fail(self, _):
-        mock_socket = MagicMock()
-        mock_poller = MagicMock()
-        mock_poller.poll.return_value = []
-        path = "127.0.0.1:12345"
+    def test_ensure_zmq_recv_timeout_and_fail(self):
+        sock = MagicMock()
+        sock.poll.return_value = 0
         with self.assertRaises(RuntimeError):
-            ensure_zmq_recv(mock_socket, mock_poller, path, timeout=0.01, max_retries=2)
+            ensure_zmq_recv(sock, "unresponsive", timeout=0.01, max_retries=2)
+        sock.recv.assert_not_called()
+        self.assertEqual(sock.poll.call_count, 2)
+
+    def test_metadata_timeout_releases_request_socket(self):
+        worker = MooncakeLayerwiseConnectorWorker.__new__(MooncakeLayerwiseConnectorWorker)
+        worker.remote_layer_metadata = {}
+        worker.encoder = MagicMock()
+        worker.timeout = 0.01
+        req = MagicMock(remote_host="127.0.0.1", remote_port=12345)
+        ctx = MagicMock()
+        sock = ctx.__enter__.return_value
+        sock.poll.return_value = 0
+        with (
+            patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.zmq_ctx", return_value=ctx),
+            self.assertRaisesRegex(RuntimeError, "Failed to receive"),
+        ):
+            worker.update_decoder_info("req", req)
+        ctx.__exit__.assert_called_once()
+        sock.recv.assert_not_called()
 
 
 class TestMooncakeLayerwiseConnectorForScheduler(unittest.TestCase):
@@ -1787,6 +1923,7 @@ def _make_worker_for_cache_write_event_test():
     worker.sparse_sfa_c8_layers = set()
     worker.kv_cache_specs = [MagicMock()]
     worker.kv_send_layer_thread = MagicMock()
+    worker.kv_transfer_timeout_seconds = 1
     worker.update_decoder_info = MagicMock(side_effect=lambda _req_id, req_meta: req_meta)
     worker._mark_layer_reuse_pending = MagicMock()
 
@@ -1810,6 +1947,8 @@ def test_mooncake_save_consumes_early_cache_write_event():
 
     cache_write_event.record.assert_called_once_with()
     queued_send_task = worker.kv_send_layer_thread.send_queue.put.call_args.args[0]
+    assert worker._last_source_release is queued_send_task.source_released
+    assert not worker._last_source_release.is_set()
     assert queued_send_task.wait_event is cache_write_event
     assert worker._cache_write_events == [None]
 
@@ -1858,6 +1997,8 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
         del self.worker.current_layer
         self.worker.total_layers = 2
         self.worker.index_to_name = {0: ["layer0"], 1: ["mtp.layer1"]}
+        # This step-order test replaces the sender, so complete its reads synchronously.
+        self.worker.kv_send_layer_thread.send_queue.put.side_effect = lambda task, **_: task.source_released.set()
         self.worker.layer_metadata["mtp.layer1"] = _make_layer_metadata(tensor_group_idx=[0])
         self.worker.num_kv_cache_groups = 1
         self.worker.kernel_block_size_scale = [2]

@@ -18,10 +18,8 @@
 """Reusable EPD (encoder-prefill-decode) test server helpers."""
 
 import copy
-import json
 import os
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -66,6 +64,7 @@ class RemoteEPDServer(RemoteOpenAIServer):
         self._proc_list = []
         self.exit_codes: list[int | None] = []
         self.shutdown_results: dict[int, ProcessTreeTermination] = {}
+        self._session_children: dict[int, dict[int, psutil.Process]] = {}
         self._output_threads: dict[int, tuple[threading.Thread, threading.Thread]] = {}
         self._forced_shutdown_messages: dict[str, deque[str]] = {}
         self._terminated_instances: dict[int, int | None] = {}
@@ -104,6 +103,7 @@ class RemoteEPDServer(RemoteOpenAIServer):
         visible = self.env_dict.get("ASCEND_RT_VISIBLE_DEVICES", os.environ.get("ASCEND_RT_VISIBLE_DEVICES", ""))
         devices = [device.strip() for device in visible.split(",") if device.strip()]
         serve_arg_cmd = ["vllm", "serve"]
+        deadline = time.monotonic() + (float(max_wait_seconds) if max_wait_seconds is not None else 2800.0)
 
         try:
             for i, vllm_serve_arg in enumerate(self.vllm_serve_args_list):
@@ -133,19 +133,18 @@ class RemoteEPDServer(RemoteOpenAIServer):
                 proc = self._start_server_with_prefix([*serve_arg_cmd, *vllm_serve_arg], instance_env, f"[VLLM_{i}] ")
                 self._proc_list.append(proc)
 
-            timeout_value = float(max_wait_seconds) if max_wait_seconds is not None else 2800.0
-            super()._wait_for_multiple_servers(
-                [(self.host, url) for url in self.health_url_list], timeout=timeout_value, always_check_nodes=True
-            )
+                # Launch the next stage only when all its predecessors are
+                # ready. Share the startup budget across the whole topology.
+                super()._wait_for_multiple_servers(
+                    [(self.host, url) for url in self.health_url_list],
+                    timeout=max(0.0, deadline - time.monotonic()),
+                    always_check_nodes=True,
+                )
         except BaseException:
             # A later instance or the readiness wait can fail after earlier
             # instances already started. __enter__/__exit__ are not reached in
             # that case, so terminate here instead of leaking NPU-holding peers.
             self._terminate_server()
-            try:
-                self._delete_shm()
-            except Exception:
-                traceback.print_exc()
             raise
 
     def _poll(self) -> int | None:
@@ -160,33 +159,6 @@ class RemoteEPDServer(RemoteOpenAIServer):
             if result is not None:
                 return result
         return None
-
-    def _delete_shm(self) -> list[str]:
-        """Delete the EC shared-storage paths of all instances and return them.
-
-        Idempotent: ``shutil.rmtree(..., ignore_errors=True)`` makes repeated
-        calls safe, and an unparsable ``--ec-transfer-config`` only warns instead
-        of crashing the context-manager exit path.
-        """
-        deleted: list[str] = []
-        for i, arg in enumerate(getattr(self, "vllm_serve_args_list", [])):
-            if "--ec-transfer-config" not in arg:
-                continue
-            index = arg.index("--ec-transfer-config")
-            config_str = arg[index + 1]
-            try:
-                config_dict = json.loads(config_str)
-            except (TypeError, ValueError) as exc:
-                print(f"warning: failed to parse --ec-transfer-config for instance {i}: {exc}")
-                continue
-            extra_config = config_dict.get("ec_connector_extra_config") if isinstance(config_dict, dict) else None
-            shm_path = extra_config.get("shared_storage_path") if isinstance(extra_config, dict) else None
-            if not shm_path:
-                continue
-            print(f"delete shm_path is: {shm_path}")
-            shutil.rmtree(str(shm_path), ignore_errors=True)
-            deleted.append(str(shm_path))
-        return deleted
 
     def _observe_output_line(self, line: str, prefix: str) -> None:
         """Keep bounded evidence of forced shutdown performed inside vLLM."""
@@ -217,7 +189,9 @@ class RemoteEPDServer(RemoteOpenAIServer):
             stderr=subprocess.PIPE,
             universal_newlines=True,
             bufsize=1,
+            start_new_session=True,
         )
+        self._session_children[proc.pid] = {}
         stdout_thread = threading.Thread(target=self._read_output, args=(proc.stdout, log_prefix), daemon=True)
         stderr_thread = threading.Thread(target=self._read_output, args=(proc.stderr, log_prefix), daemon=True)
         self._output_threads[proc.pid] = (stdout_thread, stderr_thread)
@@ -245,30 +219,40 @@ class RemoteEPDServer(RemoteOpenAIServer):
                 self._join_output_readers(proc)
             return self.exit_codes
         print("vllm instance is stopping")
-        terminated = getattr(self, "_terminated_instances", {})
-        self._terminated_instances = terminated
-        self.exit_codes = []
-        for index, proc in enumerate(self._proc_list):
-            if index in terminated:
-                self._join_output_readers(proc)
-                self.exit_codes.append(terminated[index])
-                continue
-            result = self._terminate_process_tree(proc)
-            if result is not None:
-                self.shutdown_results[proc.pid] = result
-            try:
-                code = proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                code = None
-            self._join_output_readers(proc)
-            terminated[index] = code
-            self.exit_codes.append(code)
+        # Drain consumers before their producers, while keeping codes in
+        # launch order for callers that index the E/P/D instances.
+        self.exit_codes = [None] * len(self._proc_list)
+        for index in reversed(range(len(self._proc_list))):
+            self.exit_codes[index] = self.terminate_instance(index)
         self._terminated = True
         return self.exit_codes
 
     def _terminate_server(self) -> None:
         """Override the framework hook; the exit codes are exposed through stop()."""
         self._terminate_servers()
+
+    def _remaining_descendants(self, proc: subprocess.Popen) -> list[psutil.Process]:
+        """Recover reparented workers from this launch's private session."""
+        known = getattr(self, "_session_children", {}).get(proc.pid)
+        if known is None:
+            return []
+        members = {}
+        for pid in psutil.pids():
+            if pid == proc.pid:
+                continue
+            try:
+                if os.getsid(pid) == proc.pid:
+                    worker = psutil.Process(pid)
+                    # Check membership again after capturing the process identity.
+                    if os.getsid(pid) == proc.pid:
+                        members[pid] = worker
+            except (ProcessLookupError, PermissionError, psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        # If the root PID already belongs to another process, its new session
+        # isn't ours. Keep only the psutil identities recorded before exit.
+        if proc.poll() is None or not psutil.pid_exists(proc.pid):
+            known.update(members)
+        return list(known.values())
 
     def instance_pids(self, *, include_children: bool = False) -> list[int]:
         """Return roots, optionally including live and recorded descendants."""
@@ -277,10 +261,18 @@ class RemoteEPDServer(RemoteOpenAIServer):
             for result in self.shutdown_results.values():
                 pids.update(dict.fromkeys(result.pids))
             for proc in self._proc_list:
+                if proc.pid in self.shutdown_results:
+                    continue
                 try:
+                    if proc.poll() is not None:
+                        pids.update(dict.fromkeys(child.pid for child in self._remaining_descendants(proc)))
+                        continue
                     children = psutil.Process(proc.pid).children(recursive=True)
                 except psutil.NoSuchProcess:
                     continue
+                known = getattr(self, "_session_children", {}).get(proc.pid)
+                if known is not None:
+                    known.update((child.pid, child) for child in children)
                 pids.update(dict.fromkeys(child.pid for child in children))
         return list(pids)
 
@@ -363,9 +355,8 @@ class RemoteEPDServer(RemoteOpenAIServer):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        """Context manager exit: stop processes, clean EC storage, verify the exit."""
+        """Stop processes and verify exit. The caller owns any shared EC directories."""
         self._terminate_server()
-        self._delete_shm()
         # Never mask an exception raised inside the ``with`` block with a teardown assertion.
         if exc_type is None and getattr(self, "assert_clean_exit", True):
             self._assert_clean_shutdown()
@@ -397,6 +388,7 @@ class DisaggEpdProxy(RemoteEPDServer):
         self._proc_list = list()
         self.exit_codes: list[int | None] = []
         self.shutdown_results: dict[int, ProcessTreeTermination] = {}
+        self._session_children: dict[int, dict[int, psutil.Process]] = {}
         self._output_threads: dict[int, tuple[threading.Thread, threading.Thread]] = {}
         self._forced_shutdown_messages: dict[str, deque[str]] = {}
         self._terminated = False
