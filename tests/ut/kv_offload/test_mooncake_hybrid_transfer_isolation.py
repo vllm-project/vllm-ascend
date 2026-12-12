@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import ast
 import math
+import pickle
 import queue
+import re
 import struct
 import threading
 import time
@@ -21,7 +23,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal, Protocol
 from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -46,7 +48,30 @@ def load_transfer_definitions():
         "get_ip": lambda: "127.0.0.1",
         "group_concurrent_contiguous": MagicMock(),
         "KVCacheTensorLayout": SimpleNamespace,
+        "MooncakeAgentMetadata": Any,
+        "Counter": __import__("collections").Counter,
+        "Literal": Literal,
+        "Protocol": Protocol,
+        "re": re,
+        "msgspec": SimpleNamespace(
+            msgpack=SimpleNamespace(
+                Encoder=lambda: SimpleNamespace(encode=pickle.dumps),
+                Decoder=lambda **kwargs: SimpleNamespace(decode=pickle.loads),
+                decode=pickle.loads,
+            )
+        ),
+        "GET_META_MSG": b"get_meta_msg",
+        "GET_META_REPLY_MSG": b"get_meta_reply",
+        "DONE_RECVING_MSG": b"done_recving_msg",
     }
+    layout_source = CONVERTER.with_name("mooncake_layout.py").read_text(encoding="utf-8")
+    layout_tree = ast.parse(layout_source)
+    layout_tree.body = [
+        node
+        for node in layout_tree.body
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.Assign, ast.AnnAssign))
+    ]
+    exec(compile(layout_tree, str(CONVERTER.with_name("mooncake_layout.py")), "exec"), namespace)
     tree = ast.parse(CONVERTER.read_text(encoding="utf-8"))
     tree.body = [node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.Assign))]
     exec(compile(tree, str(CONVERTER), "exec"), namespace)
@@ -55,7 +80,13 @@ def load_transfer_definitions():
     storage_size_helper = next(
         node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_get_group_storage_block_size"
     )
-    exec(compile(ast.Module(body=[storage_size_helper], type_ignores=[]), str(CONNECTOR), "exec"), namespace)
+    tensor_layout_helper = next(
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_tensor_layout_component"
+    )
+    exec(
+        compile(ast.Module(body=[storage_size_helper, tensor_layout_helper], type_ignores=[]), str(CONNECTOR), "exec"),
+        namespace,
+    )
     receiver = next(
         node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "KVCacheRecvingThread"
     )
@@ -70,6 +101,7 @@ def load_transfer_definitions():
             "_transfer_homogeneous_groups",
             "_needs_heterogeneous_conversion",
             "_transfer_heterogeneous_groups",
+            "_validate_homogeneous_peer_layout",
             "_mark_request_task_done",
             "_handle_request",
             "get_block_ids_with_load_errors",
@@ -81,7 +113,10 @@ def load_transfer_definitions():
     worker.body = [
         node for node in worker.body if isinstance(node, ast.FunctionDef) and node.name == "_get_group_tensor_layouts"
     ]
-    tree.body = [receiver, worker]
+    sender = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "KVCacheSendingThread")
+    sender.bases = []
+    sender.body = [node for node in sender.body if isinstance(node, ast.FunctionDef) and node.name == "run_busy_loop"]
+    tree.body = [receiver, sender, worker]
     exec(compile(tree, str(CONNECTOR), "exec"), namespace)
     return namespace
 
@@ -96,6 +131,8 @@ class TestHybridTransferIsolation(unittest.TestCase):
         self.receiver.remote_te_port = {"remote": {6000: 6001}}
         self.receiver.remote_tensor_layouts = {"remote": {6000: []}}
         self.receiver.remote_group_tensor_layouts = {"remote": {6000: []}}
+        self.receiver.local_group_tensor_layouts = []
+        self.receiver.remote_transfer_routes = {"remote": {6000: self.ns["KVTransferRoute"]("homogeneous", "", "")}}
         self.receiver.request_task_counts = defaultdict(int)
         self.receiver.finished_request_markers = set()
         self.receiver.request_task_counts_lock = threading.Lock()
@@ -104,6 +141,10 @@ class TestHybridTransferIsolation(unittest.TestCase):
         self.receiver.invalid_block_ids_lock = threading.Lock()
         self.receiver._get_remote_metadata = MagicMock()
         self.receiver.heterogeneous_transfer = MagicMock()
+        self.receiver.heterogeneous_transfers = {
+            self.ns["DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8"]: self.receiver.heterogeneous_transfer
+        }
+        self.converter_key = self.ns["DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8"]
         self.req = {
             "remote_request_id": "request-1",
             "remote_engine_id": "remote",
@@ -123,13 +164,46 @@ class TestHybridTransferIsolation(unittest.TestCase):
             with self.subTest(staging=staging is not None, dtypes=dtypes):
                 self.receiver.heterogeneous_staging_buffer = staging
                 self.receiver.remote_tensor_layouts["remote"][6000] = [SimpleNamespace(dtype=d) for d in dtypes]
+                self.receiver.remote_transfer_routes["remote"][6000] = self.ns["KVTransferRoute"](
+                    "homogeneous", "same-layout", "same-layout"
+                )
                 self.receiver._transfer_homogeneous_groups = MagicMock()
                 self.receiver._transfer_heterogeneous_groups = MagicMock()
                 self.receiver._transfer_kv_cache_all_groups(self.req)
                 self.receiver._transfer_homogeneous_groups.assert_called_once_with(self.req)
                 self.receiver._transfer_heterogeneous_groups.assert_not_called()
 
+    def test_homogeneous_direct_path_checks_physical_layout_before_dma(self):
+        self.receiver.block_len_per_addr = [128]
+        self.receiver.block_stride_per_addr = [256]
+        self.receiver.group_block_sizes = [16]
+        self.receiver.group_tensor_layouts = [
+            SimpleNamespace(name="layer.k_cache", dtype="torch.bfloat16", group_ids=[0], tensor_index=0)
+        ]
+        self.receiver.local_group_tensor_layouts = self.receiver.group_tensor_layouts
+        valid_peer = SimpleNamespace(
+            block_lens=[128],
+            block_strides=[256],
+            group_block_sizes=[16],
+            group_tensor_layouts=[
+                SimpleNamespace(name="layer.k_cache", dtype="torch.bfloat16", group_ids=[0], tensor_index=0)
+            ],
+        )
+        self.receiver._validate_homogeneous_peer_layout(valid_peer)
+
+        invalid_peer = SimpleNamespace(
+            block_lens=[128],
+            block_strides=[512],
+            group_block_sizes=[16],
+            group_tensor_layouts=valid_peer.group_tensor_layouts,
+        )
+        with self.assertRaisesRegex(RuntimeError, "physical block strides"):
+            self.receiver._validate_homogeneous_peer_layout(invalid_peer)
+
     def test_heterogeneous_peer_is_delegated_with_its_metadata(self):
+        self.receiver.remote_transfer_routes["remote"][6000] = self.ns["KVTransferRoute"](
+            "heterogeneous", "source", "target", converter_key=self.converter_key
+        )
         self.receiver.remote_tensor_layouts["remote"][6000] = [SimpleNamespace(dtype="torch.int8")]
         self.receiver.remote_group_tensor_layouts["remote"][6000] = [SimpleNamespace(dtype="torch.int8", group_ids=[0])]
         self.receiver.remote_block_strides = {"remote": {6000: [131072]}}
@@ -147,6 +221,9 @@ class TestHybridTransferIsolation(unittest.TestCase):
         self.assertIs(peer.tensor_layouts, self.receiver.remote_group_tensor_layouts["remote"][6000])
 
     def test_legacy_heterogeneous_metadata_fails_before_any_dma(self):
+        self.receiver.remote_transfer_routes["remote"][6000] = self.ns["KVTransferRoute"](
+            "heterogeneous", "source", "target", converter_key=self.converter_key
+        )
         self.receiver.remote_tensor_layouts["remote"][6000] = [SimpleNamespace(dtype="torch.int8")]
         self.receiver._transfer_homogeneous_groups = MagicMock()
         with self.assertRaisesRegex(RuntimeError, "per-group tensor metadata"):
@@ -160,6 +237,9 @@ class TestHybridTransferIsolation(unittest.TestCase):
         def load(host, port):
             self.assertEqual((host, port), ("host", 6000))
             self.receiver.remote_tensor_layouts["remote"][port] = [SimpleNamespace(dtype="torch.int8")]
+            self.receiver.remote_transfer_routes["remote"][port] = self.ns["KVTransferRoute"](
+                "heterogeneous", "source", "target", converter_key=self.converter_key
+            )
 
         self.receiver._get_remote_metadata.side_effect = load
         self.receiver._transfer_heterogeneous_groups = MagicMock()
@@ -174,6 +254,10 @@ class TestHybridTransferIsolation(unittest.TestCase):
         self.receiver.remote_tensor_layouts["remote"] = {
             6000: [SimpleNamespace(dtype="torch.int8")],
             6002: [SimpleNamespace(dtype="torch.float8_e4m3fn")],
+        }
+        self.receiver.remote_transfer_routes["remote"] = {
+            6000: self.ns["KVTransferRoute"]("heterogeneous", "source", "target", self.converter_key),
+            6002: self.ns["KVTransferRoute"]("homogeneous", "same", "same"),
         }
         self.receiver._transfer_heterogeneous_groups = MagicMock()
         self.receiver._transfer_homogeneous_groups = MagicMock()
@@ -193,12 +277,65 @@ class TestHybridTransferIsolation(unittest.TestCase):
         self.receiver._get_remote_metadata.assert_not_called()
 
     def test_conversion_failure_does_not_fall_back_to_homogeneous_dma(self):
+        self.receiver.remote_transfer_routes["remote"][6000] = self.ns["KVTransferRoute"](
+            "heterogeneous", "source", "target", converter_key=self.converter_key
+        )
         self.receiver.remote_tensor_layouts["remote"][6000] = [SimpleNamespace(dtype="torch.int8")]
         self.receiver._transfer_heterogeneous_groups = MagicMock(side_effect=RuntimeError("conversion failed"))
         self.receiver._transfer_homogeneous_groups = MagicMock()
         with self.assertRaisesRegex(RuntimeError, "conversion failed"):
             self.receiver._transfer_kv_cache_all_groups(self.req)
         self.receiver._transfer_homogeneous_groups.assert_not_called()
+
+    def test_unsupported_layout_pair_fails_without_entering_either_transfer_path(self):
+        self.receiver.remote_transfer_routes["remote"][6000] = self.ns["KVTransferRoute"](
+            "unsupported", "glm5_next.kda.int8.v1", "glm5_next.kda.fp8.v1", reason="no converter"
+        )
+        self.receiver._transfer_heterogeneous_groups = MagicMock()
+        self.receiver._transfer_homogeneous_groups = MagicMock()
+        with self.assertRaisesRegex(RuntimeError, "no converter"):
+            self.receiver._transfer_kv_cache_all_groups(self.req)
+        self.receiver._transfer_heterogeneous_groups.assert_not_called()
+        self.receiver._transfer_homogeneous_groups.assert_not_called()
+
+    def test_producer_handshake_route_matches_independent_consumer_resolution(self):
+        sender = self.ns["KVCacheSendingThread"]()
+        sender.metadata = SimpleNamespace(
+            layout_kind=self.ns["DEEPSEEK_V4_FLASH_INT8_BF16"],
+            heterogeneous_enabled=True,
+            metadata_version=3,
+            engine_id="prefill-engine",
+        )
+        sock = MagicMock()
+        encoder = self.ns["msgspec"].msgpack.Encoder()
+        consumer_manifest = {
+            "layout_kind": self.ns["DEEPSEEK_V4_FLASH_FP8_PACKED"],
+            "heterogeneous_enabled": True,
+            "metadata_version": 3,
+        }
+        sock.recv_multipart.side_effect = [
+            [b"decode-peer", b"", encoder.encode((self.ns["GET_META_MSG"], consumer_manifest))],
+            SystemExit,
+        ]
+        with self.assertRaises(SystemExit):
+            sender.run_busy_loop(sock)
+
+        reply = self.ns["msgspec"].msgpack.decode(sock.send_multipart.call_args.args[0][2])
+        self.assertEqual(reply[0], self.ns["GET_META_REPLY_MSG"])
+        self.assertEqual(reply[2], "heterogeneous")
+        self.assertEqual(reply[3], self.converter_key)
+
+        consumer_route = self.ns["resolve_metadata_route"](
+            sender.metadata.layout_kind,
+            consumer_manifest["layout_kind"],
+            source_heterogeneous_enabled=sender.metadata.heterogeneous_enabled,
+            target_heterogeneous_enabled=consumer_manifest["heterogeneous_enabled"],
+            source_metadata_version=sender.metadata.metadata_version,
+            target_metadata_version=consumer_manifest["metadata_version"],
+        )
+        self.assertEqual(
+            (reply[2], reply[3], reply[4]), (consumer_route.mode, consumer_route.converter_key, consumer_route.reason)
+        )
 
     def test_failed_pull_marks_destination_blocks_after_all_pulls_finish(self):
         receiver = self.receiver
@@ -617,8 +754,8 @@ class TestHeterogeneousTransfer(unittest.TestCase):
         ]
         events = []
         self.engine.batch_transfer_sync_read.side_effect = lambda *args: events.append("dma") or 0
-        self.torch.ops._C_ascend.indexer_compress_epilog_v2.side_effect = (
-            lambda *args, **kwargs: events.append("convert")
+        self.torch.ops._C_ascend.indexer_compress_epilog_v2.side_effect = lambda *args, **kwargs: events.append(
+            "convert"
         )
         self.torch.npu.current_stream.return_value.synchronize.side_effect = lambda: events.append("sync")
         with patch("os.path.exists", return_value=False):
