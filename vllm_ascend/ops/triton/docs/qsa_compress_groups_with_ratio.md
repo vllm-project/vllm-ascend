@@ -5,15 +5,28 @@
 - **Implementation**: `qsa_compress_groups_with_ratio` wraps
   `_compress_qsa_groups_kernel` in `vllm_ascend/ops/triton/qwen4_exp/qsa.py`.
 - **Caller**: Qwen QSA Indexer `_update_and_compress`.
-- **Algorithm**: each row pools a completed group from current keys and the
-  historical ring: `pooled = sum(keys) / compress_ratio`.
+- **Algorithm**: launches a 1D persistent grid capped at the physical AIV core
+  count (`min(rows, get_vectorcore_num())`), assigning each core a contiguous
+  span of rows (keeping all cores balanced when `compress_ratio` divides core
+  count) and hoisting invariant norm weights and MRoPE masks once per core.
+  Non-group rows with invalid output slots skip pooling, history-ring loads,
+  normalization, and rotary lookup early. Active rows pool a completed group
+  using a single contiguous `COMPRESS_RATIO * HEAD_DIM` 1D DMA burst when all
+  rows lie in contiguous `raw_keys` (`RAW_ROWS_CONTIGUOUS=True`) and fold the
+  loaded rows left-to-right in FP32 via `extract_slice` (preserving bit-exact
+  addition order with the per-slot path across contiguity and chunk boundaries),
+  or fall back to a `tl.static_range(COMPRESS_RATIO)` per-slot scalar-branch
+  loop when crossing the state ring or non-contiguous rows.
   Ordinary mode returns pooled keys and the first token's positions. Supplying
   `compressed_cache` additionally computes
   `normalized = pooled * rsqrt(mean(pooled**2) + eps) * (1 + weight)`, applies
-  partial MRoPE, and writes the result directly to compressed slots.
-  BF16 intermediate rounding matches the decomposed path.
-- **Devices**: requires NPU and Triton. The fused path has prior A3 test evidence;
-  the latest revision requires fresh device validation.
+  partial MRoPE via contiguous 1D rotary-table loads and `extract_slice`/`insert_slice`
+  (no `tl.gather` or indirect rotary-table gathers), and writes directly to
+  compressed slots. BF16 intermediate rounding matches the decomposed path.
+- **Devices**: requires NPU and Triton (Atlas A2/A3/A5). Runtime row/request/block
+  counts, cache capacities, and outer strides are listed in `do_not_specialize`
+  while inner unit strides stay specialized for contiguous 1D vector DMA,
+  yielding zero serving recompilations across varying batch sizes.
 
 ## Parameters
 
@@ -50,6 +63,23 @@
 - The kernel only reads raw K/position rings. The caller must update them after
   compression completes on an ordered stream or equivalent dependency, including
   graph replay, so one row cannot overwrite history needed by another.
+
+## Specialization and Compilation Analysis
+
+### White-Box Parameter Specialization Table
+
+| Parameter | Kind | Compile-Time Cardinality | Rationale |
+| --- | --- | --- | --- |
+| `num_rows`, `num_compressor_state_blocks`, `num_requests`, `rotary_cache_rows`, `compressed_num_slots` | Runtime (`do_not_specialize`) | 1 (dynamic) | Eliminates serving recompilations across varying token counts, request counts, and KV cache capacities |
+| `stride_raw_row`, `stride_raw_positions_row`, `stride_compressor_state_block`, `stride_compressor_state_token`, `stride_rope_block`, `stride_rope_token`, `stride_compressor_state_table_req`, `stride_pooled_row`, `stride_positions_row`, `rotary_cache_stride`, `compressed_stride_block`, `compressed_stride_token` | Runtime (`do_not_specialize`) | 1 (dynamic) | Supports dynamic outer layouts and KV page capacities without recompiling |
+| `stride_raw_dim`, `stride_compressor_state_dim`, `stride_pooled_dim`, `stride_positions_dim`, `COMPRESSED_STRIDE_DIM` | Specialized inner unit strides | 1 (unit) | Preserves contiguous 1D vector DMA along `HEAD_DIM` |
+| `COMPRESSOR_STATE_SIZE`, `COMPRESS_RATIO`, `HEAD_DIM`, `BLOCK_D`, `LOAD_ROPE_POSITIONS`, `FUSE_NORM_STORE`, `NORM_EPS`, `RAW_ROWS_CONTIGUOUS` | `tl.constexpr` | Fixed per model/layout | Enables static loop unrolling (`tl.static_range`), dead-code elimination of unfused paths, and contiguous 1D group burst pooling |
+
+### Black-Box Compilation Count Verification
+
+| Scenario (`HEAD_DIM=128, COMPRESS_RATIO=4, FUSE_NORM_STORE=True`) | Dynamic `num_rows` Sweep | Startup Compiles | Serving Recompiles |
+| --- | --- | --- | --- |
+| Fused compression + Norm/MRoPE + store (`RAW_ROWS_CONTIGUOUS=True` / `False`) | `3, 12, 21, 96, 384` | 1 per layout | 0 |
 
 ## Origin and Differences
 

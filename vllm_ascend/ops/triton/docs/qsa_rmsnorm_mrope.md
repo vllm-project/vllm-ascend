@@ -14,13 +14,12 @@
   ```
 
   Channels outside `rope_dim` retain their normalized values. For MRoPE, temporal, height, and width cache rows are selected lane by lane according to `mrope_section`.
-- **Algorithm flow** (processed independently for each token and head):
-  1. Launch one Triton program for each token and a tile of up to four heads; mask padded heads.
-  2. Load the head rows, compute an independent fp32 RMS reduction per head, apply `weight + 1`, and convert the normalized values to BF16.
-  3. Load the temporal, height, and width cosine/sine cache rows contiguously.
-  4. Select the required MRoPE axis in registers with `tl.where`.
-  5. Slice both rotary halves from the normalized BF16 tile, preserving the BF16 rounding of each product and sum/difference. Insert the rotated halves and store the completed tile once; non-rotary lanes retain the normalized values.
-- **Supported modes**: Atlas A3 and 950DT (A5) Qwen3.8-Next inference, covering the model-shaped prefill and decode inputs below.
+- **Algorithm flow** (partitioned across physical AIV cores):
+  1. Launch a 1D persistent grid capped at the physical vector core count (`min(cdiv(num_tokens, BLOCK_T), get_vectorcore_num())` for batched tokens, `min(num_tokens * num_heads, get_vectorcore_num())` when `SPLIT_HEADS=True`, else `min(num_tokens, get_vectorcore_num())`), assigning each core a contiguous work span.
+  2. Hoist the RMSNorm weight (`weight + 1`) and MRoPE lane masks once per physical core outside the work loop.
+  3. For power-of-two head layouts (`num_heads * head_dim <= 2048`), load `BLOCK_T` contiguous tokens (up to `BLOCK_T=8` for `H=1` and `BLOCK_T=4` for `H=4` when token and rotary layouts are contiguous; `BLOCK_T=1` for strided views such as `qk.split(...)`) in a single 1D DMA burst and apply a unified 2D `axis=1` FP32 RMSNorm + BF16-rounded RoPE (`_apply_qsa_norm_rope_2d`) before storing into a contiguous `torch.empty` output tensor.
+  4. In direct-position mode, read scalar temporal/height/width positions and load contiguous 1D rotary rows before selecting MRoPE axes in registers with `tl.where`; in legacy gathered mode, load contiguous 1D rotary bursts with zero 2D strided indexing. Non-power-of-two or head-strided inputs use pure 1D per-head loads through the same 2D `axis=1` norm+RoPE helper.
+- **Supported modes**: Atlas A2, A3, and 950DT (A5) Qwen4Exp / Qwen3.8-Next inference, covering the model-shaped prefill and decode inputs below.
 
 ## Parameters
 
@@ -35,7 +34,7 @@
 | `eps` | Attribute | RMS normalization epsilon | float | Scalar |
 | `mrope_section` | Attribute | Temporal, height, and width MRoPE section sizes | `list[int]` | Three elements for MRoPE |
 | `rope_dim` | Attribute | Even rotary width, no greater than `head_dim` | int | Scalar |
-| Return value | Output | Fused normalized and rotated projection, same shape as `tensor` | BF16 | Same layout as `tensor` |
+| Return value | Output | Fused normalized and rotated projection, same shape as `tensor` | BF16 | Contiguous `[num_tokens, num_heads, head_dim]` |
 
 ## Constraints
 
@@ -70,23 +69,45 @@ branch is eliminated during compilation. The current QSA production caller
 supplies positions; gathered-cache mode remains available for reference tests
 and interface compatibility.
 
-Position strides and cache row count are runtime parameters listed in
-`do_not_specialize`, including the changing axis stride of contiguous `[3, T]`
-positions. Gathered-cache calls pass a `None` position pointer and zero position
-strides; the cache row count is unused in this mode.
-The head tile is capped at four heads. Weight stride is a compile-time layout
-parameter so Ascend can lower strided weight loads correctly. Changes to weight
-stride or head-tile size select distinct variants; position contents and token
-counts remain runtime inputs or launch-grid dimensions.
+Token count, outer/head/cache/position strides, and cache row count are runtime
+parameters listed in `do_not_specialize`, including the changing axis stride of
+contiguous `[3, T]` positions, while inner unit head/rotary strides remain
+specialized for contiguous 1D vector DMA. Gathered-cache calls pass a `None`
+position pointer and zero position strides; the cache row count is unused in
+this mode. Weight stride and `FLAT_HEADS` are compile-time layout parameters so
+Ascend lowers strided weight loads and flattened multi-head bursts cleanly;
+token counts and outer strides reuse a single compiled binary across prefill
+and decode.
+
+### Specialization and Compilation Analysis
+
+#### White-Box Parameter Specialization Table
+
+| Parameter | Kind | Compile-Time Cardinality | Rationale |
+| --- | --- | --- | --- |
+| `num_tokens`, `cache_rows` | Runtime (`do_not_specialize`) | 1 (dynamic) | Avoids serving recompilations across prefill/decode batch lengths and cache capacities |
+| `input_stride_token`, `input_stride_head`, `output_stride_token`, `output_stride_head`, `cos_sin_stride_axis`, `cos_sin_stride_token`, `position_stride_axis`, `position_stride_token` | Runtime (`do_not_specialize`) | 1 (dynamic) | Handles contiguous `[3, T]` position axis stride changes and non-contiguous `qk.split` views without recompiling |
+| `weight_stride` | Specialized scalar | 1 (unit) or 2 (strided UT) | Preserves contiguous 1D weight DMA while supporting strided views |
+| `NUM_HEADS`, `HEAD_DIM`, `ROPE_DIM`, `BLOCK_DIM`, `MROPE_SECTION_H`, `MROPE_SECTION_W`, `EPS` | `tl.constexpr` | Fixed per model/layer | Model-static geometry (e.g., `H=1/4/16`, `D=128`, `rope_dim=64`) |
+| `HAS_MROPE`, `GATHER_CACHE` | `tl.constexpr` | Fixed per caller mode | Dead-code eliminates unused lookup path at compile time |
+| `FLAT_HEADS`, `BLOCK_T`, `SPLIT_HEADS` | `tl.constexpr` | Bounded by head geometry (`BLOCK_T in {1,2,4,8}`, independent of `num_tokens`; `SPLIT_HEADS in {False, True}` for non-power-of-two/head-strided layouts) | Enables 1D contiguous multi-token bursts (`H=1 -> BLOCK_T=8`, `H=4 -> BLOCK_T=4`) and small-batch head splitting without per-length recompilation |
+
+#### Black-Box Compilation Count Verification
+
+| Scenario (`HEAD_DIM=128, ROPE_DIM=64, GATHER_CACHE=True`) | Dynamic `num_tokens` Sweep | Startup Compiles | Serving Recompiles |
+| --- | --- | --- | --- |
+| `H=4` non-contiguous `packed[:, :4]` (`FLAT_HEADS=True, BLOCK_T=1`) | `1, 8, 32, 129, 1024` | 1 | 0 |
+| `H=1` contiguous (`FLAT_HEADS=True, BLOCK_T=8`) | `1, 7, 32, 129, 1024` | 1 | 0 |
+| `H=3` small-batch head split (`FLAT_HEADS=False, SPLIT_HEADS=True`) | `1, 4, 8, 16, 32` | 1 | 0 |
 
 ## Origin and Differences
 
 - **Origin**: Developed for the Qwen3.8-Next QSA projection path in `vllm_ascend/models/qwen4_exp/qsa.py`.
 - **Differences**:
-    - Fuses RMSNorm and MRoPE into one Triton operator instead of materializing an intermediate normalized tensor.
-    - Uses a two-dimensional `(token, head tile)` launch grid, with up to four heads sharing position and rotary-cache reads.
-    - Loads all three MRoPE cosine/sine rows contiguously and selects the axis in registers, replacing scalar lane-dependent cache addressing.
-    - Preserves the existing BF16 arithmetic order, rotary layout, wrapper signature, and model semantics.
+    - Fuses RMSNorm and MRoPE into one persistent Triton operator instead of materializing an intermediate normalized tensor.
+    - Uses a 1D persistent grid capped at the physical AIV core count (`get_vectorcore_num()`), hoisting norm weights and MRoPE masks once per core and eliminating 2D strided/indirect head indexing (`tl.minimum(head_id, NUM_HEADS - 1)`).
+    - Reads scalar t/h/w axis positions and loads contiguous 1D cosine/sine rows before selecting axes in registers with `tl.where`, removing indirect rotary-table lane gathers in direct-position mode.
+    - Preserves the existing BF16 arithmetic order, rotary layout, wrapper signature, and model semantics with zero serving recompilations across varying token counts.
 - **Reason**: Performance optimization for Qwen3.8-Next QSA prefill and decode on Ascend. The contiguous cache-row loads remove the scalar lane-dependent addressing bottleneck without introducing a new configuration switch.
 - **Side effects**: The operator allocates and returns a new output tensor. Input tensors and cache contents are not modified, and no process-global state or external tensor layout is changed.
 

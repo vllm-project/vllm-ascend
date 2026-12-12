@@ -2,15 +2,23 @@
 
 import pytest
 import torch
-from vllm.triton_utils import HAS_TRITON
+from vllm.triton_utils import HAS_TRITON, triton
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.linearnorm.qsa_rmsnorm_mrope import triton_qsa_rmsnorm_mrope
-from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_compress_groups_with_ratio, qsa_store_cache_rows
+from vllm_ascend.ops.triton.qwen4_exp import qsa as qsa_module
+from vllm_ascend.ops.triton.qwen4_exp.qsa import (
+    _compress_qsa_groups_kernel,
+    qsa_compress_groups_with_ratio,
+    qsa_store_cache_rows,
+)
 
 pytestmark = [
-    pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3"),
+    pytest.mark.skipif(
+        get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+        reason="Requires Ascend A2/A3/A5",
+    ),
     pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available"),
 ]
 
@@ -47,9 +55,12 @@ def _unfused(args, weight, rotary, cache):
 
 @pytest.mark.parametrize("with_positions", [False, True])
 @pytest.mark.parametrize("chunk", [1, 4, 7])
+@pytest.mark.parametrize("contiguous_raw", [False, True], ids=["strided-raw", "contiguous-burst"])
 @torch.inference_mode()
-def test_compress_norm_store_matches_decomposition(with_positions, chunk):
+def test_compress_norm_store_matches_decomposition(with_positions, chunk, contiguous_raw):
     args, weight, rotary, cache = _inputs(with_positions, chunk)
+    if contiguous_raw:
+        args = (args[0].contiguous(), *args[1:])
     expected = cache.clone()
     old_ring = args[2].clone()
     _unfused(args, weight, rotary, expected)
@@ -124,3 +135,96 @@ def test_compression_transaction_preserves_ring_across_steps():
         torch.testing.assert_close(cache, expected, rtol=0, atol=0, msg=f"compressed state at step {step}")
         torch.testing.assert_close(args[2], reference_args[2], rtol=0, atol=0)
         torch.testing.assert_close(args[9], reference_args[9], rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_compress_qsa_groups_row_counts_reuse_compilation(monkeypatch: pytest.MonkeyPatch) -> None:
+    isolated = triton.jit(
+        _compress_qsa_groups_kernel.fn,
+        do_not_specialize=_compress_qsa_groups_kernel.do_not_specialize,
+    )
+    compile_events: list[object] = []
+    original_compile = isolated._do_compile
+
+    def record_compile(*args, **kwargs):
+        compile_events.append(args[0])
+        return original_compile(*args, **kwargs)
+
+    monkeypatch.setattr(isolated, "_do_compile", record_compile)
+    monkeypatch.setattr(qsa_module, "_compress_qsa_groups_kernel", isolated)
+
+    for chunk in (1, 4, 7, 64):
+        args, weight, rotary, cache = _inputs(True, chunk)
+        qsa_compress_groups_with_ratio(*args, norm_weight=weight, rotary_cache=rotary, compressed_cache=cache)
+        torch.npu.synchronize()
+        assert len(compile_events) == 1, (chunk, compile_events)
+
+
+@torch.inference_mode()
+def test_compress_burst_and_per_slot_match_sequential_fp32_fold() -> None:
+    torch.manual_seed(7)
+    width, ring_size = 128, 4
+    # Adversarial ratio-4 sequence: left-to-right FP32 fold yields +/-2**-28,
+    # whereas pairwise reassociation can yield 0 or +/-2**-27.
+    lane_vals = torch.tensor([1.0, 2.0**-26, -1.0, 2.0**-26], dtype=torch.bfloat16, device="npu")
+    group_rows = torch.empty((4, 1, width), dtype=torch.bfloat16, device="npu")
+    group_rows[:, :, 0::2] = lane_vals[:, None, None]
+    group_rows[:, :, 1::2] = -lane_vals[:, None, None]
+
+    expected_pooled = torch.empty((1, 1, width), dtype=torch.bfloat16, device="npu")
+    expected_pooled[:, :, 0::2] = 2.0**-28
+    expected_pooled[:, :, 1::2] = -(2.0**-28)
+
+    table = torch.zeros((1, 1), dtype=torch.int32, device="npu")
+    weight = torch.randn(width, dtype=torch.bfloat16, device="npu")
+    rotary = torch.randn(64, 64, dtype=torch.bfloat16, device="npu")
+
+    def _build_case(mode: str):
+        ring = torch.zeros((1, ring_size, 1, width), dtype=torch.bfloat16, device="npu")
+        if mode == "burst":
+            raw = group_rows.contiguous()
+            end = torch.arange(4, 8, dtype=torch.int64, device="npu")
+            slots = torch.tensor([-1, -1, -1, 0], dtype=torch.int64, device="npu")
+        elif mode == "strided":
+            raw_backing = torch.zeros((4, 1, width + 32), dtype=torch.bfloat16, device="npu")
+            raw_backing[:, :, :width] = group_rows
+            raw = raw_backing[:, :, :width]
+            end = torch.arange(4, 8, dtype=torch.int64, device="npu")
+            slots = torch.tensor([-1, -1, -1, 0], dtype=torch.int64, device="npu")
+        else:
+            ring[0, 0] = group_rows[0]
+            ring[0, 1] = group_rows[1]
+            raw = group_rows[2:].contiguous()
+            end = torch.tensor([6, 7], dtype=torch.int64, device="npu")
+            slots = torch.tensor([-1, 0], dtype=torch.int64, device="npu")
+        rows = raw.shape[0]
+        pos_rows = torch.stack((end, end + 11, end + 23), dim=-1).view(rows, 1, 3)
+        owners = torch.zeros(rows, dtype=torch.int32, device="npu")
+        starts = torch.tensor([0, rows], dtype=torch.int32, device="npu")
+        rope = torch.zeros((1, ring_size, 1, 3), dtype=torch.int64, device="npu")
+        if mode == "chunk_boundary":
+            rope[0, 0, 0] = torch.tensor([4, 15, 27], dtype=torch.int64, device="npu")
+            rope[0, 1, 0] = torch.tensor([5, 16, 28], dtype=torch.int64, device="npu")
+        return (raw, pos_rows, ring, table, owners, starts, end, slots, 4, rope)
+
+    pooled_outputs = []
+    fused_outputs = []
+    for mode in ("burst", "strided", "chunk_boundary"):
+        args = _build_case(mode)
+        unfused_res = qsa_compress_groups_with_ratio(*args)
+        assert unfused_res is not None
+        pooled, _ = unfused_res
+        torch.testing.assert_close(pooled[-1:], expected_pooled, rtol=0, atol=0)
+        pooled_outputs.append(pooled[-1:].clone())
+
+        expected_cache = torch.full((2, 2, 1, width), 17, dtype=torch.bfloat16, device="npu")
+        fused_cache = expected_cache.clone()
+        _unfused(args, weight, rotary, expected_cache)
+        qsa_compress_groups_with_ratio(*args, norm_weight=weight, rotary_cache=rotary, compressed_cache=fused_cache)
+        torch.testing.assert_close(fused_cache, expected_cache, rtol=0, atol=0)
+        fused_outputs.append(fused_cache[0, 0].clone())
+
+    for output in pooled_outputs[1:]:
+        torch.testing.assert_close(output, pooled_outputs[0], rtol=0, atol=0)
+    for output in fused_outputs[1:]:
+        torch.testing.assert_close(output, fused_outputs[0], rtol=0, atol=0)

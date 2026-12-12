@@ -3,19 +3,21 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch_npu
-from vllm.triton_utils import HAS_TRITON
+from vllm.triton_utils import HAS_TRITON, triton
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSAIndexer
+from vllm_ascend.ops.triton.linearnorm import qsa_rmsnorm_mrope as qsa_mrope_module
 from vllm_ascend.ops.triton.linearnorm.qsa_rmsnorm_mrope import (
+    _qsa_rmsnorm_mrope_kernel,
     triton_qsa_rmsnorm_mrope,
 )
 
 pytestmark = [
     pytest.mark.skipif(
-        get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5),
-        reason="Requires Ascend A3/A5",
+        get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+        reason="Requires Ascend A2/A3/A5",
     ),
 ]
 
@@ -75,7 +77,6 @@ def test_qsa_rmsnorm_mrope(num_heads: int) -> None:
 @pytest.mark.parametrize("strided_weight", [False, True])
 @pytest.mark.parametrize("rows", [0, 1, 32, 129])
 @pytest.mark.parametrize("axes", [1, 3])
-@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 @torch.inference_mode()
 def test_qsa_rmsnorm_mrope_with_positions(rows: int, axes: int, strided_weight: bool) -> None:
@@ -94,7 +95,6 @@ def test_qsa_rmsnorm_mrope_with_positions(rows: int, axes: int, strided_weight: 
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 @torch.inference_mode()
 def test_qsa_rmsnorm_mrope_positions_replay() -> None:
@@ -176,3 +176,54 @@ def test_indexer_strided_weight_fallback_stores_reference_cache(with_position_ri
     layer.k_layernorm.weight = weight.contiguous()
     layer._update_and_compress(raw, positions, metadata, compressed)
     torch.testing.assert_close(cache, strided_result, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
+@pytest.mark.parametrize(
+    ("num_heads", "token_counts"),
+    [
+        (4, (1, 8, 32, 129, 1024)),
+        (1, (1, 7, 32, 129, 1024)),
+        (3, (1, 4, 8, 16, 32)),
+    ],
+    ids=["flat-h4", "burst-h1", "split-h3"],
+)
+@torch.inference_mode()
+def test_qsa_rmsnorm_mrope_row_counts_reuse_compilation(
+    monkeypatch: pytest.MonkeyPatch,
+    num_heads: int,
+    token_counts: tuple[int, ...],
+) -> None:
+    max_rows = max(token_counts)
+    packed = torch.randn(max_rows, num_heads + (1 if num_heads == 4 else 0), 128, dtype=torch.bfloat16, device="npu")
+    weight = torch.randn(128, dtype=torch.bfloat16, device="npu")
+    cache = torch.randn(2048, 64, dtype=torch.bfloat16, device="npu")
+    positions_backing = torch.arange(3 * max_rows, dtype=torch.int64, device="npu").view(3, max_rows)
+
+    isolated = triton.jit(
+        _qsa_rmsnorm_mrope_kernel.fn,
+        do_not_specialize=_qsa_rmsnorm_mrope_kernel.do_not_specialize,
+    )
+    compile_events: list[object] = []
+    original_compile = isolated._do_compile
+
+    def record_compile(*args, **kwargs):
+        compile_events.append(args[0])
+        return original_compile(*args, **kwargs)
+
+    monkeypatch.setattr(isolated, "_do_compile", record_compile)
+    monkeypatch.setattr(qsa_mrope_module, "_qsa_rmsnorm_mrope_kernel", isolated)
+
+    for rows in token_counts:
+        out = triton_qsa_rmsnorm_mrope(
+            packed[:rows, :num_heads],
+            weight,
+            cache,
+            1e-6,
+            [11, 11, 10],
+            64,
+            positions_backing[:, :rows],
+        )
+        torch_npu.npu.synchronize()
+        assert out.is_contiguous()
+        assert len(compile_events) == 1, (num_heads, rows, compile_events)
