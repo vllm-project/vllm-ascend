@@ -56,6 +56,7 @@ from vllm_ascend.ops.rope_dsv4 import (
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+from vllm_ascend.ops.triton.replay_swa_slots import build_replay_swa_slots
 from vllm_ascend.utils import (
     get_config_value,
     get_potential_max_tokens,
@@ -189,6 +190,17 @@ def build_replay_swa_visible_lens(
     return (positions - start_positions + 1).to(torch.int32).unsqueeze(1)
 
 
+def gather_replay_swa_cache(cache: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+    """Gather a replay suffix in the paged layout consumed by SparseFlashMla."""
+    block_size = cache.shape[1]
+    if cache.is_contiguous():
+        gathered = cache.flatten(0, 1).index_select(0, slots)
+    else:
+        # A view with padding between pages cannot flatten without copying the pool.
+        gathered = cache[slots.div(block_size, rounding_mode="floor"), slots.remainder(block_size)]
+    return gathered.reshape(-1, block_size, 1, cache.shape[-1])
+
+
 @dataclass
 class AscendDSAV41Metadata(AttentionMetadata):
     """Scheduler and cache-plane contract for one V4.1 cache resource.
@@ -240,8 +252,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     ori_win_right: int = 0
     replay_seq_lens: torch.Tensor | None = None
     replay_block_table: torch.Tensor | None = None
-    replay_cache_blocks: torch.Tensor | None = None
-    replay_cache_offsets: torch.Tensor | None = None
+    replay_cache_slots: torch.Tensor | None = None
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
     qli_metadata: torch.Tensor | None = None
@@ -896,8 +907,9 @@ class AscendDSAV41Impl:
         if metadata.swa.replay_block_table is not None:
             # Rebase only SWA: A3 CSA cannot mask its missing prefix with
             # sparse ori indices. Compressed KV retains its causal coordinates.
-            swa_cache = swa_cache[metadata.swa.replay_cache_blocks, metadata.swa.replay_cache_offsets]
-            swa_cache = swa_cache.reshape(-1, metadata.swa.storage_block_size, 1, swa_cache.shape[-1])
+            replay_slots = metadata.swa.replay_cache_slots
+            assert replay_slots is not None
+            swa_cache = gather_replay_swa_cache(swa_cache, replay_slots)
             ori_block_table = metadata.swa.replay_block_table
             seq_lens = metadata.swa.replay_seq_lens
         output, _ = torch.ops._C_ascend.npu_sparse_flash_mla(
@@ -1408,22 +1420,20 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         req.ori_sparse_indices = kwargs.get("ori_sparse_indices")
         req.ori_topk_length = None
         replay_start = kwargs.get("replay_start")
-        req.replay_seq_lens = req.replay_block_table = req.replay_cache_blocks = req.replay_cache_offsets = None
+        req.replay_seq_lens = req.replay_block_table = req.replay_cache_slots = None
         max_ori_seq_len = int(getattr(common, "max_seq_len", 0))
         if replay_start is not None:
             req.replay_seq_lens = (req.seq_lens - replay_start).clamp_min(0)
             max_ori_seq_len = kwargs["replay_max_seq_len"]
             if req.cache_kind == "swa":
                 blocks_per_req = (max_ori_seq_len + req.storage_block_size - 1) // req.storage_block_size
-                capacity = blocks_per_req * req.storage_block_size
-                cache_positions = replay_start[:, None] + torch.arange(capacity, device=req.seq_lens.device)
-                cache_positions = torch.minimum(cache_positions, kwargs["replay_seq_lens"][:, None] - 1).clamp_min(0)
-                req.replay_cache_blocks = (
-                    common.block_table_tensor[: req.num_reqs]
-                    .gather(1, cache_positions.div(req.storage_block_size, rounding_mode="floor").long())
-                    .long()
+                req.replay_cache_slots = build_replay_swa_slots(
+                    common.block_table_tensor[: req.num_reqs],
+                    replay_start,
+                    kwargs["replay_seq_lens"],
+                    req.storage_block_size,
+                    blocks_per_req,
                 )
-                req.replay_cache_offsets = cache_positions.remainder(req.storage_block_size).long()
                 req.replay_block_table = torch.arange(
                     req.num_reqs * blocks_per_req, dtype=torch.int32, device=req.seq_lens.device
                 ).view(req.num_reqs, blocks_per_req)
