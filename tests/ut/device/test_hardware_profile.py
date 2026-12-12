@@ -29,6 +29,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
         HardwareCapability.ATB_EXTENSIONS,
         HardwareCapability.ATB_WARMUP,
+        HardwareCapability.ADD_RMS_NORM_BIAS_OP,
         HardwareCapability.BGMV_SGMV_META_REGISTRATION,
         HardwareCapability.FLA_GDN_PREFILL,
         HardwareCapability.FLA_GDN_RECURRENT_FUSION,
@@ -36,6 +37,8 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
         HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
         HardwareCapability.GRAPH_MULS_ADD_FUSION,
+        HardwareCapability.FOREACH_ADD_V2,
+        HardwareCapability.GEMMA_RMS_NORM_OP,
         HardwareCapability.GRAPH_NORM_QUANT_FUSION,
         HardwareCapability.GRAPH_QKV_NORM_ROPE_FUSION,
         HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN,
@@ -53,6 +56,63 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.STANDARD_WORKER_PATCHES,
         HardwareCapability.TRITON_BATCH_MEMCPY,
         HardwareCapability.TURBOQUANT_4BIT_NC_CACHE,
+    }
+)
+
+_A5_EXPECTED_CAPABILITIES = frozenset(
+    {
+        HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
+        HardwareCapability.SCATTER_ND_CACHE_STORE,
+        HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
+        HardwareCapability.CANN_MEGAMOE,
+        HardwareCapability.CANN_MEGAMOE_MXFP,
+        HardwareCapability.DEEPGEMM_MEGA_MOE,
+        HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
+        HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT,
+        HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,
+        HardwareCapability.FLASH_ATTN_NPU_3,
+        HardwareCapability.CLUSTER_CPU_TOPOLOGY,
+        HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
+        HardwareCapability.DSV4_COMPRESSED_CACHE,
+        HardwareCapability.DSV41_PACKED_CACHE,
+        HardwareCapability.CROSS_DP_HBM_ENGRAM,
+        HardwareCapability.ENGRAM_UNROTATED_GATE,
+        HardwareCapability.ENGRAM_MXFP8,
+        HardwareCapability.DEEPGEMM_MEGA_MHC,
+        HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
+        HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
+        HardwareCapability.FLA_GDN_PREFILL,
+        HardwareCapability.FLA_GDN_RECURRENT_FUSION,
+        HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
+        HardwareCapability.FP8_ATTENTION,
+        HardwareCapability.INDEXER_QUANT_CACHE,
+        HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
+        HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
+        HardwareCapability.GRAPH_MULS_ADD_FUSION,
+        HardwareCapability.FOREACH_ADD_V2,
+        HardwareCapability.GEMMA_RMS_NORM_OP,
+        HardwareCapability.ADD_RMS_NORM_BIAS_OP,
+        HardwareCapability.GRAPH_NORM_QUANT_FUSION,
+        HardwareCapability.LOCAL_KV_COMM_RESOURCE,
+        HardwareCapability.LORA_CUSTOM_OPS,
+        HardwareCapability.MC2_HIERARCHY_COMM,
+        HardwareCapability.MLA_FLASH,
+        HardwareCapability.MLAPO_NATIVE_WEIGHTS,
+        HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
+        HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE,
+        HardwareCapability.MM_REDUCE_SCATTER_BF16,
+        HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
+        HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS,
+        HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
+        HardwareCapability.NPUGRAPH_EX,
+        HardwareCapability.NPU_TOP_K_TOP_P,
+        HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+        HardwareCapability.RUNTIME_CUSTOM_OPS,
+        HardwareCapability.STANDARD_MAMBA_PATCH,
+        HardwareCapability.STANDARD_WORKER_PATCHES,
+        HardwareCapability.SWIGLU_OAI_MX_QUANT,
+        HardwareCapability.TRITON_BATCH_MEMCPY,
+        HardwareCapability.UNRESTRICTED_MLAPO,
     }
 )
 
@@ -95,10 +155,12 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType._310P: frozenset(
         {
             HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS,
+            HardwareCapability.ADD_RMS_NORM_BIAS_OP,
             HardwareCapability.DISTRIBUTED_COMMUNICATION_ADAPTATION,
             HardwareCapability.FUSED_MOE_COMPATIBILITY,
             HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
             HardwareCapability.GDN_COMPATIBILITY,
+            HardwareCapability.GEMMA_RMS_NORM_OP,
             HardwareCapability.IRQ_CPU_RESERVATION,
             HardwareCapability.LORA_CUSTOM_OPS,
             HardwareCapability.NPU_TOP_K_TOP_P,
@@ -106,59 +168,24 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.RUNTIME_CUSTOM_OPS,
         }
     ),
-    AscendDeviceType.A5: frozenset(
-        {
-            HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
+    AscendDeviceType.A5: _A5_EXPECTED_CAPABILITIES,
+    AscendDeviceType.A6: (
+        _A5_EXPECTED_CAPABILITIES
+        - {
             HardwareCapability.SCATTER_ND_CACHE_STORE,
             HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
-            HardwareCapability.CANN_MEGAMOE,
-            HardwareCapability.CANN_MEGAMOE_MXFP,
-            HardwareCapability.DEEPGEMM_MEGA_MOE,
-            HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
-            HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT,
-            HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,
-            HardwareCapability.FLASH_ATTN_NPU_3,
-            HardwareCapability.CLUSTER_CPU_TOPOLOGY,
-            HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
-            HardwareCapability.DSV4_COMPRESSED_CACHE,
-            HardwareCapability.DSV41_PACKED_CACHE,
-            HardwareCapability.CROSS_DP_HBM_ENGRAM,
-            HardwareCapability.ENGRAM_UNROTATED_GATE,
-            HardwareCapability.ENGRAM_MXFP8,
-            HardwareCapability.DEEPGEMM_MEGA_MHC,
-            HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
-            HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
             HardwareCapability.FLA_GDN_PREFILL,
-            HardwareCapability.FLA_GDN_RECURRENT_FUSION,
-            HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
-            HardwareCapability.FP8_ATTENTION,
-            HardwareCapability.INDEXER_QUANT_CACHE,
-            HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
+            HardwareCapability.ATB_EXTENSIONS,
+            HardwareCapability.ATB_WARMUP,
+            HardwareCapability.FLASH_ATTN_NPU_3,
+            HardwareCapability.FOREACH_ADD_V2,
             HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
-            HardwareCapability.GRAPH_MULS_ADD_FUSION,
-            HardwareCapability.GRAPH_NORM_QUANT_FUSION,
-            HardwareCapability.LOCAL_KV_COMM_RESOURCE,
-            HardwareCapability.LORA_CUSTOM_OPS,
-            HardwareCapability.MC2_HIERARCHY_COMM,
-            HardwareCapability.MLA_FLASH,
-            HardwareCapability.MLAPO_NATIVE_WEIGHTS,
-            HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
-            HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE,
-            HardwareCapability.MM_REDUCE_SCATTER_BF16,
-            HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
-            HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS,
-            HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
-            HardwareCapability.NPUGRAPH_EX,
             HardwareCapability.NPU_TOP_K_TOP_P,
-            HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
-            HardwareCapability.RUNTIME_CUSTOM_OPS,
-            HardwareCapability.STANDARD_MAMBA_PATCH,
-            HardwareCapability.STANDARD_WORKER_PATCHES,
-            HardwareCapability.SWIGLU_OAI_MX_QUANT,
-            HardwareCapability.TRITON_BATCH_MEMCPY,
-            HardwareCapability.UNRESTRICTED_MLAPO,
+            HardwareCapability.GEMMA_RMS_NORM_OP,
+            HardwareCapability.ADD_RMS_NORM_BIAS_OP,
         }
-    ),
+    )
+    | {HardwareCapability.DISABLE_OP_EARLY_START},
 }
 
 
@@ -175,6 +202,7 @@ _EXPECTED_WEIGHT_FORMATS = {
     AscendDeviceType.A3: _INT4_WEIGHT_FORMATS,
     AscendDeviceType._310P: _STANDARD_WEIGHT_FORMATS,
     AscendDeviceType.A5: _FP8_WEIGHT_FORMATS,
+    AscendDeviceType.A6: _FP8_WEIGHT_FORMATS,
 }
 
 
@@ -237,6 +265,18 @@ _EXPECTED_WEIGHT_FORMATS = {
             DeviceAddressingMode.DIRECT,
             WeightLayoutPolicy.CONFIGURABLE,
             MoECommPolicy.CAPACITY_AND_WORLD_SIZE,
+            QuantizationBackendFamily.STANDARD,
+            _FP8_WEIGHT_FORMATS,
+        ),
+        (
+            AscendDeviceType.A6,
+            AttentionBackendFamily.STANDARD,
+            CPUBindingMode.TOPO_AFFINITY,
+            "vllm_ascend.worker.worker.NPUWorker",
+            DeviceAdaptorFamily.A6,
+            DeviceAddressingMode.DIRECT,
+            WeightLayoutPolicy.CONFIGURABLE,
+            MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
             QuantizationBackendFamily.STANDARD,
             _FP8_WEIGHT_FORMATS,
         ),
@@ -368,6 +408,7 @@ def test_every_device_type_has_a_profile() -> None:
             frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}),
         ),
         (AscendDeviceType.A5, frozenset({FlashAttentionNpu3Model.STEP5})),
+        (AscendDeviceType.A6, frozenset()),
         (AscendDeviceType._310P, frozenset()),
     ],
 )
@@ -375,3 +416,17 @@ def test_flash_attn_npu_3_supported_models(device_type, models) -> None:
     profile = get_hardware_profile(device_type)
     assert profile.flash_attn_npu_3_models == models
     assert profile.supports(HardwareCapability.FLASH_ATTN_NPU_3) == bool(models)
+
+
+def test_a6_uses_unfused_matmul_reduce_scatter_and_disables_op_early_start() -> None:
+    a6 = get_hardware_profile(AscendDeviceType.A6)
+    a5 = get_hardware_profile(AscendDeviceType.A5)
+    assert not a6.supports(HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION)
+    assert a6.supports(HardwareCapability.DISABLE_OP_EARLY_START)
+    assert a6.supports(HardwareCapability.GRAPH_MULS_ADD_FUSION)
+    assert not a6.supports(HardwareCapability.FOREACH_ADD_V2)
+    assert not a6.supports(HardwareCapability.GEMMA_RMS_NORM_OP)
+    assert not a6.supports(HardwareCapability.ADD_RMS_NORM_BIAS_OP)
+    assert a5.supports(HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION)
+    assert not a5.supports(HardwareCapability.DISABLE_OP_EARLY_START)
+    assert a5.supports(HardwareCapability.FOREACH_ADD_V2)

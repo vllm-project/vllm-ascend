@@ -380,6 +380,14 @@ class BaseDeviceAdaptor:
         quant_mode: int = -1,
         act_quant_type: torch.dtype | None = None,
     ):
+        routing_kwargs = {}
+        # Packed MXFP4 has uint8 storage, but the routing operator needs its logical dtype.
+        if (
+            hidden_states.dtype == torch.uint8
+            and act_quant_type is not None
+            and act_quant_type == getattr(torch_npu, "float4_e2m1fn_x2", None)
+        ):
+            routing_kwargs["x_dtype"] = act_quant_type
         return torch_npu.npu_moe_init_routing_v2(
             hidden_states,
             topk_ids,
@@ -390,6 +398,7 @@ class BaseDeviceAdaptor:
             expert_tokens_num_flag=expert_tokens_num_flag,
             active_expert_range=active_expert_range,
             quant_mode=quant_mode,
+            **routing_kwargs,
         )
 
     @staticmethod
@@ -1011,6 +1020,9 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def npu_gemma_rms_norm(x, weight, variance_epsilon):
+        if not get_current_hardware_profile().supports(HardwareCapability.GEMMA_RMS_NORM_OP):
+            x, _ = torch_npu.npu_rms_norm(x, 1.0 + weight, variance_epsilon)
+            return x
         x, _ = torch.ops._C_ascend.npu_gemma_rms_norm(x, weight, variance_epsilon)
         return x
 
@@ -2245,10 +2257,20 @@ class Ascend310PDeviceAdaptor(BaseDeviceAdaptor):
         return gate * torch.sigmoid(swiglu_alpha * gate) * (up + swiglu_beta)
 
 
+class A6DeviceAdaptor(BaseDeviceAdaptor):
+    """Device operation adaptor for Ascend960 (A6)."""
+
+    @staticmethod
+    def npu_moe_token_unpermute(permuted_tokens, sorted_indices, probs):
+        # A -1 marks a route to skip. Taking its absolute value would read expert output row 1.
+        return A5DeviceAdaptor.npu_moe_token_unpermute(permuted_tokens, sorted_indices, probs)
+
+
 def get_device_adaptor() -> type["BaseDeviceAdaptor"]:
     adaptor_by_family = {
         DeviceAdaptorFamily.STANDARD: BaseDeviceAdaptor,
         DeviceAdaptorFamily.FP8_OPTIMIZED: A5DeviceAdaptor,
+        DeviceAdaptorFamily.A6: A6DeviceAdaptor,
         DeviceAdaptorFamily.COMPATIBILITY: Ascend310PDeviceAdaptor,
     }
     return adaptor_by_family[get_current_hardware_profile().device_adaptor_family]
