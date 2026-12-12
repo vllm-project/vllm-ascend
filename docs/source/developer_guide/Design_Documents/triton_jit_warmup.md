@@ -70,7 +70,7 @@ Ordinary component registration does not require adding the operator to a centra
 
 ## Example: Register a Triton kernel
 
-This pseudocode shows the two files involved. In the operator module, bind the existing Triton kernel to a warmup wrapper and create one instance for the component to import.
+The following pseudocode shows how to register a Triton kernel. In the operator module, bind the kernel to a warmup wrapper and create one instance for the component to import.
 
 ```python
 # example_triton.py (operator module)
@@ -92,10 +92,11 @@ class ExampleTritonKernel(AscendTritonJitKernel["ExampleTritonKernel.CompileKey"
     def __call__(self, ...): ...
 
 
+# Use this same instance for registration and runtime calls.
 EXAMPLE_TRITON_KERNEL = ExampleTritonKernel()
 ```
 
-`VllmConfig` holds the current engine's settings, including its model, parallelism, and cache configuration. The runner passes this object to the component's constructor as `vllm_config` while the warmup registry is active.
+`VllmConfig` holds the current engine's settings, including its model, parallelism, and cache configuration. The runner passes this object to the component's constructor as `vllm_config`.
 
 Pass that same object to `register_warmup`. The wrapper's `get_warmup_keys(vllm_config)` can then read the fields it needs, such as `vllm_config.model_config.dtype`, to determine which kernel variants to prepare for this engine.
 
@@ -109,6 +110,13 @@ from .example_triton import EXAMPLE_TRITON_KERNEL
 class ExampleComponent:
     def __init__(self, vllm_config: VllmConfig):
         EXAMPLE_TRITON_KERNEL.register_warmup(vllm_config)
+```
+
+In the runner, construct the component inside the active registry window. Without an active registry, `register_warmup` silently skips registration.
+
+```python
+with runner.jit_warmup_registry.activate():
+    component = ExampleComponent(runner.vllm_config)
 ```
 
 ## Validation
