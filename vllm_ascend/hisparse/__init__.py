@@ -3,6 +3,7 @@
 """Shared HiSparse cache operations, layouts and Core backend integration."""
 
 from importlib import import_module as _import_module
+from typing import Any
 
 from vllm_ascend.utils import vllm_version_is
 
@@ -11,8 +12,8 @@ from vllm_ascend.utils import vllm_version_is
 # vLLM lane.
 if not vllm_version_is("0.34.0"):
     try:
-        _vllm_hisparse_layout = _import_module("vllm.v1.hisparse.layout")
-        _vllm_kv_managers = _import_module("vllm.v1.core.single_type_kv_cache_manager")
+        _vllm_hisparse_layout: Any = _import_module("vllm.v1.hisparse.layout")
+        _vllm_kv_managers: Any = _import_module("vllm.v1.core.single_type_kv_cache_manager")
     except ImportError:
         pass
     else:
