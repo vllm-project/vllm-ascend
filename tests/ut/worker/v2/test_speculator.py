@@ -15,6 +15,7 @@ from safetensors.torch import load_file, save_file
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.utils import hash_config_cached
 from vllm.model_executor import model_loader
+from vllm.model_executor.utils import get_live_param
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
@@ -281,7 +282,9 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed, resolve_l
 
     route = afc.MoECommType
     assert hasattr(loaded.model[0], "cann_mega_moe_w13_weight_list")
-    assert not hasattr(loaded.model[0], "w13_weight")
+    assert isinstance(loaded.model[0].w13_weight, torch.nn.Parameter)
+    assert loaded.model[0].w13_weight.numel() == 0
+    assert get_live_param(loaded.model[0], "w13_weight") is None
     if mixed:
         default_route, layer_routes = afc.select_draft_moe_comm_routes(512, draft_routing)
         assert default_route is route.MC2
