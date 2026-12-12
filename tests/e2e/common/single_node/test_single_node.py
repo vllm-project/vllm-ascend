@@ -771,10 +771,6 @@ async def _run_single_node(config: SingleNodeConfig) -> None:
                 f"{k}=={v}",
             ]
             subprocess.call(command)
-    if config.startup_delay_seconds:
-        logger.info("Waiting %s seconds before starting model for %s", config.startup_delay_seconds, config.name)
-        await asyncio.sleep(config.startup_delay_seconds)
-        logger.info("Startup delay finished for %s; starting model", config.name)
     kv_pool_manager = create_single_node_kv_pool_manager(config.kv_pool, config.name)
     if config.service_mode == "epd":
         if ProfileSpec.from_env().enabled:

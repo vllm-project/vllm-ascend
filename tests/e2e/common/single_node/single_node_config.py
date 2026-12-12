@@ -29,7 +29,6 @@ class SingleNodeConfig:
     model: str
     envs: dict[str, Any] = field(default_factory=dict)
     special_dependencies: dict[str, Any] = field(default_factory=dict)
-    startup_delay_seconds: int = 0
     prompts: list[str] = field(default_factory=lambda: PROMPTS)
     api_keyword_args: dict[str, Any] = field(default_factory=lambda: API_KEYWORD_ARGS)
     benchmarks: dict[str, Any] = field(default_factory=dict)
@@ -51,8 +50,6 @@ class SingleNodeConfig:
     extra_config: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if type(self.startup_delay_seconds) is not int or self.startup_delay_seconds < 0:
-            raise ValueError("startup_delay_seconds must be a non-negative integer")
         port_keys = ["SERVER_PORT", "ENCODE_PORT", "PD_PORT", "PROXY_PORT", "PREFILL_PORT", "DECODE_PORT"]
         for env_key in port_keys:
             if self.envs.get(env_key) in ["DEFAULT_PORT", None]:
@@ -123,7 +120,6 @@ class SingleNodeConfigLoader:
         "model",
         "envs",
         "special_dependencies",
-        "startup_delay_seconds",
         "prompts",
         "api_keyword_args",
         "benchmarks",
@@ -226,7 +222,6 @@ class SingleNodeConfigLoader:
                     model=case["model"],
                     envs=case.get("envs", {}),
                     special_dependencies=case.get("special_dependencies", {}),
-                    startup_delay_seconds=case.get("startup_delay_seconds", 0),
                     server_cmd=full_cmd,
                     epd_server_cmds=case.get("epd_server_cmds", []),
                     epd_proxy_args=case.get("epd_proxy_args", []),
