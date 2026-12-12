@@ -929,6 +929,10 @@ class NPUPlatform(Platform):
 
         # 8.Setup worker class and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
+        if vllm_version_is("0.34.0"):
+            from vllm_ascend.distributed.kv_transfer import configure_mooncake_hybrid_lookahead
+
+            configure_mooncake_hybrid_lookahead(vllm_config)
 
         # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
         _validate_initial_dcp_kv_interleave(vllm_config)

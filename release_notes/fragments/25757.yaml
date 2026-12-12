@@ -1,0 +1,10 @@
+pr: 25757
+entries:
+  - category: breaking
+    text: >-
+      On vLLM v0.34.0, Mooncake Hybrid now includes one lookahead token in prefix
+      hashes by default for unquantized BF16 Qwen3.5 MoE with prefix caching,
+      aligned Mamba caching and one MTP token. This applies to single prefill and
+      decode instances with matching TP1 or TP2, including non-layerwise Memcache
+      or Mooncake pooling. Upgrade both sides together and allow caches to warm up
+      again because prefixes stored with the old hashes will miss.

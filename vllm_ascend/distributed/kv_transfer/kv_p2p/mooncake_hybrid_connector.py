@@ -22,7 +22,7 @@ import torch_npu
 import zmq
 from mooncake.engine import TransferEngine  # type: ignore
 from vllm import envs
-from vllm.config import VllmConfig
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -56,6 +56,7 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.distributed.kv_transfer import MOONCAKE_MTP1_LOOKAHEAD
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
@@ -69,6 +70,7 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     get_transfer_timeout_value,
     inject_qos,
+    tensor_storage_key,
     truncate_block_hashes_fallback,
     validate_register_region_count,
 )
@@ -215,6 +217,47 @@ def _reconstruct_shared_pages(
         )
         for page_key, placements in pages_by_key.items()
     ]
+
+
+def _mamba_transfer_regions(
+    layer_names: list[str],
+    kv_caches: dict[str, Any],
+    layer_group_idx: dict[str, int],
+    num_blocks: int,
+) -> dict[tuple[int, int, int], list[int]]:
+    """Collect contiguous byte ranges within each group's logical block."""
+    spans_by_storage: dict[tuple[int, int, int], list[tuple[int, int]]] = defaultdict(list)
+    for layer_name in layer_names:
+        group_idx = layer_group_idx[layer_name]
+        for cache in as_kv_cache_tensors(kv_caches[layer_name]):
+            blocks_per_page, remainder = divmod(cache.shape[0], num_blocks)
+            if remainder or not blocks_per_page or not cache[0].is_contiguous():
+                raise ValueError("Mooncake Mamba cache requires a whole number of contiguous sub-blocks per page.")
+            sub_block_len = cache[0].nbytes
+            sub_block_stride = cache.stride(0) * cache.element_size()
+            page_stride = sub_block_stride * blocks_per_page
+            if sub_block_stride < sub_block_len:
+                raise ValueError("Mooncake Mamba cache sub-blocks overlap.")
+            spans = spans_by_storage[group_idx, tensor_storage_key(cache), page_stride]
+            base = cache.data_ptr()
+            if sub_block_stride == sub_block_len:
+                spans.append((base, base + page_stride))
+            else:
+                for index in range(blocks_per_page):
+                    start = base + index * sub_block_stride
+                    spans.append((start, start + sub_block_len))
+
+    regions: dict[tuple[int, int, int], list[int]] = {}
+    for (group_idx, _, stride), spans in spans_by_storage.items():
+        merged: list[tuple[int, int]] = []
+        for start, end in sorted(spans):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        for start, end in merged:
+            regions.setdefault((start, end - start, stride), []).append(group_idx)
+    return regions
 
 
 @dataclass
@@ -518,6 +561,7 @@ class KVCacheRecvingThread(threading.Thread):
         kv_cache_config: KVCacheConfig,
         kv_caches: dict[str, Any],
         prefill_pp_layer_partition: str | None = None,
+        block_addr_counts_per_tensor: list[int] | None = None,
     ):
         super().__init__(daemon=True, name="KVCacheRecvingThread")
         self.tp_rank = tp_rank
@@ -535,6 +579,7 @@ class KVCacheRecvingThread(threading.Thread):
         self.block_len_per_addr = block_len_per_addr
         self.block_stride_per_addr = block_stride_per_addr
         self.addr_group_idx = addr_group_idx
+        self.block_addr_counts_per_tensor = block_addr_counts_per_tensor
         self.hma_group_size = hma_group_size
         self.mamba_ssm_size = mamba_ssm_size
         self.remote_te_port: dict[str, dict[int, int]] = SizedDict()
@@ -790,7 +835,6 @@ class KVCacheRecvingThread(threading.Thread):
         if num_local_blocks == 0:
             return
 
-        num_remote_blocks = sum(len(group_block_ids) for group_block_ids in remote_block_ids)  # noqa: F841
         # Check if we have the remote metadata cached.
         with self.remote_metadata_lock:
             has_remote_metadata = (
@@ -803,6 +847,8 @@ class KVCacheRecvingThread(threading.Thread):
             remote_kv_caches_base_addrs = self.kv_caches_base_addr[remote_engine_id][remote_handshake_port]
             local_kv_caches_base_addrs = self.kv_caches_base_addr[self.local_engine_id][self.local_handshake_port]
             remote_transfer_port = self.remote_te_port[remote_engine_id][remote_handshake_port]
+            remote_block_lens = self.remote_block_lens[remote_engine_id][remote_handshake_port]
+            remote_block_strides = self.remote_block_strides[remote_engine_id][remote_handshake_port]
         session_id = f"{remote_host}:{remote_transfer_port}"
 
         # With P-side PP the remote worker only owns its stage's
@@ -817,14 +863,18 @@ class KVCacheRecvingThread(threading.Thread):
             tp_num_need_pulls = req_meta["tp_num_need_pulls"]
             remote_pp_rank = req_meta["offset"] // tp_num_need_pulls
             num_groups = len(self.kv_cache_config.kv_cache_tensors)
-            groups_per_stage = num_groups // self._prefill_pp_size
-            addrs_per_group, rem = divmod(len(local_addrs), num_groups)
-            if rem != 0:
-                raise ValueError("non-uniform per-group address counts unsupported")
-            if num_groups % self._prefill_pp_size != 0:
+            groups_per_stage, remainder = divmod(num_groups, self._prefill_pp_size)
+            if remainder:
                 raise ValueError("pp split not group-aligned")
-            start = remote_pp_rank * groups_per_stage * addrs_per_group
-            end = (remote_pp_rank + 1) * groups_per_stage * addrs_per_group
+            addr_counts = self.block_addr_counts_per_tensor
+            if addr_counts is None:
+                addrs_per_group, remainder = divmod(len(local_addrs), num_groups)
+                if remainder:
+                    raise ValueError("non-uniform per-group address counts unsupported")
+                addr_counts = [addrs_per_group] * num_groups
+            first_group = remote_pp_rank * groups_per_stage
+            start = sum(addr_counts[:first_group])
+            end = start + sum(addr_counts[first_group : first_group + groups_per_stage])
             local_addrs = local_addrs[start:end]
             block_len_arr = self.block_len_per_addr[start:end]
             block_stride_arr = self.block_stride_per_addr[start:end]
@@ -840,6 +890,23 @@ class KVCacheRecvingThread(threading.Thread):
                 len(remote_kv_caches_base_addrs),
             )
 
+        if not (
+            len(local_addrs)
+            == len(remote_kv_caches_base_addrs)
+            == len(block_len_arr)
+            == len(block_stride_arr)
+            == len(remote_block_lens)
+            == len(remote_block_strides)
+        ):
+            raise ValueError("Hybrid Mooncake P/D cache geometry is incomplete.")
+        if any(
+            length <= 0 or length != remote_length or min(local_stride, remote_stride) < length
+            for length, remote_length, local_stride, remote_stride in zip(
+                block_len_arr, remote_block_lens, block_stride_arr, remote_block_strides
+            )
+        ):
+            raise ValueError("Hybrid Mooncake P/D cache geometry is incompatible.")
+
         req_start_time = time.perf_counter()
         src_list, dst_list, length_list = [], [], []
         for i in range(self.hma_group_size):
@@ -847,9 +914,16 @@ class KVCacheRecvingThread(threading.Thread):
                 continue
             cur_remote_block_ids = remote_block_ids[i]
             cur_local_block_ids = local_block_ids[i]
-            if not isinstance(self.kv_cache_specs[i], MambaSpec) and len(cur_local_block_ids) < len(
-                cur_remote_block_ids
-            ):
+            if isinstance(self.kv_cache_specs[i], MambaSpec):
+                # D already skips null blocks when collecting unhashed IDs.
+                # Drop the same padding on P before matching D's first slots.
+                cur_remote_block_ids = [block_id for block_id in cur_remote_block_ids if block_id]
+                num_checkpoints = min(len(cur_remote_block_ids), len(cur_local_block_ids))
+                if not num_checkpoints:
+                    continue
+                cur_remote_block_ids = cur_remote_block_ids[:num_checkpoints]
+                cur_local_block_ids = cur_local_block_ids[:num_checkpoints]
+            elif len(cur_local_block_ids) < len(cur_remote_block_ids):
                 cur_remote_block_ids = cur_remote_block_ids[-len(cur_local_block_ids) :]
             grouped_remote_block_ids, grouped_local_block_ids = group_concurrent_contiguous(
                 cur_remote_block_ids, cur_local_block_ids
@@ -861,14 +935,21 @@ class KVCacheRecvingThread(threading.Thread):
                     continue
                 block_len = block_len_arr[k]
                 block_stride = block_stride_arr[k]
-                for remote_block_id, local_block_id in zip(grouped_remote_block_ids, grouped_local_block_ids):
-                    src = src_layer_base_addr + local_block_id[0] * block_stride
-                    dst = dst_layer_base_addr + remote_block_id[0] * block_stride
-                    length = block_len * len(local_block_id)
-                    src_list.append(src)
-                    dst_list.append(dst)
-                    length_list.append(length)
+                remote_block_stride = remote_block_strides[k]
+                transfer_remote_ids, transfer_local_ids = split_if_not_byte_contiguous(
+                    grouped_remote_block_ids,
+                    grouped_local_block_ids,
+                    src_block_stride=remote_block_stride,
+                    dst_block_stride=block_stride,
+                    block_len=block_len,
+                )
+                for remote_ids, local_ids in zip(transfer_remote_ids, transfer_local_ids):
+                    src_list.append(src_layer_base_addr + local_ids[0] * block_stride)
+                    dst_list.append(dst_layer_base_addr + remote_ids[0] * remote_block_stride)
+                    length_list.append(block_len * len(local_ids))
 
+        if not src_list:
+            return
         ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
         if ret < 0:
             if self.vllm_config.parallel_config.enable_fault_tolerance:
@@ -1301,6 +1382,13 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
 
 
 class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
+    @classmethod
+    def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return (
+            vllm_version_is("0.34.0")
+            and kv_transfer_config.get_from_extra_config(MOONCAKE_MTP1_LOOKAHEAD, False) is True
+        )
+
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         return True
@@ -1460,7 +1548,7 @@ class MooncakeConnectorScheduler:
         self.use_compress = hasattr(self.vllm_config.model_config.hf_config, "compress_ratios")
 
         self.kv_cache_specs = []
-        self.need_truncate = self.use_compress
+        self.has_mamba = False
         sw_sizes_tokens: list[tuple[int, int]] = []
         self.group_block_size = []
         for group in kv_cache_config.kv_cache_groups:
@@ -1480,8 +1568,9 @@ class MooncakeConnectorScheduler:
             self.kv_cache_specs.append(specs)
             self.group_block_size.append(block_size)
             sw_sizes_tokens.append((window, block_size))
-            self.need_truncate |= any(isinstance(spec, MambaSpec) for spec in specs)
+            self.has_mamba |= any(isinstance(spec, MambaSpec) for spec in specs)
 
+        self.need_truncate = self.use_compress or self.has_mamba
         self.num_swa_blocks = [
             cdiv(n_tokens, block_size) + 1 if n_tokens else 0 for n_tokens, block_size in sw_sizes_tokens
         ]
@@ -1569,6 +1658,21 @@ class MooncakeConnectorScheduler:
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
             self._truncate_request_for_prefill(request)
 
+    def _needs_mtp_tail_replay(self, prefill_tokens: int, proof_token: int, sampled_token: int | None) -> bool:
+        if not self.has_mamba or not vllm_version_is("0.34.0"):
+            return False
+        lookahead = self.vllm_config.num_hash_lookahead_tokens
+        if not lookahead:
+            return False
+        hash_block_size = self.kv_cache_config.hash_block_size
+        assert hash_block_size is not None
+        boundary = prefill_tokens // hash_block_size * hash_block_size
+        if not boundary or boundary + lookahead <= prefill_tokens:
+            return False
+        # The producer computes one output token. It only proves the draft
+        # tail for a single-token lookahead and a matching Decode prompt.
+        return lookahead != 1 or sampled_token != proof_token
+
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         """
         For remote prefill, pull all prompt blocks from remote
@@ -1594,10 +1698,19 @@ class MooncakeConnectorScheduler:
 
         if params is not None and params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
-            token_ids = request.prompt_token_ids or []
+            token_ids = request.prompt_token_ids if request.prompt_token_ids is not None else []
             actual = self._state_prefill_token_count(len(token_ids))
             count = actual - num_computed_tokens
             if count > 0:
+                if actual < len(token_ids) and self._needs_mtp_tail_replay(
+                    actual, int(token_ids[actual]), params.get("last_token_id")
+                ):
+                    # The draft at the final Prefill position used its sampled
+                    # token. Replaying just the Decode token would leave that KV
+                    # intact, and the final GDN state cannot rewind one token.
+                    # Resume from Decode's proven local checkpoint, if any.
+                    params["_ascend_defer_mtp_tail_cache"] = True
+                    return 0, False
                 return count, True
 
         # No remote prefill for this request.
@@ -1887,6 +2000,7 @@ class MooncakeConnectorWorker:
         self.block_len_per_addr: list[int] = []
         self.block_stride_per_addr: list[int] = []
         self.addr_group_idx: list[list[int]] = []
+        block_addr_counts_per_tensor: list[int] | None = None
         if not self.use_hybrid:
             for layer_name, kv_cache_tuple in kv_caches.items():
                 if isinstance(kv_cache_tuple, (list, tuple)) is False:
@@ -1908,22 +2022,22 @@ class MooncakeConnectorWorker:
                     )
                     self.kv_caches_base_addr.append(single_kv_cache.data_ptr())
         elif self.use_mamba:
+            block_addr_counts_per_tensor = []
+            layer_group_idx = {
+                layer: index
+                for index, group in enumerate(self.kv_cache_config.kv_cache_groups)
+                for layer in group.layer_names
+            }
             for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
-                for layer_name in get_kv_cache_tensor_layers(kv_cache_tensor):
-                    kv_cache_tuple = kv_caches[layer_name]
-                    if isinstance(kv_cache_tuple, (list, tuple)) is False:
-                        kv_cache_tuple = [kv_cache_tuple]
-                    for single_kv_cache in kv_cache_tuple:
-                        if single_kv_cache.data_ptr() in self.kv_caches_base_addr:
-                            continue
-                        tensor_num_blocks = single_kv_cache.shape[0]
-                        block_size_scale = tensor_num_blocks // self.num_blocks
-                        block_shape = single_kv_cache.shape[1:]
-                        self.block_len_per_addr.append(
-                            single_kv_cache.element_size() * math.prod(block_shape) * block_size_scale
-                        )
-                        self.kv_caches_base_addr.append(single_kv_cache.data_ptr())
-            self.block_stride_per_addr.extend(self.block_len_per_addr)
+                regions = _mamba_transfer_regions(
+                    get_kv_cache_tensor_layers(kv_cache_tensor), kv_caches, layer_group_idx, self.num_blocks
+                )
+                block_addr_counts_per_tensor.append(len(regions))
+                for (address, length, stride), group_ids in regions.items():
+                    self.kv_caches_base_addr.append(address)
+                    self.block_len_per_addr.append(length)
+                    self.block_stride_per_addr.append(stride)
+                    self.addr_group_idx.append(group_ids)
         elif self.use_compress:
             layer_group_idx = dict[str, int]()
             for i, group in enumerate(self.kv_cache_config.kv_cache_groups):
@@ -2017,6 +2131,7 @@ class MooncakeConnectorWorker:
                 self.kv_cache_config,
                 self.kv_caches,
                 self._prefill_pp_layer_partition,
+                block_addr_counts_per_tensor,
             )
             self.kv_recv_thread.start()
 

@@ -269,8 +269,15 @@ def _kv_transfer_config(*, is_kv_producer: bool, is_kv_consumer: bool):
     )
 
 
-@pytest.mark.parametrize("num_pages", [1, 5])
-def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
+@pytest.mark.parametrize(
+    ("num_pages", "replays_tail"),
+    [
+        (1, False),
+        (5, False),
+        pytest.param(1, True, marks=pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="legacy P/D replay")),
+    ],
+)
+def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages, replays_tail):
     if vllm_version_is("0.34.0"):
         single_type_kv_cache_manager.register_all_kvcache_specs(None)
     init_none_hash(sha256)
@@ -305,6 +312,14 @@ def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
         block_hasher=get_request_block_hasher(HASH_BLOCK_SIZE, sha256, 1),
     )
     coordinator.allocate_new_blocks(request.request_id, prefix_len, prefix_len)
+    if replays_tail:
+        request.kv_transfer_params = {"_ascend_defer_mtp_tail_cache": True}
+        request.num_computed_tokens = prefix_len + 1
+        request.num_in_flight_tokens = 1
+        # The proof has not reached the worker output boundary yet.
+        coordinator.cache_blocks(request, prefix_len)
+        assert coordinator.find_longest_cache_hit(request.block_hashes, prefix_len)[1] == 0
+        request.num_in_flight_tokens = 0
     coordinator.cache_blocks(request, prefix_len)
     if vllm_version_is("0.34.0"):
         coordinator.free(request.request_id)
