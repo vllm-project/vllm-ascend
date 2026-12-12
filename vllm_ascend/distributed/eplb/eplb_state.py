@@ -256,6 +256,9 @@ def refresh_model_routing_tables(
         layer_state = layer.eplb_state
         if isinstance(layer_state, AscendEplbLayerState):
             layer_state.refresh_expert_replica_routing_table()
+    # xlite: re-derive tensors packed in place from the migrated expert weights (W8A8 deq scales).
+    if callable(_xlite_refresh := getattr(model_state, "_xlite_eplb_refresh", None)):
+        _xlite_refresh()
     if hasattr(model_state, "_allgather_physical_map"):
         current_map = model_state.physical_to_logical_map
         # Async layer refreshes follow changed-layer commits. Comparing the
