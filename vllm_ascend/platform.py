@@ -2213,10 +2213,7 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
 
 
 def _validate_fa3_common_constraints(config, selector) -> bool:
-    """Validate attention properties shared by every FA3 model family."""
-    if config is None or config.model_config is None:
-        return False
-
+    """Validate the selected layer's attention properties and FA3 availability."""
     from vllm.v1.attention.backend import AttentionType
 
     return (
@@ -2227,7 +2224,6 @@ def _validate_fa3_common_constraints(config, selector) -> bool:
             getattr(selector, flag, False)
             for flag in (
                 "has_sink",
-                "use_pcp",
                 "use_dcp",
                 "use_mm_prefix",
                 "use_per_head_quant_scales",
@@ -2236,7 +2232,6 @@ def _validate_fa3_common_constraints(config, selector) -> bool:
                 "use_rswa",
             )
         )
-        and config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
         and not getattr(config.speculative_config, "enable_adaptive_verification", False)
         and util.find_spec("flash_attn_npu_3") is not None
     )
@@ -2256,33 +2251,47 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
 
 
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
-    """Select optional FA3 for compatible MiniMax, Step5, Qwen, or local GLM DFlash2 attention."""
-    if backend_key != (False, False, False) or not get_current_hardware_profile().supports(
-        HardwareCapability.FLASH_ATTN_NPU_3
-    ):
+    """Select the optional FA3 backend for compatible target and draft layers."""
+    profile = get_current_hardware_profile()
+    if backend_key != (False, False, False) or not profile.supports(HardwareCapability.FLASH_ATTN_NPU_3):
         return False
 
     # Model configuration imports platforms during initialization.
     from vllm.config import get_current_vllm_config_or_none
 
     config = get_current_vllm_config_or_none()
-    spec = config.speculative_config if config is not None else None
+    if config is None or config.model_config is None:
+        return False
+    spec = config.speculative_config
     if spec is None or spec.draft_model_config is None:
         return False
     from vllm.compilation import backends
 
+    model_tag = getattr(backends, "model_tag", None)
+    target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
+    if (
+        model_tag == "dspark_head"
+        and getattr(target_hf_config, "supports_dspark_device_length_flash_attn", False) is True
+    ):
+        from vllm_ascend.device.device_config import get_ascend_device_type
+        from vllm_ascend.device.hardware import AscendDeviceType
+
+        if get_ascend_device_type() is AscendDeviceType.A3:
+            # Validate the draft layer independently of the target's C8 cache.
+            return _validate_fa3_common_constraints(config, selector)
+
     local_glm_dflash = (
         spec.method == "dflash"
-        and _is_supported_flash_attn_draft(spec, getattr(backends, "model_tag", None))
+        and _is_supported_flash_attn_draft(spec, model_tag)
         and not getattr(selector, "use_pcp", False)
     )
-    if config is None or config.model_config is None:
-        return False
     if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
         return False
-    return _validate_fa3_common_constraints(config, selector) and _validate_fa3_global_constraints(
-        config,
-        allow_local_draft=local_glm_dflash,
+    return (
+        config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+        and not getattr(selector, "use_pcp", False)
+        and _validate_fa3_common_constraints(config, selector)
+        and _validate_fa3_global_constraints(config, allow_local_draft=local_glm_dflash)
     )
 
 
