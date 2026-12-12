@@ -383,10 +383,10 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
         if prefetch:
             prepare_pcp_hidden.assert_called_once()
 
-    impl._start_o_proj_weight_gather = MagicMock(side_effect=start_o_proj_gather)
+    impl._prefetch_o_proj_in_preprocess = MagicMock(side_effect=start_o_proj_gather)
 
     def project_after_launch(q_c):
-        impl._start_o_proj_weight_gather.assert_called_once()
+        impl._prefetch_o_proj_in_preprocess.assert_called_once()
         return project_query(q_c)
 
     impl._q_proj_and_k_up_proj = project_after_launch

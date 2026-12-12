@@ -96,7 +96,7 @@ RUN case "$TARGETPLATFORM" in \
 esac
 
 # ===== Install FLA =====
-ARG FLA_VERSION="26.11.0.dev20261126"
+ARG FLA_VERSION="26.11.0.dev20261210"
 ARG FLA_PACKAGE="flash-linear-attention-npu-a5"
 ARG FLASH_ATTN_NPU_VERSION="0.6.0.post2"
 RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
@@ -147,6 +147,7 @@ RUN case "$(uname -m)" in \
       "tile-kernels===${TILE_KERNELS_VERSION}" \
       "deep-jit-cache-a5===${DEEP_JIT_CACHE_A5_VERSION}" && \
     ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)')" /opt/deep-build-cache && \
+    install -d -m 1777 /tmp/deep_gemm_jit /tmp/deep_ep_jit && \
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
       "import deep_gemm, deep_ep, deep_select, flash_mla_ascend, tile_kernels, deep_jit_cache_a5" && \
     python3 -m pip cache purge ;; \

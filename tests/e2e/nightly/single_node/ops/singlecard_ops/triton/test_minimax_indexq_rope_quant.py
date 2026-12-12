@@ -10,12 +10,13 @@ from vllm_ascend.ops.triton.msa.minimax_indexq_rope_quant import minimax_indexq_
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 
+@pytest.mark.parametrize("tokens", [1, 15, 16, 17, 32768, 32769])
 @torch.inference_mode()
-def test_minimax_prefill_indexq_rope_quant_matches_split_path():
+def test_minimax_prefill_indexq_rope_quant_matches_split_path(tokens):
     if get_ascend_device_type() is not AscendDeviceType.A3:
         pytest.skip("MiniMax fused Index Q prefill requires Ascend A3")
 
-    tokens, offset, head_dim, rotary_dim = 32768, 98304, 128, 64
+    offset, head_dim, rotary_dim = 98304, 128, 64
     rng = torch.Generator().manual_seed(1024 + tokens)
     query, key = torch.randn((2, tokens, head_dim), generator=rng).bfloat16().unbind()
     query[::257] = 0

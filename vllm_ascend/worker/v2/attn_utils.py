@@ -206,6 +206,8 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
     configs: dict[str, Any] = {}
     attention_layer_names: list[str] = []
     mamba_specs: dict[str, MambaSpec] = {}
+    attention_config = getattr(vllm_config, "attention_config", None)
+    hisparse_enabled = getattr(attention_config, "hisparse_config", None) is not None
     layer_type = AttentionLayerBase
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
     for layer_name, attn_module in attn_layers.items():
@@ -280,7 +282,7 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         if not vllm_version_is("0.34.0"):
             spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
-        is_hisparse_mla = type(spec) is MLAAttentionSpec and vllm_config.attention_config.hisparse_config is not None
+        is_hisparse_mla = type(spec) is MLAAttentionSpec and hisparse_enabled
         if (
             isinstance(spec, AttentionSpec)
             and not is_hisparse_mla
@@ -289,15 +291,12 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             attention_layer_names.append(layer_name)
             continue
 
-    # Recurrent layers with a dedicated planner preserve their native pages until placement.
-    if mamba_specs and not any(
-        getattr(attn_layers[name], "defer_hybrid_cache_alignment", False) is True for name in mamba_specs
+    # Keep native pages for paired SFA and for recurrent layers with a dedicated planner.
+    if (
+        mamba_specs
+        and not any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values())
+        and not any(getattr(attn_layers[name], "defer_hybrid_cache_alignment", False) is True for name in mamba_specs)
     ):
-        if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
-            # K3.1 recurrent padding is settled by NPUPlatform before the
-            # layers construct their specs. Keep indexer/draft pages native.
-            kv_cache_spec.update(mamba_specs)
-            return kv_cache_spec, configs
         # QSA/CSA hybrid models (descriptor-native cache owners) need
         # the descriptor-native cache alignment: every align_kv_cache_with_mamba
         # attention layer (including the QSA main owners) pads its page up
@@ -330,7 +329,7 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
                     mamba_specs[layer_name] = replace(spec, page_size_padded=common_page_size)
     kv_cache_spec.update(mamba_specs)
 
-    if vllm_config.attention_config.hisparse_config is not None:
+    if hisparse_enabled:
         from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
 
         return resolve_ascend_hisparse_specs(vllm_config, kv_cache_spec, attn_layers, configs=configs)
