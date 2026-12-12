@@ -3,15 +3,20 @@
 """Regression tests for the BLOCK_T heuristic of the FLA/KDA chunk-local cumsum.
 
 ``chunk_local_cumsum_scalar`` sizes its tile with
-``BLOCK_T = max(next_power_of_2(2**18 // (H * chunk_size)), chunk_size)``. The scalar
-kernel reshapes a tile into ``(N_CHUNKS, CHUNK_SIZE, H)`` with
-``N_CHUNKS = BLOCK_T // CHUNK_SIZE``, so a heuristic value below ``chunk_size`` produces
-``N_CHUNKS == 0`` and the reshape fails: with ``chunk_size=64`` every v-head count above
-64 used to crash on the first prefill, regardless of the sequence length.
+``chunk_local_cumsum_tile_size(H, chunk_size)``, i.e.
+``max(next_power_of_2(2**18 // (H * chunk_size)), chunk_size)``. The scalar kernel reshapes a
+tile into ``(N_CHUNKS, CHUNK_SIZE, H)`` with ``N_CHUNKS = BLOCK_T // CHUNK_SIZE``, so a tile
+below ``chunk_size`` produces ``N_CHUNKS == 0`` and the reshape fails: with ``chunk_size=64``
+every v-head count above 64 used to crash on the first prefill, regardless of the sequence
+length.
+
+The helper is shared with the GDN metadata builder, which pre-builds the ``block_indices``
+this kernel consumes - a producer working with a shorter tile shifts every sequence's block
+offsets, so the same value has to come out of both sides.
 
 The module cannot be imported here (it pulls in ``vllm``/``triton``/device code), so the
-launcher function is loaded from source and executed with a stub triton namespace. That
-keeps the regression test CPU-only and fast while still exercising the real heuristic.
+launcher function and the helper are loaded from source and executed with stub namespaces.
+That keeps the regression test CPU-only and fast while still exercising the real heuristic.
 """
 
 import ast
@@ -24,6 +29,8 @@ CUMSUM_MODULES = (
     "vllm_ascend/ops/triton/fla/cumsum.py",
     "vllm_ascend/ops/triton/kda/cumsum.py",
 )
+TILE_SIZE_MODULE = "vllm_ascend/ops/triton/triton_utils.py"
+METADATA_BUILDER_MODULE = "vllm_ascend/attention/gdn_attn_builder.py"
 # Smallest legal tile for the scalar kernel, expressed as the number of chunks it holds.
 MIN_CHUNKS_PER_BLOCK = 1
 
@@ -113,6 +120,7 @@ def _load_scalar_cumsum(relative_path):
         "triton": _FakeTriton(),
         "prepare_chunk_indices": prepare_chunk_indices,
         "chunk_local_cumsum_scalar_kernel": kernel,
+        "chunk_local_cumsum_tile_size": _load_tile_size_helper(),
     }
     namespace.update(constants)
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(relative_path), "exec"), namespace)
@@ -138,17 +146,57 @@ def _launch(launcher, kernel, num_heads, chunk_size, seq_len=128, cu_seqlens=Non
     return kernel.launches[0]
 
 
+def _load_tile_size_helper():
+    """Execute ``chunk_local_cumsum_tile_size`` from triton_utils in isolation."""
+    source = (ROOT / TILE_SIZE_MODULE).read_text(encoding="utf-8")
+    module = ast.parse(source)
+    function = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name == "chunk_local_cumsum_tile_size"
+    )
+    constants = {}
+    for node in module.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id.isupper()
+        ):
+            constants[node.targets[0].id] = eval(compile(ast.Expression(node.value), TILE_SIZE_MODULE, "eval"), {})
+    namespace = dict(constants)
+    exec(compile(ast.Module(body=[function], type_ignores=[]), TILE_SIZE_MODULE, "exec"), namespace)
+    return namespace["chunk_local_cumsum_tile_size"]
+
+
 class TestChunkLocalCumsumBlockT(unittest.TestCase):
     def _load(self, relative_path):
         launcher, kernel, prepared_chunk_sizes, namespace = _load_scalar_cumsum(relative_path)
         self.addCleanup(kernel.launches.clear)
         return launcher, kernel, prepared_chunk_sizes, namespace
 
-    def test_element_budget_constant_is_documented(self):
+    def test_element_budget_is_defined_once_in_the_shared_helper(self):
+        source = (ROOT / TILE_SIZE_MODULE).read_text(encoding="utf-8")
+        self.assertIn("CUMSUM_TILE_ELEMENT_BUDGET = 2**18", source)
         for relative_path in CUMSUM_MODULES:
             with self.subTest(module=relative_path):
-                _, _, _, namespace = self._load(relative_path)
-                self.assertEqual(namespace["OPTIM_BLOCK_ELEMENT_BUDGET"], 2**18)
+                module_source = (ROOT / relative_path).read_text(encoding="utf-8")
+                self.assertNotIn(
+                    "OPTIM_BLOCK_ELEMENT_BUDGET =",
+                    module_source,
+                    "the budget must stay in the shared helper, not in a per-kernel copy",
+                )
+
+    def test_metadata_builder_uses_the_shared_tile_size(self):
+        """The producer of ``block_indices_cumsum`` must not derive its own tile length."""
+        builder = (ROOT / METADATA_BUILDER_MODULE).read_text(encoding="utf-8")
+        self.assertIn("chunk_local_cumsum_tile_size(gdn_num_heads, _GDN_CHUNK_SIZE)", builder)
+        self.assertNotIn("_GDN_CUMSUM_WORKING_SET", builder)
+        for relative_path in CUMSUM_MODULES:
+            with self.subTest(module=relative_path):
+                module_source = (ROOT / relative_path).read_text(encoding="utf-8")
+                self.assertIn("chunk_local_cumsum_tile_size(H, chunk_size)", module_source)
+                self.assertNotIn("next_power_of_2(optim_block_elements)", module_source)
 
     def test_block_t_covers_at_least_one_chunk(self):
         # H > 64 with chunk_size 64 used to collapse BLOCK_T to 32/16/8/... and crash.

@@ -15,6 +15,8 @@ import torch
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.fla.cumsum import chunk_local_cumsum
+from vllm_ascend.ops.triton.fla.utils import prepare_chunk_indices
+from vllm_ascend.ops.triton.triton_utils import chunk_local_cumsum_tile_size
 
 CHUNK_SIZE = 64
 # Smallest v-head count whose unclamped BLOCK_T heuristic drops below CHUNK_SIZE.
@@ -95,6 +97,73 @@ def test_chunk_local_cumsum_varlen_matches_reference(num_heads, head_first):
     reference = _chunk_local_cumsum_reference(
         gate.cpu(), CHUNK_SIZE, cu_seqlens=cu_seqlens.tolist(), head_first=head_first
     )
+
+    torch.testing.assert_close(out.cpu(), reference, atol=ATOL, rtol=0)
+
+
+@pytest.mark.parametrize("num_heads", [64, 128, 256])
+@pytest.mark.parametrize("num_tokens", [37, 100, 192])
+def test_chunk_local_cumsum_reverse_partial_chunk(num_heads, num_tokens):
+    # The last tile of a sequence that is not chunk-aligned is only partially in bounds. Triton
+    # leaves the padding of a boundary-checked block undefined unless it is asked for zeros, and a
+    # reverse scan folds those tail lanes into every valid output of the tile.
+    gate = _make_gate(num_heads, num_tokens, head_first=False)
+
+    out = chunk_local_cumsum(gate, chunk_size=CHUNK_SIZE, reverse=True)
+    reference = _chunk_local_cumsum_reference(gate.cpu(), CHUNK_SIZE, reverse=True)
+
+    torch.testing.assert_close(out.cpu(), reference, atol=ATOL, rtol=0)
+
+
+@pytest.mark.parametrize("head_first", [False, True])
+def test_chunk_local_cumsum_varlen_reverse_partial_sequence(head_first):
+    # 37 tokens is less than one 64-token tile, so the reverse scan starts inside the padding.
+    cu_seqlens = torch.tensor([0, 37, 96], dtype=torch.int32)
+    gate = _make_gate(128, 96, head_first)
+
+    out = chunk_local_cumsum(gate, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, reverse=True, head_first=head_first)
+    reference = _chunk_local_cumsum_reference(
+        gate.cpu(), CHUNK_SIZE, cu_seqlens=cu_seqlens.tolist(), reverse=True, head_first=head_first
+    )
+
+    torch.testing.assert_close(out.cpu(), reference, atol=ATOL, rtol=0)
+
+
+def test_chunk_local_cumsum_keeps_fp32_accumulation_for_bf16_input():
+    # 1 + 1/256 is exact in fp32 but rounds back to 1.0 in bf16, so a store that narrows to the
+    # input dtype would drop the accumulated value the fp32 output exists to carry.
+    gate = torch.zeros((1, 4, CHUNK_SIZE), dtype=torch.bfloat16, device="npu")
+    gate[0, 0, 0] = 1.0
+    gate[0, 0, 1] = 1.0 / 256.0
+
+    out = chunk_local_cumsum(gate, chunk_size=CHUNK_SIZE, reverse=True)
+
+    assert out.dtype == torch.float32
+    torch.testing.assert_close(
+        out.cpu()[0, :2, 0],
+        torch.tensor([1.0 + 1.0 / 256.0, 1.0 / 256.0], dtype=torch.float32),
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.parametrize("num_heads", [64, 128, 256])
+def test_chunk_local_cumsum_accepts_indices_built_for_its_tile_size(num_heads):
+    # The GDN metadata builder pre-builds block_indices with chunk_local_cumsum_tile_size, i.e. the
+    # same tile the kernel derives. Indices built for a shorter tile would shift every sequence's
+    # block offsets, so consuming the builder's product has to match building them in the kernel.
+    cu_seqlens = torch.tensor([0, 37, 96, 192], dtype=torch.int32)
+    gate = _make_gate(num_heads, 192, head_first=False)
+    tile_size = chunk_local_cumsum_tile_size(num_heads, CHUNK_SIZE)
+    block_indices = prepare_chunk_indices(cu_seqlens.cpu(), tile_size).npu()
+
+    out = chunk_local_cumsum(
+        gate,
+        chunk_size=CHUNK_SIZE,
+        cu_seqlens=cu_seqlens,
+        block_indices=block_indices,
+    )
+    reference = _chunk_local_cumsum_reference(gate.cpu(), CHUNK_SIZE, cu_seqlens=cu_seqlens.tolist())
 
     torch.testing.assert_close(out.cpu(), reference, atol=ATOL, rtol=0)
 
