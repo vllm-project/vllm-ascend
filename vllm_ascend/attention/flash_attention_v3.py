@@ -7,12 +7,14 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 import torch
+import torch.distributed as dist
 import vllm.envs as envs_vllm
 from flash_attn_npu_3 import (  # type: ignore[import-not-found,import-untyped]
     flash_attn_with_kvcache,
     get_scheduler_metadata,
 )
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
+from vllm.distributed import get_tp_group, model_parallel_is_initialized
 from vllm.logger import logger
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import (
@@ -153,6 +155,17 @@ def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[tuple],
     key = (device.index, frozenset(scheduler_specs), block_size)
     if key in _FA3_WARMUP_KEYS:
         return
+    # HCCL process-group creation is lazy: the first FA3 scheduler tiling can
+    # run before the TP group's first device-side collective, leaving the
+    # scheduler in an invalid state (ComputeFAMetadataV3 AICPU error 0x2a on
+    # TP > 1). A device-side barrier physically initializes the TP
+    # communicator before the first tiling. Single-rank processes and
+    # processes without an initialized process group skip the barrier.
+    if dist.is_available() and dist.is_initialized() and model_parallel_is_initialized():
+        tp_group = get_tp_group()
+        if tp_group.world_size > 1:
+            device_id = device.index if device.index is not None else torch.npu.current_device()
+            dist.barrier(group=tp_group.device_group, device_ids=[device_id])
     # Complete native AICPU registration before model profiling. Deferring
     # registration until metadata-builder initialization can leave its load
     # task pending and block later synchronization during target warmup.

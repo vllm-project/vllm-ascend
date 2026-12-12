@@ -1,0 +1,8 @@
+pr: 25409
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup crash (ComputeFAMetadataV3 AICPU error 0x2a) when
+      serving with tensor parallelism greater than 1 and the FA3 attention
+      backend, by initializing the TP communicator before the first FA3
+      scheduler warm-up.

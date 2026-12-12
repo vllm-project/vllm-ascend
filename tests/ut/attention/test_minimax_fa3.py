@@ -59,6 +59,72 @@ def test_fa3_scheduler_registration_completes_before_runtime(fa3, monkeypatch, d
     assert scheduler.call_count == 2 and sync.call_count == 4
 
 
+def test_fa3_scheduler_warmup_barriers_tp_group_before_first_tiling(fa3, monkeypatch):
+    device = NS(type="npu", index=0)
+    specs = {(32, 4, 128, torch.bfloat16, 0.1, 0.0, None)}
+    events = []
+
+    def scheduler_metadata(**kwargs):
+        events.append("scheduler")
+        return torch.zeros(8, dtype=torch.uint8)
+
+    scheduler = Mock(side_effect=scheduler_metadata)
+    sync = Mock(side_effect=lambda *_: events.append("synchronize"))
+    fake_torch = NS(
+        int32=torch.int32,
+        arange=Mock(return_value=torch.tensor([0, 1], dtype=torch.int32)),
+        ones=Mock(return_value=torch.ones(1, dtype=torch.int32)),
+        npu=NS(synchronize=sync),
+    )
+    fake_dist = NS(
+        is_available=Mock(return_value=True),
+        is_initialized=Mock(return_value=True),
+        barrier=Mock(side_effect=lambda *_args, **_kwargs: events.append("barrier")),
+    )
+    tp_group = NS(world_size=2, device_group="tp-device-group")
+    namespace = fa3._initialize_fa3_scheduler.__globals__
+    monkeypatch.setitem(namespace, "torch", fake_torch)
+    monkeypatch.setitem(namespace, "dist", fake_dist)
+    monkeypatch.setitem(namespace, "get_tp_group", Mock(return_value=tp_group))
+    monkeypatch.setitem(namespace, "get_scheduler_metadata", scheduler)
+    monkeypatch.setitem(namespace, "logger", NS(info=Mock()))
+    fa3._initialize_fa3_scheduler(device, specs, 128)
+    # The TP communicator must be up before the first scheduler tiling.
+    assert events == ["barrier", "synchronize", "scheduler", "synchronize"]
+    fake_dist.barrier.assert_called_once_with(group="tp-device-group", device_ids=[0])
+    # Layers sharing an operator contract initialize once per device.
+    fa3._initialize_fa3_scheduler(device, specs, 128)
+    fake_dist.barrier.assert_called_once()
+    assert scheduler.call_count == 1
+
+
+def test_fa3_scheduler_warmup_skips_barrier_for_single_rank(fa3, monkeypatch):
+    device = NS(type="npu", index=0)
+    specs = {(32, 4, 128, torch.bfloat16, 0.1, 0.0, None)}
+    scheduler = Mock(return_value=torch.zeros(8, dtype=torch.uint8))
+    fake_torch = NS(
+        int32=torch.int32,
+        arange=Mock(return_value=torch.tensor([0, 1], dtype=torch.int32)),
+        ones=Mock(return_value=torch.ones(1, dtype=torch.int32)),
+        npu=NS(synchronize=Mock()),
+    )
+    fake_dist = NS(
+        is_available=Mock(return_value=True),
+        is_initialized=Mock(return_value=True),
+        barrier=Mock(),
+    )
+    tp_group = NS(world_size=1, device_group="tp-device-group")
+    namespace = fa3._initialize_fa3_scheduler.__globals__
+    monkeypatch.setitem(namespace, "torch", fake_torch)
+    monkeypatch.setitem(namespace, "dist", fake_dist)
+    monkeypatch.setitem(namespace, "get_tp_group", Mock(return_value=tp_group))
+    monkeypatch.setitem(namespace, "get_scheduler_metadata", scheduler)
+    monkeypatch.setitem(namespace, "logger", NS(info=Mock()))
+    fa3._initialize_fa3_scheduler(device, specs, 128)
+    fake_dist.barrier.assert_not_called()
+    assert scheduler.call_count == 1
+
+
 def test_fa3_initialization_failure_is_not_cached(fa3, monkeypatch):
     namespace = fa3._initialize_fa3_scheduler.__globals__
     sync = Mock(side_effect=[None, RuntimeError("registration failed"), None, None])
@@ -289,6 +355,9 @@ def fa3(monkeypatch):
         "logger": NS(info_once=lambda *args, **kwargs: None),
         "get_scheduler_metadata": Mock(),
         "get_current_vllm_config_or_none": lambda: None,
+        "dist": torch.distributed,
+        "get_tp_group": Mock(return_value=NS(world_size=1, device_group=None)),
+        "model_parallel_is_initialized": Mock(return_value=True),
         "_FA3_WARMUP_KEYS": set(),
         "flash_attn_with_kvcache": Mock(),
         "envs_vllm": NS(VLLM_KV_CACHE_LAYOUT="NHD"),
