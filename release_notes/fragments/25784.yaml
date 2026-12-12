@@ -5,6 +5,3 @@ entries:
       Kimi K3.1 Pro on Ascend A3 and A5 now computes the attention residual
       mixture only once per selected target layer in each DFlash2 decoding step.
       This applies automatically to draft checkpoints with `aux_hidden_stream="attn_res"`.
-      When an unquantized MLA draft and the target use the same tensor
-      parallelism, each device stores and computes only its share of the
-      feature projection if the draft hidden size splits evenly across devices.
