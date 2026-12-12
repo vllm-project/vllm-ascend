@@ -71,6 +71,13 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
+from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.ops.tilelang.qsfa_nope_prefill import (
+    KEYPOOL_HISTORY,
+    register_qsfa_prefill_warmup,
+    run_qsfa_prefill,
+    uses_packed_keypool,
+)
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
 from vllm_ascend.quantization.methods import (
@@ -571,6 +578,7 @@ class AscendSFAMetadata:
     pcp_prolog_global_slots: torch.Tensor | None = None
     # All PCP ranks must join prefill KV gathers even when a rank has only padding.
     pcp_has_global_prefill: bool = False
+    qsfa_short_prefill: bool = False
     # The dimension of the attention heads
     head_dim: int | None = None
     attn_mask: torch.Tensor = None
@@ -634,6 +642,19 @@ def _int64_kv_slots(slots: torch.Tensor, attn_metadata: M) -> torch.Tensor:
     return cached[1]
 
 
+def _qsfa_prefill_has_work(query_starts: torch.Tensor, lengths: torch.Tensor | None, rows: int) -> bool:
+    if rows != 1:
+        return rows > 0
+    if lengths is None or lengths.device.type != "cpu" or query_starts.device.type != "cpu":
+        return False
+    # A lone query needs a full KeyPool history to amortize TileLang submission.
+    ends = query_starts[1 : lengths.numel() + 1].tolist()
+    for end, length in zip(ends, lengths.tolist(), strict=True):
+        if end > 0:
+            return length >= KEYPOOL_HISTORY
+    return False
+
+
 class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
     """
     NOTE: Please read the comment at the top of the file before trying to
@@ -666,6 +687,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+        self.use_tilelang_qsfa_prefill = getattr(getattr(layer, "impl", None), "use_tilelang_qsfa_prefill", False)
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self.speculative_config = vllm_config.speculative_config
         self.decode_threshold = 1
@@ -834,6 +856,10 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             decode_threshold=self.decode_threshold,
             treat_short_extends_as_decodes=not self.use_pcp,
         )
+        if self.use_tilelang_qsfa_prefill and metadata.num_prefills:
+            metadata.qsfa_short_prefill = not _qsfa_prefill_has_work(
+                common_attn_metadata.query_start_loc_cpu, seq_lens_cpu, num_actual_tokens
+            )
         if self.nope:
             self._prepare_nope_metadata(metadata, draft_index)
         return metadata
@@ -878,6 +904,8 @@ class AscendSFAImpl(MLAAttentionImpl):
     NOTE: Please read the comment at the top of the file before trying to
     understand this class
     """
+
+    use_tilelang_qsfa_prefill: bool = False
 
     # SFA consumes top-k indices itself and has no native dense-MHA entrypoint.
     is_sparse: ClassVar[bool] = True
@@ -1034,6 +1062,30 @@ class AscendSFAImpl(MLAAttentionImpl):
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(
                 self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config
             )
+            parallel = self.vllm_config.parallel_config
+            model = self.vllm_config.model_config
+            self.use_tilelang_qsfa_prefill = (
+                ascend_config.ascend_fusion_config.fusion_ops_tilelang_qsfa
+                and self.is_kv_producer
+                and not self.is_kv_consumer
+                and model.enforce_eager
+                and parallel.prefill_context_parallel_size > 1
+                and parallel.tensor_parallel_size == 1
+                and parallel.data_parallel_size == 1
+                and parallel.decode_context_parallel_size == 1
+                and self.c8_cache_dtype == torch.float8_e4m3fn
+                and self.qk_rope_head_dim == 0
+                and self.kv_lora_rank == 512
+                and self.num_heads == 64
+                and self.num_kv_heads == 1
+                and model.dtype == torch.bfloat16
+                and uses_packed_keypool(hf_text_config)
+                and get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
+            )
+            if self.use_tilelang_qsfa_prefill:
+                if not HAS_TILELANG:
+                    raise RuntimeError("fusion_ops_tilelang_qsfa requires the Ascend TileLang package")
+                register_qsfa_prefill_warmup(self.scale)
 
         if self.enable_sparse_sfa_turboquant:
             self.sfa_qsfa_packed_kv_head_dim = get_tq_fused_slot_bytes(self.kv_lora_rank, self.qk_rope_head_dim)
@@ -1837,7 +1889,26 @@ class AscendSFAImpl(MLAAttentionImpl):
         if self.qk_rope_head_dim == 0:
             # Present packed NoPE cache with the logical page size used by its metadata.
             cache = kv_cache[0]
-            kv_cache = (cache.view(-1, attn_metadata.block_size, *cache.shape[2:]), *kv_cache[1:])
+            cache = cache.view(-1, attn_metadata.block_size, *cache.shape[2:])
+            kv_cache = (cache, *kv_cache[1:])
+            if (
+                self.use_tilelang_qsfa_prefill
+                and attn_metadata.num_prefills
+                and not attn_metadata.num_decode_tokens
+                and attn_metadata.uses_pcp_sharded_layout
+                and not attn_metadata.qsfa_short_prefill
+            ):
+                output = run_qsfa_prefill(
+                    ql_nope,
+                    cache,
+                    topk_indices,
+                    attn_metadata.block_table if block_table is None else block_table,
+                    actual_seq_lengths_query,
+                    actual_seq_lengths_key,
+                    self.scale,
+                )
+                if output is not None:
+                    return output
         output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,
