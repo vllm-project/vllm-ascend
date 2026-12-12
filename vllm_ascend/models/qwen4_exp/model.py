@@ -48,7 +48,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
-from .ple import AscendPCPPLELayer, patch_upstream_ple_short_conv
+from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
 from .topk_buffer import share_target_topk_buffers
 
@@ -93,6 +93,8 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
     # the layer in the static forward context.
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
         return AscendPCPPLELayer(config, vllm_config=vllm_config, **kwargs)
+    if getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
+        return AscendPLELayer(config, vllm_config=vllm_config, **kwargs)
     return Qwen4ExpPLELayer(config, vllm_config=vllm_config, **kwargs)
 
 
@@ -104,6 +106,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        self._vllm_config = vllm_config
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1
         if use_pcp:
@@ -140,6 +143,15 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        gdn_layers = [
+            layer.linear_attn
+            for layer in self.layers[self.start_layer : self.end_layer]
+            if hasattr(layer, "linear_attn") and getattr(layer.linear_attn, "use_gdn_recoverssm", False)
+        ]
+        if gdn_layers:
+            from vllm_ascend.attention.gdn_recoverssm_backend import initialize_gdn_recoverssm_layers
+
+            initialize_gdn_recoverssm_layers(gdn_layers, getattr(self, "_vllm_config", None))
 
     def _apply(self, fn: "Callable[[Tensor], Tensor]", recurse: bool = True) -> Self:
         if not recurse or not self._share_qsa_topk_buffers:
@@ -344,6 +356,13 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
 
     @classmethod
     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
+        from vllm_ascend.models.qwen_gdn_recoverssm import (
+            _uses_gdn_recoverssm,
+            gdn_mamba_state_shape_from_config,
+        )
+
+        if _uses_gdn_recoverssm(vllm_config):
+            return gdn_mamba_state_shape_from_config(vllm_config)
         upstream_shape = super().get_gdn_mamba_state_shape_from_config
         if vllm_config.parallel_config.prefill_context_parallel_size == 1:
             return upstream_shape(vllm_config)
@@ -352,10 +371,18 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
         return get_head_sharded_state_shape(vllm_config, upstream_shape)
 
     @classmethod
+    def get_gdn_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):
+        from vllm_ascend.models.qwen_gdn_recoverssm import _uses_gdn_recoverssm, gdn_mamba_state_dtype_from_config
+
+        if _uses_gdn_recoverssm(vllm_config):
+            return gdn_mamba_state_dtype_from_config(vllm_config)
+        return super().get_gdn_mamba_state_dtype_from_config(vllm_config)
+
+    @classmethod
     def get_mamba_specs_from_config(cls, vllm_config: VllmConfig):
         # vLLM uses these specs to align attention pages. PLE has a private
         # dense bank; only GDN's complete conv+SSM state shares QSA pages.
-        return tuple(spec for spec in super().get_mamba_specs_from_config(vllm_config) if len(spec.shapes) == 2)
+        return tuple(spec for spec in super().get_mamba_specs_from_config(vllm_config) if len(spec.shapes) in (2, 3))
 
     @staticmethod
     def get_model_state_cls():
@@ -395,6 +422,10 @@ class AscendQwen4ExpForConditionalGeneration(
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
         return AscendQwen4ExpForCausalLM.get_mamba_state_shape_from_config(vllm_config)
+
+    @classmethod
+    def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):
+        return AscendQwen4ExpForCausalLM.get_mamba_state_dtype_from_config(vllm_config)
 
     @classmethod
     def get_mamba_specs_from_config(cls, vllm_config: VllmConfig):
