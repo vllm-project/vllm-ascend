@@ -44,12 +44,48 @@ class AscendGDNRecoverSSMCommitMetadata:
 # TODO: Once the pinned vLLM revision includes #61309, might replace this class
 # with upstream GDNRecoverSSMMetadata.
 # Keep supplying the Ascend NPU commit context through the same commit() interface.
+@dataclass(frozen=True)
+class MegaPrefillPages:
+    """Host slot IDs/offsets and optional selectors for inactive rows."""
+
+    slots: torch.Tensor
+    starts: torch.Tensor
+    token_indices: torch.Tensor | None = None
+    request_indices: torch.Tensor | None = None
+
+
+def prepare_mega_prefill_pages(slots: torch.Tensor, starts: torch.Tensor) -> MegaPrefillPages:
+    device = slots.device
+    host_slots = slots.reshape(-1).to(device="cpu", dtype=torch.int32, copy=True).contiguous()
+    host_starts = starts.to(device="cpu", dtype=torch.int32, copy=True).contiguous()
+    offsets = host_starts.tolist()
+    pages = host_slots.tolist()
+    if len(offsets) != len(pages) + 1 or offsets[0] != 0 or any(a > b for a, b in zip(offsets, offsets[1:])):
+        raise ValueError("Invalid Mega GDN prefill query offsets")
+    live = [i for i, page in enumerate(pages) if page > 0 and offsets[i] < offsets[i + 1]]
+    if len(live) == len(pages):
+        return MegaPrefillPages(host_slots, host_starts)
+
+    # The vLLM null page can appear in startup and padded batches.
+    # The native Prefill API permits writing page zero. Remove inactive rows.
+    tokens = [t for i in live for t in range(offsets[i], offsets[i + 1])]
+    compact = [0]
+    for i in live:
+        compact.append(compact[-1] + offsets[i + 1] - offsets[i])
+    return MegaPrefillPages(
+        torch.tensor([pages[i] for i in live], dtype=torch.int32),
+        torch.tensor(compact, dtype=torch.int32),
+        torch.tensor(tokens, dtype=torch.long, device=device),
+        torch.tensor(live, dtype=torch.long, device=device),
+    )
+
+
 @dataclass
 class AscendGDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
-    mega_decode_local_slots: torch.Tensor | None = None
+    mega_decode_page_ids: torch.Tensor | None = None
     mega_decode_tokens_contiguous: bool = False
-    mega_prefill_state_indices_cpu: torch.Tensor | None = None
-    mega_prefill_query_start_loc_cpu: torch.Tensor | None = None
+    mega_prefill_pages: MegaPrefillPages | None = None
+    mega_non_spec_decode_pages: MegaPrefillPages | None = None
     recoverssm_commit: AscendGDNRecoverSSMCommitMetadata | None = None
     recoverssm_context: GDNRecoverSSMCommitContext | None = field(
         default=None,
@@ -112,6 +148,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             device=self.spec_state_indices_tensor.device,
         )
         self._context: GDNRecoverSSMCommitContext | None = None
+        self._mega_decode_graph_pages: torch.Tensor | None = None
         self._capturing = False
 
     def build(
@@ -190,21 +227,37 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._attach_ascend_metadata(result_meta, meta, base, common_attn_metadata)
         if get_ascend_config().enable_mega_gdn:
             self._prepare_mega_prefill_host_metadata(result_meta, m)
+            self._prepare_mega_decode_pages(result_meta)
             if not self._capturing:
-                self._prepare_mega_decode_metadata(result_meta, m)
+                self._mark_mega_decode_contiguous(result_meta, m)
         return result_meta
 
-    @staticmethod
-    def _prepare_mega_decode_metadata(meta, common_attn_metadata) -> None:
-        n = meta.num_spec_decodes
-        if n <= 0 or meta.spec_state_indices_tensor is None:
+    def _prepare_mega_decode_pages(self, meta: AscendGDNRecoverSSMMetadata) -> None:
+        if meta.num_spec_decodes == 0:
             return
-        # Slots are layer-group specific. Build a fresh mapping per metadata
-        # object/batch, then reuse it across the layers sharing that metadata.
-        slots = meta.spec_state_indices_tensor[:n, 0]
-        meta.mega_decode_local_slots = torch.where(
-            slots > 0, torch.arange(1, n + 1, device=slots.device, dtype=torch.int32), 0
-        )
+        slots = meta.spec_state_indices_tensor
+        assert slots is not None
+        if self.use_full_cuda_graph and meta.num_prefills == 0 and meta.num_decodes == 0:
+            # The parent uses stable graph padding and writes zero into unused rows.
+            # The graph captures the full column, including those padded rows.
+            # Keep a contiguous copy at a fixed address shared by this layer group.
+            rows = slots.shape[0]
+            if rows <= self.spec_state_indices_tensor.shape[0]:
+                if self._mega_decode_graph_pages is None:
+                    self._mega_decode_graph_pages = self.spec_state_indices_tensor.new_empty(
+                        self.spec_state_indices_tensor.shape[0]
+                    )
+                pages = self._mega_decode_graph_pages[:rows]
+                pages.copy_(slots[:, 0], non_blocking=True)
+                meta.mega_decode_page_ids = pages[: meta.num_spec_decodes]
+                return
+        meta.mega_decode_page_ids = slots[: meta.num_spec_decodes, 0].contiguous()
+
+    @staticmethod
+    def _mark_mega_decode_contiguous(meta, common_attn_metadata) -> None:
+        n = meta.num_spec_decodes
+        if n <= 0:
+            return
         if not (
             meta.num_prefills == 0
             and meta.num_decodes == 0
@@ -233,33 +286,24 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
 
     @staticmethod
     def _prepare_mega_prefill_host_metadata(meta, common_attn_metadata) -> None:
-        # Only the ordered pure-prefill path uses host offsets. Mixed and
-        # padded batches retain their existing device-indexed path.
-        if not (
-            meta.num_prefills > 0
-            and meta.num_decodes == 0
-            and meta.num_spec_decodes == 0
-            and meta.non_spec_token_indx is None
-            and meta.num_prefills == common_attn_metadata.num_reqs
-            and meta.num_prefill_tokens == common_attn_metadata.num_actual_tokens
-        ):
-            return
-        starts = common_attn_metadata.query_start_loc_cpu
-        if starts.device.type != "cpu":
-            raise ValueError("Mega prefill host metadata requires CPU query offsets")
-        # Own the storage: scheduler buffers can be reused while this batch
-        # is still being submitted/executed asynchronously.
-        starts = starts[: meta.num_prefills + 1].to(dtype=torch.int32, copy=True).contiguous()
-        if (
-            starts.numel() != meta.num_prefills + 1
-            or starts[0].item() != 0
-            or starts[-1].item() != meta.num_prefill_tokens
-        ):
-            raise ValueError("Mega prefill host query offsets do not cover the batch")
-        if not bool(torch.all(starts[1:] > starts[:-1])):
-            raise ValueError("Mega prefill host query offsets must strictly increase")
-        meta.mega_prefill_state_indices_cpu = torch.arange(meta.num_prefills, dtype=torch.int32, device="cpu")
-        meta.mega_prefill_query_start_loc_cpu = starts
+        # Build once per metadata group. Host page IDs let the native adapter
+        # submit ACLNN work without a device-to-host copy at every GDN layer.
+        if meta.num_prefills > 0:
+            starts = meta.prefill_query_start_loc
+            if (
+                meta.num_decodes == 0
+                and meta.num_spec_decodes == 0
+                and meta.non_spec_token_indx is None
+                and meta.num_prefills == common_attn_metadata.num_reqs
+                and meta.num_prefill_tokens == common_attn_metadata.num_actual_tokens
+            ):
+                starts = common_attn_metadata.query_start_loc_cpu[: meta.num_prefills + 1]
+            meta.mega_prefill_pages = prepare_mega_prefill_pages(meta.prefill_state_indices, starts)
+        if meta.num_decodes > 0:
+            n = meta.num_decodes
+            meta.mega_non_spec_decode_pages = prepare_mega_prefill_pages(
+                meta.non_spec_state_indices_tensor[:n], torch.arange(n + 1, dtype=torch.int32)
+            )
 
     @staticmethod
     def _attach_ascend_metadata(

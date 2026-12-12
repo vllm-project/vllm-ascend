@@ -544,9 +544,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         3. Output projection
         """
         if get_ascend_config().enable_mega_gdn:
-            from vllm_ascend.attention.mega_gdn import forward_mega_gdn
-
-            return forward_mega_gdn(self, hidden_states, output)
+            target = torch.empty_like(hidden_states) if output is None else output[: hidden_states.shape[0]]
+            torch.ops.vllm.ascend_mega_gdn_with_output(hidden_states, target, self.prefix)
+            return target
         pcp_group = getattr(self.out_proj, "pcp_group", None)
         if pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)

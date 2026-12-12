@@ -844,7 +844,7 @@ class AscendConfig:
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
     # numerical equivalence and performance are qualified on supported NPUs.
     enable_mega_gdn: bool = False
-    """Enable the A3 eager Qwen3.6-35B FlashInfer mega GDN operators."""
+    """Enable the A3 Qwen3.6-35B FlashInfer Mega GDN operators."""
 
     gdn_internal_prefill_checkpoints: bool = False
     enable_shared_expert_dp: bool = False

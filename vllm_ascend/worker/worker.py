@@ -616,6 +616,7 @@ class NPUWorker(GPUWorker):
             from vllm_ascend.ops.mega_gdn_aot import preload_mega_gdn_packages
 
             preload_mega_gdn_packages()
+            from vllm_ascend.ops import mega_gdn_custom_op  # noqa: F401
 
         if self.parallel_config.enable_fault_tolerance:
             npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds

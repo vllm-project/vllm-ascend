@@ -4,45 +4,49 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
-from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMMetadataBuilder as Builder
+from vllm_ascend.attention.gdn_recoverssm_metadata import (
+    AscendGDNRecoverSSMMetadataBuilder as Builder,
+)
+from vllm_ascend.attention.gdn_recoverssm_metadata import (
+    prepare_mega_prefill_pages,
+)
 
 
-def prefill_metadata():
-    return NS(num_prefills=2, num_decodes=0, num_spec_decodes=0, non_spec_token_indx=None, num_prefill_tokens=5)
+def test_prefill_pages_own_scheduler_storage():
+    slots = torch.tensor([7, 3], dtype=torch.int32)
+    starts = torch.tensor([0, 4, 5], dtype=torch.int32)
+    pages = prepare_mega_prefill_pages(slots, starts)
+    slots.fill_(99)
+    starts.fill_(99)
+    assert pages.slots.tolist() == [7, 3]
+    assert pages.starts.tolist() == [0, 4, 5]
+    assert pages.token_indices is None
 
 
-def common():
-    return NS(num_reqs=2, num_actual_tokens=5, query_start_loc_cpu=torch.tensor([0, 4, 5], dtype=torch.int32))
+@pytest.mark.parametrize("offsets", [[1, 4, 5], [0, 5, 4], [0, 4]])
+def test_prefill_rejects_invalid_offsets(offsets):
+    with pytest.raises(ValueError, match="query offsets"):
+        prepare_mega_prefill_pages(torch.tensor([7, 3]), torch.tensor(offsets))
 
 
-def test_prefill_metadata_owns_scheduler_storage():
-    meta, batch = prefill_metadata(), common()
-    Builder._prepare_mega_prefill_host_metadata(meta, batch)
-    batch.query_start_loc_cpu.fill_(99)
-    assert meta.mega_prefill_query_start_loc_cpu.tolist() == [0, 4, 5]
-    assert meta.mega_prefill_state_indices_cpu.tolist() == [0, 1]
-    assert meta.mega_prefill_query_start_loc_cpu.dtype == torch.int32
+def test_prefill_omits_null_and_empty_slots():
+    pages = prepare_mega_prefill_pages(torch.tensor([7, 0, 8, 3]), torch.tensor([0, 2, 5, 5, 8]))
+    assert pages.slots.tolist() == [7, 3]
+    assert pages.starts.tolist() == [0, 2, 5]
+    assert pages.request_indices.tolist() == [0, 3]
+    assert pages.token_indices.tolist() == [0, 1, 5, 6, 7]
 
 
-@pytest.mark.parametrize("offsets", [[1, 4, 5], [0, 4, 6], [0, 5, 5], [0, 4]])
-def test_prefill_invalid_offsets_rejected(offsets):
-    batch = common()
-    batch.query_start_loc_cpu = torch.tensor(offsets, dtype=torch.int32)
-    with pytest.raises(ValueError):
-        Builder._prepare_mega_prefill_host_metadata(prefill_metadata(), batch)
-
-
-def test_mixed_prefill_retains_device_metadata_path():
-    meta = prefill_metadata()
-    meta.num_spec_decodes = 1
-    Builder._prepare_mega_prefill_host_metadata(meta, common())
-    assert not hasattr(meta, "mega_prefill_query_start_loc_cpu")
+def test_prefill_all_null_slots_leave_the_cache_untouched():
+    pages = prepare_mega_prefill_pages(torch.tensor([0, -1]), torch.tensor([0, 1, 2]))
+    assert pages.slots.numel() == pages.token_indices.numel() == 0
+    assert pages.starts.tolist() == [0]
 
 
 def decode_metadata():
     return NS(
         num_spec_decodes=2,
-        spec_state_indices_tensor=torch.tensor([[7], [3]], dtype=torch.int32),
+        spec_state_indices_tensor=torch.tensor([[7, 11], [3, 12], [0, 0]], dtype=torch.int32)[:, :1],
         num_prefills=0,
         num_decodes=0,
         num_prefill_tokens=0,
@@ -53,20 +57,29 @@ def decode_metadata():
     )
 
 
-def test_decode_mapping_is_batch_owned_and_preserves_sentinel():
-    first, second = decode_metadata(), decode_metadata()
-    Builder._prepare_mega_decode_metadata(first, common())
-    second.spec_state_indices_tensor[0, 0] = 0
-    Builder._prepare_mega_decode_metadata(second, common())
-    assert first.mega_decode_local_slots.tolist() == [1, 2]
-    assert second.mega_decode_local_slots.tolist() == [0, 2]
-    assert first.mega_decode_local_slots.data_ptr() != second.mega_decode_local_slots.data_ptr()
-    assert first.mega_decode_tokens_contiguous
+def test_decode_uses_stable_global_slots_across_batches():
+    builder = NS(
+        use_full_cuda_graph=True,
+        spec_state_indices_tensor=torch.zeros((5, 4), dtype=torch.int32),
+        _mega_decode_graph_pages=None,
+    )
+    first = decode_metadata()
+    Builder._prepare_mega_decode_pages(builder, first)
+    assert first.mega_decode_page_ids.tolist() == [7, 3]
+    ptr = first.mega_decode_page_ids.data_ptr()
+    second = decode_metadata()
+    second.spec_state_indices_tensor[:, 0] = torch.tensor([19, 0, 0])
+    second.num_spec_decodes = 1
+    Builder._prepare_mega_decode_pages(builder, second)
+    assert second.mega_decode_page_ids.data_ptr() == ptr
+    assert second.mega_decode_page_ids.tolist() == [19]
+    assert first.mega_decode_page_ids.tolist() == [19, 0]
 
 
 @pytest.mark.parametrize("case", ["mixed", "padded_tokens", "padded_requests", "empty_request"])
 def test_decode_padding_and_mixed_batches_skip_fast_path(case):
-    meta, batch = decode_metadata(), common()
+    meta = decode_metadata()
+    batch = NS(num_reqs=2, num_actual_tokens=5, query_start_loc_cpu=torch.tensor([0, 4, 5]))
     if case == "mixed":
         meta.num_prefills = 1
     elif case == "padded_tokens":
@@ -74,6 +87,6 @@ def test_decode_padding_and_mixed_batches_skip_fast_path(case):
     elif case == "padded_requests":
         batch.num_reqs = 3
     else:
-        batch.query_start_loc_cpu = torch.tensor([0, 5, 5], dtype=torch.int32)
-    Builder._prepare_mega_decode_metadata(meta, batch)
+        batch.query_start_loc_cpu = torch.tensor([0, 5, 5])
+    Builder._mark_mega_decode_contiguous(meta, batch)
     assert not getattr(meta, "mega_decode_tokens_contiguous", False)
