@@ -544,13 +544,11 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 offsets = (local_common.query_start_loc, local_common.query_start_loc_cpu)
                 shared["local_graph_offsets"] = offsets
             else:
-                replace_kwargs: dict[str, Any] = {
-                    "query_start_loc": offsets[0],
-                    "query_start_loc_cpu": offsets[1],
-                }
-                if hasattr(local_common, "_token_to_req_indices_cache"):
-                    replace_kwargs["_token_to_req_indices_cache"] = None
-                local_common = local_common.replace(**replace_kwargs)
+                local_common = local_common.replace(
+                    query_start_loc=offsets[0],
+                    query_start_loc_cpu=offsets[1],
+                    _token_to_req_indices_cache=None,
+                )
 
         kwargs["common_v41_batch_metadata"] = shared
         if needs_global_metadata:

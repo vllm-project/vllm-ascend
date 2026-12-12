@@ -2038,8 +2038,10 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
     assert build_local.call_args.kwargs["num_actual_reqs"] == 2
 
 
-@pytest.mark.parametrize("is_dummy", [True, False], ids=["capture", "replay"])
-def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
+@pytest.mark.parametrize(
+    "is_dummy,reuse_offsets", [(True, False), (False, False), (False, True)], ids=["capture", "replay", "shared"]
+)
+def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool, reuse_offsets: bool):
     """Keep fixed graph shapes without building PCP-global decode metadata."""
     graph_size = 4
     num_actual_reqs = graph_size if is_dummy else 2
@@ -2125,6 +2127,11 @@ def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
         build=MagicMock(),
     )
     shared_local_metadata = {"local": True}
+    if reuse_offsets:
+        builder._use_specialized_metadata = MagicMock(return_value=True)
+        shared_local_metadata["pcp_local_offsets"] = (expected_query_start_loc, expected_query_start_loc.clone())
+    if not is_dummy:
+        local_common._token_to_req_indices_cache = torch.arange(num_actual_tokens, dtype=torch.int32)
 
     with (
         patch.object(
@@ -2165,6 +2172,8 @@ def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
     assert built_local_common.num_input_tokens == graph_size
     assert torch.equal(built_local_common.query_start_loc, expected_query_start_loc)
     assert torch.equal(built_local_common.query_start_loc_cpu, expected_query_start_loc)
+    if not is_dummy:
+        assert built_local_common._token_to_req_indices_cache is None
     assert torch.equal(built_local_common.seq_lens, seq_lens)
     assert torch.equal(built_local_common.slot_mapping, expected_local_slots)
     assert local_call.kwargs["num_actual_reqs"] == num_actual_reqs

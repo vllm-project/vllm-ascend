@@ -227,13 +227,11 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
             out=query_start_loc_cpu[padded_offsets],
         )
 
-        replace_kwargs: dict[str, Any] = {
-            "query_start_loc": query_start_loc,
-            "query_start_loc_cpu": query_start_loc_cpu,
-        }
-        if hasattr(common_attn_metadata, "_token_to_req_indices_cache"):
-            replace_kwargs["_token_to_req_indices_cache"] = None
-        return common_attn_metadata.replace(**replace_kwargs)
+        return common_attn_metadata.replace(
+            query_start_loc=query_start_loc,
+            query_start_loc_cpu=query_start_loc_cpu,
+            _token_to_req_indices_cache=None,
+        )
 
     @staticmethod
     def _build_global_common_attn_metadata(
@@ -457,6 +455,7 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
             local_common_attn_metadata = local_common_attn_metadata.replace(
                 query_start_loc=padded_local[0],
                 query_start_loc_cpu=padded_local[1],
+                _token_to_req_indices_cache=None,
             )
         local_dsa_metadata = self._build_local_dsa_metadata(
             common_prefix_len,
