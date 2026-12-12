@@ -1600,7 +1600,15 @@ def should_skip_allreduce_across_dp_group(
 ) -> bool:
     """Decide whether to skip the all-reduce across the DP group.
 
-    Skipping is applicable for all dense models and for moe models only on ranks
+    ``is_draft_model`` selects the model whose MoE communication policy is
+    queried: False for the target, True for the drafter. ``includes_draft_vote``
+    indicates whether the DP metadata being reduced carries the upstream
+    ``allow_skip_drafts`` vote. MRV2 target dispatch uses False and True,
+    respectively: the target step decides whether all ranks can skip the
+    subsequent draft. A MoE drafter using EP across DP ranks needs this vote.
+    MC2 capacity selection and decoder replay do not carry it.
+
+    Apart from this vote, skipping is applicable for dense models and for MoE models only on ranks
     that act as KV consumers. We skip the DP all-reduce when either:
     - Both the prefill and decode communication methods are MC2 (or FUSED_MC2), or
     - Decode requires MC2 and ascend_config.scheduler_config.recompute_scheduler_enable is True.
