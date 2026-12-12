@@ -338,7 +338,6 @@ class ChunkedTokenDatabase:
             # Unlike transfer-range masks, a short lookup/store mask excludes
             # chunks beyond its end. compress stops at the shorter iterator.
             chunk_ids = compress(chunk_ids, chunk_mask[first_chunk:num_logical_blocks])
-        candidate_index = 0
 
         for chunk_id in chunk_ids:
             start_idx = chunk_id * logical_block_size
@@ -355,13 +354,17 @@ class ChunkedTokenDatabase:
                 block_id = block_ids[block_idx]
                 if skip_null_blocks and block_id <= 0:
                     continue
+            # Shard ownership keys on the absolute chunk index, which every
+            # rank derives identically from the request. A post-filter
+            # candidate counter would shift on a rank whose save frontier
+            # lags (e.g. after a failed store step), reassigning the block's
+            # duty rank and potentially leaving a shard unwritten.
             shard_allows = (
                 shard_rank is None
                 or shard_size is None
                 or shard_size <= 1
-                or candidate_index % shard_size == shard_rank
+                or chunk_id % shard_size == shard_rank
             )
-            candidate_index += 1
             if not shard_allows:
                 continue
             if partial:
