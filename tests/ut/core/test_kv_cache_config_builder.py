@@ -204,14 +204,14 @@ def test_hybrid_hisparse_uses_native_indexer_page_and_separate_recurrent_groups(
         assert all(group.kv_cache_spec == state for group in states)
     else:
         from vllm.v1.core.single_type_kv_cache_manager import (
+            HiSparseDeviceManager,
+            HiSparseHostManager,
             HiSparseHotManager,
-            HiSparseResidentManager,
-            HiSparseSourceManager,
         )
 
         assert (host.manager_cls, resident.manager_cls, hot.manager_cls) == (
-            HiSparseSourceManager,
-            HiSparseResidentManager,
+            HiSparseHostManager,
+            HiSparseDeviceManager,
             HiSparseHotManager,
         )
         assert all(group.kv_cache_specs == {group.layer_names[0]: state} for group in states)
@@ -400,7 +400,8 @@ def test_hybrid_hisparse_packs_whole_index_units_into_the_device_stride(
 
     assert _get_kv_cache_bytes_per_block(groups[1:], layout) == stride_kib * 1024
     assert len(pages) == 2 * len(expected_sizes)
-    for suffix, role_groups in (("resident", pages[: len(expected_sizes)]), ("hot", pages[len(expected_sizes) :])):
+    device_suffix = "resident" if vllm_version_is("0.34.0") else "device"
+    for suffix, role_groups in ((device_suffix, pages[: len(expected_sizes)]), ("hot", pages[len(expected_sizes) :])):
         assert [len(group.layer_names) for group in role_groups] == expected_sizes
         assert [name for group in role_groups for name in group.layer_names] == [
             f"{name}.hisparse_{suffix}" for name in layer_names
