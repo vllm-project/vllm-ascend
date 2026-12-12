@@ -1811,6 +1811,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                         ori,
                         cmp,
                         cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
+                        batch_size=req.num_reqs,
                         num_heads_q=64,
                         num_heads_kv=1,
                         head_dim=512,
@@ -1819,6 +1820,12 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                         layout_kv="PA_BBND",
                         has_ori_kv=True,
                         has_cmp_kv=bool(plan_ratio),
+                        ori_topk=(
+                            req.ori_sparse_indices.shape[-1]
+                            if req.ori_sparse_indices is not None
+                            else self._window_size
+                        ),
+                        cmp_topk=index_topk if plan_ratio else 0,
                     )
                     plan_buffer.copy_(value)
 
