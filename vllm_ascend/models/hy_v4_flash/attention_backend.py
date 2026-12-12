@@ -158,6 +158,9 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
 class FlashAttentionBackend(CacheOnlyAttentionBackend):
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "bfloat16", "fp8"]
     uses_contiguous_cache_components: ClassVar[bool] = True
+    # Runtime views honor Core's overlaid pool; allocation and worker budgets
+    # use this declaration instead of identifying the model architecture.
+    supports_unified_kv_cache: ClassVar[bool] = True
 
     @staticmethod
     def get_name():

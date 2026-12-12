@@ -1583,6 +1583,29 @@ def _resolve_cache_attention_groups(
     return attn_layers, shared_layers, attn_groups
 
 
+def can_use_unified_kv_cache(
+    vllm_config: VllmConfig,
+    layer_names: Iterable[str],
+    *,
+    attn_layers: Mapping[str, AttentionLayerBase] | None = None,
+) -> bool:
+    """Keep allocation and budget admission on the same declared shared layout."""
+    names = tuple(layer_names)
+    if attn_layers is None:
+        # Without registered owners there is no backend declaration to trust.
+        if getattr(vllm_config, "compilation_config", None) is None:
+            return False
+        attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+    if not names or not all(
+        name in attn_layers
+        and getattr(attn_layers[name].get_attn_backend(), "supports_unified_kv_cache", False) is True
+        for name in names
+    ):
+        return False
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    return layout.is_layer_compact and layout.is_block_compact
+
+
 def unified_allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
@@ -1680,17 +1703,22 @@ def allocate_kv_cache_main(
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
-    # HY4 describes its packed MLA views through the existing backend interfaces.
-    # Reuse the shared allocator to retain group overlays without a private hook.
-    if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text", "hy_v4_flash", "hy_v4_flash_vl"):
+    if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text"):
         return unified_allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
 
     attn_layers, shared_layers, attn_groups = _resolve_cache_attention_groups(
         vllm_config, kv_cache_config, kernel_block_sizes
     )
 
-    if model_type == "glm_moe_dsa" and _can_use_glm_unified_kv_cache(
-        vllm_config, kv_cache_config, attn_groups, kernel_block_sizes
+    # A backend opts into shared placement through the same capability checked
+    # by the worker budget gate; the allocator still validates every descriptor.
+    if can_use_unified_kv_cache(
+        vllm_config,
+        (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names),
+        attn_layers=attn_layers,
+    ) or (
+        model_type == "glm_moe_dsa"
+        and _can_use_glm_unified_kv_cache(vllm_config, kv_cache_config, attn_groups, kernel_block_sizes)
     ):
         return unified_allocate_kv_cache(
             kv_cache_config,

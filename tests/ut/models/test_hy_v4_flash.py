@@ -7,6 +7,7 @@ import sys
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -849,11 +850,12 @@ def test_packed_cache_writes_preserve_index_state_and_reserved_row(dtype, axes):
 
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
-@pytest.mark.parametrize("model_type", ["hy_v4_flash", "hy_v4_flash_vl"])
+@pytest.mark.parametrize("model_type", ["hy_v4_flash", "hy_v4_flash_vl", "declared_layout_model"])
 @pytest.mark.parametrize("kernel_size", [2, 4])
 def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtype, model_type, kernel_size):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MLAAttentionSpec
+    from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
     from vllm_ascend.worker.v2 import attn_utils
@@ -872,11 +874,17 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
         for names in (["a", "b"], ["c"])
     ]
     config = KVCacheConfig(num_blocks=2, kv_cache_tensors=descriptors, kv_cache_groups=groups)
-    monkeypatch.setattr(
-        attn_utils,
-        "get_current_vllm_config",
-        lambda: SimpleNamespace(model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type))),
+    layers = {}
+    for name in ("a", "b", "c"):
+        layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+        nn.Module.__init__(layer)
+        layers[name] = layer
+    runtime = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC),
     )
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     # Retain the Ascend allocator's nonzero aligned slice offset.
     storage = torch.zeros(4 * region + 16, dtype=torch.int8)
     monkeypatch.setattr(
@@ -893,7 +901,7 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
         for index, (spec, names) in enumerate(((full, ["a", "b"]), (sliding, ["c"])))
     ]
     monkeypatch.setattr(
-        attn_utils, "_resolve_cache_attention_groups", lambda *args: ({}, {"alias": "a"}, runtime_groups)
+        attn_utils, "_resolve_cache_attention_groups", lambda *args: (layers, {"alias": "a"}, runtime_groups)
     )
 
     def reject_legacy_reshape(*args, **kwargs):
@@ -923,6 +931,7 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
 @pytest.mark.parametrize("retention", [0, None])
 def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, retention, monkeypatch):
+    from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
     from vllm.model_executor.models.interfaces import supports_kv_cache_grouping
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -1003,20 +1012,45 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     assert all(torch.all(caches[f"layer.{index}"][0] == 9) for index in range(0, 42, 6))
     assert not caches["layer.1"].any()
 
-    # Seven groups overlay six physical layer slots; do not divide their shared
-    # budget by seven. A runner without shared backing must keep the safe scale.
-    worker = SimpleNamespace(
-        vllm_config=runtime,
-        model_config=runtime.model_config,
-        get_kv_cache_layer_configs=lambda: configs,
+    # Architecture names cannot establish budget eligibility: the backend
+    # declaration, resolved layout and runner must all permit shared backing.
+    runtime.model_config.hf_text_config.model_type = "declared_layout_model"
+    worker = cast(
+        worker_module.NPUWorker,
+        SimpleNamespace(
+            vllm_config=runtime,
+            model_config=runtime.model_config,
+            get_kv_cache_layer_configs=lambda: configs,
+        ),
     )
     budget = 70 * 6 * full.page_size_bytes
-    for shared_backing, expected in ((True, budget), (False, budget // 7)):
+    for shared_backing, sparse, compressed, layout, declared, expected in (
+        (True, False, False, KVCacheLayout.LBHNC, True, budget),
+        (False, False, False, KVCacheLayout.LBHNC, True, budget // 7),
+        (True, True, False, KVCacheLayout.LBHNC, True, budget // 7),
+        (True, False, True, KVCacheLayout.LBHNC, True, budget // 7),
+        (True, False, False, KVCacheLayout.BLHNC, True, budget // 7),
+        (True, False, False, KVCacheLayout.LBHNC, False, budget // 7),
+    ):
         worker.model_runner = SimpleNamespace(
-            supports_standardized_shared_kv_backing=shared_backing, use_sparse=False, use_compress=False
+            supports_standardized_shared_kv_backing=shared_backing, use_sparse=sparse, use_compress=compressed
         )
-        with patch.object(worker_module, "get_kv_cache_groups", return_value=groups):
+        with (
+            patch.object(runtime.cache_config, "get_resolved_kv_cache_layout", return_value=layout),
+            patch.object(attention_backend.FlashAttentionBackend, "supports_unified_kv_cache", declared),
+            patch.object(worker_module, "get_kv_cache_groups", return_value=groups),
+        ):
             assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == expected
+
+    worker.model_runner = SimpleNamespace(
+        supports_standardized_shared_kv_backing=True, use_sparse=False, use_compress=False
+    )
+    # One cache owner without the capability must prevent a whole-pool opt-in.
+    with (
+        patch.object(layers["layer.41"], "get_attn_backend", return_value=CacheOnlyAttentionBackend),
+        patch.object(worker_module, "get_kv_cache_groups", return_value=groups),
+    ):
+        assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == budget // 7
 
 
 def test_flash_backend_uses_public_full_graph_replay():
