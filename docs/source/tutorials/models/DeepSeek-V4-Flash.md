@@ -2551,6 +2551,20 @@ Please refer to the [Public Performance Tuning Documentation](../../developer_gu
 
 Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_matrix.md) for detailed feature descriptions.
 
+### 9.3 IndexCache for DeepSeek-V4 Decode
+
+IndexCache reuses the top-k KV block indices selected by the LightningIndexer across decode steps, skipping the indexer recomputation on most layers. It targets decode-heavy long-context workloads; prefill is not accelerated. The optimization is disabled by default.
+
+Enable it through `hf_overrides`:
+
+```bash
+--hf-overrides '{"use_index_cache": true, "index_topk_freq": 4}'
+```
+
+With `index_topk_freq=4`, every fourth layer recomputes the indexer while the other three reuse the cached indices. A per-layer schedule can be supplied instead via `index_topk_pattern` (e.g. `"FFSFSSSFSS..."`, where `F` runs the full indexer and `S` reuses the cached result).
+
+Measured on DeepSeek-V4-Flash with Ascend 910B4 (input 32K / output 1K): throughput 1,423 -> 1,554 tok/s (+9.18%), TTFT 6,182 -> 5,813 ms, TPOT 186.4 -> 171.8 ms; GPQA-diamond -0.51 pt. Index reuse trades a small amount of accuracy for decode speed, so validate the impact for your workload before enabling it in production.
+
 ## 10 FAQ
 
 For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
