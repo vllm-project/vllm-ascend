@@ -959,9 +959,9 @@ class NPUModelRunner(GPUModelRunner):
         # DCP>1 retains full capacity and the original coordination policy.
         # TODO: Merge the requires_lmhead_dp_sync interface into
         # should_skip_allreduce_across_dp_group in a future refactor.
-        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(self.vllm_config) and not requires_lmhead_dp_sync(
-            self.vllm_config
-        )
+        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(
+            self.vllm_config, includes_draft_vote=True
+        ) and not requires_lmhead_dp_sync(self.vllm_config)
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
