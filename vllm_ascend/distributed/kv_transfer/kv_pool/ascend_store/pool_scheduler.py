@@ -292,7 +292,7 @@ class BaseKVPoolScheduler(ABC):
         self,
         request: "Request",
         num_computed_tokens: int,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         """
         Check for external KV cache hit.
 
@@ -316,6 +316,14 @@ class BaseKVPoolScheduler(ABC):
         # extends it.
 
         lookup_result = self._lookup_external_hit_tokens(request, num_computed_tokens)
+        return self._finalize_external_lookup(request, num_computed_tokens, lookup_result)
+
+    def _finalize_external_lookup(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        lookup_result: StoreLookupResult | None,
+    ) -> tuple[int, bool]:
         if lookup_result is None or not lookup_result.hit_length:
             return 0, False
         num_external_hit_tokens = lookup_result.hit_length
