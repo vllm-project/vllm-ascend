@@ -38,6 +38,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend._310p.worker.v2.spec_utils import set_draft_step_host
 from vllm_ascend.compilation.updatable_graph import SharedSource, UpdatableGraph
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import model_capture_wrapper
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
@@ -169,7 +170,7 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
         self._decode_capture_attn_metadata = {}
         with communicator_switch(), model_capture_wrapper(self.speculator, False):
 
-            def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool):
+            def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool | None = None):
                 num_tokens = desc.num_tokens
                 num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
                 num_tokens_across_dp = (
@@ -210,14 +211,11 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
                         seq_lens = getattr(meta, "seq_lens", None)
                         if seq_lens is not None and seq_lens.device != device:
                             meta.seq_lens = seq_lens.to(device=device, non_blocking=False)
-                if not warmup:
-                    self._decode_capture_attn_metadata[desc] = attn_metadata
                 torch.npu.current_stream().synchronize()
                 self.speculator.current_draft_step.fill_(1)
                 set_draft_step_host(1)
 
                 def run(cg_mode: CUDAGraphMode) -> None:
-                    del cg_mode
                     # Record model forward + sample + device-only draft write.
                     # Do NOT call update_draft_inputs_cpu / attn metadata H2D
                     # (pageable memcpy is banned under NPU GLOBAL capture).
@@ -243,6 +241,9 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
                     )
                     # Persist sampled drafts into the capture-stable buffer.
                     self.speculator.draft_tokens[:num_reqs, 1].copy_(draft_tokens[:num_reqs])
+                    is_capture = (warmup is False) if vllm_version_is("0.34.0") else cg_mode == CUDAGraphMode.FULL
+                    if is_capture:
+                        self._decode_capture_attn_metadata[desc] = attn_metadata
 
                 return run
 

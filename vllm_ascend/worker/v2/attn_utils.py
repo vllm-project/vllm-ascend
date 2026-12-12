@@ -2157,7 +2157,7 @@ def build_attn_metadata_wrapper():
 def build_attn_metadata_factory(
     positions,
     pad,
-    is_prefilling,
+    is_prefilling=None,
     seq_lens_cpu=None,
     *,
     attn_state=None,
@@ -2176,7 +2176,8 @@ def build_attn_metadata_factory(
 
     def build_attn_metadata(*args, **kwargs):
         kwargs["positions"] = positions[:pad]
-        kwargs["is_prefilling"] = is_prefilling
+        if is_prefilling is not None:
+            kwargs["is_prefilling"] = is_prefilling
         kwargs["attn_state"] = attn_state
         kwargs["parallel_config"] = parallel_config
         if seq_lens_cpu is not None:

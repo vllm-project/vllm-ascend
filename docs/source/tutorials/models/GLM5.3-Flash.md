@@ -1654,9 +1654,8 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     commands below. Replace `<CONFIG_DIRECTORY>` with the absolute directory
     containing the configuration files on each node.
 
-    This example stores pooled KV cache in DRAM memory on both the Prefill
-    and Decode nodes. The Memcache LocalService initializes within each vLLM
-    worker, and each worker contributes `20GB` of DRAM memory to the pool.
+    This example stores pooled KV cache in DRAM on both the Prefill and Decode
+    nodes. One standalone Memcache LocalService on each node provides its pool capacity.
     Decode receives KV cache through `MooncakeConnectorV2`.
 
     On the Prefill node, create `mmc-meta.conf`:
@@ -1676,20 +1675,19 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     ock.mmc.log_level = info
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_sdma
-    ock.mmc.local_service.dram.size = 20GB
+    ock.mmc.local_service.dram.size = 0GB
     ock.mmc.local_service.max.dram.size = 1024GB
     ock.mmc.local_service.storage.enabled = false
     ```
 
-    `dram.size` specifies the DRAM capacity allocated per worker. Prefill
-    (DP1/TP1/PCP16) and Decode (DP16/TP1) each start 16 workers. At `20GB` per worker,
-    each node contributes `320GB`, for a total DRAM pool capacity of `640GB`.
-    Reserve sufficient DRAM memory for the operating system and vLLM. For
-    `device_sdma`, keep each non-zero size aligned to `1GB`.
+    Copy it to `mmc-local-standalone.conf` on each node and set `dram.size` to
+    the provider's DRAM budget, for example `320GB` per node for a `640GB` pool.
+    Reserve memory for the operating system and vLLM, and align the provider size
+    to `1GB` for `device_sdma`.
 
     `world_size` is the maximum number of LocalServices supported by Memcache.
-    Keep it consistent across all workers and large enough for the 32 workers
-    in this deployment.
+    Keep it consistent across the pool and large enough for the 32 workers and
+    two providers in this deployment.
 
     ##### Add the Pool Environment Variables
 
@@ -1795,7 +1793,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     ##### Start the Services
 
-    Each vLLM worker initializes its Memcache LocalService during startup.
+    Start the pool before launching the vLLM workers.
 
     1. In a separate terminal in the Prefill container, start MetaService.
        Ensure ports `5000` and `6000` are reachable from both nodes and port
@@ -1809,9 +1807,9 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
        python -c "from memcache_hybrid import MetaService; MetaService.main()"
        ```
 
-    2. Start Decode with DP16/TP1. Wait until all 16 engines on ports
-       `9900-9915` are ready and their Memcache LocalServices have reserved
-       the configured DRAM pool memory.
+    2. [Start a standalone Memcache provider on each node](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment)
+       with `mmc-local-standalone.conf` and wait for both providers to register capacity.
+    3. Start Decode with DP16/TP1. Wait until all 16 engines on ports `9900-9915` are ready.
 
        ```shell
        python3 launch_online_dp.py --template ./run_d.sh \
@@ -1819,9 +1817,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
          --vllm-start-port 9900
        ```
 
-    3. Start Prefill with DP1/TP1/PCP16. Wait until the engine on port
-       `9081` is ready and its workers' Memcache LocalServices have reserved
-       the configured DRAM pool memory.
+    4. Start Prefill with DP1/TP1/PCP16. Wait until the engine on port `9081` is ready.
 
        ```shell
        python3 launch_online_dp.py --template ./run_p.sh \
@@ -1829,7 +1825,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
          --vllm-start-port 9081
        ```
 
-    4. In a separate terminal, set `export P_N=1 D_N=16`, then run the
+    5. In a separate terminal, set `export P_N=1 D_N=16`, then run the
        [A3 series proxy script](#glm53-flash-a3-proxy). It uses Prefill port
        `9081` and Decode ports `9900-9915` for this pooling scenario.
        Send requests to `<PREFILL_NODE_IP>:8081` using
@@ -2202,9 +2198,10 @@ options and constraints, see [Additional Configuration](../../user_guide/configu
 - Enable `scheduler_config.recompute_scheduler_enable` on Decode. Keep it
   disabled on Prefill.
 - For repeated prefixes, use the DRAM KV Cache Pool configuration in
-  [Section 5.4](#54-prefill-decode-disaggregation-with-kv-cache-pool). Both
-  Prefill and Decode contribute `20GB` per worker. Confirm pool hits when
-  evaluating reuse benefits.
+  [Section 5.4](#54-prefill-decode-disaggregation-with-kv-cache-pool). On A3,
+  the standalone provider on each node contributes the pool DRAM (`320GB`
+  per node in this example); Prefill and Decode workers contribute none.
+  Confirm pool hits when evaluating reuse benefits.
 
 ### 9.3 Tool-Assisted Tuning with msmodeling
 
