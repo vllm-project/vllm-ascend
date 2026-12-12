@@ -510,6 +510,10 @@ def compare_record(
 
     if record_a["prompt_sha1"] != record_b["prompt_sha1"]:
         failures.append(f"{record_id}: prompt_sha1 differs, the two runs did not receive the same prompt")
+    if "prompt_token_ids" in record_a or "prompt_token_ids" in record_b:
+        prompt_a, prompt_b = record_a.get("prompt_token_ids"), record_b.get("prompt_token_ids")
+        if not valid_token_ids(prompt_a) or not valid_token_ids(prompt_b) or prompt_a != prompt_b:
+            failures.append(f"{record_id}: prompt_token_ids differ, are invalid or are missing on one side")
     if (record_a["backend"], record_b["backend"]) not in BACKEND_PAIRS:
         failures.append(
             f"{record_id}: expected backend mrv1 in --a and mrv2 in --b, or baseline in --a and candidate in --b, got "

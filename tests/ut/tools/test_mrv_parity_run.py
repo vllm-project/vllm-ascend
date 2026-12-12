@@ -1671,6 +1671,7 @@ def test_parity_tool_imports_only_the_standard_library_and_the_regex_whitelist()
         "datetime",
         "hashlib",
         "http",
+        "importlib",
         "json",
         "math",
         "os",
@@ -1847,6 +1848,8 @@ def test_historical_runtime_rejects_mismatched_python(tmp_path, monkeypatch, ver
 
 def test_historical_runtime_probes_the_selected_checkout(tmp_path, monkeypatch):
     root = historical_layout(tmp_path)
+    extension = root / "vllm_ascend" / f"vllm_ascend_C{parity.EXTENSION_SUFFIXES[0]}"
+    extension.write_bytes(b"fixture")
     monkeypatch.setattr(
         parity,
         "git_head",
@@ -1862,12 +1865,12 @@ def test_historical_runtime_probes_the_selected_checkout(tmp_path, monkeypatch):
             "vllm_source": str(root / "upstream"),
             "torch_version": "2.10.0+cpu",
             "torch_npu_version": "2.10.0.post7",
-            "native_extension": True,
+            "native_extension": str(extension),
         }
         return subprocess.CompletedProcess(argv, 0, "" if argv[0] == "git" else json.dumps(payload), "")
 
     monkeypatch.setattr(parity.subprocess, "run", probe)
-    parity.validate_historical_runtime(root)
+    assert parity.validate_historical_runtime(root) == {"path": str(extension), "sha256": parity.sha256_file(extension)}
     argv, kwargs = calls[-1]
     assert argv[0] == sys.executable
     assert kwargs["cwd"] == root
@@ -1905,6 +1908,10 @@ def test_pythonpath_cannot_override_historical_plugin_selection():
         ("torch_version", "torch 2.10.0"),
         ("torch_npu_version", "torch-npu 2.10.0.post7"),
         ("native_extension", "matching native plugin extension"),
+        ("external", "matching native plugin extension"),
+        ("symlink", "matching native plugin extension"),
+        ("python", "matching native plugin extension"),
+        ("missing_file", "matching native plugin extension"),
     ],
 )
 def test_historical_runtime_rejects_false_release_identity(tmp_path, monkeypatch, mismatch, message):
@@ -1915,11 +1922,19 @@ def test_historical_runtime_rejects_false_release_identity(tmp_path, monkeypatch
         "vllm_source": str(root / "upstream"),
         "torch_version": "2.10.0+cpu",
         "torch_npu_version": "2.10.0.post7",
-        "native_extension": True,
+        "native_extension": None,
     }
-    if mismatch == "native_extension":
-        identity[mismatch] = False
-    elif mismatch != "upstream":
+    if mismatch in ("external", "symlink", "python", "missing_file"):
+        external = root / f"vllm_ascend_C{parity.EXTENSION_SUFFIXES[0]}"
+        external.write_bytes(b"foreign")
+        native = root / "vllm_ascend" / external.name
+        if mismatch == "symlink":
+            native.symlink_to(external)
+        elif mismatch == "python":
+            native = native.with_name("vllm_ascend_C.py")
+            native.touch()
+        identity["native_extension"] = str(external if mismatch == "external" else native)
+    elif mismatch not in ("upstream", "native_extension"):
         identity[mismatch] = "another-version"
     monkeypatch.setattr(
         parity,

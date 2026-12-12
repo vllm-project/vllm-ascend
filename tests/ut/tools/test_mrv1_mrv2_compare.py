@@ -311,6 +311,18 @@ def test_different_prompt_hash_fails(tmp_path: Path):
     assert "prompt_sha1 differs" in report
 
 
+@pytest.mark.parametrize("other", [[5, 2], [True, 2], None])
+def test_same_text_with_inconsistent_prompt_ids_fails(tmp_path: Path, other):
+    left = make_record("p1", ["a"])
+    right = make_record("p1", ["a"], backend="mrv2")
+    left["prompt_token_ids"] = [1, 2]
+    if other is not None:
+        right["prompt_token_ids"] = other
+    code, report = run_compare(tmp_path, *write_pair(tmp_path, [left], [right]))
+    assert code == compare_tool.EXIT_MISMATCH
+    assert "prompt_token_ids differ" in report
+
+
 def test_json_report_shape(tmp_path: Path):
     records_a = [make_record("p1", ["a", "b"], backend="mrv1")]
     records_b = [make_record("p1", ["a", "b"], backend="mrv2")]

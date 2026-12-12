@@ -81,9 +81,10 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 from typing import Any
 
@@ -493,6 +494,7 @@ class Options:
     graph_mode: str | None = None
     glm_mixed: bool = False
     repo_root: Path | None = None
+    native_extension: dict[str, str] | None = None
 
     @property
     def runtime_root(self) -> Path:
@@ -1296,6 +1298,7 @@ def build_manifest(
     """The manifest: the plan fields, the per backend facts and the command log."""
     manifest: dict[str, Any] = {field: None for field in MANIFEST_FIELDS}
     manifest["repo_commit"] = git_head(options.runtime_root)
+    manifest["native_extension"] = options.native_extension
     manifest["vllm_release_tag"] = read_release_tag(options.runtime_root)
     manifest["model_id"] = plan.model
     manifest["config_yaml"] = plan.config_yaml
@@ -1721,7 +1724,7 @@ def _residual_ports(plans: list[ConfigPlan], options: Options) -> list[int]:
     return [port_for(options.port_base, plan.index, backend) for plan in plans for backend in BACKENDS]
 
 
-def validate_historical_runtime(repo_root: Path) -> None:
+def validate_historical_runtime(repo_root: Path) -> dict[str, str]:
     """Refuse real dual runs unless the selected checkout and interpreter match."""
     if not (repo_root / "vllm_ascend/worker/v1/model_runner.py").is_file():
         raise InputError("MRV1 is absent; current main cannot run a dual-run comparison")
@@ -1743,12 +1746,13 @@ def validate_historical_runtime(repo_root: Path) -> None:
             sys.executable,
             "-c",
             "import importlib.metadata, importlib.util, json, pathlib, torch, vllm, vllm_ascend; "
+            "native = importlib.util.find_spec('vllm_ascend.vllm_ascend_C'); "
             "print(json.dumps({'vllm_version': vllm.__version__, "
             "'plugin': str(pathlib.Path(vllm_ascend.__file__).resolve()), "
             "'vllm_source': str(pathlib.Path(vllm.__file__).resolve().parents[1]), "
             "'torch_version': torch.__version__, "
             "'torch_npu_version': importlib.metadata.version('torch-npu'), "
-            "'native_extension': bool(importlib.util.find_spec('vllm_ascend.vllm_ascend_C'))}))",
+            "'native_extension': native.origin if native else None}))",
         ],
         cwd=repo_root,
         env=env,
@@ -1774,8 +1778,18 @@ def validate_historical_runtime(repo_root: Path) -> None:
     upstream_root = identity.get("vllm_source")
     if not upstream_root or git_head(Path(upstream_root)) != HISTORICAL_VLLM_COMMIT:
         raise InputError(f"historical vLLM source checkout must be at {HISTORICAL_VLLM_COMMIT}")
-    if not identity.get("native_extension"):
+    # Editable finders can resolve a sibling installation even when the
+    # selected checkout supplies the correct Python package.
+    origin = identity.get("native_extension")
+    native = Path(origin).resolve() if isinstance(origin, str) and origin else None
+    if (
+        native is None
+        or native.parent != repo_root / "vllm_ascend"
+        or native.name not in {f"vllm_ascend_C{suffix}" for suffix in EXTENSION_SUFFIXES}
+        or not native.is_file()
+    ):
         raise InputError("build the matching native plugin extension in the selected historical checkout")
+    return {"path": str(native), "sha256": sha256_file(native)}
 
 
 def run_real(args: argparse.Namespace) -> int:
@@ -1814,7 +1828,7 @@ def run_real(args: argparse.Namespace) -> int:
             graph_mode=args.graph_mode,
         )
         if not options.dry_run:
-            validate_historical_runtime(options.runtime_root)
+            options = replace(options, native_extension=validate_historical_runtime(options.runtime_root))
         records: list[dict[str, Any]] = []
         plans, problems = load_plans(slugs, data_dir, options, Executor(), records)
     except (InputError, OSError, SignalAbort, subprocess.SubprocessError, json.JSONDecodeError) as exc:

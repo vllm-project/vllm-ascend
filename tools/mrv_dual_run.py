@@ -283,16 +283,17 @@ BARE_VARIABLE_PATTERN = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
 def shell_join(tokens: list[str]) -> str:
     """Join argv tokens so that ``sh -c`` keeps the yaml semantics.
 
-    Plain tokens and pure ``$NAME``/``${NAME}`` references stay unquoted so the
-    shell still expands them from the child env; anything else (spaces, quotes,
-    shell metacharacters) is single-quoted by ``shlex.quote`` and stays one token.
+    Quote braced placeholders before the parity runner substitutes values.
+    This keeps a checkpoint path containing spaces or globs in one argument.
+    Bare references such as ``$SERVER_PORT`` still expand in the child shell.
     """
-    return " ".join(
-        token
-        if PURE_VARIABLE_PATTERN.fullmatch(token) or SHELL_SAFE_TOKEN_PATTERN.fullmatch(token)
-        else shlex.quote(token)
-        for token in tokens
-    )
+
+    def quote_arg(token: str) -> str:
+        if PURE_VARIABLE_PATTERN.fullmatch(token):
+            return f'"{token}"' if token.startswith("${") else token
+        return token if SHELL_SAFE_TOKEN_PATTERN.fullmatch(token) else shlex.quote(token)
+
+    return " ".join(quote_arg(token) for token in tokens)
 
 
 def find_key_line(lines: list[str], start: int, end: int, key: str) -> tuple[int, int, str] | None:
@@ -356,7 +357,10 @@ def anchor_list_args(lines: list[str], sections: list[Section], name: str) -> li
 
 def model_of_command(command: str) -> str | None:
     """Served model name of a command that already starts with ``vllm serve``."""
-    tokens = command.split()
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
     return tokens[tokens.index("serve") + 1] if "serve" in tokens[:-1] else None
 
 

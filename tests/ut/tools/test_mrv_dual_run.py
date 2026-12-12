@@ -679,6 +679,19 @@ def test_test_cases_display_expands_the_port_when_launched(tmp_path, capsys):
     assert target.read_text(encoding="utf-8").strip() == "18080"
 
 
+@pytest.mark.parametrize("from_env", [False, True])
+def test_braced_model_path_remains_one_argument_after_expansion(from_env):
+    source = INLINE_CASE.replace("org/model", "${GLM51_CHECKPOINT}")
+    record = dual.extract_commands(source)[0]
+    assert record["model"] == "${GLM51_CHECKPOINT}"
+    command = record["display"]
+    values = {"GLM51_CHECKPOINT": "/models/GLM 5.1\t[release]*"}
+    resolver = parity.VariableResolver({} if from_env else values, {}, values if from_env else {})
+    rendered, missing = resolver.expand(command, shell_context=True, substitute_bare=False)
+    assert missing == [("SERVER_PORT", "variable")]
+    assert shlex.split(rendered) == ["vllm", "serve", values["GLM51_CHECKPOINT"], "--port", "$SERVER_PORT"]
+
+
 def test_shell_join_quotes_tokens_with_a_trailing_newline(tmp_path):
     """A newline-bearing token must stay data: leaving it raw would start a second command."""
     assert dual.shell_join(["$SERVER_PORT"]) == "$SERVER_PORT"
