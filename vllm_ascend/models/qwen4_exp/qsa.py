@@ -60,6 +60,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 )
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
 from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader, normalize_mxfp_v_scale
+from vllm_ascend.utils import attention_calculation_stream
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .c8_formats import (
@@ -1290,7 +1291,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         self.qsa_kv_format = kv_format
         self.indexer.configure_cache_format(indexer_format)
         parallel = vllm_config.parallel_config
-        self.indexer.use_qli_read64 = (
+        kv_role = getattr(getattr(vllm_config, "kv_transfer_config", None), "kv_role", None)
+        self.indexer.qli_read64_prefill = kv_role == "kv_producer"
+        standalone_c4 = (
             use_mxfp4
             and indexer_format is QSAIndexerFormat.MXFP4
             and not self.is_mtp_qsa
@@ -1298,13 +1301,16 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             and not hisparse
             and getattr(parallel, "decode_context_parallel_size", 1) == 1
             and not getattr(parallel, "use_ubatching", False)
-            and getattr(getattr(vllm_config, "kv_transfer_config", None), "kv_role", None) == "kv_consumer"
         )
+        self.indexer.use_qli_read64 = standalone_c4 and kv_role in ("kv_consumer", "kv_producer")
         self.skip_qsa_mxfp4_scale = vllm_config.cache_config.cache_dtype == "mxfp4" and not use_mxfp4
         recipe = getattr(quant_config, "quant_description", None)
         if recipe:
             register_oscar_rotations(self, recipe, prefix, self.head_dim)
 
+        self._overlap_prefill_oscar = (
+            standalone_c4 and kv_role == "kv_producer" and getattr(self, "q_rot", None) is not None
+        )
         if use_mxfp4 and self.head_dim not in (192, 256):
             raise ValueError("QSA MXFP4 GBSA supports only D192/D256")
 
@@ -1517,6 +1523,29 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 raise RuntimeError("Fused QSA preparation requires an output gate")
             gate.copy_(projected_gate.view_as(gate))
 
+        if query is None or key is None or value is None:
+            raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
+
+        # The indexer consumes hidden states, not the OSCAR-rotated Q/K/V.
+        # Keep both cache writes on the caller's stream.
+        rotated = None
+        if (
+            getattr(self, "_overlap_prefill_oscar", False)
+            and num_tokens >= 1024
+            and getattr(main_metadata, "qsa_request_plan", None) is not None
+            and not main_metadata.qsa_request_plan.decode_spans
+            and getattr(side_metadata, "pcp_context", None) is None
+            and query.device.type == "npu"
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            main_stream = torch.npu.current_stream()
+            aux_stream = attention_calculation_stream()
+            aux_stream.wait_stream(main_stream)
+            with torch.npu.stream(aux_stream):
+                for tensor in (query, key, value):
+                    tensor.record_stream(aux_stream)
+                rotated = rotate_oscar_qkv(self, query, key, value)
+
         selected = self.indexer(
             hidden_states,
             positions,
@@ -1525,9 +1554,13 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         )[0]
         if selected.shape != (num_tokens, self.indexer.output_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
-        if query is None or key is None or value is None:
-            raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
-        query, key, value = rotate_oscar_qkv(self, query, key, value)
+        if rotated is None:
+            query, key, value = rotate_oscar_qkv(self, query, key, value)
+        else:
+            main_stream.wait_stream(aux_stream)
+            for tensor in rotated:
+                tensor.record_stream(main_stream)
+            query, key, value = rotated
         if hisparse:
             from .hisparse import run_qsa_hisparse
 

@@ -92,7 +92,8 @@ def test_union_mxfp4_materializes_each_head_and_strided_current_rows(dim, heads,
     # Run the Triton indexing and FP4 decode on the CPU with the preparation
     # tests' NumPy-backed memory model.
     tl = _Language()
-    tl.uint32 = np.uint32
+    tl.uint16, tl.uint32, tl.float16 = np.uint16, np.uint32, np.float16
+    tl.join = lambda a, b: _value(np.stack((a, b), axis=-1))
     program = 0
     tl.program_id = lambda _: _value(program)
     env = _cpu_kernels("union_cache.py", {"_decode_e8m0", "_decode_e2m1", "_restore_pages", "_scatter_current"}, tl)

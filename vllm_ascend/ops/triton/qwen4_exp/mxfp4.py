@@ -77,6 +77,10 @@ def quantize_qsa_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     scales = torch.empty((*x.shape[:-1], dim // 64, 2), dtype=torch.uint8, device=x.device)
     rows = x.numel() // dim
     if rows:
+        # For a large four-head indexer query, pack the four contiguous heads
+        # together. Group boundaries stay at 32 elements within each head.
+        if x.ndim == 3 and x.shape[0] >= 1024 and x.shape[1:] == (4, 128):
+            rows, dim = x.shape[0], 512
         _pack_dynamic_qk[(rows,)](x.contiguous(), packed, scales, dim, triton.next_power_of_2(dim // 32))
     return packed, scales.view(torch.float8_e8m0fnu)
 

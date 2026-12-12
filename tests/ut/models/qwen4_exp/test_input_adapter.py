@@ -166,6 +166,56 @@ def test_qli_read64_table_is_shared_within_step_and_updated_for_replay(monkeypat
     assert metadata.qsa_qli_read_block_table is None
 
 
+def test_qli_read64_producer_only_pairs_complete_prefill_batches(monkeypatch):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = adapter_cls([layer])
+    layer.indexer.use_qli_read64 = True
+    layer.indexer.qli_read64_prefill = True
+    cache = layer.indexer.compressed_key_cache
+    cache.cache_config = SimpleNamespace(block_size=1792)
+    cache.kv_cache = (
+        torch.empty(56, 32, 1, 64, dtype=torch.uint8),
+        torch.empty(56, 32, 1, 2, 2, dtype=torch.float8_e8m0fnu),
+    )
+    # Physical manager IDs are shuffled, but each owns 14 contiguous small pages.
+    original = torch.arange(56, dtype=torch.int32).view(4, 14)[[3, 0, 1, 2]].view(2, 28)
+    expected = torch.arange(28, dtype=torch.int32).view(4, 7)[[3, 0, 1, 2]].view(2, 14)
+    compressed = SimpleNamespace(block_table=original)
+    main = SimpleNamespace(
+        max_query_len=8192,
+        qsa_qli_decode=False,
+        qsa_packed_prefill=True,
+        qsa_request_plan=SimpleNamespace(decode_spans=()),
+    )
+    monkeypatch.setattr(adapter, "_prepare_lightning", Mock())
+    monkeypatch.setattr(adapter, "_prepare_gbsa", Mock())
+    bindings = {layer.layer_name: main, "raw": SimpleNamespace(), "compressed": compressed}
+    adapter.prepare_attention_metadata(bindings, full_graph=False)
+    torch.testing.assert_close(compressed.qsa_qli_read_block_table, expected)
+    assert compressed.block_table is original
+
+    # Reusing metadata must never leak the paired table into an unsupported step.
+    main.qsa_request_plan.decode_spans = ((0, 4),)
+    adapter.prepare_attention_metadata(bindings, full_graph=False)
+    assert compressed.qsa_qli_read_block_table is None
+    main.qsa_request_plan.decode_spans = ()
+    main.qsa_packed_prefill = False
+    assert adapter._prepare_qli_read_table(layer, main, compressed, {}) is None
+    dummy = SimpleNamespace(qsa_qli_decode=True, max_query_len=4)
+    assert adapter._prepare_qli_read_table(layer, dummy, compressed, {}) is None
+
+    main.qsa_packed_prefill = True
+    layer.indexer.qli_read64_prefill = False
+    assert adapter._prepare_qli_read_table(layer, main, compressed, {}) is None
+    layer.indexer.qli_read64_prefill = True
+    cache.cache_config.block_size = 128
+    assert adapter._prepare_qli_read_table(layer, main, compressed, {}) is None
+    cache.cache_config.block_size = 1792
+    compressed.block_table = original[:, :-1]
+    assert adapter._prepare_qli_read_table(layer, main, compressed, {}) is None
+
+
 def test_rotary_wrapper_consumes_prepared_rows_without_replacing_upstream_projection(monkeypatch):
     wrapper_cls, _ = _load_adapter(monkeypatch, load_wrapper=True)
     delegate = _RotaryDelegate()

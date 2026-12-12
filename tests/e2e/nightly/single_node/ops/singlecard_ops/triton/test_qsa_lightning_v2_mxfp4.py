@@ -64,3 +64,17 @@ def test_qsa_mxfp4_topk_reads_strided_pages_and_group_scales():
     expected = torch.full((2, 7), -1, dtype=torch.int32)
     expected[:, 0] = torch.tensor([7, 40], dtype=torch.int32)
     torch.testing.assert_close(selected.cpu(), expected)
+
+
+@pytest.mark.parametrize("tokens", [1023, 1024, 1025, 8192])
+@torch.inference_mode()
+def test_prefill_mxfp4_query_pack_matches_independent_heads(tokens):
+    # Each 32-channel group must keep its own scale when heads share one tile.
+    query = torch.randn(tokens, 4, 256, dtype=torch.bfloat16, device="npu")[..., ::2]
+    query[:, 0].zero_()
+    query[:, 1].mul_(32)
+    query[:, 2].mul_(0.125)
+    actual = quantize_qsa_mxfp4(query)
+    reference = quantize_qsa_mxfp4(query.reshape(-1, 1, 128))
+    for packed, expected in zip(actual, reference):
+        assert torch.equal(packed.view(torch.uint8).cpu(), expected.view(torch.uint8).view(packed.shape).cpu())

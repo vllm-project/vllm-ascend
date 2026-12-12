@@ -272,13 +272,15 @@ class Qwen4ExpPreparedInputAdapter:
         self, layer: Any, main: Any, compressed: Any, prepared_this_step: dict[tuple[object, ...], Any]
     ) -> torch.Tensor | None:
         indexer = layer.indexer
-        if (
-            not getattr(main, "qsa_qli_decode", False)
-            or getattr(main, "qsa_request_plan", None) is not None
-            or main.max_query_len not in (1, 4)
-            or indexer.index_n_heads != 4
-            or indexer.compress_ratio != GBSA_COMPRESS_RATIO
-        ):
+        plan = getattr(main, "qsa_request_plan", None)
+        if getattr(indexer, "qli_read64_prefill", False):
+            # Only the producer's complete prefill suffixes can opt in.
+            # Dummy DP steps and batches with any decode span keep 32 states.
+            if not getattr(main, "qsa_packed_prefill", False) or plan is None or plan.decode_spans:
+                return
+        elif not getattr(main, "qsa_qli_decode", False) or plan is not None or main.max_query_len not in (1, 4):
+            return
+        if indexer.index_n_heads != 4 or indexer.compress_ratio != GBSA_COMPRESS_RATIO:
             return
         cache = indexer.compressed_key_cache
         if cache.cache_config.block_size != QLI_READ64_MANAGER_TOKENS:

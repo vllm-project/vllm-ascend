@@ -180,7 +180,7 @@ def qsa_select_paged_tokens_lightning_v2(
             read_views = coalesce_mxfp4_indexer_read_pages(compressed_key_cache)
             if read_views is not None:
                 compressed_key_cache, block_table = read_views, read_block_table
-                logger.info_once("QSA C4 Decode QLI uses 64 compressed entries per read page (mode 5).")
+                logger.info_once("QSA C4 QLI uses 64 compressed entries per read page (mode 5).")
         compressed_key_cache, key_scale = indexer_cache_views(compressed_key_cache)
         query, query_scale = quantize_indexer_rows(query, quant_mode)
         quant_args = (query_scale.squeeze(-1) if quant_mode == 1 else query_scale, key_scale)

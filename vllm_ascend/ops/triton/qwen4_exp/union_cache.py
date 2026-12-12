@@ -100,12 +100,16 @@ def _decode_e8m0(byte):
 
 
 @triton.jit
-def _decode_e2m1(byte, odd):
-    nibble = tl.where(odd, byte >> 4, byte & 15)
-    mag = (nibble & 7).to(tl.float32)
-    # Positive E2M1 values are [0, .5, 1, 1.5, 2, 3, 4, 6].
-    value = tl.where(mag < 4, mag * 0.5, tl.where(mag < 6, mag - 2, (mag - 4) * 2))
-    return tl.where((nibble & 8) != 0, -value, value)
+def _decode_e2m1(byte, ROWS: tl.constexpr, WIDTH: tl.constexpr):
+    # Move the sign, exponent and single mantissa bit into FP16 positions.
+    # All E2M1 codes, including signed zero and +/-0.5, are exactly representable
+    # with the FP16 exponent bias. Compensate for the bias difference (15 - 1).
+    packed = byte.to(tl.uint16)
+    lo = ((packed & 7) << 9) | ((packed & 8) << 12)
+    hi = ((packed & 112) << 5) | ((packed & 128) << 8)
+    low = lo.to(tl.uint16).to(tl.float16, bitcast=True)
+    high = hi.to(tl.uint16).to(tl.float16, bitcast=True)
+    return tl.join(low, high).reshape(ROWS, WIDTH).to(tl.float32) * 16384.0
 
 
 @triton.jit
@@ -142,18 +146,20 @@ def _restore_pages(
     col = tl.arange(0, WIDTH)
     index = head * PAGE_SIZE + row if HND else row * HEADS + head
     src_row = src_page * PAGE_SIZE * HEADS + index
+    mask = col[None, :] < DIM
     if FP4:
-        offset = index[:, None] * (DIM // 2) + col[None, :] // 2
+        # Read each packed byte only once and interleave the decoded pair in registers.
+        packed_col = tl.arange(0, WIDTH // 2)
+        offset = index[:, None] * (DIM // 2) + packed_col[None, :]
+        packed_mask = packed_col[None, :] < DIM // 2
+        key_bytes = tl.load(k + src_page * K_PAGE_STRIDE + offset, packed_mask, other=0)
+        value_bytes = tl.load(v + src_page * V_PAGE_STRIDE + offset, packed_mask, other=0)
+        key = _decode_e2m1(key_bytes, ROWS, WIDTH)
+        value = _decode_e2m1(value_bytes, ROWS, WIDTH)
     else:
         offset = index[:, None] * DIM + col[None, :]
-    mask = col[None, :] < DIM
-    key_bytes = tl.load(k + src_page * K_PAGE_STRIDE + offset, mask, other=0)
-    value_bytes = tl.load(v + src_page * V_PAGE_STRIDE + offset, mask, other=0)
-    if FP4:
-        odd = (col[None, :] & 1) != 0
-        key = _decode_e2m1(key_bytes, odd)
-        value = _decode_e2m1(value_bytes, odd)
-    else:
+        key_bytes = tl.load(k + src_page * K_PAGE_STRIDE + offset, mask, other=0)
+        value_bytes = tl.load(v + src_page * V_PAGE_STRIDE + offset, mask, other=0)
         key = key_bytes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         value = value_bytes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
     E8M0_UNIT_SCALE: tl.constexpr = 127
