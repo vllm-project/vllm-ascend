@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ruff: noqa: E402
 
 
 from contextlib import ExitStack
 from types import SimpleNamespace
 
 import pytest
+
+pytest.importorskip(
+    "vllm.models.hy_v4_flash.common.model",
+    reason="HY4 Flash requires the paired vLLM main revision",
+)
+
 import torch
 import torch_npu
 

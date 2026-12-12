@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ruff: noqa: E402
 """Engram hashing, projection packing, shared storage and checkpoint reload."""
 
 import gc
@@ -11,6 +12,12 @@ from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
+
+pytest.importorskip(
+    "vllm.models.hy_v4_flash.common.model",
+    reason="HY4 Flash requires the paired vLLM main revision",
+)
+
 import torch
 
 from vllm_ascend.models.deepseek_v41.engram import npu

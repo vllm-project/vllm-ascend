@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# ruff: noqa: E402
 
 
 import sys
@@ -9,6 +10,12 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+pytest.importorskip(
+    "vllm.models.hy_v4_flash.common.model",
+    reason="HY4 Flash requires the paired vLLM main revision",
+)
+
 import torch
 from torch import nn
 from vllm.config import CUDAGraphMode
@@ -48,9 +55,6 @@ from vllm_ascend.quantization.methods.registry import get_scheme_class
 
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
-
-pytest.importorskip("vllm.models.hy_v4_flash.common.model")
 
 
 def _hash_request(ids, history, state):
