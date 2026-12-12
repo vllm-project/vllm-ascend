@@ -72,7 +72,10 @@ Post one of the following comments in the PR to specify which tests to run:
 | `/nightly <tests> --a3-560t` | Run only the named A3-560T tests |
 | `/nightly <tests> --aop_enabled` | Run named tests with AOP bisect / classify enabled |
 | `/presmoke <chips>` | Build only the nightly images for `a2`, `a3`, `310p`, `a5`, or `all`; no tests are run |
+| `/presmoke <chips> --os ubuntu\|openeuler` | Build only the selected OS variant instead of both (`all`, the default) |
+| `/presmoke <chips> --module <name>` | Append a module suffix to the published image tag, e.g. `nightly-ci-main-a2-cann`. `<name>` uses lowercase letters, digits, and hyphens only and must start with a letter or digit; omit the option to keep the standard tag. Names `openeuler` and `openeuler-*` are reserved for the openEuler variant |
 | `/nightly <tests> --presmoke` | Run the tests on the images previously published by `/presmoke` instead of the standard nightly images |
+| `/nightly <tests> --presmoke --module <name>` | Run the tests on the module-suffixed images published by `/presmoke --module` |
 
 `/nightly` without arguments does not dispatch tests. Use `/nightly all` or
 provide at least one test name.
