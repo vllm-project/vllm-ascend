@@ -3185,6 +3185,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_fused_quant_lightning_indexer_manage", torch::kPrivateUse1,
              &vllm_ascend::npu_fused_quant_lightning_indexer_manage);
+    ops.impl("npu_fused_quant_lightning_indexer_manage", torch::kMeta,
+             &vllm_ascend::npu_fused_quant_lightning_indexer_manage_meta);
 
     ops.def(
         "npu_sparse_flash_attention(Tensor query, Tensor key, Tensor value,"
